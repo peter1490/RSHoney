@@ -128,6 +128,57 @@ cursors:                       # cursor-* scenarios
   close_tag: CLOSE CURSOR
   close_all_tag: CLOSE CURSOR ALL
   scroll_by_default: true
+  # session-cursor-plans; the views are those for which FETCH BACKWARD was refused in a sweep
+  # of the 145 views of pg_catalog and information_schema (PROVENANCE.md, "Session details")
+  forward_only_views: [information_schema._pg_foreign_data_wrappers,
+    information_schema._pg_foreign_servers, information_schema._pg_foreign_table_columns,
+    information_schema._pg_foreign_tables, information_schema._pg_user_mappings,
+    information_schema.administrable_role_authorizations, information_schema.applicable_roles,
+    information_schema.attributes, information_schema.check_constraint_routine_usage,
+    information_schema.check_constraints, information_schema.collation_character_set_applicability,
+    information_schema.collations, information_schema.column_column_usage,
+    information_schema.column_domain_usage, information_schema.column_options,
+    information_schema.column_privileges, information_schema.column_udt_usage, information_schema.columns,
+    information_schema.constraint_column_usage, information_schema.constraint_table_usage,
+    information_schema.data_type_privileges, information_schema.domain_constraints,
+    information_schema.domain_udt_usage, information_schema.domains, information_schema.element_types,
+    information_schema.foreign_data_wrapper_options, information_schema.foreign_data_wrappers,
+    information_schema.foreign_server_options, information_schema.foreign_servers,
+    information_schema.foreign_table_options, information_schema.foreign_tables,
+    information_schema.information_schema_catalog_name, information_schema.key_column_usage,
+    information_schema.parameters, information_schema.referential_constraints,
+    information_schema.role_column_grants, information_schema.role_routine_grants,
+    information_schema.role_table_grants, information_schema.role_udt_grants,
+    information_schema.role_usage_grants, information_schema.routine_column_usage,
+    information_schema.routine_privileges, information_schema.routine_routine_usage,
+    information_schema.routine_sequence_usage, information_schema.routine_table_usage,
+    information_schema.routines, information_schema.schemata, information_schema.sequences,
+    information_schema.table_constraints, information_schema.table_privileges, information_schema.tables,
+    information_schema.transforms, information_schema.triggered_update_columns,
+    information_schema.triggers, information_schema.udt_privileges, information_schema.usage_privileges,
+    information_schema.user_defined_types, information_schema.user_mapping_options,
+    information_schema.user_mappings, information_schema.view_column_usage,
+    information_schema.view_routine_usage, information_schema.view_table_usage, information_schema.views,
+    pg_catalog.pg_available_extension_versions, pg_catalog.pg_available_extensions, pg_catalog.pg_indexes,
+    pg_catalog.pg_matviews, pg_catalog.pg_policies, pg_catalog.pg_prepared_xacts,
+    pg_catalog.pg_publication_tables, pg_catalog.pg_replication_slots, pg_catalog.pg_roles,
+    pg_catalog.pg_rules, pg_catalog.pg_seclabels, pg_catalog.pg_sequences, pg_catalog.pg_shadow,
+    pg_catalog.pg_stat_activity, pg_catalog.pg_stat_all_indexes, pg_catalog.pg_stat_all_tables,
+    pg_catalog.pg_stat_bgwriter, pg_catalog.pg_stat_checkpointer, pg_catalog.pg_stat_database,
+    pg_catalog.pg_stat_progress_analyze, pg_catalog.pg_stat_progress_cluster,
+    pg_catalog.pg_stat_progress_copy, pg_catalog.pg_stat_progress_create_index,
+    pg_catalog.pg_stat_progress_vacuum, pg_catalog.pg_stat_replication,
+    pg_catalog.pg_stat_replication_slots, pg_catalog.pg_stat_subscription,
+    pg_catalog.pg_stat_subscription_stats, pg_catalog.pg_stat_sys_indexes, pg_catalog.pg_stat_sys_tables,
+    pg_catalog.pg_stat_user_functions, pg_catalog.pg_stat_user_indexes, pg_catalog.pg_stat_user_tables,
+    pg_catalog.pg_stat_xact_all_tables, pg_catalog.pg_stat_xact_sys_tables,
+    pg_catalog.pg_stat_xact_user_functions, pg_catalog.pg_stat_xact_user_tables,
+    pg_catalog.pg_statio_all_indexes, pg_catalog.pg_statio_all_sequences, pg_catalog.pg_statio_all_tables,
+    pg_catalog.pg_statio_sys_indexes, pg_catalog.pg_statio_sys_sequences, pg_catalog.pg_statio_sys_tables,
+    pg_catalog.pg_statio_user_indexes, pg_catalog.pg_statio_user_sequences,
+    pg_catalog.pg_statio_user_tables, pg_catalog.pg_stats, pg_catalog.pg_stats_ext,
+    pg_catalog.pg_stats_ext_exprs, pg_catalog.pg_tables, pg_catalog.pg_user, pg_catalog.pg_user_mappings,
+    pg_catalog.pg_views]
   missing_error: cursor_missing
   close_missing_error: cursor_close_missing
   exists_error: cursor_exists
@@ -144,6 +195,11 @@ cursors:                       # cursor-* scenarios
     not_positioned_error: current_of_not_positioned
     not_updatable_error: current_of_not_updatable
     indexed: { shipments: [id] }   # ORDER BY id stays updatable, ORDER BY carrier does not
+    relations: { shipments: [id, reference, carrier, shipped_at] }   # session-current-of
+    no_relation_error: current_of_no_relation
+    no_qualified_relation_error: current_of_no_qualified_relation
+    no_column_error: current_of_no_column
+    held_error: current_of_held    # session-current-of-held
   view:                        # cur-pg-cursors: pg_catalog.pg_cursors and pg_attribute
     table_oid: 12077
     time_format: "[year]-[month]-[day] [hour]:[minute]:[second].[subsecond digits:6]+00"
@@ -360,6 +416,13 @@ transactions:                  # tx-* scenarios
     - { start: [commit, prepared], command: "COMMIT PREPARED", unanswered: true }
     - { start: [rollback, prepared], command: "ROLLBACK PREPARED", unanswered: true }
 custom_settings: true          # SET rshlab.custom, startup-custom-param
+# session-set-list; the list settings are those of a SET name TO 'a','b' sweep of pg_settings
+list_settings: [DateStyle, createrole_self_grant, debug_io_direct, listen_addresses, local_preload_libraries,
+  log_connections, log_destination, oauth_validator_libraries, output_plugin_libraries,
+  restrict_nonsystem_relation_kind, search_path, session_preload_libraries, shared_preload_libraries,
+  synchronized_standby_slots, synchronous_standby_names, temp_tablespaces, unix_socket_directories,
+  wal_consistency_checking]
+too_many_values_error: setting_one_value
 databases: [postgres, northwind, template1, template0]   # SELECT datname FROM pg_database
 database_errors:
   template0: database_not_accepting   # login-template0
@@ -472,7 +535,7 @@ settings:
   - { name: "checkpoint_timeout", value: "5min", set_error: setting_sighup }
   - { name: "checkpoint_warning", value: "30s", set_error: setting_sighup }
   - { name: "client_connection_check_interval", value: "0", check: {"kind":"integer","max":"2147483647","min":"0","unit":"ms"} }
-  - { name: "client_encoding", value: "UTF8", report: true, check: {"aliases":{"abc":"WIN1258","alt":"WIN866","big5":"BIG5","euccn":"EUC_CN","eucjis2004":"EUC_JIS_2004","eucjp":"EUC_JP","euckr":"EUC_KR","euctw":"EUC_TW","gb18030":"GB18030","gbk":"GBK","iso88591":"LATIN1","iso885910":"LATIN6","iso885913":"LATIN7","iso885914":"LATIN8","iso885915":"LATIN9","iso885916":"LATIN10","iso88592":"LATIN2","iso88593":"LATIN3","iso88594":"LATIN4","iso88595":"ISO_8859_5","iso88596":"ISO_8859_6","iso88597":"ISO_8859_7","iso88598":"ISO_8859_8","iso88599":"LATIN5","johab":"JOHAB","koi8":"KOI8R","koi8r":"KOI8R","koi8u":"KOI8U","latin1":"LATIN1","latin10":"LATIN10","latin2":"LATIN2","latin3":"LATIN3","latin4":"LATIN4","latin5":"LATIN5","latin6":"LATIN6","latin7":"LATIN7","latin8":"LATIN8","latin9":"LATIN9","mskanji":"SJIS","shiftjis":"SJIS","shiftjis2004":"SHIFT_JIS_2004","sjis":"SJIS","sqlascii":"SQL_ASCII","tcvn":"WIN1258","tcvn5712":"WIN1258","uhc":"UHC","unicode":"UTF8","utf8":"UTF8","vscii":"WIN1258","win":"WIN1251","win1250":"WIN1250","win1251":"WIN1251","win1252":"WIN1252","win1253":"WIN1253","win1254":"WIN1254","win1255":"WIN1255","win1256":"WIN1256","win1257":"WIN1257","win1258":"WIN1258","win866":"WIN866","win874":"WIN874","windows1250":"WIN1250","windows1251":"WIN1251","windows1252":"WIN1252","windows1253":"WIN1253","windows1254":"WIN1254","windows1255":"WIN1255","windows1256":"WIN1256","windows1257":"WIN1257","windows1258":"WIN1258","windows866":"WIN866","windows874":"WIN874","windows932":"SJIS","windows936":"GBK","windows949":"UHC","windows950":"BIG5"},"keep":["UNICODE"],"kind":"encoding"} }
+  - { name: "client_encoding", value: "UTF8", report: true, check: {"aliases":{"abc":"WIN1258","alt":"WIN866","big5":"BIG5","euccn":"EUC_CN","eucjis2004":"EUC_JIS_2004","eucjp":"EUC_JP","euckr":"EUC_KR","euctw":"EUC_TW","gb18030":"GB18030","gbk":"GBK","iso88591":"LATIN1","iso885910":"LATIN6","iso885913":"LATIN7","iso885914":"LATIN8","iso885915":"LATIN9","iso885916":"LATIN10","iso88592":"LATIN2","iso88593":"LATIN3","iso88594":"LATIN4","iso88595":"ISO_8859_5","iso88596":"ISO_8859_6","iso88597":"ISO_8859_7","iso88598":"ISO_8859_8","iso88599":"LATIN5","johab":"JOHAB","koi8":"KOI8R","koi8r":"KOI8R","koi8u":"KOI8U","latin1":"LATIN1","latin10":"LATIN10","latin2":"LATIN2","latin3":"LATIN3","latin4":"LATIN4","latin5":"LATIN5","latin6":"LATIN6","latin7":"LATIN7","latin8":"LATIN8","latin9":"LATIN9","mskanji":"SJIS","shiftjis":"SJIS","shiftjis2004":"SHIFT_JIS_2004","sjis":"SJIS","sqlascii":"SQL_ASCII","tcvn":"WIN1258","tcvn5712":"WIN1258","uhc":"UHC","unicode":"UTF8","utf8":"UTF8","vscii":"WIN1258","win":"WIN1251","win1250":"WIN1250","win1251":"WIN1251","win1252":"WIN1252","win1253":"WIN1253","win1254":"WIN1254","win1255":"WIN1255","win1256":"WIN1256","win1257":"WIN1257","win1258":"WIN1258","win866":"WIN866","win874":"WIN874","windows1250":"WIN1250","windows1251":"WIN1251","windows1252":"WIN1252","windows1253":"WIN1253","windows1254":"WIN1254","windows1255":"WIN1255","windows1256":"WIN1256","windows1257":"WIN1257","windows1258":"WIN1258","windows866":"WIN866","windows874":"WIN874","windows932":"SJIS","windows936":"GBK","windows949":"UHC","windows950":"BIG5"},"keep":["UNICODE"],"kind":"encoding","max_bytes":63,"refused":{"muleinternal":"setting_encoding_unsupported"},"truncated_notice":"identifier_truncated"} }
   - { name: "client_min_messages", value: "notice", check: {"aliases":{"debug":"debug2","info":"info"},"kind":"enum","values":["debug5","debug4","debug3","debug2","debug1","log","notice","warning","error"]} }
   - { name: "cluster_name", value: "", set_error: setting_restart }
   - { name: "commit_delay", value: "0", non_superuser_error: setting_permission, check: {"kind":"integer","max":"100000","min":"0"} }
@@ -502,8 +565,8 @@ settings:
   - { name: "debug_print_plan", value: "off", check: {"kind":"bool"} }
   - { name: "debug_print_rewritten", value: "off", check: {"kind":"bool"} }
   - { name: "default_statistics_target", value: "100", check: {"kind":"integer","max":"10000","min":"1"} }
-  - { name: "default_table_access_method", value: "heap", check: {"empty_error":"setting_empty_name","error":"setting_no_access_method","kind":"names","values":["heap"]} }
-  - { name: "default_tablespace", value: "", check: {"aliases":{"":""},"error":"setting_no_tablespace","kind":"names","values":["pg_default","pg_global"]} }
+  - { name: "default_table_access_method", value: "heap", check: {"empty_error":"setting_empty_name","error":"setting_no_access_method","kind":"names","max_bytes":63,"truncated_notice":"identifier_truncated","values":["heap"]} }
+  - { name: "default_tablespace", value: "", check: {"aliases":{"":""},"error":"setting_no_tablespace","kind":"names","max_bytes":63,"truncated_notice":"identifier_truncated","values":["pg_default","pg_global"]} }
   - { name: "default_text_search_config", value: "pg_catalog.english", check: {"aliases":{"arabic":"pg_catalog.arabic","armenian":"pg_catalog.armenian","basque":"pg_catalog.basque","catalan":"pg_catalog.catalan","danish":"pg_catalog.danish","dutch":"pg_catalog.dutch","english":"pg_catalog.english","estonian":"pg_catalog.estonian","finnish":"pg_catalog.finnish","french":"pg_catalog.french","german":"pg_catalog.german","greek":"pg_catalog.greek","hindi":"pg_catalog.hindi","hungarian":"pg_catalog.hungarian","indonesian":"pg_catalog.indonesian","irish":"pg_catalog.irish","italian":"pg_catalog.italian","lithuanian":"pg_catalog.lithuanian","nepali":"pg_catalog.nepali","norwegian":"pg_catalog.norwegian","portuguese":"pg_catalog.portuguese","romanian":"pg_catalog.romanian","russian":"pg_catalog.russian","serbian":"pg_catalog.serbian","simple":"pg_catalog.simple","spanish":"pg_catalog.spanish","swedish":"pg_catalog.swedish","tamil":"pg_catalog.tamil","turkish":"pg_catalog.turkish","yiddish":"pg_catalog.yiddish"},"kind":"names","values":["pg_catalog.simple","pg_catalog.arabic","pg_catalog.armenian","pg_catalog.basque","pg_catalog.catalan","pg_catalog.danish","pg_catalog.dutch","pg_catalog.english","pg_catalog.estonian","pg_catalog.finnish","pg_catalog.french","pg_catalog.german","pg_catalog.greek","pg_catalog.hindi","pg_catalog.hungarian","pg_catalog.indonesian","pg_catalog.irish","pg_catalog.italian","pg_catalog.lithuanian","pg_catalog.nepali","pg_catalog.norwegian","pg_catalog.portuguese","pg_catalog.romanian","pg_catalog.russian","pg_catalog.serbian","pg_catalog.spanish","pg_catalog.swedish","pg_catalog.tamil","pg_catalog.turkish","pg_catalog.yiddish"]} }
   - { name: "default_toast_compression", value: "pglz", check: {"kind":"enum","values":["pglz","lz4"]} }
   - { name: "default_transaction_deferrable", value: "off", check: {"kind":"bool"} }
@@ -710,7 +773,7 @@ settings:
   - { name: "restrict_nonsystem_relation_kind", value: "", check: {"error":"setting_value_keyword","kind":"keywords","list_error":"setting_list_syntax","values":["view","foreign-table"]} }
   - { name: "row_security", value: "on", check: {"kind":"bool"} }
   - { name: "scram_iterations", value: "4096", report: true, check: {"kind":"integer","max":"2147483647","min":"1"} }
-  - { name: "search_path", value: "\"$user\", public", report: true, check: {"kind":"list"} }
+  - { name: "search_path", value: "\"$user\", public", report: true, check: {"kind":"list","list_error":"setting_list_syntax"} }
   - { name: "segment_size", value: "1GB", read_only: true }
   - { name: "send_abort_for_crash", value: "off", set_error: setting_sighup }
   - { name: "send_abort_for_kill", value: "off", set_error: setting_sighup }
@@ -763,7 +826,7 @@ settings:
   - { name: "tcp_user_timeout", value: "0", check: {"kind":"integer","max":"2147483647","min":"0","plain":true,"unit":"ms"} }
   - { name: "temp_buffers", value: "8MB", check: {"kind":"integer","max":"1073741823","min":"100","unit":"8kB"} }
   - { name: "temp_file_limit", value: "-1", non_superuser_error: setting_permission, check: {"kind":"integer","max":"2147483647","min":"-1","unit":"kB"} }
-  - { name: "temp_tablespaces", value: "", check: {"item_error":"setting_tablespace_missing","items":["pg_default","pg_global"],"kind":"list"} }
+  - { name: "temp_tablespaces", value: "", check: {"item_error":"setting_tablespace_missing","items":["pg_default","pg_global"],"kind":"list","list_error":"setting_list_syntax"} }
   - { name: "TimeZone", value: "UTC", report: true, check: {"kind":"timezone","offset_error":"setting_timezone_offset","seconds_error":"setting_timezone_seconds","values":["Africa/Abidjan","Africa/Accra","Africa/Addis_Ababa","Africa/Algiers","Africa/Asmara","Africa/Asmera","Africa/Bamako","Africa/Bangui","Africa/Banjul","Africa/Bissau","Africa/Blantyre","Africa/Brazzaville","Africa/Bujumbura","Africa/Cairo","Africa/Casablanca","Africa/Ceuta","Africa/Conakry","Africa/Dakar","Africa/Dar_es_Salaam","Africa/Djibouti","Africa/Douala","Africa/El_Aaiun","Africa/Freetown","Africa/Gaborone","Africa/Harare","Africa/Johannesburg","Africa/Juba","Africa/Kampala","Africa/Khartoum","Africa/Kigali","Africa/Kinshasa","Africa/Lagos","Africa/Libreville","Africa/Lome","Africa/Luanda","Africa/Lubumbashi","Africa/Lusaka","Africa/Malabo","Africa/Maputo","Africa/Maseru","Africa/Mbabane","Africa/Mogadishu","Africa/Monrovia","Africa/Nairobi","Africa/Ndjamena","Africa/Niamey","Africa/Nouakchott","Africa/Ouagadougou","Africa/Porto-Novo","Africa/Sao_Tome","Africa/Timbuktu","Africa/Tripoli","Africa/Tunis","Africa/Windhoek","America/Adak","America/Anchorage","America/Anguilla","America/Antigua","America/Araguaina","America/Argentina/Buenos_Aires","America/Argentina/Catamarca","America/Argentina/ComodRivadavia","America/Argentina/Cordoba","America/Argentina/Jujuy","America/Argentina/La_Rioja","America/Argentina/Mendoza","America/Argentina/Rio_Gallegos","America/Argentina/Salta","America/Argentina/San_Juan","America/Argentina/San_Luis","America/Argentina/Tucuman","America/Argentina/Ushuaia","America/Aruba","America/Asuncion","America/Atikokan","America/Atka","America/Bahia","America/Bahia_Banderas","America/Barbados","America/Belem","America/Belize","America/Blanc-Sablon","America/Boa_Vista","America/Bogota","America/Boise","America/Buenos_Aires","America/Cambridge_Bay","America/Campo_Grande","America/Cancun","America/Caracas","America/Catamarca","America/Cayenne","America/Cayman","America/Chicago","America/Chihuahua","America/Ciudad_Juarez","America/Coral_Harbour","America/Cordoba","America/Costa_Rica","America/Coyhaique","America/Creston","America/Cuiaba","America/Curacao","America/Danmarkshavn","America/Dawson","America/Dawson_Creek","America/Denver","America/Detroit","America/Dominica","America/Edmonton","America/Eirunepe","America/El_Salvador","America/Ensenada","America/Fort_Nelson","America/Fort_Wayne","America/Fortaleza","America/Glace_Bay","America/Godthab","America/Goose_Bay","America/Grand_Turk","America/Grenada","America/Guadeloupe","America/Guatemala","America/Guayaquil","America/Guyana","America/Halifax","America/Havana","America/Hermosillo","America/Indiana/Indianapolis","America/Indiana/Knox","America/Indiana/Marengo","America/Indiana/Petersburg","America/Indiana/Tell_City","America/Indiana/Vevay","America/Indiana/Vincennes","America/Indiana/Winamac","America/Indianapolis","America/Inuvik","America/Iqaluit","America/Jamaica","America/Jujuy","America/Juneau","America/Kentucky/Louisville","America/Kentucky/Monticello","America/Knox_IN","America/Kralendijk","America/La_Paz","America/Lima","America/Los_Angeles","America/Louisville","America/Lower_Princes","America/Maceio","America/Managua","America/Manaus","America/Marigot","America/Martinique","America/Matamoros","America/Mazatlan","America/Mendoza","America/Menominee","America/Merida","America/Metlakatla","America/Mexico_City","America/Miquelon","America/Moncton","America/Monterrey","America/Montevideo","America/Montreal","America/Montserrat","America/Nassau","America/New_York","America/Nipigon","America/Nome","America/Noronha","America/North_Dakota/Beulah","America/North_Dakota/Center","America/North_Dakota/New_Salem","America/Nuuk","America/Ojinaga","America/Panama","America/Pangnirtung","America/Paramaribo","America/Phoenix","America/Port-au-Prince","America/Port_of_Spain","America/Porto_Acre","America/Porto_Velho","America/Puerto_Rico","America/Punta_Arenas","America/Rainy_River","America/Rankin_Inlet","America/Recife","America/Regina","America/Resolute","America/Rio_Branco","America/Rosario","America/Santa_Isabel","America/Santarem","America/Santiago","America/Santo_Domingo","America/Sao_Paulo","America/Scoresbysund","America/Shiprock","America/Sitka","America/St_Barthelemy","America/St_Johns","America/St_Kitts","America/St_Lucia","America/St_Thomas","America/St_Vincent","America/Swift_Current","America/Tegucigalpa","America/Thule","America/Thunder_Bay","America/Tijuana","America/Toronto","America/Tortola","America/Vancouver","America/Virgin","America/Whitehorse","America/Winnipeg","America/Yakutat","America/Yellowknife","Antarctica/Casey","Antarctica/Davis","Antarctica/DumontDUrville","Antarctica/Macquarie","Antarctica/Mawson","Antarctica/McMurdo","Antarctica/Palmer","Antarctica/Rothera","Antarctica/South_Pole","Antarctica/Syowa","Antarctica/Troll","Antarctica/Vostok","Arctic/Longyearbyen","Asia/Aden","Asia/Almaty","Asia/Amman","Asia/Anadyr","Asia/Aqtau","Asia/Aqtobe","Asia/Ashgabat","Asia/Ashkhabad","Asia/Atyrau","Asia/Baghdad","Asia/Bahrain","Asia/Baku","Asia/Bangkok","Asia/Barnaul","Asia/Beirut","Asia/Bishkek","Asia/Brunei","Asia/Calcutta","Asia/Chita","Asia/Choibalsan","Asia/Chongqing","Asia/Chungking","Asia/Colombo","Asia/Dacca","Asia/Damascus","Asia/Dhaka","Asia/Dili","Asia/Dubai","Asia/Dushanbe","Asia/Famagusta","Asia/Gaza","Asia/Harbin","Asia/Hebron","Asia/Ho_Chi_Minh","Asia/Hong_Kong","Asia/Hovd","Asia/Irkutsk","Asia/Istanbul","Asia/Jakarta","Asia/Jayapura","Asia/Jerusalem","Asia/Kabul","Asia/Kamchatka","Asia/Karachi","Asia/Kashgar","Asia/Kathmandu","Asia/Katmandu","Asia/Khandyga","Asia/Kolkata","Asia/Krasnoyarsk","Asia/Kuala_Lumpur","Asia/Kuching","Asia/Kuwait","Asia/Macao","Asia/Macau","Asia/Magadan","Asia/Makassar","Asia/Manila","Asia/Muscat","Asia/Nicosia","Asia/Novokuznetsk","Asia/Novosibirsk","Asia/Omsk","Asia/Oral","Asia/Phnom_Penh","Asia/Pontianak","Asia/Pyongyang","Asia/Qatar","Asia/Qostanay","Asia/Qyzylorda","Asia/Rangoon","Asia/Riyadh","Asia/Saigon","Asia/Sakhalin","Asia/Samarkand","Asia/Seoul","Asia/Shanghai","Asia/Singapore","Asia/Srednekolymsk","Asia/Taipei","Asia/Tashkent","Asia/Tbilisi","Asia/Tehran","Asia/Tel_Aviv","Asia/Thimbu","Asia/Thimphu","Asia/Tokyo","Asia/Tomsk","Asia/Ujung_Pandang","Asia/Ulaanbaatar","Asia/Ulan_Bator","Asia/Urumqi","Asia/Ust-Nera","Asia/Vientiane","Asia/Vladivostok","Asia/Yakutsk","Asia/Yangon","Asia/Yekaterinburg","Asia/Yerevan","Atlantic/Azores","Atlantic/Bermuda","Atlantic/Canary","Atlantic/Cape_Verde","Atlantic/Faeroe","Atlantic/Faroe","Atlantic/Jan_Mayen","Atlantic/Madeira","Atlantic/Reykjavik","Atlantic/South_Georgia","Atlantic/St_Helena","Atlantic/Stanley","Australia/ACT","Australia/Adelaide","Australia/Brisbane","Australia/Broken_Hill","Australia/Canberra","Australia/Currie","Australia/Darwin","Australia/Eucla","Australia/Hobart","Australia/LHI","Australia/Lindeman","Australia/Lord_Howe","Australia/Melbourne","Australia/NSW","Australia/North","Australia/Perth","Australia/Queensland","Australia/South","Australia/Sydney","Australia/Tasmania","Australia/Victoria","Australia/West","Australia/Yancowinna","Brazil/Acre","Brazil/DeNoronha","Brazil/East","Brazil/West","CET","CST6CDT","Canada/Atlantic","Canada/Central","Canada/Eastern","Canada/Mountain","Canada/Newfoundland","Canada/Pacific","Canada/Saskatchewan","Canada/Yukon","Chile/Continental","Chile/EasterIsland","Cuba","EET","EST","EST5EDT","Egypt","Eire","Etc/GMT","Etc/GMT+0","Etc/GMT+1","Etc/GMT+10","Etc/GMT+11","Etc/GMT+12","Etc/GMT+2","Etc/GMT+3","Etc/GMT+4","Etc/GMT+5","Etc/GMT+6","Etc/GMT+7","Etc/GMT+8","Etc/GMT+9","Etc/GMT-0","Etc/GMT-1","Etc/GMT-10","Etc/GMT-11","Etc/GMT-12","Etc/GMT-13","Etc/GMT-14","Etc/GMT-2","Etc/GMT-3","Etc/GMT-4","Etc/GMT-5","Etc/GMT-6","Etc/GMT-7","Etc/GMT-8","Etc/GMT-9","Etc/GMT0","Etc/Greenwich","Etc/UCT","Etc/UTC","Etc/Universal","Etc/Zulu","Europe/Amsterdam","Europe/Andorra","Europe/Astrakhan","Europe/Athens","Europe/Belfast","Europe/Belgrade","Europe/Berlin","Europe/Bratislava","Europe/Brussels","Europe/Bucharest","Europe/Budapest","Europe/Busingen","Europe/Chisinau","Europe/Copenhagen","Europe/Dublin","Europe/Gibraltar","Europe/Guernsey","Europe/Helsinki","Europe/Isle_of_Man","Europe/Istanbul","Europe/Jersey","Europe/Kaliningrad","Europe/Kiev","Europe/Kirov","Europe/Kyiv","Europe/Lisbon","Europe/Ljubljana","Europe/London","Europe/Luxembourg","Europe/Madrid","Europe/Malta","Europe/Mariehamn","Europe/Minsk","Europe/Monaco","Europe/Moscow","Europe/Nicosia","Europe/Oslo","Europe/Paris","Europe/Podgorica","Europe/Prague","Europe/Riga","Europe/Rome","Europe/Samara","Europe/San_Marino","Europe/Sarajevo","Europe/Saratov","Europe/Simferopol","Europe/Skopje","Europe/Sofia","Europe/Stockholm","Europe/Tallinn","Europe/Tirane","Europe/Tiraspol","Europe/Ulyanovsk","Europe/Uzhgorod","Europe/Vaduz","Europe/Vatican","Europe/Vienna","Europe/Vilnius","Europe/Volgograd","Europe/Warsaw","Europe/Zagreb","Europe/Zaporozhye","Europe/Zurich","Factory","GB","GB-Eire","GMT","GMT+0","GMT-0","GMT0","Greenwich","HST","Hongkong","Iceland","Indian/Antananarivo","Indian/Chagos","Indian/Christmas","Indian/Cocos","Indian/Comoro","Indian/Kerguelen","Indian/Mahe","Indian/Maldives","Indian/Mauritius","Indian/Mayotte","Indian/Reunion","Iran","Israel","Jamaica","Japan","Kwajalein","Libya","MET","MST","MST7MDT","Mexico/BajaNorte","Mexico/BajaSur","Mexico/General","NZ","NZ-CHAT","Navajo","PRC","PST8PDT","Pacific/Apia","Pacific/Auckland","Pacific/Bougainville","Pacific/Chatham","Pacific/Chuuk","Pacific/Easter","Pacific/Efate","Pacific/Enderbury","Pacific/Fakaofo","Pacific/Fiji","Pacific/Funafuti","Pacific/Galapagos","Pacific/Gambier","Pacific/Guadalcanal","Pacific/Guam","Pacific/Honolulu","Pacific/Johnston","Pacific/Kanton","Pacific/Kiritimati","Pacific/Kosrae","Pacific/Kwajalein","Pacific/Majuro","Pacific/Marquesas","Pacific/Midway","Pacific/Nauru","Pacific/Niue","Pacific/Norfolk","Pacific/Noumea","Pacific/Pago_Pago","Pacific/Palau","Pacific/Pitcairn","Pacific/Pohnpei","Pacific/Ponape","Pacific/Port_Moresby","Pacific/Rarotonga","Pacific/Saipan","Pacific/Samoa","Pacific/Tahiti","Pacific/Tarawa","Pacific/Tongatapu","Pacific/Truk","Pacific/Wake","Pacific/Wallis","Pacific/Yap","Poland","Portugal","ROC","ROK","Singapore","Turkey","UCT","US/Alaska","US/Aleutian","US/Arizona","US/Central","US/East-Indiana","US/Eastern","US/Hawaii","US/Indiana-Starke","US/Michigan","US/Mountain","US/Pacific","US/Samoa","UTC","Universal","W-SU","WET","Zulu","posixrules"]} }
   - { name: "timezone_abbreviations", value: "Default", check: {"empty_error":"setting_abbreviations_empty","exact":true,"kind":"names","values":["Default","Australia","India"]} }
   - { name: "trace_connection_negotiation", value: "off", set_error: setting_restart }
@@ -778,9 +841,9 @@ settings:
   - { name: "track_io_timing", value: "off", non_superuser_error: setting_permission, check: {"kind":"bool"} }
   - { name: "track_wal_io_timing", value: "off", non_superuser_error: setting_permission, check: {"kind":"bool"} }
   - { name: "transaction_buffers", value: "256kB", set_error: setting_restart }
-  - { name: "transaction_deferrable", value: "off", check: {"kind":"bool"} }
-  - { name: "transaction_isolation", value: "read committed", check: {"kind":"enum","values":["serializable","repeatable read","read committed","read uncommitted"]} }
-  - { name: "transaction_read_only", value: "off", check: {"kind":"bool"} }
+  - { name: "transaction_deferrable", value: "off", check: {"kind":"bool","reset_error":"setting_cannot_reset"} }
+  - { name: "transaction_isolation", value: "read committed", check: {"kind":"enum","reset_error":"setting_cannot_reset","values":["serializable","repeatable read","read committed","read uncommitted"]} }
+  - { name: "transaction_read_only", value: "off", check: {"kind":"bool","reset_error":"setting_cannot_reset"} }
   - { name: "transaction_timeout", value: "0", check: {"kind":"integer","max":"2147483647","min":"0","unit":"ms"} }
   - { name: "transform_null_equals", value: "off", check: {"kind":"bool"} }
   - { name: "unix_socket_directories", value: "/run/postgresql", show_error: setting_show_permission, set_error: setting_restart }
@@ -899,6 +962,12 @@ errors:
     fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "invalid octal integer at or near \"{token}\""], [P, "{position}"], [F, scan.l], [L, "1236"], [R, scanner_yyerror]]
   lex_invalid_binary:    # lex-literals-2
     fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "invalid binary integer at or near \"{token}\""], [P, "{position}"], [F, scan.l], [L, "1236"], [R, scanner_yyerror]]
+  lex_invalid_unicode_escape:    # session-estring
+    fields: [[S, ERROR], [V, ERROR], [C, "22025"], [M, "invalid Unicode escape"], [H, "Unicode escapes must be \\uXXXX or \\UXXXXXXXX."], [P, "{position}"], [F, scan.l], [L, "700"], [R, core_yylex]]
+  lex_invalid_surrogate:    # session-estring
+    fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "invalid Unicode surrogate pair at or near \"{token}\""], [P, "{position}"], [F, scan.l], [L, "1236"], [R, scanner_yyerror]]
+  lex_invalid_byte:    # session-estring
+    fields: [[S, ERROR], [V, ERROR], [C, "22021"], [M, "invalid byte sequence for encoding \"UTF8\": {token}"], [F, mbutils.c], [L, "1849"], [R, report_invalid_encoding_int]]
   # Parameter values (scenarios guc-*).
   identifier_truncated:    # guc-checks, guc-long-application-name*
     fields: [[S, NOTICE], [V, NOTICE], [C, "42622"], [M, "identifier \"{value}\" will be truncated to \"{word}\""], [F, scansup.c], [L, "99"], [R, truncate_identifier]]
@@ -1131,6 +1200,20 @@ errors:
     fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [D, "Unrecognized key word: \"{word}\"."], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
   startup_setting_invalid_keyword:   # startup-bad-value
     fields: [[S, FATAL], [V, FATAL], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [D, "Unrecognized key word: \"{word}\"."], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+  startup_setting_list_syntax:   # session-options-escape, session-options-lists
+    fields: [[S, FATAL], [V, FATAL], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [D, "List syntax is invalid."], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+  setting_one_value:           # session-set-list
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "SET {name} takes only one argument"], [F, guc_funcs.c], [L, "216"], [R, flatten_set_variable_args]]
+  current_of_no_relation:      # session-current-of
+    fields: [[S, ERROR], [V, ERROR], [C, "42P01"], [M, "relation \"{name}\" does not exist"], [P, "{position}"], [F, parse_relation.c], [L, "1498"], [R, parserOpenTable]]
+  current_of_no_qualified_relation:
+    fields: [[S, ERROR], [V, ERROR], [C, "42P01"], [M, "relation \"{name}\" does not exist"], [P, "{position}"], [F, parse_relation.c], [L, "1477"], [R, parserOpenTable]]
+  current_of_no_column:
+    fields: [[S, ERROR], [V, ERROR], [C, "42703"], [M, "column \"{name}\" of relation \"{table}\" does not exist"], [P, "{position}"], [F, analyze.c], [L, "2595"], [R, transformUpdateTargetList]]
+  current_of_held:             # session-current-of-held
+    fields: [[S, ERROR], [V, ERROR], [C, "24000"], [M, "cursor \"{name}\" is held from a previous transaction"], [F, execCurrent.c], [L, "83"], [R, execCurrentOf]]
+  setting_encoding_unsupported:   # session-values
+    fields: [[S, ERROR], [V, ERROR], [C, "0A000"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [D, "Conversion between MULE_INTERNAL and UTF8 is not supported."], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
   setting_invalid_list:        # datestyle-keywords: 'ISO DMY'
     fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [D, "List syntax is invalid."], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
   setting_conflicting_keywords:    # datestyle-keywords: 'ISO, SQL'

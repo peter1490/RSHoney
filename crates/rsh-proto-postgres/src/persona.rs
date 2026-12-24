@@ -70,6 +70,14 @@ pub struct PgPersona {
     /// `SET` and the startup packet (otherwise: `setting_unknown`).
     #[serde(default)]
     pub custom_settings: bool,
+    /// The settings `SET name TO a, b` gives a list of values to. Every other one refuses a
+    /// second value with `too_many_values_error`.
+    #[serde(default)]
+    pub list_settings: Vec<String>,
+    /// Error key of a list given to a setting not in `list_settings` (`{name}`). `None`: no
+    /// check.
+    #[serde(default)]
+    pub too_many_values_error: Option<String>,
     /// SQL cursors (`DECLARE`, `FETCH`, `MOVE`, `CLOSE`) kept by the engine. `None`: those
     /// statements go to the responder like any other.
     #[serde(default)]
@@ -121,6 +129,10 @@ pub struct CursorConfig {
     /// query is one a plain scan answers.
     #[serde(default)]
     pub scroll_by_default: bool,
+    /// Views (`schema.name`) whose plan cannot be read backwards: a cursor over one, unsorted
+    /// and without `SCROLL`, only goes forward.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forward_only_views: Vec<String>,
     /// Error key: the cursor does not exist.
     pub missing_error: String,
     /// Error key: `CLOSE` of a cursor that does not exist. `None`: `missing_error`.
@@ -176,6 +188,24 @@ pub struct CurrentOfConfig {
     /// Columns a query may be sorted by and stay updatable (indexed ones), by table.
     #[serde(default)]
     pub indexed: BTreeMap<String, Vec<String>>,
+    /// The user tables, with their columns. A statement that names another relation (not in a
+    /// system schema) or another column is refused with the errors below, before the cursor is
+    /// looked at. Empty: no check.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub relations: BTreeMap<String, Vec<String>>,
+    /// Error key of an unknown relation named without a schema (`{name}`, `{position}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_relation_error: Option<String>,
+    /// Error key of an unknown relation named with a schema (`{name}`, `{position}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_qualified_relation_error: Option<String>,
+    /// Error key of an unknown column (`{name}`, `{table}`, `{position}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_column_error: Option<String>,
+    /// Error key of a cursor held over from a finished transaction (`{name}`). `None`: such a
+    /// cursor is treated like any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_error: Option<String>,
 }
 
 /// The columns of the `pg_cursors` view: `name`, `statement`, `is_holdable`, `is_binary`,
@@ -1046,6 +1076,9 @@ pub const OPTIONAL_ERRORS: &[(&str, &str)] = &[
     ("lex_invalid_hex", "not reported"),
     ("lex_invalid_octal", "not reported"),
     ("lex_invalid_binary", "not reported"),
+    ("lex_invalid_unicode_escape", "not reported"),
+    ("lex_invalid_surrogate", "not reported"),
+    ("lex_invalid_byte", "not reported"),
     ("oauth_auth_failed", "auth_failed"),
     (
         "unsupported_protocol_legacy",
@@ -1232,6 +1265,9 @@ impl PgPersona {
                 }
             }
         }
+        if let Some(k) = &self.too_many_values_error {
+            need("too_many_values_error", k)?;
+        }
         if let Some(c) = &self.cursors {
             for (field, k) in [
                 ("missing_error", Some(&c.missing_error)),
@@ -1256,6 +1292,19 @@ impl PgPersona {
                     ("not_updatable_error", &u.not_updatable_error),
                 ] {
                     need(&format!("cursors.current_of.{field}"), k)?;
+                }
+                for (field, k) in [
+                    ("no_relation_error", &u.no_relation_error),
+                    (
+                        "no_qualified_relation_error",
+                        &u.no_qualified_relation_error,
+                    ),
+                    ("no_column_error", &u.no_column_error),
+                    ("held_error", &u.held_error),
+                ] {
+                    if let Some(k) = k {
+                        need(&format!("cursors.current_of.{field}"), k)?;
+                    }
                 }
             }
             if let Some(v) = &c.view {

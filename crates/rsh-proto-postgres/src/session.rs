@@ -94,6 +94,8 @@ struct Cursor {
     hold: bool,
     /// Declared in the current transaction block.
     in_block: bool,
+    /// The transaction that declared it has ended.
+    held: bool,
     query: String,
     /// Tag of the declared query (`SELECT 3`).
     tag: Option<String>,
@@ -637,15 +639,27 @@ impl Session {
         s: &Setting,
         v: &str,
     ) -> Result<String, (String, Vec<(String, String)>)> {
+        // The server cuts each name of a list to its longest identifier before it reports it.
+        let cut_word = |(key, mut vars): (String, Vec<(String, String)>)| {
+            for (name, value) in &mut vars {
+                if name == "word" {
+                    let max = self.persona.startup.identifier_max_bytes;
+                    *value = crate::classify::truncate_str(value, max).to_owned();
+                }
+            }
+            (key, vars)
+        };
         if let Some(kw) = &s.keywords {
             let cur = self.state.setting(&s.name).unwrap_or_default();
             return kw
                 .canonical(v, cur)
-                .map_err(|e| Self::keyword_error(kw, e, &s.name, v));
+                .map_err(|e| cut_word(Self::keyword_error(kw, e, &s.name, v)));
         }
         let Some(check) = &s.check else {
             return Ok(v.to_owned());
         };
+        // A name too long is cut (with a notice) before it is looked up.
+        let v = check.truncated(v).unwrap_or(v);
         let shown = check.canonical(v).map(|shown| {
             let number = shown.parse::<f64>().ok();
             let above = check.ignored_above.as_deref();
@@ -667,7 +681,7 @@ impl Session {
             if !vars.iter().any(|(n, _)| n == "value") {
                 vars.push(("value".to_owned(), v.to_owned()));
             }
-            (r.key, vars)
+            cut_word((r.key, vars))
         })
     }
 
@@ -680,6 +694,45 @@ impl Session {
             spec,
             &[("value", value.to_owned()), ("word", kept.to_owned())],
         ))
+    }
+
+    /// Refuses `SET name TO a, b` of a setting that takes one value; notices stay.
+    fn refuse_value_list(&self, answer: &mut Answer, st: &Statement) {
+        let Some(key) = &self.persona.too_many_values_error else {
+            return;
+        };
+        let Answer::Results(results) = answer else {
+            return;
+        };
+        let Some(r) = results.first_mut() else {
+            return;
+        };
+        let Some(Effect::Set { name, .. } | Effect::SetLocal { name, .. }) = r.effects.first()
+        else {
+            return;
+        };
+        let name = name.to_ascii_lowercase();
+        let several = r.source == "session:set"
+            && st
+                .tokens
+                .iter()
+                .skip_while(|t| !t.is_word("to") && !t.is_punct("="))
+                .any(|t| t.is_punct(","));
+        if !several
+            || self
+                .persona
+                .list_settings
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case(&name))
+        {
+            return;
+        }
+        r.completion = Completion::None;
+        r.effects.clear();
+        r.error = Some(ErrorOut::Persona {
+            key: key.clone(),
+            vars: vec![("name".to_owned(), name)],
+        });
     }
 
     /// Adds the notice of a `SET` whose value is cut.
@@ -2875,6 +2928,7 @@ impl Session {
             self.flatten_set(&mut answer, st);
             self.with_truncation_notice(&mut answer);
             answer = self.with_set_local_notice(answer, st);
+            self.refuse_value_list(&mut answer, st);
             if let Answer::Results(rs) = &mut answer
                 && let Some(notice) = self.set_transaction_notice(st)
                 && let Some(r) = rs.first_mut()
@@ -2952,10 +3006,21 @@ impl Session {
                 ("table".into(), c.table.clone()),
             ],
         };
+        // The relation and the assigned columns are looked up before the cursor.
+        if let Some(error) = unknown_name(cfg, &c, st) {
+            r.error = Some(error);
+            return Some(Answer::Results(vec![r]));
+        }
         let Some(open) = self.cursors.get(&c.cursor) else {
             r.error = Some(failed(&cfg.missing_error));
             return Some(Answer::Results(vec![r]));
         };
+        if open.held
+            && let Some(key) = &cfg.held_error
+        {
+            r.error = Some(failed(key));
+            return Some(Answer::Results(vec![r]));
+        }
         let query = tokenize(open.query.as_bytes(), &D, self.persona.limits.max_tokens);
         match cursor::scanned_table(&query.tokens) {
             // Another table: whether it exists at all is the responder's knowledge.
@@ -3018,6 +3083,9 @@ impl Session {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| i128::try_from(d.as_nanos()).unwrap_or(0));
             rows.push((String::new(), st.raw.clone(), false, false, false, now));
+        }
+        if let Some(name) = &q.name {
+            rows.retain(|row| row.0 == *name);
         }
         let time = |nanos: i128| {
             crate::template::render_time(
@@ -3103,6 +3171,26 @@ impl Session {
         params: Option<BoundParams<'_>>,
     ) -> Option<Answer> {
         let cfg = self.persona.cursors.clone()?;
+        // What the parser refuses, it refuses in a failed block too.
+        if st
+            .tokens
+            .first()
+            .is_some_and(|t| ["fetch", "move", "close"].iter().any(|w| t.is_word(w)))
+        {
+            let toks = tokenize(st.raw.as_bytes(), &D, self.persona.limits.max_tokens);
+            if let Some(at) = cursor::fault(&toks.tokens) {
+                let mut r = cursor_result("session:syntax_error");
+                r.error = Some(ErrorOut::Persona {
+                    key: match at {
+                        crate::txmodes::ModeError::At(_) => "syntax_error",
+                        crate::txmodes::ModeError::End => "syntax_error_end",
+                    }
+                    .into(),
+                    vars: crate::txmodes::syntax_vars(&st.raw, &toks.tokens, at),
+                });
+                return Some(Answer::Results(vec![r]));
+            }
+        }
         // In a failed block every statement but the transaction verbs fails: the responder
         // gives that answer.
         if self.state.transaction == TxStatus::Failed {
@@ -3223,7 +3311,10 @@ impl Session {
                     scroll: d.scroll.unwrap_or_else(|| {
                         cfg.scroll_by_default && {
                             let max = self.persona.limits.max_tokens;
-                            cursor::reads_backward(&tokenize(inner.raw.as_bytes(), &D, max).tokens)
+                            cursor::reads_backward(
+                                &tokenize(inner.raw.as_bytes(), &D, max).tokens,
+                                &cfg.forward_only_views,
+                            )
                         }
                     }),
                     hold: d.hold,
@@ -3338,6 +3429,7 @@ impl Session {
         }
         for c in self.cursors.values_mut() {
             c.in_block = false;
+            c.held = true;
         }
     }
 
@@ -4017,6 +4109,7 @@ impl Session {
                             scroll: *scroll,
                             hold: *hold,
                             in_block,
+                            held: false,
                             statement,
                             created,
                             query: query.clone(),
@@ -4088,8 +4181,15 @@ impl Session {
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect();
                     for (key, (n, v)) in all {
-                        // RESET ALL leaves the role and the session authorization alone.
-                        if follows_role(&n) || self.state.setting(&n) == Some(v.as_str()) {
+                        // RESET ALL leaves alone the role, the session authorization and the
+                        // characteristics of the transaction.
+                        let of_transaction = TX_CHARACTERISTICS
+                            .iter()
+                            .any(|c| n.eq_ignore_ascii_case(&format!("transaction_{c}")));
+                        if follows_role(&n)
+                            || of_transaction
+                            || self.state.setting(&n) == Some(v.as_str())
+                        {
                             continue;
                         }
                         let report = self.persona.setting(&n).is_some_and(|s| s.report);
@@ -5193,24 +5293,98 @@ fn token_scheme(t: &[u8]) -> &'static str {
     }
 }
 
+/// The refusal of a positioned statement that names a relation or a column the persona does
+/// not list. System catalogs and other schemas are left to the responder.
+fn unknown_name(
+    cfg: &crate::persona::CurrentOfConfig,
+    c: &cursor::CurrentOf,
+    st: &Statement,
+) -> Option<ErrorOut> {
+    let public = c.schema.as_deref().is_none_or(|s| s == "public");
+    if cfg.relations.is_empty() || !public || c.table.starts_with("pg_") {
+        return None;
+    }
+    let position = |i: usize| {
+        let at = st.tokens.get(i).map_or(st.raw.len(), |t| t.span.start);
+        let chars = st.raw.get(..at).map_or(0, |s| s.chars().count());
+        chars.saturating_add(1).to_string()
+    };
+    let error = |key: &Option<String>, vars: Vec<(String, String)>| {
+        key.clone().map(|key| ErrorOut::Persona { key, vars })
+    };
+    let Some(columns) = cfg.relations.get(&c.table) else {
+        let (key, name) = match &c.schema {
+            Some(schema) => (
+                &cfg.no_qualified_relation_error,
+                format!("{schema}.{}", c.table),
+            ),
+            None => (&cfg.no_relation_error, c.table.clone()),
+        };
+        return error(
+            key,
+            vec![
+                ("name".into(), name),
+                ("position".into(), position(c.table_at)),
+            ],
+        );
+    };
+    // Every table has these besides its own.
+    const SYSTEM: [&str; 6] = ["tableoid", "xmin", "cmin", "xmax", "cmax", "ctid"];
+    let (name, at) = c
+        .assigned
+        .iter()
+        .find(|(n, _)| !columns.contains(n) && !SYSTEM.contains(&n.as_str()))?;
+    error(
+        &cfg.no_column_error,
+        vec![
+            ("name".into(), name.clone()),
+            ("table".into(), c.table.clone()),
+            ("position".into(), position(*at)),
+        ],
+    )
+}
+
 fn split_rows(mut rows: Rows, n: usize) -> (Rows, Rows) {
     let later = rows.split_off(n.min(rows.len()));
     (rows, later)
 }
 
+/// The words of the `options` startup option: separated by blanks, a backslash keeping the
+/// character that follows it (a blank or a backslash) as part of the word.
+fn option_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word: Option<String> = None;
+    let mut escaped = false;
+    for c in s.chars() {
+        if !escaped && crate::guc::is_c_space(c) {
+            out.extend(word.take());
+            continue;
+        }
+        let word = word.get_or_insert_default();
+        if !escaped && c == '\\' {
+            escaped = true;
+        } else {
+            escaped = false;
+            word.push(c);
+        }
+    }
+    out.extend(word);
+    out
+}
+
 /// `-c name=value` and `--name=value` pairs of the `options` startup option.
 fn parse_options(s: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let mut words = s.split_ascii_whitespace();
+    let mut words = option_words(s).into_iter();
     while let Some(w) = words.next() {
         let pair = if w == "-c" {
             words.next()
-        } else if let Some(r) = w.strip_prefix("--") {
-            Some(r)
         } else {
-            w.strip_prefix("-c")
+            w.strip_prefix("--")
+                .or_else(|| w.strip_prefix("-c"))
+                .map(str::to_owned)
         };
-        if let Some((k, v)) = pair.and_then(|p| p.split_once('=')) {
+        if let Some((k, v)) = pair.as_deref().and_then(|p| p.split_once('=')) {
             out.push((k.replace('-', "_"), v.to_owned()));
         }
     }
@@ -5231,6 +5405,29 @@ mod tests {
                 ("statement_timeout".to_owned(), "5".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn options_words_keep_escaped_characters() {
+        assert_eq!(option_words(r"  a\ b\\c   d\"), vec![r"a b\c", "d"]);
+        assert_eq!(option_words(r"\ "), vec![" "]);
+        assert_eq!(option_words("\t \n"), Vec::<String>::new());
+        assert_eq!(
+            parse_options(r"-c search_path=a\ b,C -c application_name=x\\"),
+            vec![
+                ("search_path".to_owned(), "a b,C".to_owned()),
+                ("application_name".to_owned(), r"x\".to_owned()),
+            ]
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn no_options_string_panics(s in "\\PC{0,200}") {
+            let words: usize = option_words(&s).iter().map(String::len).sum();
+            proptest::prop_assert!(words <= s.len());
+            proptest::prop_assert!(parse_options(&s).len() <= s.len());
+        }
     }
 
     #[test]

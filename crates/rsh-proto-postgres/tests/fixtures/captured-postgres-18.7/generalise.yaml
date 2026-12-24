@@ -22,6 +22,7 @@
 - id: alter-role-self
   pattern: "(?i)^alter (?:role|user) reporting (?:with )?(?:encrypted )?password\\b.*$"
   like: "ALTER ROLE reporting WITH PASSWORD 'reporting-2026'"
+  self_only: true
   user: reporting
 - id: alter-role-denied
   pattern: "(?i)^alter (?:role|user) postgres (?:(?:with|login|nologin|superuser|nosuperuser|password|encrypted|createdb|nocreatedb|createrole|nocreaterole|replication|noreplication|inherit|noinherit|in|role|admin|valid|connection|bypassrls|nobypassrls|sysid)\\b.*|(?:set|reset|in database) \\S.*)$"
@@ -30,6 +31,7 @@
 - id: drop-role-self
   pattern: "(?i)^drop (?:role|user|group) (?:if exists )?postgres$"
   like: "DROP USER postgres"
+  self_only: true
   user: postgres
 - id: drop-role
   pattern: "(?i)^drop (?:role|user|group) (?:if exists )?(?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*)(?:, (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*))*$"

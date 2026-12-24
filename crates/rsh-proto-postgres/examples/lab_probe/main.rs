@@ -353,11 +353,9 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
             let n = x.exchanges.len();
             rsh_proto_postgres::RecordedResponder::new(x.clone())?;
             let header = "# Recorded exchanges of PostgreSQL 18.7 (lab reference postgres-18.7), written by\n\
-                          # `lab_probe derive` from reference-transcripts.json and\n\
-                          # replication-transcripts.json and families-transcripts.json in this\n\
-                          # directory, the families from generalise.yaml.\n\
-                          # Do not edit by hand: change scenarios.yaml, capture again and derive\n\
-                          # (PROVENANCE.md).\n";
+                          # `lab_probe derive` from the transcripts in this directory (PROVENANCE.md\n\
+                          # lists them) and the families of generalise.yaml.\n\
+                          # Do not edit by hand: change the scenarios, capture again and derive.\n";
             // Enums as single-key maps (`{ template: … }`), the form the descriptor parser reads.
             let mut yaml = Vec::new();
             serde_yaml_ng::with::singleton_map_recursive::serialize(

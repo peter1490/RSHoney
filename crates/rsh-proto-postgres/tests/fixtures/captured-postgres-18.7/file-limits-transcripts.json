@@ -1,0 +1,167 @@
+[
+  {
+    "scenario": "file-limits",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00psql\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_read_file\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00Mrequested length too large\\x00Fgenfile.c\\x00L112\\x00Rread_binary_file\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 4,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_read_file\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00Mrequested length too large\\x00Fgenfile.c\\x00L112\\x00Rread_binary_file\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 6,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_read_file\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x02\"root:x:0:root\\x0abin:x:1:root,bin,daemon\\x0adaemon:x:2:root,bin,daemon\\x0asys:x:3:root,bin\\x0aadm:x:4:root,daemon\\x0atty:x:5:\\x0adisk:x:6:root\\x0alp:x:7:lp\\x0akmem:x:9:\\x0awheel:x:10:root\\x0afloppy:x:11:root\\x0amail:x:12:mail\\x0anews:x:13:news\\x0auucp:x:14:uucp\\x0acron:x:16:cron\\x0aaudio:x:18:\\x0acdrom:x:19:\\x0adialout:x:20:root\\x0aftp:x:21:\\x0asshd:x:22:\\x0ainput:x:23:\\x0atape:x:26:root\\x0avideo:x:27:root\\x0anetdev:x:28:\\x0arender:x:29:\\x0akvm:x:34:kvm\\x0agames:x:35:\\x0ashadow:x:42:\\x0awww-data:x:82:\\x0ausers:x:100:games\\x0antp:x:123:\\x0aabuild:x:300:\\x0autmp:x:406:\\x0aping:x:999:\\x0anogroup:x:65533:\\x0anobody:x:65534:\\x0apostgres:x:70:postgres\\x0a"
+          },
+          {
+            "tag": "C",
+            "body": "SELECT 1\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      }
+    ]
+  }
+]

@@ -5,7 +5,7 @@
 //! The rules follow the product's scanner; every error text is a persona error
 //! ([`Problem::key`]). A persona without a key does not report that problem.
 
-use crate::sqltok::{Token, TokenKind};
+use crate::sqltok::{EscapeFault, Token, TokenKind, e_escape};
 
 /// A problem the parser would report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +24,13 @@ pub(crate) enum Problem {
     InvalidBinary,
     Syntax,
     EndOfInput,
+    /// A `\u` or `\U` escape of an `E''` string without its digits.
+    InvalidUnicodeEscape,
+    /// A surrogate escape without its other half.
+    InvalidSurrogate,
+    /// Escapes of an `E''` string that make a text which is not UTF-8, or holds a zero byte:
+    /// the bytes of the first such character.
+    InvalidByte([u8; 4], usize),
 }
 
 impl Problem {
@@ -44,6 +51,9 @@ impl Problem {
             Self::InvalidBinary => "lex_invalid_binary",
             Self::Syntax => "syntax_error",
             Self::EndOfInput => "syntax_error_end",
+            Self::InvalidUnicodeEscape => "lex_invalid_unicode_escape",
+            Self::InvalidSurrogate => "lex_invalid_surrogate",
+            Self::InvalidByte(..) => "lex_invalid_byte",
         }
     }
 }
@@ -70,7 +80,16 @@ impl Found {
         let before = query.get(..self.start).unwrap_or(query);
         let position = before.iter().filter(|b| (**b & 0xc0) != 0x80).count() + 1;
         let token = query.get(self.start..self.end).unwrap_or_default();
-        let token = String::from_utf8_lossy(token.get(..max_token).unwrap_or(token)).into_owned();
+        let token = match self.problem {
+            // `0xc3 0x28`: the bytes of the character the server cannot read.
+            Problem::InvalidByte(bytes, count) => bytes
+                .iter()
+                .take(count)
+                .map(|b| format!("0x{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => String::from_utf8_lossy(token.get(..max_token).unwrap_or(token)).into_owned(),
+        };
         vec![
             ("token".into(), token),
             ("position".into(), position.to_string()),
@@ -195,6 +214,62 @@ impl Scanner<'_> {
     }
 }
 
+/// The first refused escape of the content `q[from..to]` of an `E''` string.
+fn escape_fault(q: &[u8], from: usize, to: usize) -> Option<Found> {
+    let content = q.get(from..to)?;
+    let mut out = Vec::with_capacity(content.len());
+    let mut escaped = false;
+    let mut i = 0;
+    while let Some(&b) = content.get(i) {
+        if b != b'\\' {
+            // A doubled quote stands for one.
+            out.push(b);
+            i += if b == b'\'' { 2 } else { 1 };
+            continue;
+        }
+        escaped = true;
+        let rest = content.get(i + 1..).unwrap_or_default();
+        match e_escape(rest, &mut out) {
+            Ok(taken) => i += 1 + taken,
+            Err(EscapeFault::Unicode) => {
+                return Found::new(Problem::InvalidUnicodeEscape, from + i, from + i + 2);
+            }
+            Err(EscapeFault::Surrogate(missed)) => {
+                // Reported at what stands where the other half belongs (the quote, at the
+                // end of the string).
+                let at = from + i + 1 + missed;
+                return Found::new(Problem::InvalidSurrogate, at, at + 1);
+            }
+        }
+    }
+    if !escaped {
+        return None;
+    }
+    let text = std::str::from_utf8(&out);
+    let bad = match text {
+        Ok(_) => out.iter().position(|&b| b == 0),
+        Err(e) => {
+            let invalid = e.valid_up_to();
+            let zero = out.iter().take(invalid).position(|&b| b == 0);
+            Some(zero.unwrap_or(invalid))
+        }
+    }?;
+    // As many bytes as the first one announces.
+    let count: usize = match out.get(bad)? {
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        _ => 1,
+    };
+    let mut bytes = [0; 4];
+    let found = out.get(bad..).unwrap_or_default();
+    for (to, from) in bytes.iter_mut().zip(found) {
+        *to = *from;
+    }
+    let count = count.min(found.len());
+    Found::new(Problem::InvalidByte(bytes, count), from, from)
+}
+
 /// The first problem of a query text. `standard_strings`: backslashes are literal in plain
 /// strings (`standard_conforming_strings`).
 pub(crate) fn check(query: &[u8], standard_strings: bool) -> Option<Found> {
@@ -309,6 +384,9 @@ pub(crate) fn check(query: &[u8], standard_strings: bool) -> Option<Found> {
                         };
                         return Found::new(problem, start, s.q.len());
                     };
+                    if escapes && let Some(found) = escape_fault(s.q, start + 2, end - 1) {
+                        return Some(found);
+                    }
                     s.pos = end;
                     after_string = true;
                     continue;
@@ -600,6 +678,50 @@ fn unfinished_form(toks: &[Token]) -> bool {
             || words(&["set", "time", "zone"])
             || (ends_after_name(at) && !is(at, "names"))
             || (toks.len() > at + 1 && toks.last().is_some_and(|t| t.is_word("to")));
+    }
+    let last = |w: &[&str]| toks.last().is_some_and(|t| w.iter().any(|w| t.is_word(w)));
+    let has = |w: &str| toks.iter().any(|t| t.is_word(w));
+    // A verb and the kind of object, with no object.
+    let kinds = [
+        "database",
+        "user",
+        "role",
+        "extension",
+        "function",
+        "index",
+        "schema",
+        "view",
+        "table",
+    ];
+    if toks.len() == 2
+        && (is(0, "create") || is(0, "drop") || is(0, "alter"))
+        && kinds.iter().any(|k| is(1, k))
+    {
+        return true;
+    }
+    // `IF [NOT] EXISTS` with nothing behind it.
+    let before_last =
+        |back: usize, w: &str| toks.len().checked_sub(back + 1).is_some_and(|i| is(i, w));
+    if last(&["exists"])
+        && (before_last(1, "if") || (before_last(1, "not") && before_last(2, "if")))
+    {
+        return true;
+    }
+    // Privileges with no one to grant them to; a `COPY` with no file.
+    if (is(0, "grant") && (!has("to") || last(&["to"])))
+        || (is(0, "revoke") && (!has("from") || last(&["from"])))
+        || (is(0, "copy") && last(&["to", "from"]))
+        || (is(0, "insert") && last(&["values"]))
+        || words(&["explain", "analyze"])
+        || words(&["explain", "verbose"])
+        || words(&["truncate", "table"])
+        || words(&["lock", "table"])
+    {
+        return true;
+    }
+    // `ALTER SYSTEM SET name [=]`.
+    if is(0, "alter") && is(1, "system") && is(2, "set") {
+        return toks.len() == 4 || toks.last().is_some_and(|t| t.is_punct("="));
     }
     (is(0, "insert") && is(1, "into") && ends_after_name(2))
         || (is(0, "update") && ends_after_name(1))

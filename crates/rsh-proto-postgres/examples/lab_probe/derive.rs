@@ -7,7 +7,8 @@
 //! `SET`/`RESET` of a parameter, `SHOW` of one parameter (and its "unrecognized" error),
 //! statements in a failed transaction, empty queries, and extended-protocol errors that are
 //! persona errors (duplicate or missing statement or portal, parameter count). Answers that
-//! differ by role get `when.user`; bound parameters become `when.params`.
+//! differ between superusers and other roles, or were seen for one of the two only, get a
+//! condition on `is_superuser`; bound parameters become `when.params`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -70,6 +71,22 @@ type StatementKey = (String, Params);
 type Context = (String, String, bool, u8);
 /// One answer variant: (result, parameter types, contexts, statement as first sent).
 type Variant = (ResultSpec, Option<Vec<u32>>, Vec<Context>, String);
+
+/// The contexts one statement was seen in, and whether it was answered differently.
+struct Spread {
+    databases: BTreeSet<String>,
+    blocks: BTreeSet<bool>,
+    connections: BTreeSet<u8>,
+    differ: bool,
+}
+
+/// The conditions of one exchange; `None` accepts anything.
+struct Condition {
+    role: Option<bool>,
+    databases: Option<BTreeSet<String>>,
+    block: Option<bool>,
+    connections: Option<BTreeSet<u8>>,
+}
 
 /// One statement and the reference's answer to it.
 #[derive(Clone, Debug)]
@@ -207,6 +224,13 @@ fn template_session_columns(r: &mut ResultSpec) {
             }
         }
     }
+}
+
+/// The condition on the current role: the setting the server reports it by, which follows
+/// `SET ROLE` and `SET SESSION AUTHORIZATION`.
+fn role_condition(superuser: bool) -> BTreeMap<String, String> {
+    let value = if superuser { "on" } else { "off" };
+    BTreeMap::from([("is_superuser".to_owned(), value.to_owned())])
 }
 
 fn tpl(s: &str) -> Template {
@@ -485,6 +509,9 @@ impl Walk<'_> {
                 .filter_map(|(_, b)| data_row(&b)?.into_iter().next().flatten())
                 .map(|w| String::from_utf8_lossy(&w).into_owned())
                 .collect();
+        }
+        if self.d.engine_cursors && rsh_proto_postgres::is_cursor_view(q) {
+            return;
         }
         match first {
             "declare" | "fetch" | "move" | "close" if self.d.engine_cursors => return,
@@ -966,6 +993,9 @@ fn file_error(function: FileFunction, spec: &ErrorSpec) -> Option<FileError> {
     if message == "requested length cannot be negative" {
         return Some(FileError::NegativeLength);
     }
+    if message == "requested length too large" {
+        return Some(FileError::LengthTooLarge);
+    }
     let ends = |s: &str| message.ends_with(s);
     let read = matches!(
         function,
@@ -1094,6 +1124,13 @@ impl Derived {
                 let Some(case) = file_error(call.function, spec) else {
                     continue;
                 };
+                // The boundary is below the smallest length refused.
+                if case == FileError::LengthTooLarge
+                    && let Some(Arg::Integer(n)) = call.args.get(2)
+                {
+                    let max = n.saturating_sub(1);
+                    files.max_length = Some(files.max_length.map_or(max, |m| m.min(max)));
+                }
                 match case {
                     FileError::ReadDirectory | FileError::ImportDirectory => {
                         files.subdirectories.insert(absolute);
@@ -1222,6 +1259,89 @@ impl Derived {
     }
 
     /// The exchange descriptor.
+    /// The conditions under which an answer seen in `contexts` is given.
+    fn condition(&self, contexts: &[Context], spread: &Spread) -> Condition {
+        let dbs: BTreeSet<String> = contexts.iter().map(|c| c.1.clone()).collect();
+        let tx: BTreeSet<bool> = contexts.iter().map(|c| c.2).collect();
+        let kinds: BTreeSet<u8> = contexts.iter().map(|c| c.3).collect();
+        // Roles differ by the superuser attribute, which every account of a deployment has or
+        // lacks. An answer only one of the two kinds of role was seen to get is for that kind
+        // alone: the other is then a miss, or has its own answer. (Replication connections are
+        // open only to roles that may replicate.)
+        let classes: BTreeSet<bool> = contexts
+            .iter()
+            .map(|c| self.superusers.contains(&c.0))
+            .collect();
+        Condition {
+            role: (classes.len() == 1 && kinds.contains(&0)).then(|| classes.contains(&true)),
+            // A database or block condition only where the reference's answers differ.
+            databases: (spread.differ && dbs != spread.databases).then_some(dbs),
+            block: (spread.differ && tx != spread.blocks).then(|| tx.contains(&true)),
+            // Only replication connections asked, or their answers differ.
+            connections: (!kinds.contains(&0) || (spread.differ && kinds != spread.connections))
+                .then_some(kinds),
+        }
+    }
+
+    fn holds(&self, condition: &Condition, context: &Context) -> bool {
+        let (user, database, in_block, kind) = context;
+        condition
+            .role
+            .is_none_or(|r| r == self.superusers.contains(user))
+            && condition
+                .databases
+                .as_ref()
+                .is_none_or(|d| d.contains(database))
+            && condition.block.is_none_or(|b| b == *in_block)
+            && condition
+                .connections
+                .as_ref()
+                .is_none_or(|k| k.contains(kind))
+    }
+
+    /// The exchanges to write for the answers to one statement: which variant, the contexts it
+    /// covers and its conditions. A condition is a product (role, database, block), and the
+    /// contexts of one answer need not be one: a part whose condition would also hold where
+    /// another answer was seen is split until none does, so that the order of the exchanges
+    /// does not matter.
+    fn parts(
+        &self,
+        variants: &[Variant],
+        spread: &Spread,
+    ) -> Vec<(usize, Vec<Context>, Condition)> {
+        type Key = fn(&Context, &[String]) -> String;
+        let by: [Key; 4] = [
+            |c, superusers| superusers.contains(&c.0).to_string(),
+            |c, _| c.1.clone(),
+            |c, _| c.2.to_string(),
+            |c, _| c.3.to_string(),
+        ];
+        let mut done = Vec::new();
+        for (vi, (_, _, contexts, _)) in variants.iter().enumerate() {
+            let mut parts: Vec<(Vec<Context>, usize)> = vec![(contexts.clone(), 0)];
+            while let Some((part, next)) = parts.pop() {
+                let condition = self.condition(&part, spread);
+                let covers_another = variants
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| *other != vi)
+                    .any(|(_, v)| v.2.iter().any(|c| self.holds(&condition, c)));
+                match by.get(next) {
+                    Some(key) if covers_another => {
+                        let mut split: BTreeMap<String, Vec<Context>> = BTreeMap::new();
+                        for c in part {
+                            split.entry(key(&c, &self.superusers)).or_default().push(c);
+                        }
+                        // Popped last first: push them in reverse to keep their order.
+                        parts.extend(split.into_values().rev().map(|p| (p, next + 1)));
+                    }
+                    _ => done.push((vi, part, condition)),
+                }
+            }
+        }
+        done
+    }
+
     pub fn exchanges(&mut self) -> Exchanges {
         let server_files = self.server_files();
         // Group by (normalised statement, parameters), keeping first-seen order.
@@ -1311,52 +1431,51 @@ impl Derived {
                     }
                 }
             }
-            let mut everyone: BTreeSet<String> = self.seen.get(&key).cloned().unwrap_or_default();
-            everyone.extend(list.iter().map(|o| o.user.clone()));
             let databases: BTreeSet<String> = list.iter().map(|o| o.database.clone()).collect();
             let blocks: BTreeSet<bool> = list.iter().map(|o| o.in_block).collect();
             let connections: BTreeSet<u8> = list.iter().map(|o| kind(o.connection)).collect();
             let count = variants.len();
-            for (result, param_types, contexts, query) in variants {
-                let users: BTreeSet<String> = contexts.iter().map(|c| c.0.clone()).collect();
-                let dbs: BTreeSet<String> = contexts.iter().map(|c| c.1.clone()).collect();
-                let tx: BTreeSet<bool> = contexts.iter().map(|c| c.2).collect();
-                let kinds: BTreeSet<u8> = contexts.iter().map(|c| c.3).collect();
-                // Only replication connections asked, or their answers differ.
-                let when_conn = !kinds.contains(&0) || (count > 1 && kinds != connections);
-                let when_user = users != everyone;
-                // A database or block condition only where the reference's answers differ.
-                let when_db = count > 1 && dbs != databases;
-                let when_tx = count > 1 && tx != blocks;
+            let spread = Spread {
+                databases,
+                blocks,
+                connections,
+                differ: count > 1,
+            };
+            let parts = self.parts(&variants, &spread);
+            for (vi, _, condition) in parts {
+                let Some((result, param_types, _, query)) = variants.get(vi).cloned() else {
+                    continue;
+                };
+                let Condition {
+                    role: when_role,
+                    databases: when_db,
+                    block: when_tx,
+                    connections: when_conn,
+                } = condition;
                 let mut suffix = String::new();
-                if when_user {
-                    let list: Vec<&str> = users.iter().map(String::as_str).collect();
-                    suffix.push_str(&format!("-{}", list.join("-")));
+                if let Some(superuser) = when_role {
+                    suffix.push_str(if superuser { "-superuser" } else { "-ordinary" });
                 }
-                if when_db {
+                if let Some(dbs) = &when_db {
                     let list: Vec<&str> = dbs.iter().map(String::as_str).collect();
                     suffix.push_str(&format!("-in-{}", list.join("-")));
                 }
-                if when_conn {
-                    for k in &kinds {
+                if let Some(kinds) = &when_conn {
+                    for k in kinds {
                         suffix.push_str(["-normal", "-logical", "-physical"][usize::from(*k)]);
                     }
                 }
-                if when_tx {
-                    suffix.push_str(if tx.contains(&true) {
-                        "-block"
-                    } else {
-                        "-idle"
-                    });
+                if let Some(in_block) = when_tx {
+                    suffix.push_str(if in_block { "-block" } else { "-idle" });
                 }
                 let id = format!("{:03}-{}{suffix}", exchanges.len() + 1, slug(&key.0));
                 exchanges.push(Exchange {
                     id,
                     rule: MatchRule::Normalized(query),
                     when: When {
-                        user: when_user.then(|| users.into_iter().collect()),
-                        database: when_db.then(|| dbs.into_iter().collect()),
-                        connection: when_conn.then(|| {
+                        settings: when_role.map(role_condition).unwrap_or_default(),
+                        database: when_db.map(|dbs| dbs.into_iter().collect()),
+                        connection: when_conn.map(|kinds| {
                             kinds
                                 .iter()
                                 .map(|k| match k {
@@ -1366,10 +1485,12 @@ impl Derived {
                                 })
                                 .collect()
                         }),
-                        transaction: when_tx.then(|| {
-                            tx.into_iter()
-                                .map(|b| if b { TxStatus::InBlock } else { TxStatus::Idle })
-                                .collect()
+                        transaction: when_tx.map(|in_block| {
+                            vec![if in_block {
+                                TxStatus::InBlock
+                            } else {
+                                TxStatus::Idle
+                            }]
                         }),
                         params: key.1.clone(),
                         ..When::default()
@@ -1589,8 +1710,12 @@ pub struct Family {
     pub pattern: String,
     /// The captured statement whose answer the family gets.
     pub like: String,
-    /// The role that asked it (and the only one the family answers).
+    /// The role that asked it. The family answers the roles of its kind: superusers, or the
+    /// others.
     pub user: String,
+    /// The answer names the role itself (`DROP USER postgres` by `postgres`): only `user`.
+    #[serde(default)]
+    pub self_only: bool,
     /// Texts of that answer that repeat the statement: literal → `{match.N}`.
     #[serde(default)]
     pub names: BTreeMap<String, String>,
@@ -1638,13 +1763,21 @@ impl Derived {
                 *cell = Some(ValueSpec::Form(ValueForm::Template(template)));
             }
         }
+        let when = if f.self_only {
+            When {
+                user: Some(vec![f.user.clone()]),
+                ..When::default()
+            }
+        } else {
+            When {
+                settings: role_condition(self.superusers.contains(&f.user)),
+                ..When::default()
+            }
+        };
         Ok(Exchange {
             id: format!("family-{}", f.id),
             rule: MatchRule::Pattern(f.pattern.clone()),
-            when: When {
-                user: Some(vec![f.user.clone()]),
-                ..When::default()
-            },
+            when,
             param_types: None,
             results: vec![result],
         })

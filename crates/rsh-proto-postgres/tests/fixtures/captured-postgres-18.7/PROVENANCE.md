@@ -161,6 +161,67 @@ lab_probe derive --scenarios $F/scenarios.yaml --in $F/reference-transcripts.jso
 It builds the `server_files` section of `exchanges.yaml` from the superuser's file calls, and
 drops the exchanges that section answers the same way.
 
+### 2026-12-24, later: both roles, session details
+
+Same image on an x86_64 Linux host. Every capture ran on a fresh install; `lab_probe run` (2
+repetitions on two installs, none unstable) and `lab_probe fixture` wrote the transcripts. Raw
+captures were not committed.
+
+| UTC | Captured |
+|---|---|
+| 13:19 to 13:21 | `other-role-scenarios.yaml` |
+| 13:25 to 13:51 | `session-scenarios.yaml`, a fresh install for each re-capture of a scenario |
+| 13:43 | `file-limits-scenarios.yaml` |
+
+**Both roles** (`other-role-scenarios.yaml` / `other-role-transcripts.json`, 609 scenarios).
+Before, an answer recorded from one role was also given to the other: an ordinary role
+succeeded in actions of a superuser. Every statement of the other files is here as the role
+(`postgres` or `reporting`), in the database and in the block state that had not sent it: 567
+as `reporting`, 35 as `postgres`, 7 chains for statements that need what an earlier one of
+their session did. Each has its own connection; in a block it is `BEGIN`, the statement,
+`ROLLBACK`. Masked: the object identifiers of temporary tables and of `lo_creat`, which differ
+per install. The statements that change a password ran on an install of their own. The
+answers name the lab network address of the server (`inet_server_addr`), as
+`reference-transcripts.json` does.
+
+**Session details** (`session-*`, `file-limits-*`): the answers behind the changes to `SHOW`,
+`RESET`, `FETCH`, `MOVE`, lists, `AND CHAIN`, `RESET` of the transaction settings, positioned
+statements, `E'…'` escapes, the file functions' length limit, long and special setting values,
+statements that stop after their first words, and the startup `options`. Two sweeps, their
+commands run with a small client as `postgres` on `northwind`, filled lists of `persona.yaml`:
+
+- `list_settings`: `SET <name> TO 'a','b'` for every name of `pg_settings`; the list is those
+  not answered `SET <name> takes only one argument`.
+- `cursors.forward_only_views`: for each of the 145 views of `pg_catalog` and
+  `information_schema`, `BEGIN; DECLARE c CURSOR FOR SELECT * FROM <view>; FETCH 1 FROM c;
+  FETCH BACKWARD 1 FROM c; ROLLBACK`; the list is the 116 answered `55000`.
+
+`AND CHAIN` out of a failed block was found to start a block with the default
+characteristics (`session-chain-failed`), also for `SERIALIZABLE`, `READ ONLY` and
+`DEFERRABLE` given to `BEGIN` or set with `SET TRANSACTION`.
+
+`derive` for this directory, with all sessions that add exchanges or file facts. The
+`session-*` files are only replayed: their answers depend on the steps before them.
+`other-role` comes last, so that an answer recorded before stays the first.
+
+```sh
+lab_probe derive --scenarios $F/scenarios.yaml --in $F/reference-transcripts.json \
+    --scenarios $F/replication-scenarios.yaml --in $F/replication-transcripts.json \
+    --scenarios $F/families-scenarios.yaml --in $F/families-transcripts.json \
+    --scenarios $F/server-files-scenarios.yaml --in $F/server-files-transcripts.json \
+    --scenarios $F/gaps-scenarios.yaml --in $F/gaps-transcripts.json \
+    --scenarios $F/file-limits-scenarios.yaml --in $F/file-limits-transcripts.json \
+    --scenarios $F/other-role-scenarios.yaml --in $F/other-role-transcripts.json \
+    --families $F/generalise.yaml --contexts $F/pg_settings.txt \
+    --types $F/pg_settings_types.txt --values $F/setting_values.yaml \
+    --persona $F/persona.yaml --exchanges $F/exchanges.yaml
+```
+
+Where the two roles were answered differently, `derive` conditions the exchange on the current
+role's `is_superuser`, and further on database, block state or connection while one condition
+would still cover a context that was answered otherwise. The families are conditioned the same
+way, except those marked `self_only` in `generalise.yaml` (statements about the role itself).
+
 ## Commands
 
 From the repository root, the reference up (`lab/up.sh postgres-18.7`):
@@ -181,7 +242,7 @@ lab/out/bin/rsh-lab analyze <capture 1> <capture 2> \
 F=crates/rsh-proto-postgres/tests/fixtures/captured-postgres-18.7
 lab_probe run --target 127.0.0.1:18160 --scenarios $F/scenarios.yaml --out ref.json --reps 3 [--only ID ...]
 lab_probe fixture --scenarios $F/scenarios.yaml --in ref.json --out ref-fixture.json  # normalise; reports unstable repetitions
-lab_probe derive …   # see "2026-12-24" above for the full argument list
+lab_probe derive …   # see "both roles, session details" above for the full argument list
 
 # pg_settings.txt (name|context|vartype|setting|unit)
 docker exec -u postgres rshlab-postgres-18-7-db-1 psql -At -F'|' \
@@ -209,6 +270,7 @@ the reference itself varies between connections:
 
 - the SCRAM server nonce, salt and server signature (replaced by `*`, same length);
 - the process id and secret key of `BackendKeyData` (zero bytes, same length);
+- the masks each scenario names in its file (`[masked]`, with the `observed` text);
 - the table OID of `cmd_exec` in `postgres-attack` (a new table per run): `[masked]`. Its value
   from install 2, repetition 1 (16404, the mask's `observed`) is what `derive` puts in the
   exchange.
@@ -225,8 +287,8 @@ Timings are recorded but not compared here; the corpus gate compares them.
   `show_error` for the 24 settings that the `SHOW ALL` of `reporting` leaves out, confirmed by
   `reporting-show`.
 - `exchanges.yaml`: each exchange is a statement of a scenario with the answer recorded for it,
-  with `when.user` where the two roles were answered differently, or where only one role sent
-  it and the other was answered by the settings.
+  with `when.settings.is_superuser` where superusers and other roles were answered differently
+  (see "Both roles").
 
 ## Timing
 
@@ -287,7 +349,10 @@ bytes after it and a `Sync` with a body (`invalid_message_format`), an `Execute`
 - Cursors: `WITH HOLD` across `ROLLBACK` of the declaring block and `FETCH` on a cursor whose
   query failed were not probed. `cursors.current_of.indexed` holds for a table never analysed.
   The rule for going back without `SCROLL` generalises the queries of `cur-scrollability` to
-  others by their words.
+  others by their words; `forward_only_views` was read with `SELECT *` alone, and a query with
+  an `ORDER BY` over one of them is taken to sort, so to go back.
+- A superuser role other than `postgres` and an ordinary role other than `reporting` are
+  answered as these two were.
 - `ignored_above` of the TCP keepalive parameters is the Linux limit the capture showed, and
   `zero_default` shows the capture host's defaults.
 - `SHOW` of a superuser-only setting through the extended protocol, and settings that

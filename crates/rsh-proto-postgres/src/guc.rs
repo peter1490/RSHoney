@@ -64,7 +64,7 @@ pub struct ValueCheck {
     /// `values` are compared as written.
     #[serde(default, skip_serializing_if = "is_false")]
     pub exact: bool,
-    /// Keywords: error key of a text that is no list.
+    /// Keywords, and lists of identifiers: error key of a text that is no list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_error: Option<String>,
     /// Error key of the empty string.
@@ -85,6 +85,10 @@ pub struct ValueCheck {
     /// The value is checked and not kept: `SHOW` keeps printing the persona's.
     #[serde(default, skip_serializing_if = "is_false")]
     pub write_only: bool,
+    /// Encodings: names (letters and digits only, lower case) refused with an error of their
+    /// own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub refused: BTreeMap<String, String>,
     /// Error key of `RESET` and `SET … TO DEFAULT`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_error: Option<String>,
@@ -197,26 +201,49 @@ fn units_of(memory: bool) -> &'static [&'static str] {
     if memory { &MEMORY_UNITS } else { &TIME_UNITS }
 }
 
-fn is_c_space(c: char) -> bool {
+pub(crate) fn is_c_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
 }
 
-/// The number at the start of `s` as C's `strtod` (decimal) reads it, and the rest.
+/// The number at the start of `s` as C's `strtod` reads it, and the rest: decimal, `0x`
+/// hexadecimal with an optional binary exponent, `inf`, `infinity` and `nan`. `None`: no
+/// number, or one out of range.
 fn float_prefix(s: &str) -> Option<(f64, &str)> {
     let b = s.as_bytes();
     let at = |i: usize| b.get(i).copied().unwrap_or(0);
     let mut i = 0;
+    let sign = if at(i) == b'-' { -1.0 } else { 1.0 };
     if matches!(at(i), b'+' | b'-') {
         i += 1;
     }
+    for (word, value) in [
+        ("infinity", f64::INFINITY),
+        ("inf", f64::INFINITY),
+        ("nan", f64::NAN),
+    ] {
+        let end = i + word.len();
+        if s.get(i..end).is_some_and(|w| w.eq_ignore_ascii_case(word)) {
+            return Some((sign * value, s.get(end..)?));
+        }
+    }
+    let hex = |i: usize| char::from(at(i)).to_digit(16);
+    if at(i) == b'0'
+        && matches!(at(i + 1), b'x' | b'X')
+        && (hex(i + 2).is_some() || (at(i + 2) == b'.' && hex(i + 3).is_some()))
+    {
+        return hex_float(s, i + 2, sign);
+    }
     let mut digits = 0;
+    let mut nonzero = false;
     while at(i).is_ascii_digit() {
+        nonzero |= at(i) != b'0';
         i += 1;
         digits += 1;
     }
     if at(i) == b'.' {
         i += 1;
         while at(i).is_ascii_digit() {
+            nonzero |= at(i) != b'0';
             i += 1;
             digits += 1;
         }
@@ -237,7 +264,59 @@ fn float_prefix(s: &str) -> Option<(f64, &str)> {
         }
     }
     let n = s.get(..i)?.parse::<f64>().ok()?;
+    // Overflow and underflow are errors (`ERANGE`).
+    if n.is_infinite() || (n == 0.0 && nonzero) {
+        return None;
+    }
     Some((n, s.get(i..)?))
+}
+
+/// The hexadecimal number whose digits start at `s[from..]`.
+fn hex_float(s: &str, from: usize, sign: f64) -> Option<(f64, &str)> {
+    let b = s.as_bytes();
+    let at = |i: usize| b.get(i).copied().unwrap_or(0);
+    let hex = |i: usize| char::from(at(i)).to_digit(16);
+    let mut i = from;
+    let mut value = 0.0f64;
+    let mut nonzero = false;
+    while let Some(d) = hex(i) {
+        value = value * 16.0 + f64::from(d);
+        nonzero |= d != 0;
+        i += 1;
+    }
+    if at(i) == b'.' {
+        i += 1;
+        let mut place = 1.0f64 / 16.0;
+        while let Some(d) = hex(i) {
+            value += f64::from(d) * place;
+            nonzero |= d != 0;
+            place /= 16.0;
+            i += 1;
+        }
+    }
+    if matches!(at(i), b'p' | b'P') {
+        let mut j = i + 1;
+        let negative = at(j) == b'-';
+        if matches!(at(j), b'+' | b'-') {
+            j += 1;
+        }
+        if at(j).is_ascii_digit() {
+            let mut exponent = 0i32;
+            while at(j).is_ascii_digit() {
+                exponent = exponent
+                    .saturating_mul(10)
+                    .saturating_add(i32::from(at(j) - b'0'))
+                    .min(100_000);
+                j += 1;
+            }
+            value *= 2.0f64.powi(if negative { -exponent } else { exponent });
+            i = j;
+        }
+    }
+    if !value.is_finite() || (value == 0.0 && nonzero) {
+        return None;
+    }
+    Some((sign * value, s.get(i..)?))
 }
 
 /// The number at the start of `s` as `parse_int` reads it: C integer syntax (decimal,
@@ -274,7 +353,7 @@ pub(crate) fn format_g(v: f64) -> String {
         return "0".into();
     }
     if !v.is_finite() {
-        return if v > 0.0 { "inf" } else { "-inf" }.into();
+        return if v > 0.0 { "Infinity" } else { "-Infinity" }.into();
     }
     let e = format!("{v:.5e}");
     let Some((mantissa, exponent)) = e.split_once('e') else {
@@ -440,6 +519,9 @@ impl ValueCheck {
                     .filter(char::is_ascii_alphanumeric)
                     .map(|c| c.to_ascii_lowercase())
                     .collect();
+                if let Some(key) = self.refused.get(&clean) {
+                    return Err(Rejected::new(key));
+                }
                 self.aliases
                     .get(&clean)
                     .cloned()
@@ -478,6 +560,11 @@ impl ValueCheck {
                     && !value.chars().all(|c| allowed.contains(c))
                 {
                     return Err(self.rejected("setting_value_check"));
+                }
+                if let Some(key) = &self.list_error
+                    && list_names(value).is_none()
+                {
+                    return Err(Rejected::new(key));
                 }
                 if !self.items.is_empty() {
                     for name in list_names(value).unwrap_or_else(|| vec![value.to_owned()]) {
@@ -926,6 +1013,14 @@ mod properties {
     }
 
     proptest! {
+        /// What `strtod` leaves is always the end of what it was given.
+        #[test]
+        fn numbers_leave_a_suffix(s in "[-+ .0-9a-fxXpPinty]{0,40}") {
+            if let Some((_, rest)) = float_prefix(&s) {
+                prop_assert!(s.ends_with(rest) && rest.len() < s.len());
+            }
+        }
+
         #[test]
         fn no_value_panics_a_check(check in any_check(), value in value()) {
             let _ = check.canonical(&value);

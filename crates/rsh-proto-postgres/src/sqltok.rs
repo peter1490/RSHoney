@@ -304,11 +304,7 @@ impl Lexer<'_, '_> {
                     if self.pos == start {
                         self.pos += 1;
                     }
-                    if self.dialect.split_trailing_sign {
-                        self.pos = self.without_trailing_sign(start, self.pos);
-                    }
-                    let v = self.lossy(start..self.pos);
-                    self.push(TokenKind::Operator, start, v)
+                    self.operator_run(start)
                 }
                 _ => {
                     self.pos += 1;
@@ -322,8 +318,32 @@ impl Lexer<'_, '_> {
         }
     }
 
-    /// Where the operator of `start..end` ends: trailing `+` and `-` are left for the next
-    /// token unless an earlier character can only belong to an operator.
+    /// Pushes the operators of the run of operator characters `start..self.pos`. Where
+    /// trailing signs are split off ([`Dialect::split_trailing_sign`]), the signs behind the
+    /// first operator are one token each. They are all pushed here, so that a run is read once
+    /// however long it is. Returns false when the token limit was hit.
+    fn operator_run(&mut self, start: usize) -> bool {
+        let end = self.pos;
+        if self.dialect.split_trailing_sign {
+            self.pos = self.without_trailing_sign(start, end);
+        }
+        let first_end = self.pos;
+        let v = self.lossy(start..first_end);
+        if !self.push(TokenKind::Operator, start, v) {
+            return false;
+        }
+        for at in first_end..end {
+            self.pos = at + 1;
+            let v = self.lossy(at..self.pos);
+            if !self.push(TokenKind::Operator, at, v) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Where the first operator of `start..end` ends: trailing `+` and `-` are left for the next
+    /// tokens unless an earlier character can only belong to an operator.
     fn without_trailing_sign(&self, start: usize, end: usize) -> usize {
         let sign = |i: usize| matches!(self.at(i), Some(b'+' | b'-'));
         if end <= start + 1 || !sign(end - 1) {
@@ -438,6 +458,18 @@ impl Lexer<'_, '_> {
         while self.pos < end {
             let Some(c) = self.at(self.pos) else { break };
             if backslash && c == b'\\' {
+                if self.dialect.e_strings {
+                    let rest = self.input.get(self.pos + 1..end).unwrap_or_default();
+                    match e_escape(rest, &mut content) {
+                        Ok(taken) => self.pos += 1 + taken,
+                        // The server refuses it ([`crate::scan`]); the text is kept.
+                        Err(_) => {
+                            content.push(c);
+                            self.pos += 1;
+                        }
+                    }
+                    continue;
+                }
                 if let Some(n) = self.at(self.pos + 1).filter(|_| self.pos + 1 < end) {
                     content.push(unescape_byte(n));
                     self.pos += 2;
@@ -649,6 +681,93 @@ impl Lexer<'_, '_> {
         }
         true
     }
+}
+
+/// Why an escape of a PostgreSQL `E''` string is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EscapeFault {
+    /// `\u` or `\U` without its four or eight hex digits, or past the last code point.
+    Unicode,
+    /// A surrogate without its other half: the offset of where it is missed, in the bytes
+    /// after the backslash.
+    Surrogate(usize),
+}
+
+/// Reads one backslash escape of a PostgreSQL `E''` string. `rest` is what follows the
+/// backslash. Appends the bytes it stands for and returns how many bytes of `rest` it took:
+/// `\b \f \n \r \t`, up to three octal digits, `\x` with up to two hex digits, `\uXXXX`,
+/// `\UXXXXXXXX` (surrogate pairs joined), any other character for itself.
+pub(crate) fn e_escape(rest: &[u8], out: &mut Vec<u8>) -> Result<usize, EscapeFault> {
+    // The number of up to `max` digits at `rest[from..]`, and how many there are.
+    let digits = |from: usize, max: usize, radix: u32| {
+        let mut value = 0u32;
+        let mut count = 0;
+        for &b in rest.iter().skip(from).take(max) {
+            let Some(d) = char::from(b).to_digit(radix) else {
+                break;
+            };
+            value = value.wrapping_mul(radix).wrapping_add(d);
+            count += 1;
+        }
+        (value, count)
+    };
+    // A `uXXXX` or `UXXXXXXXX` at `rest[from..]`: (code point, bytes taken).
+    let code_point = |from: usize| {
+        let width = match rest.get(from) {
+            Some(b'u') => 4,
+            Some(b'U') => 8,
+            _ => return None,
+        };
+        let (value, count) = digits(from + 1, width, 16);
+        (count == width).then_some((value, 1 + width))
+    };
+    let Some(&first) = rest.first() else {
+        return Ok(0);
+    };
+    let byte = match first {
+        b'b' => 0x08,
+        b'f' => 0x0c,
+        b'n' => b'\n',
+        b'r' => b'\r',
+        b't' => b'\t',
+        b'0'..=b'7' => {
+            let (value, count) = digits(0, 3, 8);
+            out.push(value.to_le_bytes()[0]);
+            return Ok(count);
+        }
+        b'x' => {
+            let (value, count) = digits(1, 2, 16);
+            if count == 0 {
+                out.push(first);
+            } else {
+                out.push(value.to_le_bytes()[0]);
+            }
+            return Ok(1 + count);
+        }
+        b'u' | b'U' => {
+            let (mut value, mut taken) = code_point(0).ok_or(EscapeFault::Unicode)?;
+            if (0xd800..0xdc00).contains(&value) {
+                let low = rest
+                    .get(taken)
+                    .filter(|b| **b == b'\\')
+                    .and_then(|_| code_point(taken + 1))
+                    .filter(|(low, _)| (0xdc00..0xe000).contains(low));
+                let Some((low, more)) = low else {
+                    return Err(EscapeFault::Surrogate(taken));
+                };
+                value = 0x1_0000 + ((value - 0xd800) << 10) + (low - 0xdc00);
+                taken += 1 + more;
+            } else if (0xdc00..0xe000).contains(&value) {
+                return Err(EscapeFault::Surrogate(0));
+            }
+            let c = char::from_u32(value).ok_or(EscapeFault::Unicode)?;
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            return Ok(taken);
+        }
+        other => other,
+    };
+    out.push(byte);
+    Ok(1)
 }
 
 pub(crate) fn unescape_byte(n: u8) -> u8 {
@@ -1005,6 +1124,97 @@ mod tests {
         let t = tokenize(b"a b c d e", &Dialect::POSTGRES, 3);
         assert!(t.truncated);
         assert_eq!(t.tokens.len(), 3);
+    }
+
+    /// The split of `scan.l`, one operator at a time over the whole rest of the run. Quadratic:
+    /// only for comparing small inputs.
+    fn operators_one_at_a_time(mut run: &[u8]) -> Vec<String> {
+        let sign = |c: &u8| matches!(c, b'+' | b'-');
+        let special = |c: &u8| b"~!@#^&|`?%".contains(c);
+        let mut out = Vec::new();
+        while !run.is_empty() {
+            let mut n = run.len();
+            if n > 1 && sign(&run[n - 1]) && !run[..n - 1].iter().any(special) {
+                n -= 1;
+                while n > 1 && sign(&run[n - 1]) {
+                    n -= 1;
+                }
+            }
+            out.push(String::from_utf8_lossy(&run[..n]).into_owned());
+            run = &run[n..];
+        }
+        out
+    }
+
+    /// Runs of operator characters are read in one pass: a quadratic reading takes minutes on
+    /// these, a linear one well under a second.
+    #[test]
+    fn escape_strings_are_decoded() {
+        let value = |sql: &str| {
+            tokenize(sql.as_bytes(), &Dialect::POSTGRES, 100).tokens[0]
+                .value
+                .clone()
+        };
+        assert_eq!(value(r"E'p\x61s\163w\u0064\U00000021'"), "passwd!");
+        assert_eq!(value(r"E'\b\f\n\r\t\\\'\q\x|'"), "\x08\x0c\n\r\t\\'qx|");
+        assert_eq!(value(r"E'\303\251\uD83D\uDE00'"), "\u{e9}\u{1f600}");
+        // Refused escapes keep their text, and an ordinary string has none.
+        assert_eq!(value(r"E'\u00'"), r"\u00");
+        assert_eq!(value(r"'\x61'"), r"\x61");
+        let mut out = Vec::new();
+        assert_eq!(
+            e_escape(b"uD800'", &mut out),
+            Err(EscapeFault::Surrogate(5))
+        );
+        assert_eq!(e_escape(b"U00110000", &mut out), Err(EscapeFault::Unicode));
+    }
+
+    #[test]
+    fn long_operator_runs_are_read_once() {
+        for unit in ["+-", "+", "-+", "*+-", "=-+", "<+", "~-+", "@"] {
+            let text = unit.repeat(32 * 1024 / unit.len());
+            let start = std::time::Instant::now();
+            let t = tokenize(text.as_bytes(), &Dialect::POSTGRES, 1 << 16);
+            assert!(!t.truncated);
+            assert_eq!(
+                t.tokens.iter().map(|t| t.value.len()).sum::<usize>(),
+                text.len(),
+                "{unit}"
+            );
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "{unit}: {:?}",
+                start.elapsed()
+            );
+        }
+        // The token limit holds inside a run of signs.
+        let t = tokenize(&b"+".repeat(100), &Dialect::POSTGRES, 7);
+        assert!(t.truncated);
+        assert_eq!(t.tokens.len(), 7);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn no_escape_reads_past_its_input(rest in "[\\\\0-9a-fA-FuUxq' é]{0,24}") {
+            let mut out = Vec::new();
+            if let Ok(n) = e_escape(rest.as_bytes(), &mut out) {
+                proptest::prop_assert!(n <= rest.len());
+                proptest::prop_assert!(out.len() <= 4);
+            }
+        }
+
+        /// The operators of a run are those `scan.l` finds one at a time.
+        #[test]
+        fn operator_runs_split_as_one_at_a_time(run in "[-+*<>=~!@#%^&|`?]{1,24}") {
+            // A comment start ends the run: none in these.
+            proptest::prop_assume!(!run.contains("--"));
+            let found: Vec<String> = tokenize(run.as_bytes(), &Dialect::POSTGRES, 100)
+                .tokens
+                .into_iter()
+                .map(|t| t.value)
+                .collect();
+            proptest::prop_assert_eq!(found, operators_one_at_a_time(run.as_bytes()));
+        }
     }
 
     #[test]

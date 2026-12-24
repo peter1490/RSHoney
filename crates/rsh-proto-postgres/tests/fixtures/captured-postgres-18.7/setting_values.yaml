@@ -3,7 +3,8 @@
 # time zones (pg_timezone_names), text search configurations, access methods,
 # tablespaces. JSON (also valid YAML); `derive --values` overlays it on pg_settings_types.txt.
 # Limits, list elements, keywords and truncation were probed on 2026-12-24 (guc-checks,
-# guc-seed-and-zones, guc-value-limits).
+# guc-seed-and-zones, guc-value-limits). `reset_error` of the three transaction settings:
+# session-tx-reset.
 {
  "TimeZone": {
   "kind": "timezone",
@@ -629,6 +630,11 @@
   "error": "setting_invalid_character"
  },
  "client_encoding": {
+  "max_bytes": 63,
+  "truncated_notice": "identifier_truncated",
+  "refused": {
+   "muleinternal": "setting_encoding_unsupported"
+  },
   "kind": "encoding",
   "aliases": {
    "abc": "WIN1258",
@@ -758,6 +764,8 @@
   }
  },
  "default_table_access_method": {
+  "max_bytes": 63,
+  "truncated_notice": "identifier_truncated",
   "kind": "names",
   "values": [
    "heap"
@@ -766,6 +774,8 @@
   "empty_error": "setting_empty_name"
  },
  "default_tablespace": {
+  "max_bytes": 63,
+  "truncated_notice": "identifier_truncated",
   "kind": "names",
   "values": [
    "pg_default",
@@ -882,7 +892,8 @@
   "list_error": "setting_list_syntax"
  },
  "search_path": {
-  "kind": "list"
+  "kind": "list",
+  "list_error": "setting_list_syntax"
  },
  "session_preload_libraries": {
   "kind": "list"
@@ -916,6 +927,7 @@
  },
  "temp_tablespaces": {
   "kind": "list",
+  "list_error": "setting_list_syntax",
   "items": [
    "pg_default",
    "pg_global"
@@ -931,6 +943,15 @@
   ],
   "exact": true,
   "empty_error": "setting_abbreviations_empty"
+ },
+ "transaction_deferrable": {
+  "reset_error": "setting_cannot_reset"
+ },
+ "transaction_isolation": {
+  "reset_error": "setting_cannot_reset"
+ },
+ "transaction_read_only": {
+  "reset_error": "setting_cannot_reset"
  },
  "vacuum_buffer_usage_limit": {
   "nonzero_min": "128",

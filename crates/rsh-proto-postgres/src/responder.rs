@@ -1541,7 +1541,6 @@ impl RecordedResponder {
         }
     }
 
-    /// Generic session statements: transaction verbs, SET, RESET, SHOW.
     /// A superuser's call of a file function, as far as `server_files` decides it.
     fn server_file(&self, req: &QueryRequest<'_>) -> Option<StatementResult> {
         let files = self.descriptor.server_files.as_ref()?;
@@ -1609,6 +1608,70 @@ impl RecordedResponder {
         Some(r)
     }
 
+    /// What stands behind `SHOW` or `RESET`: `ALL`, a setting's name or one of the spellings
+    /// of several words, and nothing else.
+    fn setting_operand(&self, toks: &[Token]) -> Result<String, txmodes::ModeError> {
+        let end = match toks.last() {
+            Some(t) if t.is_punct(";") => toks.len() - 1,
+            _ => toks.len(),
+        };
+        let toks_in = toks.get(..end).unwrap_or(toks);
+        let words = |w: &[&str]| {
+            toks_in.len() > w.len()
+                && w.iter()
+                    .zip(toks_in.iter().skip(1))
+                    .all(|(w, t)| t.is_word(w))
+        };
+        let at = |i: usize| {
+            if i < end {
+                txmodes::ModeError::At(i)
+            } else {
+                txmodes::ModeError::End
+            }
+        };
+        let (name, next) = if words(&["all"]) {
+            ("all".to_owned(), 2)
+        } else if words(&["time", "zone"]) {
+            ("timezone".to_owned(), 3)
+        } else if words(&["transaction", "isolation", "level"]) {
+            ("transaction_isolation".to_owned(), 4)
+        } else if words(&["session", "authorization"]) {
+            ("session_authorization".to_owned(), 3)
+        } else {
+            // A name, qualified with dots or not.
+            let mut name = String::new();
+            let mut i = 1;
+            loop {
+                let reserved = &self.descriptor.session.reserved_words;
+                match toks_in.get(i) {
+                    Some(t)
+                        if t.kind == TokenKind::QuotedIdent
+                            || (t.kind == TokenKind::Word
+                                && !(i == 1
+                                    && reserved
+                                        .iter()
+                                        .any(|w| t.value.eq_ignore_ascii_case(w)))) =>
+                    {
+                        name.push_str(&t.value);
+                    }
+                    _ => return Err(at(i)),
+                }
+                i += 1;
+                if !toks_in.get(i).is_some_and(|t| t.is_punct(".")) {
+                    break;
+                }
+                name.push('.');
+                i += 1;
+            }
+            (name, i)
+        };
+        if next < end {
+            return Err(at(next));
+        }
+        Ok(name)
+    }
+
+    /// Generic session statements: transaction verbs, SET, RESET, SHOW.
     fn session_statement(&self, req: &QueryRequest<'_>) -> Option<StatementResult> {
         let toks = &req.statement.tokens;
         let rules = &self.descriptor.session;
@@ -1727,10 +1790,19 @@ impl RecordedResponder {
             }
             return Some(r);
         }
+        let first = toks.first()?;
+        // The parser refuses what stands behind `SHOW` or `RESET` in a failed block too.
+        let operand = if first.is_word("show") || first.is_word("reset") {
+            match self.setting_operand(toks) {
+                Ok(name) => Some(name),
+                Err(at) => return Some(syntax_error(req, at)),
+            }
+        } else {
+            None
+        };
         if state == TxStatus::Failed {
             return None;
         }
-        let first = toks.first()?;
         if first.is_word("set") {
             if let Some(r) = self.set_modes(req) {
                 return Some(r);
@@ -1810,6 +1882,10 @@ impl RecordedResponder {
                 };
                 return Some(syntax_error(req, at));
             }
+            // `TIME ZONE`, `NAMES` and `SCHEMA` take one value.
+            if !listed && let Some(k) = (0..rest.len()).find(|&k| comma(Some(k))) {
+                return Some(syntax_error(req, txmodes::ModeError::At(value_from + k)));
+            }
             let default = rest.len() == 1 && rest.first().is_some_and(|t| t.is_word("default"));
             let reserved = &rules.reserved_words;
             if listed
@@ -1839,31 +1915,21 @@ impl RecordedResponder {
             return Some(r);
         }
         if first.is_word("reset") {
+            let name = operand?;
             let mut r = simple_result("session:reset");
-            if toks.get(1).is_some_and(|t| t.is_word("all")) && toks.len() == 2 {
+            if name.eq_ignore_ascii_case("all") {
                 r.effects.push(Effect::ResetAll);
             } else {
-                let name: String = toks.get(1..)?.iter().map(|t| t.value.as_str()).collect();
-                if name.is_empty() {
-                    return None;
-                }
                 r.effects.push(Effect::Set { name, value: None });
             }
             r.completion = Completion::Tag(rules.reset_tag.clone());
             return Some(r);
         }
-        if first.is_word("show") && toks.len() >= 2 {
-            let name: String = toks.get(1..)?.iter().map(|t| t.value.as_str()).collect();
-            if name == "all" {
+        if first.is_word("show") {
+            let name = operand?;
+            if name.eq_ignore_ascii_case("all") {
                 return None;
             }
-            let name = if name == "timezone"
-                || (toks.len() == 3 && toks.get(1).is_some_and(|t| t.is_word("time")))
-            {
-                "timezone".to_owned()
-            } else {
-                name
-            };
             let mut r = simple_result("session:show");
             match req.session.settings.get(&name.to_ascii_lowercase()) {
                 Some((canonical, value)) => {

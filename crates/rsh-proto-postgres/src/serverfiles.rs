@@ -42,6 +42,10 @@ pub struct ServerFiles {
     /// Error fields (code letter, text) by case; `{path}` stands for the path.
     #[serde(default)]
     pub errors: BTreeMap<FileError, Vec<(String, String)>>,
+    /// The longest length a file function reads; above it `LengthTooLarge` is the answer.
+    /// `None`: no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_length: Option<i64>,
     /// The object identifier `lo_import` gives when the client names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lo_import_oid: Option<u32>,
@@ -65,6 +69,7 @@ impl Default for ServerFiles {
             columns: BTreeMap::new(),
             errors: BTreeMap::new(),
             lo_import_oid: None,
+            max_length: None,
             tag_prefix: String::new(),
         }
     }
@@ -156,6 +161,8 @@ pub enum FileError {
     ImportDirectory,
     /// A negative length.
     NegativeLength,
+    /// A length above `max_length`.
+    LengthTooLarge,
 }
 
 /// One argument of a call.
@@ -409,6 +416,11 @@ impl ServerFiles {
                 };
                 if range.is_some_and(|(_, n)| n < 0) {
                     return self.error(FileError::NegativeLength, &shown);
+                }
+                if let (Some(max), Some((_, n))) = (self.max_length, range)
+                    && n > max
+                {
+                    return self.error(FileError::LengthTooLarge, &shown);
                 }
                 match node {
                     Node::File(content) => {

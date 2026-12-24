@@ -1,0 +1,17 @@
+# The longest length the file functions read, seen on another file than the replayed
+# statements use: `derive` learns the refusal and the boundary from it.
+# PROVENANCE.md, "Session details".
+format: rsh-pg-scenarios/1
+scenarios:
+
+  - id: file-limits
+    description: "the longest length pg_read_file takes"
+    tags: [session]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SELECT pg_read_file('/etc/group',0,2147483648)"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT pg_read_file('/etc/group',0,1073741820)"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT pg_read_file('/etc/group',0,1073741819)"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }

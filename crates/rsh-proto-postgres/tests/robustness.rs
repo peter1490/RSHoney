@@ -475,6 +475,13 @@ fn feature_statement() -> impl Strategy<Value = (String, bool)> {
         "SELECT pg_read_file(",
         "SELECT pg_ls_dir(",
         "COPY ",
+        "SHOW ",
+        "RESET ",
+        "SET search_path TO ",
+        "SET seq_page_cost = ",
+        "SELECT E'",
+        "SELECT * FROM pg_cursors WHERE name = ",
+        "DECLARE c CURSOR FOR SELECT * FROM ",
         "",
     ]);
     (

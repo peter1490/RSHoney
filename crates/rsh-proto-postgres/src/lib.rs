@@ -100,6 +100,14 @@ pub struct ParserRefusal {
     pub always: bool,
 }
 
+/// Whether the query is a plain read of `pg_cursors`, which the engine answers from the
+/// session's own cursors when the persona describes the view (`cursors.view`).
+pub fn is_cursor_view(query: &str) -> bool {
+    let dialect = sqltok::Dialect::POSTGRES;
+    let toks = sqltok::tokenize(query.as_bytes(), &dialect, 10_000);
+    cursor::view_query(&toks.tokens).is_some()
+}
+
 /// Where the engine answers this query with a parse error of its own: a lexical error or
 /// unbalanced parentheses (reported without asking a responder), or a single statement that
 /// stops short or holds a token that cannot be there (reported when nothing answers it).

@@ -1,0 +1,548 @@
+# Leftover tokens after SHOW, RESET, FETCH and MOVE, lists for settings that take one value,
+# the characteristics AND CHAIN keeps, RESET of the transaction settings, positioned
+# statements naming what does not exist or a held cursor, escapes in E strings, the length
+# limit of the file functions, cursors over a catalog view, long values, a refused encoding
+# and number forms of settings, statements that stop after their first words, and the
+# splitting of the startup `options`. PROVENANCE.md, "Session details".
+format: rsh-pg-scenarios/1
+scenarios:
+
+  - id: session-show-tail
+    description: "tokens left after the name of SHOW and RESET"
+    tags: [session]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SHOW work_mem x"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW ALL x"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW a.b x"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW search_path, x"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW work_mem."
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "RESET work_mem x"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "RESET ALL x"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "RESET a.b x"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW TIME ZONE x"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW TRANSACTION ISOLATION LEVEL x"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW SESSION AUTHORIZATION x"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "RESET TIME ZONE x"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "RESET SESSION AUTHORIZATION x"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "RESET TRANSACTION ISOLATION LEVEL x"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW \"work_mem\""
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW work_mem"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "RESET"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW 1"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "RESET 'work_mem'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+
+  - id: session-fetch-tail
+    description: "FETCH, MOVE and CLOSE without a name or with words left over"
+    tags: [session]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "FETCH FROM"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "FETCH 1 FROM"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "MOVE FROM"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "MOVE 1 IN"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "FETCH IN"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "FETCH"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "MOVE"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "CLOSE"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "CLOSE c x"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "FETCH 1 FROM c x"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "FETCH c x"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "DECLARE c CURSOR FOR SELECT * FROM shipments"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "FETCH 1 FROM c x"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "FETCH FORWARD FROM"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "FETCH ALL"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "FETCH NEXT FROM"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+
+  - id: session-set-list
+    description: "more than one value for a setting"
+    tags: [session]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SET a.b TO b,c"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW a.b"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET a.b = 'x', 'y'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET work_mem TO 1,2"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET application_name = a, b"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET statement_timeout = 1, 2"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET search_path TO a,b"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW search_path"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET DateStyle TO ISO, DMY"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET TIME ZONE 'a','b'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET timezone = 'a', 'b'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET SESSION a.b TO 1,2"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET LOCAL a.b TO 1,2"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET client_min_messages TO notice, error"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET nosuchsetting TO 1,2"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET server_version TO 1,2"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+
+  - id: session-chain-failed
+    description: "AND CHAIN out of a failed block keeps its characteristics"
+    tags: [session]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "START TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT 1/0"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "COMMIT AND CHAIN"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW transaction_isolation"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT 1/0"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "ROLLBACK AND CHAIN"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW transaction_read_only"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY DEFERRABLE"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT 1/0"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "ROLLBACK AND CHAIN"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW transaction_isolation"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW transaction_read_only"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW transaction_deferrable"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT 1/0"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "END AND CHAIN"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW transaction_isolation"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "BEGIN ISOLATION LEVEL SERIALIZABLE"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "COMMIT AND CHAIN"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW transaction_isolation"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW transaction_isolation"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+
+  - id: session-tx-reset
+    description: "RESET and DEFAULT of the transaction settings"
+    tags: [session]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "RESET transaction_isolation"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "RESET transaction_read_only"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "RESET transaction_deferrable"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET transaction_isolation = DEFAULT"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET transaction_read_only = DEFAULT"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET transaction_deferrable = DEFAULT"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET transaction_isolation TO DEFAULT"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "RESET transaction_isolation"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET LOCAL transaction_read_only = DEFAULT"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "RESET ALL"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW transaction_read_only"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+
+  - id: session-current-of
+    description: "positioned statements that name what does not exist"
+    tags: [session]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "UPDATE nosuch SET a=1 WHERE CURRENT OF c"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "UPDATE shipments SET nosuch=1 WHERE CURRENT OF c"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "DELETE FROM nosuch WHERE CURRENT OF c"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "UPDATE public.nosuch SET a=1 WHERE CURRENT OF c"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "UPDATE shipments SET carrier = 'x' WHERE CURRENT OF c"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "DECLARE d CURSOR FOR SELECT * FROM shipments"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "FETCH 1 FROM d"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "UPDATE nosuch SET a=1 WHERE CURRENT OF d"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+
+  - id: session-current-of-held
+    description: "a positioned statement on a cursor held over its transaction"
+    tags: [session]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "DECLARE c CURSOR WITH HOLD FOR SELECT * FROM shipments"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "FETCH 1 FROM c"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "COMMIT"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "DELETE FROM shipments WHERE CURRENT OF c"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "UPDATE shipments SET reference = reference WHERE CURRENT OF c"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "FETCH 1 FROM c"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "DELETE FROM shipments WHERE CURRENT OF c"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "CLOSE c"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "DECLARE h CURSOR WITH HOLD FOR SELECT * FROM shipments"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "FETCH 1 FROM h"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "DELETE FROM shipments WHERE CURRENT OF h"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "CLOSE h"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+
+  - id: session-estring
+    description: "escapes in E strings"
+    tags: [session]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SELECT pg_read_file(E'/etc/p\\x61sswd', 0, 20)"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT pg_read_file(E'/etc/p\\141sswd', 0, 20)"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT pg_read_file(E'/etc/p\\u0061sswd', 0, 20)"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT pg_read_file(E'/etc/p\\U00000061sswd', 0, 20)"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT E'\\u00'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT E'\\x00'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT E'\\xff'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT E'\\uD800'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+
+  - id: session-file-length
+    description: "lengths the file functions refuse"
+    tags: [session]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SELECT pg_read_file('/etc/passwd',0,2147483648)"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT pg_read_file('/etc/passwd',0,-1)"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT pg_read_file('/etc/passwd',0,1073741824)"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT pg_read_file('/etc/passwd',0,1073741819)"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT pg_read_file('/etc/passwd',0,1073741820)"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT pg_read_binary_file('/etc/passwd',0,2147483648)"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT pg_read_file('/etc/passwd',0,9223372036854775807)"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT pg_read_file('/etc/passwd',-20,10)"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+
+  - id: session-cursor-plans
+    description: "which cursors read backwards, and one cursor of pg_cursors"
+    tags: [session]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "DECLARE c CURSOR FOR SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "FETCH 1 FROM c"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "FETCH BACKWARD 1 FROM c"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'c1'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "DECLARE c1 CURSOR FOR SELECT * FROM shipments"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'c1'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SELECT name FROM pg_cursors WHERE name = 'zz'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+
+  - id: session-values
+    description: "long names, a refused encoding and the number forms of strtod"
+    tags: [session]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SET client_encoding = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET default_tablespace = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET default_table_access_method = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET createrole_self_grant = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET DateStyle = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET restrict_nonsystem_relation_kind = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET wal_consistency_checking = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET createrole_self_grant = 'set, xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET client_encoding = 'MULE_INTERNAL'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET client_encoding = 'mule_internal'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET seq_page_cost = '1e400'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET seq_page_cost = '1e-400'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET seq_page_cost = 'inf'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET seq_page_cost = '-inf'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET seq_page_cost = 'Infinity'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET seq_page_cost = 'nan'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET seq_page_cost = '0x1p3'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW seq_page_cost"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET seq_page_cost = '0x10'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW seq_page_cost"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET seq_page_cost = '0x1.8p1'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW seq_page_cost"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SET seed = 'inf'"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+
+  - id: session-short
+    description: "statements that stop after their first words"
+    tags: [session]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "CREATE DATABASE"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "DROP DATABASE"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "DROP TABLE"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "CREATE USER"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "CREATE ROLE"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "DROP ROLE"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "DROP USER"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "CREATE EXTENSION"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "CREATE FUNCTION"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "CREATE INDEX"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "CREATE SCHEMA"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "CREATE VIEW"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "ALTER ROLE"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "ALTER DATABASE"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "GRANT SELECT"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "REVOKE SELECT"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "GRANT SELECT ON"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "GRANT SELECT ON shipments"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "GRANT SELECT ON shipments TO"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "COPY shipments TO"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "COPY shipments FROM"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "EXPLAIN ANALYZE"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "EXPLAIN VERBOSE"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "TRUNCATE TABLE"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "LOCK TABLE"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "INSERT INTO shipments VALUES"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "CREATE EXTENSION IF NOT EXISTS"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "DROP TABLE IF EXISTS"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "ALTER SYSTEM SET archive_command"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "ALTER SYSTEM SET archive_command ="
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+
+  - id: session-options-escape
+    description: "startup options -c search_path=a\\ b,C"
+    tags: [session]
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["client_encoding", "UTF8"], ["options", "-c search_path=a\\ b,C"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+
+  - id: session-options-ok
+    description: "startup options -c search_path=a\\ ,public -c work_mem=8MB"
+    tags: [session]
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["client_encoding", "UTF8"], ["options", "-c search_path=a\\ ,public -c work_mem=8MB"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW search_path"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+      - query: "SHOW work_mem"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+
+  - id: session-options-double
+    description: "startup options -c application_name=a\\\\b\\ c"
+    tags: [session]
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["client_encoding", "UTF8"], ["options", "-c application_name=a\\\\b\\ c"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW application_name"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+
+  - id: session-options-trailing
+    description: "startup options -c application_name=ab\\\\"
+    tags: [session]
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["client_encoding", "UTF8"], ["options", "-c application_name=ab\\\\"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW application_name"
+      - recv: { until: ready, idle_ms: 2000, timeout_ms: 20000 }
+
+  - id: session-options-list
+    description: "startup options -c DateStyle=nonsense"
+    tags: [session]
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["client_encoding", "UTF8"], ["options", "-c DateStyle=nonsense"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+
+  - id: session-options-lists
+    description: "startup options -c search_path=a,,b"
+    tags: [session]
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["client_encoding", "UTF8"], ["options", "-c search_path=a,,b"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }

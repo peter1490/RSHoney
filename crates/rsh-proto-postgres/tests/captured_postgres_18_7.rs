@@ -116,7 +116,15 @@ async fn engine_answers_like_the_reference() {
     let server_files =
         scenario::load(&read("server-files-scenarios.yaml")).expect("scenarios load");
     let gaps = scenario::load(&read("gaps-scenarios.yaml")).expect("scenarios load");
+    // Every statement only one of the two roles had sent, sent by the other.
+    let other_role = scenario::load(&read("other-role-scenarios.yaml")).expect("scenarios load");
     let mut expected = reference();
+    expected.extend(transcripts("other-role-transcripts.json"));
+    // Details the engine answers itself; these recordings are not in the exchanges.
+    let session = scenario::load(&read("session-scenarios.yaml")).expect("scenarios load");
+    expected.extend(transcripts("session-transcripts.json"));
+    let limits = scenario::load(&read("file-limits-scenarios.yaml")).expect("scenarios load");
+    expected.extend(transcripts("file-limits-transcripts.json"));
     expected.extend(transcripts("server-files-transcripts.json"));
     expected.extend(transcripts("gaps-transcripts.json"));
     expected.extend(transcripts("replication-transcripts.json"));
@@ -133,7 +141,10 @@ async fn engine_answers_like_the_reference() {
         .chain(families.scenarios.iter().map(|s| (s, &persona)))
         .chain(held_out.scenarios.iter().map(|s| (s, &persona)))
         .chain(server_files.scenarios.iter().map(|s| (s, &persona)))
-        .chain(gaps.scenarios.iter().map(|s| (s, &persona)));
+        .chain(gaps.scenarios.iter().map(|s| (s, &persona)))
+        .chain(other_role.scenarios.iter().map(|s| (s, &persona)))
+        .chain(session.scenarios.iter().map(|s| (s, &persona)))
+        .chain(limits.scenarios.iter().map(|s| (s, &persona)));
     for (sc, persona) in all {
         let Some(exp) = expected.get(&sc.id) else {
             failures.push(format!("{}: no reference transcript", sc.id));
@@ -158,7 +169,10 @@ async fn engine_answers_like_the_reference() {
         + families.scenarios.len()
         + held_out.scenarios.len()
         + server_files.scenarios.len()
-        + gaps.scenarios.len();
+        + gaps.scenarios.len()
+        + other_role.scenarios.len()
+        + session.scenarios.len()
+        + limits.scenarios.len();
     assert!(
         failures.is_empty(),
         "{} of {total} scenarios differ from the reference:\n\n{}",
@@ -425,4 +439,107 @@ fn no_exchange_answers_with_a_lexical_error() {
         .filter(|m| LEXICAL.iter().any(|p| m.starts_with(p)))
         .collect();
     assert!(lexical.is_empty(), "{lexical:?}");
+}
+
+/// The role (superuser or not) of every statement the replayed scenarios sent.
+fn roles_by_statement() -> BTreeMap<String, std::collections::BTreeSet<bool>> {
+    use rsh_proto_postgres::sqltok::{Dialect, normalize_text};
+
+    let superusers = persona().superusers;
+    let mut seen: BTreeMap<String, std::collections::BTreeSet<bool>> = BTreeMap::new();
+    for name in [
+        "scenarios.yaml",
+        "replication-scenarios.yaml",
+        "families-scenarios.yaml",
+        "server-files-scenarios.yaml",
+        "gaps-scenarios.yaml",
+        "file-limits-scenarios.yaml",
+        "other-role-scenarios.yaml",
+    ] {
+        for sc in scenario::load(&read(name))
+            .expect("scenarios load")
+            .scenarios
+        {
+            let mut role = None;
+            for step in &sc.steps {
+                let query = match step {
+                    scenario::Step::Login(l) => {
+                        role = Some(superusers.contains(&l.user));
+                        continue;
+                    }
+                    scenario::Step::Startup(st) => {
+                        role = st
+                            .params
+                            .iter()
+                            .find(|(k, _)| k == "user")
+                            .map(|(_, u)| superusers.contains(u));
+                        continue;
+                    }
+                    scenario::Step::Query(q) => q,
+                    scenario::Step::Parse { query, .. } => query,
+                    _ => continue,
+                };
+                let Some(role) = role else { continue };
+                let text = query.trim().trim_end_matches(';').trim();
+                seen.entry(normalize_text(text, &Dialect::POSTGRES, false, 10_000))
+                    .or_default()
+                    .insert(role);
+            }
+        }
+    }
+    seen
+}
+
+/// An answer the reference gave to one kind of role is not given to the other: an exchange
+/// whose statement only superusers (or only other roles) sent carries a condition on
+/// `is_superuser` (or on the user). A statement sent by both may share one unconditional answer.
+#[test]
+fn answers_seen_for_one_kind_of_role_are_conditioned_on_it() {
+    use rsh_proto_postgres::sqltok::{Dialect, normalize_text};
+
+    #[derive(serde::Deserialize)]
+    struct File {
+        exchanges: Vec<serde_yaml_ng::Value>,
+    }
+    let file: File = serde_yaml_ng::from_str(&read("exchanges.yaml")).expect("exchanges parse");
+    let seen = roles_by_statement();
+    let mut loose = Vec::new();
+    let mut conditioned = 0usize;
+    for e in &file.exchanges {
+        let when = &e["when"];
+        if !when["user"].is_null() || !when["settings"]["is_superuser"].is_null() {
+            conditioned += 1;
+            continue;
+        }
+        // Replication connections are only open to roles that may replicate.
+        let replication_only = when["connection"]
+            .as_sequence()
+            .is_some_and(|k| !k.iter().any(|k| k.as_str() == Some("normal")));
+        let Some(query) = e["match"]["normalized"].as_str() else {
+            continue;
+        };
+        let text = normalize_text(
+            query.trim().trim_end_matches(';').trim(),
+            &Dialect::POSTGRES,
+            false,
+            10_000,
+        );
+        let roles = seen.get(&text).map_or(0, std::collections::BTreeSet::len);
+        if roles < 2 && !replication_only {
+            loose.push(format!(
+                "{} ({roles} role)",
+                e["id"].as_str().unwrap_or("?")
+            ));
+        }
+    }
+    assert!(
+        conditioned > 100,
+        "{conditioned} conditioned exchanges read"
+    );
+    assert!(
+        loose.is_empty(),
+        "{} exchanges answer a role they were not captured for:\n{}",
+        loose.len(),
+        loose.join("\n")
+    );
 }
