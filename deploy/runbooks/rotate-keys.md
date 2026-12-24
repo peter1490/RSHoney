@@ -158,8 +158,21 @@ the rotation holds the old key: after restoring one, rotate again.
 
 On the cluster, remove it from `farm_bundle_keys` first (nodes then refuse
 everything it signed, including releases in use), then sign again. On a single
-host, engage the global kill switch before the steps above and release it after
-the last check.
+host, stop the farm with its kill file before the steps above. Not with the
+global kill switch: it pauses the decoys, and the last check would then skip
+every one of them (`skipped`) and prove nothing.
+
+```sh
+docker compose -f deploy/compose/compose.yaml run --rm --no-deps -T --entrypoint touch init /var/lib/rsh-farm/KILL
+```
+
+Run the steps above. In the output of their last check every decoy must show
+`ok`, not `skipped` (a decoy that a kill switch holds is skipped: release the
+switch and check again). Only then, two people:
+
+```sh
+docker compose -f deploy/compose/compose.yaml run --rm --no-deps -T --entrypoint rm init /var/lib/rsh-farm/KILL
+```
 
 ## Peppers
 

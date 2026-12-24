@@ -22,10 +22,11 @@
 #
 # The farm's own volume (farm-state) holds what is stopped: the kill files and
 # the newest signed kill list. A backup is older than that, so a restore never
-# replaces a farm-state volume that holds something. It fills an empty one from
-# the backup and leaves the farm stopped there (a KILL file), as it does when
-# what the volume holds is older than the backup: the restore says so, and how
-# to lift it once the switches engaged since the backup are engaged again.
+# replaces a farm-state volume that holds something; it fills an empty one from
+# the backup. Either way it leaves the farm stopped (a KILL file): the restored
+# control plane releases what the backup does not hold once it has numbered its
+# kill list past the farm's. The restore says how to lift the file once the
+# switches engaged since the backup are engaged again.
 #
 # Settings (environment):
 #   RSH_BACKUP_COMPOSE_FILE  default deploy/compose/compose.yaml
@@ -118,6 +119,7 @@ NATS_STOPPED=  # set while a backup keeps NATS down
 UNFINISHED=    # the backup directory this run is filling
 CH_TMP=        # the temporary archive inside the ClickHouse volume
 S3_ENVFILE=    # the object store's credentials, for the helper
+WRITING=       # set when a restore starts to replace stored data
 
 restart() {
   local s
@@ -153,7 +155,11 @@ on_exit() {
         fi
         ;;
       restore)
-        say "the restore FAILED (exit $rc): the stores may be half restored. Keep the application down and run it again" >&2
+        if [ -n "$WRITING" ]; then
+          say "the restore FAILED (exit $rc): the stores may be half restored. Keep the application down and run it again" >&2
+        else
+          say "the restore stopped (exit $rc) before it replaced any stored data" >&2
+        fi
         ;;
     esac
   fi
@@ -308,47 +314,54 @@ backup() {
 
 # --- restore -------------------------------------------------------------------------------
 
-# The generation of the kill list in the signed document on standard input, or nothing.
-GENERATION='sed -n '"'"'s/.*generation\\\{0,1\}":\([0-9][0-9]*\).*/\1/p'"'"' | head -n 1'
-
 # A volume of this project, read only, for one command.
 peek() { # DOCKER-VOLUME COMMAND
   docker run --rm --network none -v "$1:/v:ro" --entrypoint sh "$(helper_image)" -c "$2"
 }
 
-stop_farm() { # DOCKER-VOLUME: the node's kill file, kept when it is there
-  docker run --rm --network none -v "$1:/v" --entrypoint sh "$(helper_image)" -ec \
-    '[ -e /v/KILL ] || echo "engaged by rsh-backup.sh restore" >/v/KILL; chown 65532:65532 /v/KILL; chmod 0644 /v/KILL'
-  say "THE FARM IS LEFT STOPPED (a KILL file in farm-state): it cannot know what was stopped after the"
-  say "backup. Engage those switches again (deploy/runbooks/kill-switches.md, \"After restoring the"
-  say "control plane from a backup\"), then two people lift it:"
+# Leaves the farm stopped: the node's kill file (kept when it is there), and a copy of the
+# kill lists the volume holds, which the restored list replaces once the farm takes it.
+stop_farm() { # DOCKER-VOLUME
+  local stamp
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  docker run --rm --network none -v "$1:/v" --entrypoint sh "$(helper_image)" -ec '
+    [ -e /v/KILL ] || echo "engaged by rsh-backup.sh restore" >/v/KILL
+    chown 65532:65532 /v/KILL
+    chmod 0644 /v/KILL
+    for f in last additions; do
+      if [ -e "/v/state/kill-switches.$f.json" ]; then
+        cp -p "/v/state/kill-switches.$f.json" "/v/state/kill-switches.$f.before-restore-$1.json"
+      fi
+    done' sh "$stamp"
+  say "THE FARM IS LEFT STOPPED (a KILL file in farm-state). The restored control plane does not know"
+  say "what was stopped after the backup, and releases it once its kill list is numbered past the farm's."
+  say "Engage those switches again (deploy/runbooks/kill-switches.md, \"After restoring the control"
+  say "plane from a backup\"), then two people lift the file:"
   say "  docker compose -f $COMPOSE_FILE_ run --rm --no-deps -T --entrypoint rm init /var/lib/rsh-farm/KILL"
+  say "The kill lists the farm holds now are also kept as state/kill-switches.*.before-restore-$stamp.json."
 }
 
 # The farm's memory (farm-state): what is stopped, what is not sent yet, the recorder's
 # chain, the event numbers. The copy of a backup is older in all of it, and putting it
-# back would release switches engaged since.
+# back would release switches engaged since: a volume that holds something is kept.
+# Keeping it is not enough: the restored control plane signs its older kill list again and
+# again, each time with the next generation, and once that passes the farm's the farm takes
+# it and drops every switch it does not hold. The control plane cannot release the node's
+# kill file, so every restore leaves the farm stopped.
 restore_farm_state() { # DOCKER-VOLUME
-  local volume=$1 held kept backed
-  backed=$(docker run --rm -i --network none --entrypoint sh "$(helper_image)" -c \
-    "tar -xOf - ./state/kill-switches.last.json 2>/dev/null | $GENERATION" <"$DIR/volumes/farm-state.tar")
+  local volume=$1 held
   # Anything but directories: `init` makes the empty ones. A copy that did not finish
   # (the marker) is made again.
   held=$(peek "$volume" '[ -e /v/.rsh-restoring ] || find /v -mindepth 1 ! -type d | head -n 1')
-  if [ -z "$held" ]; then
+  if [ -z "$held" ] && [ -f "$DIR/volumes/farm-state.tar" ]; then
     say "volume farm-state (it is empty: from the backup)"
     docker run --rm -i --network none -v "$volume:/v" --entrypoint sh "$(helper_image)" -ec \
       'find /v -mindepth 1 -delete; : >/v/.rsh-restoring; tar -C /v -xpf -; rm -f /v/.rsh-restoring' \
       <"$DIR/volumes/farm-state.tar"
-    stop_farm "$volume"
-    return
+  else
+    say "volume farm-state: KEPT as it is, not restored (it holds what is stopped and what is not sent yet)"
   fi
-  kept=$(peek "$volume" "cat /v/state/kill-switches.last.json 2>/dev/null | $GENERATION")
-  say "volume farm-state: KEPT as it is, not restored (it holds what is stopped and what is not sent yet)"
-  if [ "${kept:-0}" -lt "${backed:-0}" ]; then
-    say "its kill list (generation ${kept:-none}) is older than the backup's ($backed): it is not the farm that was backed up"
-    stop_farm "$volume"
-  fi
+  stop_farm "$volume"
 }
 
 restore() {
@@ -369,14 +382,16 @@ restore() {
   dc up -d --no-deps $DATA_SERVICES >/dev/null 2>&1 || dc up -d --no-deps $DATA_SERVICES
   for s in $DATA_SERVICES; do healthy "$s"; done
 
+  # The farm first, so that a restore that fails further on leaves it stopped as well.
+  local volume
+  volume=$(volume_name farm-state)
+  WRITING=1
+  [ -z "$volume" ] || restore_farm_state "$volume"
+
   for v in $VOLUMES; do
-    local volume
+    [ "$v" != farm-state ] || continue
     volume=$(volume_name "$v")
     [ -n "$volume" ] || die "project $PROJECT has no volume $v"
-    if [ "$v" = farm-state ]; then
-      restore_farm_state "$volume"
-      continue
-    fi
     say "volume $v"
     docker run --rm -i --network none -v "$volume:/v" \
       --entrypoint sh "$(helper_image)" -ec 'find /v -mindepth 1 -delete; tar -C /v -xpf -' <"$DIR/volumes/$v.tar"

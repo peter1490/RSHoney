@@ -381,9 +381,12 @@ $c down -v                     # stop and DELETE every volume (data, keys)
   `docker run --rm --network host --cap-add NET_ADMIN --entrypoint nft rshoney/rsh-guard:local delete table inet rshoney_guard_rsh_farm`
   (the bridge name, with `-` as `_`).
 - `seed` sets every decoy `active` at each `up`, so a decoy paused in the
-  console comes back at the next `up`. While a kill switch covers a decoy, the
-  platform refuses to reactivate it, so expect `seed`, and `up`, to fail until
-  the kill switch is released (not tested here).
+  console comes back at the next `up`. While a kill switch on a decoy, a sensor,
+  a sensor group or everything is engaged, the platform would refuse part of
+  that: `seed` then says so and does not apply the fleet definition at all, so
+  `up` succeeds and the decoys stay as they are (tested against rsh-api on its
+  in-memory stores, `deploy/tests/seed/run.sh`). Run `up` again after the
+  release.
 - Do not `restart` the gateway alone. The API lives in its network namespace,
   which a restart replaces, and the API then loses its network (the console's
   API calls answer 502). After changing `config/Caddyfile`, recreate both:

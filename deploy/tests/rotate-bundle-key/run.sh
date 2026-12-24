@@ -153,4 +153,39 @@ new=$(volume_key)
 [ "$(cat "$TMP"/out.* | bundle_key | sort -u | grep -c .)" = 2 ] && cat "$TMP"/out.* | grep -q "$old" && cat "$TMP"/out.* | grep -q "$new" &&
   ok "the runbook's own checks show the old key, then the new one" || bad "the runbook's checks do not show both keys"
 grep -q 'releases verify' "$TMP"/out.* && ok "the releases the stack ships verify under the new key" || bad "the check did not verify the releases"
+
+# The compromised-key variant: the same commands with the farm stopped by its kill file
+# around them. (That seed then lets `up` succeed with a switch engaged: tests/seed/.)
+python3 - "$RUNBOOK" >"$TMP/emergency" <<'PY'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+section = re.search(r"^### A compromised key\n(.*?)(?=^## )", text, re.M | re.S)
+blocks = re.findall(r"^```sh\n(.*?)^```", section[1] if section else "", re.M | re.S)
+print(blocks[0] + "@steps\n" + blocks[1] if len(blocks) == 2 else "", end="")
+PY
+[ -s "$TMP/emergency" ] || { bad "the runbook has no commands that stop and release the farm for a compromised key"; exit 1; }
+killed() { dc run --rm --no-deps -T --entrypoint sh init -c '[ -e /var/lib/rsh-farm/KILL ]' >/dev/null 2>&1; }
+as_written() { # RUNBOOK-LINE
+  local command=${1/docker compose -f deploy\/compose\/compose.yaml/docker compose -p $PROJECT -f $TMP/compose.json --env-file $TMP/env}
+  local tries=1
+  case "$1" in *"guard.sh check"*) tries=30 ;; esac
+  while [ "$tries" -gt 0 ]; do
+    bash -c "$command" </dev/null >"$TMP/emergency.out" 2>"$TMP/err" && return 0
+    tries=$((tries - 1))
+    sleep 1
+  done
+  bad "fails: $1"
+  tail -n 5 "$TMP/err" | sed 's/^/     /'
+}
+before=$(volume_key)
+while IFS= read -r line <&3; do
+  if [ "$line" != "@steps" ]; then as_written "$line"; continue; fi
+  killed && ok "the emergency command stops the farm with its kill file" || bad "no kill file before the rotation"
+  while IFS= read -r step <&4; do as_written "$step"; done 4<"$TMP/commands"
+  killed && ok "the kill file stays through the rotation" || bad "the rotation removed the kill file"
+done 3<"$TMP/emergency"
+after=$(volume_key)
+[ ${#after} = 64 ] && [ "$after" != "$before" ] && [ "$(loaded_key)" = "$after" ] &&
+  ok "the stopped farm trusts the newest key" || bad "the emergency rotation did not replace the key"
+killed && bad "the last emergency command leaves the kill file" || ok "the last command lifts the kill file"
 exit $fail

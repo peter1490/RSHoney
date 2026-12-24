@@ -58,7 +58,7 @@ python3 deploy/zones/zonectl.py generate && python3 deploy/zones/zonectl.py chec
 sensor cloud-init document of `tofu/modules/sensor-cloudinit`, compose, the
 dev demo and the k8s ConfigMaps) and has the binary that reads it parse it; it
 also checks every command line and `RSH_*` variable against the binaries.
-`config-render` and `runbooks` run the platform's own binaries. Set
+`config-render`, `runbooks` and `seed-job` run the platform's own binaries. Set
 `RSH_BIN_DIR` to a cargo `target/debug` directory that has them; without it they
 are built (`tests/bins.sh`). `config-render` runs them in a Linux container:
 elsewhere, set `RSH_BIN_DIR` to Linux builds and `RSH_HOST_BIN_DIR` to local
@@ -151,7 +151,8 @@ their own (last two rows).
 | NATS permissions | a farm node's credential against a real `nats-server` |
 | ansible-lint, kill switch | production profile; `playbooks/kill-switch.yml` in a container |
 | role convergence | the six roles, one at a time: converged twice, idempotent, verified, on stand-in containers |
-| backup and restore | `tests/backup/run.sh`, on the stores of `dev/compose.yaml` and on those of `compose/compose.yaml` with its key volumes (there also as an unprivileged user of the `docker` group): every volume destroyed, restored and equal; changed, restored over, and equal again; a backup that fails or is terminated restarts what it stopped and leaves nothing half done; a restore never replaces a farm volume that holds something. The farm, the API and the workers are stand-ins |
+| backup and restore | `tests/backup/run.sh`, on the stores of `dev/compose.yaml` and on those of `compose/compose.yaml` with its key volumes (there also as an unprivileged user of the `docker` group): every volume destroyed, restored and equal; changed, restored over, and equal again; a backup that fails or is terminated restarts what it stopped and leaves nothing half done; a restore never replaces a farm volume that holds something and always leaves the farm stopped, also when it fails part way. The farm, the API and the workers are stand-ins |
+| `seed` job | `compose/bootstrap/seed.sh` against the real `rsh-api` on in-memory stores (`tests/seed/`): it succeeds with a decoy, sensor or global kill switch engaged and nothing stopped comes back; a twin-farm switch does not hold the fleet definition back |
 | image builds | given the proxy of `RSH_DEPLOY_HTTPS_PROXY` (`tests/build-proxy/`) |
 | signing-key rotation | the single-host commands of `runbooks/rotate-keys.md`, run as written against `compose/compose.yaml` with stand-in images (`tests/rotate-bundle-key/`): the old key is trusted until the farm restarts, the new one after |
 
@@ -205,6 +206,15 @@ farm (`rsh-api` and `rsh-workers` were scraped once, with in-memory stores).
 
 ## Gaps and follow-ups
 
+- **A restored control plane releases what its backup does not hold** once it has
+  numbered its kill list past a node's: rsh-api signs past a node that reports a
+  newer list, without an approval. `rsh-backup.sh restore` therefore always
+  leaves the farm stopped; elsewhere the runbooks stop what the nodes hold with
+  the infrastructure switches first. A real farm's restore and the emergency
+  key rotation were not run with the platform up.
+- **While a kill switch is engaged, `seed` applies no fleet definition** (any
+  switch but a session or twin-farm one), so a changed template or `.env` value
+  of the fleet waits for the release and another `up`.
 - **Alerts are evaluated, not delivered.** No Alertmanager or notification
   channel is configured. In k8s the rules are a ConfigMap (`rsh-alert-rules`,
   namespace `monitoring`) for a Prometheus that is not ours to mount, and the
@@ -226,8 +236,9 @@ farm (`rsh-api` and `rsh-workers` were scraped once, with in-memory stores).
   nothing schedules it, and the cluster's stores are backed up by their
   operators ([runbooks/backup-restore.md](runbooks/backup-restore.md)).
 - **A restart brings paused decoys back.** `compose/bootstrap/seed.sh` sets
-  every decoy `active` at each `up`; kill switches stay. After a restore they
-  have to be paused again
+  every decoy `active` at each `up`, unless a kill switch is engaged (it then
+  leaves the fleet as it is); kill switches stay. After a restore they have to
+  be paused again
   ([runbooks/backup-restore.md](runbooks/backup-restore.md)).
 - No role installs rsh-api or rsh-workers on hosts (they run in compose or k8s).
 - Twin hosts run no agent yet, so no twin is placed on them; the gateway image

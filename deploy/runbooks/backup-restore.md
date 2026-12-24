@@ -44,6 +44,13 @@ holds the kill files and the newest signed kill list, and `restore` never
 replaces it while it holds something. Keep it: **no `-v` to `down`** on a host whose
 farm has run.
 
+Keeping it is not enough. The restored control plane signs its older kill list
+again about every 30 s while the farm polls, each time one generation higher.
+Once that passes the farm's, the farm takes the list and drops every switch the
+backup does not hold, without any approval; this can take less than two minutes.
+So `restore` always leaves the farm stopped with the node's kill file, which the
+control plane cannot release: **no decoy serves until step 7**.
+
 1. While the farm's volume exists, keep a copy of its kill list with the case
    notes:
    `docker compose -f deploy/compose/compose.yaml run --rm --no-deps -T --entrypoint cat init /var/lib/rsh-farm/state/kill-switches.last.json`.
@@ -54,31 +61,32 @@ farm has run.
    `docker volume rm rshoney_postgres-data`. On a new host where the stack was
    started on trial, remove that trial farm's memory too
    (`docker volume rm rshoney_farm-state`), so that `restore` fills it from the
-   backup: it cannot tell a trial that ran longer than the old deployment had
-   from the farm that was backed up. Never remove the volume of a farm that
-   served the deployment.
+   backup: it keeps any volume that holds something. Never remove the volume of a
+   farm that served the deployment.
 4. `deploy/backup/rsh-backup.sh restore <dir>`: checks every checksum, restores the
    key volumes, NATS, ClickHouse, PostgreSQL and the object store, and leaves the
-   four stores running. Read what it says of the farm's volume:
-
-   | The farm's volume | What `restore` does | Do the decoys serve after step 5? |
-   |---|---|---|
-   | holds something | keeps it | yes, without what it was told to stop |
-   | is empty (a new host) | fills it from the backup, adds the node's kill file | no |
-   | holds an older kill list than the backup (a new install that ran once) | keeps it, adds the node's kill file | no |
-
-5. `docker compose -f deploy/compose/compose.yaml up -d --wait`.
+   four stores running. The farm comes first: a volume that holds something is
+   kept (with a copy of its kill lists as
+   `state/kill-switches.*.before-restore-<time>.json`), an empty one (a new host)
+   is filled from the backup; either way it gets the node's kill file, also when
+   a later step of the restore fails.
+5. `docker compose -f deploy/compose/compose.yaml up -d --wait`. If the restored
+   data holds an engaged kill switch (other than on a session or the twin farm),
+   `seed` says so and leaves the fleet as the backup had it.
 6. [kill-switches.md](kill-switches.md), "After restoring the control plane from
    a backup": switches engaged after the backup must be engaged again. Kill files
    made by hand on a node are in neither the audit log nor the kill list:
    `tar -tf <dir>/volumes/farm-state.tar` names those of the backed-up farm
    (`./KILL`, `./kill/<decoy>`). Where `restore` kept the farm's volume, put back
    the ones that still apply and are missing there.
-7. If the farm was left stopped, and only then: once step 6 is done, two people
-   lift the node's kill file,
+7. Once steps 6 and 8 are done, two people lift the node's kill file. First look at it:
+   `docker compose -f deploy/compose/compose.yaml run --rm --no-deps -T --entrypoint cat init /var/lib/rsh-farm/KILL`.
+   It should say that `rsh-backup.sh restore` engaged it. Anything else means the
+   farm was stopped before the restore: find out why before lifting it. Then
    `docker compose -f deploy/compose/compose.yaml run --rm --no-deps -T --entrypoint rm init /var/lib/rsh-farm/KILL`.
 8. What was withdrawn after the backup is back: pause again the decoys that were
-   paused (`up` also runs `seed`, which sets every decoy `active`), revoke again
+   paused (`up` also runs `seed`, which sets every decoy `active` unless a kill
+   switch is engaged), revoke again
    the node credentials and accounts revoked since, and rotate again the keys
    rotated since ([rotate-keys.md](rotate-keys.md)).
 
@@ -107,12 +115,12 @@ and roll-up, a JetStream stream with a half-consumed consumer, two objects and a
 key volume with its owners and modes, every volume destroyed, restored and
 compared by content, then changed and restored over; a backup while files of the
 farm's volume come and go; backups that fail at each store and one that is
-terminated (the API and the workers run again, nothing half done is left); and
-the three cases of the table above. It passed on 24 December 2026
-(Linux x86_64). Not tried: the full single-host stack with the platform running
-(so also not that a real farm comes up stopped), the cluster methods, a restore
-onto another host, and sizes beyond a few megabytes (so no duration to plan
-with).
+terminated (the API and the workers run again, nothing half done is left); the
+farm's volume kept, filled and half copied, left stopped each time, also by a
+restore that fails part way. It passed on 24 December 2026 (Linux x86_64). Not
+covered by it: the full single-host stack with the platform running (so also not
+a real farm's reading of the kill file), the cluster methods, a restore onto
+another host, and sizes beyond a few megabytes (so no duration to plan with).
 
 A restored object carries the time of the restore as its modification time: what
 waits for an object to be old enough waits again from there.

@@ -169,27 +169,37 @@ after removing the node kill file rsh-farm needs a restart to use twins again.
 
 ## After restoring the control plane from a backup
 
-The restored control plane holds an older list than the nodes. Farm nodes and sensors keep
-every switch they have and only add to it, and releases do not reach them. Nothing is
-released by itself. In the console such nodes show as `ahead`.
+The restored control plane holds an older list than the nodes. At first they keep every
+switch they have and show as `ahead` in the console. **That does not last.** The control
+plane signs its list again about every 30 s while a node polls, each time one generation
+higher. After about (generation gap x 30 s), possibly less than two minutes, the nodes take
+the restored list and drop every switch the backup does not hold: no approval is asked, and
+they show as `applied`.
 
-This holds as long as a node keeps its state directory. A farm node whose state came from a
-backup, or is gone, knows only what the restored list says: on a single host `restore` then
-leaves the farm stopped ([backup-restore.md](backup-restore.md)); elsewhere put the node's
-kill file in place (below) before the node starts, and remove it after step 3.
+So hold what is stopped with something the control plane cannot release, **before the
+restored control plane starts**:
 
-1. Engage again every switch made after the backup was taken. The audit log from before the
-   restore names them, and so does `<state_dir>/kill-switches.last.json` on a farm node (the
-   payload lists every switch with its scope and target; single host:
-   `docker compose -f deploy/compose/compose.yaml run --rm --no-deps -T --entrypoint cat init /var/lib/rsh-farm/state/kill-switches.last.json`).
-   Do this first: step 3 releases on the nodes whatever the restored control plane does not
-   list.
+- Single host: `restore` puts the node's kill file on the farm itself
+  ([backup-restore.md](backup-restore.md)).
+- Elsewhere: save the nodes' kill lists, then run the infrastructure switches above for what
+  they hold, or `kill_scope=zone` when in doubt. They cover sensor switches as far as the
+  farm goes; a sensor you do not trust is also powered off at the provider.
+
+1. Engage again every switch made after the backup was taken. A copy of a farm node's kill
+   list made before the restored control plane started names them (the payload lists every
+   switch with its scope and target); the node's own `kill-switches.last.json` is replaced
+   once it takes the restored list. Single host, the list as it was at the restore:
+   `docker compose -f deploy/compose/compose.yaml run --rm --no-deps -T --entrypoint ls init /var/lib/rsh-farm/state`,
+   then `cat` the `kill-switches.last.before-restore-<time>.json` it shows the same way.
 2. Check the restored switches (`GET /api/v1/kill-switches`).
 3. One person files, a second approves and executes:
    `POST /api/v1/approvals` with `{"kind": "killswitch.release", "object_id": "generation",
    "reason": "…"}`. The list and the desired state are then published under a generation
-   past anything the nodes have. It is refused while no node reports a newer list.
-4. Watch `nodes` turn to `applied`.
+   past anything the nodes have. It is refused while no node reports a newer list (none is
+   needed then).
+4. Watch `nodes` turn to `applied`. Only then do two people lift what was put in place
+   before the restored control plane started (single host:
+   [backup-restore.md](backup-restore.md) step 7; elsewhere `kill_scope=clear`).
 
 If the signing key changed as well, put the new public key on the nodes first. A farm node
 that restarts with a stored list it can no longer verify stops everything until it accepts a
@@ -306,4 +316,4 @@ full file systems, hand-made drops, a bad value, a wrong inventory. The service 
 `rsh-twin-contain` steps are skipped there. The commands under "Without Ansible" have only
 been tried as far as that test uses them. The restore procedure is covered by API tests, not
 tried with a real backup of a running platform; what `rsh-backup.sh restore` does with the
-farm's kill files and kill list is tested with a stand-in farm (`deploy/tests/backup/run.sh`).
+farm's volume is tested with a stand-in farm (`deploy/tests/backup/run.sh`).

@@ -9,7 +9,7 @@
 #   deploy/validate.sh --list     list the checks
 #   deploy/validate.sh CHECK...   run only these checks
 #
-# config-render and runbooks run the real binaries: from $RSH_BIN_DIR (a cargo
+# config-render, runbooks and seed-job run the real binaries: from $RSH_BIN_DIR (a cargo
 # target/debug directory) when set, otherwise they are built with cargo. On macOS
 # give Linux binaries there and this machine's own in $RSH_HOST_BIN_DIR.
 # RSH_DEPLOY_NO_PRIVILEGED=1 skips the checks that start privileged containers
@@ -60,7 +60,7 @@ CHECKS=(
   policy-unit-tests policy-k8s policy-zonerules policy-tofu policy-ansible
   shell-syntax dockerfile-lint build-proxy
   config-render systemd-units docker-daemon fetch-proxy alert-rules runbooks
-  nats-permissions ansible-lint role-convergence backup-restore rotate-bundle-key
+  nats-permissions ansible-lint role-convergence backup-restore rotate-bundle-key seed-job
 )
 [ ! -f "$DEPLOY/ansible/tests/kill-switch-test.sh" ] || CHECKS+=(kill-switch)
 # Checks left out of a --strict run: CI does not build or pull the images they
@@ -283,6 +283,7 @@ c_kill_switch() {
 c_runbooks() { "$DEPLOY/tests/runbooks/run.sh"; }
 # The runbook's commands against compose.yaml, with stand-in images.
 c_rotate_bundle_key() { "$DEPLOY/tests/rotate-bundle-key/run.sh"; }
+c_seed_job() { "$DEPLOY/tests/seed/run.sh"; }
 
 # ----------------------------------------------------------------- scripts, images
 c_shell_syntax() {
@@ -388,6 +389,7 @@ for name in "${selected[@]}"; do
     role-convergence) d="each role converges twice without change" ;;
     backup-restore) d="backup, data loss and restore on the dev and compose stores" ;;
     rotate-bundle-key) d="the single-host signing-key rotation, run as written" ;;
+    seed-job) d="the compose seed job against the real API, with kill switches engaged" ;;
     *) d="" ;;
   esac
   run_check "$name" "$d" "$fn"

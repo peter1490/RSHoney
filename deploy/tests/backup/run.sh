@@ -5,7 +5,8 @@
 # compares. Also: a backup while the farm writes and removes files; a backup
 # that fails or is interrupted (the services it stopped run again, nothing half
 # done is left); a restore on a host where switches were engaged since the
-# backup (nothing that was stopped starts again); and what the script refuses.
+# backup, and one that fails part way (the farm is left stopped); and what the
+# script refuses.
 # The API, the workers and the farm are stand-ins that only sleep.
 #
 #   run.sh [dev]     the stores of deploy/dev, and one key volume of the test's
@@ -311,39 +312,43 @@ rm -rf "$TMP/backup-killed"
 # events and has a recording to upload.
 kill_list 6 '{\"id\":\"ks_1\",\"scope\":\"decoy\",\"target\":\"dcy_web01\"}' |
   docker run --rm -i --network none -v "${PROJECT}_farm-state:/v" --entrypoint sh "$PG_IMAGE" -c 'cat >/v/state/kill-switches.last.json'
-farm 'echo "[]" >/v/state/kill-switches.additions.json; : >/v/kill/dcy_jump01; echo by-hand >/v/KILL
+farm 'echo "[]" >/v/state/kill-switches.additions.json; : >/v/kill/dcy_jump01; rm -f /v/KILL
   echo "{\"version\":1,\"next\":8192}" >/v/state/event-sequence; echo newer >/v/object-spool/ready/r2; chown -R 65532:65532 /v'
 farm_state >"$TMP/farm.since"
 stop_app
 if "$SCRIPT" restore "$TMP/backup" >"$TMP/out" 2>&1; then ok "restore on the host that has run since"; else
   bad "restore on the host that has run since"; tail -n 10 "$TMP/out" | sed 's/^/     /'; fi
 grep -q 'farm-state: KEPT' "$TMP/out" && ok "the restore says that it kept the farm's volume" || bad "nothing is said about the farm's volume"
-farm_state >"$TMP/farm.now"
+# The restored control plane overtakes the farm's kill list by signing its own again: only the
+# node's kill file holds against that.
+farm '[ -e /v/KILL ] && [ "$(stat -c %u /v/KILL)" = 65532 ]' &&
+  ok "the farm is left stopped by its kill file, though no file stopped it before" ||
+  bad "no kill file: the restored control plane can release what only the farm's list holds"
+grep -q 'LEFT STOPPED' "$TMP/out" && ok "the restore says so, and how to lift it" || bad "nothing says that the farm is stopped"
+farm_state | grep -v -e '^./KILL ' -e 'before-restore' >"$TMP/farm.now"
 diff "$TMP/farm.since" "$TMP/farm.now" >"$TMP/diff" &&
   ok "kill files, the newer kill list and what is not sent yet are as they were" ||
   { bad "the restore changed the farm's volume"; sed 's/^/     /' "$TMP/diff"; }
-grep -q 'LEFT STOPPED' "$TMP/out" && bad "a farm that keeps its own newer state was stopped" ||
-  ok "no kill file is added where the farm's state is newer than the backup"
+[ "$(farm 'cat /v/state/kill-switches.last.before-restore-*.json')" = "$(farm 'cat /v/state/kill-switches.last.json')" ] &&
+  ok "a copy of the kill list it holds is kept beside it" || bad "no copy of the kill list"
 
-# A farm that is not the one backed up (its list is older than the backup's: a fresh install
-# that ran once, or one that lost its state): kept, and left stopped.
+# A kill file that was there already stays as it is: whoever wrote it had a reason. So does a
+# volume whose list is older than the backup's.
 kill_list 2 '' |
   docker run --rm -i --network none -v "${PROJECT}_farm-state:/v" --entrypoint sh "$PG_IMAGE" -c 'cat >/v/state/kill-switches.last.json'
-farm 'rm -rf /v/KILL /v/kill/dcy_jump01 /v/state/kill-switches.additions.json; chown -R 65532:65532 /v'
+farm 'echo by-hand >/v/KILL; rm -rf /v/kill/dcy_jump01 /v/state/*.before-restore-* /v/state/kill-switches.additions.json; chown -R 65532:65532 /v'
 farm_state >"$TMP/farm.old"
 stop_app
 "$SCRIPT" restore "$TMP/backup" >"$TMP/out" 2>&1 || { bad "restore over an older farm volume"; tail -n 10 "$TMP/out" | sed 's/^/     /'; }
-grep -q 'older than the backup' "$TMP/out" && grep -q 'LEFT STOPPED' "$TMP/out" &&
-  ok "a farm volume older than the backup: the restore says so and stops the farm" || bad "nothing said about the older farm volume"
-farm '[ -e /v/KILL ] && [ "$(stat -c %u /v/KILL)" = 65532 ]' && ok "it has the node's kill file" || bad "no kill file"
-farm_state | grep -v '^./KILL ' >"$TMP/farm.now"
-diff "$TMP/farm.old" "$TMP/farm.now" >/dev/null && ok "its other files are kept" || bad "its files changed"
+[ "$(farm 'cat /v/KILL')" = by-hand ] && ok "a kill file that was there is not rewritten" || bad "the kill file was changed"
+farm_state | grep -v 'before-restore' >"$TMP/farm.now"
+diff "$TMP/farm.old" "$TMP/farm.now" >/dev/null && ok "the farm volume's files are kept" || bad "its files changed"
 
 # A copy of the farm's volume that was interrupted is made again.
 stop_app
 farm 'find /v -mindepth 1 -delete; : >/v/.rsh-restoring; mkdir /v/state; echo half >/v/state/event-sequence'
 "$SCRIPT" restore "$TMP/backup" >"$TMP/out" 2>&1 || { bad "restore after an interrupted copy"; tail -n 10 "$TMP/out" | sed 's/^/     /'; }
-farm_state | grep -v '^./KILL ' >"$TMP/farm.now"
+farm_state | grep -v -e '^./KILL ' -e 'before-restore' >"$TMP/farm.now"
 diff "$TMP/farm.backup" "$TMP/farm.now" >/dev/null && ok "an interrupted copy of the farm's volume is made again" ||
   { bad "the half-copied volume was kept"; diff "$TMP/farm.backup" "$TMP/farm.now" | sed 's/^/     /'; }
 
@@ -355,7 +360,7 @@ check "restore into empty volumes" "$SCRIPT" restore "$TMP/backup"
 grep -q 'LEFT STOPPED' "$TMP/out" && ok "a farm restored from the backup is left stopped, and the restore says so" ||
   bad "a farm restored from the backup was not stopped"
 farm '[ -e /v/KILL ]' && ok "it has the node's kill file" || bad "no kill file in the restored farm volume"
-farm_state | grep -v '^./KILL ' >"$TMP/farm.now"
+farm_state | grep -v -e '^./KILL ' -e 'before-restore' >"$TMP/farm.now"
 diff "$TMP/farm.backup" "$TMP/farm.now" >"$TMP/diff" && ok "the farm's volume is the one backed up" ||
   { bad "the farm's volume differs from the backup's"; sed 's/^/     /' "$TMP/diff"; }
 [ "$(farm 'stat -c "%u %a" /v /v/state 2>/dev/null | tr "\n" " "')" != "" ] || bad "cannot stat the restored farm volume"
@@ -377,6 +382,14 @@ state >"$TMP/changed" 2>&1
 moved=$(diff "$TMP/before" "$TMP/changed" | grep -c '^>')
 [ "$moved" -ge 6 ] && ok "the stores now differ from the backup" || bad "the changes did not show ($moved lines)"
 stop_app
+farm 'rm -f /v/KILL'
+if env PATH="$TMP/shim:$PATH" RSH_TEST_FAIL="pg_restore -U" "$SCRIPT" restore "$TMP/backup" >"$TMP/out" 2>&1; then
+  bad "a restore whose PostgreSQL step fails says it succeeded"
+elif grep -q 'may be half restored' "$TMP/out" && farm '[ -e /v/KILL ]'; then
+  ok "a restore that fails part way says so and has left the farm stopped"
+else
+  bad "a restore that fails part way"; tail -n 8 "$TMP/out" | sed 's/^/     /'
+fi
 check "restore over changed data" "$SCRIPT" restore "$TMP/backup"
 state >"$TMP/after2" 2>&1
 if diff "$TMP/before" "$TMP/after2" >"$TMP/diff"; then ok "nothing written since the backup survives the restore"; else
@@ -388,6 +401,8 @@ cp "$ENV" "$TMP/env.other"
 sed -i 's/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=another/' "$TMP/env.other"
 refused "restore with another .env" "differs from" env RSH_BACKUP_ENV_FILE="$TMP/env.other" "$SCRIPT" restore "$TMP/backup"
 refused "restore while a listed service runs" "is running" env RSH_BACKUP_STOP=postgres "$SCRIPT" restore "$TMP/backup"
+grep -q 'before it replaced any stored data' "$TMP/out" && ! grep -q 'half restored' "$TMP/out" &&
+  ok "a refused restore does not say that the stores may be half restored" || bad "a refused restore speaks of half restored stores"
 docker run --rm --network none -v "$TMP/backup:/b" --entrypoint sh "$PG_IMAGE" -c 'echo tampered >>/b/postgres/globals.sql' >/dev/null
 refused "a modified backup" "checksum mismatch" "$SCRIPT" restore "$TMP/backup"
 
