@@ -7,7 +7,7 @@ use crate::algorithms::{self, KexInit, Negotiated, md5_hex};
 use crate::cipher::{Direction, Protection, cipher_spec, mac_spec};
 use crate::events::{AnomalyKind, EndReason, SshEvent};
 use crate::kex::{self, DhGroup, KexMethod, SharedSecret};
-use crate::persona::{Extension, Reaction};
+use crate::persona::{Extension, KexInitProposal, Reaction};
 use crate::wire::{Reader, Writer, mpint_magnitude};
 
 /// Context of a key exchange once both KEXINITs are known.
@@ -82,17 +82,17 @@ fn closed(reason: &str) -> Stop {
 }
 
 impl Session {
+    /// What our next KEXINIT offers.
+    fn next_proposal(&self) -> &KexInitProposal {
+        let rekey = self.persona.rekey.rekey_kexinit.as_ref();
+        rekey
+            .filter(|_| self.first_kex_done)
+            .unwrap_or(&self.persona.kexinit)
+    }
+
     /// Queues our KEXINIT for a new round.
     pub(crate) fn send_kexinit(&mut self) -> Flow {
-        let proposal = if self.first_kex_done {
-            self.persona
-                .rekey
-                .rekey_kexinit
-                .clone()
-                .unwrap_or_else(|| self.persona.kexinit.clone())
-        } else {
-            self.persona.kexinit.clone()
-        };
+        let proposal = self.next_proposal().clone();
         let cookie = rsh_base::random_array::<16>(self.env.as_ref());
         let payload = KexInit::from_proposal(&proposal, cookie).encode();
         self.our_kexinit = Some(payload.clone());
@@ -241,6 +241,21 @@ impl Session {
         self.no_trailing_bytes("KEXINIT", usize::from(trailing))
             .await?;
         if matches!(self.kex, KexState::Idle) {
+            // The reference has its KEXINIT queued when the lists do not match, and ends
+            // before it is written.
+            if rekey && self.persona.rekey.silent_on_no_common_algorithm {
+                let ours = KexInit::from_proposal(self.next_proposal(), [0; 16]);
+                if let Err(nc) = algorithms::negotiate(&client, &ours) {
+                    return self
+                        .react(
+                            AnomalyKind::NoCommonAlgorithm,
+                            Reaction::Close,
+                            nc.0.to_string(),
+                        )
+                        .await
+                        .and(Err(closed("no common algorithm")));
+                }
+            }
             self.send_kexinit()?;
         }
         let Some(server_payload) = self.our_kexinit.clone() else {
@@ -683,6 +698,6 @@ impl Session {
         self.emit(SshEvent::KexComplete {
             count: self.kex_count,
         });
-        Ok(())
+        self.resume_output()
     }
 }

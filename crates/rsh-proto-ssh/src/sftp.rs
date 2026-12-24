@@ -15,8 +15,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::UploadReservation;
 use crate::backend::{ChannelReader, ChannelWriter, ExitStatus, SessionIo};
 use crate::files::{
-    FileAttributes, FileEvent, FileProtocol, FsError, OpenFlags, name_from_wire, name_to_wire,
-    parent_of, resolve_named,
+    FileAttributes, FileEvent, FileProtocol, FsError, OpenFlags, mode, name_from_wire,
+    name_to_wire, parent_of, resolve_named,
 };
 use crate::persona::{HandleEncoding, SftpPersona, SftpStatusReply};
 use crate::transfer::{Capture, FileService, Upload, Work, expand, longname};
@@ -480,6 +480,60 @@ impl Sftp {
         self.svc
             .call(self.svc.fs.stat(&self.svc.ctx, path, follow))
             .await
+    }
+
+    /// Linux `fs.protected_hardlinks`: an account other than root links only what it owns,
+    /// or a regular file without set-id bits that it may read and write; nobody links a
+    /// directory. What fails for another reason first (no such target or directory, a name
+    /// already there, another file system) is left to the file system to say. The account's
+    /// ids are those of its home directory.
+    async fn linkable(&self, target: &str, link: &str) -> Result<(), FsError> {
+        let Ok(a) = self.look(target, false).await else {
+            return Ok(());
+        };
+        let directory = parent_of(link);
+        if self.look(link, false).await.is_ok()
+            || !self.look(&directory, true).await.is_ok_and(|d| d.is_dir())
+        {
+            return Ok(());
+        }
+        let device = |path: String| async move {
+            let stats = self.svc.fs.statvfs(&self.svc.ctx, &path);
+            self.svc.call(stats).await.map(|s| s.fsid)
+        };
+        if let (Ok(from), Ok(to)) = (device(parent_of(target)).await, device(directory).await)
+            && from != to
+        {
+            return Ok(());
+        }
+        if a.is_dir() {
+            return Err(FsError::PermissionDenied);
+        }
+        let home = self.svc.home(self.p.limits.max_path).await;
+        let Ok(account) = self.look(&home, true).await else {
+            return Ok(());
+        };
+        let (Some(uid), Some(owner)) = (account.uid, a.uid) else {
+            return Ok(());
+        };
+        if uid == 0 || uid == owner {
+            return Ok(());
+        }
+        let bits = a.permissions.unwrap_or(0);
+        let shift = if a.gid.is_some() && a.gid == account.gid {
+            3
+        } else {
+            0
+        };
+        let safe = bits & mode::S_IFMT == mode::S_IFREG
+            && bits & 0o4000 == 0
+            && bits & 0o2010 != 0o2010
+            && (bits >> shift) & 0o6 == 0o6;
+        if safe {
+            Ok(())
+        } else {
+            Err(FsError::PermissionDenied)
+        }
     }
 
     /// `path` with its links resolved, as the file system gives it.
@@ -1609,6 +1663,11 @@ impl Sftp {
             "hardlink@openssh.com" => {
                 let target = self.path(r.string()?).await?;
                 let link = self.path(r.string()?).await?;
+                if self.p.protected_hardlinks
+                    && let Err(e) = self.linkable(&target, &link).await
+                {
+                    return self.fail(&op, &link, Some(&target), e);
+                }
                 let res = self
                     .svc
                     .call(self.svc.fs.hard_link(&self.svc.ctx, &link, &target))

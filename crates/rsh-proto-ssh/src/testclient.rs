@@ -947,6 +947,60 @@ close_orders:
         w.into_vec()
     }
 
+    /// What a listener is told about each connection, for [`crate::admission`].
+    #[test]
+    fn the_summary_says_how_a_connection_counts_against_its_source() {
+        use crate::admission::Outcome;
+        let password = |p: &str| {
+            let mut rest = Writer::new();
+            rest.bool(false).str(p);
+            auth_request("password", rest.as_slice())
+        };
+        let query = |algorithm: &str| {
+            let mut key = Writer::new();
+            key.str("ssh-ed25519").string(&[9; 32]);
+            let mut rest = Writer::new();
+            rest.bool(false).str(algorithm).string(key.as_slice());
+            auth_request("publickey", rest.as_slice())
+        };
+        for (request, want) in [
+            (None, Outcome::NoAuth),
+            (Some(auth_request("none", &[])), Outcome::NoAuth),
+            (Some(password("wrong")), Outcome::AuthFailed),
+            (Some(query("ssh-ed25519")), Outcome::AuthFailed),
+            // An algorithm nobody accepts is turned down before any check.
+            (Some(query("ssh-rsa-unheard-of")), Outcome::NoAuth),
+            (Some(password(PASSWORD)), Outcome::Authenticated),
+        ] {
+            run_paused(async {
+                let (mut c, task) = before_auth(persona(), Handler::new()).await;
+                if let Some(request) = request {
+                    c.send(&request).await.expect("sent");
+                    c.recv_type(&[
+                        msg::USERAUTH_SUCCESS,
+                        msg::USERAUTH_FAILURE,
+                        msg::USERAUTH_PK_OK,
+                    ])
+                    .await
+                    .expect("answered");
+                }
+                drop(c);
+                let summary = task.await.expect("task").expect("served");
+                assert_eq!(summary.admission, want);
+            });
+        }
+        // A client that lets the login grace time pass.
+        run_paused(async {
+            let mut p = persona();
+            p.timeouts.login_grace_ms = Some(5_000);
+            let (c, task) = before_auth(p, Handler::new()).await;
+            let summary = finish(c.io, task, Duration::from_secs(600))
+                .await
+                .expect("closed");
+            assert_eq!(summary.admission, Outcome::GraceExceeded);
+        });
+    }
+
     /// `publickey-hostbound-v00@openssh.com` names the host key the client believes it talks
     /// to; another server's is refused however good the user key is.
     #[test]
@@ -1667,6 +1721,13 @@ close_orders:
     }
 
     /// The captured persona, with an Ed25519 host key only.
+    /// The captured persona, winding a program down when the client closes its channel.
+    fn winding_down() -> SshPersona {
+        let mut p = captured();
+        p.connection.session.close_while_running = None;
+        p
+    }
+
     fn captured() -> SshPersona {
         let text = include_str!("../tests/fixtures/captured-openssh-10.0p1/persona.yaml");
         let mut p: SshPersona = serde_yaml_ng::from_str(text).expect("captured persona");
@@ -1702,7 +1763,11 @@ close_orders:
     fn a_cut_upload_is_reported_before_its_number_is_given_again() {
         run_paused(async {
             let handler = Handler::new();
-            let (mut c, _task) = logged_in(captured(), handler.clone()).await;
+            // A persona that winds the program down when the client closes. One that keeps
+            // the channel until the program has ended (`close_while_running`) does not give
+            // the number again before that:
+            // `a_closed_channel_keeps_its_number_until_its_program_has_ended`.
+            let (mut c, _task) = logged_in(winding_down(), handler.clone()).await;
             c.send(&open_as(5, 1 << 20)).await;
             c.send(&exec("scp -t /tmp")).await;
             c.recv_type(&[msg::CHANNEL_SUCCESS]).await.expect("exec");
@@ -1730,6 +1795,52 @@ close_orders:
             });
             assert!(uploaded.is_some() && second.is_some(), "{events:?}");
             assert!(uploaded < second, "{events:?}");
+        });
+    }
+
+    /// With `close_while_running` the channel of a closed session is held until its
+    /// program has ended: the upload is on record, the server's CLOSE comes after it, and a
+    /// channel opened in the meantime gets another number.
+    #[test]
+    fn a_closed_channel_keeps_its_number_until_its_program_has_ended() {
+        run_paused(async {
+            let handler = Handler::new();
+            let (mut c, _task) = logged_in(captured(), handler.clone()).await;
+            c.send(&open_as(5, 1 << 20)).await;
+            c.send(&exec("scp -t /tmp")).await;
+            c.recv_type(&[msg::CHANNEL_SUCCESS]).await.expect("exec");
+            for part in ["C0644 10 evil\n", "half"] {
+                c.send(&data_on_0(part)).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            c.send_together(&[close_0(), open_as(6, 1 << 20)]).await;
+            let close = loop {
+                let m = c.recv().await.expect("the server's CLOSE");
+                if m.first() == Some(&msg::CHANNEL_CLOSE) {
+                    break m;
+                }
+            };
+            assert_eq!(number_at(&close, 1), Some(5));
+            let events = events_of(&handler);
+            let left = format!("{UPLOADED}/tmp/evil");
+            let uploaded = events
+                .iter()
+                .position(|e| matches!(e, SshEvent::ClientDebug { message } if *message == left));
+            let ended = events
+                .iter()
+                .position(|e| matches!(e, SshEvent::SessionEnded { channel: 0, .. }));
+            let second = events.iter().any(|e| {
+                matches!(
+                    e,
+                    SshEvent::ChannelOpen {
+                        client_channel: 6,
+                        server_channel: Some(1),
+                        ..
+                    }
+                )
+            });
+            assert!(second, "{events:?}");
+            assert!(uploaded.is_some() && uploaded < ended, "{events:?}");
         });
     }
 
@@ -2175,7 +2286,7 @@ close_orders:
                 let case =
                     format!("{round} {leaving:?} {protocol} whole={whole} at_once={at_once}");
                 let one = async {
-                    let mut p = captured();
+                    let mut p = winding_down();
                     // Room to send before the program has been started.
                     p.connection.initial_window_size = 1 << 20;
                     let handler = Handler::new();
@@ -2679,6 +2790,9 @@ close_orders:
                 max_path: 64,
                 listener_channels: 0,
                 rebind_after_cancel: false,
+                check_path: false,
+                grant_empty_path: false,
+                loop_back: false,
             });
             let ask = |i: usize| {
                 let mut path = Writer::new();
@@ -3142,6 +3256,9 @@ close_orders:
                     max_path: 16,
                     listener_channels: 1,
                     rebind_after_cancel: false,
+                    check_path: false,
+                    grant_empty_path: false,
+                    loop_back: false,
                 });
                 let (io, task) = start(p, Handler::new(), seed);
                 let mut c = Client::new(io);

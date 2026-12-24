@@ -68,6 +68,14 @@ pub trait ForwardPolicy {          // forward::*, every method defaults to "the 
         // Persona | Refuse | Accept{bound_port, connections: mpsc::Receiver<ForwardedConnection>}
     fn cancel_tcpip_forward(&self, conn, address, port);
 }
+// admission::*, for whoever accepts connections (the engine never sees other connections):
+Admission::new(AdmissionPolicy) -> Result<Admission, AdmissionError>;   // persona.admission
+  .connect(now: Duration, peer: IpAddr, draw: u32) -> Result<Ticket, Refused>;
+  .authenticated(&mut Ticket);                      // on SshEvent::AuthSuccess
+  .ended(now, Ticket, SshSummary.admission);        // every ticket, once
+  .refusal() -> &str;                               // written to a refused client, then closed
+  .starting() -> u32;                               // connections not yet authenticated
+
 // userkey: parse_certificate(blob) -> Option<Certificate>, verify_signature_ex(...) ->
 // Verification {check, certificate, security_key}; CERTIFICATE_ALGORITHMS,
 // SECURITY_KEY_ALGORITHMS.
@@ -122,7 +130,13 @@ and a relay gives the far end what was sent without waiting for it. A program is
 most 100000 times and waits for something else (a delay of its own, a slow file system) at
 most `limits.close_grace_ms` (100), during which the connection's other messages wait; then
 it is dropped. All of this is reported before anything of a later channel, also one that
-takes the same number at once, and before `disconnected`. A session whose program had
+takes the same number at once, and before `disconnected`.
+
+With `session.close_while_running` (the captured persona), a client's CLOSE while the program
+runs does not end the session: the program's input ends, what it writes is discarded, and it
+keeps its channel number until it returns (`exit-status`, or `exit-signal` with the persona's
+signal when output was lost), as the reference does. A session with a terminal is ended at
+once with the persona's hang-up signal. Such a program lives no longer than the connection. A session whose program had
 returned while its output still waited for the window is reported `session_ended`.
 
 ## File transfer (SFTP, SCP)
@@ -132,9 +146,12 @@ served by the engine (version 3 wire format): open/read/write/close, stat/lstat/
 setstat/fsetstat, opendir/readdir, remove, mkdir, rmdir, realpath, rename, readlink,
 symlink, and the extensions `posix-rename`, `statvfs`, `fstatvfs`, `hardlink`, `fsync`,
 `lsetstat`, `limits`, `expand-path`, `users-groups-by-id` (`@openssh.com`), `home-directory`,
-`copy-data`, each only when the persona advertises it. With `scp` in the persona, `exec scp -t|-f [-r -p -d]
+`copy-data`, each only when the persona advertises it. With `sftp.protected_hardlinks`,
+`hardlink` follows `fs.protected_hardlinks`: another account's file only when it is a regular
+file the account may read and write, without set-id bits. With `scp` in the persona, `exec scp -t|-f [-r -p -d]
 …` is served the same way (sink: `C`, `D`, `E`, `T` lines; source: unquoted wildcards in any
-component of a path, recursion, `-p` times; `~/`, `{a,b}` and `[…]` when the persona's remote
+component of a path, recursion, `-p` times; `~/`, `{a,b}` and `[…]` (POSIX classes,
+equivalence classes and collating symbols in the POSIX locale) when the persona's remote
 shell expands them, as bash 5.2 does: `{x}y,z}` is `x}y` and `z`, a `{}` that starts a word
 stays, an empty word is dropped unless quotes are part of it, a quoted wildcard, brace or
 comma is an ordinary character). Everything else (`exec` of other commands, a compound
@@ -211,9 +228,41 @@ A forwarding channel opens with a window of `connection.forwarding_window_size` 
 `initial_window_size`; a persona whose forwards would get 0 does not validate.
 
 `connection.streamlocal_forward` makes the persona grant socket forwards and their cancel
-(longest path, channel numbers held, whether a cancelled path can be granted again). The
-policy is not asked. A cut `tcpip-forward`, `cancel-tcpip-forward`, socket forward or
-`direct-tcpip` open gets `violations.malformed_message`.
+(longest path, channel numbers held, whether a cancelled path can be granted again). With
+`check_path`, a path must be free: missing, unwritable or taken paths fail, asked through
+`SshFileSystem::bind_socket` (or, where the file system has none, judged from the parent
+directory). A socket stays behind when its connection ends if the file system keeps it.
+`grant_empty_path` grants an empty path once. With `loop_back`, a
+`direct-streamlocal@openssh.com` open of a path this connection forwards is answered as the
+reference answers it: the server opens `forwarded-streamlocal@openssh.com` back to the client
+and relays the two. Every other such open gets `connection.direct_streamlocal`. The policy is
+not asked. A cut `tcpip-forward`, `cancel-tcpip-forward`, socket forward or `direct-tcpip`
+open gets `violations.malformed_message`.
+
+## Admission
+
+`MaxStartups`, `PerSourceMaxStartups` and `PerSourcePenalties` act across connections, so they
+are a component of their own with no I/O (`admission`), configured by `persona.admission`. The
+listener keeps one `Admission`, asks it before it serves a connection and tells it how each one
+ended:
+
+```rust
+let mut admission = Admission::new(policy)?;
+match admission.connect(uptime, peer_ip, env_draw) {
+    Err(_) => { socket.write_all(admission.refusal().as_bytes()).await?; } // and close
+    Ok(mut ticket) => {
+        // on SshEvent::AuthSuccess:  admission.authenticated(&mut ticket);
+        let summary = serve_connection(..).await?;
+        admission.ended(uptime, ticket, summary.admission);
+    }
+}
+```
+
+`examples/lab_candidate.rs --admission` is a complete caller. Time is what has passed since a
+moment the caller chose; `draw` is a random number. Tables are bounded
+(`max_sources_v4`/`v6`), IPv4-mapped IPv6 peers count as IPv4. The engine sets
+`SshSummary.admission` to `Authenticated`, `AuthFailed` (a credential was weighed and none
+accepted), `GraceExceeded` or `NoAuth`; `Crashed` and `RefusedByConfig` are for callers.
 
 ## Transport: own implementation (decision)
 
@@ -260,13 +309,14 @@ YAML/JSON, `deny_unknown_fields`. Examples: `tests/fixtures/illustrative-*.yaml`
 | `ext_info` | extensions after first NEWKEYS, before auth success, and at the first USERAUTH_REQUEST (`at_first_auth_request`, gated by `in_auth_requires_client_extension`); how the client's own is read (`client_only_before_service`, `client_max_extensions`) |
 | `packet` | padding fill (random/zero), extra padding blocks, max incoming packet length |
 | `gex` | group-exchange groups (hex prime, generator) |
-| `auth` | `methods` and order, `max_attempts`, `count_none`, `none_free_on_first_request`, `failure_delay` (+ which methods; `shape` uniform or mean of three), `user_delay` (per-user minimum failure time, doubling, cap), `success_delay`, `banner` (text + timing), `on_max_attempts`, `on_user_change`, `on_unknown_service`, `unknown_service_fails_auth`, `refuse_password_change`, `after_success`, `keyboard_interactive` (name, instruction, prompts), `publickey` (accepted algorithms, answer/count queries; `certificates`: trusted CA fingerprints, principal and validity checks, empty principals, unknown critical options, `apply_force_command` (run the certificate's command instead of what the client asks, with `SSH_ORIGINAL_COMMAND`; off by default); `security_keys`: user presence / verification required). Certificate and `sk-*` algorithms authenticate only when listed in `accepted_algorithms`. `gssapi_mechanisms` (hexadecimal DER identifiers): with `gssapi-with-mic` in `methods`, a listed mechanism is taken up and its first token captured before the refusal. `hostbased` and `gssapi-with-mic` never succeed. |
-| `connection` | initial window (`forwarding_window_size` for forwards), max packet, window-adjust threshold, max channels (`max_channels_scope`: all channels or sessions only), `channel_numbering` (sequential, the default, or lowest free), numbers held by listeners (`session.agent_listener_channels`, `tcpip_forward.listener_channels` by address, `streamlocal_forward.listener_channels`), session policy (pty/x11/agent replies, `x11_refusal_debug`, `env_accept` wildcards, close sequence with and without pty, `close_orders` (weighted alternative orders, by pty, by whether the client had sent EOF and how soon after the start), `eow` step and the client software that gets it, `window_on_start`, `start_delay` before an accepted shell/exec/subsystem is acknowledged, `backend_delay` before the backend starts), `direct_tcpip` and `tcpip_forward` (refuse with code/text, accept-and-discard, accept-and-close, cancel only for granted forwards, low ports, `refuse_port_in_use`; never performed), `streamlocal_forward`, refusals for unknown channel types and too many channels, global request replies, `session_after_no_more_sessions`, `hostkeys_announcement` (hostkeys-00 after auth, prove requests, RSA proof algorithm) |
-| `timeouts` | identification, login grace, idle, each with its reaction |
+| `auth` | `methods` and order, `max_attempts`, `count_none`, `none_free_on_first_request`, `failure_delay` (+ which methods; `shape` uniform or mean of three), `user_delay` (per-user minimum failure time, doubling, cap), `success_delay`, `banner` (text + timing), `on_max_attempts`, `on_user_change`, `on_unknown_service`, `unknown_service_fails_auth`, `refuse_password_change`, `after_success`, `keyboard_interactive` (name, instruction, prompts), `publickey` (accepted algorithms, answer/count queries; `certificates`: trusted CA fingerprints, principal and validity checks, empty principals, unknown critical options, `apply_force_command` (run the certificate's command instead of what the client asks, with `SSH_ORIGINAL_COMMAND`; off by default); `security_keys`: user presence / verification required). Certificate and `sk-*` algorithms authenticate only when listed in `accepted_algorithms`. `gssapi_mechanisms` (hexadecimal DER identifiers): with `gssapi-with-mic` in `methods`, a listed mechanism is taken up and its first token captured before the refusal. `hostbased` and `gssapi-with-mic` never succeed. `unusable_gssapi_uncounted`, `gssapi_accounts` (who gets a mechanism taken up; empty: everyone). `user_name_suffixes` (`user:style`, `user/role`), `close_on_stray_messages`, `publickey.accepted_key_debug` (DEBUG sent after success, `{user}`). |
+| `connection` | initial window (`forwarding_window_size` for forwards), max packet, window-adjust threshold, max channels (`max_channels_scope`: all channels or sessions only), `channel_numbering` (sequential, the default, or lowest free), numbers held by listeners (`session.agent_listener_channels`, `tcpip_forward.listener_channels` by address, `streamlocal_forward.listener_channels`), session policy (pty/x11/agent replies, `x11_refusal_debug`, `env_accept` wildcards, close sequence with and without pty, `close_orders` (weighted alternative orders, by pty, by whether the client had sent EOF and how soon after the start), `eow` step and the client software that gets it, `window_on_start`, `start_delay` before an accepted shell/exec/subsystem is acknowledged, `backend_delay` before the backend starts), `direct_tcpip` and `tcpip_forward` (refuse with code/text, accept-and-discard, accept-and-close, cancel only for granted forwards, low ports, `refuse_port_in_use`; never performed), `streamlocal_forward` (`check_path`, `grant_empty_path`, `loop_back`), `direct_streamlocal`, `window_overrun` (how far past the window before the connection ends), `program_input_buffer`, `adjust_window_by_use`, `session.close_while_running` and `exit_status_before_held_output`, refusals for unknown channel types and too many channels, global request replies, `session_after_no_more_sessions`, `hostkeys_announcement` (hostkeys-00 after auth, prove requests, RSA proof algorithm) |
+| `timeouts` | identification, login grace (`login_grace_jitter_ms`), idle, each with its reaction |
 | `keepalive` | interval, max unanswered, request name, channel vs global, reaction |
-| `rekey` | after bytes / packets / ms, accept client re-key, `before_auth` (reaction to a client's KEXINIT before it has authenticated), `rekey_kexinit` |
+| `rekey` | after bytes / packets / ms, accept client re-key, `before_auth` (reaction to a client's KEXINIT before it has authenticated), `rekey_kexinit`, `serve_during_kex` (handle messages and hold the replies), `silent_on_no_common_algorithm` |
 | `transport` | `ping` (request/reply numbers, before auth, during KEX), `client_guess` (`rfc`, `always_ignore`, `never_ignore`), `server_guess` (payload hex sent after a KEXINIT with `first_kex_packet_follows`, optionally on re-keys) |
-| `sftp` | `posix_paths` (NUL, empty and `/`-terminated paths as the C library treats them), `offset_overflow_status`, `subsystems`, `version`, `answer_lower_client_version`, `extensions` (+ `allow_unimplemented_extensions`), `status_messages` per code, `status_language`, `error_status` per failure kind, `malformed_status` / `close_on_malformed` / `malformed_exit_status`, `ignore_unknown_requests`, `bad_descriptor_status`, `fstat_needs_file_handle`, `empty_read_is_data`, `longname` (template with aligned placeholders, recent/old time formats, window, UTC offset), `handles` (u32 big-endian or decimal, first number, `reuse_last_closed`), `readdir_batch`, `readdir_dot_entries`, `realpath_must_exist`, `realpath_longname`, `realpath_attributes`, `symlink_target_first`, `created_mode`, `exit_status`, `limits_reply`, `limits` (packet, read, handles, upload capture, all upload buffers together, path, directory entries, file-system timeout) |
+| `admission` | `max_startups` (begin, rate, full), `per_source_max_startups`, `netblock_v4`/`v6`, `penalties` (seconds per outcome, `min_s`, `max_s`, table sizes, overflow), `exempt` (CIDR), `refusal` |
+| `sftp` | `protected_hardlinks`, `posix_paths` (NUL, empty and `/`-terminated paths as the C library treats them), `offset_overflow_status`, `subsystems`, `version`, `answer_lower_client_version`, `extensions` (+ `allow_unimplemented_extensions`), `status_messages` per code, `status_language`, `error_status` per failure kind, `malformed_status` / `close_on_malformed` / `malformed_exit_status`, `ignore_unknown_requests`, `bad_descriptor_status`, `fstat_needs_file_handle`, `empty_read_is_data`, `longname` (template with aligned placeholders, recent/old time formats, window, UTC offset), `handles` (u32 big-endian or decimal, first number, `reuse_last_closed`), `readdir_batch`, `readdir_dot_entries`, `realpath_must_exist`, `realpath_longname`, `realpath_attributes`, `symlink_target_first`, `created_mode`, `exit_status`, `limits_reply`, `limits` (packet, read, handles, upload capture, all upload buffers together, path, directory entries, file-system timeout) |
 | `scp` | `posix_paths`, `shell_expansion` (`~/`, `{a,b}`, `[…]`), `programs`, `error_template`, `reasons` per failure kind, `protocol_error`, `protocol_error_lines` (a whole line per fault, `{line}` for the client's record), `protocol_errors_are_warnings`, `expansion_limit_error`, `four_digit_modes`, `end_without_directory_ends`, `report_paths_as_given`, `not_regular_file`, `directory_without_recursive`, `usage`, `exit_success`, `exit_failure`, `limits` (line, capture, announced size, files, depth, read chunk, path, expansion steps, brace words and work, timeout) |
 | `violations` | one `Reaction` per violation: `disconnect {code, description, language}`, `line {text}` (pre-binary), `close`, `ignore`, `unimplemented`; texts may use `{user}`, `{service}`, `{old_user}`, `{old_service}`, `{peer_ip}`, `{peer_port}`, `{local_ip}`, `{local_port}`, `{detail}`, `{msg_type}`, `{seqnr}`, `{channel_id}`. Also `non_transport_before_kex`, `strict_kex_not_first`, `strict_kex_covers_sequence`, `unknown_channel_by_message` (per message number), `refused_messages` (per message number, before anything else), `short_padding`, `trailing_bytes` (with `trailing_bytes_by_message` and `trailing_bytes_refused_requests`), `window_overflow`, `hostbound_mismatch`, `read_on_mac_error` / `read_on_bad_length` (`bytes` to read and discard from the start of the bad packet, `max_ms`, before the reaction) |
 | `limits` | id line length, pre-id lines, names per list, auth requests, key exchanges, env per channel, total channels, forward capture bytes, refused data bytes and refused targets recorded, pending output bytes, write stall, `forward_decision_ms`, upload bytes and pending listing bytes per connection, bytes filled or copied unsent (`max_generated_bytes`), time a program gets after its channel closes (`close_grace_ms`), bytes recorded of a name and socket paths recorded |
@@ -325,9 +375,19 @@ be captured from reference systems (rule R1).
 - The two illustrative fixtures are **unverified**. The captured persona
   (`captured-openssh-10.0p1/`) is replayed byte for byte against its reference's captures by
   `tests/captured_openssh.rs` (transport, authentication, sessions, forwarding requests,
-  malformed messages: 86 probe scenarios and the raw corpus) and `tests/captured_files.rs`
-  (214 SFTP exchanges, how 4 sessions end, 49 SCP transcripts; times taken during the capture
-  and the order of directory entries excepted). Where the engine still differs is in its `PROVENANCE.md`.
+  malformed messages: 158 probe scenarios and the raw corpus, and 9 GSSAPI scenarios against
+  each of a server without and with a keytab), `tests/captured_files.rs` (214 SFTP exchanges,
+  39 more for hard links, how 4 sessions end, 49 SCP transcripts and 39 bracket expressions;
+  times taken during the capture and the order of directory entries excepted) and
+  `tests/captured_admission.rs` (penalties for failed and missing authentication, the refusal
+  line, `MaxStartups` over 8 trials, against `penalty-captures.jsonl`). Where the engine still
+  differs is in its `PROVENANCE.md`.
+- **Real clients against the reference and the engine** (2026-12-24, same scripts): OpenSSH
+  `ssh`, `scp` and `sftp` 10.0p2, `paramiko` 5.1.0, `asyncssh` 2.25.0, `ssh-audit` 3.9.0 and
+  `nmap` 7.95 `ssh*` scripts gave the same output but for rates, timings, the order of log
+  lines and how often `eow@openssh.com` follows a command without standard input. The penalty
+  script run against `lab_candidate --admission` gave the reference's verdicts, with counts
+  that differ by up to two where attempts take another time.
 - **Against the running reference** (2026-12-22, `lab/up.sh openssh-10.0p1`, the engine in a
   container beside it, serving the same files with `lab_candidate --reference-fs`): the 76
   scenarios there were then (the ten forwarding ones added since are only replayed by the
@@ -344,8 +404,9 @@ be captured from reference systems (rule R1).
 
 ## Known gaps
 
-- Not implemented: `ssh-dss`, `ssh-mldsa44-ed25519` host keys, GSSAPI key exchange, and the
-  completion of a GSSAPI or host-based authentication (both are captured and refused). DSA
+- Not implemented: `ssh-dss`, `ssh-mldsa44-ed25519` host keys, GSSAPI key exchange (the
+  OpenSSH 10.0p1 reference offers neither of the last two), and the completion of a GSSAPI or
+  host-based authentication (both are captured and refused). DSA
   certificates are not parsed. UMAC is limited to messages of 16 MiB (64-bit polynomial
   only), far above any packet the engine accepts.
 - SFTP: only the version 3 wire format (versions 4 to 6 attribute and request formats are not
@@ -354,34 +415,32 @@ be captured from reference systems (rule R1).
   one at a time. SCP: `-t`/`-f` server modes only (a remote `scp` acting as a client is
   refused with the persona's `usage`); `~user`, variables and `{1..3}` are not expanded.
   A command of which braces leave no path at all is answered with `usage` (not captured).
-- A program still running `close_grace_ms` after its channel closed is dropped (the
-  reference lets the process run on). If the caller drops the `serve_connection` future
+- A program still running `close_grace_ms` after its connection ended, or after its channel
+  closed in a persona without `close_while_running`, is dropped (the reference lets the
+  process run on). If the caller drops the `serve_connection` future
   itself, what a program had not yet read is not taken; what it had is recorded.
 - The values of `max_generated_bytes`, `close_grace_ms`, `max_recorded_name` and
   `max_recorded_sockets` are choices, not captures.
-- Where OpenSSH 10.0p1 is known to answer otherwise: `user:style` as a user name; a client's
-  CLOSE while its command runs (the reference waits for the command and sends `exit-status`); a
-  re-key without a common algorithm (the reference's KEXINIT never leaves); a channel opened
-  during a client's re-key (held by the reference, UNIMPLEMENTED here); a socket forward on a
-  path an earlier connection used; data far beyond the window. See the fixture's
-  `PROVENANCE.md`.
-- The order in which a session ends is drawn from weights measured on one host under one load.
-- Numbers held by forward listeners assume a server with both IPv4 and IPv6.
-- Socket forwards: nothing is looked up, so a path in a directory that is missing or not
-  writable is granted (not captured); an empty path is refused (not captured); the path of an
-  earlier connection can be granted again (the reference refuses it).
+- The order in which a session ends is drawn from weights measured on one host under one load;
+  on another the reference shows the same orders in other shares (`PROVENANCE.md`).
+- Numbers held by forward listeners assume a server with both IPv4 and IPv6 (a reference in a
+  container without IPv6 gives other channel numbers).
+- A GSSAPI token exchange ends in a failure after the client's first token; the reference's
+  later rounds need a KDC of its realm.
+- `crash` and `refuseconnection` penalties, IPv6 sources, netblocks wider than one address,
+  `per_source_max_startups`, the exempt list and the `deny_all` overflow follow OpenSSH's
+  source, not a capture. The engine does not apply `admission` itself.
 - Certificates: `permit-*` extensions are enforced only when the persona sets
   `certificates.permissions`; `source-address` does not match an IPv4 peer seen as an
   IPv4-mapped IPv6 address.
-- `direct-streamlocal@openssh.com` opens are refused without being looked at; only the path
-  is recorded. TCP forwards granted beyond 64 on one connection are answered but not
-  remembered; a 65th socket forward is refused.
-- `scp` wildcards: POSIX classes (`[[:alpha:]]`), equivalence classes and collating symbols
-  are not understood.
+- A `direct-streamlocal@openssh.com` open reaches nothing but the connection's own forwards.
+  TCP forwards granted beyond 64 on one connection are answered but not remembered; a 65th
+  socket forward is refused.
+- Without `SshFileSystem::bind_socket`, whether a socket path is free is judged from the
+  parent directory's owner and mode; group permissions are not judged.
+- `scp` wildcards with a class as the end of a range, or `[=`/`[:` nested inside another
+  bracket, can differ from bash. Collating symbol names other than `hyphen` are from POSIX.
 - Data for a command that does not read is queued up to the channel window.
-- Per-source and per-listener admission control (OpenSSH's `PerSourcePenalties`,
-  `MaxStartups`) is outside the engine: it never sees other connections. The listener in
-  front of it must model them.
 - Latency is persona data (`delay`, `*_after_idle`, `start_delay`, `backend_delay`) measured
   on one host; the reference's own latency drifts by a few milliseconds with host load.
 - `direct-tcpip` is never performed by the engine: without a `ForwardPolicy` handing it a

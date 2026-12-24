@@ -27,6 +27,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod admission;
 pub mod algorithms;
 pub mod backend;
 mod budget;
@@ -262,6 +263,9 @@ pub struct SshSummary {
     pub bytes_out: u64,
     /// How the connection ended.
     pub end: Option<EndReason>,
+    /// What [`admission::Admission::ended`] is told about it.
+    #[serde(default)]
+    pub admission: admission::Outcome,
 }
 
 /// Configuration errors detected before anything is sent.

@@ -1,8 +1,9 @@
 # Provenance: `captured-openssh-10.0p1`
 
 `persona.yaml`, `probe-views.json`, `corpus-replay.json`, `sftp-exchanges.json`,
-`scp-transcripts.json` and `close-orders.json` were all read from captures of one reference,
-built from the same pinned inputs. None of them was written from memory.
+`scp-transcripts.json`, `close-orders.json` and the files of the "Sessions of 2026-12-23 and
+2026-12-24" below were all read from captures of one reference, built from the same pinned
+inputs. None of them was written from memory.
 
 ## Reference
 
@@ -185,7 +186,7 @@ Evidence names refer to `probe-views.json` scenarios (S:) and `corpus-replay.jso
 | `violations.window_overflow`, `hostbound_mismatch` | close | S: window-overflow, auth-hostbound-other-host |
 | `violations.unknown_channel_by_message` 91, 92 | DISCONNECT 2 "open confirmation/failure packet referred to nonexistent channel N" | S: unknown-channel-confirmation, -refusal |
 | (engine, any persona) | a cut `x11-req`, terminal modes cut inside an argument, a password change without the new password, a cut `tcpip-forward`, `cancel-tcpip-forward`, socket forward or cancel (where the persona grants them) or `direct-tcpip` open: `malformed_message` | S: malformed-x11, pty-modes-cut, pty-modes-unended, auth-password-change-cut, forward-cut-port, forward-cut-empty, forward-cancel-cut, streamlocal-cut, streamlocal-cancel-cut, direct-cut |
-| `violations.window_exceeded` | ignore | raw probes: 200000 bytes beyond the window are taken without a word; 269715 are not (see "not modelled" below) |
+| `violations.window_exceeded`, `connection.window_overrun` | DISCONNECT 2 "channel N: peer ignored channel window" once the bytes beyond the window pass 10 % of the largest window granted | S: window-oversize-packet, window-slightly-over, window-far-over (2 MiB + 160 KiB survive, 3 MiB do not); raw probes of 2026-12-22 |
 | `violations.bad_padding` (longer than the packet), `mac_error`, `bad_kex_value`, `malformed_message`, `compression_error`, `resource_limit` | close | **Not captured**: from the source (`sshpkt_fatal` closes without a message after the key exchange) |
 | `limits.max_identification_line`, `max_pre_identification_lines` | 8194, 0 | client lines before the identification are rejected (C: pre-banner-lines); the length is from the source |
 
@@ -278,24 +279,95 @@ engine.
 | `sftp.posix_paths`, `offset_overflow_status` | NUL in a path: subsystem ends with status 255; empty path: status 2 (REALPATH: the home); `file/`: status 2, or 4 when it is opened to be created; READ, WRITE or size reaching 2^63: status 5 |
 | `scp.posix_paths`, `shell_expansion` | `scp -O` of `[ab]1.log`, `[!b]*.log`, `{a1,b1}.log`, `~/w/ten`; upload to `ten/`: "Is a directory". The words braces and quotes make (`{x}y,z}`, `{}` at the start of a word, dropped empty words, quoted wildcards, a trailing backslash): bash 5.2.37 of the reference image, run by itself on 2026-12-22, not through the server |
 
-Seen on the reference and not modelled (each checked again on 2026-12-22 unless marked):
+What the review of 2026-12-22 found the engine to do differently (`user:style`, a CLOSE while
+the program runs, a re-key without a common algorithm, a channel opened during a re-key, the
+socket forwards, data far beyond the window, a second GSSAPI token) is captured again and
+modelled; see "Sessions of 2026-12-23 and 2026-12-24".
 
-- `user:style` logs in as `user` (engine: an unknown user).
-- A client's CLOSE while the program runs: the reference closes the program's input, waits for it
-  to end, and sends `exit-status` before its CLOSE (engine: CLOSE at once, no status; the
-  program then gets its end of input and what was queued, and `limits.close_grace_ms` to wait
-  for anything else, before it is dropped).
-- A re-key whose KEXINIT shares no algorithm: closed with no server KEXINIT (engine: its KEXINIT,
-  then closed).
-- A channel opened between a client's re-key KEXINIT and NEWKEYS is held until the exchange ends
-  (engine: UNIMPLEMENTED).
-- A socket forward (`streamlocal-forward`) on a path an earlier connection used fails: the
-  reference leaves the socket file behind (engine: success; within one connection the engine
-  refuses it too). Not captured, and granted by the engine: a path in a directory that is
-  missing or not writable. Refused by the engine without a capture: an empty path.
-- Not checked again: a malformed or second GSSAPI token closes; 269715 bytes beyond the window
-  are DISCONNECT 2 "channel 0: peer ignored channel window", 200000 are taken without a word
-  (engine: ignored).
+## Sessions of 2026-12-23 and 2026-12-24
+
+Same Dockerfile and package versions, built on an x86_64 Linux host (kernel 6.18): image
+`rshlab/openssh:10.0p1-7-deb13u4`, ID
+`sha256:43ba930834f2ee1cb3c76138bdfd64fb085436dba0c82e1f351262f6ccb04689` (amd64, built
+2026-12-23T18:42:21Z), `openssh-server 1:10.0p1-7+deb13u4`, `libssl3t64 3.5.9-1~deb13u1`,
+`libpam-modules 1.7.0-5`, `bash 5.2.37`, Debian 13.8. Scenarios are those of
+`src/probe/conversations.rs`, run with `cargo run --example lab_probe -- --target ... --out DIR
+--reps N --scenario NAME`, and merged with `probe_views.py probe-views.json add DIR`.
+
+This host has no IPv6 loopback in the containers: `::1` and `localhost` forwards behave as on
+the earlier arm64 captures only where noted, and the earlier values were not overwritten.
+
+| What | Server it was captured from | Files |
+|---|---|---|
+| `user-*` (12 repetitions of the three password orders), `close-while-*`, `eof-close-*`, `rekey-*`, `window-*`, `data-before-*`, `socket-forward-*`, `direct-streamlocal-*`, `stray-method-*` | the lab reference (`lab/up.sh openssh-10.0p1`, port 18120) | `probe-views.json` |
+| `user-*-publickey*` | a second container of the image with the probe's public key (Ed25519, seed of 32 bytes `0x5a`) in `jsmith`'s `authorized_keys` | `probe-views.json` |
+| `gssapi-*` with stock configuration | the same container | `probe-views.json` |
+| `gssapi-*` with `GSSAPIAuthentication yes`, without and then with `/etc/krb5.keytab` (made with `ktutil`: `host/nwt-bastion01@NORTHWIND-TRADING.EXAMPLE` and `host/nwt-bastion01.northwind-trading.example@NORTHWIND-TRADING.EXAMPLE`, `aes256-cts-hmac-sha1-96`, mode 0600) | the same container | `gssapi-nokeytab-views.json`, `gssapi-views.json` |
+| `ssh -v` with an authorised key: the "key options" DEBUG after success, once for each publickey request the key matched (two for a query and a signed request) | a third copy, `ssh` in the container | `auth.publickey.accepted_key_debug` |
+| hard links over SFTP (`fs.protected_hardlinks` 1), `scp -f` with 39 bracket expressions in the POSIX locale | the lab reference with `/srv/rsh-shared` (root's, mode 0666) | `sftp-links.json`, `scp-classes.json` (`capture_more.py`) |
+| `PerSourcePenalties`, `MaxStartups` | a copy with `RSHLAB_PENALTY_EXEMPT` empty on a network of its own, and a client container holding 150 addresses | `penalty-captures.jsonl` (`capture_penalties.py`) |
+
+Comparing the engine (`lab_candidate --reference-fs`) with the reference by real clients on
+2026-12-24, from a container with `OpenSSH_10.0p2`, `paramiko 5.1.0`, `asyncssh 2.25.0`,
+`ssh-audit 3.9.0` and `nmap 7.95`: the OpenSSH client (exec, exit status, stderr, 1 MiB through
+`cat` with and without re-keys, `user:style` and `user/role`, wrong password and unknown user,
+`-W` to a closed port and a missing socket, legacy and SFTP `scp` with a character class, an
+`sftp` batch with hard link, symbolic link and errors, connection sharing, `-vv`), paramiko
+(authentication, exec, forwards, unknown channel and global request, SFTP, a shell) and
+asyncssh (methods, exec, SFTP, a program whose channel is closed, Unix and TCP forwards, a
+wrong password) printed the same lines for both, but for the byte rate, the order of two log
+lines on stderr, and `eow@openssh.com` after a command whose client had no standard input (sent
+by the reference in 4 of 30 runs, by the engine in 9). `ssh-audit` and the six `ssh*` scripts of
+`nmap` reported the same, but for timings and the order two scripts' outputs were printed in.
+
+| Persona field | Value | Evidence |
+|---|---|---|
+| `auth.user_name_suffixes` | style `:`, role `/`; `user:x`, `user/x`, `user:` log in as `user`; mixing is no user change; a signature covers the account and the style of the first request; an empty style gives up at the signature | S: user-* |
+| `auth.unusable_gssapi_uncounted`, `gssapi_accounts` (GSSAPI fixtures) | requests whose mechanisms are all unsupported are not counted; only existing accounts get a RESPONSE | S: gssapi-* |
+| `auth.close_on_stray_messages` | 61 and 63 after a request: closed; 60, 66, 79, 80, and 61 before any request: UNIMPLEMENTED | S: stray-method-* |
+| `auth.publickey.accepted_key_debug` | the `authorized_keys` line's options | `ssh -v` |
+| `connection.session.close_while_running` | a CLOSE while the program runs: the session stays; `exit-signal` HUP (pty) or PIPE (output lost), then CLOSE; no EOF | S: close-while-*, eof-close-* |
+| `connection.session.exit_status_before_held_output` | with output held by the window, `exit-status` and `eow` at once, EOF and CLOSE after it | S: close-while-held-back, exit-while-held-back |
+| `connection.window_overrun`, `program_input_buffer`, `adjust_window_by_use`, `direct_streamlocal` | as in the field table and below; refused with 2 "open failed" | S: window-*, data-before-start, direct-streamlocal-* |
+| `connection.streamlocal_forward.check_path`, `grant_empty_path`, `loop_back` | a missing, unwritable or taken path fails; a socket left by an earlier connection makes its path taken; an empty path is granted once; a `direct-streamlocal` open of the connection's own forward comes back as a `forwarded-streamlocal` open | S: socket-forward-*, direct-streamlocal-own |
+| `rekey.silent_on_no_common_algorithm`, `serve_during_kex` | closed with no KEXINIT; during a client's re-key its messages are handled and the replies held | S: rekey-* |
+| `timeouts.login_grace_jitter_ms` | closed after 120.1, 122.3, 121.6 and 122.2 s | the grace runs of the penalty capture; up to 4 s of jitter is from the source |
+| `sftp.protected_hardlinks` | another's file only when it is a regular file the account may read and write, no set-id bits; no directory; `EEXIST`, `ENOENT` and another file system come first | `sftp-links.json` |
+| (engine) scp bracket expressions | classes of the POSIX locale, `[=c=]`, `[.x.]` and the POSIX portable character set names, `[:` without `:]`, classes as range ends | `scp-classes.json`; `-`/`z` after a class and the `[.` rules also checked by comparing 200000 generated patterns with `bash 5.2.37` of the image (19 differed, all with a class as the end of a range or a `[=`/`[:` nested in another set, where bash's own matcher is not consistent). Collating names other than `hyphen` are from POSIX, not captured. |
+| `admission` | `maxstartups 10:30:100`, `persourcepenalties crash:90 authfail:5 noauth:1 grace-exceeded:10 refuseconnection:10 max:600 min:15 max-sources4/6:65536 overflow permissive`, `persourcenetblocksize 32:128`, refusal "Not allowed at this time" | `sshd -T`; `penalty-captures.jsonl`: refused after 9 failed logins or 17–19 bare connections, 4 failed public keys, 24 banner reads, two grace time-outs at once (three in a row are not refused); a success clears nothing; authenticated connections leave the startup count; MaxStartups held 55–64 of 110 |
+
+The same penalty script run against the engine (`lab_candidate --admission`) on 2026-12-24:
+
+| Experiment | Reference: first refused attempt, admitted again after | Engine |
+|---|---|---|
+| failed passwords | 10th, 16.9 s | 8th and 7th, 18.4 s |
+| connect and leave after the key exchange | 18th, 16.9 s | 18th, 16.9 s |
+| `none` only | 20th | 19th |
+| unknown public key | 5th, 19.4 s | 5th, 19.9 s |
+| read the banner and leave | 25th, 16.9 s | 24th, 16.4 s |
+| two grace time-outs at once | refused, 18.8 s | refused, 19.4 s |
+| 110 connections held, mean of 8 trials | 59.4 | 58.5 |
+
+A success after three failures and twelve authenticated connections before ten new ones gave
+the same verdicts. The counts move with how long each attempt takes: a failed password took
+3.6 s on the reference each time and 2.1 or 3.9 s on the engine (`user_delay` around the PAM
+delay), so the engine's penalty grew faster; `captured_admission.rs` replays the model at the
+reference's own times.
+
+`live_reference_matches_fixtures` against the reference on 2026-12-24 (158 scenarios): all
+matched but `exec-stdin` and `data-before-program` (the other order of EOF and `exit-status`),
+the four `user-*-publickey*` scenarios that need the authorized key, which this server did not
+have, and `global-requests`, `channel-numbers`, `forward-listeners`, `forward-privileged-edge`
+(a container without IPv6 and with port 80 open to the account).
+
+`crash` and `refuseconnection` penalties and the IPv6 behaviour were not provoked. `ssh-mldsa44-ed25519`
+host keys and GSSAPI key exchange are not offered by the reference.
+
+Still different (captured, not modelled):
+
+- an exchange of GSSAPI tokens for a mechanism the persona lists ends in a failure after the
+  first token; the reference's further rounds need a KDC of its realm;
+- the order of EOF and `exit-status` at the end of a session remains the reference's race (below).
 
 ## Known reference variability
 
@@ -317,16 +389,28 @@ Seen on the reference and not modelled (each checked again on 2026-12-22 unless 
   ```
 
   The shares move with the host's load, so a replay accepts any captured order.
+
+  `close_orders.sh` run again on 2026-12-24 (x86_64 host, 30 runs of each), against the
+  reference and against the engine (`lab_candidate --reference-fs`), gave the same orders, in
+  other shares. The persona's weights were not changed for this.
+
+  | stdin | pty | reference: EOF first, `eow` sent | engine: EOF first, `eow` sent |
+  |---|---|---|---|
+  | `/dev/null` | no | 13, 11 | 12, 20 |
+  | `/dev/null` | yes | 17, 7 | 7, 23 |
+  | closed after 1 s | no | 13, 29 | 11, 30 |
+  | closed after 1 s | yes | 12, 29 | 4, 30 |
+
+  `eow` with stdin `/dev/null` depends on whether the client's EOF is in before the program
+  ends: here the program was the scripted one, which ends at once after `backend_delay`
+  (1 to 2 ms, the captured value).
 - Latency depends on the lab host (Docker Desktop VM), its load and how long the server has
   been idle. The delays above are the best estimate on 2026-12-16; they are not a product
   constant.
 
-## Not modelled
+## Not applied by the engine
 
-- `PerSourcePenalties` (OpenSSH 10 default `crash:90 authfail:5 noauth:1 grace-exceeded:10
-  refuseconnection:10 max:600 min:15 max-sources4:65536 max-sources6:65536`): a source that
-  accumulates 15 s of penalty is refused at once (TCP accepted, then closed without a banner).
-  Seen from inside the lab network after about ten connections that did not authenticate;
-  the lab gateway is exempt. `MaxStartups 10:30:100` (random early drop of unauthenticated
-  connections). Both act per listener and per source address, which the engine does not see;
-  they belong to the listener in front of it.
+`PerSourcePenalties` and `MaxStartups` act per listener and per source address, which the engine
+does not see: the persona's `admission` holds them and `admission::Admission` applies them for
+whoever accepts connections (`lab_candidate --admission` does). The reference refuses with the
+line "Not allowed at this time" and closes.

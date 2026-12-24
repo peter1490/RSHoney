@@ -21,7 +21,7 @@ use crate::backend::{
     SessionIo, SessionKind, SessionRequest, SessionSignal,
 };
 use crate::events::{AnomalyKind, DataStream, SshEvent};
-use crate::files::FileProtocol;
+use crate::files::{FileProtocol, FsError, SshFileSystem};
 use crate::forward::{
     DirectTcpipRequest, ForwardDecision, ForwardedConnection, RemoteForwardDecision,
     RemoteForwardRequest,
@@ -103,6 +103,16 @@ impl Program {
             closing,
         };
         (program, async move { running.await.ok() })
+    }
+
+    /// From here on the client takes nothing: what the program writes is thrown away.
+    fn discard_output(&self) {
+        self.closing.set();
+    }
+
+    /// Whether the program wrote anything after [`Program::discard_output`].
+    fn wrote_discarded(&self) -> bool {
+        self.closing.written()
     }
 
     /// Lets the program take what was queued for it, and drops it. Its input must have been
@@ -309,6 +319,13 @@ pub(crate) struct Channel {
     pub local_window: u64,
     pub consumed: Arc<Consumed>,
     pub consumed_acked: u64,
+    /// The most window the channel has been given.
+    pub window_max: u64,
+    /// Bytes sent beyond the window since the last packet that fitted
+    /// (`connection.window_overrun`).
+    pub excess: u64,
+    /// Bytes handed to the program's input or to the relay.
+    pub delivered: u64,
     pub stdin: Option<pipe::Sender>,
     pub signals: Option<mpsc::Sender<SessionSignal>>,
     pub pty: Option<PtyRequest>,
@@ -323,6 +340,11 @@ pub(crate) struct Channel {
     pub pending_bytes: usize,
     pub exit: Option<ExitStatus>,
     pub finished: bool,
+    /// The program's end went to the client ahead of output still held
+    /// (`session.exit_status_before_held_output`).
+    pub reported: bool,
+    /// The close sequence drawn when it did.
+    pub sequence: Option<Vec<CloseStep>>,
     pub eof_sent: bool,
     pub close_sent: bool,
     pub close_received: bool,
@@ -340,6 +362,8 @@ pub(crate) struct Channel {
 pub(crate) struct PendingOpen {
     /// The stream to relay once confirmed.
     pub stream: BoxedIo,
+    /// The channel type, as the answer is recorded.
+    pub request: &'static str,
     /// Forward address and port it arrived at.
     pub address: String,
     pub port: u32,
@@ -347,7 +371,72 @@ pub(crate) struct PendingOpen {
 
 const ORIGINAL_COMMAND: &str = "SSH_ORIGINAL_COMMAND";
 
+/// Longest the file system may take over a socket path, without `sftp.limits`.
+const SOCKET_CHECK_MS: u64 = 10_000;
+
+/// Bytes held between the two channels of a looped socket connection.
+const LOOP_BUFFER: usize = 64 * 1024;
+
+/// Whether the user could bind a socket at the absolute `path`, from `stat` alone.
+async fn could_bind(fs: &dyn SshFileSystem, ctx: &crate::files::FileContext, path: &str) -> bool {
+    if !matches!(fs.stat(ctx, path, false).await, Err(FsError::NotFound)) {
+        return false;
+    }
+    let parent = match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(i) => path.get(..i).unwrap_or("/"),
+    };
+    let Ok(dir) = fs.stat(ctx, parent, true).await else {
+        return false;
+    };
+    let home = fs.home(ctx).await;
+    let user = fs.stat(ctx, &home, true).await.ok().and_then(|a| a.uid);
+    let mode = dir.permissions.unwrap_or(0);
+    // Group permissions are not judged.
+    dir.is_dir()
+        && (user == Some(0)
+            || (user.is_some() && dir.uid == user && mode & 0o200 != 0)
+            || mode & 0o002 != 0)
+}
+
 impl Channel {
+    /// A forwarding channel the engine asked the client to open.
+    fn opened_by_us(serial: u32, window: u32, pending: PendingOpen) -> Self {
+        Channel {
+            serial,
+            peer: 0,
+            kind: ChannelKind::Relay { captured: 0 },
+            remote_window: 0,
+            remote_max_packet: 0,
+            local_window: u64::from(window),
+            consumed: Arc::new(Consumed::default()),
+            consumed_acked: 0,
+            window_max: u64::from(window),
+            excess: 0,
+            delivered: 0,
+            stdin: None,
+            signals: None,
+            pty: None,
+            env: Vec::new(),
+            started: false,
+            subsystem: false,
+            program: None,
+            pending: VecDeque::new(),
+            pending_bytes: 0,
+            exit: None,
+            finished: false,
+            reported: false,
+            sequence: None,
+            eof_sent: false,
+            close_sent: false,
+            close_received: false,
+            client_eof: false,
+            client_eof_after: None,
+            started_at: None,
+            awaiting_confirmation: Some(pending),
+        }
+    }
+
     /// Ends the input of the channel's program and hands it over, to be wound down.
     pub(crate) fn end_input(&mut self) -> Option<Program> {
         self.stdin = None;
@@ -358,7 +447,7 @@ impl Channel {
     /// The status of a session whose program returned while its output still waits for the
     /// client, so that its end has not been reported.
     pub(crate) fn unreported_end(&self) -> Option<ExitStatus> {
-        let ended = !self.finished && self.kind == ChannelKind::Session;
+        let ended = !self.finished && !self.reported && self.kind == ChannelKind::Session;
         self.exit.clone().filter(|_| ended)
     }
 }
@@ -450,6 +539,16 @@ impl Session {
                         self.record_stray_data(id, m, r);
                     }
                     return self.unknown_channel(id, m).await;
+                }
+                // After its CLOSE the client has nothing more to say on a channel the
+                // server still holds for its program.
+                if m != msg::CHANNEL_CLOSE
+                    && self.channels.get(&id).is_some_and(|c| c.close_received)
+                {
+                    if matches!(m, msg::CHANNEL_DATA | msg::CHANNEL_EXTENDED_DATA) {
+                        self.record_stray_data(id, m, r);
+                    }
+                    return Ok(());
                 }
                 match m {
                     msg::CHANNEL_WINDOW_ADJUST => self.on_window_adjust(id, r).await,
@@ -757,8 +856,9 @@ impl Session {
             for n in numbers.into_iter().flatten() {
                 self.held_numbers.remove(&n);
             }
+            // No socket file stays behind for the empty path.
             if granted
-                && policy.rebind_after_cancel
+                && (policy.rebind_after_cancel || path.is_empty())
                 && let Some(i) = known
             {
                 self.sockets.remove(i);
@@ -766,11 +866,15 @@ impl Session {
             granted
         } else {
             let permitted = self.auth.permits.is_none_or(|p| p.port_forwarding);
-            let accepted = permitted
+            let mut accepted = permitted
                 && known.is_none()
-                && !path.is_empty()
+                && (!path.is_empty() || policy.grant_empty_path)
                 && path.len() <= policy.max_path
                 && self.sockets.len() < MAX_FORWARDS;
+            // The empty path names no file.
+            if accepted && policy.check_path && !path.is_empty() {
+                accepted = self.socket_path_free(path).await;
+            }
             if accepted {
                 let numbers = self.hold_numbers(policy.listener_channels);
                 self.sockets.push(GrantedSocket {
@@ -788,6 +892,81 @@ impl Session {
             accepted,
         });
         Ok(accepted)
+    }
+
+    /// Whether a socket can be bound at `path` (`streamlocal_forward.check_path`).
+    async fn socket_path_free(&mut self, path: &[u8]) -> bool {
+        let Some(fs) = self.handler.file_system() else {
+            return true;
+        };
+        let Some((username, principal)) = self.auth.authenticated.clone() else {
+            return false;
+        };
+        let ctx = crate::files::FileContext {
+            conn: self.conn.clone(),
+            username,
+            principal,
+            channel: 0,
+            protocol: FileProtocol::Sftp,
+        };
+        let path = String::from_utf8_lossy(path);
+        // The server's working directory is `/`.
+        let path = if path.starts_with('/') {
+            path.into_owned()
+        } else {
+            format!("/{path}")
+        };
+        let sftp = self.persona.sftp.as_ref();
+        let wait = sftp.map_or(SOCKET_CHECK_MS, |p| p.limits.fs_timeout_ms);
+        let check = async {
+            match fs.bind_socket(&ctx, &path).await {
+                Ok(()) => true,
+                Err(FsError::Unsupported) => could_bind(fs.as_ref(), &ctx, &path).await,
+                Err(_) => false,
+            }
+        };
+        tokio::time::timeout(Duration::from_millis(wait), check)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// The path of a granted forward that a `direct-streamlocal` open of `path` reaches
+    /// (`streamlocal_forward.loop_back`).
+    fn looped_socket(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let policy = self.persona.connection.streamlocal_forward?;
+        let granted = self
+            .sockets
+            .iter()
+            .any(|s| s.numbers.is_some() && s.path == path);
+        (policy.loop_back && granted).then(|| path.to_vec())
+    }
+
+    /// The channel to the client for a connection this connection made to its own forward.
+    fn open_looped(&mut self, path: &[u8], stream: BoxedIo) -> Flow {
+        if self.channels_total >= self.persona.limits.max_channels_total {
+            return Ok(());
+        }
+        let c = &self.persona.connection;
+        let (window, max_packet) = (c.forwarding_window(), c.max_packet_size);
+        let id = self.take_number();
+        self.channels_total = self.channels_total.saturating_add(1);
+        self.summary.channels_opened = self.channels_total;
+        let mut w = Writer::message(msg::CHANNEL_OPEN);
+        w.str("forwarded-streamlocal@openssh.com")
+            .u32(id)
+            .u32(window)
+            .u32(max_packet)
+            .string(path)
+            .str("");
+        let pending = PendingOpen {
+            stream,
+            request: "forwarded-streamlocal@openssh.com",
+            address: self.recorded_socket(path).unwrap_or_default(),
+            port: 0,
+        };
+        let channel = Channel::opened_by_us(self.channels_total, window, pending);
+        self.channels.insert(id, channel);
+        self.send(w.into_vec())
     }
 
     async fn on_channel_open(&mut self, mut r: Reader<'_>) -> Flow {
@@ -862,6 +1041,8 @@ impl Session {
         }
         let mut close_at_once = false;
         let mut relay_stream: Option<BoxedIo> = None;
+        // A forward of this connection that the open reaches, and its end of the pipe.
+        let mut loop_to: Option<(Vec<u8>, BoxedIo)> = None;
         let channel_kind = match kind.as_str() {
             "session" => {
                 if self.fault_ends(false, r.remaining()) {
@@ -979,6 +1160,18 @@ impl Session {
                     }
                 }
             }
+            "direct-streamlocal@openssh.com" => {
+                let path = r.string().map(<[u8]>::to_vec).unwrap_or_default();
+                let allowed = self.auth.permits.is_none_or(|p| p.port_forwarding);
+                let Some(path) = self.looped_socket(&path).filter(|_| allowed) else {
+                    let refusal = c.direct_streamlocal.as_ref();
+                    return refuse(self, refusal.unwrap_or(&c.unknown_channel_type), event);
+                };
+                let (near, far) = tokio::io::duplex(LOOP_BUFFER);
+                relay_stream = Some(Box::new(near));
+                loop_to = Some((path, Box::new(far)));
+                ChannelKind::Relay { captured: 0 }
+            }
             _ => return refuse(self, &c.unknown_channel_type, event),
         };
         let our_window = match channel_kind {
@@ -999,6 +1192,9 @@ impl Session {
                 local_window: u64::from(our_window),
                 consumed: Arc::new(Consumed::default()),
                 consumed_acked: 0,
+                window_max: u64::from(our_window),
+                excess: 0,
+                delivered: 0,
                 stdin: None,
                 signals: None,
                 pty: None,
@@ -1010,6 +1206,8 @@ impl Session {
                 pending_bytes: 0,
                 exit: None,
                 finished: false,
+                reported: false,
+                sequence: None,
                 eof_sent: false,
                 close_sent: false,
                 close_received: false,
@@ -1023,6 +1221,10 @@ impl Session {
             *server_channel = Some(id);
         }
         self.emit(event);
+        // The listening end hears of the connection before the connecting one does.
+        if let Some((path, stream)) = loop_to {
+            self.open_looped(&path, stream)?;
+        }
         let mut w = Writer::message(msg::CHANNEL_OPEN_CONFIRMATION);
         w.u32(peer).u32(id).u32(our_window).u32(c.max_packet_size);
         self.send(w.into_vec())?;
@@ -1093,11 +1295,40 @@ impl Session {
         let len64 = u64::try_from(len).unwrap_or(u64::MAX);
         let max_packet =
             usize::try_from(self.persona.connection.max_packet_size).unwrap_or(usize::MAX);
-        let over = self
-            .channels
-            .get(&id)
-            .is_some_and(|ch| len64 > ch.local_window || len > max_packet);
+        let overrun = self.persona.connection.window_overrun;
+        // With a grace the server drops what it cannot take without a word.
+        let dropped = overrun.is_some()
+            && (len > max_packet
+                || self
+                    .channels
+                    .get(&id)
+                    .is_some_and(|c| c.kind == ChannelKind::Session && !c.started));
+        if dropped {
+            let kept = self.refused_data(data);
+            if let Some(event) = self.data_event(id, kept, true) {
+                self.emit(event);
+            }
+            return Ok(());
+        }
+        let over = match (overrun, self.channels.get_mut(&id)) {
+            // Beyond the window: taken while the excess stays within the grace.
+            (Some(grace), Some(ch)) if len64 > ch.local_window => {
+                ch.excess = ch
+                    .excess
+                    .saturating_add(len64.saturating_sub(ch.local_window));
+                ch.local_window = 0;
+                let share = ch.window_max / 100 * u64::from(grace.grace_percent);
+                ch.excess > share
+            }
+            (Some(_), Some(ch)) => {
+                ch.excess = 0;
+                false
+            }
+            (None, Some(ch)) => len64 > ch.local_window || len > max_packet,
+            (_, None) => false,
+        };
         if over {
+            self.current_channel = Some(id);
             // The server does not take it: what was in it is recorded before the reaction.
             let kept = self.refused_data(data);
             if let Some(event) = self.data_event(id, kept, true) {
@@ -1121,14 +1352,18 @@ impl Session {
             _ if len == 0 => {}
             ChannelKind::Session if !extended && ch.started && ch.stdin.is_some() => {
                 let delivered = ch.stdin.as_ref().is_some_and(|tx| tx.send(data));
-                if !delivered {
+                if delivered {
+                    ch.delivered = ch.delivered.saturating_add(len64);
+                } else {
                     ch.consumed.bytes.fetch_add(len64, Ordering::Relaxed);
                 }
                 unread = !delivered;
             }
             ChannelKind::Relay { .. } => {
                 let delivered = ch.stdin.as_ref().is_some_and(|tx| tx.send(data));
-                if !delivered {
+                if delivered {
+                    ch.delivered = ch.delivered.saturating_add(len64);
+                } else {
                     ch.consumed.bytes.fetch_add(len64, Ordering::Relaxed);
                 }
             }
@@ -1169,11 +1404,35 @@ impl Session {
     }
 
     async fn on_close(&mut self, id: u32) -> Flow {
+        let waits = self.persona.connection.session.close_while_running.clone();
         let Some(ch) = self.channels.get_mut(&id) else {
             return Ok(());
         };
+        if ch.close_received {
+            return Ok(());
+        }
         ch.close_received = true;
         let peer = ch.peer;
+        let running = ch.kind == ChannelKind::Session
+            && ch.exit.is_none()
+            && !ch.finished
+            && !ch.close_sent
+            && ch.program.is_some();
+        if let Some(policy) = waits.filter(|_| running) {
+            if let Some(signal) = policy.terminal_signal.filter(|_| ch.pty.is_some()) {
+                return self.hang_up(id, signal).await;
+            }
+            // The program's input ends and nobody takes its output; CLOSE is answered when
+            // it has ended (`backend_finished`).
+            ch.stdin = None;
+            ch.signals = None;
+            ch.pending.clear();
+            ch.pending_bytes = 0;
+            if let Some(program) = &ch.program {
+                program.discard_output();
+            }
+            return Ok(());
+        }
         let reply = !ch.close_sent;
         ch.close_sent = true;
         let ended = ch.unreported_end();
@@ -1194,6 +1453,64 @@ impl Session {
                 channel: id,
                 status,
             });
+        }
+        Ok(())
+    }
+
+    /// The client closed a session with a terminal whose program runs: the terminal goes,
+    /// and the client hears that the program was ended by `signal`.
+    async fn hang_up(&mut self, id: u32, signal: String) -> Flow {
+        let Some(ch) = self.channels.get_mut(&id) else {
+            return Ok(());
+        };
+        let program = ch.end_input();
+        ch.close_sent = true;
+        ch.finished = true;
+        ch.pending.clear();
+        ch.pending_bytes = 0;
+        let peer = ch.peer;
+        let status = ExitStatus::Signal {
+            name: signal,
+            core_dumped: false,
+            message: String::new(),
+        };
+        self.send_end(peer, &status)?;
+        if let Some(program) = program {
+            self.flush().await?;
+            program.wind_down(self.close_grace()).await;
+        }
+        self.channels.remove(&id);
+        self.emit(SshEvent::SessionEnded {
+            channel: id,
+            status,
+        });
+        Ok(())
+    }
+
+    /// `exit-status` or `exit-signal`, then CLOSE: the end of a session the client has
+    /// already closed.
+    fn send_end(&mut self, peer: u32, status: &ExitStatus) -> Flow {
+        if let Some(message) = exit_message(peer, status) {
+            self.send(message)?;
+        }
+        let mut w = Writer::message(msg::CHANNEL_CLOSE);
+        w.u32(peer);
+        self.send(w.into_vec())
+    }
+
+    /// Whether channel output waits for the key exchange to end (`rekey.serve_during_kex`).
+    fn output_held_by_kex(&self) -> bool {
+        self.persona.rekey.serve_during_kex
+            && self.first_kex_done
+            && (self.out_kex_active || self.kex.client_in_kex())
+    }
+
+    /// Sends what waited for the key exchange to end.
+    pub(crate) fn resume_output(&mut self) -> Flow {
+        let ids: Vec<u32> = self.channels.keys().copied().collect();
+        for id in ids {
+            self.pump(id)?;
+            self.try_finish(id)?;
         }
         Ok(())
     }
@@ -1268,6 +1585,7 @@ impl Session {
             && let Some(ch) = self.channels.get_mut(&id)
         {
             ch.local_window = ch.local_window.saturating_add(u64::from(extra));
+            ch.window_max = ch.window_max.saturating_add(u64::from(extra));
             let mut w = Writer::message(msg::CHANNEL_WINDOW_ADJUST);
             w.u32(ch.peer).u32(extra);
             self.send(w.into_vec())?;
@@ -1738,41 +2056,14 @@ impl Session {
             .u32(port)
             .str(&conn.originator)
             .u32(conn.originator_port);
-        self.channels.insert(
-            id,
-            Channel {
-                serial: self.channels_total,
-                peer: 0,
-                kind: ChannelKind::Relay { captured: 0 },
-                remote_window: 0,
-                remote_max_packet: 0,
-                local_window: u64::from(window),
-                consumed: Arc::new(Consumed::default()),
-                consumed_acked: 0,
-                stdin: None,
-                signals: None,
-                pty: None,
-                env: Vec::new(),
-                started: false,
-                subsystem: false,
-                program: None,
-                pending: VecDeque::new(),
-                pending_bytes: 0,
-                exit: None,
-                finished: false,
-                eof_sent: false,
-                close_sent: false,
-                close_received: false,
-                client_eof: false,
-                client_eof_after: None,
-                started_at: None,
-                awaiting_confirmation: Some(PendingOpen {
-                    stream: conn.stream,
-                    address,
-                    port,
-                }),
-            },
-        );
+        let pending = PendingOpen {
+            stream: conn.stream,
+            request: "forwarded-tcpip",
+            address,
+            port,
+        };
+        let channel = Channel::opened_by_us(self.channels_total, window, pending);
+        self.channels.insert(id, channel);
         self.send(w.into_vec())
     }
 
@@ -1791,12 +2082,12 @@ impl Session {
         } else {
             None
         };
-        let (address, port) = pending
-            .as_ref()
-            .map(|p| (p.address.clone(), p.port))
-            .unwrap_or_default();
+        let (request, address, port) = pending.as_ref().map_or_else(
+            || ("forwarded-tcpip", String::new(), 0),
+            |p| (p.request, p.address.clone(), p.port),
+        );
         self.emit(SshEvent::RemoteForward {
-            request: "forwarded-tcpip".into(),
+            request: request.into(),
             address,
             port,
             accepted: parsed.is_some(),
@@ -1830,7 +2121,7 @@ impl Session {
         let Some(ch) = self.channel_of(o.channel) else {
             return Ok(());
         };
-        if ch.eof_sent || ch.close_sent || o.data.is_empty() {
+        if ch.eof_sent || ch.close_sent || ch.close_received || o.data.is_empty() {
             return Ok(());
         }
         ch.pending_bytes = ch.pending_bytes.saturating_add(o.data.len());
@@ -1850,6 +2141,9 @@ impl Session {
 
     /// Sends pending output within the client's window and packet size.
     fn pump(&mut self, id: u32) -> Flow {
+        if self.output_held_by_kex() {
+            return Ok(());
+        }
         let our_max = usize::try_from(self.persona.connection.max_packet_size).unwrap_or(32_768);
         let mut messages = Vec::new();
         if let Some(ch) = self.channels.get_mut(&id) {
@@ -1942,19 +2236,36 @@ impl Session {
         let session = half(c.initial_window_size.max(session));
         let forward = half(c.forwarding_window());
         let set = u64::from(c.window_adjust_threshold);
+        let by_use = c.adjust_window_by_use;
+        let buffer = u64::from(c.program_input_buffer);
         let mut messages = Vec::new();
         for ch in self.channels.values_mut() {
-            if ch.close_sent {
+            if ch.close_sent || ch.close_received {
                 continue;
             }
+            let input_buffer = if ch.kind == ChannelKind::Session {
+                buffer
+            } else {
+                0
+            };
             let threshold = match ch.kind {
                 _ if set > 0 => set,
                 ChannelKind::Session => session,
                 _ => forward,
             };
+            // What waits in the program's input buffer counts as consumed.
+            let read = ch.consumed.read.load(Ordering::Relaxed);
+            let buffered = ch.delivered.saturating_sub(read).min(input_buffer);
             let consumed = ch.consumed.bytes.load(Ordering::Relaxed);
+            let consumed = consumed.saturating_add(buffered);
             let delta = consumed.saturating_sub(ch.consumed_acked);
-            if delta >= threshold {
+            let due = if by_use {
+                let used = ch.window_max.saturating_sub(ch.local_window);
+                delta > 0 && (used >= threshold || ch.local_window < ch.window_max / 2)
+            } else {
+                delta >= threshold
+            };
+            if due {
                 let n = u32::try_from(delta).unwrap_or(u32::MAX);
                 ch.consumed_acked = ch.consumed_acked.saturating_add(u64::from(n));
                 ch.local_window = ch.local_window.saturating_add(u64::from(n));
@@ -1975,10 +2286,31 @@ impl Session {
         while let Ok(o) = self.out_rx_try_recv() {
             self.queue_output(o)?;
         }
+        let waits = self.persona.connection.session.close_while_running.clone();
         let Some(ch) = self.channel_of(tag) else {
             return Ok(());
         };
-        let status = status.unwrap_or(ExitStatus::None);
+        let mut status = status.unwrap_or(ExitStatus::None);
+        if ch.close_received && !ch.close_sent {
+            // The client closed while the program ran.
+            let wrote = ch.program.as_ref().is_some_and(Program::wrote_discarded);
+            if wrote && let Some(name) = waits.and_then(|w| w.broken_pipe_signal) {
+                status = ExitStatus::Signal {
+                    name,
+                    core_dumped: false,
+                    message: String::new(),
+                };
+            }
+            ch.close_sent = true;
+            let peer = ch.peer;
+            self.send_end(peer, &status)?;
+            self.channels.remove(&tag.number);
+            self.emit(SshEvent::SessionEnded {
+                channel: tag.number,
+                status,
+            });
+            return Ok(());
+        }
         ch.exit = Some(status);
         self.try_finish(tag.number)
     }
@@ -2039,57 +2371,48 @@ impl Session {
         let client_eof = self.channels.get(&id).is_some_and(|c| c.client_eof);
         let subsystem = self.channels.get(&id).is_some_and(|c| c.subsystem);
         let eof_after = self.channels.get(&id).and_then(|c| c.client_eof_after);
+        let ahead = session.exit_status_before_held_output && !is_relay;
+        // Whether output still waits for the client, and whether there is anything to say
+        // about an end before it has gone.
         let ready = self
             .channels
             .get(&id)
-            .is_some_and(|c| !c.finished && c.pending.is_empty() && c.exit.is_some());
-        if !ready {
+            .filter(|c| !c.finished && c.exit.is_some())
+            .map(|c| (!c.pending.is_empty(), c.reported, c.sequence.clone()));
+        let Some((held, reported, drawn)) = ready else {
+            return Ok(());
+        };
+        if held && (!ahead || reported) {
             return Ok(());
         }
-        let sequence = if is_relay {
-            vec![CloseStep::Eof, CloseStep::Close]
-        } else {
-            self.close_sequence(has_pty, subsystem, client_eof, eof_after)
+        let sequence = match drawn {
+            Some(sequence) => sequence,
+            None if is_relay => vec![CloseStep::Eof, CloseStep::Close],
+            None => self.close_sequence(has_pty, subsystem, client_eof, eof_after),
         };
         let Some(ch) = self.channels.get_mut(&id) else {
             return Ok(());
         };
-        if ch.finished || !ch.pending.is_empty() {
-            return Ok(());
-        }
         let Some(status) = ch.exit.clone() else {
             return Ok(());
         };
-        ch.finished = true;
         ch.stdin = None;
         ch.signals = None;
+        if held {
+            ch.reported = true;
+            ch.sequence = Some(sequence.clone());
+        } else {
+            ch.finished = true;
+        }
         let peer = ch.peer;
         let mut messages = Vec::new();
         for step in sequence {
             match step {
-                CloseStep::ExitStatus => match &status {
-                    ExitStatus::Code { code } => {
-                        let mut w = Writer::message(msg::CHANNEL_REQUEST);
-                        w.u32(peer).str("exit-status").bool(false).u32(*code);
-                        messages.push(w.into_vec());
-                    }
-                    ExitStatus::Signal {
-                        name,
-                        core_dumped,
-                        message,
-                    } => {
-                        let mut w = Writer::message(msg::CHANNEL_REQUEST);
-                        w.u32(peer)
-                            .str("exit-signal")
-                            .bool(false)
-                            .str(name)
-                            .bool(*core_dumped)
-                            .str(message)
-                            .str("");
-                        messages.push(w.into_vec());
-                    }
-                    ExitStatus::None => {}
-                },
+                CloseStep::ExitStatus if !reported => {
+                    messages.extend(exit_message(peer, &status));
+                }
+                // EOF and CLOSE follow the output still held.
+                CloseStep::Eof | CloseStep::Close if held => {}
                 CloseStep::Eof if !ch.eof_sent => {
                     ch.eof_sent = true;
                     let mut w = Writer::message(msg::CHANNEL_EOF);
@@ -2102,7 +2425,7 @@ impl Session {
                     w.u32(peer);
                     messages.push(w.into_vec());
                 }
-                CloseStep::Eow if !ch.client_eof && eow_allowed => {
+                CloseStep::Eow if !reported && !ch.client_eof && eow_allowed => {
                     let mut w = Writer::message(msg::CHANNEL_REQUEST);
                     w.u32(peer).str("eow@openssh.com").bool(false);
                     messages.push(w.into_vec());
@@ -2114,7 +2437,7 @@ impl Session {
         if remove {
             self.channels.remove(&id);
         }
-        if !is_relay {
+        if !is_relay && !reported {
             self.emit(SshEvent::SessionEnded {
                 channel: id,
                 status,
@@ -2125,6 +2448,31 @@ impl Session {
         }
         Ok(())
     }
+}
+
+/// `exit-status` or `exit-signal` for a session's end.
+fn exit_message(peer: u32, status: &ExitStatus) -> Option<Vec<u8>> {
+    let mut w = Writer::message(msg::CHANNEL_REQUEST);
+    match status {
+        ExitStatus::Code { code } => {
+            w.u32(peer).str("exit-status").bool(false).u32(*code);
+        }
+        ExitStatus::Signal {
+            name,
+            core_dumped,
+            message,
+        } => {
+            w.u32(peer)
+                .str("exit-signal")
+                .bool(false)
+                .str(name)
+                .bool(*core_dumped)
+                .str(message)
+                .str("");
+        }
+        ExitStatus::None => return None,
+    }
+    Some(w.into_vec())
 }
 
 /// RFC 4254 §8: opcodes 1 to 159 take a uint32; TTY_OP_END or a higher opcode ends the list.
@@ -2145,13 +2493,92 @@ fn modes_readable(mut modes: &[u8]) -> bool {
 mod tests {
     use std::sync::atomic::AtomicU32;
 
+    use bytes::Bytes;
+    use rsh_base::{BoxFuture, ConnInfo};
+
     use super::*;
+    use crate::files::{FileAttributes, mode};
 
     struct Dropped(Arc<AtomicU32>);
 
     impl Drop for Dropped {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A file system with no sockets of its own: `/`, `/home/u` (the account's, uid 7),
+    /// `/tmp` (anyone's), `/etc` (root's) and the file `/tmp/taken`.
+    struct Plain;
+
+    impl SshFileSystem for Plain {
+        fn home<'a>(&'a self, _: &'a crate::files::FileContext) -> BoxFuture<'a, String> {
+            Box::pin(async { "/home/u".to_owned() })
+        }
+
+        fn stat<'a>(
+            &'a self,
+            _: &'a crate::files::FileContext,
+            path: &'a str,
+            _: bool,
+        ) -> BoxFuture<'a, Result<FileAttributes, FsError>> {
+            let found = match path {
+                "/" | "/etc" => Some((mode::S_IFDIR | 0o755, 0)),
+                "/home/u" => Some((mode::S_IFDIR | 0o700, 7)),
+                "/tmp" => Some((mode::S_IFDIR | 0o1777, 0)),
+                "/tmp/taken" => Some((mode::S_IFREG | 0o644, 0)),
+                _ => None,
+            };
+            Box::pin(async move {
+                let (permissions, uid) = found.ok_or(FsError::NotFound)?;
+                Ok(FileAttributes {
+                    permissions: Some(permissions),
+                    uid: Some(uid),
+                    ..FileAttributes::default()
+                })
+            })
+        }
+
+        fn read_dir<'a>(
+            &'a self,
+            _: &'a crate::files::FileContext,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<crate::files::DirEntry>, FsError>> {
+            Box::pin(async { Err(FsError::Unsupported) })
+        }
+
+        fn read<'a>(
+            &'a self,
+            _: &'a crate::files::FileContext,
+            _: &'a str,
+            _: u64,
+            _: u32,
+        ) -> BoxFuture<'a, Result<Bytes, FsError>> {
+            Box::pin(async { Err(FsError::Unsupported) })
+        }
+    }
+
+    /// Without `bind_socket`, what `bind` would say is told from the directory's attributes.
+    #[tokio::test]
+    async fn a_socket_path_is_judged_by_its_directory() {
+        let ctx = crate::files::FileContext {
+            conn: ConnInfo::for_test(),
+            username: "u".to_owned(),
+            principal: "u".to_owned(),
+            channel: 0,
+            protocol: FileProtocol::Sftp,
+        };
+        for (path, free) in [
+            ("/tmp/sock", true),
+            ("/home/u/sock", true),
+            ("/tmp/taken", false),
+            ("/tmp", false),
+            ("/etc/sock", false),
+            ("/sock", false),
+            ("/nowhere/sock", false),
+            ("/tmp/taken/sock", false),
+        ] {
+            assert_eq!(could_bind(&Plain, &ctx, path).await, free, "{path}");
         }
     }
 

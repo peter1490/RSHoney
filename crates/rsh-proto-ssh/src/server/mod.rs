@@ -17,6 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{Duration, Instant};
 
+use crate::admission::Outcome;
 use crate::backend::{ChannelTag, ExitStatus, Output};
 use crate::budget::Allowance;
 use crate::events::{AnomalyKind, EndReason, SshEvent};
@@ -89,7 +90,14 @@ pub(crate) struct AuthState {
     pub banner_sent: bool,
     pub requests: u32,
     pub failures: u32,
+    /// Account and service of the first USERAUTH_REQUEST.
     pub first: Option<(Vec<u8>, Vec<u8>)>,
+    /// The style that request's user name carried (`auth.user_name_suffixes`).
+    pub first_style: Option<Vec<u8>>,
+    /// A credential was put to the test (see [`crate::admission::Outcome::AuthFailed`]).
+    pub attempted: bool,
+    /// Debug messages owed for accepted keys (`publickey.accepted_key_debug`).
+    pub key_debugs: u32,
     pub kbd_pending: Option<auth::KbdPending>,
     pub gss_pending: Option<auth::GssPending>,
     /// `(username, principal)` once authenticated.
@@ -200,6 +208,10 @@ pub(crate) struct Session {
     /// Idle time of the server before the connection arrived (`None`: never active).
     idle_at_start: Option<Duration>,
     grace_disarmed: bool,
+    /// The login grace time ran out before the client had authenticated.
+    grace_expired: bool,
+    /// Drawn for this connection within `timeouts.login_grace_jitter_ms`.
+    grace_extra_ms: u64,
     keepalive: KeepAliveState,
     pub(crate) summary: SshSummary,
 }
@@ -213,6 +225,10 @@ impl Session {
         env: Arc<dyn Env>,
     ) -> Self {
         let now = Instant::now();
+        let grace_extra_ms = match persona.timeouts.login_grace_jitter_ms {
+            0 => 0,
+            jitter => crate::rng::uniform(env.as_ref(), 0, jitter.saturating_sub(1)),
+        };
         let id = &persona.identification;
         let activity = (id.delay_after_idle.is_some() || id.kexinit_delay_after_idle.is_some())
             .then(|| activity::Activity::for_persona(&persona));
@@ -286,6 +302,8 @@ impl Session {
             activity,
             idle_at_start,
             grace_disarmed: false,
+            grace_expired: false,
+            grace_extra_ms,
             keepalive: KeepAliveState::default(),
             summary: SshSummary::default(),
         }
@@ -325,6 +343,15 @@ impl Session {
         self.end_programs().await;
         self.summary.bytes_in = self.dec.bytes;
         self.summary.bytes_out = self.enc.bytes;
+        self.summary.admission = if self.auth.authenticated.is_some() {
+            Outcome::Authenticated
+        } else if self.grace_expired {
+            Outcome::GraceExceeded
+        } else if self.auth.attempted {
+            Outcome::AuthFailed
+        } else {
+            Outcome::NoAuth
+        };
         self.summary.end = Some(reason.clone());
         self.emit(SshEvent::Disconnected { reason });
         self.summary
@@ -674,12 +701,10 @@ impl Session {
             self.flush().await?;
         }
         let limit = self.persona.limits.max_identification_line;
-        let deadline = self
-            .persona
-            .timeouts
-            .identification_ms
-            .or(self.persona.timeouts.login_grace_ms)
-            .and_then(|ms| after(self.started, ms));
+        let deadline = match self.persona.timeouts.identification_ms {
+            Some(ms) => after(self.started, ms),
+            None => self.login_grace(),
+        };
         let policy = self.persona.identification.client_line.clone();
         let mut pre_lines: Vec<Vec<u8>> = Vec::new();
         loop {
@@ -842,6 +867,7 @@ impl Session {
             Some(d) => match tokio::time::timeout_at(d, read).await {
                 Ok(r) => r,
                 Err(_) => {
+                    self.grace_expired |= self.login_grace().is_some_and(|at| Instant::now() >= at);
                     let reaction = self.persona.timeouts.on_identification_timeout.clone();
                     self.react(
                         AnomalyKind::IdentificationTimeout,
@@ -880,6 +906,20 @@ impl Session {
         self.out_kex_active || self.channels.values().any(|c| c.pending_bytes > limit)
     }
 
+    /// When authentication must have succeeded by.
+    fn login_grace(&self) -> Option<Instant> {
+        let ms = self.persona.timeouts.login_grace_ms?;
+        after(self.started, ms.saturating_add(self.grace_extra_ms))
+    }
+
+    /// Whether message `m`, which nothing waits for, ends the connection
+    /// (`auth.close_on_stray_messages`).
+    fn closes_as_stray(&self, m: u8) -> bool {
+        self.auth.authenticated.is_none()
+            && self.auth.requests > 0
+            && self.persona.auth.close_on_stray_messages.contains(&m)
+    }
+
     fn next_deadline(&self) -> Option<Instant> {
         let mut best: Option<Instant> = None;
         let mut consider = |t: Option<Instant>| {
@@ -889,7 +929,7 @@ impl Session {
         };
         let t = &self.persona.timeouts;
         if self.auth.authenticated.is_none() && !self.grace_disarmed {
-            consider(t.login_grace_ms.and_then(|ms| after(self.started, ms)));
+            consider(self.login_grace());
         }
         if self.auth.authenticated.is_some() {
             consider(t.idle_ms.and_then(|ms| after(self.last_rx, ms)));
@@ -1096,10 +1136,16 @@ impl Session {
             self.packets_before_kexinit = self.packets_before_kexinit.saturating_add(1);
         }
         let strict_initial = self.strict && !self.first_kex_done;
+        // During a re-key the reference answers no ping.
+        let serving_kex = self.persona.rekey.serve_during_kex && self.first_kex_done;
+        let in_kex = self.out_kex_active || self.kex.client_in_kex();
         if let Some(ping) = self.persona.transport.ping.clone()
             && (m == ping.request || m == ping.reply)
             && !strict_initial
         {
+            if serving_kex && in_kex {
+                return Ok(());
+            }
             return self.on_ping(&ping, &payload).await;
         }
         if !self.first_kex_done
@@ -1159,7 +1205,7 @@ impl Session {
             msg::KEXINIT => self.on_kexinit(payload).await,
             msg::NEWKEYS => self.on_newkeys().await,
             30..=49 => self.on_kex_message(m, payload).await,
-            _ if self.kex.client_in_kex() => {
+            _ if self.kex.client_in_kex() && !serving_kex => {
                 self.violation(
                     AnomalyKind::KexUnexpectedMessage,
                     |v| &v.kex_unexpected_message,
@@ -1178,7 +1224,13 @@ impl Session {
             msg::SERVICE_REQUEST => self.on_service_request(payload).await,
             msg::EXT_INFO => self.on_client_ext_info(&payload).await,
             msg::USERAUTH_REQUEST => self.on_userauth_request(payload).await,
-            msg::USERAUTH_INFO_RESPONSE => self.on_info_response(payload).await,
+            msg::USERAUTH_INFO_RESPONSE
+                if self.auth.kbd_pending.is_some()
+                    || self.auth.gss_pending.is_some()
+                    || !self.closes_as_stray(m) =>
+            {
+                self.on_info_response(payload).await
+            }
             msg::USERAUTH_GSSAPI_ERRTOK if self.auth.gss_pending.is_some() => {
                 // RFC 4462 §3.9: the client's last word on the attempt, never answered.
                 self.on_gssapi_error_token(&payload);
@@ -1195,6 +1247,14 @@ impl Session {
                         .await;
                 }
                 self.on_connection_message(m, payload).await
+            }
+            _ if self.closes_as_stray(m) => {
+                self.react(
+                    AnomalyKind::UnexpectedMessage,
+                    Reaction::Close,
+                    format!("message {m} that no authentication exchange asked for"),
+                )
+                .await
             }
             msg::SERVICE_ACCEPT | 51..=60 | 62..=79 => {
                 self.violation(
@@ -1299,10 +1359,11 @@ impl Session {
         let t = self.persona.timeouts.clone();
         if self.auth.authenticated.is_none()
             && !self.grace_disarmed
-            && let Some(at) = t.login_grace_ms.and_then(|ms| after(self.started, ms))
+            && let Some(at) = self.login_grace()
             && now >= at
         {
             self.grace_disarmed = true;
+            self.grace_expired = true;
             self.react(
                 AnomalyKind::LoginGraceTimeout,
                 t.on_login_grace.clone(),

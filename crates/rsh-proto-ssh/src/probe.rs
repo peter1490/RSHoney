@@ -1590,9 +1590,11 @@ macro_rules! scenario {
     };
 }
 
+mod conversations;
+
 /// The scenario catalogue (order is stable).
 pub fn scenarios() -> Vec<Scenario> {
-    vec![
+    let mut all = vec![
         scenario!(
             "kex-curve25519",
             "Identification, curve25519 key exchange with ext-info-c and strict KEX, what follows NEWKEYS",
@@ -2811,7 +2813,9 @@ pub fn scenarios() -> Vec<Scenario> {
                 }
             }
         ),
-    ]
+    ];
+    all.extend(conversations::scenarios());
+    all
 }
 
 /// Runs `scenario` on `io` and returns the transcript.
@@ -2880,8 +2884,8 @@ impl AuthPolicy for AccountPolicy {
 
 /// Answers the scenario commands the way the reference's shell did (lab harness only; a
 /// production decoy uses a twin or an emulator): `echo X` prints `X`, `echo X >&2; exit N`
-/// prints `X` on stderr and exits `N`, `cat` echoes stdin; everything else exits 127 with
-/// bash's message. Subsystems are refused.
+/// prints `X` on stderr and exits `N`, `cat` echoes stdin, `sleep N` waits, `yes` writes until
+/// it cannot; everything else exits 127 with bash's message. Subsystems are refused.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScriptedBackend;
 
@@ -2941,6 +2945,18 @@ impl SessionBackend for ScriptedBackend {
                         line.extend_from_slice(nl);
                         let _ = stdout.write_all(&line).await;
                         return ExitStatus::Code { code: 0 };
+                    }
+                    if let Some(seconds) = cmd.strip_prefix("sleep ")
+                        && let Ok(seconds) = seconds.trim().parse::<u64>()
+                    {
+                        tokio::time::sleep(Duration::from_secs(seconds.min(60))).await;
+                        return ExitStatus::Code { code: 0 };
+                    }
+                    if cmd == "yes" {
+                        // A block at a time, as `yes` writes.
+                        let block = b"y\n".repeat(2048);
+                        while stdout.write_all(&block).await.is_ok() {}
+                        return ExitStatus::Code { code: 1 };
                     }
                     let first = cmd.split_whitespace().next().unwrap_or("").to_owned();
                     let msg = format!("bash: line 1: {first}: command not found");

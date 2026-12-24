@@ -79,6 +79,11 @@ pub struct SshPersona {
     /// own for it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub account_umasks: std::collections::BTreeMap<String, u32>,
+    /// Which connections the server takes at all, as observed on the reference. The engine
+    /// is given one connection and does not apply it: whoever accepts connections does, with
+    /// [`Admission`](crate::admission::Admission).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<crate::admission::AdmissionPolicy>,
 }
 
 /// Line terminator of lines the server sends before the binary protocol.
@@ -561,6 +566,11 @@ pub struct PublicKeyPolicy {
     /// Security keys (`sk-*`; the algorithms must also be in `accepted_algorithms`).
     #[serde(default)]
     pub security_keys: SecurityKeyPolicy,
+    /// SSH_MSG_DEBUG the client gets after USERAUTH_SUCCESS, once for each of its earlier
+    /// publickey requests (queries included) whose plain key the policy accepted, as a
+    /// server that reads `authorized_keys` notes what a line permits. `{user}`: the account.
+    #[serde(default)]
+    pub accepted_key_debug: Option<String>,
 }
 
 /// When a user certificate may authenticate (besides the policy's verdict and a valid
@@ -658,6 +668,7 @@ impl Default for PublicKeyPolicy {
             count_queries: true,
             certificates: CertificatePolicy::default(),
             security_keys: SecurityKeyPolicy::default(),
+            accepted_key_debug: None,
         }
     }
 }
@@ -726,6 +737,38 @@ pub struct AuthBehaviour {
     /// `on_unknown_service` applies as soon as the request arrives.
     #[serde(default)]
     pub unknown_service_fails_auth: bool,
+    /// The user name is followed by optional suffixes the account lookup ignores
+    /// (`user:style`, `user/role`, as OpenSSH reads them). `None`: the name is the account.
+    #[serde(default)]
+    pub user_name_suffixes: Option<UserNameSuffixes>,
+    /// A `gssapi-with-mic` request that lists mechanisms, none of which is taken up, fails
+    /// without counting towards `max_attempts`.
+    #[serde(default)]
+    pub unusable_gssapi_uncounted: bool,
+    /// The accounts whose `gssapi-with-mic` exchange is taken up: a server takes one up
+    /// only for an account that exists. Empty: any name.
+    #[serde(default)]
+    pub gssapi_accounts: Vec<String>,
+    /// Numbers of the authentication method range (60 to 79) that end the connection,
+    /// without a word, when they arrive after the first USERAUTH_REQUEST and no exchange is
+    /// waiting for them: the reference has taken their handlers away. Others get
+    /// `violations.unexpected_message`.
+    #[serde(default)]
+    pub close_on_stray_messages: Vec<u8>,
+}
+
+/// Suffixes of a user name. The account is the name up to the first `role` character and,
+/// before it, the first `style` character. A public-key signature covers the account, with
+/// the style of the connection's first request when it had one; a role is never covered.
+/// An empty style (`user:`) on a signature that would be accepted closes the connection, as
+/// the reference's two processes then disagree about the signed message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserNameSuffixes {
+    /// Introduces the style (`:`).
+    pub style: char,
+    /// Introduces the role (`/`).
+    pub role: char,
 }
 
 fn reaction_ignore() -> Reaction {
@@ -906,6 +949,31 @@ pub struct SessionPolicy {
     /// server's listening socket is a channel).
     #[serde(default)]
     pub agent_listener_channels: u32,
+    /// What a client's CLOSE does to a session whose program still runs. `None`: the CLOSE
+    /// is answered at once and the program wound down (`limits.close_grace_ms`).
+    #[serde(default)]
+    pub close_while_running: Option<CloseWhileRunning>,
+    /// What precedes EOF in the close sequence (`exit_status`, `eow`) goes out as soon as
+    /// the program returns, while output of its still waits for the client's window; EOF and
+    /// CLOSE follow that output.
+    #[serde(default)]
+    pub exit_status_before_held_output: bool,
+}
+
+/// A server that keeps a session after the client's CLOSE until its program has ended: the
+/// program's input ends, what it writes goes nowhere, and `exit-status` (or `exit-signal`)
+/// then CLOSE are sent, without EOF.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseWhileRunning {
+    /// A session with a terminal is hung up at once and reports this signal (`HUP`); its
+    /// program is wound down. `None`: it is treated as one without a terminal.
+    #[serde(default)]
+    pub terminal_signal: Option<String>,
+    /// Signal reported by a program that wrote after the CLOSE (`PIPE`). `None`: its own
+    /// status.
+    #[serde(default)]
+    pub broken_pipe_signal: Option<String>,
 }
 
 fn reply_success() -> RequestReply {
@@ -937,6 +1005,8 @@ impl Default for SessionPolicy {
             signal_names: Vec::new(),
             break_needs_pty: false,
             agent_listener_channels: 0,
+            close_while_running: None,
+            exit_status_before_held_output: false,
         }
     }
 }
@@ -984,6 +1054,21 @@ pub struct StreamlocalForward {
     /// leaves its socket file behind).
     #[serde(default)]
     pub rebind_after_cancel: bool,
+    /// The path is looked up before it is granted: it is given to
+    /// [`crate::files::SshFileSystem::bind_socket`], or, where that is not implemented, its
+    /// directory must exist and be writable by the user and nothing may be there. Relative
+    /// paths start from `/`. Without a file system every path passes.
+    #[serde(default)]
+    pub check_path: bool,
+    /// An empty path is granted (Linux takes it for an abstract socket, which goes with the
+    /// connection).
+    #[serde(default)]
+    pub grant_empty_path: bool,
+    /// A `direct-streamlocal@openssh.com` open of a path this connection forwards reaches
+    /// that forward: the server opens `forwarded-streamlocal@openssh.com` to the client and
+    /// joins the two channels.
+    #[serde(default)]
+    pub loop_back: bool,
 }
 
 /// Channel numbers held by the listeners of one granted remote forward, by the address the
@@ -1175,6 +1260,34 @@ pub struct ConnectionBehaviour {
     /// Host-key announcement sent after authentication (`hostkeys-00@openssh.com`).
     #[serde(default)]
     pub hostkeys_announcement: Option<HostKeysAnnouncement>,
+    /// Data beyond the window is taken up to a share of the window before the reaction
+    /// (`violations.window_exceeded`), and a packet larger than `max_packet_size` is dropped
+    /// without one. Data for a session with no program yet is dropped. `None`: any excess,
+    /// and any oversized packet, gets the reaction.
+    #[serde(default)]
+    pub window_overrun: Option<WindowOverrun>,
+    /// Bytes a program's input takes before the program reads them (a pipe's buffer): they
+    /// count as consumed for window adjustments.
+    #[serde(default)]
+    pub program_input_buffer: u32,
+    /// Adjust as OpenSSH does: once `window_adjust_threshold` of the window is used, or less
+    /// than half of it is left, with whatever has been consumed by then. Off: once that much
+    /// has been consumed.
+    #[serde(default)]
+    pub adjust_window_by_use: bool,
+    /// Refusal of `direct-streamlocal@openssh.com` opens, which the engine never connects.
+    /// `None`: `unknown_channel_type`.
+    #[serde(default)]
+    pub direct_streamlocal: Option<Refusal>,
+}
+
+/// The slack a server gives a client that sends more than the window allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowOverrun {
+    /// Excess tolerated, in percent of the channel's largest window. The count starts again
+    /// with each packet that fits.
+    pub grace_percent: u32,
 }
 
 /// Global request listing the server's host keys, sent after USERAUTH_SUCCESS (OpenSSH
@@ -1336,6 +1449,10 @@ impl Default for ConnectionBehaviour {
             global_requests_success: Vec::new(),
             session_after_no_more_sessions: None,
             hostkeys_announcement: None,
+            window_overrun: None,
+            program_input_buffer: 0,
+            adjust_window_by_use: false,
+            direct_streamlocal: None,
         }
     }
 }
@@ -1353,6 +1470,9 @@ pub struct Timeouts {
     /// Time allowed from connection to successful authentication.
     #[serde(default = "default_grace")]
     pub login_grace_ms: Option<u64>,
+    /// Added to `login_grace_ms` for each connection: a uniform value below this.
+    #[serde(default)]
+    pub login_grace_jitter_ms: u64,
     /// Reaction when it expires.
     #[serde(default)]
     pub on_login_grace: Reaction,
@@ -1374,6 +1494,7 @@ impl Default for Timeouts {
             identification_ms: None,
             on_identification_timeout: Reaction::Close,
             login_grace_ms: default_grace(),
+            login_grace_jitter_ms: 0,
             on_login_grace: Reaction::Close,
             idle_ms: None,
             on_idle: Reaction::Close,
@@ -1423,6 +1544,15 @@ pub struct RekeyPolicy {
     /// authentication.
     #[serde(default)]
     pub before_auth: Option<Reaction>,
+    /// A client's re-key with no algorithm in common ends before the server's KEXINIT is
+    /// sent (it was queued and never flushed).
+    #[serde(default)]
+    pub silent_on_no_common_algorithm: bool,
+    /// While a re-key is under way, connection messages are served as at any time and what
+    /// they call for is held until NEWKEYS; a program's output waits in the channel, so its
+    /// `exit-status` goes first; a `ping@openssh.com` gets no answer.
+    #[serde(default)]
+    pub serve_during_kex: bool,
 }
 
 impl Default for RekeyPolicy {
@@ -1434,6 +1564,8 @@ impl Default for RekeyPolicy {
             accept_client_rekey: true,
             rekey_kexinit: None,
             before_auth: None,
+            silent_on_no_common_algorithm: false,
+            serve_during_kex: false,
         }
     }
 }
@@ -1660,6 +1792,11 @@ pub struct SftpPersona {
     /// Allow `extensions` to name requests the engine cannot answer.
     #[serde(default)]
     pub allow_unimplemented_extensions: bool,
+    /// Linux `fs.protected_hardlinks`: a user other than root hard-links another's file only
+    /// when it is a regular file, not set-uid or set-gid-executable, that the user can read
+    /// and write; a directory is never linked. Refused with the permission status.
+    #[serde(default)]
+    pub protected_hardlinks: bool,
     /// Message text of SSH_FXP_STATUS by status code (absent: empty).
     #[serde(default)]
     pub status_messages: BTreeMap<u32, String>,
@@ -2375,6 +2512,11 @@ impl SshPersona {
                 message,
             });
         };
+        if let Some(admission) = &self.admission
+            && let Err(e) = admission.check()
+        {
+            issue("admission", e.to_string());
+        }
         if self
             .account_umasks
             .iter()

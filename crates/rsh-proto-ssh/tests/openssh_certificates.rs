@@ -673,6 +673,9 @@ async fn a_session_is_held_to_what_the_certificate_permits() {
             max_path: 107,
             listener_channels: 1,
             rebind_after_cancel: false,
+            check_path: false,
+            grant_empty_path: false,
+            loop_back: false,
         });
         p.connection.global_requests_success = vec!["streamlocal-forward@openssh.com".into()];
         p

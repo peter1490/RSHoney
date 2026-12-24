@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use memfs::{MemFs, Node};
+use memfs::{Entry, MemFs, Node};
 use rsh_base::{ConnInfo, TestEnv};
 use rsh_proto_ssh::files::{FsError, name_to_wire};
 use rsh_proto_ssh::probe::{AccountPolicy, ScriptedBackend};
@@ -30,6 +30,8 @@ use serde::Deserialize;
 const PERSONA: &str = include_str!("fixtures/captured-openssh-10.0p1/persona.yaml");
 const SFTP: &str = include_str!("fixtures/captured-openssh-10.0p1/sftp-exchanges.json");
 const SCP: &str = include_str!("fixtures/captured-openssh-10.0p1/scp-transcripts.json");
+const LINKS: &str = include_str!("fixtures/captured-openssh-10.0p1/sftp-links.json");
+const CLASSES: &str = include_str!("fixtures/captured-openssh-10.0p1/scp-classes.json");
 
 use reference::{PASSWORD, USER, add_probe_files, reference_fs};
 
@@ -404,6 +406,68 @@ async fn sftp_replies_match_the_reference() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Hard links
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct LinkCapture {
+    captured_at: u32,
+    /// The reference's `fs.protected_hardlinks`.
+    protected_hardlinks: u32,
+    session: SftpSession,
+}
+
+/// What capture_more.py set up for the hard links, at the time `now`.
+fn link_fs(now: u32) -> Arc<MemFs> {
+    let fs = reference_fs(now);
+    let entry = |path: &str, node: Node, mode: u32, uid: u32| {
+        let mut e = Entry::new(node, mode);
+        (e.atime, e.mtime, e.uid, e.gid) = (now, now, uid, uid);
+        if uid == 1000 {
+            e.owner = USER;
+        }
+        fs.insert(path, e);
+    };
+    let file = |data: &str| Node::File(data.as_bytes().to_vec());
+    let link = |target: &str| Node::Link(target.to_owned());
+    let links = "/home/jsmith/links";
+    entry(links, Node::Dir, 0o755, 1000);
+    entry(&format!("{links}/dir"), Node::Dir, 0o755, 1000);
+    entry(&format!("{links}/own"), file("own"), 0o644, 1000);
+    entry(&format!("{links}/to-own"), link("own"), 0o777, 1000);
+    entry(
+        &format!("{links}/to-passwd"),
+        link("/etc/passwd"),
+        0o777,
+        1000,
+    );
+    for dir in ["/usr", "/usr/bin", "/srv", "/proc"] {
+        entry(dir, Node::Dir, 0o755, 0);
+    }
+    entry(
+        "/etc/passwd",
+        file("root:x:0:0:root:/root:/bin/bash\n"),
+        0o644,
+        0,
+    );
+    entry("/usr/bin/passwd", file("elf"), 0o4755, 0);
+    entry("/bin", link("usr/bin"), 0o777, 0);
+    entry("/srv/rsh-shared", file("x"), 0o666, 0);
+    entry("/proc/version", file("Linux\n"), 0o444, 0);
+    fs
+}
+
+#[tokio::test]
+async fn sftp_hard_links_match_the_reference() {
+    let capture: LinkCapture = serde_json::from_str(LINKS).expect("capture");
+    assert_eq!(capture.protected_hardlinks, 1);
+    assert!(capture.session.exchanges.len() > 35);
+    let persona: SshPersona = serde_yaml_ng::from_str(PERSONA).expect("captured persona");
+    assert!(persona.sftp.as_ref().is_some_and(|s| s.protected_hardlinks));
+    replay_sftp(link_fs(capture.captured_at), &capture.session).await;
+}
+
+// ---------------------------------------------------------------------------------------------
 // SCP
 // ---------------------------------------------------------------------------------------------
 
@@ -424,6 +488,31 @@ fn assert_scp(label: &str, got: &[u8], want: &[u8]) {
     }
 }
 
+async fn replay_scp(fs: Arc<MemFs>, case: &ScpCase) {
+    let label = case.label.as_str();
+    let mut session = Session::open(fs).await;
+    session
+        .channel
+        .exec(true, case.command.as_bytes())
+        .await
+        .expect("exec");
+    for step in &case.steps {
+        match step {
+            ScpStep::Send(data) => session.send(&unhex(data)).await,
+            ScpStep::Recv(data) => {
+                let want = unhex(data);
+                let got = session.take(want.len(), label).await;
+                assert_scp(label, &got, &want);
+            }
+        }
+    }
+    session.finish(label).await;
+    assert_eq!(String::from_utf8_lossy(&session.stdout), "", "{label}");
+    assert_eq!(session.exit, Some(case.exit), "{label}");
+    let stderr = String::from_utf8_lossy(&session.stderr).replace("\r\n", "\n");
+    assert_eq!(stderr, case.stderr, "{label}");
+}
+
 #[tokio::test]
 async fn scp_transcripts_match_the_reference() {
     let capture: ScpCapture = serde_json::from_str(SCP).expect("capture");
@@ -432,31 +521,40 @@ async fn scp_transcripts_match_the_reference() {
     // in the access time a later one reports.
     let fs = reference_fs(capture.captured_at);
     for case in &capture.cases {
-        let label = case.label.as_str();
-        let mut session = Session::open(fs.clone()).await;
-        session
-            .channel
-            .exec(true, case.command.as_bytes())
-            .await
-            .expect("exec");
-        for step in &case.steps {
-            match step {
-                ScpStep::Send(data) => session.send(&unhex(data)).await,
-                ScpStep::Recv(data) => {
-                    let want = unhex(data);
-                    let got = session.take(want.len(), label).await;
-                    assert_scp(label, &got, &want);
-                }
-            }
-        }
-        session.finish(label).await;
-        assert_eq!(String::from_utf8_lossy(&session.stdout), "", "{label}");
-        assert_eq!(session.exit, Some(case.exit), "{label}");
-        let stderr = String::from_utf8_lossy(&session.stderr).replace("\r\n", "\n");
-        assert_eq!(stderr, case.stderr, "{label}");
+        replay_scp(fs.clone(), case).await;
         for made in ["put", "tree", "timed", "nope", "x"] {
             fs.forget(&format!("/home/jsmith/cap/{made}"));
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct ClassCapture {
+    captured_at: u32,
+    /// The files of the directory the patterns name.
+    names: Vec<String>,
+    cases: Vec<ScpCase>,
+}
+
+/// Bracket expressions, as the reference's shell expands them for `scp -f`.
+#[tokio::test]
+async fn scp_bracket_patterns_match_the_reference() {
+    let capture: ClassCapture = serde_json::from_str(CLASSES).expect("capture");
+    assert!(capture.cases.len() >= 39);
+    let fs = reference_fs(capture.captured_at);
+    let now = capture.captured_at;
+    let entry = |path: String, node: Node, mode: u32| {
+        let mut e = Entry::new(node, mode);
+        (e.atime, e.mtime, e.uid, e.gid, e.owner) = (now, now, 1000, 1000, USER);
+        fs.insert(&path, e);
+    };
+    entry("/home/jsmith/cls".to_owned(), Node::Dir, 0o755);
+    for name in &capture.names {
+        let content = Node::File(b"n".to_vec());
+        entry(format!("/home/jsmith/cls/{name}"), content, 0o644);
+    }
+    for case in &capture.cases {
+        replay_scp(fs.clone(), case).await;
     }
 }
 

@@ -118,6 +118,15 @@ fn parent(path: &str) -> String {
     }
 }
 
+/// The file system `path` is on: `/dev` and `/proc` are mounted apart, as on Linux.
+fn device_of(path: &str) -> u64 {
+    match path.split('/').find(|part| !part.is_empty()) {
+        Some("dev") => 8,
+        Some("proc") => 9,
+        _ => 7,
+    }
+}
+
 fn join(dir: &str, name: &str) -> String {
     format!("{}/{name}", dir.trim_end_matches('/'))
 }
@@ -299,6 +308,28 @@ impl MemFs {
         }
     }
 
+    /// Makes a socket file, as `bind` on Linux does: the directory is there and the user can
+    /// write to it, and nothing is at the path. It stays behind (a plain file here).
+    fn bind(&self, path: &str) -> Result<(), FsError> {
+        let at = self.resolve(&parent(path), true)?;
+        let dir = self.get(&at).ok_or(FsError::NotFound)?;
+        if !matches!(dir.node, Node::Dir) {
+            return Err(FsError::NotADirectory);
+        }
+        let (_, uid) = self.host.user;
+        if !(uid == 0 || (dir.uid == uid && dir.mode & 0o200 != 0) || dir.mode & 0o002 != 0) {
+            return Err(FsError::PermissionDenied);
+        }
+        let name = path.rsplit('/').next().unwrap_or_default();
+        let at = join(&at, name);
+        if name.is_empty() || self.get(&at).is_some() {
+            return Err(FsError::AlreadyExists);
+        }
+        let socket = self.made(Node::File(Vec::new()), 0o600);
+        self.insert(&at, socket);
+        Ok(())
+    }
+
     fn children(&self, dir: &str) -> Vec<(String, Entry)> {
         let prefix = if dir == "/" {
             "/".to_owned()
@@ -405,6 +436,14 @@ fn ready<'a, T: Send + 'a>(value: T) -> BoxFuture<'a, T> {
 }
 
 impl SshFileSystem for MemFs {
+    fn bind_socket<'a>(
+        &'a self,
+        _: &'a FileContext,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        ready(self.bind(path))
+    }
+
     fn create<'a>(
         &'a self,
         _: &'a FileContext,
@@ -594,7 +633,12 @@ impl SshFileSystem for MemFs {
         link: &'a str,
         target: &'a str,
     ) -> BoxFuture<'a, Result<(), FsError>> {
-        ready(self.lookup(target, false).and_then(|e| self.add(link, e)))
+        ready(if device_of(target) == device_of(link) {
+            self.lookup(target, false).and_then(|e| self.add(link, e))
+        } else {
+            // EXDEV, which SFTP has no status of its own for.
+            Err(FsError::Failure)
+        })
     }
 
     fn set_attributes<'a>(
@@ -641,7 +685,7 @@ impl SshFileSystem for MemFs {
             files: 100,
             ffree: 60,
             favail: 60,
-            fsid: 7,
+            fsid: device_of(path),
             flag: 0,
             namemax: 255,
         }))

@@ -100,7 +100,14 @@ auth:
   unknown_service_fails_auth: true
   refuse_password_change: true
   after_success: { action: unimplemented }
+  # `user:style` and `user/role` name the account `user` (PROVENANCE.md session 2026-12-23).
+  user_name_suffixes: { style: ":", role: "/" }
+  # A gssapi-with-mic request naming no mechanism the server takes up does not count.
+  unusable_gssapi_uncounted: true
+  # 61 and 63 lose their handlers at every request: with no exchange open they end it.
+  close_on_stray_messages: [61, 63]
   publickey:
+    accepted_key_debug: "/home/{user}/.ssh/authorized_keys:1: key options: agent-forwarding port-forwarding pty user-rc x11-forwarding"
     certificates:
       ca_signature_algorithms:
         - ssh-ed25519
@@ -122,6 +129,11 @@ connection:
   forwarding_window_size: 2097152
   max_packet_size: 32768
   window_adjust_threshold: 98305
+  adjust_window_by_use: true
+  # A session's program input is a pipe of 64 KiB.
+  program_input_buffer: 65536
+  window_overrun: { grace_percent: 10 }
+  direct_streamlocal: { code: 2, description: "open failed" }
   max_channels: 10
   # The limit is on sessions: a forward is neither counted nor refused for them.
   max_channels_scope: sessions
@@ -133,6 +145,9 @@ connection:
     agent_req: success
     env_accept: [LANG, "LC_*", COLORTERM, NO_COLOR]
     close_sequence: [eof, exit_status, eow, close]
+    # A client's CLOSE while the program runs: the session stays until the program ends.
+    close_while_running: { terminal_signal: HUP, broken_pipe_signal: PIPE }
+    exit_status_before_held_output: true
     close_sequence_pty: [exit_status, eow, eof, close]
     # The reference races the child's end of output against its exit status (PROVENANCE.md,
     # "Known reference variability"). The weights are the counts of close-orders.json: they
@@ -206,6 +221,9 @@ connection:
   streamlocal_forward:
     max_path: 107
     listener_channels: 1
+    check_path: true
+    grant_empty_path: true
+    loop_back: true
   global_requests_success: ["no-more-sessions@openssh.com"]
   session_after_no_more_sessions:
     action: disconnect
@@ -220,6 +238,8 @@ connection:
     rsa_proof_fallback: ssh-rsa
 rekey:
   accept_client_rekey: true
+  silent_on_no_common_algorithm: true
+  serve_during_kex: true
   before_auth: { action: unimplemented }
   # The reference's rekey KEXINIT drops the ext-info-s and kex-strict-s markers.
   rekey_kexinit:
@@ -241,6 +261,7 @@ rekey:
     compression_server_to_client: *comp
 timeouts:
   login_grace_ms: 120000
+  login_grace_jitter_ms: 4000
   on_login_grace: { action: close }
 transport:
   ping: { request: 192, reply: 193, before_auth: false, during_kex: false }
@@ -285,7 +306,10 @@ violations:
     action: disconnect
     code: 2
     description: "bad service request {detail}"
-  window_exceeded: { action: ignore }
+  window_exceeded:
+    action: disconnect
+    code: 2
+    description: "channel {channel_id}: peer ignored channel window"
   unknown_channel: { action: ignore }
   unknown_channel_by_message:
     91: { action: disconnect, code: 2, description: "open confirmation packet referred to nonexistent channel {channel_id}" }
@@ -304,6 +328,7 @@ limits:
 account_umasks: { jsmith: 0o002 }
 # Served by the engine against the caller's file system. Evidence: sftp-exchanges.json.
 sftp:
+  protected_hardlinks: true
   version: 3
   extensions:
     - { name: posix-rename@openssh.com, value: "1" }
@@ -400,3 +425,23 @@ scp:
     usage: scp [-346ABCOpqRrsTv] [-c cipher] [-D sftp_server_path] [-F ssh_config]
                [-i identity_file] [-J destination] [-l limit] [-o ssh_option]
                [-P port] [-S program] [-X sftp_option] source ... target
+
+# PerSourcePenalties and MaxStartups as `sshd -T` reports them on the reference;
+# `penalty-captures.jsonl` is what they did.
+admission:
+  max_startups: { begin: 10, rate: 30, full: 100 }
+  netblock_v4: 32
+  netblock_v6: 128
+  penalties:
+    crash_s: 90
+    auth_failed_s: 5
+    no_auth_s: 1
+    grace_exceeded_s: 10
+    refused_s: 10
+    min_s: 15
+    max_s: 600
+    max_sources_v4: 65536
+    max_sources_v6: 65536
+    overflow_v4: permissive
+    overflow_v6: permissive
+  refusal: "Not allowed at this time\r\n"

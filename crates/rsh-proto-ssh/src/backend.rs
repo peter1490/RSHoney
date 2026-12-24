@@ -195,6 +195,8 @@ pub(crate) struct Output {
 #[derive(Debug, Default)]
 pub(crate) struct Consumed {
     pub bytes: AtomicU64,
+    /// Those of them the program read itself.
+    pub read: AtomicU64,
 }
 
 /// Reader side of a session's stdin. Reading returns `Ok(0)` once the client sent EOF.
@@ -228,9 +230,9 @@ impl AsyncRead for ChannelReader {
     ) -> Poll<std::io::Result<()>> {
         let n = std::task::ready!(self.rx.poll_read(cx, buf));
         if n > 0 {
-            self.consumed
-                .bytes
-                .fetch_add(u64::try_from(n).unwrap_or(0), Ordering::Relaxed);
+            let n = u64::try_from(n).unwrap_or(0);
+            self.consumed.read.fetch_add(n, Ordering::Relaxed);
+            self.consumed.bytes.fetch_add(n, Ordering::Relaxed);
             self.notify.notify_one();
         }
         Poll::Ready(Ok(()))
@@ -264,6 +266,11 @@ impl Closing {
 
     pub(crate) fn is_set(&self) -> bool {
         self.0.set.load(Ordering::Relaxed)
+    }
+
+    /// Whether anything was written after [`Closing::set`].
+    pub(crate) fn written(&self) -> bool {
+        self.0.writes.load(Ordering::Relaxed) > 0
     }
 
     /// Takes a write of `len` bytes and throws it away.
