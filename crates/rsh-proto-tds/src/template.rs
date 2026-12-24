@@ -9,10 +9,12 @@
 //! | `{instance}` | `identity.instance` |
 //! | `{machine}` | `identity.machine_name` |
 //! | `{user}` | login name presented by the client (capped) |
+//! | `{user_lower}` | the same with its ASCII letters lower-cased |
 //! | `{principal}` | principal accepted by the authentication policy |
 //! | `{database}` | current database |
 //! | `{old_database}` | database before the change being reported |
 //! | `{requested_database}` | database named by the client (capped) |
+//! | `{requested_database_lower}` | the same with its ASCII letters lower-cased |
 //! | `{language}` | current language |
 //! | `{app}` | application name presented by the client (capped) |
 //! | `{client_host}` | host name presented by the client (capped) |
@@ -30,6 +32,12 @@
 //! | `{request_type}` | type of the transaction-manager request being answered |
 //! | `{param_number}`, `{param_name}`, `{param_type}` | the RPC parameter of an unknown type (the name capped) |
 //! | `{match1}`, `{match1_lower}` | first capture group of the descriptor `pattern` that matched (capped) |
+//! | `{first_word}`, `{last_word}` | first and last token of the batch or statement being answered, as written (capped) |
+//! | `{isolation_level}` | what follows `LEVEL` in a `SET TRANSACTION ISOLATION LEVEL`, as written (capped) |
+//! | `{option}` | the `SET` option that does not exist, as written (capped) |
+//! | `{isolation}` | isolation level byte of a transaction-manager begin |
+//! | `{savepoint}` | save point named by a transaction-manager request (capped) |
+//! | `{minimum}` | parameters a statement procedure needs at least |
 //! | `{unix_time}` | seconds since the epoch ([`rsh_base::Env`]) |
 //! | `{rand_hex:N}`, `{rand_digits:N}` | N random hexadecimal digits or digits (1–64) |
 
@@ -84,6 +92,15 @@ enum Var {
     ParamType,
     Match1,
     Match1Lower,
+    UserLower,
+    RequestedDatabaseLower,
+    FirstWord,
+    LastWord,
+    IsolationLevel,
+    Option,
+    Isolation,
+    Savepoint,
+    Minimum,
     UnixTime,
     RandHex(u8),
     RandDigits(u8),
@@ -95,8 +112,8 @@ enum Segment {
     Var(Var),
 }
 
-/// A parsed template; (de)serialises as its source string.
-#[derive(Clone, PartialEq, Eq)]
+/// A parsed template; (de)serialises as its source string. The default is empty.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Template {
     source: String,
     segments: Vec<Segment>,
@@ -141,6 +158,15 @@ fn parse_var(name: &str) -> Option<Var> {
         "param_type" => Var::ParamType,
         "match1" => Var::Match1,
         "match1_lower" => Var::Match1Lower,
+        "user_lower" => Var::UserLower,
+        "requested_database_lower" => Var::RequestedDatabaseLower,
+        "first_word" => Var::FirstWord,
+        "last_word" => Var::LastWord,
+        "isolation_level" => Var::IsolationLevel,
+        "option" => Var::Option,
+        "isolation" => Var::Isolation,
+        "savepoint" => Var::Savepoint,
+        "minimum" => Var::Minimum,
         "unix_time" => Var::UnixTime,
         other => {
             let (kind, n) = other.split_once(':')?;
@@ -319,6 +345,20 @@ pub struct Vars {
     pub param_type: String,
     /// `{match1}` and `{match1_lower}` (attacker input).
     pub match1: String,
+    /// `{first_word}` (attacker input).
+    pub first_word: String,
+    /// `{last_word}` (attacker input).
+    pub last_word: String,
+    /// `{isolation_level}` (attacker input).
+    pub isolation_level: String,
+    /// `{option}` (attacker input).
+    pub option: String,
+    /// `{isolation}`.
+    pub isolation: String,
+    /// `{savepoint}` (attacker input).
+    pub savepoint: String,
+    /// `{minimum}`.
+    pub minimum: String,
 }
 
 impl Vars {
@@ -355,6 +395,18 @@ impl Vars {
             Var::ParamType => out.push_str(&self.param_type),
             Var::Match1 => out.push_str(&cap(&self.match1)),
             Var::Match1Lower => out.push_str(&cap(&self.match1.to_lowercase())),
+            // Only ASCII letters: what the recorded server folds.
+            Var::UserLower => out.push_str(&cap(&self.user).to_ascii_lowercase()),
+            Var::RequestedDatabaseLower => {
+                out.push_str(&cap(&self.requested_database).to_ascii_lowercase());
+            }
+            Var::FirstWord => out.push_str(&cap(&self.first_word)),
+            Var::LastWord => out.push_str(&cap(&self.last_word)),
+            Var::IsolationLevel => out.push_str(&cap(&self.isolation_level)),
+            Var::Option => out.push_str(&cap(&self.option)),
+            Var::Isolation => out.push_str(&self.isolation),
+            Var::Savepoint => out.push_str(&cap(&self.savepoint)),
+            Var::Minimum => out.push_str(&self.minimum),
             Var::UnixTime => out.push_str(&rsh_base::unix_seconds(env).to_string()),
             Var::RandHex(n) => {
                 let mut b = vec![0u8; usize::from(n)];

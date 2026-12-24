@@ -85,12 +85,12 @@ fn set_statement(toks: &[Token]) -> Option<Vec<(String, String)>> {
     if toks.len() == 2
         && matches!(
             toks[1].kind,
-            Kind::Word | Kind::Number | Kind::String | Kind::Delimited
+            Kind::Word | Kind::Number | Kind::Binary | Kind::String | Kind::Delimited
         )
     {
         let v = match toks[1].kind {
             Kind::String => toks[1].value.clone(),
-            Kind::Number => toks[1].raw.clone(),
+            Kind::Number | Kind::Binary => toks[1].raw.clone(),
             _ => name_of(&toks[1])?,
         };
         return Some(vec![(first.value.clone(), v)]);

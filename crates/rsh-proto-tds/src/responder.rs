@@ -98,6 +98,9 @@ pub struct RequestContext<'a> {
     pub(crate) vars: &'a Vars,
     pub(crate) env: &'a dyn Env,
     pub(crate) login_ack: Option<&'a LoginAckData>,
+    /// The request is a procedure whose statement the engine runs like a batch: an exchange
+    /// for that batch answers it when none is for the call.
+    pub(crate) statement_runs_as_batch: bool,
 }
 
 impl RequestContext<'_> {
@@ -395,11 +398,26 @@ impl BatchResponder for RecordedResponder {
         Box::pin(async move {
             let database = Some(ctx.session.database.as_str());
             let version = ctx.session.tds_version;
-            let Some(entry) = self.best(&ctx.request, database, version) else {
+            let as_batch = match ctx.request {
+                Request::Rpc {
+                    statement: Some(text),
+                    normalized: Some(normalized),
+                    ..
+                } if ctx.statement_runs_as_batch => Some(Request::Batch { text, normalized }),
+                _ => None,
+            };
+            let found = self
+                .best(&ctx.request, database, version)
+                .map(|e| (e, ctx.request))
+                .or_else(|| {
+                    let batch = as_batch?;
+                    self.best(&batch, database, version).map(|e| (e, batch))
+                });
+            let Some((entry, request)) = found else {
                 return Answer::Miss;
             };
             let ex = &entry.exchange;
-            let rendered = match Self::capture(entry, &ctx.request) {
+            let rendered = match Self::capture(entry, &request) {
                 Some(group) => {
                     let mut vars = ctx.vars.clone();
                     vars.match1 = group;

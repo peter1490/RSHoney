@@ -250,3 +250,45 @@ async fn write_timeout_when_the_client_never_reads() {
         }
     );
 }
+
+/// A connection to which nothing is said (here a login without a pre-login, under the captured
+/// persona) still shows the credentials sent over it, but only so many, and its messages count
+/// against the message limit like any others.
+#[tokio::test(start_paused = true)]
+async fn login_records_on_a_silent_connection_are_bounded() {
+    let captured = include_str!("fixtures/captured-babelfish-5.4.0/persona.yaml");
+    let mut p = TdsPersona::from_yaml(captured).expect("captured persona loads");
+    let records = p.limits.max_unheard_logins;
+    p.limits.max_messages = 200;
+    let (s, log) = services();
+    let (mut c, h) = spawn(Arc::new(p), s);
+    let login = login_as("sa", "guess", "master").encode();
+    let (bytes, _) = rsh_proto_tds::codec::packet::frame(ptype::LOGIN7, 0, &login, 4096, 0, 1);
+    for _ in 0..2_000 {
+        if tokio::io::AsyncWriteExt::write_all(&mut c.io, &bytes)
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    assert!(c.expect_closed().await);
+    let summary = h.await.unwrap().unwrap();
+    assert_eq!(summary.end_reason, EndReason::MessageLimit);
+    let events = log.events();
+    let credentials = events
+        .iter()
+        .filter(|e| matches!(e.kind, TdsEventKind::Credential { .. }))
+        .count();
+    assert!(
+        credentials > 1 && credentials <= records as usize + 1,
+        "{credentials} credentials recorded"
+    );
+    assert!(events.iter().any(|e| matches!(
+        &e.kind,
+        TdsEventKind::Anomaly {
+            kind: AnomalyKind::LimitReached,
+            ..
+        }
+    )));
+}

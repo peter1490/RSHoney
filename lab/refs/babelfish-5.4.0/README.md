@@ -46,12 +46,15 @@ lab/refs/babelfish-5.4.0/capture/run.sh [OUT_DIR]     # default lab/out/babelfis
 ```
 
 Starts the stack fresh, runs `capture/probe.py` (scripted conversations: pre-login and
-encryption modes, login, session statements and catalog queries, RPC, attention, malformed
-input, stages, recovery, limits, MARS, TLS, timeouts) and `capture/clients.py` (unmodified
-FreeTDS, python-tds, impacket, nmap and go-sqlcmd through the recording relay
-`capture/relay.py`), records the versions and stops the stack. It builds the client image
-(`client/Dockerfile`, pinned Debian snapshot) and, when the host has a Go toolchain,
-`go-sqlcmd` v1.11.0 into `lab/out/cache`; building needs network access, capturing does not.
+encryption modes, login, session statements and catalog queries, views, system procedures,
+words as statements, RPC, transactions, attention, malformed input, stages, recovery, limits,
+MARS, TLS, timeouts) and `capture/clients.py` (unmodified FreeTDS, python-tds, impacket, nmap
+and go-sqlcmd through the recording relay `capture/relay.py`), runs nmap 7.98 from its own
+image against a recording relay (`capture/nmap_modern.py`), records the versions and stops
+the stack. It builds the client image (`client/Dockerfile`, pinned Debian snapshot) and, when
+the host has a Go toolchain, `go-sqlcmd` v1.11.0 into `lab/out/cache`; building it and
+pulling the nmap image need network access, capturing does not. A single group of `probe.py`
+can be run by naming it after the output directory, against a stack started with `lab/up.sh`.
 
 `capture/compile.py <fixture dir>` turns a capture into the persona's recorded answers; see
 `crates/rsh-proto-tds/tests/fixtures/captured-babelfish-5.4.0/PROVENANCE.md`.
@@ -60,7 +63,7 @@ FreeTDS, python-tds, impacket, nmap and go-sqlcmd through the recording relay
 
 None: `lab/corpus/` has no TDS set yet.
 
-## Observed on this reference (2026-12-23, x86_64)
+## Observed on this reference (2026-12-23 and 2026-12-24, x86_64)
 
 - The pre-login answer carries the client's options in the client's order.
 - Login errors are 18456, 911 and, for Windows authentication, 33557097
@@ -69,4 +72,9 @@ None: `lab/corpus/` has no TDS set yet.
   after 75 s.
 - TLS 1.2 is accepted, TLS 1.3 refused.
 - nmap 7.95's `ms-sql-info`, `ms-sql-ntlm-info` and `ms-sql-empty-password` scripts end in a
-  script error against it.
+  script error. That is a fault of the client, not of the server: run with `-d`, `ms-sql-info`
+  stops in nmap's own `mssql.lua` (line 3356), also against a stub that only answers the
+  pre-login.
+- nmap 7.98 (`instrumentisto/nmap@sha256:96f6ed194519b62421a1a1c57809e65a7f94d2aa1c8c25676f247e5e148c0827`)
+  runs: `ms-sql-info` reports "Microsoft SQL Server 2014 RTM", 12.00.2000.00, and
+  `ms-sql-ntlm-info` prints nothing.

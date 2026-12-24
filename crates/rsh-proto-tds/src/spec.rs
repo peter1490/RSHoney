@@ -86,10 +86,32 @@ pub enum TokenSpec {
     Row(Vec<ValueSpec>),
     /// `RETURNSTATUS`.
     ReturnStatus(i32),
+    /// `RETURNVALUE` of an output parameter.
+    ReturnValue(ReturnValueSpec),
     /// Bytes replayed as they are, with fixed-width substitutions.
     Raw(RawSpec),
     /// Tokens sent only when the login record asked for something (no `when` inside).
     When(WhenSpec),
+}
+
+/// An output parameter handed back by a procedure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReturnValueSpec {
+    /// Parameter ordinal.
+    #[serde(default)]
+    pub ordinal: u16,
+    /// Parameter name.
+    #[serde(default)]
+    pub name: Template,
+    /// Status (1: an output parameter).
+    pub status: u8,
+    /// Flags of its type description.
+    pub flags: u16,
+    /// Type.
+    pub sql_type: SqlType,
+    /// Value.
+    pub value: ValueSpec,
 }
 
 /// Tokens under a condition on what the client asked for.
@@ -956,6 +978,20 @@ pub fn render(specs: &[TokenSpec], ctx: &RenderCtx<'_>) -> Result<Vec<u8>, Rende
                 w.row(defs, &raw).map_err(codec)?;
             }
             TokenSpec::ReturnStatus(v) => w.return_status(*v),
+            TokenSpec::ReturnValue(r) => {
+                let type_info = r.sql_type.type_info().map_err(codec)?;
+                let value =
+                    encode_value_spec(&type_info, &r.value, ctx.vars, ctx.env).map_err(fail)?;
+                w.return_value(
+                    r.ordinal,
+                    &r.name.render(ctx.vars, ctx.env),
+                    r.status,
+                    r.flags,
+                    &type_info,
+                    &value,
+                )
+                .map_err(codec)?;
+            }
             TokenSpec::Raw(r) => w.raw(&substitute(r, ctx.vars, ctx.env).map_err(fail)?),
             TokenSpec::When(_) => return Err(fail("`when` inside `when`".into())),
         }
@@ -991,6 +1027,11 @@ pub fn check(specs: &[TokenSpec]) -> Result<(), String> {
                 Some(n) => return Err(format!("token {i}: {} values for {n} columns", v.len())),
                 None => return Err(format!("token {i}: row without col_metadata")),
             },
+            TokenSpec::ReturnValue(r) => {
+                r.sql_type
+                    .type_info()
+                    .map_err(|e| format!("token {i}: {e}"))?;
+            }
             TokenSpec::Raw(r) => {
                 for sub in &r.substitutions {
                     let end = sub.offset.saturating_add(sub.encoding.width());

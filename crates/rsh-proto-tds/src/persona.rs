@@ -2,6 +2,7 @@
 //! fingerprint. The engine holds no product text; fields are required unless documented
 //! otherwise, so a persona always states the behaviour instead of inheriting a default.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use rsh_base::Env;
@@ -182,6 +183,10 @@ pub struct Framing {
     pub packet_id: PacketIdMode,
     /// First packet identifier.
     pub first_packet_id: u8,
+    /// A packet of another type inside a message goes on with that message, whose type is
+    /// that of its first packet (`false`: a framing violation).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub any_type_continues: bool,
 }
 
 /// A behaviour for input the product does not accept.
@@ -648,6 +653,17 @@ pub struct SspiConfig {
 }
 
 /// Login and authentication.
+/// The longest names a login record may hold.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldLimit {
+    /// Characters each of host name, user name, password, application name, server name,
+    /// library name, language and database name may have.
+    pub max_chars: u16,
+    /// For a record with a longer one.
+    pub reaction: Reaction,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoginConfig {
@@ -690,6 +706,10 @@ pub struct LoginConfig {
     /// A login message with no payload. `None`: as `malformed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub malformed_empty: Option<Reaction>,
+    /// A login record with a name longer than the server takes: its credential is recorded
+    /// and the reaction follows without the login being answered. `None`: no such limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_limit: Option<FieldLimit>,
     /// Federated authentication. Absent: `failures.fedauth_unavailable`.
     #[serde(default)]
     pub fedauth: Option<FedAuthConfig>,
@@ -801,6 +821,148 @@ pub struct SessionConfig {
     /// A call by a well-known identifier that does not exist. `None`: asked of the responder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown_proc_id: Option<Vec<TokenSpec>>,
+    /// Every `SET LANGUAGE` statement is answered with `set_language`, whatever language it
+    /// names and whatever stands beside it (`false`: only a batch of that one statement
+    /// naming `login.language`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub set_language_any: bool,
+    /// Which `SET` options and isolation levels exist. `None`: every `SET` batch is answered
+    /// with `set_batch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_options: Option<SetOptionsConfig>,
+    /// Under `SET NOCOUNT ON` no `DONE` carries the row-count flag, and a `DONEINPROC` that
+    /// counted no rows is left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub honour_nocount: bool,
+    /// Transaction-manager requests beyond a plain begin, commit and rollback. `None`: the
+    /// transaction name, save points, new-transaction flag and payload length are not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_manager: Option<TransactionManagerConfig>,
+    /// What an error in an answer does to an open transaction. `None`: nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_in_transaction: Option<ErrorInTransaction>,
+    /// A message with the bit that resets the connection but keeps its transaction. `None`:
+    /// reset like any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_skip_transaction: Option<ResetSkipTransaction>,
+    /// Procedures that carry a statement, which the engine runs like a batch when no exchange
+    /// answers the call. `None`: the responder only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc_statement: Option<RpcStatement>,
+}
+
+/// The `SET` options there are.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetOptionsConfig {
+    /// Words that may follow `SET` (upper case).
+    pub known: Vec<String>,
+    /// What `SET TRANSACTION ISOLATION LEVEL` accepts (upper case, single spaces). Another
+    /// level is left to the responder.
+    pub isolation_levels: Vec<String>,
+    /// Answer to a batch that sets an option there is not (`{option}`).
+    pub unknown: Vec<TokenSpec>,
+    /// Answers that are not `set`, by the word after `SET` (upper case), for a batch of that
+    /// one statement.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub answers: BTreeMap<String, Vec<TokenSpec>>,
+}
+
+/// The two halves of an answer that ends one transaction and begins the next.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndAndBegin {
+    /// Rendered with the descriptor of the transaction that ends.
+    pub end: Vec<TokenSpec>,
+    /// Rendered with the descriptor of the one that begins.
+    pub begin: Vec<TokenSpec>,
+}
+
+/// Transaction-manager behaviour.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransactionManagerConfig {
+    /// Commit with no open transaction.
+    pub commit_without_transaction: Vec<TokenSpec>,
+    /// Rollback with no open transaction.
+    pub rollback_without_transaction: Vec<TokenSpec>,
+    /// Commit that asks for a new transaction.
+    pub commit_and_begin: EndAndBegin,
+    /// Rollback that asks for a new transaction.
+    pub rollback_and_begin: EndAndBegin,
+    /// Commit with no open transaction that asks for a new one.
+    pub commit_without_and_begin: EndAndBegin,
+    /// Rollback with no open transaction that asks for a new one.
+    pub rollback_without_and_begin: EndAndBegin,
+    /// Sent first when the new transaction names an isolation level.
+    pub isolation_prefix: Vec<TokenSpec>,
+    /// A begin at one of these levels is answered so, and begins nothing.
+    pub refused_isolation: BTreeMap<u8, Vec<TokenSpec>>,
+    /// The highest isolation level there is.
+    pub max_isolation: u8,
+    /// A begin at a level above it (`{isolation}`).
+    pub invalid_isolation: Vec<TokenSpec>,
+    /// A save point in a transaction.
+    pub save: Vec<TokenSpec>,
+    /// A save point with no open transaction.
+    pub save_without_transaction: Vec<TokenSpec>,
+    /// Rollback to a save point that was made (`{savepoint}`).
+    pub rollback_savepoint: Vec<TokenSpec>,
+    /// Rollback to one that was not (`{savepoint}`).
+    pub unknown_savepoint: Vec<TokenSpec>,
+    /// A name with an odd number of bytes.
+    pub odd_name: Vec<TokenSpec>,
+    /// A begin, commit or rollback too short for what it must hold.
+    pub short_request: Reaction,
+    /// Save points remembered per transaction (the oldest is forgotten beyond it).
+    pub max_savepoints: u16,
+}
+
+/// What an error does to an open transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorInTransaction {
+    /// Error numbers that leave the transaction open.
+    pub keep: Vec<i32>,
+    /// An error whose message holds one of these ends the transaction without a word.
+    pub silent: Vec<String>,
+    /// Any other error ends it with these tokens before the error (`{transaction}` as in
+    /// `env_change_bytes`).
+    pub notice: Vec<TokenSpec>,
+}
+
+/// The reset-but-keep-the-transaction request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResetSkipTransaction {
+    /// The answer; the request itself is not looked at. With the plain reset bit as well,
+    /// the reset and its acknowledgement come first.
+    pub tokens: Vec<TokenSpec>,
+    /// Without the plain reset bit and inside a transaction, the next message closes the
+    /// connection.
+    pub close_next_in_transaction: bool,
+}
+
+/// Procedures that carry a statement (`sp_executesql`, `sp_prepare`, `sp_prepexec`,
+/// `sp_execute`, `sp_unprepare`), run by the engine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RpcStatement {
+    /// Prefixes (lower case) that name a system procedure from anywhere: left off a name
+    /// beginning with `sp_` before it is matched.
+    pub qualifiers: Vec<String>,
+    /// After the answer to a statement that ran (`return_status`, `done_proc`).
+    pub success: Vec<TokenSpec>,
+    /// The same for `sp_prepare` and `sp_prepexec`, which hand back `{handle}`.
+    pub success_with_handle: Vec<TokenSpec>,
+    /// Errors after which the procedure still returns as if the statement had run.
+    pub statement_errors: Vec<i32>,
+    /// Parameters each procedure needs at least.
+    pub minimum_parameters: BTreeMap<String, u16>,
+    /// A call with fewer (`{minimum}`).
+    pub too_few_parameters: Vec<TokenSpec>,
+    /// A statement parameter that is not text.
+    pub not_text: Vec<TokenSpec>,
 }
 
 /// Counted transaction descriptors.
@@ -863,6 +1025,10 @@ pub struct Limits {
     /// Most bytes read from a client that can no longer be answered.
     #[serde(default = "default_close_grace_bytes")]
     pub close_grace_bytes: u64,
+    /// Login records recorded on a connection nothing more is said to; further ones are
+    /// read and dropped.
+    #[serde(default = "default_max_unheard_logins")]
+    pub max_unheard_logins: u32,
 }
 
 fn default_close_grace_ms() -> u64 {
@@ -871,6 +1037,10 @@ fn default_close_grace_ms() -> u64 {
 
 fn default_close_grace_bytes() -> u64 {
     256 << 10
+}
+
+fn default_max_unheard_logins() -> u32 {
+    32
 }
 
 fn default_max_answer_bytes() -> usize {
@@ -929,6 +1099,107 @@ fn check_reaction(path: &str, r: &Reaction) -> Result<(), PersonaError> {
 fn check_failure(path: &str, f: &Failure) -> Result<(), PersonaError> {
     check_specs(&format!("{path}.tokens"), &f.tokens)?;
     f.delay.check(&format!("{path}.delay"))
+}
+
+/// The optional blocks of the session configuration.
+fn validate_session(s: &SessionConfig) -> Result<(), PersonaError> {
+    if let Some(o) = &s.set_options {
+        check_specs("session.set_options.unknown", &o.unknown)?;
+        for specs in o.answers.values() {
+            check_specs("session.set_options.answers", specs)?;
+        }
+        if o.known
+            .iter()
+            .chain(&o.isolation_levels)
+            .any(|w| w.chars().any(|c| c.is_ascii_lowercase()))
+        {
+            return Err(perr("session.set_options", "words are upper case"));
+        }
+    }
+    if s.set_language_any && s.set_language.is_none() {
+        return Err(perr("session.set_language_any", "needs set_language"));
+    }
+    if let Some(r) = &s.rpc_statement
+        && r.qualifiers
+            .iter()
+            .any(|q| !q.ends_with('.') || q.chars().any(|c| c.is_ascii_uppercase()))
+    {
+        return Err(perr(
+            "session.rpc_statement.qualifiers",
+            "lower case, ending in a dot",
+        ));
+    }
+    if let Some(t) = &s.transaction_manager {
+        for (name, specs) in [
+            ("commit_without_transaction", &t.commit_without_transaction),
+            (
+                "rollback_without_transaction",
+                &t.rollback_without_transaction,
+            ),
+            ("commit_and_begin.end", &t.commit_and_begin.end),
+            ("commit_and_begin.begin", &t.commit_and_begin.begin),
+            ("rollback_and_begin.end", &t.rollback_and_begin.end),
+            ("rollback_and_begin.begin", &t.rollback_and_begin.begin),
+            (
+                "commit_without_and_begin.end",
+                &t.commit_without_and_begin.end,
+            ),
+            (
+                "commit_without_and_begin.begin",
+                &t.commit_without_and_begin.begin,
+            ),
+            (
+                "rollback_without_and_begin.end",
+                &t.rollback_without_and_begin.end,
+            ),
+            (
+                "rollback_without_and_begin.begin",
+                &t.rollback_without_and_begin.begin,
+            ),
+            ("isolation_prefix", &t.isolation_prefix),
+            ("invalid_isolation", &t.invalid_isolation),
+            ("save", &t.save),
+            ("save_without_transaction", &t.save_without_transaction),
+            ("rollback_savepoint", &t.rollback_savepoint),
+            ("unknown_savepoint", &t.unknown_savepoint),
+            ("odd_name", &t.odd_name),
+        ] {
+            check_specs(&format!("session.transaction_manager.{name}"), specs)?;
+        }
+        for specs in t.refused_isolation.values() {
+            check_specs("session.transaction_manager.refused_isolation", specs)?;
+        }
+        check_reaction(
+            "session.transaction_manager.short_request",
+            &t.short_request,
+        )?;
+        if t.max_savepoints == 0 || t.max_savepoints > 1024 {
+            return Err(perr(
+                "session.transaction_manager.max_savepoints",
+                "outside 1..=1024",
+            ));
+        }
+    }
+    if let Some(e) = &s.error_in_transaction {
+        check_specs("session.error_in_transaction.notice", &e.notice)?;
+        if e.silent.iter().any(String::is_empty) {
+            return Err(perr("session.error_in_transaction.silent", "empty text"));
+        }
+    }
+    if let Some(r) = &s.reset_skip_transaction {
+        check_specs("session.reset_skip_transaction.tokens", &r.tokens)?;
+    }
+    if let Some(r) = &s.rpc_statement {
+        for (name, specs) in [
+            ("success", &r.success),
+            ("success_with_handle", &r.success_with_handle),
+            ("too_few_parameters", &r.too_few_parameters),
+            ("not_text", &r.not_text),
+        ] {
+            check_specs(&format!("session.rpc_statement.{name}"), specs)?;
+        }
+    }
+    Ok(())
 }
 
 impl TdsPersona {
@@ -1155,6 +1426,13 @@ impl TdsPersona {
         }
         check_reaction("session.malformed", &s.malformed)?;
         check_reaction("session.unexpected", &s.unexpected)?;
+        validate_session(s)?;
+        if let Some(f) = &l.field_limit {
+            if f.max_chars == 0 {
+                return Err(perr("login.field_limit.max_chars", "must be > 0"));
+            }
+            check_reaction("login.field_limit.reaction", &f.reaction)?;
+        }
 
         let lim = &self.limits;
         if lim.max_packet_len < 512 || lim.max_packet_len > 65535 {

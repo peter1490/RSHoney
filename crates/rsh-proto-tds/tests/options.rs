@@ -139,13 +139,30 @@ async fn prepared_statements_have_handles_and_a_bound() {
             &[
                 int4(0),
                 nvarchar("@p1 int"),
-                nvarchar(&format!("SELECT @p1 AS a{n}")),
+                // A statement the descriptor can answer, so that preparing it succeeds.
+                nvarchar(&format!("SELECT 5{n}")),
                 int4(1),
             ],
         );
         c.send(ptype::RPC, &prepare).await;
         c.expect().await;
     }
+    // A statement that fails to prepare gets no handle and takes none.
+    let failing = call(
+        11,
+        &[
+            int4(0),
+            nvarchar("@p1 int"),
+            nvarchar("SELECT * FROM nope_options"),
+            int4(1),
+        ],
+    );
+    c.send(ptype::RPC, &failing).await;
+    let t = c.expect().await.tokens(V74);
+    assert!(error_number(&t).is_some(), "{t:?}");
+    c.send(ptype::RPC, &call(12, &[int4(4), int4(5)])).await;
+    let t = c.expect().await.tokens(V74);
+    assert_eq!(error_message(&t), "Prepared statement not found: 4");
     // The first handle was forgotten to keep two; the third is known.
     c.send(ptype::RPC, &call(12, &[int4(1), int4(5)])).await;
     let t = c.expect().await.tokens(V74);

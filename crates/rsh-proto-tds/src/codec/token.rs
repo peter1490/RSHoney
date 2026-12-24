@@ -6,8 +6,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::types::{
-    ColumnDef, RawValue, TypeInfo, ValueContext, encode_column, encode_value, parse_column,
-    parse_type_info, parse_value,
+    ColumnDef, RawValue, TypeInfo, ValueContext, encode_column, encode_type_info, encode_value,
+    parse_column, parse_type_info, parse_value,
 };
 use super::{CodecError, Cursor, ucs2};
 
@@ -263,6 +263,28 @@ impl TokenWriter {
     pub fn return_status(&mut self, value: i32) {
         self.out.push(tok::RETURNSTATUS);
         self.out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// `RETURNVALUE` of an output parameter.
+    pub fn return_value(
+        &mut self,
+        ordinal: u16,
+        name: &str,
+        status: u8,
+        flags: u16,
+        type_info: &TypeInfo,
+        value: &RawValue,
+    ) -> Result<(), CodecError> {
+        self.out.push(tok::RETURNVALUE);
+        self.out.extend_from_slice(&ordinal.to_le_bytes());
+        b_varchar(&mut self.out, name)?;
+        self.out.push(status);
+        // The user type: two bytes before TDS 7.2.
+        let width = if self.wide { 4 } else { 2 };
+        self.out.extend(std::iter::repeat_n(0, width));
+        self.out.extend_from_slice(&flags.to_le_bytes());
+        encode_type_info(type_info, &mut self.out)?;
+        encode_value(type_info, value, ValueContext::Param, &mut self.out)
     }
 
     /// `FEATUREEXTACK` with the given features, then the terminator.
@@ -659,6 +681,23 @@ pub(crate) fn for_each_token(
         }
     }
     (c.pos(), None)
+}
+
+/// Each token of a stream with its byte range; `None` when the stream does not decode.
+pub(crate) fn token_spans(
+    bytes: &[u8],
+    tds_version: u32,
+) -> Option<Vec<(std::ops::Range<usize>, Token)>> {
+    let wide = is_wide(tds_version);
+    let mut c = Cursor::new(bytes);
+    let mut columns = None;
+    let mut out = Vec::new();
+    while !c.is_empty() {
+        let start = c.pos();
+        let token = decode_one(&mut c, wide, &mut columns, usize::MAX).ok()?;
+        out.push((start..c.pos(), token));
+    }
+    Some(out)
 }
 
 /// Decodes a token stream, stopping at the first token it cannot decode (kept in `rest`).

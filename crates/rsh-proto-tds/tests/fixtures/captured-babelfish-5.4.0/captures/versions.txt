@@ -9,3 +9,4 @@ python3-pyodbc 5.2.0-1+b2
 python3-tds 1.16.0-1
 tdsodbc 1.3.17+ds-2+deb13u1
 go-sqlcmd github.com/microsoft/go-sqlcmd/cmd/modern@v1.11.0
+nmap image instrumentisto/nmap@sha256:96f6ed194519b62421a1a1c57809e65a7f94d2aa1c8c25676f247e5e148c0827

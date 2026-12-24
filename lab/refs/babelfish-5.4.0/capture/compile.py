@@ -21,16 +21,23 @@ SOURCES = [
     "session", "rpc", "login", "attention", "long", "malformed", "stages", "recovery",
     "client_tsql", "client_sqlcmd", "client_sqlcmd_query", "client_impacket",
     "client_pytds", "client_pyodbc", "client_nmap_scripts", "client_nmap_version",
+    "views", "procedures", "set_more", "protocol", "catalog_names", "words", "txn_errors",
 ]
+# Answers of these captures that a generic rule gives anyway are not listed one by one.
+COVERED_BY_RULES = {"words", "procedures", "txn_errors"}
+# generic.json, rpc_statement.json, folding.json and tm.json are not compiled:
+# the replay tests hold the engine and the rules to them.
 # Conversations that ask questions in a way only a test would.
 SKIPPED_CONVERSATIONS = set()
 V74 = 0x74000004
 
 
 def messages(events):
-    """Reassembles both directions into TDS messages, in the order they were seen."""
+    """Reassembles both directions into TDS messages, in the order they were seen. A message
+    is of the type of its first packet, as the reference reads it."""
     buf = {"send": b"", "recv": b""}
     acc = {"send": b"", "recv": b""}
+    first = {"send": None, "recv": None}
     for e in events:
         d = e["e"]
         if d not in buf:
@@ -42,9 +49,12 @@ def messages(events):
                 break
             acc[d] += buf[d][8:length]
             buf[d] = buf[d][length:]
+            if first[d] is None:
+                first[d] = kind
             if status & 1:
-                yield d, kind, acc[d]
+                yield d, first[d], acc[d]
                 acc[d] = b""
+                first[d] = None
 
 
 def u16(data, at):
@@ -233,10 +243,10 @@ SESSION_VALUES = {
     "SELECT @@SPID": ["{spid}"],
     "SELECT @@TRANCOUNT": ["{trancount}"],
     "SELECT DB_NAME()": ["{database}"],
-    "SELECT SUSER_NAME()": ["{user}"],
-    "SELECT SUSER_SNAME()": ["{user}"],
-    "SELECT SYSTEM_USER": ["{user}"],
-    "SELECT ORIGINAL_LOGIN()": ["{user}"],
+    "SELECT SUSER_NAME()": ["{user_lower}"],
+    "SELECT SUSER_SNAME()": ["{user_lower}"],
+    "SELECT SYSTEM_USER": ["{user_lower}"],
+    "SELECT ORIGINAL_LOGIN()": ["{user_lower}"],
     "SELECT HOST_NAME(), APP_NAME()": ["{client_host}", "{app}"],
 }
 
@@ -250,13 +260,23 @@ def normalize(text):
 
 
 def handled_by_engine(normalized):
+    """What the engine answers itself (sql/statements.rs and the persona's `set_options`)."""
     words = normalized.split(" ")
-    if words[0] in ("USE", "COMMIT", "ROLLBACK"):
-        return True
-    if words[0] == "BEGIN" and len(words) > 1 and words[1] in ("TRAN", "TRANSACTION"):
-        return True
+    tran = ("TRAN", "TRANSACTION")
+    if words[0] == "USE":
+        return len(words) == 2
+    if words[0] in ("COMMIT", "ROLLBACK"):
+        rest = words[1:]
+        return (not rest or len(rest) == 1 and rest[0] in tran + ("WORK",)
+                or len(rest) == 2 and rest[0] in tran)
+    if words[0] == "BEGIN" and len(words) > 1 and words[1] in tran:
+        return len(words) <= 3
     if words[0] == "SET":
-        return "SELECT" not in words
+        if "SELECT" in words or len(words) < 3:
+            return False
+        if words[1:4] == ["TRANSACTION", "ISOLATION", "LEVEL"]:
+            return " ".join(words[4:]) in ("READ UNCOMMITTED", "READ COMMITTED", "SNAPSHOT")
+        return True
     return False
 
 
@@ -339,6 +359,13 @@ def without_reset_acknowledgement(payload, old):
     return payload
 
 
+def without_end_of_transaction(payload):
+    """An error that ends a transaction says so first; the engine does that itself."""
+    if payload[:6] == b"\xe3\x0b\x00\x0a\x00\x08":
+        return payload[14:]
+    return payload
+
+
 def collect(directory):
     found = []
     seen = {}
@@ -363,8 +390,13 @@ def collect(directory):
             prepared = {}
             next_handle = 1
             request = None
+            quiet = False
             for direction, kind, payload in messages(conversation["events"]):
+                if direction == "recv":
+                    payload = without_end_of_transaction(payload)
                 if direction == "send":
+                    if kind == 0x06 and request is not None:
+                        continue
                     request = (kind, payload)
                     if kind == 0x10 and len(payload) >= 94:
                         version = login_version(payload)
@@ -373,6 +405,9 @@ def collect(directory):
                     continue
                 kind, sent = request
                 request = None
+                if len(payload) == 13 and payload[:3] == b"\xfd\x20\x00":
+                    # The statement was cancelled before it answered.
+                    continue
                 if payload[:1] == b"\xe3" and payload[3] == 1:
                     n = payload[4]
                     database = ucs2(payload[5:5 + 2 * n])
@@ -391,9 +426,14 @@ def collect(directory):
                     except UnicodeDecodeError:
                         # A batch of a test that is not text at all.
                         continue
-                    if not handled_by_engine(normalize(text)):
+                    # Answers given under NOCOUNT lack their counts: the engine takes the
+                    # counts out itself, so none of them is recorded.
+                    switch = re.search(r"\bSET NOCOUNT (ON|OFF)\b", normalize(text))
+                    if switch:
+                        quiet = switch.group(1) == "ON"
+                    if not handled_by_engine(normalize(text)) and (switch or not quiet):
                         add(None, text, database, payload, label, version)
-                elif kind == 3 and version >= 0x72090002:
+                elif kind == 3 and version >= 0x72090002 and not quiet:
                     try:
                         procedure, statement, handle = rpc_call(sent)
                     except (IndexError, struct.error, UnicodeDecodeError, NotTyped):
@@ -487,7 +527,7 @@ def yaml_typed(tokens, values, login_name):
                     if isinstance(value, str):
                         value = literal(value)
                         if login_name:
-                            value = value.replace(login_name, "{user}")
+                            value = value.replace(login_name, "{user_lower}")
                     row.append(value)
             lines.append("      - row: [ " + ", ".join(cell(v) for v in row) + " ]")
         elif name == "return_status":
@@ -530,43 +570,243 @@ def error_token(message):
             + ", server: \"{server}\", procedure: \"\", line: 1 }")
 
 
-# The reference names what it does not know. These answers are for names that were never
-# captured; they are reported as misses. Order matters: the first that matches answers.
-NAME = r"([A-Z0-9_]+(?:\.[A-Z0-9_]*)*)"
-GENERIC = [
-    ("unknown-property", r"^SELECT SERVERPROPERTY\(N?'[^']*'\)$", None),
-    ("unknown-table", r"^SELECT \* FROM ([A-Z0-9_#]+(?:\.[A-Z0-9_#]*)*)$",
-     'relation "{match1_lower}" does not exist'),
-    ("waitfor", r"^WAITFOR\b", "'WAITFOR' is not currently supported in Babelfish"),
-    ("reconfigure", r"^RECONFIGURE\b", "'RECONFIGURE' is not currently supported in Babelfish"),
-    ("master-procedure-text", r"^EXEC(?:UTE)? MASTER\.\." + NAME + r" N?'(?:[^']|'')*'$",
-     "procedure dbo.{match1_lower}(unknown) does not exist"),
-    ("unknown-procedure-bare", r"^EXEC(?:UTE)? " + NAME + r"$",
-     "procedure {match1_lower}() does not exist"),
-    ("unknown-procedure-text", r"^EXEC(?:UTE)? " + NAME + r" N?'(?:[^']|'')*'$",
-     "procedure {match1_lower}(unknown) does not exist"),
-    ("unknown-procedure-number", r"^EXEC(?:UTE)? " + NAME + r" [0-9]+$",
-     "procedure {match1_lower}(integer) does not exist"),
-    ("unknown-statement-number", r"^([A-Z_][A-Z0-9_]*) [0-9]+$",
-     "procedure {match1_lower}(integer) does not exist"),
-    ("unknown-statement-word", r"^([A-Z_][A-Z0-9_]*) [A-Z_][A-Z0-9_]*$",
-     "procedure {match1_lower}(unknown) does not exist"),
-    ("unknown-column", r"^SELECT ([A-Z_][A-Z0-9_]*)$", 'column "{match1_lower}" does not exist'),
-]
+# Answers for what was never captured: the reference names what it does not know, and reads
+# words it reserves in ways of their own. `words.json` (every word as a statement, with an
+# argument and after SELECT) says which word is read how; `procedures.json` which system
+# procedures there are; `catalog_names.json` which names the catalog holds; `generic.json`
+# holds the rules to the reference. A rule that answers with the persona's miss claims
+# nothing and only keeps the rules after it from claiming. Order matters: the first rule
+# that matches answers; an exchange for the statement itself always goes before them.
+MISS = "syntax error near '<EOF>' at line 1 and character position 0"
+NAME = r"[A-Z0-9_]+"
+STRING = r"'(?:[^']|'')*'"
+
+
+def statements(directory, source):
+    """(statement, answer) of every batch of a capture."""
+    with open(os.path.join(directory, "captures", source + ".json"), encoding="utf-8") as f:
+        capture = json.load(f)
+    for conversation in capture["conversations"]:
+        request = None
+        for direction, kind, payload in messages(conversation["events"]):
+            if direction == "send":
+                request = (kind, payload)
+                continue
+            if request is not None and request[0] == 1:
+                try:
+                    yield batch_text(request[1]), payload
+                except UnicodeDecodeError:
+                    pass
+            request = None
+
+
+def lone_error(payload):
+    """(number, state, class, message) of an answer made of one ERROR and one DONE, else
+    None."""
+    if payload[:1] != b"\xaa":
+        return None
+    end = 3 + u16(payload, 1)
+    if len(payload) != end + 13:
+        return None
+    return (u32(payload, 3), payload[7], payload[8], b_varchar(payload, 9, width=2)[0])
+
+
+def message_of(payload):
+    error = lone_error(payload)
+    return error[3] if error else None
+
+
+def word_classes(directory):
+    """How the reference reads each word of words.json."""
+    answers = {text: message_of(payload) for text, payload in statements(directory, "words")}
+    words = [w for w in answers if " " not in w]
+    classes = {"at_start": [], "postgres": [], "after_select": [], "other": []}
+    for word in words:
+        alone, argument = answers[word], answers.get(f"{word} zzz")
+        upper = word.upper()
+        if (alone == f"procedure {word}() does not exist"
+                and argument == f"procedure {word}(unknown) does not exist"):
+            pass  # an ordinary name
+        elif alone == argument == f"syntax error near '{word}' at line 1 and character position 0":
+            classes["at_start"].append(upper)
+        elif alone == argument == f'syntax error at or near "{word}"':
+            classes["postgres"].append(upper)
+        else:
+            classes["other"].append(upper)
+        if answers.get(f"SELECT {word}") == (
+                f"syntax error near '{word}' at line 1 and character position 7"):
+            classes["after_select"].append(upper)
+    return {name: sorted(found) for name, found in classes.items()}
+
+
+def catalog_names(directory):
+    """Relations of the catalog schemas: a name of one of them is never claimed unknown."""
+    names = set()
+    for text, payload in statements(directory, "catalog_names"):
+        if "pg_proc" in text:
+            continue
+        for token, body in typed(payload, V74):
+            if token == "row":
+                names.add(body[-1].upper())
+    return sorted(names)
+
+
+def system_procedures(directory):
+    """The `sp_` and `xp_` procedures the reference has: those of its catalog, and those of
+    procedures.json about which it has something else to say than that they do not exist."""
+    found = set()
+    for text, payload in statements(directory, "catalog_names"):
+        if "pg_proc" in text:
+            found.update(body[-1].upper() for token, body in typed(payload, V74)
+                         if token == "row")
+    for text, payload in statements(directory, "procedures"):
+        name = text.split()[1]
+        message = message_of(payload) or ""
+        if not re.match(rf"procedure (?:\w+\.)?{name}\((?:unknown)?\) does not exist$", message):
+            found.add(name.upper())
+    return sorted(found)
+
+
+def shaped(directory, statement):
+    """The typed answer of a captured statement, as lines, its one value left to the rule."""
+    for text, payload in statements(directory, "generic"):
+        if text == statement:
+            return typed(payload, V74)
+    raise SystemExit(f"generic.json holds no answer to {statement!r}")
+
+
+def value_answer(directory, statement, value):
+    tokens = [(name, [value] if name == "row" else body)
+              for name, body in shaped(directory, statement)]
+    lines = []
+    for name, body in tokens:
+        if name == "row":
+            lines.append("      - row: [ " + quote(body[0]) + " ]")
+        else:
+            lines.extend(yaml_typed([(name, body)], None, None))
+    return lines
+
+
+def error_lines(message):
+    return [
+        "      - error: { number: 33557097, state: 1, class: 16, message: " + quote(message)
+        + ", server: \"{server}\", procedure: \"\", line: 1 }",
+        "      - done: { status: 2, curcmd: 2, rowcount: 0 }",
+    ]
+
+
+class Rule:
+    def __init__(self, name, pattern, message=None, lines=None, database=None):
+        self.name = name
+        self.pattern = pattern
+        self.message = MISS if message is None and lines is None else message
+        self.lines = error_lines(self.message) if lines is None else lines
+        self.database = database
+
+    def says(self, normalized, text):
+        """The error message this rule gives the statement; None when it does not match."""
+        found = re.search(self.pattern, normalized)
+        if not found or self.message is None:
+            return None
+        words = text.split()
+        message = self.message.replace("{first_word}", words[0]).replace("{last_word}", words[-1])
+        if found.groups():
+            message = message.replace("{match1_lower}", found.group(1).lower())
+        return message
+
+
+def rules(directory, unknown_property):
+    words = word_classes(directory)
+    catalog = "|".join(catalog_names(directory) + ["SHIPMENTS"])
+    procedures = "|".join(system_procedures(directory))
+    at_start = "|".join(words["at_start"])
+    out = []
+    if unknown_property is not None:
+        tokens = typed(unknown_property.payload, unknown_property.version)
+        out.append(Rule("unknown-property", r"^SELECT SERVERPROPERTY\(N?'[^']*'\)$",
+                        lines=yaml_typed(tokens, None, None)))
+    int32 = (r"(?:[0-9]{1,9}|1[0-9]{9}|20[0-9]{8}|21[0-3][0-9]{7}|214[0-6][0-9]{6}"
+             r"|2147[0-3][0-9]{5}|21474[0-7][0-9]{4}|214748[0-2][0-9]{3}|2147483[0-5][0-9]{2}"
+             r"|21474836[0-3][0-9]|214748364[0-7])")
+    out += [
+        Rule("select-integer", rf"^SELECT ({int32})$",
+             lines=value_answer(directory, "SELECT 2", "{match1}")),
+        Rule("select-negative-integer", rf"^SELECT - ({int32})$",
+             lines=value_answer(directory, "SELECT -1", "-{match1}")),
+        Rule("select-string", r"^SELECT '([^'\x00-\x1f\x7f]{0,128})'$",
+             lines=value_answer(directory, "SELECT 'a'", "{match1}")),
+        Rule("waitfor", r"^WAITFOR\b", "'WAITFOR' is not currently supported in Babelfish"),
+        Rule("reconfigure", r"^RECONFIGURE\b",
+             "'RECONFIGURE' is not currently supported in Babelfish"),
+        Rule("unknown-isolation-level", r"^SET TRANSACTION ISOLATION LEVEL [A-Z0-9_]+$",
+             "syntax error near '{isolation_level}' at line 1 and character position 32"),
+        Rule("postgres-word", rf"^(?:{'|'.join(words['postgres'])})\b",
+             'syntax error at or near "{first_word}"'),
+        Rule("reserved-word", rf"^(?:{at_start})\b",
+             "syntax error near '{first_word}' at line 1 and character position 0"),
+        Rule("select-reserved-word", rf"^SELECT (?:{'|'.join(words['after_select'])})$",
+             "syntax error near '{last_word}' at line 1 and character position 7"),
+        Rule("unknown-column", r"^SELECT ([A-Z_][A-Z0-9_]*)$",
+             'column "{match1_lower}" does not exist'),
+        # Catalog views, other databases' objects and tables the lab created.
+        Rule("catalog-table",
+             rf"^SELECT \* FROM (?:(?:SYS|INFORMATION_SCHEMA|MASTER|MSDB|TEMPDB)\..*|SYS[A-Z0-9_]*"
+             rf"|PG_[A-Z0-9_]*|(?:DBO\.)?(?:{catalog}))$"),
+        Rule("unknown-table", r"^SELECT \* FROM ((?:DBO\.)?#?[A-Z0-9_]+)$",
+             'relation "{match1_lower}" does not exist'),
+        # A system procedure there is: what it answers to these arguments is not known.
+        Rule("system-procedure",
+             rf"^(?:EXEC(?:UTE)? )?(?:[A-Z0-9_]+\.(?:DBO)?\.|DBO\.|SYS\.)?(?:{procedures})\b"),
+    ]
+    arguments = [
+        ("", "()"), (rf" {STRING}", "(unknown)"), (rf" N{STRING}", "(nvarchar)"),
+        (r" [0-9]+", "(integer)"),
+    ]
+    kinds = ["bare", "text", "ntext", "number"]
+    for kind, (argument, listed) in zip(kinds, arguments):
+        master = rf"^EXEC(?:UTE)? MASTER\.(?:DBO)?\.({NAME}){argument}$"
+        out.append(Rule(f"master-procedure-{kind}-there", master,
+                        "procedure dbo.{match1_lower}" + listed + " does not exist",
+                        database="master"))
+        out.append(Rule(f"master-procedure-{kind}", master,
+                        "procedure master_dbo.{match1_lower}" + listed + " does not exist"))
+    for kind, (argument, listed) in zip(kinds, arguments):
+        out.append(Rule(f"unknown-procedure-{kind}",
+                        rf"^EXEC(?:UTE)? ((?:DBO\.|SYS\.)?{NAME}){argument}$",
+                        "procedure {match1_lower}" + listed + " does not exist"))
+    # The other words the reference reserves: what follows them decides.
+    out.append(Rule("statement-word", rf"^(?:{'|'.join(words['other'])})\b"))
+    statement = r"^([A-Z_][A-Z0-9_]*)"
+    for kind, (argument, listed) in zip(kinds + ["word"], arguments + [(r" [A-Z_][A-Z0-9_]*", "(unknown)")]):
+        out.append(Rule(f"unknown-statement-{kind}", statement + argument + "$",
+                        "procedure {match1_lower}" + listed + " does not exist"))
+    return out
 
 
 def write_exchanges(directory, exchanges):
+    unknown_property = next(
+        (e for e in exchanges if e.statement is not None
+         and normalize(e.statement) == "SELECT SERVERPROPERTY('NoSuchProperty')"), None)
+    generic = rules(directory, unknown_property)
     lines = [
         "# Babelfish for PostgreSQL 5.4.0: recorded answers. Written by",
         "# lab/refs/babelfish-5.4.0/capture/compile.py from captures/; do not edit.",
         "note: \"captured from Babelfish for PostgreSQL 5.4.0 (PostgreSQL 17.7); see PROVENANCE.md\"",
         "exchanges:",
     ]
-    unknown_property = None
+    listed = 0
     for index, exchange in enumerate(exchanges):
         normalized = normalize(exchange.statement) if exchange.statement is not None else None
-        if normalized == "SELECT SERVERPROPERTY('NOSUCHPROPERTY')" or normalized == "SELECT SERVERPROPERTY('NoSuchProperty')":
-            unknown_property = exchange
+        if exchange.procedure is None and exchange.source.split("/")[0] in COVERED_BY_RULES:
+            error = lone_error(exchange.payload)
+            # The first rule that matches is the one that would answer.
+            rule = next((r for r in generic
+                         if r.database in (None, exchange.database)
+                         and re.search(r.pattern, normalized)), None)
+            if error is not None and rule is not None and (
+                    error == (33557097, 1, 16, rule.says(normalized, exchange.statement))):
+                continue
+        listed += 1
         name = f"{index:03d}-{exchange.source.replace('/', '-')}"
         lines.append(f"  - name: {quote(name)}")
         lines.append(f"    match: {matcher(exchange)}")
@@ -595,25 +835,17 @@ def write_exchanges(directory, exchanges):
                     lines.append(f"            - {{ offset: {offset}, encoding: {encoding}, value: \"{value}\" }}")
             else:
                 lines.append(f"      - raw: {{ hex: \"{exchange.payload.hex()}\" }}")
-    for name, pattern, message in GENERIC:
-        if message is None:
-            if unknown_property is None:
-                continue
-            columns_payload = unknown_property.payload
-            lines.append(f"  - name: {name}")
-            lines.append(f"    match: {{ batch: {{ pattern: {quote(pattern)} }} }}")
-            lines.append("    response:")
-            lines.append(f"      - raw: {{ hex: \"{columns_payload.hex()}\" }}")
-            lines.append("    source: miss")
-            continue
-        lines.append(f"  - name: {name}")
-        lines.append(f"    match: {{ batch: {{ pattern: {quote(pattern)} }} }}")
+    for rule in generic:
+        lines.append(f"  - name: {rule.name}")
+        lines.append(f"    match: {{ batch: {{ pattern: {quote(rule.pattern)} }} }}")
+        if rule.database is not None:
+            lines.append(f"    database: {rule.database}")
         lines.append("    response:")
-        lines.append(error_token(message))
-        lines.append("      - done: { status: 2, curcmd: 2, rowcount: 0 }")
+        lines.extend(rule.lines)
         lines.append("    source: miss")
     with open(os.path.join(directory, "exchanges.yaml"), "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
+    return listed, len(generic)
 
 
 TLS = {
@@ -657,9 +889,9 @@ def write_variants(directory):
 def main():
     directory = sys.argv[1]
     exchanges = collect(directory)
-    write_exchanges(directory, exchanges)
+    listed, generic = write_exchanges(directory, exchanges)
     write_variants(directory)
-    print(f"{len(exchanges)} exchanges, {len(GENERIC)} generic rules, {len(TLS)} persona variants")
+    print(f"{listed} exchanges, {generic} generic rules, {len(TLS)} persona variants")
 
 
 if __name__ == "__main__":

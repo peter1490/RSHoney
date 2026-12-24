@@ -265,9 +265,21 @@ fn simple_identifier(s: &str) -> bool {
     chars.next().is_some_and(is_word_start) && chars.all(is_word_char)
 }
 
+/// Whether a quoted token was closed; `raw` still starts with its opening quote.
+fn closed(t: &Token, close: char) -> bool {
+    let mut chars = t.raw.chars().skip(1 + usize::from(t.national)).peekable();
+    while let Some(c) = chars.next() {
+        if c == close && chars.next_if_eq(&close).is_none() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Canonical text of a batch for matching: comments dropped, whitespace collapsed, names and
 /// keywords upper-cased, simple delimited identifiers unwrapped, literals kept verbatim,
-/// trailing semicolons removed.
+/// trailing semicolons removed. A quote that is never closed is kept as written, so that the
+/// text never reads like the closed one.
 pub fn normalize(tokens: &[Token]) -> String {
     let mut parts: Vec<String> = tokens
         .iter()
@@ -277,12 +289,15 @@ pub fn normalize(tokens: &[Token]) -> String {
             }
             Kind::Binary => t.value.clone(),
             Kind::Delimited => {
-                if simple_identifier(&t.value) {
+                if !closed(t, if t.raw.starts_with('[') { ']' } else { '"' }) {
+                    t.raw.to_uppercase()
+                } else if simple_identifier(&t.value) {
                     t.value.clone()
                 } else {
                     format!("[{}]", t.value.replace(']', "]]"))
                 }
             }
+            Kind::String if !closed(t, '\'') => t.raw.clone(),
             Kind::String => format!(
                 "{}'{}'",
                 if t.national { "N" } else { "" },
@@ -381,6 +396,22 @@ mod tests {
             normalize(&lex("exec sp_who( 1 , 2 )", 100).tokens),
             "EXEC SP_WHO(1, 2)"
         );
+    }
+
+    #[test]
+    fn unterminated_quotes_do_not_read_like_closed_ones() {
+        let n = |text: &str| normalize(&lex(text, 100).tokens);
+        for (open, closed) in [
+            ("SELECT 'abc", "SELECT 'abc'"),
+            ("SELECT N'abc", "SELECT N'abc'"),
+            ("SELECT 'it''", "SELECT 'it'''"),
+            ("SELECT [abc", "SELECT [abc]"),
+            ("SELECT \"abc", "SELECT \"abc\""),
+        ] {
+            assert_ne!(n(open), n(closed), "{open}");
+        }
+        assert_eq!(n("SELECT 'it'''"), "SELECT 'it'''");
+        assert_eq!(n("select 'abc"), "SELECT 'abc");
     }
 
     #[test]
