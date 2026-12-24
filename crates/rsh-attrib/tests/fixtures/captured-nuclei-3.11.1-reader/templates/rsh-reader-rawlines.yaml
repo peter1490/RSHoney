@@ -1,0 +1,38 @@
+id: rsh-reader-rawlines
+info:
+  name: rsh-reader-rawlines
+  author: rsh-attrib
+  severity: info
+http:
+    - raw:
+      - |
+        GET /rsh/r01/images/x.txt HTTP/1.1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/r02/a b?x=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/r03?q=a b c HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/r04?q=1#frag HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/r05 HTTP/1.0
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/r06?q=x'<y> HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET {{BaseURL}}/rsh/r07?abs=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      matchers:
+        - type: word
+          words: ["rsh-never-matches"]

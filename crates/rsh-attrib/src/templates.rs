@@ -9,15 +9,22 @@
 //!   `path` entry or `raw` request, for `headless` blocks the URL of each `navigate` step,
 //!   with `{{…}}` placeholders turned into literals where they are constant (`variables`,
 //!   `payloads` lists and files, and the helper functions of [`crate`]'s small expression
-//!   evaluator) and into wildcards otherwise, plus distinctive header and body markers; for
-//!   `network` / `tcp` blocks, literal markers of each input's `data`.
+//!   evaluator) and into wildcards otherwise, plus what the template puts in headers and
+//!   body; for `network` / `tcp` blocks, literal markers of each input's `data`.
 //!
 //! An observation matching a shape is labelled with the template's identifiers and stage
-//! `check`. A shape whose path is too generic (fewer than `strong_path_literal` letters and
-//! digits) only matches when at least one of its markers also matches; a generic shape
-//! without markers is not indexed. Response matchers (`matchers`, `matchers-condition`,
-//! `extractors`) judge the answer, not the request, and are not read: two templates that send
-//! the same request cannot be told apart from the request.
+//! `check`. A shape names a template only when something in it identifies one: a target that
+//! few templates send and that has enough letters and digits of its own, or a value in the
+//! body or a header that few templates use (field names do not count). A request is labelled
+//! when it carries such a value, or when its target identifies the template and every
+//! constant part of the body and every header the template sets for its own sake is there
+//! too. A request that every form, scanner or browser could send is therefore not labelled. Response matchers (`matchers`,
+//! `matchers-condition`, `extractors`) judge the answer, not the request, and are not read:
+//! two templates that send the same request cannot be told apart from the request.
+//!
+//! The canonical form of a target (the order of repeated parameters, empty parameters,
+//! `+` and `%20`), where a target is cut, and what the helpers return are as nuclei 3.11.1
+//! sends them (`tests/fixtures/captured-nuclei-3.11.1-reader`).
 //!
 //! Payload files are read only from under the root set with
 //! [`TemplateIndexBuilder::set_root`] ([`TemplateIndexBuilder::add_dir`] sets it to the
@@ -35,6 +42,9 @@ use serde_yaml_ng::Value;
 use crate::combine::{Contribution, SourceKind};
 use crate::dsl;
 use crate::field::origin_form;
+use crate::identify::{
+    Postings, Seen, all_words, canonical_bytes, canonical_target, distinctive_alnum, value_words,
+};
 use crate::library::{is_cve, normalize_vuln_id, valid_technique};
 use crate::limits::Limits;
 use crate::observation::Observation;
@@ -51,21 +61,34 @@ pub struct TemplateConfig {
     pub marker_bonus: f64,
     /// Ceiling for template matches.
     pub max_confidence: f64,
+    /// Fewest letters and digits of a body or header value that can identify a template.
+    pub min_identifying_value: usize,
     /// A match counts only when the literal bytes it matched are at least this share of those
     /// of the most specific match of the same observation: `…/plugins/x/readme.txt` wins over
     /// `…/wp-content/…`. In `0.0..=1.0`; 0 keeps every match.
     pub min_specificity: f64,
     /// An observation that still matches more templates than this is a request that many
-    /// checks send (a login, a favicon): it names none of them.
+    /// checks send (a login, a favicon): it names none of them. For the same reason a
+    /// target or a value that more templates than this use identifies none of them.
     pub max_labels: usize,
     /// Letters and digits a path needs to match without a marker.
     pub strong_path_literal: usize,
+    /// Letters and digits from which a path names its template even when each of its words
+    /// is in many templates; a shorter one needs a word few templates have
+    /// (`/administrator/`, `/config.php` and `/index.asp` are anybody's).
+    pub long_path_literal: usize,
     /// Shortest body literal used as a marker.
     pub min_body_marker: usize,
     /// Shortest network payload literal used as a marker.
     pub min_payload_marker: usize,
-    /// Header names never used as markers (compared case-insensitively).
+    /// Headers that every client sends (compared case-insensitively). A value a template sets
+    /// for one of them is required only when at most `max_labels` templates use it or it
+    /// holds one of `payload_marks`, and identifies a template only in the second case.
     pub generic_headers: Vec<String>,
+    /// Substrings of a header value that no ordinary client sends.
+    pub payload_marks: Vec<String>,
+    /// Headers never compared: what a client computes itself.
+    pub ignored_headers: Vec<String>,
     /// ATT&CK techniques attached to every template match (empty by default; scanner checks
     /// are often labelled with the active-scanning technique by operators).
     pub techniques: Vec<String>,
@@ -77,9 +100,11 @@ impl Default for TemplateConfig {
             base_confidence: crate::defaults::TEMPLATE_BASE_CONFIDENCE,
             marker_bonus: crate::defaults::TEMPLATE_MARKER_BONUS,
             max_confidence: crate::defaults::TEMPLATE_MAX_CONFIDENCE,
+            min_identifying_value: crate::defaults::TEMPLATE_MIN_IDENTIFYING_VALUE,
             min_specificity: crate::defaults::TEMPLATE_MIN_SPECIFICITY,
             max_labels: crate::defaults::TEMPLATE_MAX_LABELS,
             strong_path_literal: 8,
+            long_path_literal: crate::defaults::TEMPLATE_LONG_PATH_LITERAL,
             min_body_marker: 8,
             min_payload_marker: 6,
             generic_headers: [
@@ -90,7 +115,6 @@ impl Default for TemplateConfig {
                 "accept-encoding",
                 "accept-charset",
                 "connection",
-                "content-length",
                 "content-type",
                 "cookie",
                 "origin",
@@ -105,6 +129,11 @@ impl Default for TemplateConfig {
             .iter()
             .map(|s| (*s).to_owned())
             .collect(),
+            payload_marks: ["${", "<", "'", "`", "|", "\\", "../", "() {"]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            ignored_headers: vec!["content-length".to_owned()],
             techniques: Vec::new(),
         }
     }
@@ -134,17 +163,20 @@ pub struct TemplateInfo {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Tok {
+pub(crate) enum Tok {
     Lit(Vec<u8>),
     Wild,
+    /// A leading `{{BaseURL}}`: the path under which the target is, so any bytes up to the
+    /// query.
+    Base,
     /// One of a payload list that is too long to expand into separate shapes.
     OneOf(Arc<Alt>),
 }
 
 /// The items of a long payload list, with an automaton to find them.
 #[derive(Debug)]
-struct Alt {
-    /// Sorted, distinct, non-empty.
+pub(crate) struct Alt {
+    /// Sorted, distinct.
     items: Vec<Vec<u8>>,
     /// The distinct lengths of the items.
     lens: Vec<usize>,
@@ -163,6 +195,8 @@ const MAX_ALT_ITEMS: usize = 4096;
 const MAX_ALT_BYTES: usize = 128 * 1024;
 /// Most tokens of a partly constant variable.
 const MAX_PARTIAL_TOKS: usize = 16;
+/// Most body literals one shape requires, longest first.
+const MAX_BODY_MARKERS: usize = 6;
 /// Most positions the matcher follows through one shape.
 const MAX_REACH: usize = 128;
 /// Largest payload file read, and most payload files cached.
@@ -170,22 +204,30 @@ const MAX_PAYLOAD_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PAYLOAD_FILES: usize = 2048;
 
 impl Alt {
-    fn new(mut items: Vec<Vec<u8>>) -> Option<Arc<Self>> {
-        items.retain(|i| !i.is_empty());
+    pub(crate) fn new(mut items: Vec<Vec<u8>>) -> Option<Arc<Self>> {
         items.sort();
         items.dedup();
         let bytes: usize = items.iter().map(Vec::len).sum();
-        if items.is_empty() || items.len() > MAX_ALT_ITEMS || bytes > MAX_ALT_BYTES {
+        if items.iter().all(Vec::is_empty) || items.len() > MAX_ALT_ITEMS || bytes > MAX_ALT_BYTES {
             return None;
         }
         let ac = AhoCorasickBuilder::new()
             .match_kind(MatchKind::Standard)
-            .build(&items)
+            .build(items.iter().filter(|i| !i.is_empty()))
             .ok()?;
         let mut lens: Vec<usize> = items.iter().map(Vec::len).collect();
         lens.sort_unstable();
         lens.dedup();
         Some(Arc::new(Self { items, lens, ac }))
+    }
+
+    pub(crate) fn items(&self) -> &[Vec<u8>] {
+        &self.items
+    }
+
+    /// Whether one item of the list is nothing at all.
+    fn may_be_empty(&self) -> bool {
+        self.lens.first() == Some(&0)
     }
 
     /// The ends (relative to `s`) of the items that `s` starts with.
@@ -200,15 +242,39 @@ impl Alt {
     }
 }
 
+/// What a template puts in one header.
+#[derive(Clone, Debug, PartialEq)]
+struct HeaderMarker {
+    /// Lower case.
+    name: String,
+    /// Constant parts of the value, all of which must occur in it; empty when the header
+    /// only has to be there.
+    lits: Vec<Vec<u8>>,
+    /// Whether this alone can name the template (set when the index is built).
+    identifying: bool,
+}
+
+/// A constant part of the body a template sends.
+#[derive(Clone, Debug, PartialEq)]
+struct BodyMarker {
+    /// Without carriage returns.
+    lit: Vec<u8>,
+    identifying: bool,
+}
+
 #[derive(Clone, Debug)]
 struct HttpShape {
     template: u32,
     method: String,
     raw: Vec<Tok>,
     decoded: Vec<Tok>,
+    /// The target alone can name the template (set when the index is built).
     strong: bool,
-    header_markers: Vec<(String, Option<Vec<u8>>)>,
-    body_markers: Vec<Vec<u8>>,
+    /// All of the shape's words together name the template, though none of its values does
+    /// alone: it then has to be there whole (set when the index is built).
+    whole: bool,
+    headers: Vec<HeaderMarker>,
+    bodies: Vec<BodyMarker>,
     describe: String,
 }
 
@@ -346,7 +412,7 @@ struct Subst<'a> {
     max: usize,
 }
 
-fn push_tok(variants: &mut [Vec<Tok>], t: &Tok) {
+pub(crate) fn push_tok(variants: &mut [Vec<Tok>], t: &Tok) {
     for v in variants.iter_mut() {
         match (t, v.last_mut()) {
             (Tok::Wild, Some(Tok::Wild)) => {}
@@ -428,7 +494,7 @@ fn item_literal(item: &[u8], vars: &dsl::Vars) -> Option<Vec<u8>> {
     );
     match toks.into_iter().next().unwrap_or_default().as_slice() {
         [Tok::Lit(l)] => Some(l.clone()),
-        [Tok::Wild, Tok::Lit(l)] if text.starts_with("{{BaseURL}}") => Some(l.clone()),
+        [Tok::Base, Tok::Lit(l)] => Some(l.clone()),
         _ => None,
     }
 }
@@ -462,6 +528,10 @@ fn tokenize(text: &str, sub: &Subst<'_>) -> Vec<Vec<Tok>> {
         if name == "RootURL" && at_start {
             continue;
         }
+        if name == "BaseURL" && at_start {
+            push_tok(&mut variants, &Tok::Base);
+            continue;
+        }
         if CONTEXT_PLACEHOLDERS.contains(&name) {
             push_tok(&mut variants, &Tok::Wild);
             continue;
@@ -474,6 +544,11 @@ fn tokenize(text: &str, sub: &Subst<'_>) -> Vec<Vec<Tok>> {
         }
         match resolve(name, sub) {
             Resolved::One(v) => push_tok(&mut variants, &Tok::Lit(v)),
+            Resolved::Unknown if dsl::names_nothing(name) => {
+                let written = after_open.get(..close).unwrap_or("");
+                let text = ["{{", written, "}}"].concat();
+                push_tok(&mut variants, &Tok::Lit(text.into_bytes()));
+            }
             Resolved::Unknown => push_tok(&mut variants, &Tok::Wild),
             Resolved::Many(list) => {
                 let literals: Vec<Option<Vec<u8>>> =
@@ -503,45 +578,23 @@ fn tokenize(text: &str, sub: &Subst<'_>) -> Vec<Vec<Tok>> {
     variants
 }
 
-/// Drops the `=` of a parameter with an empty value: `?a=&b=1` and `?a&b=1` are one query,
-/// and at least one common scanner rewrites the first as the second.
-fn drop_empty_equals(query_like: &[u8], at_end: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(query_like.len());
-    let mut in_query = false;
-    for (i, &b) in query_like.iter().enumerate() {
-        in_query |= b == b'?' || b == b'&';
-        let next = query_like.get(i + 1);
-        if in_query && b == b'=' && (next == Some(&b'&') || (at_end && next.is_none())) {
-            continue;
+/// Ends a target before the first byte `stop` accepts, which the engine does not send.
+fn cut_at(toks: Vec<Tok>, stop: impl Fn(u8) -> bool) -> Vec<Tok> {
+    let mut out = Vec::with_capacity(toks.len());
+    for t in toks {
+        match t {
+            Tok::Lit(mut l) => {
+                if let Some(i) = l.iter().position(|b| stop(*b)) {
+                    l.truncate(i);
+                    out.push(Tok::Lit(l));
+                    break;
+                }
+                out.push(Tok::Lit(l));
+            }
+            other => out.push(other),
         }
-        out.push(b);
     }
     out
-}
-
-/// [`drop_empty_equals`] over a token list: a literal's last `=` is kept when something else
-/// follows it, because that may be the value.
-fn canonical_query(toks: Vec<Tok>) -> Vec<Tok> {
-    let mut query = false;
-    let n = toks.len();
-    toks.into_iter()
-        .enumerate()
-        .map(|(i, t)| match t {
-            Tok::Lit(l) => {
-                // A literal after the `?` starts inside the query.
-                let lit = if query {
-                    let mut marked = vec![b'&'];
-                    marked.extend_from_slice(&l);
-                    drop_empty_equals(&marked, i + 1 == n).split_off(1)
-                } else {
-                    drop_empty_equals(&l, i + 1 == n)
-                };
-                query |= l.contains(&b'?');
-                Tok::Lit(lit)
-            }
-            other => other,
-        })
-        .collect()
 }
 
 fn decode_toks(toks: &[Tok]) -> Vec<Tok> {
@@ -549,6 +602,7 @@ fn decode_toks(toks: &[Tok]) -> Vec<Tok> {
         .map(|t| match t {
             Tok::Lit(l) => Tok::Lit(url_decode(l, usize::MAX)),
             Tok::Wild => Tok::Wild,
+            Tok::Base => Tok::Base,
             Tok::OneOf(alt) => {
                 let decoded = alt
                     .items
@@ -565,7 +619,7 @@ fn longest_lit(toks: &[Tok]) -> Option<&[u8]> {
     toks.iter()
         .filter_map(|t| match t {
             Tok::Lit(l) => Some(l.as_slice()),
-            Tok::Wild | Tok::OneOf(_) => None,
+            Tok::Wild | Tok::Base | Tok::OneOf(_) => None,
         })
         .max_by_key(|l| l.len())
 }
@@ -574,27 +628,17 @@ fn alnum(l: &[u8]) -> usize {
     l.iter().filter(|b| b.is_ascii_alphanumeric()).count()
 }
 
-/// Letters and digits every match of the shape contains.
-fn alnum_count(toks: &[Tok]) -> usize {
-    toks.iter()
-        .map(|t| match t {
-            Tok::Lit(l) => alnum(l),
-            Tok::Wild => 0,
-            Tok::OneOf(alt) => alt.items.iter().map(|i| alnum(i)).min().unwrap_or(0),
-        })
-        .sum()
-}
-
 /// Drops list items that would leave the shape too generic to match on its own; `false` when
 /// nothing distinctive is left.
 fn keep_strong_items(toks: &mut [Tok], min: usize) -> bool {
-    let fixed: usize = toks
+    let without: Vec<Tok> = toks
         .iter()
-        .filter_map(|t| match t {
-            Tok::Lit(l) => Some(alnum(l)),
-            _ => None,
+        .map(|t| match t {
+            Tok::OneOf(_) => Tok::Wild,
+            other => other.clone(),
         })
-        .sum();
+        .collect();
+    let fixed = distinctive_alnum(&without);
     if fixed >= min {
         return true;
     }
@@ -612,14 +656,37 @@ fn keep_strong_items(toks: &mut [Tok], min: usize) -> bool {
             }
         }
     }
-    alnum_count(toks) >= min
+    distinctive_alnum(toks) >= min
+}
+
+/// Bytes that stand for the requests a canonical target matches, for counting templates that
+/// send the same one: a leading wildcard (a base URL) does not set two targets apart.
+fn target_key(method: &str, toks: &[Tok]) -> Vec<u8> {
+    let mut key = method.as_bytes().to_vec();
+    key.push(b' ');
+    let skip = usize::from(toks.first() == Some(&Tok::Base));
+    for t in toks.iter().skip(skip) {
+        match t {
+            Tok::Lit(l) => key.extend_from_slice(l),
+            Tok::Wild => key.push(0),
+            Tok::Base => key.push(3),
+            Tok::OneOf(alt) => {
+                for i in &alt.items {
+                    key.push(1);
+                    key.extend_from_slice(i);
+                }
+                key.push(2);
+            }
+        }
+    }
+    key
 }
 
 fn toks_to_string(toks: &[Tok]) -> String {
     toks.iter()
         .map(|t| match t {
             Tok::Lit(l) => String::from_utf8_lossy(l).into_owned(),
-            Tok::Wild => "*".to_owned(),
+            Tok::Wild | Tok::Base => "*".to_owned(),
             Tok::OneOf(alt) => format!("<one of {}>", alt.items.len()),
         })
         .collect()
@@ -630,7 +697,7 @@ fn literal_len(toks: &[Tok]) -> usize {
     toks.iter()
         .map(|t| match t {
             Tok::Lit(l) => l.len(),
-            Tok::Wild => 0,
+            Tok::Wild | Tok::Base => 0,
             Tok::OneOf(alt) => alt.lens.first().copied().unwrap_or(0),
         })
         .fold(0, usize::saturating_add)
@@ -663,6 +730,8 @@ fn record(best: &mut BTreeMap<u32, Hit>, template: u32, hit: Hit) {
 enum Reach {
     /// At any position from this one on (after a wildcard).
     From(usize),
+    /// At any position up to this one (after a base URL).
+    Until(usize),
     /// At one of these positions.
     At(Vec<usize>),
 }
@@ -684,16 +753,25 @@ fn bounded(mut at: Vec<usize>) -> Vec<usize> {
 /// Whole-string match of the token list: `Wild` matches any bytes, `OneOf` one of its items.
 fn glob_match(toks: &[Tok], s: &[u8]) -> bool {
     let mut reach = Reach::At(vec![0]);
+    let query = || s.iter().position(|b| *b == b'?').unwrap_or(s.len());
     for t in toks {
         reach = match t {
+            Tok::Base => Reach::Until(query()),
             Tok::Wild => match reach {
                 Reach::From(m) => Reach::From(m),
+                Reach::Until(_) => Reach::From(0),
                 Reach::At(at) => match at.first() {
                     Some(&m) => Reach::From(m),
                     None => return false,
                 },
             },
             Tok::Lit(l) => match reach {
+                Reach::Until(last) => Reach::At(bounded(
+                    memmem::find_iter(s, l)
+                        .take_while(|f| *f <= last)
+                        .map(|f| f.saturating_add(l.len()))
+                        .collect(),
+                )),
                 Reach::At(at) => Reach::At(
                     at.into_iter()
                         .filter(|&p| s.get(p..).is_some_and(|r| r.starts_with(l)))
@@ -709,18 +787,30 @@ fn glob_match(toks: &[Tok], s: &[u8]) -> bool {
                     ))
                 }
             },
-            Tok::OneOf(alt) => Reach::At(bounded(match reach {
-                Reach::At(at) => at
-                    .into_iter()
-                    .filter_map(|p| s.get(p..).map(|rest| (p, rest)))
-                    .flat_map(|(p, rest)| alt.prefixes(rest).map(move |n| p.saturating_add(n)))
-                    .collect(),
-                Reach::From(m) => alt
-                    .ac
-                    .find_overlapping_iter(s.get(m..).unwrap_or_default())
-                    .map(|f| m.saturating_add(f.end()))
-                    .collect(),
-            })),
+            // An item that is nothing changes nothing after a wildcard.
+            Tok::OneOf(alt) => match reach {
+                Reach::From(m) if alt.may_be_empty() => Reach::From(m),
+                Reach::Until(last) if alt.may_be_empty() => Reach::Until(last),
+                Reach::Until(last) => Reach::At(bounded(
+                    alt.ac
+                        .find_overlapping_iter(s)
+                        .filter(|f| f.start() <= last)
+                        .map(|f| f.end())
+                        .collect(),
+                )),
+                Reach::At(at) => Reach::At(bounded(
+                    at.into_iter()
+                        .filter_map(|p| s.get(p..).map(|rest| (p, rest)))
+                        .flat_map(|(p, rest)| alt.prefixes(rest).map(move |n| p.saturating_add(n)))
+                        .collect(),
+                )),
+                Reach::From(m) => Reach::At(bounded(
+                    alt.ac
+                        .find_overlapping_iter(s.get(m..).unwrap_or_default())
+                        .map(|f| m.saturating_add(f.end()))
+                        .collect(),
+                )),
+            },
         };
         if matches!(&reach, Reach::At(at) if at.is_empty()) {
             return false;
@@ -728,8 +818,20 @@ fn glob_match(toks: &[Tok], s: &[u8]) -> bool {
     }
     match reach {
         Reach::From(m) => m <= s.len(),
-        Reach::At(at) => at.binary_search(&s.len()).is_ok() || at.contains(&s.len()),
+        Reach::Until(last) => last >= s.len(),
+        Reach::At(at) => at.contains(&s.len()),
     }
+}
+
+/// How the engine turns the text of a request into the bytes it sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Style {
+    /// A URL (`path:`, `navigate`): the fragment is not sent.
+    Url,
+    /// A `raw` request: the target ends at the first space or `#`.
+    Raw,
+    /// A `raw` request of an `unsafe` block: sent as written.
+    Unsafe,
 }
 
 struct RawReq {
@@ -739,16 +841,33 @@ struct RawReq {
     body: String,
 }
 
-/// Splits a request line into method and target. The target may hold spaces (inside a
-/// placeholder, or in a request the engine sends unescaped): it ends at the last ` HTTP/`.
+/// Splits a request line into method and target, without the protocol version at its end
+/// (which some templates write twice). The target may hold spaces.
 fn request_line(line: &str) -> Option<(String, String)> {
     let (method, rest) = line.trim().split_once(char::is_whitespace)?;
-    let rest = rest.trim_start();
-    let target = match rest.rsplit_once(" HTTP/") {
-        Some((t, _)) => t.trim_end(),
-        None => rest.split_whitespace().next()?,
-    };
+    let mut target = rest.trim();
+    while let Some((before, last)) = target.rsplit_once(char::is_whitespace)
+        && last.starts_with("HTTP/")
+    {
+        target = before.trim_end();
+    }
     (!method.is_empty() && !target.is_empty()).then(|| (method.to_owned(), target.to_owned()))
+}
+
+/// The part of a target before its first white space outside a `{{…}}` placeholder.
+fn first_word(target: &str) -> &str {
+    let mut at = 0usize;
+    while let Some(rest) = target.get(at..) {
+        let Some(c) = rest.chars().next() else {
+            break;
+        };
+        if c.is_whitespace() {
+            return target.get(..at).unwrap_or(target);
+        }
+        let placeholder = rest.strip_prefix("{{").and_then(dsl::closing);
+        at += placeholder.map_or(c.len_utf8(), |end| end + 4);
+    }
+    target
 }
 
 fn parse_raw_request(raw: &str) -> Option<RawReq> {
@@ -880,8 +999,8 @@ impl HttpShape {
     fn same(&self, o: &HttpShape) -> bool {
         self.method == o.method
             && self.raw == o.raw
-            && self.header_markers == o.header_markers
-            && self.body_markers == o.body_markers
+            && self.headers == o.headers
+            && self.bodies == o.bodies
     }
 }
 
@@ -959,10 +1078,14 @@ impl TemplateIndexBuilder {
                 continue;
             };
             let list = match val {
+                // An item left blank (`-`) is the empty string.
                 Value::Sequence(items) if items.len() <= MAX_ALT_ITEMS => Some(Arc::new(
                     items
                         .iter()
-                        .filter_map(|x| s(Some(x)))
+                        .filter_map(|x| match x {
+                            Value::Null => Some(String::new()),
+                            other => s(Some(other)),
+                        })
                         .map(String::into_bytes)
                         .collect(),
                 )),
@@ -1077,8 +1200,15 @@ impl TemplateIndexBuilder {
                     max: max_shapes,
                 };
                 let mut reqs_here: Vec<RawReq> = Vec::new();
+                let style = if req.get("raw").is_none() {
+                    Style::Url
+                } else if s(req.get("unsafe")).is_some_and(|b| b == "true") {
+                    Style::Unsafe
+                } else {
+                    Style::Raw
+                };
                 if let Some(Value::Sequence(raws)) = req.get("raw") {
-                    for r in raws.iter().take(32) {
+                    for r in raws.iter().take(max_shapes) {
                         if let Some(parsed) = s(Some(r)).as_deref().and_then(parse_raw_request) {
                             reqs_here.push(parsed);
                         }
@@ -1103,12 +1233,15 @@ impl TemplateIndexBuilder {
                         });
                     }
                 }
-                for rr in reqs_here {
+                for mut rr in reqs_here {
                     if self_contained && fixed_host(&rr.target) {
                         fixed_hosts += 1;
                         continue;
                     }
-                    self.http_shapes_for(&rr, &sub, template_no, &mut shapes);
+                    if style == Style::Raw {
+                        rr.target = first_word(&rr.target).to_owned();
+                    }
+                    self.http_shapes_for(&rr, style, &sub, template_no, &mut shapes);
                 }
             }
         }
@@ -1149,9 +1282,63 @@ impl TemplateIndexBuilder {
         Ok(n)
     }
 
+    /// What the headers of a request must show: the constant parts of each value (for a
+    /// cookie, of each pair), or only the presence of a header of the template's own.
+    fn header_markers(&self, rr: &RawReq, literal: &Subst<'_>) -> Vec<HeaderMarker> {
+        let listed =
+            |list: &[String], name: &str| list.iter().any(|g| g.eq_ignore_ascii_case(name));
+        let mut out: Vec<HeaderMarker> = Vec::new();
+        for (name, value) in &rr.headers {
+            let name = name.to_ascii_lowercase();
+            if name.contains("{{") || listed(&self.cfg.ignored_headers, &name) {
+                continue;
+            }
+            let pieces: Vec<&str> = if name == "cookie" {
+                value.split(';').map(str::trim).collect()
+            } else {
+                // Spaces around a value are not part of it on the wire.
+                vec![value.trim()]
+            };
+            for piece in pieces {
+                let toks = tokenize(piece, literal)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let mut lits: Vec<Vec<u8>> = toks
+                    .into_iter()
+                    .filter_map(|t| match t {
+                        Tok::Lit(l) if l.len() >= 3 => Some(l),
+                        _ => None,
+                    })
+                    .collect();
+                lits.sort_by_key(|l| std::cmp::Reverse(l.len()));
+                lits.truncate(3);
+                if lits.is_empty() && listed(&self.cfg.generic_headers, &name) {
+                    continue;
+                }
+                let marker = HeaderMarker {
+                    name: name.clone(),
+                    lits,
+                    identifying: false,
+                };
+                if !out.contains(&marker) && out.len() < 32 {
+                    out.push(marker);
+                }
+            }
+        }
+        out
+    }
+
     /// Shapes of one request: its target variants combined with its body variants (a login
     /// sent with each pair of a credential list), within the template's shape budget.
-    fn http_shapes_for(&self, rr: &RawReq, sub: &Subst<'_>, template: u32, out: &mut Shapes) {
+    fn http_shapes_for(
+        &self,
+        rr: &RawReq,
+        style: Style,
+        sub: &Subst<'_>,
+        template: u32,
+        out: &mut Shapes,
+    ) {
         // Header markers are what is constant whatever the payloads.
         let none = Payloads::new();
         let literal = Subst {
@@ -1160,39 +1347,29 @@ impl TemplateIndexBuilder {
             payloads: &none,
             max: 1,
         };
-        let mut header_markers = Vec::new();
-        for (name, value) in &rr.headers {
-            let lower = name.to_ascii_lowercase();
-            if self
-                .cfg
-                .generic_headers
-                .iter()
-                .any(|g| g.eq_ignore_ascii_case(&lower))
-            {
-                continue;
-            }
-            let toks = tokenize(value, &literal)
-                .into_iter()
-                .next()
-                .unwrap_or_default();
-            let lit = longest_lit(&toks)
-                .filter(|l| l.len() >= 3)
-                .map(<[u8]>::to_vec);
-            header_markers.push((lower, lit));
-        }
+        let headers = self.header_markers(rr, &literal);
         let method = rr.method.to_ascii_uppercase();
         let targets = tokenize(&rr.target, sub);
-        let markers_of = |toks: Vec<Tok>| -> Vec<Vec<u8>> {
+        let markers_of = |toks: Vec<Tok>| -> Vec<BodyMarker> {
             let mut m: Vec<Vec<u8>> = toks
                 .into_iter()
                 .filter_map(|t| match t {
-                    Tok::Lit(l) if l.len() >= self.cfg.min_body_marker => Some(l),
+                    Tok::Lit(mut l) => {
+                        // The engine ends the lines of a body with CR LF, or not.
+                        l.retain(|b| *b != b'\r');
+                        (l.len() >= self.cfg.min_body_marker).then_some(l)
+                    }
                     _ => None,
                 })
                 .collect();
             m.sort_by_key(|b| std::cmp::Reverse(b.len()));
-            m.truncate(3);
-            m
+            m.truncate(MAX_BODY_MARKERS);
+            m.into_iter()
+                .map(|lit| BodyMarker {
+                    lit,
+                    identifying: false,
+                })
+                .collect()
         };
         let expanded = tokenize(
             &rr.body,
@@ -1205,7 +1382,7 @@ impl TemplateIndexBuilder {
         );
         // A list too long to expand leaves `OneOf`, which no marker is taken from: then, and
         // when the combinations exceed the budget, only the constant parts are markers.
-        let mut bodies: Vec<Vec<Vec<u8>>> =
+        let mut bodies: Vec<Vec<BodyMarker>> =
             if targets.len().saturating_mul(expanded.len()) <= out.max {
                 expanded.into_iter().map(markers_of).collect()
             } else {
@@ -1214,40 +1391,43 @@ impl TemplateIndexBuilder {
                     .map(markers_of)
                     .collect()
             };
-        bodies.sort();
+        bodies.sort_by(|a, b| a.iter().map(|m| &m.lit).cmp(b.iter().map(|m| &m.lit)));
         bodies.dedup();
-        for mut raw in targets {
+        for raw in targets {
+            let raw = match style {
+                Style::Url => cut_at(raw, |b| b == b'#'),
+                Style::Raw => cut_at(raw, |b| b == b'#' || b.is_ascii_whitespace()),
+                Style::Unsafe => raw,
+            };
             // Targets written without a leading placeholder are origin-form: anchored.
+            let mut raw = raw;
             if let Some(Tok::Lit(l)) = raw.first_mut() {
                 let stripped = origin_form(l).to_vec();
                 *l = stripped;
             }
-            for body_markers in &bodies {
+            let raw = canonical_target(raw);
+            for bodies in &bodies {
                 if out.full() {
                     return;
                 }
-                let marked = !header_markers.is_empty() || !body_markers.is_empty();
-                let mut raw = raw.clone();
-                let strong = if marked {
-                    alnum_count(&raw) >= self.cfg.strong_path_literal
-                } else {
-                    keep_strong_items(&mut raw, self.cfg.strong_path_literal)
-                };
-                if !strong && !marked {
+                // Without anything else to go by, a generic target is not worth a shape.
+                if headers.is_empty()
+                    && bodies.is_empty()
+                    && !keep_strong_items(&mut raw.clone(), self.cfg.strong_path_literal)
+                {
                     out.generic += 1;
                     continue;
                 }
-                let decoded = canonical_query(decode_toks(&raw));
-                let raw = canonical_query(raw);
                 let describe = format!("{method} {}", toks_to_string(&raw));
                 let shape = HttpShape {
                     template,
                     method: method.clone(),
-                    raw,
-                    decoded,
-                    strong,
-                    header_markers: header_markers.clone(),
-                    body_markers: body_markers.clone(),
+                    raw: raw.clone(),
+                    decoded: Vec::new(),
+                    strong: false,
+                    whole: false,
+                    headers: headers.clone(),
+                    bodies: bodies.clone(),
                     describe,
                 };
                 if !out.http.iter().any(|h| h.same(&shape)) {
@@ -1289,7 +1469,7 @@ impl TemplateIndexBuilder {
                     headers: Vec::new(),
                     body: String::new(),
                 };
-                self.http_shapes_for(&rr, &sub, template, out);
+                self.http_shapes_for(&rr, Style::Url, &sub, template, out);
             }
         }
     }
@@ -1394,8 +1574,187 @@ impl TemplateIndexBuilder {
         Ok(())
     }
 
+    /// Decides what in each shape identifies its template, which needs all the templates:
+    /// a target, a word, a header value or a body value that more than `max_labels` of them
+    /// use identifies none. Shapes left with nothing that does are dropped.
+    fn identify(&mut self) {
+        let mut targets = Seen::default();
+        let mut values = Seen::default();
+        let mut headers = Seen::default();
+        let mut header_names = Seen::default();
+        let mut together = Postings::default();
+        let header_key = |h: &HeaderMarker| -> Vec<u8> {
+            let mut key = h.name.clone().into_bytes();
+            for l in &h.lits {
+                key.push(0);
+                key.extend_from_slice(l);
+            }
+            key
+        };
+        for sh in &self.http {
+            targets.add(target_key(&sh.method, &sh.raw), sh.template);
+            let in_target = sh.raw.iter().flat_map(|t| match t {
+                Tok::Lit(l) => std::slice::from_ref(l),
+                Tok::OneOf(alt) => alt.items(),
+                Tok::Wild | Tok::Base => &[],
+            });
+            let in_target = in_target.map(Vec::as_slice);
+            let in_headers = sh
+                .headers
+                .iter()
+                .flat_map(|h| h.lits.iter().map(Vec::as_slice));
+            let in_body = sh.bodies.iter().map(|m| m.lit.as_slice());
+            for lit in in_target.chain(in_headers).chain(in_body) {
+                for word in value_words(lit) {
+                    values.add(word, sh.template);
+                }
+                for word in all_words(lit) {
+                    together.add(word, sh.template);
+                }
+            }
+            for h in &sh.headers {
+                headers.add(header_key(h), sh.template);
+                header_names.add(h.name.clone().into_bytes(), sh.template);
+            }
+        }
+        let cfg = &self.cfg;
+        // A literal identifies when one of its values is long enough and rare enough.
+        let identifies = |lit: &[u8]| {
+            value_words(lit).iter().any(|w| {
+                alnum(w) >= cfg.min_identifying_value && values.templates(w) <= cfg.max_labels
+            })
+        };
+        let generic = |name: &str| {
+            cfg.generic_headers
+                .iter()
+                .any(|g| g.eq_ignore_ascii_case(name))
+        };
+        let payload = |lits: &[Vec<u8>]| {
+            lits.iter().any(|l| {
+                cfg.payload_marks
+                    .iter()
+                    .any(|m| !m.is_empty() && memmem::find(l, m.as_bytes()).is_some())
+            })
+        };
+        // A target names a template by a word of its own that few templates have.
+        let own_word = |lit: &[u8]| {
+            value_words(lit)
+                .iter()
+                .any(|w| alnum(w) >= 3 && values.templates(w) <= cfg.max_labels)
+        };
+        let names_it = |toks: &[Tok]| {
+            toks.iter().any(|t| match t {
+                Tok::Lit(l) => own_word(l),
+                Tok::OneOf(alt) => alt.items.iter().all(|i| own_word(i)),
+                Tok::Wild | Tok::Base => false,
+            })
+        };
+        // A request that carries an exploit is told by all it says at once: each part may be
+        // common (`alert(document.domain)`, `/cms/content/list`) while few templates send
+        // them together.
+        let exploit = |sh: &HttpShape| {
+            let in_target = sh.raw.iter().filter_map(|t| match t {
+                Tok::Lit(l) => Some(l.as_slice()),
+                Tok::Wild | Tok::Base | Tok::OneOf(_) => None,
+            });
+            let in_headers = sh
+                .headers
+                .iter()
+                .flat_map(|h| h.lits.iter().map(Vec::as_slice));
+            let in_body = sh.bodies.iter().map(|m| m.lit.as_slice());
+            let mut words = HashSet::new();
+            let mut marked = false;
+            for lit in in_target.chain(in_headers).chain(in_body) {
+                let decoded = url_decode(lit, usize::MAX);
+                marked |= cfg
+                    .payload_marks
+                    .iter()
+                    .any(|m| !m.is_empty() && memmem::find(&decoded, m.as_bytes()).is_some());
+                words.extend(all_words(lit));
+            }
+            marked && !together.shared_by_more_than(&words, cfg.max_labels)
+        };
+        self.http.retain_mut(|sh| {
+            let exploit = exploit(sh);
+            sh.headers.retain_mut(|h| {
+                let marked = payload(&h.lits);
+                if generic(&h.name) {
+                    // What every client sends is required only when it is the template's own.
+                    let rare = headers.templates(&header_key(h)) <= cfg.max_labels;
+                    h.identifying = marked && h.lits.iter().any(|l| identifies(l));
+                    marked || rare
+                } else {
+                    // A private (`x-`) header few templates know, with a constant in its value,
+                    // is also the template's own, however short the constant is. Standard
+                    // names that few templates set (`range`, `expect`) are not: clients do.
+                    let own_name = h.name.starts_with("x-")
+                        && header_names.templates(h.name.as_bytes()) <= cfg.max_labels;
+                    h.identifying =
+                        !h.lits.is_empty() && (own_name || h.lits.iter().any(|l| identifies(l)));
+                    true
+                }
+            });
+            for m in &mut sh.bodies {
+                m.identifying = identifies(&m.lit);
+            }
+            if sh.headers.is_empty()
+                && sh.bodies.is_empty()
+                && !keep_strong_items(&mut sh.raw, cfg.strong_path_literal)
+            {
+                return false;
+            }
+            sh.strong = distinctive_alnum(&sh.raw) >= cfg.strong_path_literal
+                && targets.templates(&target_key(&sh.method, &sh.raw)) <= cfg.max_labels
+                && (exploit
+                    || names_it(&sh.raw)
+                    || distinctive_alnum(&sh.raw) >= cfg.long_path_literal);
+            sh.decoded = decode_toks(&sh.raw);
+            sh.whole =
+                exploit && (sh.headers.iter().any(|h| !h.lits.is_empty()) || !sh.bodies.is_empty());
+            sh.strong
+                || sh.whole
+                || sh.headers.iter().any(|h| h.identifying)
+                || sh.bodies.iter().any(|m| m.identifying)
+        });
+    }
+
+    /// Forgets the templates that have no shape left and reports them.
+    fn drop_unused(&mut self) {
+        let used: HashSet<u32> = self
+            .http
+            .iter()
+            .map(|s| s.template)
+            .chain(self.net.iter().map(|s| s.template))
+            .collect();
+        let mut renumbered: HashMap<u32, u32> = HashMap::new();
+        for (old, info) in std::mem::take(&mut self.templates).into_iter().enumerate() {
+            let old = u32::try_from(old).unwrap_or(u32::MAX);
+            if used.contains(&old) {
+                let new = u32::try_from(self.templates.len()).unwrap_or(u32::MAX);
+                renumbered.insert(old, new);
+                self.templates.push(info);
+            } else {
+                self.skip(
+                    &info.origin,
+                    "no identifying request: every target and value it sends is common",
+                );
+            }
+        }
+        for shape in &mut self.http {
+            shape.template = renumbered.get(&shape.template).copied().unwrap_or(u32::MAX);
+        }
+        for shape in &mut self.net {
+            shape.template = renumbered.get(&shape.template).copied().unwrap_or(u32::MAX);
+        }
+        self.report.loaded = self.templates.len();
+        self.report.http_shapes = self.http.len();
+        self.report.network_shapes = self.net.len();
+    }
+
     /// Builds the index and returns it with the load report.
-    pub fn build(self) -> (TemplateIndex, TemplateLoadReport) {
+    pub fn build(mut self) -> (TemplateIndex, TemplateLoadReport) {
+        self.identify();
+        self.drop_unused();
         let build_ac = |pats: &[Vec<u8>]| -> Option<AhoCorasick> {
             if pats.is_empty() {
                 return None;
@@ -1501,9 +1860,14 @@ impl TemplateIndex {
             let target = target
                 .get(..target.len().min(self.max_target_bytes))
                 .unwrap_or_default();
-            let decoded = drop_empty_equals(&url_decode(target, usize::MAX), true);
-            let raw = drop_empty_equals(target, true);
+            let raw = canonical_bytes(target);
             let raw = raw.as_slice();
+            let decoded = url_decode(raw, usize::MAX);
+            let body: std::borrow::Cow<'_, [u8]> = if body.contains(&b'\r') {
+                body.iter().copied().filter(|b| *b != b'\r').collect()
+            } else {
+                body.into()
+            };
             let mut cands: Vec<u32> = self.http_unanchored.clone();
             if let Some(ac) = &self.http_ac {
                 for hay in [raw, decoded.as_slice()] {
@@ -1530,42 +1894,63 @@ impl TemplateIndex {
                 } else {
                     continue;
                 };
+                // All of what the template sends, or something that is its own.
                 let mut matched: Vec<String> = Vec::new();
-                for (name, lit) in &sh.header_markers {
-                    let hit = http.headers.iter().any(|h| {
-                        h.name.eq_ignore_ascii_case(name)
-                            && lit
-                                .as_ref()
-                                .is_none_or(|l| memmem::find(&h.value, l).is_some())
+                let mut identified: Vec<String> = Vec::new();
+                let mut incomplete = false;
+                for m in &sh.headers {
+                    let found = http.headers.iter().any(|h| {
+                        h.name.eq_ignore_ascii_case(&m.name)
+                            && m.lits.iter().all(|l| memmem::find(&h.value, l).is_some())
                     });
-                    if hit {
-                        matched.push(format!("header {name}"));
-                        specificity = specificity
-                            .saturating_add(name.len())
-                            .saturating_add(lit.as_ref().map_or(0, Vec::len));
+                    if found {
+                        let named = format!("header {}", m.name);
+                        specificity = m
+                            .lits
+                            .iter()
+                            .fold(specificity.saturating_add(m.name.len()), |n, l| {
+                                n.saturating_add(l.len())
+                            });
+                        if m.identifying {
+                            identified.push(named);
+                        } else {
+                            matched.push(named);
+                        }
+                    }
+                    incomplete |= !found;
+                }
+                for m in &sh.bodies {
+                    if memmem::find(&body, &m.lit).is_some() {
+                        let named = format!("body \"{}\"", String::from_utf8_lossy(&m.lit));
+                        specificity = specificity.saturating_add(m.lit.len());
+                        if m.identifying {
+                            identified.push(named);
+                        } else {
+                            matched.push(named);
+                        }
+                    } else {
+                        incomplete = true;
                     }
                 }
-                for m in &sh.body_markers {
-                    if memmem::find(body, m).is_some() {
-                        matched.push(format!("body \"{}\"", String::from_utf8_lossy(m)));
-                        specificity = specificity.saturating_add(m.len());
-                    }
-                }
-                if !sh.strong && matched.is_empty() {
+                // A value of the template's own names it whatever else is missing; its parts
+                // together, or its target, only when all it sends is there.
+                let own = !identified.is_empty() || (sh.whole && !incomplete);
+                if !own && (!sh.strong || incomplete) {
                     continue;
                 }
                 let mut conf = self.cfg.base_confidence;
-                if !matched.is_empty() {
+                if own {
                     conf += self.cfg.marker_bonus;
                 }
                 let conf = conf.min(self.cfg.max_confidence);
-                let why = if matched.is_empty() {
+                identified.append(&mut matched);
+                let why = if identified.is_empty() {
                     format!("request shape `{}` matched", sh.describe)
                 } else {
                     format!(
-                        "request shape `{}` matched with markers: {}",
+                        "request shape `{}` matched with: {}",
                         sh.describe,
-                        matched.join(", ")
+                        identified.join(", ")
                     )
                 };
                 record(
@@ -1679,7 +2064,7 @@ mod tests {
         assert_eq!(
             toks("{{BaseURL}}/a/{{randstr}}.php"),
             vec![
-                Tok::Wild,
+                Tok::Base,
                 Tok::Lit(b"/a/".to_vec()),
                 Tok::Wild,
                 Tok::Lit(b".php".to_vec())
@@ -1725,7 +2110,7 @@ mod tests {
         };
         let v = tokenize("/q={{url_encode(p)}}&x={{rand_int(1,2)}}", &sub);
         assert_eq!(v.len(), 2);
-        assert!(glob_match(&v[0], b"/q=a+b&x=17"));
+        assert!(glob_match(&v[0], b"/q=a%20b&x=17"));
         assert!(glob_match(&v[1], b"/q=c&x="));
         // A nested placeholder is not evaluated here.
         assert_eq!(
@@ -1746,6 +2131,12 @@ mod tests {
         );
         assert!(Alt::new(vec![vec![b'a'; MAX_ALT_BYTES + 1]]).is_none());
         assert!(Alt::new(vec![Vec::new()]).is_none());
+        // An item that is nothing stays an item.
+        let alt = Tok::OneOf(Alt::new(vec![Vec::new(), b"boot/".to_vec()]).unwrap());
+        let t = vec![Tok::Lit(b"/".to_vec()), alt, Tok::Lit(b"sys".to_vec())];
+        assert!(glob_match(&t, b"/sys"));
+        assert!(glob_match(&t, b"/boot/sys"));
+        assert!(!glob_match(&t, b"/other/sys"));
     }
 
     #[test]
@@ -1768,26 +2159,6 @@ mod tests {
             ],
             &long
         ));
-    }
-
-    #[test]
-    fn empty_query_values() {
-        assert_eq!(drop_empty_equals(b"/a?x=&y=1&z=", true), b"/a?x&y=1&z");
-        assert_eq!(drop_empty_equals(b"/a=/b", true), b"/a=/b");
-        assert_eq!(drop_empty_equals(b"/a?x=", false), b"/a?x=");
-        let t = canonical_query(vec![
-            Tok::Lit(b"/a?m=&id=".to_vec()),
-            Tok::Wild,
-            Tok::Lit(b"&q=".to_vec()),
-        ]);
-        assert_eq!(
-            t,
-            vec![
-                Tok::Lit(b"/a?m&id=".to_vec()),
-                Tok::Wild,
-                Tok::Lit(b"&q".to_vec())
-            ]
-        );
     }
 
     #[test]
@@ -1820,16 +2191,29 @@ mod tests {
 
     #[test]
     fn request_lines() {
+        let line = |l: &str| request_line(l).map(|(m, t)| format!("{m} [{t}]"));
         assert_eq!(
-            request_line("GET /a?q={{url_encode('x y')}} HTTP/1.1"),
-            Some(("GET".into(), "/a?q={{url_encode('x y')}}".into()))
+            line("GET /a?q={{url_encode('x y')}} HTTP/1.1").as_deref(),
+            Some("GET [/a?q={{url_encode('x y')}}]")
         );
         assert_eq!(
-            request_line("GET /x' OR 1=1 HTTP/1.0"),
-            Some(("GET".into(), "/x' OR 1=1".into()))
+            line("GET /x' OR 1=1 HTTP/1.0").as_deref(),
+            Some("GET [/x' OR 1=1]")
         );
-        assert_eq!(request_line("POST /p"), Some(("POST".into(), "/p".into())));
-        assert_eq!(request_line("GET"), None);
+        assert_eq!(line("POST /p").as_deref(), Some("POST [/p]"));
+        // A version written twice, as templates of the public corpus do.
+        assert_eq!(
+            line("GET /p.txt HTTP/1.1 HTTP/1.1").as_deref(),
+            Some("GET [/p.txt]")
+        );
+        assert_eq!(line("GET"), None);
+        // What nuclei 3.11.1 sends of a target that holds spaces, unless the block is unsafe.
+        assert_eq!(first_word("/rsh/r03?q=a b c"), "/rsh/r03?q=a");
+        assert_eq!(
+            first_word("/a?q={{url_encode('x y')}}&r=1 2"),
+            "/a?q={{url_encode('x y')}}&r=1"
+        );
+        assert_eq!(first_word("/a/{{x"), "/a/{{x");
         assert!(fixed_host("https://api.example.com/user"));
         assert!(!fixed_host("http://{{Hostname}}/x"));
         assert!(!fixed_host("{{BaseURL}}/x"));
@@ -1840,6 +2224,10 @@ mod tests {
         let t = toks("{{BaseURL}}/a/{{x}}/b");
         assert!(glob_match(&t, b"/a/zz/b"));
         assert!(glob_match(&t, b"/base/a/zz/b"));
+        // A base URL is a path: what stands in a query is not under it.
+        assert!(!glob_match(&t, b"/base?u=/a/zz/b"));
+        assert!(glob_match(&toks("{{BaseURL}}"), b"/base/"));
+        assert!(!glob_match(&toks("{{BaseURL}}"), b"/base?x"));
         assert!(!glob_match(&t, b"/a/zz/b/c"));
         let t = toks("/a/{{x}}/b");
         assert!(!glob_match(&t, b"/base/a/zz/b"));

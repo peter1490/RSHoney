@@ -6,8 +6,10 @@
 //!
 //! `labelled.jsonl` holds requests labelled with the template that sent them (see
 //! `capture/nuclei_debug.py`); the other files hold requests of other clients (the records of
-//! `capture/extract.py`), where any template label is counted. Only counts and template ids
-//! are printed.
+//! `capture/extract.py`), where any template label is counted as wrong. Only counts and
+//! template ids are printed. The last lines give how often a label is right when the two
+//! kinds of traffic come in equal numbers of requests, without and with a marker of the
+//! template's own: what the confidence defaults are set from.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -100,6 +102,19 @@ fn percent(a: usize, b: usize) -> f64 {
     }
 }
 
+fn create(path: std::ffi::OsString) -> std::io::BufWriter<std::fs::File> {
+    std::io::BufWriter::new(std::fs::File::create(&path).unwrap_or_else(|e| {
+        eprintln!("{}: {e}", path.to_string_lossy());
+        std::process::exit(2);
+    }))
+}
+
+fn write_line(out: &mut impl std::io::Write, line: &Value) {
+    if writeln!(out, "{line}").is_err() {
+        std::process::exit(2);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [dir, labelled, others @ ..] = args.as_slice() else {
@@ -130,8 +145,19 @@ fn main() {
         report.http_shapes
     );
     let indexed: BTreeSet<&str> = index.templates().iter().map(|t| t.id.as_str()).collect();
+    // Templates whose label names a CVE.
+    let cves: BTreeSet<&str> = index
+        .templates()
+        .iter()
+        .filter(|t| !t.vulns.is_empty())
+        .map(|t| t.id.as_str())
+        .collect();
 
+    let base = TemplateConfig::default().base_confidence;
     let requests = load(labelled);
+    // `DUMP_MISSED=<file>`: the requests of indexed templates whose sender is not among the
+    // labels, one JSON line each, to find what the reader gets wrong.
+    let mut missed = std::env::var_os("DUMP_MISSED").map(create);
     // Templates that send byte-identical requests cannot be told apart.
     let key = |h: &HttpObservation| (h.method.clone(), h.target.clone(), h.body_prefix.clone());
     let mut senders: BTreeMap<_, BTreeSet<String>> = BTreeMap::new();
@@ -156,7 +182,7 @@ fn main() {
         for (x, confidence) in &m {
             let own = group.is_some_and(|g| g.contains(x));
             own_labels += usize::from(own);
-            let marked = usize::from(*confidence > TemplateConfig::default().base_confidence);
+            let marked = usize::from(*confidence > base);
             by_marker[marked].0 += usize::from(own);
             by_marker[marked].1 += 1;
         }
@@ -174,6 +200,16 @@ fn main() {
                     _ => 3,
                 };
                 sizes[bucket] += 1;
+            } else if let Some(out) = missed.as_mut() {
+                write_line(
+                    out,
+                    &serde_json::json!({
+                        "template": t,
+                        "method": h.method,
+                        "target": String::from_utf8_lossy(&h.target),
+                        "body": String::from_utf8_lossy(&h.body_prefix),
+                    }),
+                );
             }
         } else {
             unindexed_labelled += usize::from(!m.is_empty());
@@ -207,24 +243,79 @@ fn main() {
         "requests of unindexed templates that got a label: {unindexed_labelled} of {unindexed}"
     );
 
+    // `DUMP_LABELLED=<file>`: the labelled requests of the other files, one JSON line each.
+    let mut dump = std::env::var_os("DUMP_LABELLED").map(create);
+    // Requests of the other files, and their labels without and with a marker.
+    let (mut other_requests, mut other_labels) = (0usize, [0usize; 2]);
     for path in others {
         let reqs = load(path);
         let mut runs: BTreeMap<String, (usize, usize, BTreeSet<String>)> = BTreeMap::new();
         for (run, h) in &reqs {
             let m = matched(&index, h);
+            if let (Some(out), false) = (dump.as_mut(), m.is_empty()) {
+                write_line(
+                    out,
+                    &serde_json::json!({
+                        "run": run,
+                        "method": h.method,
+                        "target": String::from_utf8_lossy(&h.target),
+                        "body": String::from_utf8_lossy(&h.body_prefix),
+                        "labels": m.keys().collect::<Vec<_>>(),
+                        "cves": m.keys().filter(|id| cves.contains(id.as_str())).count(),
+                    }),
+                );
+            }
+            other_requests += 1;
+            for confidence in m.values() {
+                other_labels[usize::from(*confidence > base)] += 1;
+            }
             let e = runs.entry(run.clone()).or_default();
             e.0 += 1;
             e.1 += usize::from(!m.is_empty());
             e.2.extend(m.into_keys());
         }
         println!("{path}:");
+        let total: usize = runs.values().map(|r| r.0).sum();
+        let labelled: usize = runs.values().map(|r| r.1).sum();
+        let named: usize = reqs
+            .iter()
+            .filter(|(_, h)| {
+                matched(&index, h)
+                    .keys()
+                    .any(|id| cves.contains(id.as_str()))
+            })
+            .count();
+        println!("  all: {labelled} of {total} requests labelled, {named} of them naming a CVE");
         for (run, (n, with, ids)) in runs {
             let shown: Vec<&str> = ids.iter().map(String::as_str).take(5).collect();
+            let named = reqs
+                .iter()
+                .filter(|(r, h)| {
+                    *r == run
+                        && matched(&index, h)
+                            .keys()
+                            .any(|id| cves.contains(id.as_str()))
+                })
+                .count();
             println!(
-                "  {run:<16} {with:>5} of {n:>5} requests labelled, {} distinct templates {}",
+                "  {run:<16} {with:>5} of {n:>5} requests labelled ({named} naming a CVE), {} \
+                 distinct templates {}",
                 ids.len(),
                 shown.join(",")
             );
+        }
+    }
+    if other_requests > 0 && !requests.is_empty() {
+        println!("in equal numbers of requests of both kinds, a label is right:");
+        for (what, ((right, all), other)) in ["without a marker", "with a marker"]
+            .iter()
+            .zip(by_marker.into_iter().zip(other_labels))
+        {
+            let per = |n: usize, of: usize| n as f64 / of as f64;
+            let right = per(right, requests.len());
+            let all = per(all, requests.len()) + per(other, other_requests);
+            let share = if all > 0.0 { right * 100.0 / all } else { 0.0 };
+            println!("  {what}: {share:.1}% ({other} labels on {other_requests} other requests)");
         }
     }
 }

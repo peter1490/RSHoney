@@ -7,6 +7,13 @@
 //! (random values, out-of-band hosts, unknown functions) gives `None`, and the caller turns
 //! the placeholder into a wildcard. Evaluation is bounded in depth, length and arguments:
 //! template files are operator-supplied but are parsed defensively.
+//!
+//! What the helpers return is what nuclei 3.11.1 sent for templates of our own, which
+//! `tests/captured_reader.rs` replays (`tests/fixtures/captured-nuclei-3.11.1-reader`): a
+//! backslash in a quoted string only escapes the next character, `url_encode` leaves
+//! `A-Z a-z 0-9 - _ . ! ~ * ' ( )` and writes a space as `%20`, `reverse` reverses
+//! characters, not bytes, and an expression of literals alone (`{{'a'}}`, `{{1+2}}`) is not
+//! evaluated at all.
 
 use std::collections::BTreeMap;
 
@@ -34,10 +41,32 @@ pub(crate) fn eval(expr: &str, vars: &Vars) -> Option<Vec<u8>> {
         s: expr.as_bytes(),
         i: 0,
         vars,
+        refers: false,
     };
     let v = p.expr(0)?;
     p.ws();
-    (p.i == p.s.len()).then_some(v)
+    // An expression that calls nothing and names no variable is left as written
+    // (`names_nothing`).
+    (p.i == p.s.len() && p.refers).then_some(v)
+}
+
+/// Whether `expr` calls nothing and names no variable (`7*7`, `'a'+'b'`): nuclei sends such
+/// a placeholder as written, braces and all.
+pub(crate) fn names_nothing(expr: &str) -> bool {
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for &c in expr.as_bytes() {
+        match quote {
+            Some(_) if escaped => escaped = false,
+            Some(_) if c == b'\\' => escaped = true,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == b'\'' || c == b'"' => quote = Some(c),
+            None if c.is_ascii_alphabetic() || c == b'_' => return false,
+            None => {}
+        }
+    }
+    true
 }
 
 /// The position of the `}}` that closes a placeholder opened just before `text`: braces
@@ -73,6 +102,8 @@ struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     vars: &'a Vars,
+    /// Whether a function was called or a variable used.
+    refers: bool,
 }
 
 impl Parser<'_> {
@@ -148,12 +179,15 @@ impl Parser<'_> {
                     }
                 }
             }
+            self.refers = true;
             return call(name, &args);
         }
+        self.refers = true;
         self.vars.get(name).cloned()
     }
 
-    /// A quoted string with the usual backslash escapes (`\r`, `\n`, `\t`, `\0`, `\xHH`).
+    /// A quoted string. A backslash keeps the next character and is itself dropped: `\n` is
+    /// the letter `n`, `\'` a quote, `\\` a backslash.
     fn string(&mut self, quote: u8) -> Option<Vec<u8>> {
         self.i += 1;
         let mut out = Vec::new();
@@ -167,20 +201,8 @@ impl Parser<'_> {
                 out.push(c);
                 continue;
             }
-            let e = *self.s.get(self.i)?;
+            out.push(*self.s.get(self.i)?);
             self.i += 1;
-            match e {
-                b'r' => out.push(b'\r'),
-                b'n' => out.push(b'\n'),
-                b't' => out.push(b'\t'),
-                b'0' => out.push(0),
-                b'x' => {
-                    let hex = std::str::from_utf8(self.s.get(self.i..self.i + 2)?).ok()?;
-                    out.push(u8::from_str_radix(hex, 16).ok()?);
-                    self.i += 2;
-                }
-                other => out.push(other),
-            }
         }
     }
 }
@@ -198,10 +220,13 @@ fn call(name: &str, args: &[Vec<u8>]) -> Option<Vec<u8>> {
         "hex_encode" => hex(one()?),
         "hex_decode" => unhex(one()?)?,
         "md5" => hex(&Md5::digest(one()?)),
-        "to_lower" | "tolower" => one()?.to_ascii_lowercase(),
-        "to_upper" | "toupper" => one()?.to_ascii_uppercase(),
+        "to_lower" | "tolower" => change_case(one()?, false),
+        "to_upper" | "toupper" => change_case(one()?, true),
         "trim_space" => one()?.trim_ascii().to_vec(),
-        "reverse" => one()?.iter().rev().copied().collect(),
+        "reverse" => match std::str::from_utf8(one()?) {
+            Ok(text) => text.chars().rev().collect::<String>().into_bytes(),
+            Err(_) => one()?.iter().rev().copied().collect(),
+        },
         "concat" => {
             let total: usize = args.iter().map(Vec::len).sum();
             if total > MAX_LEN {
@@ -242,14 +267,37 @@ fn base64_decode(data: &[u8]) -> Option<Vec<u8>> {
         .ok()
 }
 
-/// Query escaping as Go's `url.QueryEscape` does it: unreserved characters stay, space
-/// becomes `+`, everything else `%HH`.
+/// Upper or lower case, character for character (a letter whose other case is longer than
+/// one character stays); bytes that are not UTF-8 change only ASCII letters.
+fn change_case(data: &[u8], upper: bool) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return if upper {
+            data.to_ascii_uppercase()
+        } else {
+            data.to_ascii_lowercase()
+        };
+    };
+    let one = |c: char, mut to: Vec<char>| if to.len() == 1 { to.remove(0) } else { c };
+    text.chars()
+        .map(|c| {
+            if upper {
+                one(c, c.to_uppercase().collect())
+            } else {
+                one(c, c.to_lowercase().collect())
+            }
+        })
+        .collect::<String>()
+        .into_bytes()
+}
+
+/// Percent-encoding as `url_encode` does it: letters, digits and `-_.!~*'()` stay,
+/// everything else, a space included, becomes `%HH`.
 fn percent_encode(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     for &b in data {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b),
-            b' ' => out.push(b'+'),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => out.push(b),
+            b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' => out.push(b),
             other => out.extend_from_slice(format!("%{other:02X}").as_bytes()),
         }
     }
@@ -316,25 +364,46 @@ mod tests {
         eval(s, &vars).map(|v| String::from_utf8_lossy(&v).into_owned())
     }
 
+    // Every expected value here is what nuclei 3.11.1 sent for the same expression, with a
+    // template of our own (`tests/fixtures/captured-nuclei-3.11.1-reader`).
     #[test]
     fn constants_variables_and_functions() {
-        assert_eq!(e("'a b'"), Some("a b".into()));
         assert_eq!(e("user"), Some("admin".into()));
+        assert_eq!(e("user+'x'"), Some("adminx".into()));
         assert_eq!(e("base64(user + ':' + 'x')"), Some("YWRtaW46eA==".into()));
-        assert_eq!(e("base64_decode('YWRtaW4=')"), Some("admin".into()));
-        assert_eq!(e("url_encode('a b&c=%')"), Some("a+b%26c%3D%25".into()));
-        assert_eq!(e("url_decode('%2e%2e')"), Some("..".into()));
-        assert_eq!(e("hex_encode('AB')"), Some("4142".into()));
-        assert_eq!(e("hex_decode('41 42')"), Some("AB".into()));
+        assert_eq!(e("base64_decode('QUJD')"), Some("ABC".into()));
+        assert_eq!(e("url_encode('a b(c)*!')"), Some("a%20b(c)*!".into()));
+        assert_eq!(e("url_encode('é/ü')"), Some("%C3%A9%2F%C3%BC".into()));
+        assert_eq!(e("urlencode('a b+c')"), Some("a%20b%2Bc".into()));
+        assert_eq!(e("url_encode('{a}|b')"), Some("%7Ba%7D%7Cb".into()));
+        assert_eq!(e("url_encode(\"a'b\")"), Some("a'b".into()));
+        assert_eq!(e("urldecode('a%2Bb+c')"), Some("a+b+c".into()));
+        assert_eq!(e("hex_decode('414243')"), Some("ABC".into()));
         assert_eq!(
-            e("md5('')"),
-            Some("d41d8cd98f00b204e9800998ecf8427e".into())
+            e("md5('abc')"),
+            Some("900150983cd24fb0d6963f7d28e17f72".into())
         );
         assert_eq!(e("to_upper(to_lower('AbC'))"), Some("ABC".into()));
+        assert_eq!(e("to_upper('é')"), Some("É".into()));
         assert_eq!(e("concat('a', 1, user)"), Some("a1admin".into()));
-        assert_eq!(e("replace('a.b.c', '.', '/')"), Some("a/b/c".into()));
-        assert_eq!(e("repeat('../', 3)"), Some("../../../".into()));
-        assert_eq!(e("'\\r\\n\\x41'"), Some("\r\nA".into()));
+        assert_eq!(e("replace('a.b.c', '.', '-')"), Some("a-b-c".into()));
+        assert_eq!(e("repeat('../', 2)"), Some("../../".into()));
+        assert_eq!(e("reverse('aéb')"), Some("béa".into()));
+        assert_eq!(
+            e("base64('a\\nb\\rc\\td\\x41e\\\\f')"),
+            Some("YW5icmN0ZHg0MWVcZg==".into())
+        );
+        assert_eq!(
+            e("hex_encode(\"a\\nb\\tc\\x41d\\\"e\")"),
+            Some("616e627463783431642265".into())
+        );
+    }
+
+    #[test]
+    fn expressions_of_literals_alone_are_not_evaluated() {
+        for s in ["'a'", "\"abc\"", "1+2", "'lit'+'eral'", "7"] {
+            assert_eq!(e(s), None, "{s}");
+        }
     }
 
     #[test]

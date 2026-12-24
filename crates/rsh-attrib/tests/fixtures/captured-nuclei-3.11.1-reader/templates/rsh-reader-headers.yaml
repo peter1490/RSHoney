@@ -1,0 +1,54 @@
+id: rsh-reader-headers
+info:
+  name: rsh-reader-headers
+  author: rsh-attrib
+  severity: info
+http:
+    - raw:
+      - |
+        GET /rsh/g01/index.jsp HTTP/1.1
+        Host: {{Hostname}}
+        Accept-Language: ${rsh:payload-${hostName}.al}
+
+      - |
+        GET /rsh/g02/index.jsp HTTP/1.1
+        Host: {{Hostname}}
+        Cookie: rshSession=PAYLOADvalue123; other=1
+
+      - |
+        GET /rsh/g03 HTTP/1.1
+        Host: {{Hostname}}
+        SOAPAction: ""
+
+      - |
+        GET /rsh/g04 HTTP/1.1
+        Host: {{Hostname}}
+        X-Forwarded-Host: {{randstr}}.example
+
+      - |
+        GET /rsh/g05 HTTP/1.1
+        Host: {{Hostname}}
+        Connection: keep-alive, X-Rsh-Token
+        X-Rsh-Token: a
+
+      - |
+        GET /rsh/g06 HTTP/1.1
+        Host: {{Hostname}}
+        User-Agent: rsh-Agent-Server
+        Referer: {{BaseURL}}/rsh/admin.php?page=x
+
+      - |
+        GET /rsh/g07 HTTP/1.1
+        Host: {{Hostname}}
+        Accept: text/rsh-odd
+        Accept-Encoding: identity
+
+      - |
+        POST /rsh/g08 HTTP/1.1
+        Host: {{Hostname}}
+        Content-Type: text/rsh-odd
+
+        x=1
+      matchers:
+        - type: word
+          words: ["rsh-never-matches"]

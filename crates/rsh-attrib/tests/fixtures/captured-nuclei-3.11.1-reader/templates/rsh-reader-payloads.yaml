@@ -1,0 +1,21 @@
+id: rsh-reader-payloads
+info:
+  name: rsh-reader-payloads
+  author: rsh-attrib
+  severity: info
+http:
+    - method: GET
+      path:
+        - "{{BaseURL}}/{{prefix}}rsh/v01?x={{item}}"
+      payloads:
+        prefix:
+          -
+          - boot/
+        item:
+          - "a b"
+          - "c#d"
+          - "e&f"
+      attack: clusterbomb
+      matchers:
+        - type: word
+          words: ["rsh-never-matches"]

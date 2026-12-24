@@ -362,37 +362,59 @@ like?". How much of the public corpus it covers and how often it is right is in
   spaces). From `headless:` blocks, the URL of each `navigate` step, as a `GET`.
   Requests of `self-contained` templates to a fixed third-party host are not indexed: they
   never reach the scanned system.
-* **Placeholders**: `{{BaseURL}}` matches any prefix; a leading `{{RootURL}}` anchors the
-  path at the root. Constants become literals: `variables` (a partly constant one, such as
-  `{{randstr}}.php`, keeps its constant parts), `payloads` lists (inline, one item per line,
-  or a file) and the helper calls `base64`, `base64_decode`, `url_encode`, `url_decode`,
-  `hex_encode`, `hex_decode`, `md5`, `to_lower`, `to_upper`, `trim_space`, `reverse`,
-  `concat`, `replace` and `repeat` over constants, with `+`. Everything else is a wildcard.
-  Other template syntax (`§…§` markers, flow logic) is not interpreted.
+* **Placeholders**: a leading `{{BaseURL}}` matches any path prefix (never into the query); a
+  leading `{{RootURL}}` anchors the path at the root. Constants become literals: `variables`
+  (a partly constant one, such as `{{randstr}}.php`, keeps its constant parts), `payloads`
+  lists (inline, one item per line, or a file; an empty item is the empty string) and the
+  helper calls `base64`, `base64_decode`, `url_encode`, `url_decode`, `hex_encode`,
+  `hex_decode`, `md5`, `to_lower`, `to_upper`, `trim_space`, `reverse`, `concat`, `replace`
+  and `repeat` over constants, with `+`. A placeholder of literals alone (`{{7*7}}`,
+  `{{'a'}}`) is kept as written, braces and all. Everything else is a wildcard. Other
+  template syntax (`§…§` markers, flow logic) is not interpreted.
+* **What is sent** (as captured from nuclei 3.11.1, `tests/captured_reader.rs`):
+  `url_encode` leaves letters, digits and `-_.!~*'()` and writes a space `%20`; a backslash
+  in a helper's string is dropped and the next character kept; a raw request line is cut at
+  the first white space and a `path:` or raw target at `#` (not for `unsafe` requests); body
+  lines end in CR LF. Targets are compared in one form on both sides: in the query `+`,
+  `%20` and a space are one, empty parameters are dropped, `a=` is `a`, and parameters of
+  one name are brought together.
 * **Payload lists**: a list is expanded into shapes while `max_shapes_per_template` allows;
   beyond that it stays one token that matches any of its items (up to 4096 items or 128 KiB;
   a longer list is a wildcard, never cut). Payload files are read only from under the root
   given with `set_root` (`add_dir` sets it to its directory), by relative path without
   `..`, at most 2 MiB each and 2048 files.
-* **Markers**: each header of a raw request whose name is not in `generic_headers`. The
-  header must be present and, when its value has a literal part of at least 3 bytes, the
-  longest such part must occur in the value. Also body literals of at least
-  `min_body_marker` bytes.
+* **Markers**: the headers a template sets itself (not those of `ignored_headers`, nor with a
+  placeholder in the name; a cookie header gives one marker per cookie), each with up to
+  three literal parts of at least 3 bytes that must occur in the value; and body literals of
+  at least `min_body_marker` bytes (at most six).
+* **What identifies** (decided by `build` over all templates, since it is what few of them
+  send): a target with a word that at most `max_labels` templates use, or with at least
+  `long_path_literal` (16) letters and digits in path and values, when at most `max_labels`
+  templates send it; a header or body value with such a word of at least
+  `min_identifying_value` (5) letters and digits (field names do not count); an `X-` header with a
+  constant in its value whose name at most `max_labels` templates set; or, for a
+  request that carries one of `payload_marks`, all its words together belonging to at most
+  `max_labels` templates. A `generic_headers` entry is required only when at most
+  `max_labels` templates set that value or it holds a payload mark, and identifies only in
+  the second case. A shape with neither an identifying target (of `strong_path_literal`
+  letters and digits at least) nor an identifying value is dropped; a template with no shape
+  left is skipped and listed in the report.
 * **Network shapes**: from `network:` / `tcp:` inputs, literal parts of `data` (`type: hex`
   decoded) of at least `min_payload_marker` bytes; markers of one repeated byte are
   dropped. All of a shape's markers must occur in the observation's `payload`.
 * **Matching**: the method must be equal (case-insensitive). The shape must match the
-  origin-form target either raw or percent-decoded once; `a=&b` and `a&b` are one query.
-  A path with fewer than `strong_path_literal` letters and digits is *weak*: it matches only
-  together with a marker. Weak shapes without markers are not indexed at all.
+  origin-form target in the form above, raw or percent-decoded once. A match is a label when
+  an identifying header or body value is there, whatever else is missing, or when the target
+  identifies the template and every marker is there (a body that was not all seen may hide
+  one, and then the target alone does not speak).
 * **Choosing**: many templates fit a generic request. Only matches whose matched literal
   bytes are at least `min_specificity` (0.9) of the most specific match count, and when more
   than `max_labels` (5) templates remain, the request names none of them.
 * **Not read**: response matchers (`matchers`, `matchers-condition`, `extractors`) judge the
   answer, not the request. Two templates that send the same request are both named.
 * **Result**: a `scanner_template` contribution with stage `check`, the template's
-  identifiers and confidence `base_confidence` (0.7), plus `marker_bonus` (0.05) when a
-  marker matched, capped at `max_confidence` (0.8).
+  identifiers and confidence `base_confidence` (0.7), plus `marker_bonus` (0.2) when a
+  value of the template's own matched, capped at `max_confidence` (0.9).
 
 ## 8. Combination
 

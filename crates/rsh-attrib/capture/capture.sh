@@ -4,13 +4,15 @@
 # `spoof` hides the default user agent. Run after capture/up.sh.
 #
 #   WORK=<scratch> NUCLEI_TEMPLATES=<dir> ZGRAB2=<binary> GOCLIENT=<binary> \
-#   NIKTO25=<dir of nikto 2.5.0/program> WPSCAN_DB=<dir> NUCLEI_BIN=<nuclei 3.11.1> \
+#   NIKTO25=<dir of nikto 2.5.0/program> WPSCAN_DB=<dir> \
 #   capture/capture.sh [run...]
 #
 # `nuclei-http` (every HTTP template, one at a time, with every request printed and labelled
 # by `-debug-req`), `nuclei-cves` (the CVE and vulnerability templates, the same way) and
 # `nuclei-fixtures` (the templates listed in capture/fixture-templates.txt) are not in the
-# default list: name them. capture/nuclei_debug.py turns their output into JSON lines.
+# default list: name them. capture/nuclei_debug.py turns their output into labelled JSON
+# lines and capture/wire_join.py puts those labels on the bytes of the pcap: the printed
+# request is not always what was sent.
 set -euo pipefail
 : "${WORK:?set WORK to a scratch directory}"
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -32,6 +34,22 @@ tbox() { box -v "$here:/capture:ro" "$TOOLS_IMAGE" "$@"; }
 nuclei() {
   box -v "$NUCLEI_TEMPLATES:/templates:ro" "$WEBTOOLS_IMAGE" \
     nuclei -duc -ni -nc -silent -stats=false -rl 100 -c 10 -timeout 3 -retries 0 "$@"
+}
+
+# nuclei printing every request and the template that sends it, one at a time.
+printing() {
+  box -v "$NUCLEI_TEMPLATES:/templates:ro" -e HOME=/tmp/h "$WEBTOOLS_IMAGE" \
+    nuclei -duc -ni -nc -no-stdin -lfa -u "http://$T" -debug-req -timeout 3 -retries 0 -nmhe -rl 1000 -c 1 -bs 1 -pc 1 "$@"
+}
+# labelled <name> <template options>...: into $WORK/<name>.txt.
+labelled() {
+  local name="$1"; shift
+  printing "$@" >"$WORK/$name.txt" 2>&1
+}
+# Every template of fixture-templates.txt alone, into $WORK/nuclei-fixtures.txt.
+one_by_one() {
+  local t
+  while read -r t; do printing -t "/templates/$t" </dev/null; done <"$here/fixture-templates.txt" >"$WORK/nuclei-fixtures.txt" 2>&1
 }
 
 run() {
@@ -127,24 +145,16 @@ run() {
     firefox-a) cap firefox-a box "$CHROMIUM_IMAGE" bash -c "
       for u in http://$T/ http://$T/login https://$TLS_IP/robots.txt; do
         timeout 25 firefox-esr --headless --no-remote --profile \$(mktemp -d) --screenshot /tmp/s.png \$u; done" ;;
-    nuclei-cves) cap nuclei-cves box -v "$NUCLEI_BIN:/nuclei:ro" -v "$NUCLEI_TEMPLATES:/templates:ro" -v "$WORK:/out" "$TOOLS_IMAGE" bash -c "
-      mkdir -p /root/.config/nuclei /root/nuclei-templates
-      /nuclei -duc -ni -nc -no-stdin -lfa -u http://$T -t /templates/http/cves -t /templates/http/vulnerabilities \
-        -debug-req -timeout 3 -retries 0 -nmhe -rl 1000 -c 1 -bs 1 -pc 1 > /out/nuclei-cves.txt 2>&1" ;;
-    # Every HTTP template, the same way: the requests the template measurements were set on.
-    # No pcap (only the printed requests are used). The two WordPress word-list detections are
-    # left out: with their payload files they alone send well over 100 000 requests.
-    nuclei-http) box -v "$NUCLEI_BIN:/nuclei:ro" -v "$NUCLEI_TEMPLATES:/templates:ro" -v "$WORK:/out" "$TOOLS_IMAGE" bash -c "
-      mkdir -p /root/.config/nuclei /root/nuclei-templates
-      /nuclei -duc -ni -nc -no-stdin -lfa -u http://$T -t /templates/http \
-        -exclude-templates /templates/http/fuzzing/wordpress-plugins-detect.yaml,/templates/http/fuzzing/wordpress-themes-detect.yaml \
-        -debug-req -timeout 3 -retries 0 -nmhe -rl 1000 -c 1 -bs 1 -pc 1 > /out/nuclei-http.txt 2>&1" ;;
+    # The runs whose requests are labelled with their template: `-debug-req` prints each
+    # request and the template that sent it, the pcap holds the bytes. One template, one host
+    # and one request at a time (`-c 1 -bs 1 -pc 1`), so that the two are in the same order.
+    nuclei-cves) cap nuclei-cves labelled nuclei-cves -t /templates/http/cves -t /templates/http/vulnerabilities ;;
+    # Every HTTP template. The two WordPress word-list detections are left out: with their
+    # payload files they alone send well over 100 000 requests.
+    nuclei-http) cap nuclei-http labelled nuclei-http -t /templates/http \
+      -exclude-templates /templates/http/fuzzing/wordpress-plugins-detect.yaml,/templates/http/fuzzing/wordpress-themes-detect.yaml ;;
     # A few templates, one at a time, for the fixtures of tests/captured_templates.rs.
-    nuclei-fixtures) cap nuclei-fixtures box -v "$NUCLEI_BIN:/nuclei:ro" -v "$NUCLEI_TEMPLATES:/templates:ro" -v "$WORK:/out" "$TOOLS_IMAGE" bash -c "
-      mkdir -p /root/.config/nuclei /root/nuclei-templates
-      for t in $(tr '\n' ' ' < "$here/fixture-templates.txt"); do
-        /nuclei -duc -ni -nc -no-stdin -lfa -u http://$T -t /templates/\$t -debug-req -timeout 3 -retries 0 -nmhe -c 1 -bs 1 -pc 1
-      done > /out/nuclei-fixtures.txt 2>&1" ;;
+    nuclei-fixtures) cap nuclei-fixtures one_by_one ;;
     # Inert requests that each local rule of capture/suricata/local.rules fires on; the
     # web target ignores what they carry.
     ids-a) cap ids-a bash -c "

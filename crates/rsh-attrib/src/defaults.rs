@@ -57,15 +57,26 @@ pub const IDS_UNLABELLED_CONFIDENCE: f64 = 0.3;
 // Scanner templates (`TemplateConfig`)
 // ---------------------------------------------------------------------------------------------
 
-/// `TemplateConfig::base_confidence`: a request-shape match. Measured precision of a label
-/// is 93 % to 97 %, on requests produced by the indexed templates themselves; set well below
-/// that, since other senders were not measured.
+/// `TemplateConfig::base_confidence`: a request-shape match with nothing but the request's
+/// path and query. Measured on every nuclei HTTP template and on the recorded runs of other
+/// clients and login sprays (README, "Measured"): with equal numbers of requests of both
+/// kinds such a label is right 92 % of the time; 70 % is what remains at six or seven requests
+/// of other clients for each of nuclei's, which is nearer to what a honeypot sees.
 pub const TEMPLATE_BASE_CONFIDENCE: f64 = 0.7;
-/// `TemplateConfig::marker_bonus`: added when a header or body marker also matched. Labels
-/// with a marker were not measurably more often right, so it is small.
-pub const TEMPLATE_MARKER_BONUS: f64 = 0.05;
-/// `TemplateConfig::max_confidence`: ceiling of template matches.
-pub const TEMPLATE_MAX_CONFIDENCE: f64 = 0.8;
+/// `TemplateConfig::marker_bonus`: added when a header or body value of the template's own
+/// also matched. No request of the recorded other clients got such a label, and on nuclei's
+/// own requests it names a sender 99 % of the time.
+pub const TEMPLATE_MARKER_BONUS: f64 = 0.2;
+/// `TemplateConfig::max_confidence`: ceiling of template matches. Below the 99 % measured,
+/// since only the recorded clients were.
+pub const TEMPLATE_MAX_CONFIDENCE: f64 = 0.9;
+/// `TemplateConfig::long_path_literal`: letters and digits from which a path names its
+/// template even when every word of it is common. Chosen on set B and the runs of other
+/// clients (README, "Measured").
+pub const TEMPLATE_LONG_PATH_LITERAL: usize = 16;
+/// `TemplateConfig::min_identifying_value`: fewest letters and digits of a body or header
+/// value that can identify a template.
+pub const TEMPLATE_MIN_IDENTIFYING_VALUE: usize = 5;
 /// `TemplateConfig::min_specificity`: share of the most specific match a match needs.
 pub const TEMPLATE_MIN_SPECIFICITY: f64 = 0.9;
 /// `TemplateConfig::max_labels`: more matching templates than this name none of them.

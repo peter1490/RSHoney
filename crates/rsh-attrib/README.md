@@ -144,61 +144,123 @@ this crate does on that traffic; traffic from the internet will differ.
 ### Scanner templates: what can be indexed
 
 `cargo run --release --example template_coverage -- <templates>` over nuclei-templates
-v10.5.4, the release `lab/tools` pins (MIT): 14 632 templates read, **8 688 (59.4 %)** give at
-least one request shape (15 207 HTTP and 187 network shapes).
+v10.5.4, the release `lab/tools` pins (MIT): of 14 632 templates read, **7 825 (53.5 %)** are
+indexed, with 12 762 HTTP and 187 network shapes.
 
-| block | templates | usable |
+| block | templates | indexed |
 |---|---|---|
-| `http` | 12 500 | 8 562 (68.5 %) |
+| `http` | 12 500 | 7 703 (61.6 %) |
 | `network` / `tcp` | 302 | 117 (38.7 %) |
 | `javascript` | 199 | 19 (9.5 %) |
-| `headless` | 224 | 15 (6.7 %) |
-| `code` | 961 | 12 (1.2 %) |
+| `headless` | 224 | 11 (4.9 %) |
+| `code` | 961 | 10 (1.0 %) |
 | `ssl` | 42 | 1 |
 | `dns`, `file`, `websocket`, `workflow` | 34, 448, 1, 207 | 0 |
 
-The largest reasons for the rest: 2 771 HTTP templates send only generic requests (what tells
+The largest reasons for the rest: 2 949 HTTP templates send only generic requests (what tells
 them apart is the response matcher, which a request does not show); 909 are self-contained
-checks of a third-party host; `code`, `file` and `workflow` blocks send no request that could
-be matched. No template text is in the repository except the eight MIT templates of
-`tests/fixtures/captured-nuclei-3.11.1`, with their licence.
+checks of a third-party host; 872 send requests that many other templates send too, or that
+any client might (logins with ordinary values, common paths), so that none of theirs would
+name them; `code`, `file` and `workflow` blocks send no request that could be matched. No
+template text is in the repository except the unchanged MIT templates of
+`tests/fixtures/captured-nuclei-3.11.1` (8) and `tests/fixtures/captured-logins` (25), with
+their licence.
 
 ### Scanner templates: how often a label is right
 
 `cargo run --release --example template_eval -- <templates> <labelled.jsonl> [<other.jsonl>…]`.
-The labelled requests are what nuclei 3.11.1 printed (`-debug-req`) when run one template at a
-time; `capture/nuclei_debug.py` labels each with its template. A label counts as right when
-that template sent a request with the same method, target and body.
+The labelled requests are those nuclei 3.11.1 sent when run one template at a time:
+`capture/nuclei_debug.py` reads which template sent what from `-debug-req`, and
+`capture/wire_join.py` puts those labels on the bytes of the pcap (the printed request is not
+always what was sent: it showed empty bodies for requests that had one). A label counts as
+right when that template sent a request with the same method, target and body.
 
 | | set A: every HTTP template | set B: CVE and vulnerability templates, a separate run |
 |---|---|---|
-| requests (of indexed templates) | 34 493 (33 784) | 8 786 (8 613) |
-| sender among the labels, by request | 23 117 (68.4 %) | 7 226 (83.9 %) |
-| sender among the labels, by template | 6 351 of 7 230 (87.8 %) | 4 006 of 4 677 (85.7 %) |
-| labels that are right | 24 393 of 25 078 (97.3 %) | 7 604 of 8 134 (93.5 %) |
-| right without / with a marker | 97.5 % / 95.5 % | 93.4 % / 93.8 % |
-| requests of unindexed templates that got a label | 90 of 709 | 22 of 173 |
+| requests (of indexed templates) | 33 985 (18 307) | 8 780 (8 204) |
+| sender among the labels, of the requests of indexed templates | 15 190 (83.0 %) | 7 072 (86.2 %) |
+| the same, of all requests | 44.7 % | 80.5 % |
+| sender among the labels, by template | 5 924 of 6 642 (89.2 %) | 3 855 of 4 488 (85.9 %) |
+| labels that are right | 16 062 of 16 400 (97.9 %) | 7 344 of 7 627 (96.3 %) |
+| right without / with a value of the template's own | 97.7 % / 99.2 % | 95.6 % / 99.0 % |
+| requests of unindexed templates that got a label | 73 of 15 678 | 33 of 576 |
 
-Recording set A again gave 34 520 requests, 68.5 % and 97.3 %: the engine's random values
-move single requests.
+**The share of all requests on set A is low, and one template is the reason for most of it:**
+`header-command-injection` sends 7 550 requests that carry nothing of their own but header
+names from a word list in the query, and is no longer indexed; `cache-poisoning-fuzz`
+(5 837 requests) is not either. The reader before the identification rules below named the
+sender of 68.1 % of the requests of its index (22 664; 66.7 % of all) on the same bytes, with
+97.3 % of its labels right.
 
-Both sets come from templates that are in the index: they measure how well the reader
-reproduces what the engine sends, not how often another sender's request is mislabelled. For
-that there are only the small runs of other clients: curl, python-requests, Go, wget,
-Chromium and Firefox got no label; two of the three ffuf runs got labels on 4 of 15 requests
-(its word list holds paths that checks request, such as `server-status`).
+**Requests of indexed templates that no shape of theirs matches.** With the two choosing
+rules off (`min_specificity` 0, no cap on labels) 4 587 of 25 759 requests of set A still get
+no label of their sender (the index built without the cap holds 8 629 templates). 338 of them
+(102 templates) have a body or a path of eight letters and digits or more. The largest groups:
+a path list past `max_shapes_per_template` (64 shapes per template;
+`peoplesoft-default-login`, 136 requests) and host or base-URL placeholders inside a payload
+item (`zip-backup-files` 40, `open-redirect-generic` 20, `server-private-keys` 17).
 
-`min_specificity` and `max_labels` were chosen on set A
-(`MIN_SPECIFICITY=… MAX_LABELS=… template_eval …`); set B's templates are among set A's.
+**Other clients.** Every recorded run of a client that is not nuclei, and the login runs of
+`capture/logins.sh`; any template label on them is wrong:
 
-| `min_specificity` | `max_labels` | sender among the labels | labels that are right |
-|---|---|---|---|
-| 0 | unlimited | 70.5 % | 15.1 % |
-| 0.9 | unlimited | 70.3 % | 70.8 % |
-| 0 | 5 | 61.7 % | 84.4 % |
-| **0.9** | **5** | **68.4 %** | **97.3 %** |
-| 0.9 | 10 | 69.6 % | 91.4 % |
-| 0.7 | 5 | 68.4 % | 95.3 % |
+| client | requests | labelled | naming a CVE | distinct templates |
+|---|---|---|---|---|
+| Nikto | 7 013 | 122 | 28 | 86 |
+| WhatWeb | 854 | 56 | 23 | 39 |
+| nmap (`-sV`, `http-enum`, `http-form-brute`) | 2 374 | 38 | 4 | 27 |
+| WPScan | 2 470 | 35 | 5 | 14 |
+| ffuf | 66 | 2 | 0 | 2 |
+| curl, wget, python-requests, Go, Chromium, Firefox, urllib, sqlmap, hydra, masscan, zgrab2 and the other login sprays | 524 | 0 | 0 | 0 |
+| total | 13 301 | 253 | 60 | |
+
+The reader before these rules labelled 541 of the same requests, 75 of them logins. What
+remains are requests that a check sends byte for byte and that carry nothing else: a scanner
+asking for `/index.asp`, `/portal/info.jsp` or a WordPress theme's `style.css` is told apart
+from the check that asks for it only by what comes before and after, which one request does
+not show. A browser that fetches such a path gets the same label.
+
+**What names a template** (`TemplateIndexBuilder::build`, with the whole corpus at hand):
+
+* a path holding a word that at most `max_labels` (5) templates use, or one of at least
+  `long_path_literal` (16) letters and digits, when at most that many templates send it;
+* a header or body value with such a word of at least `min_identifying_value` (5) letters
+  and digits. Field names (`username=`, `"password":`, XML tags) do not count;
+* an `X-` header with a constant in its value and a name that at most `max_labels` templates
+  set;
+* a request that carries an exploit (`payload_marks`: `'`, `<`, `${`, `../` and the like)
+  and whose words together are those of at most `max_labels` templates.
+
+A shape with none of these is dropped, and a template without any shape left is not indexed
+and is reported. A request gets the label when it carries an identifying value, or when its
+target identifies the template and everything else the template sends is there. A generic
+header (`generic_headers`) is required only when few templates set that value or it holds an
+exploit.
+
+**Confidence.** In equal numbers of requests of both kinds (set A with the 13 301 requests
+above) a label without a value of the template's own is right 92.2 % of the time, and one
+with such a value 99.2 % (no request of another client got one). The defaults are 0.7
+without (what 92 % becomes at six or seven requests of other clients for each of nuclei's),
+0.9 with (`base_confidence`, `marker_bonus`, `max_confidence`).
+
+**How the thresholds were chosen.** `min_specificity` and `max_labels`, on set A
+(`MIN_SPECIFICITY=… MAX_LABELS=… template_eval …`); `max_labels` also sets how rare a word
+must be, so it changes what is indexed:
+
+| `min_specificity` | `max_labels` | templates indexed | sender among the labels (of their requests) | labels that are right |
+|---|---|---|---|---|
+| 0 | unlimited | 8 629 | 82.2 % (21 172 of 25 759) | 48.9 % |
+| 0.9 | unlimited | 8 629 | 82.1 % (21 137 of 25 759) | 91.8 % |
+| 0 | 5 | 7 825 | 80.2 % (14 680 of 18 307) | 81.7 % |
+| **0.9** | **5** | **7 825** | **83.0 % (15 190 of 18 307)** | **97.9 %** |
+| 0.9 | 10 | 7 976 | 79.9 % (20 842 of 26 098) | 97.8 % |
+| 0.7 | 5 | 7 825 | 83.0 % (15 200 of 18 307) | 96.0 % |
+
+At 10 `header-command-injection` is indexed again (61.3 % of all requests), but other clients
+get more labels too (at 8, on set B with the other clients: 296 requests labelled, 78 naming
+a CVE, against 253 and 60). `long_path_literal` (16) was chosen on set B with the runs of
+the other clients. Set B's templates are among set A's: the sets measure how well the reader
+reproduces what the engine sends, and the choices were not checked on templates of another
+release.
 
 ### IDS records
 
@@ -283,7 +345,9 @@ Compared with real systems:
 | what | against | test |
 |---|---|---|
 | EVE alert reader, default metadata keys and reference URLs | records of Suricata 7.0.10 and 8.0.8 | `tests/captured_suricata.rs` |
-| template reader on the requests the engine sends | 15 requests of nuclei 3.11.1 from 8 templates | `tests/captured_templates.rs` |
+| template reader on the requests the engine sends | 15 requests of nuclei 3.11.1 from 8 templates, taken from the pcap | `tests/captured_templates.rs` |
+| the constructs the reader expands (helpers, raw lines and bodies, query form, payload lists, headers) | 108 requests of nuclei 3.11.1 from templates written for it | `tests/captured_reader.rs` |
+| no template label on ordinary logins and password guessing | 47 requests of hydra, ffuf, nmap, curl and python-requests | `tests/captured_logins.rs` |
 | `rules/tools.yaml` | 60 recorded runs, sampled to a few records each | `tests/captured_tools.rs` |
 
 **Not verified against a real system:**
@@ -291,10 +355,12 @@ Compared with real systems:
 * No vulnerability signature ships: the only signature rules besides `rules/tools.yaml` are
   the fictional `tests/fixtures/illustrative-*.yaml` (`CVE-2099-*`), marked `UNVERIFIED`.
 * The classifier weights and thresholds, the pack-route confidence, `unlabelled_confidence`,
-  the marker thresholds and the `generic_headers` list were not measured. All defaults are
-  named constants in `rsh_attrib::defaults`.
-* Template attribution was measured on nuclei only, and only over HTTP. Network and headless
-  shapes were not measured on traffic.
+  the marker thresholds, `payload_marks`, `min_identifying_value` and the `generic_headers`
+  list were not measured one by one. All defaults are named constants in
+  `rsh_attrib::defaults`.
+* Template attribution was measured with nuclei as the only sender that is right, and only
+  over HTTP. Network and headless shapes were not measured on traffic. No traffic from the
+  internet was measured: the confidence defaults rest on the clients of the table above.
 * The tool signatures cover one build of each tool per variant, listed in
   `tests/fixtures/captured-tools/PROVENANCE.md`. A tool that sends the same bytes as another
   program cannot be told apart from it.
@@ -312,6 +378,10 @@ capture/up.sh                     # nginx, OpenSSH, vsftpd and a TLS terminator,
 capture/capture.sh                # the runs the rules were written from
 capture/capture.sh held-out       # the held-out runs
 capture/capture.sh nuclei-http nuclei-cves nuclei-fixtures     # labelled template requests
+python3 -I capture/nuclei_debug.py "$WORK/nuclei-http.txt" labelled.jsonl
+python3 -I capture/wire_join.py labelled.jsonl "$WORK/pcap/nuclei-http.pcap" set-a.jsonl
+capture/reader.sh                 # what nuclei sends per construct (tests/captured_reader.rs)
+capture/logins.sh                 # ordinary logins and password guessers (needs no Docker)
 python3 -I capture/extract.py "$WORK/pcap" records.jsonl     # pcaps to records (needs tshark)
 capture/suricata/run.sh <image> <rules> <out> <pcap>…         # EVE records of a pcap
 capture/down.sh
@@ -328,7 +398,14 @@ It needs root (tcpdump on the Docker bridge), Docker, tshark, the tools installe
   ZAP, Metasploit, gobuster, feroxbuster or dirsearch.
 * Template support covers `http` / `requests`, `headless` navigation and `network` / `tcp`
   inputs. Response matchers, multi-step flows and dynamic values, `dns`, `file`, `code`,
-  `ssl` and `websocket` blocks are not read. Wildcards are coarse (any bytes).
+  `ssl` and `websocket` blocks are not read. Wildcards are coarse (any bytes). Arithmetic
+  and other expressions of literals alone are kept as written, which is how nuclei sends
+  them; a helper the reader does not know is a wildcard.
+* A request is judged alone. Checks whose requests are all common (a path every scanner
+  asks for, a login with ordinary values, header names from a word list) are not indexed or
+  not named: see "what names a template".
+* What identifies is decided over the templates given: a directory with few templates makes
+  every word rare and names more. Load the whole corpus.
 * The work of template matching grows with the length of the request target; only its first
   `max_value_len` (64 KiB) bytes are matched.
 * A regex with no literal that every match must contain (`\d+x?`, or one whose only letters

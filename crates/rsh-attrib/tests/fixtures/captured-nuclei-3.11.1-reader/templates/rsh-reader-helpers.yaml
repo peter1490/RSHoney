@@ -1,0 +1,159 @@
+id: rsh-reader-helpers
+info:
+  name: rsh-reader-helpers
+  author: rsh-attrib
+  severity: info
+variables:
+  user: "admin"
+  pw: "p&s=w/ord+1 x"
+  b64v: "{{base64('x:y')}}"
+  tok: "t\n"
+http:
+    - raw:
+      - |
+        GET /rsh/h01?q={{url_encode(' !"#$%&()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz|~')}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h02?q={{url_encode("a'b")}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h03?q={{url_encode('é/ü')}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h04?q={{base64('a\nb\rc\td\x41e\\f')}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h05?q={{hex_encode("a\nb\tc\x41d\"e")}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h06?q={{base64('user:pa ss')}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h07?q={{md5('abc')}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h08?q={{to_upper(user)}}{{to_lower('XyZ')}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h09?q={{reverse('abcdef')}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h10?q={{repeat('ab',3)}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h11?q={{replace('a.b.c','.','-')}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h12?q={{concat('a', 1, user)}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h13?q={{1+2}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h14?q={{'lit'+'eral'}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h15?q={{trim_space('  zz ')}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h16?q={{url_decode('%41%42%20%2f+x')}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h17?q={{hex_decode('414243')}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h18?q={{base64_decode('QUJD')}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h19?q={{url_encode(pw)}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h20?q={{b64v}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h21?q={{base64(url_encode('a b(c)'))}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h22?q={{repeat('../',2)}}etc&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h23?q={{urlencode('a b+c')}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h24?q={{base64(user + ':' + 'x')}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h25?q={{to_upper('é')}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h26?q={{reverse('aéb')}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h27?q={{urldecode('a%2Bb+c')}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h28?q={{url_encode('~-_.')}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h29?q={{hex_encode(tok)}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h30?q={{url_encode('{a}|b')}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h31?q={{url_encode("a\\b")}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h32?q={{7*7}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h33?q={{ 7*7 }}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h34?q={{7*'7'}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h35?q={{9999*9999}}rsh&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/h36?q=x${{7*7}}&end=1 HTTP/1.1
+        Host: {{Hostname}}
+
+      matchers:
+        - type: word
+          words: ["rsh-never-matches"]

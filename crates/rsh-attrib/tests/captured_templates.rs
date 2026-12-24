@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use rsh_attrib::{
-    Attributor, AttributorConfig, HttpHeader, HttpObservation, Library, Limits, Observation,
-    SourceKind, TemplateConfig, TemplateIndexBuilder,
+    Attributor, AttributorConfig, Library, Limits, Observation, SourceKind, TemplateConfig,
+    TemplateIndexBuilder,
 };
 use serde_json::Value;
 
@@ -43,28 +43,8 @@ fn labels(attributor: &Attributor, obs: &Observation) -> BTreeSet<String> {
 /// The request of one line of `requests.jsonl` and the template that sent it.
 fn captured(line: &str) -> (String, Observation) {
     let v: Value = serde_json::from_str(line).unwrap();
-    let text = |x: &Value| x.as_str().unwrap().to_owned();
-    let body = v["body"].as_str().unwrap();
-    let http = HttpObservation {
-        method: text(&v["method"]),
-        target: text(&v["target"]).into_bytes(),
-        headers: v["headers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|h| HttpHeader::new(text(&h[0]), text(&h[1]).into_bytes()))
-            .collect(),
-        body_prefix: (0..body.len() / 2)
-            .map(|i| u8::from_str_radix(&body[2 * i..2 * i + 2], 16).unwrap())
-            .collect(),
-        ..HttpObservation::default()
-    };
-    let obs = Observation {
-        protocol: "http".into(),
-        http: Some(http),
-        ..Observation::default()
-    };
-    (text(&v["template"]), obs)
+    let sender = v["template"].as_str().unwrap().to_owned();
+    (sender, records::observation(&v).unwrap())
 }
 
 #[test]

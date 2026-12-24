@@ -53,6 +53,7 @@ mod dsl;
 mod error;
 mod features;
 mod field;
+mod identify;
 mod ids;
 mod library;
 mod limits;

@@ -1,5 +1,5 @@
 //! Measures the scanner-template reader over a directory of templates: per protocol block, how
-//! many templates yield at least one indexed request shape, and why the others do not.
+//! many templates are indexed with at least one request shape, and why the others are not.
 //!
 //! ```text
 //! cargo run --release --example template_coverage -- <templates dir> [--reasons N]
@@ -79,6 +79,8 @@ fn main() {
     let mut reasons: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut total = Count::default();
     let mut not_templates = 0usize;
+    // The protocol blocks of the templates the reader took, to count again after `build`.
+    let mut taken: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for path in files {
         let Ok(text) = std::fs::read_to_string(&path) else {
             not_templates += 1;
@@ -121,18 +123,38 @@ fn main() {
             c.templates += 1;
             c.usable += usize::from(result.is_ok());
         }
-        if let Err(reason) = result {
-            let reason = normalise(&reason);
-            *reasons.entry((protos.join("+"), reason)).or_default() += 1;
+        match result {
+            Ok(_) => {
+                taken.insert(origin, protos);
+            }
+            Err(reason) => {
+                let reason = normalise(&reason);
+                *reasons.entry((protos.join("+"), reason)).or_default() += 1;
+            }
         }
     }
     let (index, report) = builder.build();
+    // `build` drops the templates none of whose requests identifies them.
+    for skipped in &report.skipped {
+        let Some(protos) = taken.remove(&skipped.origin) else {
+            continue;
+        };
+        total.usable = total.usable.saturating_sub(1);
+        for p in &protos {
+            if let Some(c) = per.get_mut(p) {
+                c.usable = c.usable.saturating_sub(1);
+            }
+        }
+        *reasons
+            .entry((protos.join("+"), normalise(&skipped.reason)))
+            .or_default() += 1;
+    }
     println!(
         "templates read: {} (other YAML files: {not_templates})",
         total.templates
     );
     println!(
-        "usable: {} ({:.1}%), HTTP shapes: {}, network shapes: {}, indexed templates: {}",
+        "indexed: {} ({:.1}%), HTTP shapes: {}, network shapes: {}, distinct ids: {}",
         total.usable,
         percent(total.usable, total.templates),
         report.http_shapes,
@@ -141,7 +163,7 @@ fn main() {
     );
     println!(
         "{:<12} {:>9} {:>8} {:>7}",
-        "protocol", "templates", "usable", "share"
+        "protocol", "templates", "indexed", "share"
     );
     for (p, c) in &per {
         println!(
