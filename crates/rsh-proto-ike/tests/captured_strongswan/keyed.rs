@@ -5,7 +5,7 @@
 
 use rsh_base::{AuthDecision, TestEnv};
 use rsh_proto_ike::crypto::ikev2::{self, V2Keys, V2Suite};
-use rsh_proto_ike::crypto::{DhGroup, dh};
+use rsh_proto_ike::crypto::{DhGroup, HashAlg, dh};
 use rsh_proto_ike::{Action, IkeEvent};
 
 use crate::replay::{Engine, persona_for};
@@ -292,6 +292,30 @@ fn comparable(session: Option<&Session>, list: &[Raw]) -> Vec<Raw> {
         .collect()
 }
 
+/// NAT detection data is a hash of the SPIs and an address (RFC 7296 §2.23): checks the
+/// responder's against this run's and blanks it, as the reference's is blanked. `source` and
+/// `destination` are `None` for the reference, whose SPIs are others.
+fn blank_nat_detection(list: &mut [Raw], mine: Option<[Vec<u8>; 2]>, name: &str) {
+    for (t, _, body) in list {
+        let which = match body.get(2..4) {
+            Some([0x40, 0x04]) if *t == 41 => 0,
+            Some([0x40, 0x05]) if *t == 41 => 1,
+            _ => continue,
+        };
+        assert_eq!(body.len(), 24, "{name}: a SHA-1 hash");
+        if let Some(want) = &mine {
+            assert_eq!(body[4..], want[which][..], "{name}: NAT detection hash");
+        }
+        body[4..].fill(0);
+    }
+}
+
+fn nat_detection(i_spi: [u8; 8], r_spi: [u8; 8], ip: [u8; 4], port: u16) -> Vec<u8> {
+    HashAlg::Sha1
+        .digest(&[&i_spi, &r_spi, &ip, &port.to_be_bytes()])
+        .to_vec()
+}
+
 fn plain_raw(step: &Step) -> Option<Vec<Raw>> {
     step.plain.as_ref().map(|p| p.payloads.clone())
 }
@@ -483,6 +507,15 @@ fn run(s: &Scenario, seed: u64) -> Vec<String> {
                     header(&theirs_head)
                 ));
             }
+            if theirs_head.next != 46 {
+                // A notification in clear: every byte after the SPIs is the same.
+                if (mine_head.next, mine.get(16..))
+                    != (theirs_head.next, theirs.bytes.get(skip + 16..))
+                {
+                    problems.push(format!("{name}: a different message in clear"));
+                }
+                continue;
+            }
             let mut want = plain_raw(theirs);
             let answers_auth = theirs_head.exchange == 35;
             if answers_auth && NOT_REPRODUCED.contains(&s.id.as_str()) {
@@ -513,7 +546,16 @@ fn run(s: &Scenario, seed: u64) -> Vec<String> {
                 }
                 continue;
             };
-            let (have, want) = (comparable(Some(&session), &have), comparable(None, &want));
+            let (mut have, mut want) = (comparable(Some(&session), &have), comparable(None, &want));
+            if theirs_head.exchange == 37 {
+                let target: std::net::Ipv4Addr = s.target.parse().expect("target");
+                let hashes = [
+                    nat_detection(like.i_spi, session.spi_r, target.octets(), step.port),
+                    nat_detection(like.i_spi, session.spi_r, [10, 231, 24, 50], 40_000),
+                ];
+                blank_nat_detection(&mut have, Some(hashes), &name);
+                blank_nat_detection(&mut want, None, &name);
+            }
             if have != want {
                 problems.push(format!(
                     "{name}:\n  reference {want:02x?}\n  engine    {have:02x?}"
@@ -601,6 +643,25 @@ fn encrypted_payload_edges() {
     assert!(all.len() >= 24);
     for (i, s) in all.iter().enumerate() {
         problems.extend(run(s, 0x0e01 + i as u64));
+    }
+    assert!(
+        problems.is_empty(),
+        "{} differences\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
+}
+
+/// Requests inside and before an IKE SA that the other groups leave out: empty encrypted
+/// payloads under each kind of cipher, deletions before IKE_AUTH, repeated and excess
+/// payloads, MOBIKE's probes, an IKE_SA_INIT inside the SA and a rekey of nothing.
+#[test]
+fn ike_sa_requests_out_of_the_ordinary() {
+    let mut problems = Vec::new();
+    let all = load("v2-more");
+    assert!(all.len() >= 25);
+    for (i, s) in all.iter().enumerate() {
+        problems.extend(run(s, 0x0d01 + i as u64));
     }
     assert!(
         problems.is_empty(),

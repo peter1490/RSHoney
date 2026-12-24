@@ -357,6 +357,25 @@ impl Responder {
             return Vec::new();
         }
         src.requests = src.requests.saturating_add(1);
+        if self
+            .persona
+            .max_message_bytes
+            .is_some_and(|m| ike.len() > m)
+        {
+            self.counters.drop(DropReason::TooLong);
+            let conn = self.conn(peer, local, &[0; 8]);
+            self.exchange_event(
+                &conn,
+                None,
+                bytes,
+                nat_t_port,
+                &Out {
+                    outcome: "dropped:longer_than_receive_buffer".into(),
+                    ..Out::default()
+                },
+            );
+            return Vec::new();
+        }
         // Only a first message (no responder SPI yet) may have its length field overlooked.
         let relaxed = (self.persona.ignore_header_length && ike.get(8..16) == Some(&[0u8; 8]))
             .then(|| with_true_length(ike))

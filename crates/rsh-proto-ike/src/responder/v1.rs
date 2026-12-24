@@ -13,7 +13,9 @@ use crate::codec::{
     flags, pt,
 };
 use crate::crypto::{cipher, dh, ikev1, sigauth};
-use crate::event::{CloseReason, DropReason, IdentitySource, ProtocolAnomaly};
+use crate::event::{
+    CloseReason, ConfigRequestEvent, DropReason, IdentitySource, IkeEvent, ProtocolAnomaly,
+};
 use crate::persona::{
     MainModePsk, MessageIdRule, NotifySpi, PayloadRules, Reaction, ResponseKind, SelectionOrder,
     SignatureAnswer, SpiChoice, V1DeleteSpec, V1Fragmentation, V1NotifySpec, V1Persona, is_v1_psk,
@@ -23,7 +25,7 @@ use crate::persona::{
 use super::build::{self, ElemCtx};
 use super::select::{self, V1Choice};
 use super::table::{Sa, SaKey, Stage, V1Reassembly, V1State, XauthPhase};
-use super::xauth::EXCH_TRANSACTION;
+use super::xauth::{CFG_REQUEST, EXCH_TRANSACTION, TransactionHeader, cp_of};
 use super::{
     Dest, Out, ReactExtras, Req, Responder, client_notifies, client_vids, has_certreq, id_text,
     is_malformed, missing,
@@ -37,6 +39,14 @@ pub(crate) const EXCH_QUICK: u8 = 32;
 /// Dead peer detection notify types (RFC 3706 §5.3).
 const N_R_U_THERE: u16 = 36136;
 const N_R_U_THERE_ACK: u16 = 36137;
+/// Protocol identifier of the ISAKMP SA in a DELETE (RFC 2408 §3.15).
+const PROTO_ISAKMP: u8 = 1;
+/// Notify types below this are errors (RFC 2408 §3.14.1).
+const N_FIRST_STATUS_TYPE: u16 = 16384;
+/// Probes held while XAUTH runs, and the longest sequence data one may carry to be held
+/// (RFC 3706 §5.3 gives it four bytes).
+const MAX_QUEUED_PROBES: usize = 8;
+const MAX_QUEUED_PROBE_DATA: usize = 64;
 
 const V1: IkeVersion = IkeVersion::V1;
 
@@ -472,6 +482,15 @@ impl Responder {
             return;
         };
         self.offer(req, V1);
+        if p1.reject_transform_count_mismatch
+            && client_sa
+                .proposals
+                .iter()
+                .any(|p| usize::from(p.declared_transforms) != p.transforms.len())
+        {
+            self.react(req, out, &rx.malformed, "malformed", ReactExtras::default());
+            return;
+        }
         if let Some(reaction) = &rx.wrong_protocol
             && !client_sa.proposals.iter().any(|p| p.protocol_id == 1)
             && !(p1.reserved_protocol_is_no_proposal
@@ -510,7 +529,12 @@ impl Responder {
     /// Applies the persona's payload rules to a message; returns whether that dealt with it.
     fn v1_refused_payloads(&mut self, req: &Req<'_>, out: &mut Out, rules: &PayloadRules) -> bool {
         let types = || req.msg.payloads.iter().map(|p| p.payload_type);
-        if types().any(|t| rules.ignored.contains(&t)) {
+        let error_notified =
+            rules.ignored_errors
+                && req.msg.payloads.iter().any(
+                    |p| matches!(&p.body, Body::Notify(n) if n.notify_type < N_FIRST_STATUS_TYPE),
+                );
+        if error_notified || types().any(|t| rules.ignored.contains(&t)) {
             out.outcome = "dropped:unexpected_payload".into();
             return true;
         }
@@ -899,9 +923,29 @@ impl Responder {
             return true;
         }
         let exch = req.msg.header.exchange_type;
+        if p1.ignore_phase_1_message_id
+            && exch == EXCH_MAIN
+            && req.msg.header.message_id != 0
+            && matches!(sa.stage, Stage::V1MainSa | Stage::V1MainKe)
+        {
+            out.outcome = "dropped:message_id".into();
+            return true;
+        }
+        if let Some(rules) = &p1.established
+            && matches!(exch, EXCH_QUICK | EXCH_TRANSACTION)
+            && self.v1_unreadable(req, sa)
+        {
+            self.refresh(sa, req);
+            self.protocol_anomaly(req, V1, ProtocolAnomaly::DecryptionFailed);
+            return self.v1_apart_reaction(req, out, sa, &rules.unreadable, "unreadable");
+        }
         match (sa.stage, exch) {
             (_, EXCH_INFO) => {
+                // An informational exchange takes the place of no stored answer: what was
+                // resent before it is resent after it.
+                let answered = sa.answered;
                 self.refresh(sa, req);
+                sa.answered = answered;
                 self.v1_informational(req, out, sa)
             }
             (Stage::V1MainSa, EXCH_MAIN) => {
@@ -940,6 +984,14 @@ impl Responder {
             (Stage::V1Xauth, _) => {
                 self.refresh(sa, req);
                 self.v1_xauth_other(req, out, sa)
+            }
+            (Stage::V1Established, EXCH_QUICK) => {
+                self.refresh(sa, req);
+                self.v1_established_quick(req, out, p1, sa)
+            }
+            (Stage::V1Established, EXCH_TRANSACTION) => {
+                self.refresh(sa, req);
+                self.v1_established_transaction(req, out, p1, sa)
             }
             (Stage::V1Established, _) => {
                 self.refresh(sa, req);
@@ -1535,51 +1587,214 @@ impl Responder {
         true
     }
 
-    /// An informational exchange. Once phase 1 has keys, a DELETE counts only when it is
-    /// encrypted under them and carries a right HASH(1); before that nothing can be, and it
-    /// is taken as it comes.
+    /// An informational exchange. A DELETE ends the SA only when it names it (protocol 1
+    /// with both cookies); once phase 1 has keys it must also be encrypted under them and
+    /// carry a right `HASH(1)`, and before that it is taken as it comes unless the persona
+    /// ignores it.
     fn v1_informational(&mut self, req: &Req<'_>, out: &mut Out, sa: &mut Sa) -> bool {
+        let persona = Arc::clone(&self.persona);
+        let p1 = persona.ikev1.as_ref();
         let keyed = sa.v1.as_ref().is_some_and(|s| s.keys.is_some());
         let payloads = match &req.msg.encrypted_v1 {
             None => Some(req.msg.payloads.clone()),
             Some(_) => sa.v1.as_ref().and_then(|st| self.v1_protected(req, st)),
         };
-        let delete = payloads
-            .as_ref()
-            .is_some_and(|p| p.iter().any(|x| matches!(x.body, Body::Delete(_))));
+        let cookies = [sa.key.i_spi, sa.key.r_spi].concat();
+        let deletes = || {
+            payloads.iter().flatten().filter_map(|x| match &x.body {
+                Body::Delete(d) => Some(d),
+                _ => None,
+            })
+        };
+        let any_delete = deletes().next().is_some();
+        let names_this =
+            deletes().any(|d| d.protocol_id == PROTO_ISAKMP && d.spis.contains(&cookies));
         // Anyone who saw the cookies can send one in the clear.
-        let trusted = !keyed || req.msg.encrypted_v1.is_some();
-        if delete && trusted {
+        let clear = req.msg.encrypted_v1.is_none();
+        let trusted = !clear || (!keyed && !p1.is_some_and(|p| p.ignore_clear_delete));
+        if names_this && trusted {
             out.outcome = "informational:delete".into();
             self.close(sa, CloseReason::Deleted);
             return false;
         }
-        // RFC 3706: the protected probe of a peer that proved its key.
-        let probe = payloads
-            .as_ref()
-            .filter(|_| req.msg.encrypted_v1.is_some())
-            .and_then(|p| {
-                p.iter().find_map(|x| match &x.body {
-                    Body::Notify(n) if n.notify_type == N_R_U_THERE => Some(n.clone()),
-                    _ => None,
-                })
-            });
+        // RFC 3706: the protected probe of a peer that proved its key and has signed in.
+        let probe = payloads.as_ref().filter(|_| !clear).and_then(|p| {
+            p.iter().find_map(|x| match &x.body {
+                Body::Notify(n) if n.notify_type == N_R_U_THERE => Some(n.clone()),
+                _ => None,
+            })
+        });
         if let Some(n) = probe
-            && self.persona.ikev1.as_ref().is_some_and(|p| p.answer_dpd)
-            && sa.v1.as_ref().is_some_and(|st| st.proved)
+            && p1.is_some_and(|p| p.answer_dpd)
+            && let Some(st) = sa.v1.as_mut()
+            && st.proved
         {
-            return self.v1_dpd_ack(req, out, sa, &n);
+            let signed_in = sa.established
+                || st.xauth.as_ref().is_some_and(|x| {
+                    x.accepted && matches!(x.phase, XauthPhase::AwaitModeConfig | XauthPhase::Done)
+                });
+            if signed_in {
+                return self.v1_dpd_ack(req, out, sa, &n);
+            }
+            // While XAUTH runs the probe waits for the sign-in to succeed.
+            if let Some(x) = st.xauth.as_mut()
+                && matches!(
+                    x.phase,
+                    XauthPhase::AwaitReply | XauthPhase::AwaitDecision | XauthPhase::AwaitAck
+                )
+            {
+                if x.probes.len() < MAX_QUEUED_PROBES && n.data.len() <= MAX_QUEUED_PROBE_DATA {
+                    x.probes.push(n);
+                }
+                out.outcome = "dpd_queued".into();
+                return true;
+            }
         }
-        out.outcome = if delete {
+        out.outcome = if names_this && clear {
             "informational:unprotected_delete".into()
+        } else if any_delete {
+            "informational:delete_ignored".into()
         } else {
             "informational".into()
         };
         true
     }
 
+    /// A quick mode or transaction message that starts an exchange in a signed-in SA and
+    /// holds nothing its keys can have made.
+    fn v1_unreadable(&self, req: &Req<'_>, sa: &Sa) -> bool {
+        sa.established
+            && req.msg.encrypted_v1.is_some()
+            && sa.v1.as_ref().is_some_and(|st| {
+                st.xauth
+                    .as_ref()
+                    .is_none_or(|x| x.msg_id != req.msg.header.message_id)
+                    && self.v1_protected(req, st).is_none()
+            })
+    }
+
+    /// A reaction sent as an exchange of its own inside a kept SA: a repeat of the request
+    /// gets nothing again.
+    pub(crate) fn v1_apart_reaction(
+        &mut self,
+        req: &Req<'_>,
+        out: &mut Out,
+        sa: &mut Sa,
+        reaction: &Reaction,
+        label: &str,
+    ) -> bool {
+        let dest = Dest::from_req(req);
+        self.v1_keyed_reaction(&dest, sa, reaction, label, out, &req.msg.header);
+        sa.set_last_responses(Vec::new());
+        true
+    }
+
+    /// A quick mode request in an SA whose phase 1 was the whole sign-in. No tunnel is built.
+    fn v1_established_quick(
+        &mut self,
+        req: &Req<'_>,
+        out: &mut Out,
+        p1: &V1Persona,
+        sa: &mut Sa,
+    ) -> bool {
+        self.protocol_anomaly(
+            req,
+            V1,
+            ProtocolAnomaly::UnsupportedExchange {
+                exchange_type: EXCH_QUICK,
+            },
+        );
+        if sa
+            .v1
+            .as_ref()
+            .and_then(|st| self.v1_protected(req, st))
+            .is_none()
+        {
+            out.outcome = "dropped:unprotected".into();
+            return true;
+        }
+        match &p1.established {
+            Some(e) => self.v1_apart_reaction(req, out, sa, &e.quick_mode, "quick_mode"),
+            None => {
+                out.outcome = "established".into();
+                true
+            }
+        }
+    }
+
+    /// A configuration request in an SA that had no XAUTH.
+    fn v1_established_transaction(
+        &mut self,
+        req: &Req<'_>,
+        out: &mut Out,
+        p1: &V1Persona,
+        sa: &mut Sa,
+    ) -> bool {
+        let request = sa
+            .v1
+            .as_ref()
+            .and_then(|st| self.v1_protected(req, st))
+            .and_then(|p| {
+                p.into_iter().find_map(|x| match x.body {
+                    Body::AttrV1(a) if a.cfg_type == CFG_REQUEST => Some(a),
+                    _ => None,
+                })
+            });
+        let Some(request) = request else {
+            self.protocol_anomaly(
+                req,
+                V1,
+                ProtocolAnomaly::UnsupportedExchange {
+                    exchange_type: EXCH_TRANSACTION,
+                },
+            );
+            out.outcome = "established".into();
+            return true;
+        };
+        let conn = self.sa_conn(sa);
+        self.emit(IkeEvent::ConfigRequest(ConfigRequestEvent {
+            conn,
+            request: cp_of(&request),
+        }));
+        let Some(cfg) = p1.established.as_ref().and_then(|e| e.mode_config.as_ref()) else {
+            out.outcome = "established".into();
+            return true;
+        };
+        let reply = self.cfg_attr(&cfg.reply, request.identifier);
+        let message = sa.v1.as_ref().and_then(|st| {
+            // The reply continues the exchange: its IV is the request's last block.
+            let ct = req.msg.encrypted_v1.as_ref()?;
+            let iv = ct.get(ct.len().checked_sub(st.suite.encr.block_len())?..)?;
+            let header = TransactionHeader {
+                version: cfg.version,
+                flags: cfg.flags,
+                payload_header_byte: cfg.payload_header_byte,
+            };
+            self.v1_cfg_message(sa, st, header, req.msg.header.message_id, iv, reply)
+        });
+        let sent = message.and_then(|(bytes, _)| {
+            let dest = Dest::from_req(req);
+            self.send_to(&dest, out, &mut sa.amp, bytes, ResponseKind::V1Xauth)
+        });
+        out.outcome = if sent.is_some() {
+            "mode_config_replied".into()
+        } else {
+            "mode_config_reply_withheld".into()
+        };
+        if let Some((wire, _)) = sent {
+            sa.set_last_response(wire);
+        }
+        true
+    }
+
     /// `R-U-THERE-ACK` with the probe's sequence number.
-    fn v1_dpd_ack(&mut self, req: &Req<'_>, out: &mut Out, sa: &mut Sa, probe: &Notify) -> bool {
+    pub(crate) fn v1_dpd_ack(
+        &mut self,
+        req: &Req<'_>,
+        out: &mut Out,
+        sa: &mut Sa,
+        probe: &Notify,
+    ) -> bool {
         let spec = V1DpdAck {
             version: req.msg.header.version,
             flags: req.msg.header.flags & !flags::V1_ENCRYPTION,
@@ -1749,11 +1964,17 @@ impl Responder {
             i_spi: sa.key.i_spi,
         };
         self.v1_keyed_reaction(&dest, sa, reaction, label, out, &header);
+        // A gateway that answers with an error keeps nothing, however right the key was.
+        let refusal = match reaction {
+            Reaction::NotifyV1(n) => n.notify_type < N_FIRST_STATUS_TYPE,
+            Reaction::DeleteV1(_) => true,
+            Reaction::NotifyV2(_) | Reaction::Silence => false,
+        };
         let lifetime = persona
             .ikev1
             .as_ref()
             .and_then(|p| p.established_lifetime_ms)
-            .filter(|_| accepted && sa.v1.as_ref().is_some_and(|st| st.keys.is_some()));
+            .filter(|_| accepted && !refusal && sa.v1.as_ref().is_some_and(|st| st.keys.is_some()));
         let Some(ms) = lifetime else {
             return false;
         };

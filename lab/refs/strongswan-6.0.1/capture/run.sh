@@ -6,7 +6,7 @@
 #
 # Each group of capture.py runs against the instance it needs; groups that depend on the state
 # of the daemon (half-open thresholds, timers) get a freshly started one. The client image
-# (rsh-proto-ike-capture:1) is built from ../client if it is missing. About 25 minutes, most of
+# (rsh-proto-ike-capture:1) is built from ../client if it is missing. About half an hour, much of
 # it waiting out timers. The ike-scan runs are in ikescan.sh.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -33,6 +33,8 @@ PLAN=(
   v1-timers-xauth:a:yes dpd:dpd:yes probes:survey:no v2-followup:survey:yes
   v2-stray:survey:no v2-first:survey:no v1-followup:survey:yes v1-xauth-followup:survey:yes
   v2-cookie-hold:a:yes v1-edges:survey:yes v2-edges:survey:yes
+  v1-established:a:yes v1-odd:survey:yes v2-more-init:survey:no
+  v2-more:survey:yes v1-large:survey:no v1-quick:survey:yes
 )
 address() {
   case "$1" in

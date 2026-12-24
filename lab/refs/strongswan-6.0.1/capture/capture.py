@@ -2373,6 +2373,596 @@ def v2_edges(run):
             v.auth(child=False, idtype=idtype, identity=identity)
         keyed(sid, about, who)
 
+# --- Established SAs, odd messages ------------------------------------------------------------
+
+def signed_in(rec, mode_config=True, **kw):
+    """Main mode, XAUTH and, unless told otherwise, mode config."""
+    v = V1Session(rec)
+    got = v.main()
+    v.xauth(got, mode_config=mode_config, **kw)
+    return v
+
+
+def aggressive(rec, psk=b"partners2019"):
+    """Aggressive mode with the partners' identity and key, up to the third message."""
+    v = V1Session(rec, psk=psk)
+    v.dh = DH(v.group)
+    v.ni = os.urandom(32)
+    v.sa_body = sa1([attrs1(v.enc, v.hsh, 1, v.group)])
+    idbody = struct.pack("!BBH", 11, 0, 0) + b"northwind-partners"
+    payloads = [(SA1, v.sa_body), (KE1, v.dh.public), (NONCE1, v.ni), (ID1, idbody)]
+    payloads += [(VID1, x) for x in v.vids]
+    v.send(message(v.cky_i, bytes(8), payloads, 0x10, 4, 0), "AM1")
+    r = v.recv(5)
+    if r is None:
+        raise RuntimeError("no AM2")
+    h = parse_header(r)
+    v.cky_r = h["spi_r"]
+    v.rec.plain("recv", {"clear": describe(h["next"], r[28:]), "exchange": h["exchange"]})
+    pl = parse_chain(h["next"], r[28:])
+    v.gxr, v.nr = find(pl, KE1), find(pl, NONCE1)
+    v.keys = Keys1(v.h, psk, v.ni, v.nr, v.dh.shared(v.gxr), v.cky_i, v.cky_r, 32)
+    v.iv = v.keys.iv1(v.dh.public, v.gxr)
+    hash_i = prf(v.h, v.keys.skeyid,
+                 v.dh.public + v.gxr + v.cky_i + v.cky_r + v.sa_body + idbody)
+    first, body = chain([(HASH1, hash_i)] + v.natd_hashes())
+    m, v.iv = enc_message1(v.cky_i, v.cky_r, first, body, 4, 0, v.keys.enc, v.iv)
+    v.send(m, "AM3")
+    v.rec.plain("send", describe(first, body))
+    v.phase1_iv = v.iv
+    v.mid_iv = {}
+    v.drain(1.5)
+    return v
+
+
+def quick_offer(v, mid=0x0A0B0C0D, local="10.20.5.0", bits=(255, 255, 255, 0), trans=12,
+                keylen=1, note="quick mode", client=None):
+    """A quick mode request for `local` with an ESP transform of the given identifier, from
+    the client's address or `client`. `keylen` 1, which no cipher has, is what the client of
+    the other groups sends."""
+    sa = struct.pack("!II", 1, 1) + struct.pack("!BBHBBBB", 0, 0, 8 + 4 + 8 + 12, 1, 3, 4, 1) + \
+        os.urandom(4) + struct.pack("!BBHBBH", 0, 0, 20, 1, trans, 0) + tv(6, keylen) + \
+        tv(5, 2) + tv(4, 1)
+    ids = [struct.pack("!BBH4s", 1, 0, 0, socket.inet_aton(client or v.c.ip)),
+           struct.pack("!BBH4s4s", 4, 0, 0, socket.inet_aton(local), bytes(bits))]
+    v.send_encrypted(32, mid, [(SA1, sa), (NONCE1, os.urandom(16)), (ID1, ids[0]),
+                               (ID1, ids[1])], note)
+    v.drain(2.0)
+
+
+def delete_body(v, protocol, spi_size, spis):
+    return struct.pack("!IBBH", 1, protocol, spi_size, len(spis)) + b"".join(spis)
+
+
+def delete_note(v, msgid, body, note):
+    v.send_encrypted(5, msgid, [(DELETE1, body)], note)
+    v.drain(0.5)
+
+
+@group("v1-established")
+def v1_established(run):
+    """What an authenticated IKEv1 SA still does. Needs a fresh stock instance (addresses are
+    handed out in order, and the block threshold matters); about three minutes."""
+    s = run.scenario
+
+    def five(rec):
+        for _ in range(5):
+            signed_in(rec)
+        v1_first(rec, wait=1.5)
+
+    s("five-then-mm1", "five logins from one address, then a new first message", five)
+
+    def late_config(rec):
+        v = signed_in(rec)
+        time.sleep(33)
+        v.dpd(1)
+        again(rec, v.c, wait=1.5)
+
+    s("dpd-after-config", "R-U-THERE 33 s after mode config, then repeated", late_config)
+
+    def late_quick(rec):
+        v = signed_in(rec, mode_config=False)
+        v.quick("quick mode after XAUTH")
+        time.sleep(35)
+        v.dpd(1)
+
+    s("dpd-after-quick", "R-U-THERE 35 s after a refused quick mode", late_quick)
+
+    def before_reply(rec):
+        v = V1Session(rec)
+        got = v.main()
+        v.dpd(1, "R-U-THERE before the XAUTH reply")
+        v.xauth(got, mode_config=False)
+        v.drain(1.0)
+
+    s("dpd-before-reply", "R-U-THERE while XAUTH is pending", before_reply)
+
+    def refused(rec):
+        v = V1Session(rec)
+        got = v.main()
+        v.xauth(got, password=b"wrong", mode_config=False)
+        v.dpd(1)
+
+    s("dpd-after-refusal", "R-U-THERE after a refused login", refused)
+
+    def plain_login(rec):
+        v = V1Session(rec, auth=1)
+        v.main()
+        v.phase1_iv = v.iv
+        v.dpd(1)
+
+    s("dpd-after-psk-only", "a plain pre-shared-key login, then R-U-THERE", plain_login)
+
+    def deletes(rec):
+        v = signed_in(rec, mode_config=False)
+        cookies = v.cky_i + v.cky_r
+        delete_note(v, 0x21000001, delete_body(v, 3, 4, [b"\xde\xad\xbe\xef"]),
+                    "delete of an ESP SPI")
+        v.dpd(1)
+        delete_note(v, 0x21000002, delete_body(v, 1, 16, [os.urandom(16)]),
+                    "delete of an ISAKMP SA with other cookies")
+        v.dpd(2)
+        delete_note(v, 0x21000003, delete_body(v, 1, 16, []), "delete without an SPI")
+        v.dpd(3)
+        delete_note(v, 0x21000004, delete_body(v, 1, 0, []), "delete with SPI size 0")
+        v.dpd(4)
+        delete_note(v, 0x21000005, delete_body(v, 1, 16, [cookies]), "delete of this SA")
+        v.dpd(5)
+
+    s("deletes", "delete payloads that name other things, then this SA", deletes)
+
+    def aggr_dpd(rec):
+        v = aggressive(rec)
+        v.dpd(1)
+        again(rec, v.c, wait=1.5)
+        time.sleep(33)
+        v.dpd(2)
+
+    s("aggr-dpd", "R-U-THERE after aggressive mode, repeated, and 33 s later", aggr_dpd)
+
+    def aggr_quick(rec):
+        v = aggressive(rec)
+        quick_offer(v, local="10.20.0.0", bits=(255, 255, 0, 0))
+        v.dpd(1)
+        again(rec, v.c, wait=1.5)
+
+    s("aggr-quick", "quick mode for selectors the connection does not have", aggr_quick)
+
+    def aggr_quick_esp(rec):
+        v = aggressive(rec)
+        quick_offer(v, trans=2)
+        v.dpd(1)
+
+    s("aggr-quick-esp", "quick mode with ESP_DES for the connection's selectors",
+      aggr_quick_esp)
+
+    def aggr_cfg(rec):
+        v = aggressive(rec)
+        v.cfg(0x31000001, 1, 0x4321, [(1, b""), (3, b"")], "mode-config request")
+        v.drain(2.0)
+        v.cfg(0x31000002, 1, 0x4322, [(1, b"")], "a second mode-config request")
+        v.drain(2.0)
+        v.dpd(1)
+
+    s("aggr-config", "mode config after aggressive mode", aggr_cfg)
+
+    def repeats_after_config(rec):
+        v = signed_in(rec)
+        quick_offer(v, local="10.20.0.0", bits=(255, 255, 0, 0))
+        again(rec, v.c, wait=1.5)
+        v.dpd(1)
+        again(rec, v.c, wait=1.5)
+
+    s("repeat-after-quick", "a refused quick mode and R-U-THERE, each repeated",
+      repeats_after_config)
+
+    def two_probes(rec):
+        v = V1Session(rec)
+        got = v.main()
+        v.dpd(1, "R-U-THERE before the XAUTH reply")
+        v.dpd(2, "a second R-U-THERE before the XAUTH reply")
+        v.xauth(got, mode_config=False)
+        v.drain(1.0)
+
+    s("two-dpd-before-reply", "two R-U-THERE while XAUTH is pending", two_probes)
+
+    def aggr_quick_valid(rec):
+        v = aggressive(rec)
+        quick_offer(v, bits=(255, 255, 255, 0), keylen=256)
+        v.dpd(1)
+
+    s("aggr-quick-valid", "quick mode the reference accepts", aggr_quick_valid)
+
+    def aggr_quick_disjoint(rec):
+        v = aggressive(rec)
+        quick_offer(v, local="192.168.200.0", keylen=256)
+        v.dpd(1)
+
+    s("aggr-quick-disjoint", "quick mode for a subnet the gateway does not have",
+      aggr_quick_disjoint)
+
+def clear_info(v, payloads, note, msgid=0x44556677):
+    """An IKEv1 informational that is not encrypted."""
+    v.send(message(v.cky_i, v.cky_r, payloads, 0x10, 5, 0, msgid), note)
+
+
+def clear_notify(v, ntype):
+    body = struct.pack("!IBBH", 1, 1, 16, ntype) + v.cky_i + v.cky_r
+    return [(NOTIFY1, body)]
+
+
+def send_mm3(v, extra=(), msgid=0, note="MM3"):
+    """A main mode third message with more payloads, or another message ID."""
+    v.dh = DH(v.group)
+    v.ni = os.urandom(32)
+    payloads = [(KE1, v.dh.public), (NONCE1, v.ni)] + list(extra)
+    v.send(message(v.cky_i, v.cky_r, payloads, 0x10, 2, 0, msgid), note)
+    v.drain(1.5)
+
+
+def garbage(v, exchange, msgid, note, length=64):
+    """A message of this SA that does not decrypt."""
+    v.send(header(v.cky_i, v.cky_r, HASH1, 0x10, exchange, 1, msgid, 28 + length) +
+           os.urandom(length), note)
+    v.drain(1.5)
+
+
+@group("v1-odd")
+def v1_odd(run):
+    """Odd and broken IKEv1 messages. Needs a fresh instance without thresholds."""
+    s = run.scenario
+
+    for sid, about, count in [("count-over", "a transform count one too high", 2),
+                              ("count-zero", "a transform count of zero", 0)]:
+        def bad_count(rec, count=count):
+            sa = bytearray(sa1([DEF1]))
+            sa[15] = count
+            v1_first(rec, sa=bytes(sa), wait=1.5)
+        s(sid, about, bad_count)
+
+    def with_extra(sid, about, make, count):
+        def fn(rec):
+            v = V1Session(rec)
+            v.mm1()
+            send_mm3(v, [make(i) for i in range(count)])
+        s("%s-%d" % (sid, count), "message 3 with %d %s" % (count, about), fn)
+
+    info_body = struct.pack("!IBBH", 1, 1, 0, 24578)
+    for count in (10, 11):
+        with_extra("mm3-natd", "NAT detection payloads",
+                   lambda i: (NATD_RFC, hashlib.sha1(b"%d" % i).digest()), count)
+
+    for name, make, counts in [("certreq", lambda i: (CERTREQ1, b"\x04"), (20, 21)),
+                               ("notify", lambda i: (NOTIFY1, info_body), (20, 21)),
+                               ("natd", lambda i: (NATD_RFC, hashlib.sha1(b"%d" % i).digest()),
+                                (10, 11))]:
+        for count in counts:
+            def am_more(rec, make=make, count=count):
+                v = V1Session(rec)
+                v.dh = DH(14)
+                payloads = [(SA1, sa1([DEF1])), (KE1, v.dh.public), (NONCE1, os.urandom(32)),
+                            (ID1, struct.pack("!BBH", 11, 0, 0) + b"northwind-partners")]
+                payloads += [make(i) for i in range(count)]
+                v.send(message(v.cky_i, bytes(8), payloads, 0x10, 4, 0), "AM1")
+                v.drain(1.5)
+            s("am-%s-%d" % (name, count), "aggressive mode with %d more payloads" % count,
+              am_more)
+
+    def mm5_msgid(rec):
+        v = V1Session(rec)
+        v.mm1()
+        v.mm3()
+        idtype, data = v.ident
+        idbody = struct.pack("!BBH", idtype, 17, 500) + data
+        first, body = chain([(ID1, idbody), (HASH1, v.hash_i(idbody))])
+        m, _ = enc_message1(v.cky_i, v.cky_r, first, body, 2, 7, v.keys.enc, v.iv)
+        v.send(m, "MM5 with a message ID")
+        v.rec.plain("send", describe(first, body))
+        v.drain(1.5)
+
+    s("mm5-msgid", "message 5 with a message ID", mm5_msgid)
+
+    for count in (20, 21):
+        with_extra("mm3-vid", "vendor identifiers", lambda i: (VID1, b"vendor-%d" % i), count)
+        with_extra("mm3-certreq", "certificate requests", lambda i: (CERTREQ1, b"\x04"), count)
+        with_extra("mm3-notify", "notifications", lambda i: (NOTIFY1, info_body), count)
+        with_extra("mm3-natd", "NAT detection payloads",
+                   lambda i: (NATD_RFC, hashlib.sha1(b"%d" % i).digest()), count)
+
+        def am_vids(rec, count=count):
+            v = V1Session(rec)
+            v.dh = DH(14)
+            payloads = [(SA1, sa1([DEF1])), (KE1, v.dh.public), (NONCE1, os.urandom(32)),
+                        (ID1, struct.pack("!BBH", 11, 0, 0) + b"northwind-partners")]
+            payloads += [(VID1, b"vendor-%d" % i) for i in range(count)]
+            v.send(message(v.cky_i, bytes(8), payloads, 0x10, 4, 0), "AM1")
+            v.drain(1.5)
+        s("am-vid-%d" % count, "aggressive mode with %d vendor identifiers" % count, am_vids)
+
+    def mm3_msgid(rec):
+        v = V1Session(rec)
+        v.mm1()
+        send_mm3(v, msgid=7, note="MM3 with a message ID")
+        v.mm3()
+
+    s("mm3-msgid", "message 3 with a message ID, then without", mm3_msgid)
+
+    def after_mm2(ntype, sid, about):
+        def fn(rec):
+            v = V1Session(rec)
+            v.mm1()
+            clear_info(v, clear_notify(v, ntype), "notify in clear")
+            v.drain(0.6)
+            send_mm3(v)
+        s(sid, about, fn)
+
+    after_mm2(14, "clear-error-after-mm2", "an error notification in clear after message 2")
+    after_mm2(24578, "clear-status-after-mm2", "a status notification in clear after message 2")
+
+    def delete_after_mm2(rec):
+        v = V1Session(rec)
+        v.mm1()
+        body = struct.pack("!IBBH", 1, 1, 16, 1) + v.cky_i + v.cky_r
+        clear_info(v, [(DELETE1, body)], "delete in clear")
+        v.drain(0.6)
+        send_mm3(v)
+
+    s("clear-delete-after-mm2", "a delete in clear after message 2", delete_after_mm2)
+
+    def error_after_mm4(rec):
+        v = V1Session(rec)
+        v.mm1()
+        v.mm3()
+        clear_info(v, clear_notify(v, 14), "notify in clear")
+        v.drain(0.6)
+        v.mm5()
+
+    s("clear-error-after-mm4", "an error notification in clear after message 4", error_after_mm4)
+
+    def mm5_variant(sid, about, order):
+        def fn(rec):
+            v = V1Session(rec)
+            v.mm1()
+            v.mm3()
+            idtype, data = v.ident
+            idbody = struct.pack("!BBH", idtype, 17, 500) + data
+            first, body = chain(order(idbody, v.hash_i(idbody)))
+            m, v.iv = enc_message1(v.cky_i, v.cky_r, first, body, 2, 0, v.keys.enc, v.iv)
+            v.send(m, "MM5")
+            v.rec.plain("send", describe(first, body))
+            v.drain(3.0)
+        s(sid, about, fn)
+
+    mm5_variant("mm5-hash-first", "message 5 with the hash before the identity",
+                lambda i, h: [(HASH1, h), (ID1, i)])
+    mm5_variant("mm5-unknown-payload", "message 5 with a payload of type 200",
+                lambda i, h: [(ID1, i), (HASH1, h), (200, b"abcd")])
+
+    for sid, cfg_type in [("cfg-set", 3), ("cfg-ack", 4), ("cfg-reply", 2), ("cfg-type-7", 7)]:
+        def cfg(rec, cfg_type=cfg_type):
+            v = signed_in(rec, mode_config=False)
+            v.cfg(0x23000001, cfg_type, 0x1111, [(1, b"\x0a\x1e\x00\x01")],
+                  "configuration of type %d" % cfg_type)
+            v.drain(1.5)
+            v.dpd(1)
+        s(sid, "configuration message type %d after XAUTH" % cfg_type, cfg)
+
+    def garbage_quick(rec):
+        v = aggressive(rec)
+        garbage(v, 32, 0x0A0B0C0D, "a quick mode that does not decrypt")
+        v.dpd(1)
+
+    s("garbage-quick", "an undecryptable quick mode after aggressive mode", garbage_quick)
+
+    def garbage_transaction(rec):
+        v = signed_in(rec, mode_config=False)
+        garbage(v, 6, 0x22000001, "a transaction that does not decrypt")
+        v.dpd(1)
+
+    s("garbage-transaction", "an undecryptable transaction after XAUTH", garbage_transaction)
+
+    def garbage_informational(rec):
+        v = signed_in(rec, mode_config=False)
+        garbage(v, 5, 0x24000001, "an informational that does not decrypt")
+        v.dpd(1)
+
+    s("garbage-informational", "an undecryptable informational after XAUTH",
+      garbage_informational)
+
+# --- More IKEv2: proposal numbers, message sizes, requests inside and before an IKE SA ---------
+
+@group("v2-more-init")
+def v2_more_init(run):
+    """IKE_SA_INIT requests: proposal numbers and counts, key lengths where none belong, long
+    messages."""
+    def first(sid, about, **kw):
+        kw.setdefault("wait", 1.0)
+        run.scenario(sid, about, lambda rec: init_once(rec, **kw))
+
+    def sa(sid, about, body):
+        first(sid, about, which=(), payloads=[(SA2, body), (KE2, ke2(14, DH(14).public)),
+                                              (NONCE2, os.urandom(32))])
+
+    def numbered(*numbers):
+        return b"".join(raw_proposal(n, STD, last=i + 1 == len(numbers))
+                        for i, n in enumerate(numbers))
+
+    for sid, numbers in [("order-3-2-1", (3, 2, 1)), ("order-2-1", (2, 1)),
+                         ("order-1-2-3", (1, 2, 3)), ("order-2-3", (2, 3)),
+                         ("order-1-3-2", (1, 3, 2))]:
+        sa(sid, "proposals numbered " + " ".join(map(str, numbers)), numbered(*numbers))
+    for n in (64, 65):
+        sa("proposals-%d" % n, "%d proposals" % n, numbered(*range(1, n + 1)))
+    sa("keylen-on-prf", "a key length on the PRF transform",
+       raw_proposal(1, [STD[0], STD[1], (2, 5, tv(14, 256)), STD[3]]))
+    sa("keylen-on-integ", "a key length on the integrity transform",
+       raw_proposal(1, [STD[0], (3, 12, tv(14, 256)), STD[2], STD[3]]))
+    sa("keylen-on-dh", "a key length on the group transform",
+       raw_proposal(1, [STD[0], STD[1], STD[2], (4, 14, tv(14, 2048))]))
+    for size in (10000, 10001):
+        def big(rec, size=size):
+            c = rec.conn()
+            spi = os.urandom(8)
+            dh = DH(14)
+            base = len(sa_init_msg(c, spi, dh, which=()))
+            c.exchange(sa_init_msg(c, spi, dh, which=(), extra=[(43, bytes(size - base - 4))]),
+                       wait=1.5)
+        run.scenario("size-%d" % size, "a message of %d bytes" % size, big)
+
+
+@group("v2-more")
+def v2_more(run):
+    """Requests of an IKE SA that the other groups leave out."""
+    def sa(sid, about, fn, **session):
+        run.scenario(sid, about, lambda rec: fn(rec, V2Session(rec, **session)))
+
+    def alive(v, note="empty INFORMATIONAL afterwards"):
+        v.request(37, [], note=note, wait=1.0)
+
+    def bare(v, body, exch, msgid, pt=SK, note="raw"):
+        """One payload of type `pt` whose body is `body`, nothing encrypted."""
+        d = header(v.spi_i, v.spi_r, pt, 0x20, exch, 0x08, msgid, 28 + 4 + len(body)) + \
+            struct.pack("!BBH", 0, 0, 4 + len(body)) + body
+        send_and_open(v, d, note, wait=1.0)
+
+    def auth(v, **kw):
+        kw.setdefault("wait", 1.5)
+        v.auth(child=False, **kw)
+
+    # The suites the client can seal with.
+    suites = [("cbc", {}), ("gcm", dict(encr=20, keylen=256, integ=None))]
+    for name, params in suites:
+        def before(rec, v):
+            bare(v, b"", 35, 1)
+            auth(v, msgid=1)
+        sa("empty-sk-before-" + name, "an empty SK before IKE_AUTH, " + name, before,
+           suite=Suite(**params))
+
+        def short_skf(rec, v):
+            bare(v, struct.pack("!HH", 1, 2), 35, 1, pt=SKF)
+            auth(v, msgid=1)
+        sa("empty-skf-before-" + name, "an SKF with no data before IKE_AUTH, " + name,
+           short_skf, suite=Suite(**params))
+
+        def after(rec, v):
+            auth(v)
+            bare(v, b"", 37, v.next_id)
+            alive(v)
+        sa("empty-sk-after-" + name, "an empty SK after IKE_AUTH, " + name, after,
+           suite=Suite(**params))
+
+    for sid, extra in [("vid", (VID2, b"abcd")), ("notify", (NOTIFY2, notify2(16384)))]:
+        def clear_then_empty(rec, v, extra=extra):
+            send_and_open(v, message(v.spi_i, v.spi_r, [extra, (SK, b"")], 0x20, 35, 0x08, 1),
+                          "raw", wait=1.0)
+            auth(v, msgid=1)
+        sa("clear-%s-then-empty-sk" % sid, "a clear payload and then an empty SK",
+           clear_then_empty)
+
+    def delete_before(rec, v):
+        v.request(37, [(DELETE2, struct.pack("!BBH", 1, 0, 0))], note="delete", wait=1.0)
+        auth(v)
+    sa("delete-before-auth", "a delete of the IKE SA before IKE_AUTH", delete_before)
+
+    def auth_failed_before(rec, v):
+        v.request(37, [(NOTIFY2, notify2(24))], note="N(24)", wait=1.0)
+        auth(v)
+    sa("n24-before-auth", "N(AUTHENTICATION_FAILED) before IKE_AUTH", auth_failed_before)
+
+    for sid, about, kw in [
+        ("two-auth", "two AUTH payloads", dict(extra=[(AUTH2, b"\2\0\0\0" + bytes(32))])),
+        ("two-idi", "two IDi payloads",
+         dict(extra=[(IDI, id2(3, b"other@northwind-trading.example"))])),
+        ("two-idr", "two IDr payloads",
+         dict(idr=(2, b"vpn.northwind-trading.example"),
+              extra=[(IDR, id2(2, b"vpn.northwind-trading.example"))])),
+        ("notifies-20", "20 notifications in IKE_AUTH",
+         dict(extra=[(NOTIFY2, notify2(50000 + i)) for i in range(20)])),
+        ("notifies-21", "21 notifications in IKE_AUTH",
+         dict(extra=[(NOTIFY2, notify2(50000 + i)) for i in range(21)])),
+        ("vids-20", "20 vendor IDs in IKE_AUTH",
+         dict(extra=[(VID2, b"v%d" % i) for i in range(20)])),
+        ("vids-21", "21 vendor IDs in IKE_AUTH",
+         dict(extra=[(VID2, b"v%d" % i) for i in range(21)])),
+        ("idr-type-0", "an IDr of type 0", dict(idr=(0, b""))),
+    ]:
+        def f(rec, v, kw=kw):
+            auth(v, **kw)
+            alive(v)
+        sa(sid, about, f)
+
+    mobike = (NOTIFY2, notify2(16396))
+
+    def natd(v):
+        return client_notifies(v.c, v.spi_i, ("natd_s", "natd_d"), v.spi_r)
+
+    for sid, about, inner, with_mobike in [
+        ("update-addresses", "UPDATE_SA_ADDRESSES with NAT detection",
+         lambda v: [(NOTIFY2, notify2(16400))] + natd(v), True),
+        ("update-addresses-cookie2", "UPDATE_SA_ADDRESSES, COOKIE2 and NAT detection",
+         lambda v: [(NOTIFY2, notify2(16400)), (NOTIFY2, notify2(16401, b"12345678"))] + natd(v),
+         True),
+        ("natd-only", "NAT detection alone", natd, True),
+        ("natd-only-nomobike", "NAT detection without MOBIKE", natd, False),
+        ("update-only", "UPDATE_SA_ADDRESSES alone",
+         lambda v: [(NOTIFY2, notify2(16400))], True),
+    ]:
+        def f(rec, v, inner=inner, with_mobike=with_mobike):
+            auth(v, extra=[mobike] if with_mobike else [])
+            v.request(37, inner(v), note="INFORMATIONAL", wait=1.5)
+            alive(v)
+        sa(sid, about, f)
+
+    def init_in_sa(rec, v):
+        auth(v)
+        v.request(34, [], note="exchange 34 in the SA", wait=1.0)
+        alive(v)
+    sa("init-in-sa", "exchange 34 inside an established IKE SA", init_in_sa)
+
+    def rekey_unknown(rec, v):
+        auth(v)
+        v.request(36, [(NOTIFY2, notify2(16393, b"", 3, b"abcd"))] + CHILD_REKEY, note="rekey",
+                  wait=1.5)
+        alive(v)
+    sa("rekey-unknown-child", "a rekey of a child SA that does not exist", rekey_unknown)
+
+@group("v1-large")
+def v1_large(run):
+    """First messages with many proposals, transforms and attributes."""
+    s = run.scenario
+
+    def first(sid, about, body):
+        s(sid, about, lambda rec: v1_first(rec, sa=body, wait=1.5))
+
+    other = attrs1("des", "md5", 1, 2)
+    for extra in (30, 50, 100):
+        first("attributes-%d" % extra, "a transform with %d further attributes" % extra,
+              sa1([DEF1 + b"".join(tv(16000 + i, 1) for i in range(extra))]))
+    first("transforms-200", "200 transforms, the last one acceptable",
+          sa1([other] * 199 + [DEF1]))
+
+    def proposals(count):
+        out = b""
+        for n in range(1, count + 1):
+            one = sa1([DEF1], pnum=n)[8:]
+            out += (b"\0" if n == count else b"\2") + one[1:]
+        return struct.pack("!II", 1, 1) + out
+
+    for count in (65, 100):
+        first("proposals-%d" % count, "%d proposals" % count, proposals(count))
+
+@group("v1-quick")
+def v1_quick(run):
+    """Quick mode after XAUTH for the connection's own selectors: the first client of a fresh
+    instance is given the first address of the pool."""
+    def own(rec):
+        v = signed_in(rec)
+        quick_offer(v, 0x0A0B0C0D, local="10.20.0.0", bits=(255, 255, 0, 0), keylen=128,
+                    client="10.30.0.1", note="quick mode for the connection's selectors")
+
+    run.scenario("xauth-quick-own", "quick mode for the selectors the connection has", own)
+
+
 
 def main():
     ap = argparse.ArgumentParser()

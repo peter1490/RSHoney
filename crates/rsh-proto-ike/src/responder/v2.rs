@@ -21,8 +21,8 @@ use crate::event::{
     ProtocolAnomaly,
 };
 use crate::persona::{
-    CookieDemand, CookieTime, NotifyDataRule, Reaction, ResponseKind, SignatureAnswer, V2Payload,
-    V2Persona, V2Template, over_limit,
+    CookieDemand, CookieTime, NotifyData, NotifyDataRule, Reaction, ResponseKind, SignatureAnswer,
+    V2NotifySpec, V2Payload, V2Persona, V2Template, over_limit,
 };
 
 use super::build::{self, ElemCtx};
@@ -41,6 +41,8 @@ pub(crate) const EXCH_INFORMATIONAL: u8 = 37;
 const N_NAT_DETECTION_SOURCE_IP: u16 = 16388;
 const N_NAT_DETECTION_DESTINATION_IP: u16 = 16389;
 const N_COOKIE: u16 = 16390;
+/// `REKEY_SA` (RFC 7296 §1.3.3).
+const N_REKEY_SA: u16 = 16393;
 
 /// The time a cookie made now carries.
 fn cookie_time(clock: &CookieTime, now: Duration) -> u32 {
@@ -71,18 +73,36 @@ const N_SIGNATURE_HASH_ALGORITHMS: u16 = 16431;
 
 /// What to do with an encrypted payload that is judged before its checksum: `Some(true)`
 /// refuses the request, `Some(false)` ignores it, `None` goes on to decrypt it.
-fn unreadable_encrypted(p2: &V2Persona, stage: Stage, msg: &codec::Message) -> Option<bool> {
+fn unreadable_encrypted(
+    p2: &V2Persona,
+    stage: Stage,
+    aead: bool,
+    msg: &codec::Message,
+) -> Option<bool> {
     let last = msg.payloads.last()?;
     let established = stage == Stage::V2Established;
+    let alone = msg.payloads.len() == 1;
+    let refuse_empty = || {
+        p2.refuse_empty_encrypted
+            && !(p2.ignore_empty_aead && aead)
+            && !(p2.ignore_empty_after_payload && !alone)
+    };
     match last.payload_type {
-        pt::V2_SK => (p2.refuse_empty_encrypted
-            && matches!(&last.body, Body::Sk { data } if data.is_empty()))
-        .then_some(true),
+        pt::V2_SK => match &last.body {
+            Body::Sk { data } if data.is_empty() && p2.refuse_empty_encrypted => {
+                Some(refuse_empty())
+            }
+            _ => None,
+        },
         pt::V2_SKF if established => p2.fragmentation.ignore_when_established.then_some(false),
         pt::V2_SKF if p2.fragmentation.refuse_impossible_unverified => match &last.body {
             Body::Skf(f) => {
-                (f.data.is_empty() || f.number == 0 || f.total == 0 || f.number > f.total)
-                    .then_some(true)
+                let numbered = f.number != 0 && f.total != 0 && f.number <= f.total;
+                if f.data.is_empty() && numbered {
+                    Some(refuse_empty())
+                } else {
+                    (!numbered).then_some(true)
+                }
             }
             // Too short to hold the fragment numbers.
             _ => Some(true),
@@ -507,6 +527,11 @@ impl Responder {
         if let Some(rules) = &p2.proposal_rules {
             let numbers: Vec<u8> = client_sa.proposals.iter().map(|p| p.number).collect();
             if (rules.refuse_number_zero && numbers.contains(&0))
+                || (rules.refuse_decreasing_numbers
+                    && numbers
+                        .iter()
+                        .zip(numbers.iter().skip(1))
+                        .any(|(a, b)| b < a))
                 || (!rules.spi_sizes.is_empty()
                     // Proposals for another protocol are simply not selected.
                     && client_sa.proposals.iter().any(|p| {
@@ -752,14 +777,14 @@ impl Responder {
             sa.v2 = Some(st);
             return true;
         }
-        if let Some(refuse) = unreadable_encrypted(p2, sa.stage, req.msg) {
+        if let Some(refuse) = unreadable_encrypted(p2, sa.stage, st.suite.encr.is_aead(), req.msg) {
             self.protocol_anomaly(req, V2, ProtocolAnomaly::DecryptionFailed);
             sa.v2 = Some(st);
             return if refuse {
                 self.refresh(sa, req);
                 self.v2_refuse_and_close(req, out, sa, &rx.invalid_syntax)
             } else {
-                out.outcome = "dropped:fragment".into();
+                out.outcome = "dropped:unreadable".into();
                 true
             };
         }
@@ -894,6 +919,16 @@ impl Responder {
             }
         }
         match (h.exchange_type, sa.stage) {
+            (EXCH_AUTH, Stage::V2Init)
+                if over_limit(&p2.auth_limits, inner.iter().map(|p| p.payload_type)) =>
+            {
+                sa.v2 = Some(st);
+                if p2.close_on_invalid_request {
+                    return self.v2_refuse_and_close(req, out, sa, &rx.invalid_syntax);
+                }
+                self.v2_keyed_react(req, out, sa, &rx.invalid_syntax, "invalid_syntax", None);
+                true
+            }
             (EXCH_AUTH, Stage::V2Init) => self.v2_auth(req, out, p2, sa, st, &inner),
             (EXCH_AUTH, Stage::V2Eap) => self.v2_eap(req, out, sa, st, &inner),
             (EXCH_INFORMATIONAL, _) => self.v2_informational(req, out, p2, sa, st, &inner),
@@ -918,6 +953,30 @@ impl Responder {
                     }
                     self.v2_keyed_react(req, out, sa, &rx.invalid_syntax, "invalid_syntax", None);
                     return true;
+                }
+                if sa.stage == Stage::V2Established {
+                    if h.exchange_type == EXCH_SA_INIT
+                        && let Some(reaction) = &rx.sa_init_in_sa
+                    {
+                        self.v2_keyed_react(req, out, sa, reaction, "sa_init_in_sa", None);
+                        return true;
+                    }
+                    if h.exchange_type == EXCH_CREATE_CHILD_SA
+                        && let Some(Reaction::NotifyV2(spec)) = &rx.rekey_unknown_child
+                        && let Some(rekeyed) = inner.iter().find_map(|p| match &p.body {
+                            Body::Notify(n) if n.notify_type == N_REKEY_SA => Some(n),
+                            _ => None,
+                        })
+                    {
+                        // No child SA exists: the answer names the one asked for.
+                        let reaction = Reaction::NotifyV2(V2NotifySpec {
+                            protocol_id: rekeyed.protocol_id,
+                            spi: rekeyed.spi.clone(),
+                            ..spec.clone()
+                        });
+                        self.v2_keyed_react(req, out, sa, &reaction, "rekey_unknown_child", None);
+                        return true;
+                    }
                 }
                 let (reaction, label) = match &rx.early_child_sa {
                     Some(r)
@@ -1097,7 +1156,9 @@ impl Responder {
         });
         let wrong_responder = p2.auth.require_responder_id_match
             && inner.iter().any(|p| match (&p.body, p.payload_type) {
-                (Body::IdV2(id), pt::V2_IDR) => {
+                (Body::IdV2(id), pt::V2_IDR)
+                    if !p2.auth.responder_id_any_types.contains(&id.id_type) =>
+                {
                     let mine = build::id_value(&p2.auth.responder_id.value, Some(sa.local));
                     let same = if p2.auth.responder_id_ignore_case {
                         id.data.eq_ignore_ascii_case(&mine)
@@ -1351,6 +1412,42 @@ impl Responder {
         let tpl = &p2.informational_response;
         let mut payloads =
             build::v2_payloads(&tpl.payloads, tpl.payload_header_byte, &ElemCtx::default());
+        let nat_probe = inner.iter().any(|p| {
+            matches!(&p.body, Body::Notify(n) if matches!(
+                n.notify_type,
+                N_NAT_DETECTION_SOURCE_IP | N_NAT_DETECTION_DESTINATION_IP
+            ))
+        });
+        if p2.informational_nat_detection && nat_probe {
+            let ctx = ElemCtx {
+                peer: Some(req.peer),
+                local: Some(req.local),
+                i_spi: sa.key.i_spi,
+                r_spi: sa.key.r_spi,
+                ..ElemCtx::default()
+            };
+            for (notify_type, data) in [
+                (N_NAT_DETECTION_SOURCE_IP, NotifyData::NatDetectionSource),
+                (
+                    N_NAT_DETECTION_DESTINATION_IP,
+                    NotifyData::NatDetectionDestination,
+                ),
+            ] {
+                if let Some(data) = build::notify_data(&data, &ctx) {
+                    payloads.push(Payload::new(
+                        pt::V2_N,
+                        tpl.payload_header_byte,
+                        Body::Notify(Notify {
+                            doi: None,
+                            protocol_id: 0,
+                            notify_type,
+                            spi: Vec::new(),
+                            data,
+                        }),
+                    ));
+                }
+            }
+        }
         for echoed in &p2.informational_echo {
             let last = inner.iter().rev().find_map(|p| match &p.body {
                 Body::Notify(n) if n.notify_type == *echoed => Some(n),
@@ -1389,7 +1486,8 @@ impl Responder {
             sa.set_last_responses(wires);
         }
         sa.v2 = Some(st);
-        if delete_ike || close_notified {
+        let may_close = sa.stage == Stage::V2Established || !p2.half_open_survives_delete;
+        if (delete_ike || close_notified) && may_close {
             out.outcome = "informational:delete".into();
             self.close(sa, CloseReason::Deleted);
             return false;

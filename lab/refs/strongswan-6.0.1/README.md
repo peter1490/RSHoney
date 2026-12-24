@@ -50,7 +50,7 @@ by the lab gateway, so every client is a container on this network.
 ## Capturing
 
 ```sh
-lab/refs/strongswan-6.0.1/capture/run.sh [OUT_DIR] [GROUP...]   # conversations, about 25 minutes
+lab/refs/strongswan-6.0.1/capture/run.sh [OUT_DIR] [GROUP...]   # conversations, about half an hour
 lab/refs/strongswan-6.0.1/capture/ikescan.sh [OUT_DIR]          # ike-scan and psk-crack
 ```
 

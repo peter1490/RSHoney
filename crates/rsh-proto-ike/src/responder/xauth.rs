@@ -44,7 +44,7 @@ pub(crate) const EXCH_TRANSACTION: u8 = 6;
 const V1: IkeVersion = IkeVersion::V1;
 
 // Configuration message types (mode-config draft §3.2).
-const CFG_REQUEST: u8 = 1;
+pub(crate) const CFG_REQUEST: u8 = 1;
 const CFG_REPLY: u8 = 2;
 const CFG_ACK: u8 = 4;
 
@@ -75,7 +75,7 @@ fn attr_bytes(a: &Attribute) -> Vec<u8> {
 /// An IKEv1 attribute payload in the shape of the IKEv2 configuration payload of
 /// [`ConfigRequestEvent`]: `reserved` holds the reserved byte and the two identifier bytes,
 /// `reserved_bit` the attribute's short-form flag.
-fn cp_of(a: &AttrV1) -> CpPayload {
+pub(crate) fn cp_of(a: &AttrV1) -> CpPayload {
     let id = a.identifier.to_be_bytes();
     CpPayload {
         cfg_type: a.cfg_type,
@@ -121,7 +121,7 @@ impl Responder {
 
     /// The attribute payload of a persona message; `echo` is the identifier of the message
     /// answered.
-    fn cfg_attr(&self, m: &V1CfgMessage, echo: u16) -> AttrV1 {
+    pub(crate) fn cfg_attr(&self, m: &V1CfgMessage, echo: u16) -> AttrV1 {
         self.cfg_attr_of(m, m.attributes.iter(), echo, None)
     }
 
@@ -255,30 +255,27 @@ impl Responder {
     }
 
     /// `HDR*, HASH(1), ATTR` in transaction exchange `msg_id`, CBC from `iv`.
-    fn v1_cfg_message(
+    pub(crate) fn v1_cfg_message(
         &self,
         sa: &Sa,
         st: &V1State,
-        x: &V1Xauth,
+        header: TransactionHeader,
         msg_id: u32,
         iv: &[u8],
         attr: AttrV1,
     ) -> Option<(Vec<u8>, Vec<u8>)> {
         let keys = st.keys.as_ref()?;
-        let ap = Payload::new(pt::V1_ATTR, x.payload_header_byte, Body::AttrV1(attr));
+        let byte = header.payload_header_byte;
+        let ap = Payload::new(pt::V1_ATTR, byte, Body::AttrV1(attr));
         let (_, a_bytes) = build::encode_chain(vec![ap.clone()])?;
         let hash = ikev1::informational_hash(st.suite.hash, &keys.skeyid_a, msg_id, &a_bytes);
-        let hp = Payload::new(
-            pt::V1_HASH,
-            x.payload_header_byte,
-            Body::Hash { data: hash },
-        );
+        let hp = Payload::new(pt::V1_HASH, byte, Body::Hash { data: hash });
         self.v1_encrypt(
             sa,
             st,
-            x.version,
+            header.version,
             EXCH_TRANSACTION,
-            x.flags,
+            header.flags,
             msg_id,
             vec![hp, ap],
             iv,
@@ -394,7 +391,7 @@ impl Responder {
             st.suite.encr.block_len(),
         );
         let attr = self.cfg_attr(&x.request, 0);
-        let Some((bytes, last)) = self.v1_cfg_message(sa, &st, x, msg_id, &iv, attr) else {
+        let Some((bytes, last)) = self.v1_cfg_message(sa, &st, x.into(), msg_id, &iv, attr) else {
             sa.v1 = Some(st);
             out.outcome = "xauth:request_unavailable".into();
             return false;
@@ -407,6 +404,7 @@ impl Responder {
             iv: last,
             accepted: false,
             address: None,
+            probes: Vec::new(),
         });
         let dest = dest_of(now, sa);
         let sent = self.v1_xauth_send(&dest, out, sa, &mut st, messages, answers, true);
@@ -447,7 +445,7 @@ impl Responder {
         );
         let m = if accepted { &x.on_accept } else { &x.on_reject };
         let attr = self.cfg_attr(m, 0);
-        let Some((bytes, last)) = self.v1_cfg_message(sa, &st, x, msg_id, &iv, attr) else {
+        let Some((bytes, last)) = self.v1_cfg_message(sa, &st, x.into(), msg_id, &iv, attr) else {
             sa.v1 = Some(st);
             out.outcome = "xauth:status_unavailable".into();
             return false;
@@ -476,20 +474,35 @@ impl Responder {
         true
     }
 
+    /// The user is in: the SA stays for probes and deletion, like one whose phase 1 was the
+    /// whole sign-in, and no longer counts as half-open. Without
+    /// `established_lifetime_ms` it keeps the life of a half-open exchange.
+    fn v1_signed_in(&mut self, now: Duration, sa: &mut Sa) {
+        let lifetime = self
+            .persona
+            .ikev1
+            .as_ref()
+            .and_then(|p| p.established_lifetime_ms);
+        if let Some(ms) = lifetime {
+            sa.expires = now.saturating_add(Duration::from_millis(ms));
+            self.sas.established(sa);
+        }
+    }
+
     /// Ends the flow with the persona's `finally` reaction. Returns whether the exchange
     /// stays.
     fn v1_xauth_end(&mut self, req: &Req<'_>, out: &mut Out, sa: &mut Sa) -> bool {
         let persona = Arc::clone(&self.persona);
         if let Some(x) = persona.ikev1.as_ref().and_then(|p| p.xauth.as_ref()) {
-            let dest = Dest::from_req(req);
-            self.v1_keyed_reaction(&dest, sa, &x.finally, "xauth_finally", out, &req.msg.header);
+            // An exchange of its own: it is not what a repeated request gets again.
+            self.v1_apart_reaction(req, out, sa, &x.finally, "xauth_finally");
             if x.keep_after_finally
                 && let Some(xs) = sa.v1.as_mut().and_then(|st| st.xauth.as_mut())
                 && xs.accepted
             {
                 xs.phase = XauthPhase::Done;
                 self.disarm_retransmit(sa);
-                self.sas.established(sa);
+                self.v1_signed_in(req.now, sa);
                 return true;
             }
         }
@@ -713,11 +726,20 @@ impl Responder {
                 self.disarm_retransmit(sa);
                 sa.set_last_responses(Vec::new());
                 let accepted = st.xauth.as_ref().is_some_and(|xs| xs.accepted);
+                let probes = st
+                    .xauth
+                    .as_mut()
+                    .map(|xs| std::mem::take(&mut xs.probes))
+                    .unwrap_or_default();
                 if accepted && x.mode_config_reply.is_some() {
                     if let Some(xs) = st.xauth.as_mut() {
                         xs.phase = XauthPhase::AwaitModeConfig;
                     }
                     sa.v1 = Some(st);
+                    self.v1_signed_in(req.now, sa);
+                    for probe in &probes {
+                        self.v1_dpd_ack(req, out, sa, probe);
+                    }
                     out.outcome = "xauth_status_acknowledged".into();
                     true
                 } else {
@@ -754,7 +776,8 @@ impl Responder {
                     .as_ref()
                     .map(|xs| xs.iv.clone())
                     .unwrap_or_default();
-                let Some((bytes, last)) = self.v1_cfg_message(sa, &st, x, msg_id, &chain_iv, a)
+                let Some((bytes, last)) =
+                    self.v1_cfg_message(sa, &st, x.into(), msg_id, &chain_iv, a)
                 else {
                     sa.v1 = Some(st);
                     return self.v1_xauth_end(req, out, sa);
@@ -784,6 +807,24 @@ impl Responder {
                 sa.v1 = Some(st);
                 true
             }
+        }
+    }
+}
+
+/// The header fields of a transaction exchange.
+#[derive(Clone, Copy)]
+pub(crate) struct TransactionHeader {
+    pub version: u8,
+    pub flags: u8,
+    pub payload_header_byte: u8,
+}
+
+impl From<&V1Xauth> for TransactionHeader {
+    fn from(x: &V1Xauth) -> Self {
+        Self {
+            version: x.version,
+            flags: x.flags,
+            payload_header_byte: x.payload_header_byte,
         }
     }
 }

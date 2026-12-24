@@ -69,6 +69,10 @@ pub struct IkePersona {
     /// stored response goes to that port. Absent: `false`, another port is another exchange.
     #[serde(default)]
     pub duplicate_first_any_port: bool,
+    /// An IKE message longer than this (the receive buffer of the product) gets no answer.
+    /// Absent: no bound beyond [`crate::codec::CodecLimits::max_message_len`].
+    #[serde(default)]
+    pub max_message_bytes: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -739,6 +743,50 @@ pub struct V1Persona {
     /// none, is `no_proposal_chosen` and not `wrong_protocol`. Absent: `false`.
     #[serde(default)]
     pub reserved_protocol_is_no_proposal: bool,
+    /// A first message with a proposal whose transform count is not the number of its
+    /// transforms is malformed. Absent: `false`, the count is only reported.
+    #[serde(default)]
+    pub reject_transform_count_mismatch: bool,
+    /// A main-mode message of a known exchange whose message identifier is not zero gets no
+    /// answer and changes nothing. Absent: `false`, the identifier is not looked at.
+    #[serde(default)]
+    pub ignore_phase_1_message_id: bool,
+    /// A DELETE sent in the clear does nothing, also before keys exist. Absent: `false`,
+    /// before keys it is taken as it comes.
+    #[serde(default)]
+    pub ignore_clear_delete: bool,
+    /// What the peer of an SA kept after phase 1 (see `established_lifetime_ms`) gets for
+    /// requests other than informational ones. Absent: nothing.
+    #[serde(default)]
+    pub established: Option<V1Established>,
+}
+
+/// Requests in an ISAKMP SA that phase 1 (and XAUTH, where it runs) has completed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V1Established {
+    /// Answer to a quick mode request in an SA that had no XAUTH (no tunnel is ever built).
+    pub quick_mode: Reaction,
+    /// Answer to a quick mode or transaction message that does not decrypt to a payload chain
+    /// with a right `HASH(1)`, with or without XAUTH before.
+    pub unreadable: Reaction,
+    /// Answer to a configuration request in an SA that had no XAUTH. Absent: none.
+    #[serde(default)]
+    pub mode_config: Option<V1ModeConfig>,
+}
+
+/// The transaction exchange a configuration request is answered with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V1ModeConfig {
+    /// Header version byte.
+    pub version: u8,
+    /// Header flags (the encryption flag is always added).
+    pub flags: u8,
+    /// Byte after next-payload in the hash and attribute payloads.
+    pub payload_header_byte: u8,
+    /// The reply.
+    pub reply: V1CfgMessage,
 }
 
 /// What a product looks at in the payloads of a message beyond the ones it needs. The checks
@@ -749,6 +797,10 @@ pub struct PayloadRules {
     /// A message holding one of these gets no answer.
     #[serde(default)]
     pub ignored: Vec<u8>,
+    /// A message holding an error notification (a type below 16384) gets no answer; status
+    /// notifications are looked at like any other payload.
+    #[serde(default)]
+    pub ignored_errors: bool,
     /// A message holding one of these gets the reaction for an unexpected payload.
     #[serde(default)]
     pub refused: Vec<u8>,
@@ -1230,6 +1282,24 @@ pub struct V2Persona {
     /// Notifications of an `INFORMATIONAL` request that end the IKE SA after the answer.
     #[serde(default)]
     pub informational_close: Vec<u16>,
+    /// Neither a delete of the IKE SA nor an `informational_close` notification ends an SA
+    /// that has not completed `IKE_AUTH`. Absent: `false`, it does.
+    #[serde(default)]
+    pub half_open_survives_delete: bool,
+    /// An `INFORMATIONAL` request holding a NAT detection notification is answered with the
+    /// responder's own source and destination hashes, before the echoed notifications.
+    /// Absent: `false`.
+    #[serde(default)]
+    pub informational_nat_detection: bool,
+    /// `refuse_empty_encrypted` does not apply with an AEAD cipher: no answer, the SA stays.
+    #[serde(default)]
+    pub ignore_empty_aead: bool,
+    /// Nor to an empty encrypted payload that follows another payload in the message.
+    #[serde(default)]
+    pub ignore_empty_after_payload: bool,
+    /// An `IKE_AUTH` request with more payloads of a type than this is invalid syntax.
+    #[serde(default)]
+    pub auth_limits: Vec<PayloadLimit>,
 }
 
 /// Checks on the IKE proposals of `IKE_SA_INIT`, before one is chosen.
@@ -1245,6 +1315,13 @@ pub struct ProposalRules {
     /// SPI sizes allowed in a proposal for the IKE SA (else invalid syntax). Empty: any.
     #[serde(default)]
     pub spi_sizes: Vec<u8>,
+    /// A proposal numbered lower than the one before it is invalid syntax.
+    #[serde(default)]
+    pub refuse_decreasing_numbers: bool,
+    /// A PRF, integrity or group transform with a key length attribute matches nothing.
+    /// Absent: `false`, the attribute is not looked at.
+    #[serde(default)]
+    pub key_length_only_on_encryption: bool,
 }
 
 /// The length the data of one notification type must have.
@@ -1435,6 +1512,10 @@ pub struct V2AuthPersona {
     /// initiator's spelling is the one sent back. Absent: `false`.
     #[serde(default)]
     pub responder_id_ignore_case: bool,
+    /// An `IDr` of one of these types asks for no particular responder, so
+    /// `require_responder_id_match` accepts it.
+    #[serde(default)]
+    pub responder_id_any_types: Vec<u8>,
     /// After `on_accept` the IKE SA stays this long, answering `INFORMATIONAL` requests (a
     /// delete removes it). It then no longer counts as half-open. Absent: discarded at once.
     #[serde(default)]
@@ -1704,6 +1785,15 @@ pub struct V2Reactions {
     /// A message of a known IKE SA that is not encrypted. Absent: `invalid_syntax`.
     #[serde(default)]
     pub unprotected_in_sa: Option<Reaction>,
+    /// An `IKE_SA_INIT` request inside an established IKE SA. Absent:
+    /// `unsupported_exchange`.
+    #[serde(default)]
+    pub sa_init_in_sa: Option<Reaction>,
+    /// A `CREATE_CHILD_SA` request with a `REKEY_SA` notification in an established IKE SA:
+    /// no child SA exists. The notification sent takes the protocol and SPI of that
+    /// `REKEY_SA`. Absent: as `established_child_sa`.
+    #[serde(default)]
+    pub rekey_unknown_child: Option<Reaction>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1845,6 +1935,8 @@ impl IkePersona {
             ("established_child_sa", &v2.established_child_sa, Ctx::V2),
             ("missing_identity", &v2.missing_identity, Ctx::V2),
             ("unprotected_in_sa", &v2.unprotected_in_sa, Ctx::V2),
+            ("sa_init_in_sa", &v2.sa_init_in_sa, Ctx::V2),
+            ("rekey_unknown_child", &v2.rekey_unknown_child, Ctx::V2),
         ] {
             if let Some(re) = re {
                 check_reaction(&format!("reactions.v2.{name}"), re, ctx)?;
@@ -1953,6 +2045,27 @@ fn check_reaction(path: &str, r: &Reaction, ctx: Ctx) -> Result<(), PersonaError
     };
     if !ok {
         return Err(err(path, "notify data not available in this context"));
+    }
+    Ok(())
+}
+
+/// Bounds on the attributes of a configuration message.
+fn check_cfg_attributes(path: &str, m: &V1CfgMessage) -> Result<(), PersonaError> {
+    if m.attributes.len() > 64 {
+        return Err(err(path, "at most 64 attributes"));
+    }
+    for a in &m.attributes {
+        if a.attr_type > 0x7fff {
+            return Err(err(path, "attribute types are 15 bits"));
+        }
+        let len = match &a.value {
+            CfgValue::Short(_) | CfgValue::PoolAddress => 0,
+            CfgValue::Hex(b) => b.len(),
+            CfgValue::Text(t) => t.len(),
+        };
+        if len > 1024 {
+            return Err(err(path, "attribute values of at most 1024 bytes"));
+        }
     }
     Ok(())
 }
@@ -2160,28 +2273,7 @@ impl V1Persona {
                         "nothing to echo in a message the responder initiates",
                     ));
                 }
-                if m.attributes.len() > 64 {
-                    return Err(err(&format!("ikev1.xauth.{name}"), "at most 64 attributes"));
-                }
-                for a in &m.attributes {
-                    if a.attr_type > 0x7fff {
-                        return Err(err(
-                            &format!("ikev1.xauth.{name}"),
-                            "attribute types are 15 bits",
-                        ));
-                    }
-                    let len = match &a.value {
-                        CfgValue::Short(_) | CfgValue::PoolAddress => 0,
-                        CfgValue::Hex(b) => b.len(),
-                        CfgValue::Text(t) => t.len(),
-                    };
-                    if len > 1024 {
-                        return Err(err(
-                            &format!("ikev1.xauth.{name}"),
-                            "attribute values of at most 1024 bytes",
-                        ));
-                    }
-                }
+                check_cfg_attributes(&format!("ikev1.xauth.{name}"), m)?;
             }
             check_reaction("ikev1.xauth.finally", &x.finally, Ctx::V1Keyed)?;
             if let Some(r) = &x.early_quick_mode {
@@ -2189,6 +2281,13 @@ impl V1Persona {
             }
             if let Some(r) = &x.after_rejection {
                 check_reaction("ikev1.xauth.after_rejection", r, Ctx::V1Keyed)?;
+            }
+        }
+        if let Some(e) = &self.established {
+            check_reaction("ikev1.established.quick_mode", &e.quick_mode, Ctx::V1Keyed)?;
+            check_reaction("ikev1.established.unreadable", &e.unreadable, Ctx::V1Keyed)?;
+            if let Some(m) = &e.mode_config {
+                check_cfg_attributes("ikev1.established.mode_config.reply", &m.reply)?;
             }
         }
         check_padding("ikev1.padding", &self.padding)

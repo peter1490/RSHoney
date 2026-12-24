@@ -388,6 +388,12 @@ fn match_proposal(
         }
     }
     let client_first = persona.selection == SelectionOrder::InitiatorOrder;
+    // Only an encryption transform is described by a key length.
+    let strict = persona
+        .proposal_rules
+        .as_ref()
+        .is_some_and(|r| r.key_length_only_on_encryption);
+    let unkeyed = |t: &TransformV2| !strict || t.key_length().is_none();
     let encr = pick(
         p,
         1,
@@ -406,6 +412,7 @@ fn match_proposal(
         2,
         |t| {
             let rank = policy.prf.iter().position(|x| *x == t.transform_id)?;
+            unkeyed(t).then_some(())?;
             Some((HashAlg::from_ikev2_prf(t.transform_id)?, rank))
         },
         client_first,
@@ -418,6 +425,7 @@ fn match_proposal(
             3,
             |t| {
                 let rank = policy.integ.iter().position(|x| *x == t.transform_id)?;
+                unkeyed(t).then_some(())?;
                 Some((Integ::from_id(t.transform_id)?, rank))
             },
             client_first,
@@ -425,6 +433,7 @@ fn match_proposal(
     };
     let dh_accepts = |t: &TransformV2| {
         let rank = policy.dh.iter().position(|x| *x == t.transform_id)?;
+        unkeyed(t).then_some(())?;
         Some((DhGroup::from_id(t.transform_id)?, rank))
     };
     let ke_pick = ke_group

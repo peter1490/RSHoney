@@ -46,6 +46,8 @@ max_amplification: 6.0
 duplicate_request: resend_last_response
 duplicate_first_any_port: true
 ignore_header_length: true
+# charon's receive buffer (charon.max_packet).
+max_message_bytes: 10000
 block_half_open_per_source: 5
 
 ikev1:
@@ -159,8 +161,8 @@ ikev1:
   # With the method the client wrote in the chosen transform: DSS, unknown values and 0 end
   # main mode at its third message.
   key_exchange_auth_methods: [1, 3, 9, 10, 11, 64221, 64222, 65001, 65002, 65005, 65006]
-  # Payloads beyond the ones a message needs. Payload types: 1 SA, 4 KE, 5 ID, 6 CERT, 8 HASH,
-  # 9 SIG, 10 NONCE, 11 N, 12 D, 13 VID, 14 ATTR, 21 NAT-OA.
+  # Payloads beyond the ones a message needs. Payload types: 1 SA, 4 KE, 5 ID, 6 CERT,
+  # 7 CERTREQ, 8 HASH, 9 SIG, 10 NONCE, 11 N, 12 D, 13 VID, 14 ATTR, 20 NAT-D, 21 NAT-OA.
   first_message_rules:
     refused: [5, 6, 8, 9, 12, 14]
     limits:
@@ -174,14 +176,64 @@ ikev1:
       - { payload_type: 4, max: 1 }
       - { payload_type: 10, max: 1 }
       - { payload_type: 21, max: 0 }
+      - { payload_type: 7, max: 20 }
+      - { payload_type: 11, max: 20 }
+      - { payload_type: 13, max: 20 }
+      - { payload_type: 20, max: 10 }
   aggressive_rules:
-    ignored: [11]
+    ignored_errors: true
     limits:
       - { payload_type: 1, max: 1 }
       - { payload_type: 4, max: 1 }
       - { payload_type: 5, max: 1 }
       - { payload_type: 10, max: 1 }
       - { payload_type: 21, max: 0 }
+      - { payload_type: 7, max: 20 }
+      - { payload_type: 11, max: 20 }
+      - { payload_type: 13, max: 20 }
+      - { payload_type: 20, max: 10 }
+  reject_transform_count_mismatch: true
+  ignore_phase_1_message_id: true
+  ignore_clear_delete: true
+  # After phase 1 (aggressive mode, where no XAUTH runs). A quick mode is refused with
+  # N(NO_PROPOSAL_CHOSEN), as the reference does when no ESP transform of the offer suits it;
+  # a configuration request gets an empty reply; a message the keys did not make gets
+  # N(PAYLOAD_MALFORMED).
+  established:
+    quick_mode: !notify_v1
+      version: 0x10
+      exchange_type: 5
+      flags: 0
+      message_id: random
+      responder_spi: echo
+      payload_header_byte: 0
+      doi: 1
+      protocol_id: 3
+      spi: !fixed "00000000"
+      notify_type: 14
+      data: empty
+      encrypted: true
+    unreadable: !notify_v1
+      version: 0x10
+      exchange_type: 5
+      flags: 0
+      message_id: random
+      responder_spi: echo
+      payload_header_byte: 0
+      doi: 1
+      protocol_id: 1
+      spi: !fixed ""
+      notify_type: 16
+      data: empty
+      encrypted: true
+    mode_config:
+      version: 0x10
+      flags: 0
+      payload_header_byte: 0
+      reply:
+        cfg_type: 2
+        identifier: echo
+        attributes: []
   ignore_zero_initiator_cookie: true
   reserved_protocol_is_no_proposal: true
   # IKEv1 answers a repeated first message from the same port only.
@@ -335,6 +387,8 @@ ikev2:
     refuse_number_zero: true
     refuse_repeated_numbers: true
     spi_sizes: [0, 8]
+    refuse_decreasing_numbers: true
+    key_length_only_on_encryption: true
   notify_data_rules:
     - { notify_type: 16388, length: 20 }
     - { notify_type: 16389, length: 20 }
@@ -342,6 +396,16 @@ ikev2:
   require_request_flags: true
   close_on_invalid_request: true
   refuse_empty_encrypted: true
+  ignore_empty_aead: true
+  ignore_empty_after_payload: true
+  half_open_survives_delete: true
+  informational_nat_detection: true
+  auth_limits:
+    - { payload_type: 35, max: 1 }
+    - { payload_type: 36, max: 1 }
+    - { payload_type: 39, max: 1 }
+    - { payload_type: 41, max: 20 }
+    - { payload_type: 43, max: 20 }
   create_child_sa_required: [33, 40]
   informational_echo: [16401]
   informational_close: [24]
@@ -417,6 +481,8 @@ ikev2:
         - payload: !notify { protocol_id: 0, notify_type: 38, spi: "", data: empty }
           when: !all [child_sa_requested, !none_of [!config_request [1, 8], !auth_notify 16405]]
     require_responder_id_match: true
+    # IDr of type 0 asks for no particular responder.
+    responder_id_any_types: [0]
     responder_id_ignore_case: true
     established_lifetime_ms: 600000
     # The certificate connection. The responder holds no private key, so no certificate is
@@ -710,6 +776,32 @@ reactions:
       encrypted: true
     missing_identity: silence
     unprotected_in_sa: silence
+    # IKE_SA_INIT inside an established IKE SA: N(INVALID_SYNTAX) in clear, the SA stays.
+    sa_init_in_sa: !notify_v2
+      version: 0x20
+      flags: 0x20
+      responder_spi: echo
+      message_id: echo
+      exchange_type: echo
+      payload_header_byte: 0
+      protocol_id: 0
+      spi: ""
+      notify_type: 7
+      data: empty
+      encrypted: false
+    # A rekey of a child SA that does not exist: N(CHILD_SA_NOT_FOUND) with its protocol and SPI.
+    rekey_unknown_child: !notify_v2
+      version: 0x20
+      flags: 0x20
+      responder_spi: echo
+      message_id: echo
+      exchange_type: echo
+      payload_header_byte: 0
+      protocol_id: 0
+      spi: ""
+      notify_type: 44
+      data: empty
+      encrypted: true
     # A child SA asked of an authenticated IKE SA: refused (the reference tried and failed).
     established_child_sa: !notify_v2
       version: 0x20

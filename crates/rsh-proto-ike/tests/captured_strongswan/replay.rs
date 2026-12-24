@@ -7,7 +7,7 @@ use std::time::Duration;
 use rsh_base::AuthDecision;
 use rsh_proto_ike::persona::CookieDemand;
 use rsh_proto_ike::responder::StateSizes;
-use rsh_proto_ike::{Action, IkePersona};
+use rsh_proto_ike::{Action, IkeEvent, IkePersona};
 
 use crate::support::{Harness, TestAuth, config, fixture_text};
 use crate::transcript::{Head, Scenario, Step, head, payloads, shape};
@@ -64,6 +64,8 @@ pub struct Engine {
     started: Duration,
     pub out: std::collections::VecDeque<Out>,
     pub lenient: bool,
+    /// Events a driver has taken from the responder's observer, for later assertions.
+    pub events: Vec<IkeEvent>,
 }
 
 impl Engine {
@@ -88,6 +90,7 @@ impl Engine {
             started,
             out: std::collections::VecDeque::new(),
             lenient: false,
+            events: Vec::new(),
         }
     }
 

@@ -15,14 +15,14 @@ observed, and lists the values that are assumed.
 | Client image | `rsh-proto-ike-capture:1` (`client/Dockerfile`), `sha256:8c7299001612707590583079017caf8f362027b74f990a00ad84976cf199a9ed`: `ike-scan 1.9.5-2` (it prints 1.9.6), `python3 3.13.5-1`, `python3-cryptography 43.0.0-3+deb13u1` |
 | Configuration | `swanctl.conf` of the reference; no proposal, lifetime, timeout or threshold set. `i_dont_care_about_security_and_use_aggressive_mode_psk = yes` (not on the `noaggr` instance), `dos_protection = no` on the `survey` instance, `dpd_delay = 5s` on the `dpd` instance |
 | Network | `10.231.24.0/24`, an internal Docker network; the client is `10.231.24.50` (ike-scan: `.61` and up). `CAP_NET_ADMIN` in the server's own network namespace |
-| Captured | 2026-12-23, 20:56 to 21:55 UTC; the groups `v1-edges`, `v1-followup`, `v1-xauth-followup`, `v2-cookie-hold`, `v2-edges`, `v2-first`, `v2-followup` and `v2-stray` on 2026-12-24 from the same images. Docker on Linux x86_64 |
+| Captured | 2026-12-23, 20:56 to 21:55 UTC; the groups `v1-edges`, `v1-followup`, `v1-xauth-followup`, `v2-cookie-hold`, `v2-edges`, `v2-first`, `v2-followup`, `v2-stray`, `v1-established`, `v1-odd`, `v1-quick`, `v1-large`, `v2-more` and `v2-more-init` on 2026-12-24 from the same images. Docker on Linux x86_64 |
 
 ## Files
 
 | File | What | How it was captured |
 |---|---|---|
 | `persona.yaml` | The engine persona | Written from the observations below |
-| `transcripts/*.json` | 828 conversations: every datagram the client sent and received, with its time; decrypted payload chains where the client held the keys (`decrypted-with` when it was the other side's). One file per group, one scenario per line, with the instance's address | `lab/refs/strongswan-6.0.1/capture/run.sh OUT [GROUP...]` (`capture/capture.py`, its own IKE client) |
+| `transcripts/*.json` | 922 conversations: every datagram the client sent and received, with its time; decrypted payload chains where the client held the keys (`decrypted-with` when it was the other side's). One file per group, one scenario per line, with the instance's address | `lab/refs/strongswan-6.0.1/capture/run.sh OUT [GROUP...]` (`capture/capture.py`, its own IKE client) |
 | `ikescan/cases.tsv`, `ikescan/*.txt` | What ike-scan and psk-crack printed | `lab/refs/strongswan-6.0.1/capture/ikescan.sh OUT` |
 
 Every group was captured once; `probes` and the groups of 2026-12-24 were taken after the others
@@ -50,9 +50,13 @@ exchange values, nonces, NAT detection hashes, cookie, message identifiers of IK
 informationals. Conversations that go on under keys (IKE_AUTH, main mode from message 5,
 XAUTH, mode-config, aggressive-mode message 3, fragments, DPD answers) are replayed by a
 client in the test that derives the keys of this run (`tests/captured_strongswan/keyed*.rs`) and
-compares the decrypted chains. `v1-xauth-followup` is replayed on one responder, because the
-address a client is given depends on who holds one. `tests/ikescan.rs` runs ike-scan against
-the engine and compares its output with `ikescan/`.
+compares the decrypted chains; in IKEv2 informationals it checks the NAT detection hashes against
+the addresses before masking them. `v1-xauth-followup` and `v1-established` are each replayed on
+one responder, because the address a client is given depends on who holds one (`v1-established`
+with the responder's timers running across all its scenarios, minutes in all). Where a known
+difference below shows in a replayed transcript, the test names the scenario and how many of
+its datagrams differ, so it fails if the engine stops differing there or differs more.
+`tests/ikescan.rs` runs ike-scan against the engine and compares its output with `ikescan/`.
 
 Timing: a datagram of the engine must be due within 100 ms of the captured one.
 
@@ -78,11 +82,16 @@ the honeypot and are no behaviour of the reference.
 | `ikev1.nonce_len`, `identity` | `v1-main-full`, `v1-aggr: ok` | 32 bytes; ID_FQDN, protocol and port 0 |
 | `ikev1.transforms.transform_ids`, `any_transform_id`, `auth_method`, `group` | `v1-followup: mm1-transform-id-*, mm1-auth-*`, `v1-edges: group-*` | any transform identifier; methods 10, 11, 64221, 64222, 65006 accepted too; groups 17, 18, 28, 29 accepted |
 | `ikev1.sa_response.known_auth_methods`, `key_length_zero_is_absent`, `long_lifetime_truncated`, `zero_number_as`, `spi_echo` | `v1-followup: mm1-*`, `v1-edges: spi-*, proposal-number-*, transform-number-*, am1-numbers-and-spi` | a key length of 0 is none; an 8-byte lifetime comes back cut to its last 4 bytes; numbers of 0 come back as 1; only a non-zero SPI of 4 or 8 bytes comes back, in 8 |
-| `ikev1.key_exchange_auth_methods`, `main_ke_response` (certificate request) | `v1-followup: mm3-auth-*, mm5-auth-*` | N(1) with a random hash for a method that cannot go on; a certificate request for signature methods |
-| `ikev1.first_message_rules`, `key_exchange_rules`, `aggressive_rules`, `ignore_zero_initiator_cookie`, `reserved_protocol_is_no_proposal` | `v1-followup: *-stray-*, mm1-vids-*, mm1-notifies-*, mm1-proto-*`, `v1-edges: *-delete` | which extra payloads are ignored, refused with N(23), or beyond a count with N(16) |
+| `ikev1.key_exchange_auth_methods`, `main_ke_response` (certificate request) | `v1-followup: mm3-auth-*, mm5-auth-*` | N(INVALID_KEY_INFORMATION) (17) with a random hash for a method that cannot go on; a certificate request for signature methods |
+| `ikev1.first_message_rules`, `key_exchange_rules`, `aggressive_rules`, `ignore_zero_initiator_cookie`, `reserved_protocol_is_no_proposal` | `v1-followup: *-stray-*, mm1-vids-*, mm1-notifies-*, mm1-proposal-protocol-*`, `v1-edges: *-delete`, `v1-odd: mm3-*-20, mm3-*-21, mm3-natd-10, mm3-natd-11, am-*` | which extra payloads are ignored, refused with N(23), or beyond a count with N(16): 20 vendor identifiers, certificate requests or notifications and 10 NAT detection payloads are taken, one more is refused; an error notification in message 1 of aggressive mode is not answered |
 | `reactions.v1.unsupported_auth_method`, `unexpected_payload`, `bad_ciphertext_length` | `v1-followup: mm3-auth-*, mm3-stray-*, mm5-length-*` | |
 | `ikev1.xauth.address_pool`, `mode_config_for`, `repeat_mode_config`, `early_quick_mode`, `keep_after_finally` | `v1-xauth-followup` | the lowest free address of 10.30.0.0/24; one mode-config reply per requested attribute; a quick mode before XAUTH ends the SA silently; after a refused quick mode the SA still answers DPD |
 | `ikev1.psk`, `main_mode_psk`, `aggressive_psk`, `unknown_identity`, `aggressive_auth_methods` | `v1-main-full: psk-*, id-unknown-*`, `v1-aggr`, `v1-aggr-noaggr` | main mode takes the unnamed secret whatever the identity; aggressive mode only the key identifier `northwind-partners`, only with pre-shared keys; anything else N(AUTHENTICATION_FAILED) |
+| `ikev1.reject_transform_count_mismatch`, `ignore_phase_1_message_id` | `v1-odd: count-*, mm3-msgid, mm5-msgid` | a transform count that does not match: N(PAYLOAD_MALFORMED); a message 3 or 5 with a message ID: no answer |
+| `ikev1.ignore_clear_delete` | `v1-odd: clear-delete-after-mm2` | a delete in clear before the keys does not end the exchange |
+| `ikev1.established` | `v1-established: aggr-*`, `repeat-after-quick`, `v1-odd: garbage-*` | after aggressive mode a quick mode is refused (ESP offers that cannot be used: N(NO_PROPOSAL_CHOSEN), protocol 3, SPI 0), a mode-config request gets an empty reply, and a quick mode or transaction message that does not decrypt gets N(PAYLOAD_MALFORMED); an informational that does not decrypt gets nothing |
+| established SA: deletion, dead peer detection, repeats (no persona field) | `v1-established`, `v1-xauth-followup` | only a delete of this IKE SA ends it (not of an ESP SA, other cookies or no SPI); DPD is answered once signed in, probes sent while XAUTH is pending after the sign-in, none after a refused login; a repeated quick mode or DPD probe gets no answer of its own: the last response of an exchange (the mode-config reply) is sent again, and after a refused quick mode there is none |
+| `max_message_bytes` | `v2-more-init: size-*` | 10000 bytes are read, 10001 not answered |
 | `ikev1.padding` | `v1-main-full` | an IKEv1 plaintext is always padded, by a whole block when already aligned |
 | `ikev1.fragmentation` | `v1-main-full: fragmented-mm3`, `probes: vid-frag-*` | the FRAG identifier is recognised by its first 16 bytes; fragments are reassembled |
 | `ikev1.require_plain_first_message` | `v1-main: msgid-1, flags-encrypted` | no answer |
@@ -94,13 +103,18 @@ the honeypot and are no behaviour of the reference.
 | `ikev2.sa_response` | `v2-init: order-transform-types, unknown-attribute, num-2, proposal-spi` | transforms as ENCR, INTEG, PRF, DH; only the key-length attribute kept |
 | `ikev2.sa_init_response` | `v2-init: base, notify-*` | payload order and the conditions on each notification; the certificate request |
 | `ikev2.sa_response.key_length` | `v2-first: keylen-*` | the first key length only, in the short form |
-| `ikev2.sa_init_limits`, `proposal_rules`, `notify_data_rules` | `v2-first` | more than 20 vendor IDs or 15 notifications, proposal number 0, an IKE SPI of 4 or 16 bytes, a NAT hash that is not 20 bytes, an odd hash list: N(7); repeated proposal numbers: N(14) |
+| `ikev2.sa_init_limits`, `proposal_rules`, `notify_data_rules` | `v2-first`, `v2-more-init: order-*, proposals-*, keylen-*` | more than 20 vendor IDs or 20 notifications, proposal number 0, numbers that decrease, an IKE SPI of 4 or 16 bytes, a NAT hash that is not 20 bytes, an odd hash list: N(7); repeated proposal numbers, or a key length on a PRF, integrity or group transform: N(14) |
 | `ikev2.sa_init_response` (`SIGNATURE_HASH_ALGORITHMS`) | `v2-first: sighash-*` | omitted when the client's list holds none of SHA-2 or Identity |
 | `ikev2.nonce_len`, `nonce_i_len` | `v2-errors: nonce-*` | 32; 15 refused, 16 and 256 accepted, 257 refused |
 | `ikev2.reject_repeated_payloads`, `reject_other_transform_types`, `require_initial_header`, `reject_bad_inner_chain`, `reject_transform_count_mismatch` | `v2-errors: two-*, flags-*, spi-*, msgid-1, sa-*`, `v2-init: extra-*`, `v2-auth: inner-*` | |
 | `ikev2.silent_sa_init_payloads`, `invalid_sa_init_payloads` | `probes: sa-init-with-*`, `v2-init: extra-certreq`, `v2-stray` | a well-formed payload that does not belong: no answer; a broken one: N(7) |
 | `ikev2.require_request_flags`, `close_on_invalid_request`, `informational_echo`, `informational_close`, `reactions.v2.unprotected_in_sa` | `v2-followup` | |
-| `ikev2.refuse_empty_encrypted`, `fragmentation.ignore_when_established`, `fragmentation.refuse_impossible_unverified` | `v2-edges: before-*, after-*, fragmented-delete` | an empty SK: N(7) and the SA is gone; before IKE_AUTH a fragment with no data or impossible numbers likewise, without a checksum; after IKE_AUTH fragments are ignored |
+| `ikev2.refuse_empty_encrypted`, `fragmentation.ignore_when_established`, `fragmentation.refuse_impossible_unverified` | `v2-edges: before-*, after-*, fragmented-delete`, `v2-more: empty-*-cbc` | with AES-CBC, an empty SK alone: N(7) and the SA is gone; before IKE_AUTH a fragment with no data or impossible numbers likewise, without a checksum; after IKE_AUTH fragments are ignored |
+| `ikev2.ignore_empty_aead`, `ignore_empty_after_payload` | `v2-more: empty-*-gcm, clear-*-then-empty-sk` | with AES-GCM, or after a payload in clear, an empty SK is not answered and the SA stays |
+| `ikev2.half_open_survives_delete`, `auth_limits` | `v2-more: delete-before-auth, n24-before-auth, two-*, notifies-*, vids-*` | a delete or N(AUTHENTICATION_FAILED) before IKE_AUTH is answered and IKE_AUTH still follows; two AUTH, IDi or IDr payloads, or more than 20 notifications or vendor IDs in IKE_AUTH: N(7) |
+| `ikev2.informational_nat_detection` | `v2-more: update-*, natd-only*` | NAT detection notifications in an informational are answered with the responder's own, with or without MOBIKE announced |
+| `ikev2.auth.responder_id_any_types` | `v2-more: idr-type-0` | an IDr of type 0 is taken for any responder |
+| `reactions.v2.sa_init_in_sa`, `rekey_unknown_child` | `v2-more: init-in-sa, rekey-unknown-child` | N(7) in clear; N(CHILD_SA_NOT_FOUND) with the protocol and SPI of the request |
 | `ikev2.create_child_sa_required` | `v2-edges: child-*` | a CREATE_CHILD_SA without SA or nonce: N(7) and the SA is gone |
 | `ikev2.fragmentation.max_fragments` | `v2-followup: fragments-*` | 255 fragments reassembled, 256 not answered |
 | `ikev2.accept_zero_shared_secret` | `v2-errors: ke-x25519-zero` | accepted |
@@ -115,8 +129,9 @@ the honeypot and are no behaviour of the reference.
 
 - `max_amplification`, `established_lifetime_ms` (both versions), `ikev1.fragmentation.max_fragments`
   and `first_fragment_id`, `cookies.secret_rotation_s` and `accept_previous_secret`, `max_chain`:
-  limits of the engine, not measured. The reference keeps an authenticated IKE SA for hours; the
-  engine for ten minutes.
+  limits of the engine, not measured. The reference keeps an authenticated IKE SA until it
+  expires (the captures only show it still there half a minute after sign-in); the engine drops
+  it after ten minutes. An IKEv1 SA whose sign-in was accepted counts as established.
 - `cookies.demand` (30 half-open SAs in total): strongSwan's `cookie_threshold` default; the
   capture came from one address, which the per-source threshold stops first.
 - `cookies.time_prefix`: the 4-byte prefix was seen to count seconds; its offset and how long one
@@ -126,6 +141,10 @@ the honeypot and are no behaviour of the reference.
 - `ikev1.xauth.address_pool.count`: the 254 addresses of the /24 of `swanctl.conf`; the pool was
   never used up.
 - `reactions.v1.overload`, `reactions.v2.overload`, `v1_not_supported`, `v2_not_supported`.
+- DPD probes held while XAUTH is pending: at most eight of at most 64 bytes, limits of the
+  engine; one and two probes of four bytes were tried.
+- Empty encrypted payloads with ChaCha20-Poly1305 (handled as with AES-GCM) and AES-CTR (as
+  with AES-CBC): the capture client computes neither.
 
 ## Known differences from the reference
 
@@ -141,7 +160,7 @@ the honeypot and are no behaviour of the reference.
   N(AUTHENTICATION_FAILED). `cert-no-cert`, `cert-gateway` and `cert-garbage` differ for the
   same reason.
 - **Child SAs**: the lab kernel of this capture had no ESP support, so the reference answered
-  every complete child request with N(NO_PROPOSAL_CHOSEN): alone in `IKE_AUTH` (compared as
+  every complete IKEv2 child request with N(NO_PROPOSAL_CHOSEN): alone in `IKE_AUTH` (compared as
   the refusal of `psk-ok-ts-mismatch`: IDr, AUTH, N(TS_UNACCEPTABLE)) and in `CREATE_CHILD_SA`.
   The engine does not evaluate traffic selectors: for disjoint selectors the reference says
   N(TS_UNACCEPTABLE) also in `CREATE_CHILD_SA`, and after N(INTERNAL_ADDRESS_FAILURE) when an
@@ -162,8 +181,25 @@ the honeypot and are no behaviour of the reference.
 - **Dead peer detection by the responder** (`dpd`, `dpd_delay = 5s`): the engine answers DPD and
   does not start it. The stock configuration has no `dpd_delay`, so the reference does not
   either. The `dpd` transcripts are not replayed.
-- **IKEv1 quick mode** after XAUTH gets N(INVALID_ID_INFORMATION) and the SA stays, as captured
-  (`v1-main-full: xauth-no-modecfg`, `v1-xauth-followup: quick-then-dpd`). Quick modes with
-  other selectors were not probed, and no child SA can be set up.
+- **IKEv1 quick mode**: the reference negotiates it, sending message 2, when its selectors are
+  the connection's and an ESP proposal can be used (`v1-quick`, `v1-established:
+  aggr-quick-valid`); the engine refuses every quick mode. After XAUTH the engine always says
+  N(INVALID_ID_INFORMATION): that is what the reference says to the selectors of the capture
+  client (its own address and a subnet of the other connection), not to any selectors. After
+  aggressive mode the engine always says N(NO_PROPOSAL_CHOSEN), also where the reference says
+  N(INVALID_ID_INFORMATION) (`v1-established: aggr-quick-disjoint`).
+- **IKEv1 configuration messages** after XAUTH other than a request (SET, ACK, REPLY, an unknown
+  type) are answered by the reference; the engine stays silent (`v1-odd: cfg-*`).
+- **IKEv1 message 5** with the hash before the identity, or with a payload of an unknown type,
+  is accepted by the reference and refused by the engine (`v1-odd: mm5-hash-first,
+  mm5-unknown-payload`).
+- **Unprotected IKEv1 notifications** after message 2: an error notification ends the
+  reference's exchange, a status notification gets N(INVALID_PAYLOAD_TYPE) and ends it too; the
+  engine ignores both and answers message 3 (`v1-odd: clear-*-after-mm2`).
+- **IKEv1 transaction exchanges** after a plain pre-shared-key login or after aggressive mode:
+  only configuration requests are answered; other message types were not probed.
+- **MOBIKE**: the engine answers the NAT detection of an address update and goes on sending to
+  the address each request came from; it does not keep the new address for itself. A client that
+  changes its address was not captured.
 - **Bursts**: the reference reassembled 255 fragments sent back to back; the engine's default
   operator limits drop datagrams of one source beyond a burst of 40 (and decryptions beyond 64).

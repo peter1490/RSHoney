@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use rsh_base::{AuthDecision, CapturedSecret, TestEnv};
 use rsh_proto_ike::crypto::ikev1::{self, Phase1, V1Keys};
 use rsh_proto_ike::crypto::{DhGroup, EncrAlg, HashAlg, KeyPair, cipher, dh};
+use rsh_proto_ike::event::{AnomalyDetail, ProtocolAnomaly};
 use rsh_proto_ike::{Action, IkeEvent};
 
 use crate::replay::{Engine, persona_for};
@@ -20,7 +21,7 @@ const PARTNERS: &[u8] = b"partners2019";
 type Raw = (u8, u8, Vec<u8>);
 
 /// The farm accepts exactly the configured credentials, as the reference does.
-fn settle(h: &mut Harness, actions: Vec<Action>) -> Vec<Vec<u8>> {
+fn settle(h: &mut Harness, actions: Vec<Action>, seen: &mut Vec<IkeEvent>) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut events = h.events();
     let mut queue = actions;
@@ -57,6 +58,7 @@ fn settle(h: &mut Harness, actions: Vec<Action>) -> Vec<Vec<u8>> {
         }
         events.extend(h.events());
     }
+    seen.append(&mut events);
     out
 }
 
@@ -221,12 +223,20 @@ impl Peer {
     }
 }
 
+/// The secret of the connection a scenario talks to: the partners' in aggressive mode.
+fn secret_of(s: &Scenario) -> &'static [u8] {
+    if s.group == "v1-aggr" || s.steps[0].bytes.get(18) == Some(&4) {
+        PARTNERS
+    } else {
+        STAFF
+    }
+}
+
 /// Which pre-shared key the captured client used.
 fn psk_of(s: &Scenario) -> &'static [u8] {
     match s.id.as_str() {
         "psk-wrong" | "psk-wrong-retransmit" | "wrong-key" => b"not the secret",
-        _ if s.group == "v1-aggr" => PARTNERS,
-        _ => STAFF,
+        _ => secret_of(s),
     }
 }
 
@@ -262,6 +272,20 @@ fn refragment(like: &Step, r_spi: [u8; 8], data: &[u8]) -> Vec<u8> {
     d
 }
 
+/// `d` with every `captured` cookie pair after the header replaced by this run's `ours`.
+fn naming(mut d: Vec<u8>, captured: Vec<u8>, ours: Vec<u8>) -> Vec<u8> {
+    let mut at = 28;
+    while at + captured.len() <= d.len() {
+        if d[at..at + captured.len()] == captured[..] {
+            d[at..at + ours.len()].copy_from_slice(&ours);
+            at += ours.len();
+        } else {
+            at += 1;
+        }
+    }
+    d
+}
+
 struct Run<'s> {
     s: &'s Scenario,
     engine: Engine,
@@ -273,6 +297,8 @@ struct Run<'s> {
     last: Vec<u8>,
     /// Engine datagrams not yet matched with a captured one.
     got: std::collections::VecDeque<Vec<u8>>,
+    /// The reference's datagrams so far, each with the engine's answer to it.
+    seen: Vec<(Vec<u8>, Vec<u8>)>,
     problems: Vec<String>,
 }
 
@@ -286,7 +312,7 @@ impl Run<'_> {
             &format!("{}:{}", self.s.target, step.port),
             &wire,
         );
-        let out = settle(&mut self.engine.h, actions);
+        let out = settle(&mut self.engine.h, actions, &mut self.engine.events);
         self.got.extend(out.into_iter().map(|d| d[skip..].to_vec()));
     }
 
@@ -301,6 +327,11 @@ impl Run<'_> {
             unreachable!("fragments are handled together")
         } else if !encrypted && step.note != "MM5 in clear" && h.message_id == 0 {
             let list = payloads(h.next, &wire[28..]);
+            // Another message 1: another client state.
+            if h.r_spi == [0; 8] && list.iter().any(|p| p.0 == 1) {
+                self.peer = Peer::default();
+                self.ids.clear();
+            }
             self.peer.i_spi = h.i_spi;
             if list.iter().any(|p| p.0 == 1) {
                 // Message 1: the SA payload, and in aggressive mode the rest.
@@ -340,6 +371,16 @@ impl Run<'_> {
         } else {
             // What the engine cannot read whatever its keys: the captured bytes.
             with_cookie(wire, self.peer.r_spi)
+        };
+        let d = if encrypted {
+            d
+        } else {
+            // A DELETE or notification in clear names the SA by its two cookies.
+            naming(
+                d,
+                [h.i_spi, h.r_spi].concat(),
+                [h.i_spi, self.peer.r_spi].concat(),
+            )
         };
         let _ = i;
         self.last.clone_from(&d);
@@ -383,10 +424,15 @@ impl Run<'_> {
                 }
             }
         } else if list.first().is_some_and(|p| p.0 == 8) {
-            // Notifications about this SA name it by its cookies.
+            // Notifications about this SA name it by its cookies (other cookies stay).
             let cookies = [self.peer.i_spi, self.peer.r_spi].concat();
+            let captured = [h.i_spi, h.r_spi].concat();
             for p in list.iter_mut().skip(1) {
-                if matches!(p.0, 11 | 12) && p.2.len() >= 24 && p.2[5] == 16 {
+                if matches!(p.0, 11 | 12)
+                    && p.2.len() >= 24
+                    && p.2[5] == 16
+                    && p.2[8..24] == captured
+                {
                     p.2[8..24].copy_from_slice(&cookies);
                 }
             }
@@ -437,6 +483,15 @@ impl Run<'_> {
                 .push(format!("{name}: the engine sent nothing"));
             return;
         };
+        if let Some((_, mine)) = self.seen.iter().find(|(theirs, _)| theirs == want) {
+            // The reference sent a datagram again: so must the engine, its own.
+            if *mine != got {
+                self.problems
+                    .push(format!("{name}: not the datagram sent before"));
+            }
+            return;
+        }
+        self.seen.push((want.to_vec(), got.clone()));
         let (w, g) = (head(want).expect("header"), head(&got).expect("header"));
         let ours = head(&self.last[..]).expect("header");
         // Which message ID: none, the one just sent, or one the responder chose.
@@ -488,11 +543,7 @@ impl Run<'_> {
         // As the capture: what a client with the wrong secret cannot read is opened with the
         // responder's secret, the IV still the untouched phase-1 IV.
         let wrong = plain.responder_key.then(|| {
-            let right = if self.s.group == "v1-aggr" {
-                PARTNERS
-            } else {
-                STAFF
-            };
+            let right = secret_of(self.s);
             let used = std::mem::replace(&mut self.peer.psk, right.to_vec());
             self.peer.derive();
             self.peer.mid.clear();
@@ -609,11 +660,25 @@ fn group_of_len(public: usize) -> Option<DhGroup> {
 
 /// Replays one scenario; `timed` lets the engine's timers run between and after the steps.
 fn run(s: &Scenario, seed: u64, timed: bool) -> Vec<String> {
-    run_on(Engine::new(persona_for(&s.target), seed), s, seed, timed).0
+    run_on(
+        Engine::new(persona_for(&s.target), seed),
+        s,
+        seed,
+        timed,
+        0.0,
+    )
+    .0
 }
 
-/// As [`run`], on a responder that may already hold exchanges; returns it for the next one.
-fn run_on(engine: Engine, s: &Scenario, seed: u64, timed: bool) -> (Vec<String>, Engine) {
+/// As [`run`], on a responder that may already hold exchanges, whose clock is at `from_ms`;
+/// returns it for the next one.
+fn run_on(
+    engine: Engine,
+    s: &Scenario,
+    seed: u64,
+    timed: bool,
+    from_ms: f64,
+) -> (Vec<String>, Engine) {
     let mut r = Run {
         s,
         engine,
@@ -623,16 +688,32 @@ fn run_on(engine: Engine, s: &Scenario, seed: u64, timed: bool) -> (Vec<String>,
         ids: BTreeMap::new(),
         last: Vec::new(),
         got: std::collections::VecDeque::new(),
+        seen: Vec::new(),
         problems: Vec::new(),
+    };
+    // What a shared responder's timers still send to earlier scenarios' clients is not this
+    // one's.
+    let clients: Vec<[u8; 8]> = s
+        .steps
+        .iter()
+        .filter(|x| x.send)
+        .filter_map(|x| head(&x.bytes[if x.port == 4500 { 4 } else { 0 }..]))
+        .map(|h| h.i_spi)
+        .collect();
+    let mine = |d: &[u8]| {
+        let skip = if d.starts_with(&[0; 4]) { 4 } else { 0 };
+        head(&d[skip..]).is_some_and(|h| clients.contains(&h.i_spi))
     };
     let mut i = 0;
     while i < s.steps.len() {
         let step = &s.steps[i];
         if timed {
             r.engine
-                .until(step.t_ms + if step.send { 0.0 } else { 100.0 });
+                .until(from_ms + step.t_ms + if step.send { 0.0 } else { 100.0 });
             while let Some(o) = r.engine.out.pop_front() {
-                r.got.push_back(o.bytes);
+                if mine(&o.bytes) {
+                    r.got.push_back(o.bytes);
+                }
             }
         }
         if step.send && step.note.starts_with("fragment ") {
@@ -707,7 +788,7 @@ fn xauth_follow_ups() {
     let mut engine = Engine::new(persona_for(&all[0].target), 0x0901);
     let mut problems = Vec::new();
     for (i, s) in all.iter().enumerate() {
-        let (found, next) = run_on(engine, s, 0x0900 + i as u64, false);
+        let (found, next) = run_on(engine, s, 0x0900 + i as u64, false, 0.0);
         problems.extend(found);
         engine = next;
     }
@@ -734,4 +815,93 @@ fn xauth_request_is_retransmitted_as_the_reference_does() {
     let reference: Vec<f64> = s.steps.iter().filter(|x| !x.send).map(|x| x.t_ms).collect();
     assert_eq!(reference.len(), 7, "MM2, MM4, MM6, XAUTH and three repeats");
     report(run(&s, 0x0300, true));
+}
+
+/// Where the engine does not do what the reference did, as PROVENANCE.md says: the scenario and
+/// how many of its datagrams differ. Every other one must be the same.
+const V1_KNOWN_DIFFERENCES: [(&str, usize); 11] = [
+    // The reference negotiates the child SA; here no tunnel is ever built.
+    ("aggr-quick-valid", 2),
+    // It names the selectors, not the transforms: the persona has one answer.
+    ("aggr-quick-disjoint", 1),
+    // An unprotected notification before the keys ends the reference's exchange.
+    ("clear-error-after-mm2", 1),
+    ("clear-status-after-mm2", 2),
+    // Message 5 in an unusual order or with an unknown payload is accepted by the reference.
+    ("mm5-hash-first", 3),
+    ("mm5-unknown-payload", 3),
+    // A configuration message other than a request after XAUTH is answered by the reference.
+    ("cfg-set", 1),
+    ("cfg-ack", 1),
+    ("cfg-reply", 1),
+    ("cfg-type-7", 1),
+    // Quick mode for the selectors the connection has, after XAUTH: the reference negotiates.
+    ("xauth-quick-own", 2),
+];
+
+fn check_known(s: &Scenario, found: Vec<String>, problems: &mut Vec<String>, known: &mut usize) {
+    match V1_KNOWN_DIFFERENCES.iter().find(|(id, _)| *id == s.id) {
+        Some((_, n)) => {
+            *known += 1;
+            assert_eq!(
+                found.len(),
+                *n,
+                "{}: the stated difference: {found:#?}",
+                s.id
+            );
+        }
+        None => problems.extend(found),
+    }
+}
+
+/// Signed-in SAs minutes later, against one responder as the reference was one daemon (its
+/// address pool shows who still holds a lease), with the engine's timers running: the SAs of
+/// five sign-ins stay, a new message 1 is answered, dead-peer detection is answered more than
+/// half a minute on, deletions and repeats are treated as the reference treats them.
+#[test]
+fn signed_in_security_associations() {
+    let all = load("v1-established");
+    assert!(all.len() >= 15);
+    assert_eq!(all[0].id, "five-then-mm1");
+    let mut engine = Engine::new(persona_for(&all[0].target), 0x0601);
+    let (mut problems, mut known, mut from_ms) = (Vec::new(), 0, 0.0);
+    for (i, s) in all.iter().enumerate() {
+        let (found, next) = run_on(engine, s, 0x0600 + i as u64, true, from_ms);
+        engine = next;
+        from_ms += s.steps.last().map_or(0.0, |x| x.t_ms) + 1000.0;
+        check_known(s, found, &mut problems, &mut known);
+        let mut events = std::mem::take(&mut engine.events);
+        events.extend(engine.h.events());
+        let quick_reported = events.iter().any(|e| {
+            matches!(e, IkeEvent::Anomaly(a) if matches!(
+                a.detail,
+                AnomalyDetail::Protocol {
+                    anomaly: ProtocolAnomaly::UnsupportedExchange { exchange_type: 32 },
+                }
+            ))
+        });
+        // Quick mode is refused either way, and always reported.
+        let asked = s
+            .steps
+            .iter()
+            .any(|x| x.send && x.bytes.get(18) == Some(&32));
+        assert_eq!(quick_reported, asked, "{}: quick mode reported", s.id);
+    }
+    assert_eq!(known, 2);
+    report(problems);
+}
+
+/// Messages out of the ordinary, each against a fresh responder.
+#[test]
+fn odd_ikev1_messages() {
+    let mut all = load("v1-odd");
+    assert!(all.len() >= 30);
+    all.extend(load("v1-quick"));
+    let (mut problems, mut known) = (Vec::new(), 0);
+    for (i, s) in all.iter().enumerate() {
+        let found = run(s, 0x0700 + i as u64, true);
+        check_known(s, found, &mut problems, &mut known);
+    }
+    assert_eq!(known, V1_KNOWN_DIFFERENCES.len() - 2);
+    report(problems);
 }

@@ -189,6 +189,9 @@ pub(crate) struct XauthState {
     pub accepted: bool,
     /// The address this exchange holds from the pool.
     pub address: Option<std::net::Ipv4Addr>,
+    /// Dead-peer-detection probes that came before the sign-in was over, answered when it
+    /// succeeds.
+    pub probes: Vec<crate::codec::Notify>,
 }
 
 /// IKEv2 exchange material.

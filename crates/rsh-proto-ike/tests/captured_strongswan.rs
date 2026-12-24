@@ -131,6 +131,13 @@ fn ikev2_first_request_variations() {
     replay_group("v2-first", &[]);
 }
 
+/// Proposals out of order or too many, key lengths where none belong, and the largest message
+/// taken.
+#[test]
+fn ikev2_proposal_order_and_message_size() {
+    replay_group("v2-more-init", &[]);
+}
+
 #[test]
 fn ikev2_cookies_stay_demanded_for_a_while() {
     replay_group("v2-cookie-hold", &[]);
@@ -152,6 +159,12 @@ fn ikev1_delete_payloads_and_proposal_numbers() {
 fn ikev1_main_mode_offers() {
     // Camellia is not computed (see `NOT_COMPUTED`).
     replay_group("v1-main", &["enc-camellia128"]);
+}
+
+/// Far more proposals, transforms and attributes than a client sends.
+#[test]
+fn ikev1_large_offers() {
+    replay_group("v1-large", &[]);
 }
 
 #[test]
@@ -183,10 +196,14 @@ fn conversations() -> &'static [transcript::Scenario] {
             "v1-aggr",
             "v1-aggr-noaggr",
             "v1-edges",
+            "v1-established",
             "v1-flood",
             "v1-followup",
+            "v1-large",
             "v1-main",
             "v1-main-full",
+            "v1-odd",
+            "v1-quick",
             "v1-timers",
             "v1-timers-am",
             "v1-timers-mm4",
@@ -202,6 +219,8 @@ fn conversations() -> &'static [transcript::Scenario] {
             "v2-first",
             "v2-followup",
             "v2-init",
+            "v2-more",
+            "v2-more-init",
             "v2-natt",
             "v2-stray",
             "v2-timers",
