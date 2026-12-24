@@ -614,6 +614,7 @@ impl<'a> Analyzer<'a> {
                                 meta,
                                 step: rc.step,
                                 t: run.response_unix(rc.step),
+                                began: run.first_request_unix(rc.step),
                                 unit_meta,
                                 earlier: rc.earlier.get(ri).map_or(&[], Vec::as_slice),
                             })

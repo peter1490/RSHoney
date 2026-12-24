@@ -406,6 +406,9 @@ pub fn split_run(
         ex.push(e);
         return (ex, None);
     }
+    if let Some(e) = cut_by_a_timer(tx, run, policy) {
+        return (vec![e], None);
+    }
     if ex.is_empty()
         && run.events.iter().any(|e| e.dir == Dir::Rx)
         && let Some(t) = &tail
@@ -414,6 +417,51 @@ pub fn split_run(
         return (vec![e], None);
     }
     (ex, tail)
+}
+
+/// An answer the reference began this long after the client's last write before it was made
+/// by a timer, not on reading that write.
+const TIMER_ANSWER_US: u64 = 1_000_000;
+
+/// The exchange of a first request the reference answered on a timer before it had it whole:
+/// what the engine holds when the same timer fires. A head still incomplete then is delegated
+/// as unparseable (the client may have finished it afterwards); an incomplete body is delivered
+/// as it is, with the anomaly the engine reports.
+fn cut_by_a_timer(tx: &[u8], run: &ProbeRun, policy: &ConnPolicy) -> Option<ExchangeView> {
+    let answer = run.events.iter().find(|e| e.dir == Dir::Rx)?.t_us;
+    let (mut sent, mut last) = (0u64, 0u64);
+    for e in run
+        .events
+        .iter()
+        .filter(|e| e.dir == Dir::Tx && e.t_us <= answer)
+    {
+        sent = sent.max(e.off.saturating_add(e.len));
+        last = last.max(e.t_us);
+    }
+    if answer.saturating_sub(last) < TIMER_ANSWER_US {
+        return None;
+    }
+    let sent = usize::try_from(sent).ok()?;
+    let part = tx.get(..sent)?;
+    let (mut ex, tail) = split_exchanges(part, &[], policy);
+    match (ex.len(), tail) {
+        // A head the client did not finish later either is left to the caller.
+        (0, Some(t)) if sent < tx.len() => timeout_exchange(part, &t, 0, policy),
+        (1, None) => {
+            let delegated = policy
+                .timeouts
+                .body
+                .as_ref()
+                .is_some_and(|r| r.on_fire == rsh_http::OnTimeout::Delegate);
+            let mut e = ex
+                .pop()
+                .filter(|e| e.parsed && !e.body_complete && delegated)?;
+            push_unique(&mut e.view.anomalies, "incomplete-at-timeout".to_owned());
+            e.body_complete = true;
+            Some(e)
+        }
+        _ => None,
+    }
 }
 
 pub fn split_exchanges(

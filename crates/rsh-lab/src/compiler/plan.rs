@@ -1148,7 +1148,14 @@ pub fn prepare<'a>(
             let Some(e) = ex.get(k) else { continue };
             // The engine has a header timer to delegate from (such a request is unparseable);
             // nothing answers when a timer on the body fires.
-            if e.parsed && on_a_timer(r, m.step, policy) {
+            if e.parsed
+                && !e
+                    .view
+                    .anomalies
+                    .iter()
+                    .any(|a| a == "incomplete-at-timeout")
+                && on_a_timer(r, m.step, policy)
+            {
                 errs.push(err(
                     None,
                     format!(
