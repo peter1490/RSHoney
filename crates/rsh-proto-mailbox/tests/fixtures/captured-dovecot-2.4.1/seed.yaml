@@ -1,9 +1,12 @@
-# Captured 2026-12-23 from lab/refs/dovecot-2.4.1: the seeded Maildirs of persona A, as the
-# reference serves them. Generated from lab/refs/dovecot-2.4.1/seed (see PROVENANCE.md).
+# Captured 2026-12-23 from lab/refs/dovecot-2.4.1 (the Sent folder of mlopez grew on 2026-12-24):
+# the seeded Maildirs of persona A, as the reference serves them. Generated from lab/refs/dovecot-2.4.1/seed (see PROVENANCE.md).
 # Invented people, companies and content; reserved .example domains.
 delimiter: "."
 wildcard_names: true
 new_folders_unsubscribed: true
+parents_implied: true
+subscriptions_by_name: true
+bare_lf_as_crlf: true
 empty_uid_validity: 1773650000
 accounts:
   jsmith:
@@ -303,6 +306,35 @@ accounts:
               Confirmed with the haulier: Rotterdam loads on the 6th.
   mlopez:
     folders:
+      - name: Sent
+        special_use: '\Sent'
+        subscribed: false
+        uid_validity: 1773660002
+        uid_next: 3
+        messages:
+          - uid: 1
+            flags: ['\Seen']
+            internal_date: "2026-03-02T08:00:01+00:00"
+            raw: |-
+              Date: Mon, 02 Mar 2026 08:00:00 +0000
+              From: Maria Lopez <mlopez@northwind-trading.example>
+              To: John Smith <jsmith@northwind-trading.example>
+              Subject: Warehouse rota
+              MIME-Version: 1.0
+              Content-Type: text/plain; format=flowed
+
+              The rota for April is pinned up in the warehouse.
+              Tell me if a shift clashes.
+          - uid: 2
+            flags: ['\Seen']
+            internal_date: "2026-03-03T08:30:01+00:00"
+            raw: |
+              Date: Tue, 03 Mar 2026 08:30:00 +0000
+              From: scanner@northwind-trading.example
+              To: mlopez@northwind-trading.example
+              Subject: Scanned document
+
+              Your scan is ready on the shared drive.
       - name: INBOX
         uid_validity: 1773660001
         uid_next: 3
@@ -350,3 +382,4 @@ history:
     subscription_order: [INBOX]
     folders:
       INBOX: {default_modseq: 2}
+      Sent: {default_modseq: 2}

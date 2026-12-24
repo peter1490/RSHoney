@@ -23,8 +23,8 @@ RUN set -eux; \
     useradd -m -s /bin/bash -c 'John Smith' jsmith; \
     useradd -m -s /bin/bash -c 'Maria Lopez' mlopez; \
     printf '%s\n' 'jsmith:Northwind2026!' 'mlopez:Welcome123' | chpasswd
-# Maildir in the home directory instead of Debian's mbox default (see README.md, "Lab
-# deviations"): the lab seeds Maildirs.
+# Maildir in the home directory instead of Debian's mbox default (see README.md, "Assumed,
+# deviations and known gaps"): the lab seeds Maildirs.
 RUN set -eux; \
     sed -i \
       -e 's/^mail_driver = mbox$/mail_driver = maildir/' \

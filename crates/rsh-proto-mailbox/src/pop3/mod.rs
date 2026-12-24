@@ -64,6 +64,8 @@ struct Maildrop {
     msgs: Vec<MessageMeta>,
     deleted: Vec<bool>,
     uid_validity: u32,
+    /// Retrieved messages still to be marked `\Seen` at QUIT (indexes into `msgs`).
+    retrieved: Vec<bool>,
 }
 
 impl Maildrop {
@@ -1193,6 +1195,7 @@ impl Session {
                 let (count, size) = match &mut self.state {
                     State::Transaction(m) => {
                         m.deleted.iter_mut().for_each(|d| *d = false);
+                        m.retrieved.iter_mut().for_each(|r| *r = false);
                         m.totals()
                     }
                     State::Authorization { .. } => (0, 0),
@@ -1278,6 +1281,31 @@ impl Session {
                 folder: MAILDROP.into(),
                 uids: uid_ranges(&gone, 64),
             });
+        }
+        let retrieved: Vec<u32> = match &self.state {
+            State::Transaction(m) => m
+                .msgs
+                .iter()
+                .zip(m.retrieved.iter().zip(&m.deleted))
+                .filter(|(_, (r, d))| **r && !**d)
+                .map(|(m, _)| m.uid)
+                .collect(),
+            State::Authorization { .. } => Vec::new(),
+        };
+        if !retrieved.is_empty() {
+            let handler = Arc::clone(&self.handler);
+            let principal = self.principal.clone().unwrap_or_default();
+            let _ = handler
+                .mail_store()
+                .set_flags(
+                    &principal,
+                    MAILDROP,
+                    &retrieved,
+                    FlagOp::Add,
+                    &["\\Seen".to_owned()],
+                    true,
+                )
+                .await;
         }
         self.release_lock().await;
         let (count, size) = match &self.state {
@@ -1580,9 +1608,11 @@ impl Session {
                 let mut msgs = snap.messages;
                 msgs.sort_by_key(|m| m.uid);
                 let deleted = vec![false; msgs.len()];
+                let retrieved = vec![false; msgs.len()];
                 let drop = Maildrop {
                     msgs,
                     deleted,
+                    retrieved,
                     uid_validity: snap.status.uid_validity,
                 };
                 let (count, size) = drop.totals();
@@ -1931,6 +1961,7 @@ impl Session {
                 .unwrap_or(&p.errors.invalid_number);
             let v = Values {
                 arg: Some(&shown),
+                arg_keeps_cr: p.errors.noise_keeps_cr,
                 ..Values::default()
             };
             self.err(r, v).await?;
@@ -1968,6 +1999,7 @@ impl Session {
         };
         let v = Values {
             arg: Some(&shown),
+            arg_keeps_cr: p.errors.noise_keeps_cr,
             ..Values::default()
         };
         self.err(reply.as_ref().unwrap_or(&p.errors.invalid_number), v)
@@ -2152,7 +2184,16 @@ impl Session {
             self.queue(b"\r\n").await?;
         }
         self.queue(b".\r\n").await?;
-        if p.maildrop.retr_marks_seen && !meta.has_flag("\\Seen") {
+        let marks = p.maildrop.retr_marks_seen && !meta.has_flag("\\Seen");
+        if marks && p.maildrop.seen_at_quit {
+            // RETR only, and only once the session ends well.
+            if top.is_none()
+                && let State::Transaction(m) = &mut self.state
+                && let Some(r) = m.retrieved.get_mut(i)
+            {
+                *r = true;
+            }
+        } else if marks {
             let _ = store
                 .set_flags(
                     &principal,

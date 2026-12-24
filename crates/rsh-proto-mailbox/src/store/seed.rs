@@ -37,6 +37,20 @@ pub struct StoreSeed {
     /// refuse them.
     #[serde(default)]
     pub wildcard_names: bool,
+    /// CREATE makes the named mailbox only: parents which did not exist are only implied by
+    /// it (they cannot be selected, and go with their last child). By default they are
+    /// created too.
+    #[serde(default)]
+    pub parents_implied: bool,
+    /// A subscription belongs to the name: it stays when the mailbox is renamed or deleted,
+    /// and holds again when a mailbox of that name is made. By default it follows the
+    /// mailbox.
+    #[serde(default)]
+    pub subscriptions_by_name: bool,
+    /// An uploaded message is kept with CRLF line endings: a line feed alone gets its
+    /// carriage return, so that sizes and contents are those of the CRLF form.
+    #[serde(default)]
+    pub bare_lf_as_crlf: bool,
 }
 
 /// The past of one account's mailboxes.

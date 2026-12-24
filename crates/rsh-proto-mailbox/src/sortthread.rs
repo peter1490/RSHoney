@@ -83,7 +83,7 @@ impl Entry {
             field(name)
                 .and_then(|v| {
                     mime::parse_addresses(v).into_iter().find_map(|a| match a {
-                        Address::Mailbox { local, .. } => Some(local),
+                        Address::Mailbox { local, .. } => Some(local.unwrap_or_default()),
                         Address::GroupStart(n) => Some(n),
                         Address::GroupEnd => None,
                     })
@@ -99,7 +99,7 @@ impl Entry {
                             Some(mime::decode_words(&n))
                         }
                         Address::Mailbox { local, domain, .. } => {
-                            let mut full = local;
+                            let mut full = local.unwrap_or_default();
                             if let Some(d) = domain {
                                 full.push(b'@');
                                 full.extend(d);
@@ -676,6 +676,7 @@ mod tests {
     use super::*;
 
     const LIMITS: MimeLimits = MimeLimits {
+        keep_close_break: false,
         depth: 4,
         parts: 16,
     };

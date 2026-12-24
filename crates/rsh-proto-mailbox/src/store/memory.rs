@@ -16,6 +16,7 @@ use std::time::SystemTime;
 use bytes::Bytes;
 use rsh_base::BoxFuture;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use super::seed::{FolderState, MailboxState, Msg, derive_guid};
 use super::{
@@ -72,7 +73,28 @@ struct Principal {
     mailbox: MailboxState,
     last_used: u64,
     dirty: bool,
+    /// Counts the changes made to the view.
+    version: u64,
     appended: u64,
+    names: Names,
+}
+
+/// What is remembered of names which have no mailbox.
+#[derive(Default)]
+struct Names {
+    /// Subscribed names without a mailbox, with the special use they had, oldest first
+    /// (no more than the mailboxes one principal may have).
+    absent: Vec<(String, Option<String>)>,
+    /// Mailboxes deleted while they had children.
+    emptied: Vec<String>,
+}
+
+impl Principal {
+    /// Notes that the view differs from what it was.
+    fn changed(&mut self) {
+        self.dirty = true;
+        self.version = self.version.wrapping_add(1);
+    }
 }
 
 struct Inner {
@@ -80,6 +102,9 @@ struct Inner {
     tick: u64,
     /// POP3 maildrop locks: principal → holder.
     locks: HashMap<String, u64>,
+    /// Sessions waiting to hear of changes (IDLE, NOTIFY), by principal. Only principals
+    /// with such a session have an entry.
+    watchers: HashMap<String, watch::Sender<u64>>,
 }
 
 /// The in-memory store. Cheap to share behind an `Arc`.
@@ -88,6 +113,9 @@ pub struct MemoryStore {
     seed: Compiled,
     new_folders_subscribed: bool,
     wildcard_names: bool,
+    parents_implied: bool,
+    subscriptions_by_name: bool,
+    bare_lf_as_crlf: bool,
     limits: StoreLimits,
     inner: Mutex<Inner>,
     penalties: LoginPenalties,
@@ -135,6 +163,9 @@ impl MemoryStore {
         Ok(Self {
             delimiter: seed.delimiter,
             new_folders_subscribed: !seed.new_folders_unsubscribed,
+            parents_implied: seed.parents_implied,
+            subscriptions_by_name: seed.subscriptions_by_name,
+            bare_lf_as_crlf: seed.bare_lf_as_crlf,
             wildcard_names: seed.wildcard_names,
             seed: Compiled {
                 accounts,
@@ -151,6 +182,7 @@ impl MemoryStore {
                 principals: HashMap::new(),
                 tick: 0,
                 locks: HashMap::new(),
+                watchers: HashMap::new(),
             }),
             penalties: LoginPenalties::new(),
         })
@@ -200,14 +232,24 @@ impl MemoryStore {
                     mailbox,
                     last_used: tick,
                     dirty: false,
+                    version: 0,
                     appended: 0,
+                    names: Names::default(),
                 },
             );
         }
-        match g.principals.get_mut(principal) {
+        let inner = &mut *g;
+        match inner.principals.get_mut(principal) {
             Some(p) => {
                 p.last_used = tick;
-                f(p, &self.limits)
+                let before = p.version;
+                let out = f(p, &self.limits);
+                if p.version != before
+                    && let Some(w) = inner.watchers.get(principal)
+                {
+                    w.send_modify(|n| *n = n.wrapping_add(1));
+                }
+                out
             }
             // Unreachable: inserted above. Run on a throw-away view rather than panic.
             None => {
@@ -215,7 +257,9 @@ impl MemoryStore {
                     mailbox: self.seed_for(principal).clone(),
                     last_used: tick,
                     dirty: false,
+                    version: 0,
                     appended: 0,
+                    names: Names::default(),
                 };
                 f(&mut p, &self.limits)
             }
@@ -232,6 +276,63 @@ impl MemoryStore {
             && !name.starts_with(d)
             && !name.split(d).any(str::is_empty)
     }
+}
+
+/// Keeps the subscription of a name which no longer has a mailbox, within bounds.
+fn keep_name(p: &mut Principal, name: String, special: Option<String>, limits: &StoreLimits) {
+    p.names.absent.retain(|(a, _)| *a != name);
+    p.names.absent.push((name, special));
+    while p.names.absent.len() > limits.folders_per_principal {
+        let (oldest, _) = p.names.absent.remove(0);
+        p.mailbox.subscription_order.retain(|n| *n != oldest);
+    }
+}
+
+/// What happens to the subscription of a mailbox which was removed.
+fn forget(p: &mut Principal, gone: &FolderState, by_name: bool, limits: &StoreLimits) {
+    if by_name && gone.subscribed {
+        keep_name(p, gone.name.clone(), gone.special_use.clone(), limits);
+    } else {
+        p.mailbox.subscription_order.retain(|n| *n != gone.name);
+    }
+}
+
+/// Forgets emptied parents whose last child is gone.
+fn prune_emptied(p: &mut Principal, delimiter: char) {
+    let folders = &p.mailbox.folders;
+    p.names.emptied.retain(|e| {
+        let prefix = format!("{e}{delimiter}");
+        folders.iter().any(|f| f.name.starts_with(&prefix))
+    });
+}
+
+/// The form an uploaded message is kept in.
+fn kept_form(message: Bytes, crlf: bool) -> Bytes {
+    match crlf.then(|| with_crlf(&message)).flatten() {
+        Some(converted) => converted,
+        None => message,
+    }
+}
+
+/// `message` with a CR before every LF which had none; `None` when there is no such LF.
+fn with_crlf(message: &[u8]) -> Option<Bytes> {
+    let bare = |i: usize| i == 0 || message.get(i - 1) != Some(&b'\r');
+    let count = message
+        .iter()
+        .enumerate()
+        .filter(|&(i, &b)| b == b'\n' && bare(i))
+        .count();
+    if count == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(message.len().saturating_add(count));
+    for (i, &b) in message.iter().enumerate() {
+        if b == b'\n' && bare(i) {
+            out.push(b'\r');
+        }
+        out.push(b);
+    }
+    Some(Bytes::from(out))
 }
 
 fn find(mb: &MailboxState, name: &str) -> Option<usize> {
@@ -451,7 +552,7 @@ impl MemoryStore {
                     log_vanished(src, &moved, at);
                 }
             }
-            p.dirty = true;
+            p.changed();
             Ok(CopyResult {
                 uid_validity,
                 mapping,
@@ -647,7 +748,7 @@ impl MailStore for MemoryStore {
             }
             if changed {
                 f.highest_modseq = next;
-                p.dirty = true;
+                p.changed();
             }
             Ok(out)
         });
@@ -675,7 +776,7 @@ impl MailStore for MemoryStore {
             if !gone.is_empty() {
                 let at = f.bump_modseq();
                 log_vanished(f, &gone, at);
-                p.dirty = true;
+                p.changed();
             }
             Ok(gone)
         });
@@ -717,6 +818,7 @@ impl MailStore for MemoryStore {
         folder: &'a str,
         messages: Vec<AppendMessage>,
     ) -> BoxFuture<'a, StoreResult<Vec<AppendResult>>> {
+        let crlf = self.bare_lf_as_crlf;
         let r = self.with(principal, |p, limits| {
             let total = messages
                 .iter()
@@ -742,12 +844,14 @@ impl MailStore for MemoryStore {
                     f,
                     &m.flags,
                     m.internal_date,
-                    m.message,
+                    kept_form(m.message, crlf),
                     limits,
                 )?);
             }
             p.appended = p.appended.saturating_add(total);
-            p.dirty |= !done.is_empty();
+            if !done.is_empty() {
+                p.changed();
+            }
             Ok(done)
         });
         Box::pin(async move { r })
@@ -761,6 +865,7 @@ impl MailStore for MemoryStore {
         internal_date: MailDate,
         message: Bytes,
     ) -> BoxFuture<'a, StoreResult<AppendResult>> {
+        let crlf = self.bare_lf_as_crlf;
         let r = self.with(principal, |p, limits| {
             let size = message.len() as u64;
             if p.appended.saturating_add(size) > limits.append_bytes_per_principal {
@@ -773,9 +878,9 @@ impl MailStore for MemoryStore {
             if f.messages.len() >= limits.messages_per_folder {
                 return Err(StoreError::LimitReached("messages per folder".into()));
             }
-            let done = push_message(f, flags, internal_date, message, limits)?;
+            let done = push_message(f, flags, internal_date, kept_form(message, crlf), limits)?;
             p.appended = p.appended.saturating_add(size);
-            p.dirty = true;
+            p.changed();
             Ok(done)
         });
         Box::pin(async move { r })
@@ -789,6 +894,7 @@ impl MailStore for MemoryStore {
     ) -> BoxFuture<'a, StoreResult<()>> {
         let d = self.delimiter;
         let subscribed = self.new_folders_subscribed;
+        let implied = self.parents_implied;
         let name = name.strip_suffix(d).unwrap_or(name);
         let valid = self.valid_name(name);
         let r = self.with(principal, |p, limits| {
@@ -798,7 +904,7 @@ impl MailStore for MemoryStore {
             if find(&p.mailbox, name).is_some() {
                 return Err(StoreError::AlreadyExists);
             }
-            // Missing parents are created too.
+            // Missing parents are created too, unless the name only implies them.
             let mut to_create: Vec<String> = Vec::new();
             let mut prefix = String::new();
             for (i, level) in name.split(d).enumerate() {
@@ -806,9 +912,12 @@ impl MailStore for MemoryStore {
                     prefix.push(d);
                 }
                 prefix.push_str(level);
-                if find(&p.mailbox, &prefix).is_none() {
+                if !implied && find(&p.mailbox, &prefix).is_none() {
                     to_create.push(prefix.clone());
                 }
+            }
+            if implied {
+                to_create.push(name.to_owned());
             }
             if p.mailbox.folders.len().saturating_add(to_create.len())
                 > limits.folders_per_principal
@@ -818,7 +927,12 @@ impl MailStore for MemoryStore {
             for n in to_create {
                 let uv = uid_validity_for_new(&p.mailbox, now);
                 let mut folder = FolderState::empty(&n, uv);
-                folder.subscribed = subscribed;
+                let kept = p.names.absent.iter().position(|(a, _)| *a == n);
+                folder.subscribed = subscribed || kept.is_some();
+                if let Some(i) = kept {
+                    p.names.absent.remove(i);
+                }
+                p.names.emptied.retain(|e| *e != n);
                 // A new mailbox takes the list of its parent (RFC 4314 §4).
                 folder.acl = n
                     .rsplit_once(d)
@@ -827,7 +941,7 @@ impl MailStore for MemoryStore {
                     .and_then(|f| f.acl.clone());
                 p.mailbox.folders.push(folder);
             }
-            p.dirty = true;
+            p.changed();
             Ok(())
         });
         Box::pin(async move { r })
@@ -835,7 +949,8 @@ impl MailStore for MemoryStore {
 
     fn delete<'a>(&'a self, principal: &'a str, name: &'a str) -> BoxFuture<'a, StoreResult<()>> {
         let d = self.delimiter;
-        let r = self.with(principal, |p, _| {
+        let by_name = self.subscriptions_by_name;
+        let r = self.with(principal, |p, limits| {
             if name.eq_ignore_ascii_case("INBOX") {
                 return Err(StoreError::InboxRefused);
             }
@@ -854,9 +969,10 @@ impl MailStore for MemoryStore {
             {
                 return Err(StoreError::HasChildren);
             }
-            p.mailbox.folders.remove(i);
-            p.mailbox.subscription_order.retain(|n| *n != full);
-            p.dirty = true;
+            let gone = p.mailbox.folders.remove(i);
+            forget(p, &gone, by_name, limits);
+            prune_emptied(p, d);
+            p.changed();
             Ok(())
         });
         Box::pin(async move { r })
@@ -867,14 +983,20 @@ impl MailStore for MemoryStore {
         principal: &'a str,
         name: &'a str,
     ) -> BoxFuture<'a, StoreResult<()>> {
-        let r = self.with(principal, |p, _| {
+        let by_name = self.subscriptions_by_name;
+        let d = self.delimiter;
+        let r = self.with(principal, |p, limits| {
             if name.eq_ignore_ascii_case("INBOX") {
                 return Err(StoreError::InboxRefused);
             }
             let i = find(&p.mailbox, name).ok_or(StoreError::NoSuchFolder)?;
-            let full = p.mailbox.folders.remove(i).name;
-            p.mailbox.subscription_order.retain(|n| *n != full);
-            p.dirty = true;
+            let gone = p.mailbox.folders.remove(i);
+            forget(p, &gone, by_name, limits);
+            if !p.names.emptied.contains(&gone.name) {
+                p.names.emptied.push(gone.name);
+            }
+            prune_emptied(p, d);
+            p.changed();
             Ok(())
         });
         Box::pin(async move { r })
@@ -899,23 +1021,35 @@ impl MailStore for MemoryStore {
         let d = self.delimiter;
         let to = to.strip_suffix(d).unwrap_or(to);
         let valid = self.valid_name(to);
-        let r = self.with(principal, |p, _| {
+        let implied = self.parents_implied;
+        let by_name = self.subscriptions_by_name;
+        let r = self.with(principal, |p, limits| {
             if from.eq_ignore_ascii_case("INBOX") || to.eq_ignore_ascii_case("INBOX") {
                 return Err(StoreError::InboxRefused);
             }
             if !valid {
                 return Err(StoreError::InvalidName);
             }
-            let i = find(&p.mailbox, from).ok_or(StoreError::NoSuchFolder)?;
+            // A parent which is only implied is renamed by renaming what implies it.
+            let old = match find(&p.mailbox, from).and_then(|i| p.mailbox.folders.get(i)) {
+                Some(f) => f.name.clone(),
+                None => {
+                    let prefix = format!("{from}{d}");
+                    if !implied
+                        || !p
+                            .mailbox
+                            .folders
+                            .iter()
+                            .any(|f| f.name.starts_with(&prefix))
+                    {
+                        return Err(StoreError::NoSuchFolder);
+                    }
+                    from.to_owned()
+                }
+            };
             if find(&p.mailbox, to).is_some() {
                 return Err(StoreError::AlreadyExists);
             }
-            let old = p
-                .mailbox
-                .folders
-                .get(i)
-                .map(|f| f.name.clone())
-                .unwrap_or_default();
             if to.starts_with(&format!("{old}{d}")) {
                 return Err(StoreError::InvalidName);
             }
@@ -928,17 +1062,54 @@ impl MailStore for MemoryStore {
                         .map(|rest| format!("{to}{d}{rest}"))
                 }
             };
+            // No two mailboxes may end up with one name.
+            let staying: std::collections::HashSet<&str> = p
+                .mailbox
+                .folders
+                .iter()
+                .filter(|f| renamed(&f.name).is_none())
+                .map(|f| f.name.as_str())
+                .collect();
+            if p.mailbox
+                .folders
+                .iter()
+                .filter_map(|f| renamed(&f.name))
+                .any(|n| staying.contains(n.as_str()))
+            {
+                return Err(StoreError::AlreadyExists);
+            }
+            let mut left: Vec<(String, Option<String>)> = Vec::new();
             for f in &mut p.mailbox.folders {
-                if let Some(n) = renamed(&f.name) {
-                    f.name = n;
+                let Some(n) = renamed(&f.name) else { continue };
+                if by_name {
+                    if f.subscribed {
+                        left.push((f.name.clone(), f.special_use.clone()));
+                    }
+                    let kept = p.names.absent.iter().position(|(a, _)| *a == n);
+                    f.subscribed = kept.is_some();
+                    if let Some(i) = kept {
+                        p.names.absent.remove(i);
+                    }
+                }
+                f.name = n;
+            }
+            if by_name {
+                for (name, special) in left {
+                    keep_name(p, name, special, limits);
+                }
+            } else {
+                for n in &mut p.mailbox.subscription_order {
+                    if let Some(new) = renamed(n) {
+                        *n = new;
+                    }
                 }
             }
-            for n in &mut p.mailbox.subscription_order {
+            for n in &mut p.names.emptied {
                 if let Some(new) = renamed(n) {
                     *n = new;
                 }
             }
-            p.dirty = true;
+            p.changed();
             Ok(())
         });
         Box::pin(async move { r })
@@ -952,6 +1123,13 @@ impl MailStore for MemoryStore {
     ) -> BoxFuture<'a, StoreResult<()>> {
         let r = self.with(principal, |p, _| {
             let ordered = !p.mailbox.subscription_order.is_empty();
+            // The subscription of a name without a mailbox can only be given up.
+            if !subscribed && let Some(i) = p.names.absent.iter().position(|(a, _)| a == name) {
+                let (gone, _) = p.names.absent.remove(i);
+                p.mailbox.subscription_order.retain(|n| *n != gone);
+                p.changed();
+                return Ok(());
+            }
             let f = find_mut(&mut p.mailbox, name)?;
             if f.subscribed != subscribed {
                 f.subscribed = subscribed;
@@ -962,7 +1140,7 @@ impl MailStore for MemoryStore {
                         p.mailbox.subscription_order.push(full);
                     }
                 }
-                p.dirty = true;
+                p.changed();
             }
             Ok(())
         });
@@ -1022,7 +1200,7 @@ impl MailStore for MemoryStore {
             }
             p.appended = spent;
             f.acl = Some(acl);
-            p.dirty = true;
+            p.changed();
             Ok(())
         });
         Box::pin(async move { r })
@@ -1081,7 +1259,7 @@ impl MailStore for MemoryStore {
             }
             *held = next;
             p.appended = spent;
-            p.dirty = true;
+            p.changed();
             Ok(())
         });
         Box::pin(async move { r })
@@ -1098,6 +1276,30 @@ impl MailStore for MemoryStore {
                 .fold(0u64, |a, m| a.saturating_add(m.raw.len() as u64));
             Some((used, limit))
         });
+        Box::pin(async move { r })
+    }
+
+    fn changes(&self, principal: &str) -> Option<watch::Receiver<u64>> {
+        let mut g = self.lock();
+        g.watchers.retain(|_, w| w.receiver_count() > 0);
+        Some(
+            g.watchers
+                .entry(principal.to_owned())
+                .or_insert_with(|| watch::channel(0).0)
+                .subscribe(),
+        )
+    }
+
+    fn absent_subscriptions<'a>(
+        &'a self,
+        principal: &'a str,
+    ) -> BoxFuture<'a, Vec<(String, Option<String>)>> {
+        let r = self.with(principal, |p, _| p.names.absent.clone());
+        Box::pin(async move { r })
+    }
+
+    fn emptied_parents<'a>(&'a self, principal: &'a str) -> BoxFuture<'a, Vec<String>> {
+        let r = self.with(principal, |p, _| p.names.emptied.clone());
         Box::pin(async move { r })
     }
 

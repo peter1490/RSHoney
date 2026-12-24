@@ -1,16 +1,28 @@
-"""Real clients against a mailbox server: imaplib, poplib, curl and openssl s_client.
+"""Real clients against a mailbox server: imaplib, poplib, raw TLS sockets, curl and openssl.
 
 Usage: python3 -I clients.py HOST IMAP IMAPS POP3 POP3S
 
 Prints one block per step. Run once against the reference (the output is clients.txt) and by
-tests/real_clients.rs against the engine; both must print the same. What cannot be equal in two
-runs (Dovecot's command times, dates of the run) is replaced here.
+tests/real_clients.rs against the engine; both must print the same.
+
+The reference answers LOGIN differently to a client which asked for CAPABILITY before
+authenticating (an untagged CAPABILITY, then `OK Logged in`) and to one which did not (the
+list inside the tagged OK). imaplib before Python 3.13 asks when it connects and 3.13 does
+not, so the imaplib sessions ask explicitly, which every version then does, and the clients
+which do not ask are spoken over plain sockets.
+
+Three things are replaced in what is printed, and nothing else: Dovecot's command times
+(`(0.001 + 0.000 secs)`), its \\Marked and \\UnMarked mailbox attributes, which depend on file
+times and which the decoy does not send, and the b'...' which imaplib before 3.13 puts around
+a server text inside an error.
 """
 
+import base64
 import imaplib
 import poplib
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -25,7 +37,6 @@ TLS.check_hostname = False
 TLS.verify_mode = ssl.CERT_NONE
 
 TIMES = re.compile(rb"\(\d+\.\d{3} \+ \d+\.\d{3}(?: \+ \d+\.\d{3})? secs\)")
-TODAY = re.compile(rb"\b23-Dec-2026 \d\d:\d\d:\d\d")
 # Dovecot marks some mailboxes of a listing by file times; the decoy does not.
 MARKS = re.compile(rb" \\(?:Un)?Marked\b")
 
@@ -33,7 +44,6 @@ MARKS = re.compile(rb" \\(?:Un)?Marked\b")
 def clean(value):
     if isinstance(value, bytes):
         value = TIMES.sub(b"(T secs)", value)
-        value = TODAY.sub(b"23-Dec-2026 T", value)
         value = MARKS.sub(b"", value)
         return value
     if isinstance(value, str):
@@ -57,22 +67,16 @@ def step(name, call):
         show(name, ["error", re.sub(r"^b(['\"])(.*)\1$", r"\2", str(e))])
 
 
-def logged_in(reply):
-    """Python 3.13 keeps the response code in the text of a tagged OK, older releases drop it.
-    The code itself is shown by the capability step that follows."""
-    typ, data = reply
-    return [typ, [re.sub(rb"^\[CAPABILITY [^\]]*\] ", b"", d) for d in data]]
-
-
 def imap_session():
     c = imaplib.IMAP4(HOST, IMAP, timeout=TIMEOUT)
     show("imap greeting", c.welcome)
     show("imap capabilities before TLS", list(c.capabilities))
+    step("imap capability before TLS", lambda: c.capability())
     step("imap login without TLS", lambda: c.login(USER, PASSWORD))
     c.starttls(ssl_context=TLS)
     show("imap capabilities after STARTTLS", list(c.capabilities))
     step("imap wrong password", lambda: c.login(USER, "not-the-password"))
-    step("imap login", lambda: logged_in(c.login(USER, PASSWORD)))
+    step("imap login", lambda: c.login(USER, PASSWORD))
     # Asked for again: whether imaplib refreshes its own list after LOGIN depends on its version.
     step("imap capabilities after login", lambda: c.capability())
     step("list", lambda: c.list())
@@ -107,11 +111,68 @@ def imap_session():
 def imaps_session():
     c = imaplib.IMAP4_SSL(HOST, IMAPS, ssl_context=TLS, timeout=TIMEOUT)
     show("imaps greeting", c.welcome)
-    step("imaps login", lambda: logged_in(c.login(USER, PASSWORD)))
+    step("imaps capability before login", lambda: c.capability())
+    step("imaps login", lambda: c.login(USER, PASSWORD))
     step("imaps append", lambda: c.append("Drafts", "(\\Draft)", None, b"Subject: x\r\n\r\ny\r\n"))
     step("imaps select", lambda: c.select("Drafts"))
     step("imaps fetch appended", lambda: c.fetch("2", "(RFC822.SIZE FLAGS)"))
     step("imaps logout", lambda: c.logout())
+
+
+class Raw:
+    """A client which sends exactly the lines it is given."""
+
+    def __init__(self, port, implicit_tls):
+        self.sock = socket.create_connection((HOST, port), timeout=TIMEOUT)
+        if implicit_tls:
+            self.sock = TLS.wrap_socket(self.sock)
+        self.file = self.sock.makefile("rb")
+
+    def line(self):
+        return self.file.readline(1 << 16)
+
+    def command(self, tag, text):
+        """Every line up to the tagged one."""
+        self.sock.sendall(tag + b" " + text + b"\r\n")
+        lines = [self.line()]
+        while lines[-1] and not lines[-1].startswith(tag + b" "):
+            lines.append(self.line())
+        return lines
+
+    def starttls(self):
+        self.file.close()
+        self.sock = TLS.wrap_socket(self.sock)
+        self.file = self.sock.makefile("rb")
+
+    def close(self):
+        self.file.close()
+        self.sock.close()
+
+
+def raw_sessions():
+    """Clients which do not ask for CAPABILITY before authenticating."""
+    login = f"LOGIN {USER} {PASSWORD}".encode()
+    plain = base64.b64encode(f"\0{USER}\0{PASSWORD}".encode())
+    c = Raw(IMAPS, True)
+    show("raw imaps greeting", c.line())
+    show("raw imaps login without CAPABILITY", c.command(b"a1", login))
+    show("raw imaps logout", c.command(b"a2", b"LOGOUT"))
+    c.close()
+    c = Raw(IMAPS, True)
+    c.line()
+    show("raw imaps authenticate without CAPABILITY", c.command(b"a1", b"AUTHENTICATE PLAIN " + plain))
+    c.close()
+    c = Raw(IMAPS, True)
+    c.line()
+    show("raw imaps capability", c.command(b"c1", b"CAPABILITY"))
+    show("raw imaps authenticate after CAPABILITY", c.command(b"a1", b"AUTHENTICATE PLAIN " + plain))
+    c.close()
+    c = Raw(IMAP, False)
+    c.line()
+    show("raw imap starttls", c.command(b"t", b"STARTTLS"))
+    c.starttls()
+    show("raw imap login after STARTTLS without CAPABILITY", c.command(b"a1", login))
+    c.close()
 
 
 def pop_call(name, call):
@@ -209,6 +270,7 @@ def openssl_steps():
 def main():
     imap_session()
     imaps_session()
+    raw_sessions()
     pop3_session()
     pop3s_session()
     if shutil.which("curl"):

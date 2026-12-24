@@ -1,18 +1,76 @@
-//! The `PREVIEW` FETCH item (RFC 8970): a short text of a message body, taken from its first
-//! text part with white space collapsed and quoted lines left out.
+//! The `PREVIEW` FETCH item (RFC 8970): a short text of a message body, taken from one of
+//! its text parts with white space collapsed and quoted lines left out. HTML is reduced to text
+//! the way the reference reduces it (`<blockquote>` becomes quoted lines, `script`, `style`
+//! and comments are dropped, a tag ends a word).
+//!
+//! The work is bounded for any input: one forward pass, at most `scan_max` bytes of each
+//! part, and nothing more once the preview is full.
 
 use std::borrow::Cow;
 
+use super::entities::ENTITIES;
 use crate::mime::Part;
 
 /// Most characters of a preview.
 const PREVIEW_CHARS: usize = 200;
+/// Longest character reference read, without its `&` and `;`.
+const ENTITY_MAX: usize = 9;
 
-/// The preview text of the message `raw` parsed as `top`; empty when it has no text.
-pub(crate) fn preview(raw: &[u8], top: &Part) -> String {
+/// The preview text of the message `raw` parsed as `top`; empty when it has no text. At most
+/// `scan_max` bytes of the chosen part's body are read.
+pub(crate) fn preview(raw: &[u8], top: &Part, scan_max: usize) -> String {
     let mut s = Snippet::new();
-    s.walk(raw, top);
+    if let Some(part) = text_part(top) {
+        let text = decoded(raw, part, scan_max);
+        if part.ctype.is("text", "html") {
+            Html::default().run(&text, &mut s);
+        } else {
+            for c in text.chars() {
+                if s.full() {
+                    break;
+                }
+                s.push(c);
+            }
+        }
+    }
     s.finish()
+}
+
+/// The part a preview is made from, chosen as the reference chooses it: the message itself
+/// when it is text; of a `multipart/alternative` the first `text/plain` child, else the last
+/// `text/html` one, else the last other text child; of another multipart the first child
+/// which has one. An attached message is not looked into. (The recursion is as deep as the
+/// MIME parser's limit at most.)
+fn text_part(part: &Part) -> Option<&Part> {
+    // Of a type which cannot be read, what could be read decides.
+    let is_text = |p: &Part| {
+        p.ctype
+            .broken
+            .as_deref()
+            .unwrap_or(&p.ctype.mtype)
+            .eq_ignore_ascii_case("text")
+    };
+    if is_text(part) {
+        return Some(part);
+    }
+    if !part.ctype.is_multipart() {
+        return None;
+    }
+    if part.ctype.subtype.eq_ignore_ascii_case("alternative") {
+        let (mut html, mut other) = (None, None);
+        for c in part.children.iter().filter(|c| is_text(c)) {
+            if c.ctype.subtype.eq_ignore_ascii_case("plain") {
+                return Some(c);
+            }
+            if c.ctype.subtype.eq_ignore_ascii_case("html") {
+                html = Some(c);
+            } else {
+                other = Some(c);
+            }
+        }
+        return html.or(other);
+    }
+    part.children.iter().find_map(text_part)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,56 +102,20 @@ impl Snippet {
         }
     }
 
-    /// Whether anything has been taken: no further part is looked at then.
-    fn done(&self) -> bool {
-        !self.out.is_empty() || !self.quoted.is_empty()
+    /// Whether nothing more fits.
+    fn full(&self) -> bool {
+        self.left == 0
     }
 
-    fn walk(&mut self, raw: &[u8], part: &Part) {
-        if self.done() {
-            return;
-        }
-        if let Some(m) = &part.message {
-            self.walk(raw, m);
-            return;
-        }
-        if part.ctype.is_multipart() {
-            for c in &part.children {
-                self.walk(raw, c);
-            }
-            return;
-        }
-        if !part.ctype.mtype.eq_ignore_ascii_case("text")
-            && !part.ctype.is("application", "xhtml+xml")
-        {
-            return;
-        }
-        let text = decoded(raw, part);
-        let html = part.ctype.is("text", "html") || part.ctype.is("application", "xhtml+xml");
-        if html {
-            self.add(&strip_html(&text));
-        } else {
-            self.add(&text);
-        }
-    }
-
-    fn add(&mut self, text: &str) {
-        for c in text.chars() {
-            if self.left == 0 {
+    /// Takes the next character of the text.
+    fn push(&mut self, c: char) {
+        if self.line == Line::Start {
+            if c == '>' {
+                self.line = Line::Quoted;
                 return;
             }
-            if self.line == Line::Start {
-                if c == '>' {
-                    self.line = Line::Quoted;
-                    continue;
-                }
-                self.line = Line::Text;
-            }
-            self.put(c);
+            self.line = Line::Text;
         }
-    }
-
-    fn put(&mut self, c: char) {
         if c == '\0' || c == '\u{feff}' {
             return;
         }
@@ -145,9 +167,10 @@ impl Snippet {
 }
 
 /// The body of a part as text: transfer encoding removed, charset read as ISO-8859-1 or
-/// UTF-8.
-fn decoded<'r>(raw: &'r [u8], part: &Part) -> Cow<'r, str> {
+/// UTF-8. Only the first `scan_max` bytes of the body are read.
+fn decoded<'r>(raw: &'r [u8], part: &Part, scan_max: usize) -> Cow<'r, str> {
     let body = raw.get(part.body.clone()).unwrap_or(&[]);
+    let body = body.get(..scan_max).unwrap_or(body);
     let cte = part
         .field(raw, "Content-Transfer-Encoding")
         .map(|v| {
@@ -178,76 +201,231 @@ fn decoded<'r>(raw: &'r [u8], part: &Part) -> Cow<'r, str> {
     }
 }
 
-/// The text of an HTML document: tags removed, `script` and `style` left out, line-ending
-/// elements made line ends, the common character references decoded.
-fn strip_html(html: &str) -> String {
-    let mut out = String::new();
-    let mut rest = html;
-    while !rest.is_empty() {
-        let Some(at) = rest.find(['<', '&']) else {
-            out.push_str(rest);
-            break;
-        };
-        let (text, tail) = rest.split_at(at);
-        out.push_str(text);
-        if let Some(tag) = tail.strip_prefix('<') {
-            let end = tag.find('>').unwrap_or(tag.len());
-            let name: String = tag
-                .get(..end)
-                .unwrap_or("")
-                .chars()
-                .take_while(|c| *c == '/' || c.is_ascii_alphanumeric())
-                .collect::<String>()
-                .to_ascii_lowercase();
-            rest = tag.get(end.saturating_add(1)..).unwrap_or("");
-            match name.as_str() {
-                "script" | "style" => {
-                    let close = format!("</{name}");
-                    let lower = rest.to_ascii_lowercase();
-                    let skip = lower.find(&close).unwrap_or(rest.len());
-                    rest = rest.get(skip..).unwrap_or("");
-                }
-                "br" | "/p" | "/div" | "/tr" | "/li" | "/h1" | "/h2" | "/h3" => out.push('\n'),
-                _ => {}
-            }
-        } else {
-            let entity = tail
-                .char_indices()
-                .take(12)
-                .find(|&(_, c)| c == ';')
-                .and_then(|(i, _)| Some((tail.get(1..i)?, i)));
-            let decoded = entity.and_then(|(name, i)| {
-                let c = match name {
-                    "amp" => '&',
-                    "lt" => '<',
-                    "gt" => '>',
-                    "quot" => '"',
-                    "apos" => '\'',
-                    "nbsp" => '\u{a0}',
-                    _ => {
-                        let n = name.strip_prefix('#')?;
-                        let n = match n.strip_prefix(['x', 'X']) {
-                            Some(h) => u32::from_str_radix(h, 16).ok()?,
-                            None => n.parse().ok()?,
-                        };
-                        char::from_u32(n)?
-                    }
-                };
-                Some((c, i))
-            });
-            match decoded {
-                Some((c, i)) => {
-                    out.push(c);
-                    rest = tail.get(i.saturating_add(1)..).unwrap_or("");
-                }
-                None => {
-                    out.push('&');
-                    rest = tail.get(1..).unwrap_or("");
-                }
-            }
+/// Where the reducer is in an HTML document.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum State {
+    #[default]
+    Text,
+    Tag,
+    DoubleQuoted,
+    SingleQuoted,
+    Comment,
+    CommentEnd,
+    Script,
+    Style,
+    Cdata,
+}
+
+#[derive(Default)]
+struct Html {
+    state: State,
+    quote_level: u32,
+    add_newline: bool,
+    last: Option<char>,
+}
+
+fn starts_ci(data: &[u8], word: &[u8]) -> bool {
+    data.get(..word.len())
+        .is_some_and(|d| d.eq_ignore_ascii_case(word))
+}
+
+fn html_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+/// `name` followed by white space or `>`.
+fn tag_is(data: &[u8], name: &[u8]) -> bool {
+    starts_ci(data, name)
+        && data
+            .get(name.len())
+            .is_some_and(|&b| html_space(b) || b == b'>')
+}
+
+impl Html {
+    fn emit(&mut self, c: char, out: &mut Snippet) {
+        self.last = Some(c);
+        out.push(c);
+    }
+
+    fn space(&mut self, out: &mut Snippet) {
+        if self.last.is_some_and(|c| c != ' ' && c != '\n') {
+            self.emit(' ', out);
         }
     }
-    out
+
+    /// The `<` of a tag: the bytes consumed, or `None` when the text ends before the name.
+    fn open(&mut self, data: &[u8]) -> Option<usize> {
+        if starts_ci(data, b"!--") {
+            self.state = State::Comment;
+            return Some(4);
+        }
+        if tag_is(data, b"script") {
+            self.state = State::Script;
+            return Some(8);
+        }
+        if tag_is(data, b"style") {
+            self.state = State::Style;
+            return Some(7);
+        }
+        if starts_ci(data, b"![CDATA[") {
+            self.state = State::Cdata;
+            return Some(9);
+        }
+        if tag_is(data, b"blockquote") {
+            self.quote_level = self.quote_level.saturating_add(1);
+        } else if self.quote_level > 0 && starts_ci(data, b"/blockquote>") {
+            self.quote_level -= 1;
+            self.add_newline = true;
+        } else if data.len() < 12 && !data.iter().any(|&b| html_space(b) || b == b'>') {
+            return None;
+        }
+        self.state = State::Tag;
+        Some(1)
+    }
+
+    /// The `&` of a character reference: the bytes consumed, or `None` when the text ends
+    /// inside it.
+    fn entity(&mut self, data: &[u8], out: &mut Snippet) -> Option<usize> {
+        for (i, &b) in data.iter().enumerate() {
+            if html_space(b) || i > ENTITY_MAX {
+                return Some(1);
+            }
+            if b == b';' {
+                let name = std::str::from_utf8(data.get(..i)?).unwrap_or("");
+                if let Some(c) = character(name) {
+                    self.emit(c, out);
+                }
+                return Some(i + 2);
+            }
+        }
+        None
+    }
+
+    /// Reduces `text` into `out`, stopping when `out` is full. One pass.
+    fn run(mut self, text: &str, out: &mut Snippet) {
+        let data = text.as_bytes();
+        let mut i = 0usize;
+        while !out.full() {
+            let Some(&b) = data.get(i) else { return };
+            let rest = data.get(i + 1..).unwrap_or(&[]);
+            match self.state {
+                State::Text => match b {
+                    b'<' => {
+                        let Some(n) = self.open(rest) else { return };
+                        i += n;
+                        continue;
+                    }
+                    b'&' => {
+                        let Some(n) = self.entity(rest, out) else {
+                            return;
+                        };
+                        i += n;
+                        continue;
+                    }
+                    _ => {
+                        let Some(c) = text.get(i..).and_then(|s| s.chars().next()) else {
+                            return;
+                        };
+                        self.emit(c, out);
+                        i += c.len_utf8();
+                        continue;
+                    }
+                },
+                State::Tag => match b {
+                    b'"' => self.state = State::DoubleQuoted,
+                    b'\'' => self.state = State::SingleQuoted,
+                    b'>' => {
+                        self.state = State::Text;
+                        if self.quote_level > 0 {
+                            self.emit('\n', out);
+                            self.emit('>', out);
+                        } else if self.add_newline {
+                            self.emit('\n', out);
+                        }
+                        self.add_newline = false;
+                        self.space(out);
+                    }
+                    _ => {}
+                },
+                State::DoubleQuoted | State::SingleQuoted => {
+                    let quote = if self.state == State::DoubleQuoted {
+                        b'"'
+                    } else {
+                        b'\''
+                    };
+                    if b == quote {
+                        self.state = State::Tag;
+                    } else if b == b'\\' {
+                        i += 1;
+                    }
+                }
+                State::Comment => {
+                    if b == b'-' {
+                        match rest.first() {
+                            None => return,
+                            Some(b'-') => {
+                                self.state = State::CommentEnd;
+                                i += 1;
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+                State::CommentEnd => {
+                    if b == b'>' {
+                        self.state = State::Text;
+                    } else if !html_space(b) {
+                        self.state = State::Comment;
+                    }
+                }
+                State::Script | State::Style => {
+                    let close: &[u8] = if self.state == State::Script {
+                        b"</script>"
+                    } else {
+                        b"</style>"
+                    };
+                    if b == b'<' && data.get(i..).is_some_and(|d| starts_ci(d, close)) {
+                        self.space(out);
+                        self.state = State::Text;
+                        i += close.len();
+                        continue;
+                    }
+                }
+                State::Cdata => {
+                    if b == b']' && data.get(i..).is_some_and(|d| d.starts_with(b"]]>")) {
+                        self.state = State::Text;
+                        i += 3;
+                        continue;
+                    }
+                    let Some(c) = text.get(i..).and_then(|s| s.chars().next()) else {
+                        return;
+                    };
+                    self.emit(c, out);
+                    i += c.len_utf8();
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+/// The character a reference name stands for (`amp`, `#65`, `#x41`).
+fn character(name: &str) -> Option<char> {
+    if let Ok(at) = ENTITIES.binary_search_by(|(n, _)| (*n).cmp(name)) {
+        return ENTITIES.get(at).and_then(|&(_, c)| char::from_u32(c));
+    }
+    let number = name.strip_prefix('#')?;
+    let digits = |d: &str, radix: u32| {
+        (!d.is_empty() && d.chars().all(|c| c.is_digit(radix)))
+            .then(|| u32::from_str_radix(d, radix).ok())
+            .flatten()
+    };
+    let value = match number.strip_prefix('x') {
+        Some(hex) => digits(hex, 16),
+        None => digits(number, 10),
+    }?;
+    char::from_u32(value)
 }
 
 #[cfg(test)]
@@ -255,12 +433,18 @@ mod tests {
     use super::*;
     use crate::mime::{MimeLimits, parse};
 
+    const LIM: MimeLimits = MimeLimits {
+        keep_close_break: false,
+        depth: 8,
+        parts: 64,
+    };
+
     fn of(raw: &str) -> String {
-        let lim = MimeLimits {
-            depth: 8,
-            parts: 64,
-        };
-        preview(raw.as_bytes(), &parse(raw.as_bytes(), lim))
+        preview(raw.as_bytes(), &parse(raw.as_bytes(), LIM), 1 << 20)
+    }
+
+    fn html(body: &str) -> String {
+        of(&format!("Content-Type: text/html\r\n\r\n{body}"))
     }
 
     #[test]
@@ -280,6 +464,94 @@ mod tests {
         assert!(of(&long).chars().count() <= 200);
     }
 
+    /// The part the reference takes (captured: `fix-preview`).
+    #[test]
+    fn chooses_the_part_the_reference_chooses() {
+        let multi = |kind: &str, parts: &[(&str, &str)]| {
+            let mut m = format!("Content-Type: multipart/{kind}; boundary=b\r\n\r\n");
+            for (ctype, body) in parts {
+                m.push_str(&format!("--b\r\nContent-Type: {ctype}\r\n\r\n{body}\r\n"));
+            }
+            m.push_str("--b--\r\n");
+            of(&m)
+        };
+        let both = [("text/html", "<p>rich</p>"), ("text/plain", "bare")];
+        assert_eq!(multi("alternative", &both), "bare");
+        assert_eq!(multi("mixed", &both), "rich");
+        assert_eq!(
+            multi("alternative", &[("text/html", "a"), ("text/html", "b")]),
+            "b"
+        );
+        // The first text part is the one, even when nothing comes out of it.
+        let empty = [("text/html", "<style>x</style>"), ("text/plain", "later")];
+        assert_eq!(multi("mixed", &empty), "");
+        assert_eq!(
+            of("Content-Type: application/xhtml+xml\r\n\r\n<p>x</p>"),
+            ""
+        );
+    }
+
+    #[test]
+    fn html_tags_end_words_and_blockquotes_are_quoted() {
+        assert_eq!(
+            html(
+                "<html><head><title>T</title></head><body><h1>Big   sale</h1><p>line&nbsp;one\
+                 <br>line two</p><script>x()</script><blockquote>quoted</blockquote></body></html>"
+            ),
+            "T Big sale line\u{a0}one line two"
+        );
+        assert_eq!(html("<blockquote>only this</blockquote>"), ">only this");
+        assert_eq!(
+            html("a<!-- no --> b &#65;&#x42; &bogus; & c <a title='>'>d</a>"),
+            "a b AB c d"
+        );
+    }
+
+    #[test]
+    fn unfinished_constructs_end_the_text() {
+        assert_eq!(html("text <scr"), "text");
+        assert_eq!(html("text &am"), "text");
+        assert_eq!(html("text <!-- never closed -- x"), "text");
+        assert_eq!(html("text <style> never closed </sty"), "text");
+    }
+
+    /// A message made to be expensive: megabytes of elements that hold no text.
+    #[test]
+    fn hostile_html_is_reduced_in_one_pass() {
+        let started = std::time::Instant::now();
+        for unit in [
+            "<style></style>",
+            "<script></script>",
+            "<style>",
+            "<!--",
+            "<",
+            "&",
+            "<blockquote>",
+            "<a title=\"",
+            "&amp;",
+        ] {
+            let body = unit.repeat((4 << 20) / unit.len());
+            let raw = format!("Content-Type: text/html\r\n\r\n{body}");
+            let top = parse(raw.as_bytes(), LIM);
+            let _ = preview(raw.as_bytes(), &top, 1 << 22);
+        }
+        // Far above what one pass over these 36 MiB takes, far below a quadratic one.
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn reads_no_more_of_a_part_than_the_limit() {
+        let raw = format!("\r\n{}tail", " ".repeat(100));
+        let top = parse(raw.as_bytes(), LIM);
+        assert_eq!(preview(raw.as_bytes(), &top, 50), "");
+        assert_eq!(preview(raw.as_bytes(), &top, 1000), "tail");
+    }
+
+    #[test]
+    fn entity_names_are_sorted() {
+        assert!(ENTITIES.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
     proptest::proptest! {
         #[test]
         fn any_bytes_are_previewed_within_the_bound(
@@ -292,9 +564,15 @@ mod tests {
                 b"\r\n".to_vec()
             };
             m.extend_from_slice(&raw);
-            let lim = MimeLimits { depth: 8, parts: 64 };
-            let got = preview(&m, &parse(&m, lim));
+            let got = preview(&m, &parse(&m, LIM), 1024);
             proptest::prop_assert!(got.chars().count() <= 201);
+        }
+
+        #[test]
+        fn markup_soup_is_previewed_within_the_bound(
+            raw in "[<>!/\\-&#;x\\[\\]\"'a-z blockquote\n]{0,400}",
+        ) {
+            proptest::prop_assert!(html(&raw).chars().count() <= 201);
         }
     }
 }

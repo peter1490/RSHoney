@@ -214,6 +214,7 @@ auth:
   login_ok: "OK [CAPABILITY {capabilities}] Logged in"
   authenticate_ok: "OK [CAPABILITY {capabilities}] Logged in"
   untagged_capability_on_success: false
+  after_capability_ok: "OK Logged in"
   login_failed: { line: "NO [AUTHENTICATIONFAILED] Authentication failed.", delay_ms: 3150 }
   authenticate_failed: { line: "NO [AUTHENTICATIONFAILED] Authentication failed.", delay_ms: 3150 }
   rejected_early: { line: "NO [AUTHENTICATIONFAILED] Authentication failed.", delay_ms: 1200 }
@@ -260,6 +261,9 @@ list:
   lsub_special_use: true
   childinfo_atom: true
   missing_parent_attributes: []
+  implied_parents:
+    list: ["\\Noselect"]
+    extended: ["\\NonExistent"]
 status:
   ok: "OK Status completed ({timing} secs)."
   ok_selected: "OK [CLIENTBUG] Status on selected mailbox completed ({timing} secs)."
@@ -292,6 +296,7 @@ mailboxes:
   inbox_refused: "NO INBOX can't be deleted ({timing} secs)."
   has_children: "NO Mailbox has children, delete them first ({timing} secs)."
   invalid_name: "NO [CANNOT] Invalid mailbox name: Name must not have '/' characters ({timing} secs)."
+  undecodable_name: "NO Mailbox name is not valid mUTF-7 ({timing} secs)."
   limit_reached: "NO [LIMIT] Too many mailboxes ({timing} secs)."
   empty_name: "NO [CANNOT] Invalid mailbox name: Name is empty ({timing} secs)."
   name_rules:
@@ -310,7 +315,7 @@ mailboxes:
   delete_parent_keeps_children: true
 fetch:
   ok: "OK Fetch completed ({timing} secs)."
-  items_ahead: [FLAGS, UID, INTERNALDATE, RFC822.SIZE, MODSEQ, SAVEDATE]
+  items_ahead: [FLAGS, UID, INTERNALDATE, RFC822.SIZE, MODSEQ, SAVEDATE, PREVIEW, SNIPPET]
   header_fields_keep_quotes: true
   # The reference gave its seeded messages the time its Maildirs were first read.
   seeded_save_date: "23-Dec-2026 19:00:00 +0000"
@@ -320,11 +325,29 @@ fetch:
   header_fields_case: upper
   report_implicit_seen: true
   internaldate_day: zero
-  bodystructure_case: lower
+  bodystructure_case: preserve
   envelope_missing_host: MISSING_DOMAIN
+  envelope:
+    combine_duplicates: true
+    collapse_text: true
+    missing_mailbox: MISSING_MAILBOX
+    syntax_error_host: SYNTAX_ERROR
+    invalid_route: INVALID_ROUTE
+  structure:
+    text_charset: us-ascii
+    default_encoding: 7bit
+    unterminated_line_not_counted: true
+    language_list_always: true
+    broken_type_shown: true
+    empty_disposition_shown: true
+    closing_delimiter_line_break_kept: true
+  header_blanks_kept: true
+  rfc2231_params: decode
   missing_section: empty
   implicit_seen_first: true
-  unknown_cte: "NO [UNKNOWN-CTE] Invalid data in MIME part: Unknown Content-Transfer-Encoding. ({timing} secs)."
+  implicit_seen_modseq_after: true
+  unknown_cte: "NO [UNKNOWN-CTE] Unknown Content-Transfer-Encoding ({timing} secs)."
+  unknown_cte_omits_item: true
 search:
   ok: "OK Search completed ({timing} secs)."
   charsets: [US-ASCII, UTF-8, KOI8-R]
@@ -367,6 +390,7 @@ idle:
   keepalive: { every_secs: 120, reply: "OK Still here", aligned: true }
   exact_done: true
   poll_secs: 30
+  push_delay_ms: 500
 flags:
   mailbox: ['\Answered', '\Flagged', '\Deleted', '\Seen', '\Draft']
   permanent: ['\Answered', '\Flagged', '\Deleted', '\Seen', '\Draft', '\*']
@@ -385,6 +409,8 @@ condstore:
   highest_modseq: "OK [HIGHESTMODSEQ {modseq}] Highest"
   closed: "OK [CLOSED] Previous mailbox closed."
   modified: "OK [MODIFIED {set}] Conditional store failed ({timing} secs)."
+  expunge_ok: "OK [HIGHESTMODSEQ {modseq}] Expunge completed ({timing} secs)."
+  uid_only_with_qresync_enabled: true
 compress:
   ok: "OK Begin compression ({timing} secs)."
   already_active: "NO [COMPRESSIONACTIVE] COMPRESSION=DEFLATE already enabled. ({timing} secs)."

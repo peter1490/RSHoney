@@ -2,6 +2,7 @@
 //! FETCH, SEARCH, STORE, COPY/MOVE, EXPUNGE, CLOSE/UNSELECT, APPEND, and the resynchronisation
 //! of the selected mailbox with changes made by other sessions of the same principal.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -71,6 +72,32 @@ pub(super) struct Selected {
     /// What the user may do with this mailbox (ACL), as of SELECT (RFC 4314 §5.1.1 allows
     /// keeping it until the mailbox is selected again).
     pub(super) rights: Rights,
+    /// Messages announced by a quick look at the mailbox, which have not been asked yet
+    /// whether they are recent for this session.
+    pub(super) unclaimed: Vec<u32>,
+}
+
+/// How far a command may report changes made elsewhere (RFC 3501 §5.5, §7.4.1).
+#[derive(Clone, Copy)]
+pub(super) struct Sync {
+    /// EXPUNGE may be sent.
+    pub expunges: bool,
+    /// A full look at the mailbox: new messages are also claimed as recent.
+    pub full: bool,
+    /// Changed flags are written with the UID.
+    pub uid: bool,
+}
+
+impl Sync {
+    /// A quick look after a command which reads: no claim on recent messages, and EXPUNGE
+    /// only after a UID command.
+    pub(super) fn quick(uid_command: bool) -> Self {
+        Self {
+            expunges: uid_command,
+            full: false,
+            uid: false,
+        }
+    }
 }
 
 impl Selected {
@@ -217,7 +244,23 @@ fn uid_set_pair(mapping: &[(u32, u32)]) -> (String, String) {
 }
 
 /// RFC 3501 LIST wildcard match: `*` matches anything, `%` anything but the delimiter.
-pub(super) fn wildmatch(pat: &[u8], name: &[u8], delim: u8) -> bool {
+#[cfg(test)]
+fn wildmatch(pat: &[u8], name: &[u8], delim: u8) -> bool {
+    match_folded(pat, name, delim, 0)
+}
+
+/// LIST matching: the `INBOX` which leads a name is matched without regard to case
+/// (RFC 3501 §5.1), wherever the pattern's wildcards put its letters.
+fn list_matches(pat: &[u8], name: &[u8], delim: u8) -> bool {
+    let inbox = name
+        .get(..5)
+        .is_some_and(|h| h.eq_ignore_ascii_case(b"INBOX"))
+        && name.get(5).is_none_or(|&c| c == delim);
+    match_folded(pat, name, delim, if inbox { 5 } else { 0 })
+}
+
+/// LIST wildcard match with the first `fold` bytes of the name matched without regard to case.
+fn match_folded(pat: &[u8], name: &[u8], delim: u8, fold: usize) -> bool {
     let n = name.len();
     let mut dp = vec![false; n + 1];
     if let Some(d) = dp.first_mut() {
@@ -256,7 +299,9 @@ pub(super) fn wildmatch(pat: &[u8], name: &[u8], delim: u8) -> bool {
             c => {
                 for j in 0..n {
                     if dp.get(j).copied().unwrap_or(false)
-                        && name.get(j) == Some(&c)
+                        && name
+                            .get(j)
+                            .is_some_and(|&x| x == c || (j < fold && x.eq_ignore_ascii_case(&c)))
                         && let Some(s) = next.get_mut(j + 1)
                     {
                         *s = true;
@@ -385,6 +430,8 @@ fn item_keyword(i: &FetchItem) -> &'static str {
         FetchItem::Envelope => "ENVELOPE",
         FetchItem::Body => "BODY",
         FetchItem::BodyStructure => "BODYSTRUCTURE",
+        FetchItem::Preview | FetchItem::PreviewAs { snippet: false, .. } => "PREVIEW",
+        FetchItem::PreviewAs { snippet: true, .. } => "SNIPPET",
         _ => "",
     }
 }
@@ -476,6 +523,21 @@ impl Session {
         }
     }
 
+    /// The reply to a mailbox name [`Self::decode_name`] refused: the product's own for
+    /// a name which is not the encoding it claims to be, else `otherwise`.
+    pub(super) fn undecodable<'p>(
+        &self,
+        p: &'p crate::persona::ImapPersona,
+        raw: &[u8],
+        otherwise: &'p ImapReply,
+    ) -> &'p ImapReply {
+        p.mailboxes
+            .undecodable_name
+            .as_ref()
+            .filter(|_| !self.utf8_names() && crate::mutf7::decode(raw).is_none())
+            .unwrap_or(otherwise)
+    }
+
     fn fetch_style(&self) -> FetchStyle {
         FetchStyle {
             case: self.p.fetch.bodystructure_case,
@@ -484,6 +546,9 @@ impl Session {
             strings: self.string_style(),
             rfc2231: self.p.fetch.rfc2231_params,
             missing_host: self.p.fetch.envelope_missing_host.clone(),
+            envelope: self.p.fetch.envelope.clone(),
+            structure: self.p.fetch.structure.clone(),
+            header_blanks_kept: self.p.fetch.header_blanks_kept,
         }
     }
 
@@ -491,6 +556,7 @@ impl Session {
         MimeLimits {
             depth: self.p.limits.mime_depth_max,
             parts: self.p.limits.mime_parts_max,
+            keep_close_break: self.p.fetch.structure.closing_delimiter_line_break_kept,
         }
     }
 
@@ -707,6 +773,19 @@ impl Session {
             }
         }
         let folders = listed;
+        let subscribed_only = lsub || opts.subscribed_only;
+        // Subscribed names which have no mailbox are listed where subscriptions are.
+        let absent = if subscribed_only {
+            store.absent_subscriptions(&principal).await
+        } else {
+            Vec::new()
+        };
+        let emptied = store.emptied_parents(&principal).await;
+        let order = if subscribed_only && !absent.is_empty() {
+            store.subscription_order(&principal).await
+        } else {
+            Vec::new()
+        };
         let fulls: Vec<String> = pattern_list
             .iter()
             .map(|pat| normalise_inbox(format!("{reference_s}{pat}"), delim))
@@ -719,25 +798,74 @@ impl Session {
             struct Cand {
                 name: String,
                 attrs: Vec<String>,
+                /// Attributes which follow `\Subscribed`.
+                after: Vec<String>,
                 special: Option<String>,
                 virtual_parent: bool,
                 subscribed: bool,
                 selectable: bool,
             }
-            let subscribed_only = lsub || opts.subscribed_only;
             let mut cands: Vec<Cand> = Vec::new();
-            let base: Vec<_> = folders
+            let extended_absent = |attrs: &mut Vec<String>| {
+                if opts.extended
+                    && let Some(i) = &p.list.implied_parents
+                {
+                    attrs.extend(i.extended.iter().cloned());
+                }
+            };
+            let mut base: Vec<Cand> = folders
                 .iter()
                 .filter(|f| !subscribed_only || f.subscribed || opts.recursive)
                 .filter(|f| !opts.special_only || f.special_use.is_some())
+                .map(|f| Cand {
+                    name: f.name.clone(),
+                    attrs: f.attributes.clone(),
+                    after: Vec::new(),
+                    special: f.special_use.clone(),
+                    virtual_parent: false,
+                    subscribed: f.subscribed,
+                    selectable: f.selectable(),
+                })
                 .collect();
+            for (name, special) in &absent {
+                if opts.special_only && special.is_none() {
+                    continue;
+                }
+                if folders.iter().any(|f| f.name == *name) {
+                    continue;
+                }
+                let mut after = Vec::new();
+                if !lsub {
+                    extended_absent(&mut after);
+                }
+                base.push(Cand {
+                    name: name.clone(),
+                    attrs: Vec::new(),
+                    after,
+                    special: special.clone(),
+                    virtual_parent: false,
+                    subscribed: true,
+                    selectable: false,
+                });
+            }
+            if !order.is_empty() {
+                base.sort_by_cached_key(|c| {
+                    order
+                        .iter()
+                        .position(|n| *n == c.name)
+                        .unwrap_or(order.len())
+                });
+            }
             let mut known: std::collections::HashSet<String> =
-                base.iter().map(|f| f.name.clone()).collect();
+                base.iter().map(|c| c.name.clone()).collect();
             let wildcard_level = fulls.iter().any(|f| f.contains('%'));
             let parent_attrs = p.list.missing_parent_attributes.as_ref();
             // Some products show a parent that does not exist whatever the pattern.
-            let any_pattern = parent_attrs.is_some() && !subscribed_only && !opts.special_only;
-            for f in &base {
+            let implied = p.list.implied_parents.as_ref();
+            let any_pattern = (parent_attrs.is_some() || implied.is_some())
+                && !subscribed_only
+                && !opts.special_only;
+            for f in base {
                 if wildcard_level || any_pattern {
                     // Missing ancestors come just before their first descendant.
                     let parts: Vec<&str> = f.name.split(delim).collect();
@@ -755,12 +883,30 @@ impl Session {
                             continue;
                         }
                         if known.insert(acc.clone()) {
+                            // A mailbox not shown here, one which was deleted and left its
+                            // children, or a name which never was one.
+                            let real = folders.iter().any(|x| x.name == acc);
+                            let noselect = || vec!["\\Noselect".to_owned()];
+                            let (mut attrs, mut after) = (Vec::new(), Vec::new());
+                            match implied {
+                                Some(i) if !real && !emptied.contains(&acc) => {
+                                    if opts.extended {
+                                        after = i.extended.clone();
+                                    } else {
+                                        attrs = i.list.clone();
+                                    }
+                                }
+                                _ => {
+                                    attrs = parent_attrs
+                                        .filter(|_| !real)
+                                        .cloned()
+                                        .unwrap_or_else(noselect);
+                                }
+                            }
                             cands.push(Cand {
                                 name: acc.clone(),
-                                attrs: parent_attrs
-                                    .filter(|_| !folders.iter().any(|x| x.name == acc))
-                                    .cloned()
-                                    .unwrap_or_else(|| vec!["\\Noselect".into()]),
+                                attrs,
+                                after,
                                 special: None,
                                 virtual_parent: true,
                                 subscribed: false,
@@ -769,14 +915,7 @@ impl Session {
                         }
                     }
                 }
-                cands.push(Cand {
-                    name: f.name.clone(),
-                    attrs: f.attributes.clone(),
-                    special: f.special_use.clone(),
-                    virtual_parent: false,
-                    subscribed: f.subscribed,
-                    selectable: f.selectable(),
-                });
+                cands.push(f);
             }
             let all_names: Vec<String> = folders
                 .iter()
@@ -792,6 +931,7 @@ impl Session {
                 .iter()
                 .filter(|f| f.subscribed)
                 .map(|f| f.name.as_str())
+                .chain(absent.iter().map(|(n, _)| n.as_str()))
                 .collect();
             let delim_b = u8::try_from(u32::from(delim)).unwrap_or(b'/');
             for c in &cands {
@@ -800,7 +940,7 @@ impl Session {
                 }
                 if !fulls
                     .iter()
-                    .any(|full| wildmatch(full.as_bytes(), c.name.as_bytes(), delim_b))
+                    .any(|full| list_matches(full.as_bytes(), c.name.as_bytes(), delim_b))
                 {
                     continue;
                 }
@@ -814,7 +954,7 @@ impl Session {
                             n.starts_with(&prefix)
                                 && !fulls
                                     .iter()
-                                    .any(|f| wildmatch(f.as_bytes(), n.as_bytes(), delim_b))
+                                    .any(|f| list_matches(f.as_bytes(), n.as_bytes(), delim_b))
                         });
                     if !c.subscribed {
                         if !(opts.recursive
@@ -849,6 +989,7 @@ impl Session {
                 if subscribed && p.list.subscribed_first {
                     attrs.push("\\Subscribed".into());
                 }
+                attrs.extend(c.after.iter().cloned());
                 let children = opts.ret_children || p.list.children_attributes && !requested_only;
                 if children && !lsub {
                     let has = all_names.iter().any(|n| n.starts_with(&prefix));
@@ -1004,7 +1145,8 @@ impl Session {
         let p = Arc::clone(&self.p);
         let shown = lossy(raw);
         let Some(name) = self.decode_name(raw) else {
-            return self.send_mb(&p.errors.no_such_mailbox, tag, &shown).await;
+            let r = self.undecodable(&p, raw, &p.errors.no_such_mailbox);
+            return self.send_mb(r, tag, &shown).await;
         };
         if let Some(r) = self.name_fault(&p, &name) {
             return self.send_mb(r, tag, &shown).await;
@@ -1198,7 +1340,8 @@ impl Session {
         self.close_for_select().await?;
         let shown = lossy(raw);
         let Some(name) = self.decode_name(raw) else {
-            return self.send_mb(&p.errors.no_such_mailbox, tag, &shown).await;
+            let r = self.undecodable(&p, raw, &p.errors.no_such_mailbox);
+            return self.send_mb(r, tag, &shown).await;
         };
         if let Some(r) = self.name_fault(&p, &name) {
             return self.send_mb(r, tag, &shown).await;
@@ -1283,6 +1426,7 @@ impl Session {
             keywords,
             saved: Vec::new(),
             rights,
+            unclaimed: Vec::new(),
         });
         if let Some(q) = &params.qresync
             && q.uid_validity == uid_validity
@@ -1351,7 +1495,8 @@ impl Session {
         let store = handler.mail_store();
         let delim = store.delimiter();
         let Some(mut name) = self.decode_name(raw) else {
-            return self.send_mb(&p.mailboxes.invalid_name, tag, &shown).await;
+            let r = self.undecodable(&p, raw, &p.mailboxes.invalid_name);
+            return self.send_mb(r, tag, &shown).await;
         };
         let ruled = !p.mailboxes.name_rules.is_empty();
         if op == FolderOp::Create && ruled {
@@ -1368,9 +1513,8 @@ impl Session {
             Some(r) => match self.decode_name(r) {
                 Some(n) => Some(n),
                 None => {
-                    return self
-                        .send_mb(&p.mailboxes.invalid_name, tag, &lossy(r))
-                        .await;
+                    let reply = self.undecodable(&p, r, &p.mailboxes.invalid_name);
+                    return self.send_mb(reply, tag, &lossy(r)).await;
                 }
             },
         };
@@ -1556,12 +1700,56 @@ impl Session {
 
     /// The same, leaving expunges for later unless `expunges`. Returns the UIDs that arrived.
     pub(super) async fn resync_with(&mut self, expunges: bool) -> R<Vec<u32>> {
+        let how = Sync {
+            expunges,
+            full: true,
+            uid: false,
+        };
+        self.sync(how, BTreeMap::new()).await
+    }
+
+    /// The items of an unasked `FETCH` about a changed message.
+    fn update_items(&self, sel: &Selected, m: &MessageMeta, uid: bool) -> String {
+        if !(self.condstore && self.p.store.modseq_first) {
+            return self.flag_items(sel, m, uid);
+        }
+        let fl = sel.flags_with_recent(m, &self.p.flags.order);
+        let body = format!("MODSEQ ({}) FLAGS ({fl})", m.modseq);
+        self.with_uid(body, m.uid, uid)
+    }
+
+    /// `body`, with the UID placed as the persona places it when `uid` is set.
+    fn with_uid(&self, body: String, number: u32, uid: bool) -> String {
+        match (uid, self.p.fetch.uid_placement) {
+            (false, _) => body,
+            (true, UidPlacement::First) => format!("UID {number} {body}"),
+            (true, UidPlacement::Last) => format!("{body} UID {number}"),
+        }
+    }
+
+    /// Reports what has happened to the selected mailbox since it was last looked at: the
+    /// changed flags (under the message numbers the client knows) merged with `lines`, what
+    /// the command itself has to say about messages, then the expunged messages and the new
+    /// ones. Returns the UIDs that arrived.
+    pub(super) async fn sync(
+        &mut self,
+        how: Sync,
+        mut lines: BTreeMap<usize, String>,
+    ) -> R<Vec<u32>> {
+        let mut out = Vec::new();
+        let queue_lines = |lines: &BTreeMap<usize, String>, out: &mut Vec<u8>| {
+            for (seq, body) in lines {
+                out.extend_from_slice(format!("* {seq} FETCH ({body})\r\n").as_bytes());
+            }
+        };
         let Some((folder, _)) = self.selected_folder() else {
             return Ok(Vec::new());
         };
         let handler = Arc::clone(&self.handler);
         let principal = self.principal();
         let Ok(mut metas) = handler.mail_store().messages(&principal, &folder).await else {
+            queue_lines(&lines, &mut out);
+            self.queue(&out).await?;
             return Ok(Vec::new());
         };
         metas.sort_by_key(|m| m.uid);
@@ -1574,11 +1762,7 @@ impl Session {
                 .collect(),
             _ => return Ok(Vec::new()),
         };
-        if expunges && !gone.is_empty() {
-            self.announce_expunged(&gone).await?;
-        }
         let mut changed: Vec<usize> = Vec::new();
-        let mut arrived: Option<usize> = None;
         let mut new_uids = Vec::new();
         if let State::Selected(sel) = &mut self.state {
             let max = sel.max_uid();
@@ -1594,38 +1778,60 @@ impl Session {
                 }
             }
             let new: Vec<MessageMeta> = metas.into_iter().filter(|m| m.uid > max).collect();
-            if !new.is_empty() {
-                new_uids = new.iter().map(|m| m.uid).collect();
-                sel.msgs.extend(new);
-                arrived = Some(sel.msgs.len());
-            }
+            new_uids = new.iter().map(|m| m.uid).collect();
+            sel.msgs.extend(new);
         }
         let mut recent = None;
-        if self.p.select.new_messages_recent && !new_uids.is_empty() && !self.rev2 {
-            let read_only = matches!(&self.state, State::Selected(s) if s.read_only);
-            if !read_only {
-                // This session has now seen them: they are not recent for a later one.
-                let _ = handler.mail_store().open(&principal, &folder, true).await;
-            }
-            if let State::Selected(sel) = &mut self.state {
-                sel.recent.extend(new_uids.iter().copied());
-                sel.recent.sort_unstable();
-                sel.recent.dedup();
-                recent = Some(sel.recent.len());
-            }
-        }
-        let uid = self.uid_in_updates();
-        let mut out = self.keyword_update();
-        if let State::Selected(sel) = &self.state {
-            for seq in changed {
-                if let Some(m) = sel.msgs.get(seq - 1) {
-                    let body = self.flag_items(sel, m, uid);
-                    out.extend_from_slice(format!("* {seq} FETCH ({body})\r\n").as_bytes());
+        if self.p.select.new_messages_recent && !self.rev2 {
+            let (pending, read_only) = match &mut self.state {
+                State::Selected(sel) => {
+                    sel.unclaimed.extend(new_uids.iter().copied());
+                    (!sel.unclaimed.is_empty(), sel.read_only)
+                }
+                _ => (false, true),
+            };
+            if how.full && pending {
+                // What another session has been told about first is not recent here.
+                let free = handler
+                    .mail_store()
+                    .open(&principal, &folder, !read_only)
+                    .await
+                    .map(|s| s.recent)
+                    .unwrap_or_default();
+                if let State::Selected(sel) = &mut self.state {
+                    let before = sel.recent.len();
+                    let claimed = std::mem::take(&mut sel.unclaimed);
+                    sel.recent
+                        .extend(claimed.into_iter().filter(|u| free.contains(u)));
+                    sel.recent.sort_unstable();
+                    sel.recent.dedup();
+                    if sel.recent.len() != before {
+                        recent = Some(sel.recent.len());
+                    }
                 }
             }
         }
-        if let Some(n) = arrived {
-            out.extend_from_slice(format!("* {n} EXISTS\r\n").as_bytes());
+        out.extend(self.keyword_update());
+        let uid = how.uid || self.uid_in_updates();
+        if let State::Selected(sel) = &self.state {
+            for seq in changed {
+                if let Some(m) = sel.msgs.get(seq - 1) {
+                    lines
+                        .entry(seq)
+                        .or_insert_with(|| self.update_items(sel, m, uid));
+                }
+            }
+        }
+        queue_lines(&lines, &mut out);
+        self.queue(&out).await?;
+        if how.expunges && !gone.is_empty() {
+            self.announce_expunged(&gone).await?;
+        }
+        let mut out = Vec::new();
+        if !new_uids.is_empty()
+            && let State::Selected(sel) = &self.state
+        {
+            out.extend_from_slice(format!("* {} EXISTS\r\n", sel.msgs.len()).as_bytes());
         }
         if let Some(n) = recent {
             out.extend_from_slice(format!("* {n} RECENT\r\n").as_bytes());
@@ -1656,7 +1862,8 @@ impl Session {
                 .await;
         };
         let Some(name) = self.decode_name(raw) else {
-            return self.send_mb(&p.errors.no_such_mailbox, tag, &shown).await;
+            let r = self.undecodable(&p, raw, &p.errors.no_such_mailbox);
+            return self.send_mb(r, tag, &shown).await;
         };
         let handler = Arc::clone(&self.handler);
         let store = handler.mail_store();
@@ -1824,7 +2031,7 @@ impl Session {
                     .await;
             }
         };
-        self.announce_expunged(&gone).await?;
+        self.resync().await?;
         if !gone.is_empty() {
             self.event(MailboxEventKind::Expunged {
                 folder,
@@ -2129,6 +2336,7 @@ impl Session {
             matches: u32::try_from(nums.len()).unwrap_or(u32::MAX),
             budget_exhausted: outcome.budget_exhausted,
         });
+        self.sync(Sync::quick(uid), BTreeMap::new()).await?;
         self.send(&p.search.ok, tag, Values::default()).await
     }
 
@@ -2231,6 +2439,7 @@ impl Session {
         let mime = MimeLimits {
             depth: p.limits.mime_depth_max,
             parts: p.limits.mime_parts_max,
+            keep_close_break: false,
         };
         let mut read: u64 = 0;
         let mut entries = Vec::with_capacity(matched.len());
@@ -2310,6 +2519,7 @@ impl Session {
             matches,
             budget_exhausted: exhausted,
         });
+        self.sync(Sync::quick(uid), BTreeMap::new()).await?;
         self.send(ok, tag, Values::default()).await
     }
 
@@ -2438,6 +2648,10 @@ impl Session {
         let store = handler.mail_store();
         let principal = self.principal();
         let mut implicit: Vec<u32> = Vec::new();
+        // The mod-sequences from before `\Seen` was set, for a product which reports the new
+        // ones on their own.
+        let modseq_after = p.fetch.implicit_seen_modseq_after && self.condstore;
+        let mut old_modseq: BTreeMap<u32, u64> = BTreeMap::new();
         if sets_seen {
             let unseen: Vec<u32> = match &self.state {
                 State::Selected(sel) => uids
@@ -2451,6 +2665,15 @@ impl Session {
                     .collect(),
                 _ => Vec::new(),
             };
+            if modseq_after && let State::Selected(sel) = &self.state {
+                old_modseq = unseen
+                    .iter()
+                    .filter_map(|&u| {
+                        let m = sel.msgs.get(sel.seq_of(u)?.checked_sub(1)?)?;
+                        Some((u, m.modseq))
+                    })
+                    .collect();
+            }
             if !unseen.is_empty()
                 && let Ok(updated) = store
                     .set_flags(
@@ -2481,12 +2704,23 @@ impl Session {
         let lim = self.mime_limits();
         let st = style.strings;
         let flags_requested = items.contains(&FetchItem::Flags);
+        // How many items are written ahead of the others.
+        let ahead = items
+            .iter()
+            .take_while(|i| {
+                let name = item_keyword(i);
+                p.fetch
+                    .items_ahead
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(name))
+            })
+            .count();
         let mut content_bytes = 0u64;
         let mut full = 0u32;
         let mut count = 0u32;
         let mut read_uids: Vec<u32> = Vec::with_capacity(uids.len());
         for &u in &uids {
-            let (seq, meta, flags) = match &self.state {
+            let (seq, mut meta, flags) = match &self.state {
                 State::Selected(sel) => {
                     match sel.seq_of(u).and_then(|s| Some((s, sel.msgs.get(s - 1)?))) {
                         Some((s, m)) => (s, m.clone(), sel.flags_with_recent(m, &p.flags.order)),
@@ -2505,19 +2739,31 @@ impl Session {
             };
             let top = needs_mime.then(|| mime::parse(&raw, lim));
             let mut out = format!("* {seq} FETCH (").into_bytes();
-            // Some products put the flags of a message just read before what was asked.
+            if let Some(&old) = old_modseq.get(&u) {
+                meta.modseq = old;
+            }
+            // Some products put the flags of a message just read before what was asked
+            // (after the items which are written ahead of the others).
             let flags_first = p.fetch.implicit_seen_first
                 && p.fetch.report_implicit_seen
                 && !flags_requested
                 && implicit.binary_search(&u).is_ok();
-            if flags_first {
-                out.extend_from_slice(format!("FLAGS ({flags}) ").as_bytes());
-                if self.condstore && !items.contains(&FetchItem::Modseq) {
-                    out.extend_from_slice(format!("MODSEQ ({}) ", meta.modseq).as_bytes());
-                }
+            let mut implicit_flags = format!("FLAGS ({flags})");
+            if self.condstore && !modseq_after && !items.contains(&FetchItem::Modseq) {
+                implicit_flags.push_str(&format!(" MODSEQ ({})", meta.modseq));
             }
+            let line_start = out.len();
             for (i, item) in items.iter().enumerate() {
-                if i > 0 {
+                if flags_first && i == ahead {
+                    if out.len() > line_start {
+                        out.push(b' ');
+                    }
+                    out.extend_from_slice(implicit_flags.as_bytes());
+                }
+                // Where this item begins, should it turn out to have no value.
+                let before_item = out.len();
+                let mut no_value = false;
+                if out.len() > line_start {
                     out.push(b' ');
                 }
                 match item {
@@ -2538,7 +2784,7 @@ impl Session {
                         } else {
                             let text = top
                                 .as_ref()
-                                .map(|t| preview::preview(&raw, t))
+                                .map(|t| preview::preview(&raw, t, p.limits.preview_scan_bytes_max))
                                 .unwrap_or_default();
                             if !*lazy {
                                 out.extend_from_slice(b"(FUZZY ");
@@ -2571,13 +2817,7 @@ impl Session {
                     FetchItem::Envelope => {
                         out.extend_from_slice(b"ENVELOPE ");
                         if let Some(t) = &top {
-                            fetch::envelope(
-                                &mut out,
-                                &raw,
-                                t,
-                                st,
-                                p.fetch.envelope_missing_host.as_bytes(),
-                            );
+                            fetch::envelope(&mut out, &raw, t, &style);
                         }
                     }
                     FetchItem::Body | FetchItem::BodyStructure => {
@@ -2624,6 +2864,7 @@ impl Session {
                             None => out.extend_from_slice(b" NIL"),
                             Some(None) => {
                                 unknown_cte = true;
+                                no_value = p.fetch.unknown_cte_omits_item;
                                 out.extend_from_slice(b" NIL");
                             }
                             Some(Some(d)) => {
@@ -2657,7 +2898,7 @@ impl Session {
                     FetchItem::Preview => {
                         let text = top
                             .as_ref()
-                            .map(|t| preview::preview(&raw, t))
+                            .map(|t| preview::preview(&raw, t, p.limits.preview_scan_bytes_max))
                             .unwrap_or_default();
                         out.extend_from_slice(b"PREVIEW ");
                         let st = self.string_style();
@@ -2674,6 +2915,7 @@ impl Session {
                             Some(Some(d)) => d.len(),
                             Some(None) => {
                                 unknown_cte = true;
+                                no_value = p.fetch.unknown_cte_omits_item;
                                 0
                             }
                             None => 0,
@@ -2726,16 +2968,31 @@ impl Session {
                         }
                     }
                 }
+                if no_value {
+                    out.truncate(before_item);
+                }
+            }
+            // A line with nothing to show says whose it is.
+            if out.len() == line_start {
+                out.extend_from_slice(format!("UID {u}").as_bytes());
             }
             let newly_seen = implicit.binary_search(&u).is_ok();
-            if newly_seen && self.uid_in_updates() && !items.contains(&FetchItem::Uid) {
+            if newly_seen
+                && !modseq_after
+                && self.uid_in_updates()
+                && !items.contains(&FetchItem::Uid)
+            {
                 out.extend_from_slice(format!(" UID {u}").as_bytes());
             }
-            if !flags_requested && !flags_first && p.fetch.report_implicit_seen && newly_seen {
-                out.extend_from_slice(format!(" FLAGS ({flags})").as_bytes());
-                if self.condstore && !items.contains(&FetchItem::Modseq) {
-                    out.extend_from_slice(format!(" MODSEQ ({})", meta.modseq).as_bytes());
-                }
+            // Where nothing stands behind the items written ahead, the flags close the line.
+            let trailing = if flags_first {
+                ahead >= items.len()
+            } else {
+                !flags_requested && p.fetch.report_implicit_seen && newly_seen
+            };
+            if trailing {
+                out.push(b' ');
+                out.extend_from_slice(implicit_flags.as_bytes());
             }
             out.extend_from_slice(b")\r\n");
             self.queue(&out).await?;
@@ -2761,6 +3018,26 @@ impl Session {
         if tag.is_empty() {
             return Ok(());
         }
+        if modseq_after && !implicit.is_empty() {
+            let mut out = Vec::new();
+            if let State::Selected(sel) = &self.state {
+                for &u in &implicit {
+                    let Some(seq) = sel.seq_of(u) else { continue };
+                    let Some(m) = sel.msgs.get(seq - 1) else {
+                        continue;
+                    };
+                    let body = format!("MODSEQ ({})", m.modseq);
+                    let body = self.with_uid(body, u, self.uid_in_updates());
+                    out.extend_from_slice(format!("* {seq} FETCH ({body})\r\n").as_bytes());
+                }
+            }
+            self.queue(&out).await?;
+        }
+        let how = Sync {
+            full: !implicit.is_empty(),
+            ..Sync::quick(uid)
+        };
+        self.sync(how, BTreeMap::new()).await?;
         if unknown_cte && let Some(r) = &p.fetch.unknown_cte {
             return self.send(r, tag, Values::default()).await;
         }
@@ -2915,8 +3192,10 @@ impl Session {
             }
         }
         self.refresh_modseqs().await;
-        let mut out = self.keyword_update();
+        let mut lines = BTreeMap::new();
+        let mut quiet: Vec<usize> = Vec::new();
         if let State::Selected(sel) = &self.state {
+            let with_uid = uid || self.uid_in_updates();
             for (u, _) in &updated {
                 let Some(seq) = sel.seq_of(*u) else { continue };
                 let Some(m) = sel.msgs.get(seq - 1) else {
@@ -2929,13 +3208,10 @@ impl Session {
                     // products stay silent about what they did not change).
                     let conditional = unchanged_since.is_some() && !p.store.unchanged_silent;
                     if self.condstore && (moved || conditional) {
-                        let body = match (uid || self.uid_in_updates(), p.fetch.uid_placement) {
-                            (false, _) => format!("MODSEQ ({})", m.modseq),
-                            (true, UidPlacement::First) => format!("UID {u} MODSEQ ({})", m.modseq),
-                            (true, UidPlacement::Last) => format!("MODSEQ ({}) UID {u}", m.modseq),
-                        };
-                        out.extend_from_slice(format!("* {seq} FETCH ({body})\r\n").as_bytes());
+                        let body = format!("MODSEQ ({})", m.modseq);
+                        lines.insert(seq, self.with_uid(body, *u, with_uid));
                     }
+                    quiet.push(seq);
                     continue;
                 }
                 if p.store.unchanged_silent
@@ -2945,22 +3221,17 @@ impl Session {
                 {
                     continue;
                 }
-                let uid = uid || self.uid_in_updates();
-                let body = if self.condstore && p.store.modseq_first {
-                    let fl = sel.flags_with_recent(m, &p.flags.order);
-                    let body = format!("MODSEQ ({}) FLAGS ({fl})", m.modseq);
-                    match (uid, p.fetch.uid_placement) {
-                        (false, _) => body,
-                        (true, UidPlacement::First) => format!("UID {} {body}", m.uid),
-                        (true, UidPlacement::Last) => format!("{body} UID {}", m.uid),
-                    }
-                } else {
-                    self.flag_items(sel, m, uid)
-                };
-                out.extend_from_slice(format!("* {seq} FETCH ({body})\r\n").as_bytes());
+                lines.insert(seq, self.update_items(sel, m, with_uid));
             }
         }
-        self.queue(&out).await?;
+        // Changes made elsewhere are told here too, with the UID when this command's own
+        // would carry it.
+        let how = Sync {
+            expunges: uid,
+            full: true,
+            uid: uid && (!silent || self.condstore),
+        };
+        self.sync(how, lines).await?;
         if !failed.is_empty()
             && let Some(c) = &p.condstore
         {
@@ -3040,7 +3311,8 @@ impl Session {
             return self.send_mb(r, tag, &shown).await;
         }
         let Some(to) = self.decode_name(dest) else {
-            return self.send_mb(&p.copy.trycreate, tag, &shown).await;
+            let r = self.undecodable(&p, dest, &p.copy.trycreate);
+            return self.send_mb(r, tag, &shown).await;
         };
         if let Some(r) = self.name_fault(&p, &to) {
             return self.send_mb(r, tag, &shown).await;
@@ -3126,9 +3398,13 @@ impl Session {
             }
             self.announce_expunged(&moved).await?;
         }
-        // The copies are new messages of the selected mailbox (RFC 3501 §5.2: EXISTS).
+        // The copies are new messages of the selected mailbox (RFC 3501 §5.2: EXISTS);
+        // otherwise this is a quick look for what happened elsewhere.
         if into_selected {
             self.resync().await?;
+        } else {
+            let how = Sync::quick(uid || is_move);
+            self.sync(how, BTreeMap::new()).await?;
         }
         if is_move {
             self.send(&p.copy.move_ok, tag, v).await
@@ -3155,7 +3431,8 @@ impl Session {
         let p = Arc::clone(&self.p);
         let shown = lossy(raw);
         let Some(folder) = self.decode_name(raw) else {
-            return Some((p.append.trycreate.clone(), shown));
+            let r = self.undecodable(&p, raw, &p.append.trycreate);
+            return Some((r.clone(), shown));
         };
         if let Some(r) = self.name_fault(&p, &folder) {
             return Some((r.clone(), shown));
@@ -3419,7 +3696,8 @@ impl Session {
         }
         let Some(folder) = self.decode_name(&s.mailbox) else {
             self.reject_literal(s.size, s.nonsync).await?;
-            return self.send_mb(&p.append.trycreate, tag, &shown).await;
+            let r = self.undecodable(&p, &s.mailbox, &p.append.trycreate);
+            return self.send_mb(r, tag, &shown).await;
         };
         if let Some(r) = self.name_fault(&p, &folder) {
             self.reject_literal(s.size, s.nonsync).await?;

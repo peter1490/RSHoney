@@ -52,6 +52,8 @@ pub trait MailStore: Send + Sync { /* folders, status, open, messages, read, sea
     nothing), expunged_since (QRESYNC), storage_quota (QUOTA),
     acl / set_acl (ACL; the default keeps none and refuses changes),
     metadata / set_metadata (METADATA; the same),
+    changes (a watch channel which tells IDLE and NOTIFY of changes; none by default),
+    absent_subscriptions / emptied_parents (names LSUB and LIST show without a mailbox),
     lock_maildrop / unlock_maildrop (POP3) */ }
 // MessageMeta.modseq and FolderStatus.highest_modseq carry CONDSTORE mod-sequences.
 MemoryStore::new(&StoreSeed, StoreLimits) -> Result<MemoryStore, PersonaError>;
@@ -157,21 +159,21 @@ The full table is in `src/template.rs`. `{{` and `}}` are literal braces.
 | `greeting` (cont.) | `preauth_principal` (store principal of a PREAUTH session, default `""`) |
 | `capabilities` | `plain`, `tls`, `authenticated`, `tls_authenticated` (optional). Extensions are switched on by appearing here: LITERAL+, LITERAL-, SASL-IR, IDLE, NAMESPACE, ID, ENABLE, UNSELECT, UIDPLUS, MOVE, CHILDREN, SPECIAL-USE, LOGINDISABLED, STARTTLS, AUTH=…, CONDSTORE, QRESYNC, ESEARCH, SEARCHRES, SORT, THREAD=ORDEREDSUBJECT, THREAD=REFERENCES, ACL (and RIGHTS=), METADATA, METADATA-SERVER, NOTIFY, LIST-EXTENDED, LIST-STATUS, QUOTA, MULTIAPPEND, BINARY, COMPRESS=DEFLATE, UTF8=ACCEPT, IMAP4rev2 (UTF8=ACCEPT, IMAP4rev2, CONDSTORE and QRESYNC also need `enable.enableable` where ENABLE applies) |
 | `syntax` | `line_ending` (crlf_only or lf_accepted), `verbs_case_insensitive`, `mailbox_encoding`, `mailbox_quoting`, `max_quoted_len`, `check_order` (`[enabled, state, arguments]` in any order), `expunge_order` (ascending or descending) |
-| `condstore` | required with CONDSTORE/QRESYNC: `highest_modseq` (SELECT line text), `closed` (`[CLOSED]` line text), `modified` (tagged reply of a STORE that failed UNCHANGEDSINCE, `{set}`), `vanished_ranges_max`; optional `expunge_ok` (tagged OK of an EXPUNGE that removed messages under QRESYNC, `{modseq}`) |
+| `condstore` | required with CONDSTORE/QRESYNC: `highest_modseq` (SELECT line text), `closed` (`[CLOSED]` line text), `modified` (tagged reply of a STORE that failed UNCHANGEDSINCE, `{set}`), `vanished_ranges_max`; optional `expunge_ok` (tagged OK of an EXPUNGE that removed messages under QRESYNC, `{modseq}`), `uid_only_with_qresync_enabled` |
 | `quota` | required with QUOTA: `root` (name of the single root), `ok`, `no_such_root`, `set_refused` (SETQUOTA is never allowed) |
 | `compress` | required with COMPRESS=DEFLATE: `ok`, `already_active`, `unknown_algorithm` |
 | `sort` | required with SORT or THREAD=: `sort_ok`, `thread_ok`. Charsets are `search.charsets` |
 | `acl` | required with ACL: `rights` (every right, in the order listed), `virtual_rights` (RFC 2086 `c` and `d` with what they stand for), `owner_rights`, `owner_always`, `others_always`, `listrights_optional` (tied groups), `keep_empty_entries`; replies `getacl_ok`, `setacl_ok`, `deleteacl_ok`, `listrights_ok`, `myrights_ok`, `bad_rights`, `bad_identifier`, `denied`, `refused` |
 | `metadata` | required with METADATA or METADATA-SERVER: `server_entries`, `server_writable`, `read_only`, `private`, `absent_as_nil`, `max_value`, `max_entries`; replies `get_ok`, `get_longentries`, `set_ok`, `bad_entry`, `denied`, `too_big`, `too_many`, `no_private`, `refused` |
 | `notify` | required with NOTIFY: `events` (those offered), `poll_secs`, `ok`, `bad_event` (`{arg}`: the events), `bad_arguments`, `too_complex` |
-| `limits` | `line_max`, `command_max`, `literal_max`, `literals_per_command`, `append_max`, `sequence_ranges_max`, `search_keys_max`, `nesting_max`, `fetch_items_max`, `id_fields_max`, `flags_max`, `mime_depth_max`, `mime_parts_max`, `search_scan_bytes_max`, `sort_messages_max` (default 10000), `sort_header_bytes_max` (default 32768), `acl_entries_max` (default 64), `acl_identifier_max` (default 128), `metadata_entry_max` (default 256), `notify_mailboxes_max` (default 256), `list_results_max`, `auth_line_max`, `auth_legs_max`, `session {max_input_bytes, max_secs, write_timeout_secs, close_grace_ms, close_grace_bytes}` |
+| `limits` | `line_max`, `command_max`, `literal_max`, `literals_per_command`, `append_max`, `sequence_ranges_max`, `search_keys_max`, `nesting_max`, `fetch_items_max`, `id_fields_max`, `flags_max`, `mime_depth_max`, `mime_parts_max`, `search_scan_bytes_max`, `sort_messages_max` (default 10000), `sort_header_bytes_max` (default 32768), `preview_scan_bytes_max` (default 1 MiB: most bytes of a part decoded for PREVIEW), `acl_entries_max` (default 64), `acl_identifier_max` (default 128), `metadata_entry_max` (default 256), `notify_mailboxes_max` (default 256), `list_results_max`, `auth_line_max`, `auth_legs_max`, `session {max_input_bytes, max_secs, write_timeout_secs, close_grace_ms, close_grace_bytes}` |
 | `timeouts` | `not_authenticated_secs`, `authenticated_secs`, `idle_secs`, `literal_secs`, `auth_secs`, `tls_handshake_secs`, `autologout` |
 | `commands` | verbs allowed per state: `not_authenticated`, `authenticated`, `selected` |
 | `errors` | `unknown_command`, `syntax_error`, `missing_tag`, `empty_line`, `needs_auth`, `needs_selected`, `already_authenticated`, `no_such_mailbox`, `read_only`, `invalid_sequence`, `server_failure`, `over_long_line {reply, tagged}`, `command_too_large`, `bad_limit`, `bad_limit_reply`, `shutdown` |
 | `literals` | `continuation`, `too_large`, `nonsync_too_large` (discard or disconnect), `nonsync_unadvertised` |
 | `starttls` | `ok`, `unavailable`, `already_active`, `pipelined_input` (discard, process or reject) |
-| `auth` | `login_ok`, `authenticate_ok`, `untagged_capability_on_success`, `login_failed`, `authenticate_failed`, `login_disabled`, `mechanisms {NAME: {kind: plain, login, cram_md5, xoauth2, oauthbearer or token_exchange}}`, `accept_unadvertised`, `cram_md5_challenge`, `login_username_prompt`, `login_password_prompt`, `empty_continuation`, `oauth_failure`, `final_token` (challenge or omit), `unsupported`, `cancelled`, `bad_base64`, `max_failures`, `too_many_failures` |
-| per-command replies | `id`, `enable`, `namespace`, `list` (attribute styles), `status`, `select` (`untagged` lines with `when` conditions, read-write and read-only OK), `mailboxes`, `list` also `root_attributes` (of `LIST "" ""`, default `[\Noselect]`), `fetch` (`uid_placement`, `header_fields_case`, `report_implicit_seen`, `internaldate_day`, `bodystructure_case`, `unknown_cte` (required with BINARY), `rfc2231_params` (raw, merge or decode), `envelope_missing_host`, `section_strings` (literal or quoted), `missing_section` (nil or empty)), `search` (`charsets`, `bad_charset`, `empty_trailing_space`, `esearch_order`), `store`, `copy`, `append` (`early_checks`, `multi_ok_uidplus` (`{set}` of UIDs; required with MULTIAPPEND and UIDPLUS), `empty_message` (a zero-length message cancels the APPEND; required with MULTIAPPEND)), `idle` (`continuation`, `keepalive`, `poll_secs`), `flags` (`mailbox`, `permanent`), `replies` |
+| `auth` | `login_ok`, `authenticate_ok`, `after_capability_ok` (the OK for a client which asked for CAPABILITY before authenticating; it gets the capabilities untagged first), `untagged_capability_on_success`, `login_failed`, `authenticate_failed`, `login_disabled`, `mechanisms {NAME: {kind: plain, login, cram_md5, xoauth2, oauthbearer or token_exchange}}`, `accept_unadvertised`, `cram_md5_challenge`, `login_username_prompt`, `login_password_prompt`, `empty_continuation`, `oauth_failure`, `final_token` (challenge or omit), `unsupported`, `cancelled`, `bad_base64`, `max_failures`, `too_many_failures` |
+| per-command replies | `id`, `enable`, `namespace`, `list` (attribute styles), `status`, `select` (`untagged` lines with `when` conditions, read-write and read-only OK), `mailboxes`, `list` also `root_attributes` (of `LIST "" ""`, default `[\Noselect]`), `fetch` (`uid_placement`, `header_fields_case`, `report_implicit_seen`, `internaldate_day`, `bodystructure_case`, `unknown_cte` (required with BINARY), `rfc2231_params` (raw, merge or decode), `envelope_missing_host`, `section_strings` (literal or quoted), `missing_section` (nil or empty)), `search` (`charsets`, `bad_charset`, `empty_trailing_space`, `esearch_order`), `store`, `copy`, `append` (`early_checks`, `multi_ok_uidplus` (`{set}` of UIDs; required with MULTIAPPEND and UIDPLUS), `empty_message` (a zero-length message cancels the APPEND; required with MULTIAPPEND)), `idle` (`continuation`, `keepalive`, `poll_secs`, `push_delay_ms`: how soon after a change it is pushed, with a store that tells of changes), `flags` (`mailbox`, `permanent`), `replies` |
 
 **POP3 (`Pop3Persona`):**
 
@@ -200,17 +202,21 @@ The full table is in `src/template.rs`. `{{` and `}}` are literal braces.
 | Arguments | `syntax.tag_max`, `id_arguments` (pairs, keyed_list or any), `lenient_quoted_escapes`, `trailing_space_ignored`, `open_partials`, `part_zero`, `changed_since_zero`, `empty_select_options`; also in `not_authenticated`: `tag_max`, `id_arguments` |
 | Errors | `errors.argument_errors` by reason (`incomplete`, `invalid_atom_byte`, `atom_8bit`, `nul_in_string`, …; `VERB:reason` for one command), `refused_commands`, `bad_count_resets_on_success` |
 | Login failures | `auth.penalty` (delay rising per address), `failure_jitter_ms`, `rejected_early`, `username_chars`, `foreign_authzid_refused`, `continuation_untrimmed`, `login_disabled_untagged`, `login_disabled_mechanisms`, `bad_base64_initial` |
-| Mailbox replies | `list.*` (RETURN and extended data order), `status.item_order`, `status.ok_selected`, `status.echo_requested_name`, `select.keyword_update`, `select.new_messages_recent`, `select.closes_first`, `mailboxes.*` (with `name_rules`, `delete_root`, `rename_same`, `rename_inbox`, `rename_target_exists`), `fetch.*` (`items_ahead`, `header_fields_keep_quotes`, `seeded_save_date`), `store.*` (`modseq_first`), `copy.no_messages`, `append.judged_before_literal`, `append.replace`, `sort.empty_thread_space`, `idle.keepalive.aligned`, `idle.exact_done`, `replies.expunge_read_only`, NOTIFY strictness |
+| Mailbox replies | `list.*` (RETURN and extended data order, `implied_parents`), `status.item_order`, `status.ok_selected`, `status.echo_requested_name`, `select.keyword_update`, `select.new_messages_recent`, `select.closes_first`, `mailboxes.*` (with `name_rules`, `delete_root`, `rename_same`, `rename_inbox`, `rename_target_exists`, `undecodable_name`), `fetch.*` (`items_ahead`, `header_fields_keep_quotes`, `seeded_save_date`, `implicit_seen_modseq_after`, `unknown_cte_omits_item`), `store.*` (`modseq_first`), `copy.no_messages`, `append.judged_before_literal`, `append.replace`, `sort.empty_thread_space`, `idle.keepalive.aligned`, `idle.exact_done`, `replies.expunge_read_only`, NOTIFY strictness |
+| Message descriptions | `fetch.envelope`: `combine_duplicates`, `collapse_text`, `missing_mailbox`, `syntax_error_host`, `invalid_route`; `fetch.structure`: `text_charset`, `default_encoding`, `unterminated_line_not_counted`, `language_list_always`, `broken_type_shown`, `empty_disposition_shown`, `closing_delimiter_line_break_kept`; `fetch.header_blanks_kept` |
 
 | Area | POP3 fields |
 |---|---|
 | Login phase | `not_authenticated`: `line_max`, `sasl_line_max`, `over_long_line`, `unknown_command`, `bad_limit` |
 | Reading the line | `syntax.nul_ends_line`, `over_long_at_once`, `echo_bytes_unchanged` |
 | Arguments | `syntax.arguments_skip_spaces`, `auth_splits_once`; `errors.number_too_large`, `size_too_large`, `refused_commands` |
-| Errors and login | `errors.trailing_noise`, `invalid_size`, `size_noise`, `bad_count_resets_on_success`; `auth.penalty`, `failure_jitter_ms`, `rejected_early`, `username_chars`, `bad_base64_initial`, `user_takes_rest`, `plaintext_disabled_mechanisms`; `replies.quit_deleted_ok` |
+| Errors and login | `errors.trailing_noise`, `invalid_size`, `size_noise`, `noise_keeps_cr`, `bad_count_resets_on_success`; `maildrop.seen_at_quit`; `auth.penalty`, `failure_jitter_ms`, `rejected_early`, `username_chars`, `bad_base64_initial`, `user_takes_rest`, `plaintext_disabled_mechanisms`; `replies.quit_deleted_ok` |
 
 `StoreSeed.new_folders_unsubscribed` leaves folders made with CREATE unsubscribed;
-`StoreSeed.wildcard_names` lets a name hold `%` and `*`.
+`StoreSeed.wildcard_names` lets a name hold `%` and `*`; `parents_implied` makes CREATE of
+`a.b.c` make that mailbox only, its parents listed as such without existing;
+`subscriptions_by_name` keeps a subscription when its mailbox is deleted or renamed;
+`bare_lf_as_crlf` keeps an uploaded message with CRLF line endings.
 
 Offering REPLACE, SAVEDATE, WITHIN, SORT=DISPLAY, THREAD=REFS or a `…=FUZZY` capability
 switches the commands, items and keys of those on.
@@ -253,18 +259,20 @@ switches the commands, items and keys of those on.
 **Compared with a real server** (Dovecot 2.4.1, the lab reference `lab/refs/dovecot-2.4.1`;
 what exactly, and what is left out, is in the fixture's PROVENANCE):
 
-- `tests/dovecot_parity.rs` replays 296 captured conversations, 2175 exchanges, against the
+- `tests/dovecot_parity.rs` replays 341 captured conversations, 2877 exchanges, against the
   captured persona and compares reply bytes, connection ends and imposed delays: greetings
   and capabilities, STARTTLS/STLS, every login path with its delays and growth, the mailbox,
-  message and extension commands (IDLE, NAMESPACE, ID, ENABLE, CONDSTORE, QRESYNC, SORT,
-  THREAD, ESEARCH, NOTIFY, COMPRESS, PREVIEW, SAVEDATE, REPLACE, literals), POP3 in both
-  states, malformed input, limits, timeouts and the disconnect after bad commands. 10
-  exchanges differ by choice or as quirks and 31 more are gaps (below); both are listed in
-  the test with the reason, and each must still differ. 120 of the conversations were
-  recorded after the persona was written and then used to complete it.
-- `tests/real_clients.rs` runs `imaplib`, `poplib`, `curl` and `openssl s_client` (76 steps)
-  and compares what they print with what they printed against the reference. Skipped when one
-  of them is missing.
+  message and extension commands (IDLE with changes made by other connections, NAMESPACE, ID,
+  ENABLE, CONDSTORE, QRESYNC, SORT, THREAD, ESEARCH, NOTIFY, COMPRESS, PREVIEW, SAVEDATE,
+  REPLACE, literals), ENVELOPE and BODYSTRUCTURE of well- and ill-formed uploaded messages,
+  POP3 in both states, malformed input, limits, timeouts and the disconnect after bad
+  commands. 10 exchanges differ by choice or as quirks and 42 more are gaps (below); both are
+  listed in the test with the reason, and each must still differ. Many conversations were
+  recorded to complete the persona or the engine, so their replay is a regression check; the
+  PROVENANCE says which were recorded before the code that answers them.
+- `tests/real_clients.rs` runs `imaplib`, `poplib`, plain TLS sockets, `curl` and
+  `openssl s_client` (86 steps) and compares what they print with what they printed against
+  the reference. Skipped when one of them is missing.
 - `tests/dovecot_hostile.rs`: property tests of both engines with the captured persona,
   input cut into pieces.
 
@@ -305,7 +313,9 @@ What the suites cover:
   and the POP3 lock released by QUIT, disconnect and a cancelled session.
 - **Proptests:** arbitrary bytes into all personas, arbitrary command sequences after login
   (including the extension commands), and arbitrary bytes as a DEFLATE stream. Every session
-  must end, without a panic, with bounded buffers.
+  must end, without a panic, with bounded buffers. Messages glued from header syntax, MIME
+  delimiters and arbitrary bytes are described as ENVELOPE and BODYSTRUCTURE, and headers and
+  HTML parts of megabytes are read within a time bound.
 
 ## Known gaps
 
@@ -315,14 +325,22 @@ What the suites cover:
   `RETURN (RELEVANCY)` and `INTHREAD`. A client that uses them sees an error where the
   reference answers.
 - **Against Dovecot 2.4.1, other:** APPEND above `limits.append_max` is refused (the reference
-  takes any size); after ENABLE in a selected mailbox the reference repeats HIGHESTMODSEQ
+  takes any size). After ENABLE in a selected mailbox the reference repeats HIGHESTMODSEQ
   once; when CONDSTORE is first enabled on a selected mailbox the reference gives every
-  message the highest mod-sequence, the engine keeps the seeded ones; folders created in a
-  session are listed in seed order, not directory order; the `\Marked`/`\UnMarked`
-  attributes are not sent; REPLACE in a read-only mailbox and the reading of a broken APPEND
-  line differ; `PREVIEW` of HTML mail is cruder; line limits are exact only for the commands
-  measured; the TLS alerts come from the `TlsUpgrader`, not from this crate. Probing new
-  inputs found differences in each round, so others are likely.
+  message the highest mod-sequence, the engine keeps the seeded ones; after one session has
+  enabled CONDSTORE the reference adds HIGHESTMODSEQ to the SELECT of all. SEARCH looks at
+  the mailbox as it is, the reference at what the session has been told of it (flags changed
+  elsewhere and messages whose EXPUNGE is pending). Folders created in a session are listed
+  in seed order, not directory order; the `\Marked`/`\UnMarked` attributes are not sent.
+  REPLACE in a read-only mailbox and the reading of a broken APPEND line differ. By reading
+  the reference's source, not captured: a line which only begins with a multipart boundary is
+  a delimiter there, and not here; RFC 2231 values in charsets other than UTF-8, US-ASCII and
+  ISO-8859-1 are converted there, and stay encoded here. Line limits are exact only for the
+  commands measured; the TLS alerts come from the `TlsUpgrader`, not from this crate. Probing
+  new inputs found differences in each round, so others are likely.
+- **User names:** the reference lower-cases them (`LOGIN JSMITH` opens the mailbox of
+  `jsmith`). The engine hands the name to the `AuthPolicy` as typed; the policy decides.
+- **Order of replies:** the engine answers pipelined commands in the order received.
 - **A client that leaves:** bytes still on their way when a connection is reset never reach
   the server's memory. CRAM-MD5, SCRAM and token exchanges are not run for a client that
   cannot be answered: their later lines answer a challenge it never got, and are recorded as
@@ -351,8 +369,8 @@ What the suites cover:
     `/private` are stored alike (one user owns the mailbox); no unsolicited METADATA
     responses and no ENABLE METADATA; a command names at most 64 entries. What access lists
     and annotations grow by counts against the principal's append budget.
-  - NOTIFY: changes are found by looking at the store (every `notify.poll_secs`, during
-    IDLE and before each command), and whatever a command of this client changed counts as
+  - NOTIFY: changes are found by looking at the store (when the store tells of a change, else
+    every `notify.poll_secs`; during IDLE and before each command), and whatever a command of this client changed counts as
     seen, including what another session changed during that command. A rename shows as a
     deletion and a creation (no OLDNAME), AnnotationChange never fires (no message
     annotations), the CONTEXT extensions of §7 are absent, and NOTIFY NONE only removes the
@@ -361,8 +379,9 @@ What the suites cover:
     collation; a message is linked to at most 256 ancestors, so a longer chain is split; a
     command orders at most `limits.sort_messages_max` matches and reads at most
     `search_scan_bytes_max` of headers (the event says when that cut something).
-  - CONDSTORE/QRESYNC: every FETCH that returns FLAGS also returns MODSEQ once CONDSTORE is
-    on (the engine's reading of RFC 7162). NOMODSEQ mailboxes are not modelled. The
+  - CONDSTORE/QRESYNC: by default every FETCH that returns FLAGS also returns MODSEQ once
+    CONDSTORE is on (the engine's reading of RFC 7162; `fetch.modseq_with_flags`, which the
+    captured persona turns off). NOMODSEQ mailboxes are not modelled. The
     `MemoryStore` keeps 4096 vanished UIDs per folder; an older `modseq` falls back to
     announcing every UID not present.
   - BINARY: base64 and quoted-printable are removed; any other transfer encoding sends the

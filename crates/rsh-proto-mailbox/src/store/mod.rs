@@ -459,6 +459,31 @@ pub trait MailStore: Send + Sync + 'static {
         Box::pin(async { Err(StoreError::LimitReached("annotations".into())) })
     }
 
+    /// A receiver which sees a new value whenever the mailboxes of `principal` may have
+    /// changed, so that a session which waits (IDLE, NOTIFY) can look at once. `None`, the
+    /// default: the store cannot tell, and waiting sessions look every so often.
+    fn changes(&self, principal: &str) -> Option<tokio::sync::watch::Receiver<u64>> {
+        let _ = principal;
+        None
+    }
+
+    /// Names which are subscribed although no mailbox has them, each with the special use
+    /// its mailbox had: a store which keeps subscriptions by name. None by default.
+    fn absent_subscriptions<'a>(
+        &'a self,
+        principal: &'a str,
+    ) -> BoxFuture<'a, Vec<(String, Option<String>)>> {
+        let _ = principal;
+        Box::pin(async { Vec::new() })
+    }
+
+    /// Mailboxes deleted while they had children and not made since. A parent without a
+    /// mailbox which is not named here was never one. None by default.
+    fn emptied_parents<'a>(&'a self, principal: &'a str) -> BoxFuture<'a, Vec<String>> {
+        let _ = principal;
+        Box::pin(async { Vec::new() })
+    }
+
     /// Takes the exclusive maildrop lock of `principal` for `holder` (POP3, RFC 1939 §8).
     /// Returns `false` when another holder has it. Stores without locking always grant it.
     fn lock_maildrop<'a>(&'a self, principal: &'a str, holder: u64) -> BoxFuture<'a, bool> {

@@ -81,16 +81,25 @@ impl AuthPolicy for LabAccounts {
 /// Time on the day of the capture, running from the moment it is made.
 pub struct LabEnv {
     origin: tokio::time::Instant,
+    start: u64,
     state: AtomicU64,
 }
 
 /// 2026-12-23T19:00:00Z.
 pub const CAPTURE_TIME: u64 = 1_798_052_400;
+/// 2026-12-24T04:00:00Z, the day of the second round of captures.
+pub const SECOND_CAPTURE_TIME: u64 = 1_798_084_800;
 
 impl LabEnv {
     pub fn shared() -> Arc<dyn Env> {
+        Self::at(CAPTURE_TIME)
+    }
+
+    /// The clock of a capture made at `start` (seconds since the epoch).
+    pub fn at(start: u64) -> Arc<dyn Env> {
         Arc::new(Self {
             origin: tokio::time::Instant::now(),
+            start,
             state: AtomicU64::new(0x5EED),
         })
     }
@@ -98,7 +107,7 @@ impl LabEnv {
 
 impl Env for LabEnv {
     fn now(&self) -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(CAPTURE_TIME) + self.monotonic()
+        UNIX_EPOCH + Duration::from_secs(self.start) + self.monotonic()
     }
 
     fn monotonic(&self) -> Duration {

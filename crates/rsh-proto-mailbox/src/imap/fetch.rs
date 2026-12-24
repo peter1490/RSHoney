@@ -7,6 +7,10 @@ use super::parser::{Section, SectionText};
 use super::wire::{self, StringStyle};
 use crate::mime::{self, Address, Part};
 use crate::persona::{BodyCase, FieldCase, Rfc2231Mode};
+use crate::persona::{EnvelopeStyle, StructureStyle};
+
+/// Most fields of one name read for an ENVELOPE.
+const MAX_DUPLICATES: usize = 16;
 
 /// Layout choices of one persona.
 #[derive(Clone, Debug)]
@@ -19,6 +23,9 @@ pub(crate) struct FetchStyle {
     pub rfc2231: Rfc2231Mode,
     /// Host of an ENVELOPE address without a domain.
     pub missing_host: String,
+    pub envelope: EnvelopeStyle,
+    pub structure: StructureStyle,
+    pub header_blanks_kept: bool,
 }
 
 fn cased(s: &str, c: BodyCase) -> String {
@@ -30,18 +37,68 @@ fn cased(s: &str, c: BodyCase) -> String {
 }
 
 /// A header value, unfolded and trimmed; `None` when absent.
-fn header_value(raw: &[u8], part: &Part, name: &str) -> Option<Vec<u8>> {
-    part.field(raw, name).map(mime::unfold)
+/// A header value as a text of ENVELOPE or BODYSTRUCTURE: unfolded and, unless the style
+/// keeps them, without surrounding blanks.
+fn header_text(v: &[u8], st: &FetchStyle) -> Vec<u8> {
+    if !st.header_blanks_kept {
+        return mime::unfold(v);
+    }
+    let start = v
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t'))
+        .unwrap_or(v.len());
+    v.iter()
+        .skip(start)
+        .copied()
+        .filter(|b| !matches!(b, b'\r' | b'\n'))
+        .collect()
 }
 
-fn address_list(out: &mut Vec<u8>, value: Option<&[u8]>, st: StringStyle, missing_host: &[u8]) {
-    let list = value.map(mime::parse_addresses).unwrap_or_default();
+fn header_value(raw: &[u8], part: &Part, name: &str, st: &FetchStyle) -> Option<Vec<u8>> {
+    part.field(raw, name).map(|v| header_text(v, st))
+}
+
+/// Subjects and display names: quoted as they are when nothing in them needs care, else
+/// (with `collapse_text`) a literal with NUL replaced and white space collapsed.
+fn text(out: &mut Vec<u8>, v: &[u8], st: &FetchStyle) {
+    let is_space = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
+    let plain = !v
+        .iter()
+        .any(|&b| b >= 0x80 || matches!(b, 0 | b'\r' | b'\n' | b'\t' | b'"' | b'\\'))
+        && v.first() != Some(&b' ')
+        && v.last() != Some(&b' ')
+        && !v.windows(2).any(|w| w == b"  ");
+    if !st.envelope.collapse_text || plain {
+        wire::string(out, v, st.strings);
+        return;
+    }
+    let mut kept = Vec::with_capacity(v.len());
+    for word in v.split(|&b| is_space(b)).filter(|w| !w.is_empty()) {
+        if !kept.is_empty() {
+            kept.push(b' ');
+        }
+        kept.extend(word.iter().map(|&b| if b == 0 { 0x80 } else { b }));
+    }
+    if kept.is_empty() {
+        out.extend_from_slice(b"\"\"");
+    } else {
+        wire::literal(out, &kept);
+    }
+}
+
+fn address_list(out: &mut Vec<u8>, values: &[&[u8]], st: &FetchStyle) {
+    let list: Vec<Address> = values
+        .iter()
+        .flat_map(|v| mime::parse_addresses(v))
+        .take(mime::MAX_ADDRESSES)
+        .collect();
     if list.is_empty() {
         out.extend_from_slice(b"NIL");
         return;
     }
+    let marks = &st.envelope;
     out.push(b'(');
-    for a in list.iter().take(mime::MAX_ADDRESSES) {
+    for a in &list {
         out.push(b'(');
         match a {
             Address::Mailbox {
@@ -49,19 +106,37 @@ fn address_list(out: &mut Vec<u8>, value: Option<&[u8]>, st: StringStyle, missin
                 route,
                 local,
                 domain,
+                unreadable,
+                bad_route,
             } => {
-                wire::nstring(out, name.as_deref(), st);
+                match name {
+                    Some(n) => text(out, n, st),
+                    None => out.extend_from_slice(b"NIL"),
+                }
                 out.push(b' ');
-                wire::nstring(out, route.as_deref(), st);
+                let route = match &marks.invalid_route {
+                    Some(mark) if *bad_route => Some(mark.as_bytes()),
+                    _ => route.as_deref(),
+                };
+                wire::nstring(out, route, st.strings);
                 out.push(b' ');
-                wire::string(out, local, st);
+                let missing = marks.missing_mailbox.as_deref().unwrap_or("");
+                wire::string(
+                    out,
+                    local.as_deref().unwrap_or(missing.as_bytes()),
+                    st.strings,
+                );
                 out.push(b' ');
                 // A NIL host would read as group syntax; a string keeps the address.
-                wire::string(out, domain.as_deref().unwrap_or(missing_host), st);
+                let host = match &marks.syntax_error_host {
+                    Some(mark) if *unreadable => mark.as_bytes(),
+                    _ => domain.as_deref().unwrap_or(st.missing_host.as_bytes()),
+                };
+                wire::string(out, host, st.strings);
             }
             Address::GroupStart(name) => {
                 out.extend_from_slice(b"NIL NIL ");
-                wire::string(out, name, st);
+                wire::string(out, name, st.strings);
                 out.extend_from_slice(b" NIL");
             }
             Address::GroupEnd => out.extend_from_slice(b"NIL NIL NIL NIL"),
@@ -72,35 +147,60 @@ fn address_list(out: &mut Vec<u8>, value: Option<&[u8]>, st: StringStyle, missin
 }
 
 /// The ENVELOPE structure of the message entity `part`.
-pub(crate) fn envelope(
-    out: &mut Vec<u8>,
-    raw: &[u8],
-    part: &Part,
-    st: StringStyle,
-    missing_host: &[u8],
-) {
-    let date = header_value(raw, part, "Date");
-    let subject = header_value(raw, part, "Subject");
-    let from = header_value(raw, part, "From");
-    let sender = header_value(raw, part, "Sender").or_else(|| from.clone());
-    let reply_to = header_value(raw, part, "Reply-To").or_else(|| from.clone());
-    let to = header_value(raw, part, "To");
-    let cc = header_value(raw, part, "Cc");
-    let bcc = header_value(raw, part, "Bcc");
-    let in_reply_to = header_value(raw, part, "In-Reply-To");
-    let message_id = header_value(raw, part, "Message-ID");
+pub(crate) fn envelope(out: &mut Vec<u8>, raw: &[u8], part: &Part, st: &FetchStyle) {
+    let combine = st.envelope.combine_duplicates;
+    // Every field of a name (or the first), as written after its colon.
+    let fields = |name: &str| -> Vec<&[u8]> {
+        let all = part.fields.iter().filter_map(|f| {
+            let n = raw.get(f.name.clone())?;
+            n.eq_ignore_ascii_case(name.as_bytes())
+                .then(|| raw.get(f.value.clone()))?
+        });
+        all.take(if combine { MAX_DUPLICATES } else { 1 }).collect()
+    };
+    let last = |name: &str| fields(name).pop();
+    let string = |out: &mut Vec<u8>, name: &str| {
+        let value = last(name).map(|v| header_text(v, st));
+        wire::nstring(out, value.as_deref(), st.strings);
+    };
     out.push(b'(');
-    wire::nstring(out, date.as_deref(), st);
+    string(out, "Date");
     out.push(b' ');
-    wire::nstring(out, subject.as_deref(), st);
-    for a in [&from, &sender, &reply_to, &to, &cc, &bcc] {
+    match last("Subject") {
+        // Leading blanks belong to the header syntax, not to the text.
+        Some(v) if st.envelope.collapse_text => {
+            let start = v
+                .iter()
+                .position(|b| !matches!(b, b' ' | b'\t'))
+                .unwrap_or(v.len());
+            text(out, v.get(start..).unwrap_or(&[]), st);
+        }
+        v => wire::nstring(out, v.map(mime::unfold).as_deref(), st.strings),
+    }
+    let from = fields("From");
+    let or_from = |name: &str| {
+        let v = fields(name);
+        if v.iter().all(|v| mime::parse_addresses(v).is_empty()) {
+            from.clone()
+        } else {
+            v
+        }
+    };
+    for a in [
+        &from,
+        &or_from("Sender"),
+        &or_from("Reply-To"),
+        &fields("To"),
+        &fields("Cc"),
+        &fields("Bcc"),
+    ] {
         out.push(b' ');
-        address_list(out, a.as_deref(), st, missing_host);
+        address_list(out, a, st);
     }
     out.push(b' ');
-    wire::nstring(out, in_reply_to.as_deref(), st);
+    string(out, "In-Reply-To");
     out.push(b' ');
-    wire::nstring(out, message_id.as_deref(), st);
+    string(out, "Message-ID");
     out.push(b')');
 }
 
@@ -130,12 +230,14 @@ fn params(out: &mut Vec<u8>, p: &[(String, String)], st: &FetchStyle) {
 }
 
 fn disposition(out: &mut Vec<u8>, raw: &[u8], part: &Part, st: &FetchStyle) {
-    let Some(v) = part.field(raw, "Content-Disposition") else {
+    let parsed = part
+        .field(raw, "Content-Disposition")
+        .and_then(mime::parse_params_value);
+    let Some((value, p)) = parsed else {
         out.extend_from_slice(b"NIL");
         return;
     };
-    let (value, p) = mime::parse_params_value(v);
-    if value.is_empty() {
+    if value.is_empty() && !st.structure.empty_disposition_shown {
         out.extend_from_slice(b"NIL");
         return;
     }
@@ -148,19 +250,13 @@ fn disposition(out: &mut Vec<u8>, raw: &[u8], part: &Part, st: &FetchStyle) {
 }
 
 fn language(out: &mut Vec<u8>, raw: &[u8], part: &Part, st: &FetchStyle) {
-    let Some(v) = header_value(raw, part, "Content-Language") else {
-        out.extend_from_slice(b"NIL");
-        return;
-    };
-    let langs: Vec<&[u8]> = v
-        .split(|&b| b == b',')
-        .map(crate::sasl::trim_ws)
-        .filter(|s| !s.is_empty())
-        .take(32)
-        .collect();
+    let langs = part
+        .field(raw, "Content-Language")
+        .map(|v| mime::atom_list(v, 32))
+        .unwrap_or_default();
     match langs.as_slice() {
         [] => out.extend_from_slice(b"NIL"),
-        [one] => wire::string(out, one, st.strings),
+        [one] if !st.structure.language_list_always => wire::string(out, one, st.strings),
         many => {
             out.push(b'(');
             for (i, l) in many.iter().enumerate() {
@@ -180,14 +276,15 @@ fn extension(out: &mut Vec<u8>, raw: &[u8], part: &Part, st: &FetchStyle) {
     out.push(b' ');
     language(out, raw, part, st);
     out.push(b' ');
-    let loc = header_value(raw, part, "Content-Location");
+    let loc = header_value(raw, part, "Content-Location", st);
     wire::nstring(out, loc.as_deref(), st.strings);
 }
 
-/// Text lines of a body: LF count, plus one for an unterminated last line.
-fn line_count(body: &[u8]) -> usize {
+/// Text lines of a body: LF count, plus (unless the style says otherwise) one for an
+/// unterminated last line.
+fn line_count(body: &[u8], st: &FetchStyle) -> usize {
     let lf = body.iter().filter(|&&b| b == b'\n').count();
-    if body.last().is_some_and(|&b| b != b'\n') {
+    if !st.structure.unterminated_line_not_counted && body.last().is_some_and(|&b| b != b'\n') {
         lf.saturating_add(1)
     } else {
         lf
@@ -222,50 +319,77 @@ pub(crate) fn body_structure(
         return;
     }
     let body = raw.get(part.body.clone()).unwrap_or(&[]);
-    wire::string(
-        out,
-        cased(&part.ctype.mtype, st.case).as_bytes(),
-        st.strings,
-    );
+    // A type which could not be read is shown as far as it goes, if the style says so.
+    let broken = part
+        .ctype
+        .broken
+        .as_deref()
+        .filter(|_| st.structure.broken_type_shown);
+    let (mtype, subtype) = match broken {
+        Some(main) => (main, ""),
+        None => (part.ctype.mtype.as_str(), part.ctype.subtype.as_str()),
+    };
+    let is_text = mtype.eq_ignore_ascii_case("text");
+    wire::string(out, cased(mtype, st.case).as_bytes(), st.strings);
     out.push(b' ');
-    wire::string(
-        out,
-        cased(&part.ctype.subtype, st.case).as_bytes(),
-        st.strings,
-    );
+    wire::string(out, cased(subtype, st.case).as_bytes(), st.strings);
     out.push(b' ');
-    params(out, &part.ctype.params, st);
+    let mut type_params = match broken {
+        Some(_) => Vec::new(),
+        None => part.ctype.params.clone(),
+    };
+    if let Some(charset) = &st.structure.text_charset
+        && is_text
+        && !type_params
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("charset"))
+    {
+        type_params.push(("charset".to_owned(), charset.clone()));
+    }
+    params(out, &type_params, st);
     out.push(b' ');
-    let id = header_value(raw, part, "Content-ID");
+    let id = header_value(raw, part, "Content-ID", st);
     wire::nstring(out, id.as_deref(), st.strings);
     out.push(b' ');
-    let desc = header_value(raw, part, "Content-Description");
+    let desc = header_value(raw, part, "Content-Description", st);
     wire::nstring(out, desc.as_deref(), st.strings);
     out.push(b' ');
-    let enc = header_value(raw, part, "Content-Transfer-Encoding")
-        .map(|e| String::from_utf8_lossy(&e).into_owned())
-        .filter(|e| !e.is_empty());
-    let enc = match (enc, st.case) {
-        (Some(e), c) => cased(&e, c),
-        (None, BodyCase::Lower) => "7bit".to_owned(),
-        (None, _) => "7BIT".to_owned(),
+    let enc = match &st.structure.default_encoding {
+        Some(default) => part
+            .field(raw, "Content-Transfer-Encoding")
+            .and_then(mime::single_token)
+            .map_or_else(
+                || default.clone(),
+                |e| cased(&String::from_utf8_lossy(e), st.case),
+            ),
+        None => {
+            let written = header_value(raw, part, "Content-Transfer-Encoding", st)
+                .map(|e| String::from_utf8_lossy(&e).into_owned())
+                .filter(|e| !e.is_empty());
+            match written {
+                Some(e) => cased(&e, st.case),
+                None if st.case == BodyCase::Lower => "7bit".to_owned(),
+                None => "7BIT".to_owned(),
+            }
+        }
     };
     wire::string(out, enc.as_bytes(), st.strings);
     out.extend_from_slice(format!(" {}", body.len()).as_bytes());
-    if part.ctype.is_message()
+    if broken.is_none()
+        && part.ctype.is_message()
         && let Some(m) = &part.message
     {
         out.push(b' ');
-        envelope(out, raw, m, st.strings, st.missing_host.as_bytes());
+        envelope(out, raw, m, st);
         out.push(b' ');
         body_structure(out, raw, m, extended, st);
-        out.extend_from_slice(format!(" {}", line_count(body)).as_bytes());
-    } else if part.ctype.mtype.eq_ignore_ascii_case("text") {
-        out.extend_from_slice(format!(" {}", line_count(body)).as_bytes());
+        out.extend_from_slice(format!(" {}", line_count(body, st)).as_bytes());
+    } else if is_text {
+        out.extend_from_slice(format!(" {}", line_count(body, st)).as_bytes());
     }
     if extended {
         out.push(b' ');
-        let md5 = header_value(raw, part, "Content-MD5");
+        let md5 = header_value(raw, part, "Content-MD5", st);
         wire::nstring(out, md5.as_deref(), st.strings);
         extension(out, raw, part, st);
     }
@@ -448,6 +572,7 @@ mod tests {
     use crate::mime::MimeLimits;
 
     const LIM: MimeLimits = MimeLimits {
+        keep_close_break: false,
         depth: 16,
         parts: 256,
     };
@@ -463,6 +588,9 @@ mod tests {
             },
             rfc2231: Rfc2231Mode::Raw,
             missing_host: String::new(),
+            envelope: EnvelopeStyle::default(),
+            structure: StructureStyle::default(),
+            header_blanks_kept: false,
         }
     }
 
@@ -557,7 +685,7 @@ mod tests {
         let raw = b"Date: Mon, 2 Mar 2026 10:00:00 +0100\r\nSubject: =?utf-8?Q?r=C3=A9sum=C3=A9?=\r\nFrom: \"Doe, Jane\" <jane@corp.test>\r\nTo: undisclosed-recipients:;\r\nMessage-ID: <1@corp.test>\r\n\r\nx";
         let top = mime::parse(raw, LIM);
         let mut out = Vec::new();
-        envelope(&mut out, raw, &top, style(BodyCase::Upper).strings, b"");
+        envelope(&mut out, raw, &top, &style(BodyCase::Upper));
         assert_eq!(
             String::from_utf8_lossy(&out),
             "(\"Mon, 2 Mar 2026 10:00:00 +0100\" \"=?utf-8?Q?r=C3=A9sum=C3=A9?=\" ((\"Doe, Jane\" NIL \"jane\" \"corp.test\")) ((\"Doe, Jane\" NIL \"jane\" \"corp.test\")) ((\"Doe, Jane\" NIL \"jane\" \"corp.test\")) ((NIL NIL \"undisclosed-recipients\" NIL)(NIL NIL NIL NIL)) NIL NIL NIL \"<1@corp.test>\")"
@@ -577,6 +705,132 @@ mod tests {
             let s = bs(raw, true, BodyCase::Upper);
             assert!(s.starts_with('(') && s.ends_with(')'), "{s}");
             assert_eq!(s.matches('(').count(), s.matches(')').count(), "{s}");
+        }
+    }
+
+    /// The style with every lenient and reference-like choice taken.
+    fn lenient_style() -> FetchStyle {
+        FetchStyle {
+            rfc2231: Rfc2231Mode::Decode,
+            missing_host: "nowhere".into(),
+            envelope: EnvelopeStyle {
+                combine_duplicates: true,
+                collapse_text: true,
+                missing_mailbox: Some("nobody".into()),
+                syntax_error_host: Some("broken".into()),
+                invalid_route: Some("badroute".into()),
+            },
+            structure: StructureStyle {
+                text_charset: Some("us-ascii".into()),
+                default_encoding: Some("7bit".into()),
+                unterminated_line_not_counted: true,
+                language_list_always: true,
+                broken_type_shown: true,
+                empty_disposition_shown: true,
+                closing_delimiter_line_break_kept: true,
+            },
+            header_blanks_kept: true,
+            ..style(BodyCase::Preserve)
+        }
+    }
+
+    fn render(raw: &[u8]) -> Vec<u8> {
+        let top = mime::parse(
+            raw,
+            MimeLimits {
+                keep_close_break: true,
+                ..LIM
+            },
+        );
+        let st = lenient_style();
+        let mut out = Vec::new();
+        envelope(&mut out, raw, &top, &st);
+        body_structure(&mut out, raw, &top, true, &st);
+        out
+    }
+
+    /// Headers made to cost more than one pass, each of them a megabyte.
+    #[test]
+    fn hostile_headers_are_rendered_in_bounded_time() {
+        let started = std::time::Instant::now();
+        let n = 1 << 20;
+        for (name, value) in [
+            ("To", "a@b,".repeat(n / 4)),
+            ("To", "(".repeat(n)),
+            ("From", "\"a".repeat(n / 2)),
+            ("Cc", "a ".repeat(n / 2)),
+            ("Bcc", "<@a,".repeat(n / 4)),
+            ("Sender", "g:".repeat(n / 2)),
+            ("Content-Type", ";a=1".repeat(n / 4)),
+            (
+                "Content-Type",
+                format!("a/b{}", ";a*0=1;a*2=1".repeat(n / 12)),
+            ),
+            ("Content-Disposition", ";\"".repeat(n / 2)),
+            ("Content-Language", "en,".repeat(n / 3)),
+            ("Subject", " \"".repeat(n / 2)),
+        ] {
+            let raw = format!("{name}: {value}\r\n\r\nx");
+            let out = render(raw.as_bytes());
+            assert!(out.len() < raw.len() * 8 + 4096, "{name}: {}", out.len());
+        }
+        let nested = "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n".repeat(4096);
+        assert!(!render(nested.as_bytes()).is_empty());
+        // Far above what one pass takes in a debug build, far below a quadratic one.
+        assert!(started.elapsed().as_secs() < 90, "{:?}", started.elapsed());
+    }
+
+    /// Pieces from which messages are glued: header syntax, delimiters, line breaks.
+    fn fragment() -> impl proptest::strategy::Strategy<Value = Vec<u8>> {
+        use proptest::prelude::*;
+        prop_oneof![
+            proptest::collection::vec(any::<u8>(), 0..8),
+            prop_oneof![
+                Just("Content-Type: "),
+                Just("Content-Type: multipart/mixed; boundary=b\r\n"),
+                Just("Content-Type: message/rfc822\r\n"),
+                Just("Content-Disposition: "),
+                Just("Content-Language: "),
+                Just("Subject: "),
+                Just("From: "),
+                Just("To: "),
+                Just("\r\n"),
+                Just("\n"),
+                Just("\r\n\r\n"),
+                Just("--b\r\n"),
+                Just("--b--\r\n"),
+                Just("--b--"),
+                Just("; name*0*=utf-8''%"),
+                Just("; name*1="),
+                Just("text/plain"),
+                Just("\""),
+                Just("\\"),
+                Just("("),
+                Just(")"),
+                Just("<"),
+                Just(">"),
+                Just("@"),
+                Just(":"),
+                Just(";"),
+                Just(","),
+                Just("="),
+                Just("."),
+                Just("["),
+                Just(" "),
+                Just("a"),
+                Just("é"),
+            ]
+            .prop_map(|s| s.as_bytes().to_vec()),
+        ]
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn any_message_is_rendered(parts in proptest::collection::vec(fragment(), 0..80)) {
+            let raw = parts.concat();
+            let out = render(&raw);
+            proptest::prop_assert!(out.len() < raw.len() * 64 + 4096);
+            proptest::prop_assert!(out.starts_with(b"("));
         }
     }
 

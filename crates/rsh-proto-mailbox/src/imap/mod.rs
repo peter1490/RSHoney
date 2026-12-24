@@ -6,6 +6,7 @@
 //! comes from the [`ImapPersona`].
 
 mod acl;
+mod entities;
 mod fetch;
 mod lexer;
 mod mailbox;
@@ -161,6 +162,11 @@ pub(crate) struct Session {
     previewed: std::collections::HashSet<(String, u32)>,
     /// QRESYNC is enabled (RFC 7162 §3.2).
     qresync: bool,
+    /// The connection was upgraded with STARTTLS.
+    used_starttls: bool,
+    /// CAPABILITY came before authentication, on a connection not upgraded by STARTTLS by
+    /// then: how such a client is told of a successful login differs.
+    asked_capability: bool,
     /// UTF8=ACCEPT is enabled (RFC 6855): mailbox names are UTF-8 on the wire.
     utf8_accept: bool,
     /// COMPRESS=DEFLATE is active.
@@ -315,6 +321,8 @@ impl Session {
             limits,
             condstore: false,
             qresync: false,
+            used_starttls: false,
+            asked_capability: false,
             utf8_accept: false,
             modseq_unannounced: false,
             previewed: std::collections::HashSet::new(),
@@ -478,10 +486,12 @@ impl Session {
         self.queue(format!("* {text}\r\n").as_bytes()).await
     }
 
-    /// Whether unsolicited FETCH responses carry the UID: a QRESYNC server once CONDSTORE is
-    /// enabled (RFC 7162 §3.2.4) and an IMAP4rev2 session (RFC 9051).
+    /// Whether unsolicited FETCH responses carry the UID: once the client has enabled QRESYNC
+    /// (RFC 7162 §3.2.4) and in an IMAP4rev2 session (RFC 9051).
     fn uid_in_updates(&self) -> bool {
-        self.rev2 || self.condstore && self.has_cap("QRESYNC")
+        let only_enabled =
+            (self.p.condstore.as_ref()).is_some_and(|c| c.uid_only_with_qresync_enabled);
+        self.rev2 || self.qresync || !only_enabled && self.condstore && self.has_cap("QRESYNC")
     }
 
     fn state_name(&self) -> &'static str {
@@ -1702,6 +1712,9 @@ impl Session {
         }
         match (verb.as_str(), cmd.args) {
             ("CAPABILITY", _) => {
+                if matches!(self.state, State::NotAuth) && !self.used_starttls {
+                    self.asked_capability = true;
+                }
                 let caps = self.caps_text();
                 self.queue(format!("* CAPABILITY {caps}\r\n").as_bytes())
                     .await?;
@@ -2051,6 +2064,7 @@ impl Session {
             Ok(Ok((io, tls))) => {
                 self.stream.set_io(io);
                 self.conn.tls = Some(tls.clone());
+                self.used_starttls = true;
                 self.event(MailboxEventKind::StartTls(StartTlsOutcome::Upgraded {
                     tls,
                     discarded_bytes: discarded,
@@ -2212,15 +2226,21 @@ impl Session {
                 self.principal = Some(principal);
                 self.enter_authenticated();
                 let caps = self.caps_text();
-                if p.auth.untagged_capability_on_success {
+                // What a client which asked before logging in is told instead.
+                let asked = p
+                    .auth
+                    .after_capability_ok
+                    .as_ref()
+                    .filter(|_| self.asked_capability);
+                if p.auth.untagged_capability_on_success || asked.is_some() {
                     self.queue(format!("* CAPABILITY {caps}\r\n").as_bytes())
                         .await?;
                 }
-                let r = if mechanism.is_some() {
+                let r = asked.unwrap_or(if mechanism.is_some() {
                     &p.auth.authenticate_ok
                 } else {
                     &p.auth.login_ok
-                };
+                });
                 self.send(
                     r,
                     tag,
@@ -2705,17 +2725,28 @@ impl Session {
             .as_ref()
             .map(|k| start + self.first_keepalive(k));
         let elapsed = |s: Instant| u64::try_from(s.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut watch = self.watch_changes();
+        // What happened before IDLE began is told at once.
+        self.notify_poll(true).await?;
+        self.resync().await?;
+        self.flush().await?;
         loop {
             let mut wake = idle_end.min(next_poll).min(self.deadline);
             if let Some(k) = next_keep {
                 wake = wake.min(k);
             }
+            if let Some(at) = watch.due {
+                wake = wake.min(at);
+            }
             let timeout = wake.saturating_duration_since(Instant::now());
-            match self
-                .stream
-                .read_line(p.limits.line_max, timeout, p.syntax.line_ending)
-                .await
-            {
+            let read = tokio::select! {
+                biased;
+                read = self
+                    .stream
+                    .read_line(p.limits.line_max, timeout, p.syntax.line_ending) => read,
+                () = watch.changed() => continue,
+            };
+            match read {
                 Ok(line) => {
                     self.note_line(&line);
                     let word = if p.idle.exact_done {
@@ -2755,11 +2786,14 @@ impl Session {
                         });
                         return Err(self.on_timeout(now >= self.deadline, "idle").await);
                     }
-                    if now >= next_poll {
+                    let pushed = watch.take_due(now);
+                    if pushed || now >= next_poll {
                         self.notify_poll(true).await?;
-                        self.resync().await?;
+                        self.idle_resync().await?;
                         self.flush().await?;
-                        next_poll = now + poll;
+                        if now >= next_poll {
+                            next_poll = now + poll;
+                        }
                     }
                     if let (Some(k), Some(ka)) = (next_keep, &p.idle.keepalive)
                         && now >= k
@@ -2778,6 +2812,102 @@ impl Session {
                 }
             }
         }
+    }
+}
+
+impl Session {
+    /// A watch on the mail store's changes, for a command or a wait which reports them as
+    /// they happen.
+    fn watch_changes(&self) -> Watch {
+        let delay = self.p.idle.push_delay_ms.map(Duration::from_millis);
+        let changes = delay.and_then(|_| self.handler.mail_store().changes(&self.principal()));
+        Watch {
+            changes,
+            delay: delay.unwrap_or_default(),
+            due: None,
+        }
+    }
+
+    /// The look at the selected mailbox of a session in IDLE: a product which reports the
+    /// new HIGHESTMODSEQ after removals does so here in a line of its own.
+    async fn idle_resync(&mut self) -> R {
+        let before = self.selected_count();
+        let new = self.resync_with(true).await?;
+        let removed = self.selected_count() < before.saturating_add(new.len());
+        let p = Arc::clone(&self.p);
+        if removed
+            && self.qresync
+            && let Some(c) = &p.condstore
+            && c.expunge_ok.is_some()
+            && let State::Selected(sel) = &self.state
+        {
+            let folder = sel.folder.clone();
+            let handler = Arc::clone(&self.handler);
+            let principal = self.principal();
+            if let Ok(status) = handler.mail_store().status(&principal, &folder).await {
+                let text = c.highest_modseq.render(&self.ctx(Values {
+                    modseq: Some(status.highest_modseq),
+                    ..Values::default()
+                }));
+                self.queue(format!("* {text}\r\n").as_bytes()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn selected_count(&self) -> usize {
+        match &self.state {
+            State::Selected(sel) => sel.msgs.len(),
+            _ => 0,
+        }
+    }
+}
+
+/// Changes of the mail store as a waiting session hears of them: each is acted on `delay`
+/// after it is first heard of, with whatever followed it meanwhile.
+pub(crate) struct Watch {
+    changes: Option<tokio::sync::watch::Receiver<u64>>,
+    delay: Duration,
+    /// When the change heard of is to be acted on.
+    pub(crate) due: Option<Instant>,
+}
+
+impl Watch {
+    /// Completes when a change is first heard of, and sets `due`; never otherwise. Safe to
+    /// drop unfinished.
+    pub(crate) async fn changed(&mut self) {
+        match &mut self.changes {
+            Some(rx) if self.due.is_none() => {
+                if rx.changed().await.is_ok() {
+                    self.due = Some(Instant::now() + self.delay);
+                } else {
+                    self.changes = None;
+                }
+            }
+            _ => std::future::pending().await,
+        }
+    }
+
+    /// Whether the store tells of changes at all.
+    pub(crate) fn watching(&self) -> bool {
+        self.changes.is_some()
+    }
+
+    pub(crate) fn delay(&self) -> Duration {
+        self.delay
+    }
+
+    /// Whether the change heard of is now to be acted on. Changes made from here on are
+    /// heard of anew.
+    pub(crate) fn take_due(&mut self, now: Instant) -> bool {
+        if self.due.is_none_or(|at| now < at) {
+            return false;
+        }
+        self.due = None;
+        if let Some(rx) = &mut self.changes {
+            rx.mark_unchanged();
+        }
+        true
     }
 }
 

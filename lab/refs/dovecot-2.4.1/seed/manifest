@@ -14,3 +14,5 @@ jsmith    Archive       5    cur  S      2026-02-13T16:20:04    arch2.eml
 jsmith    Archive.2025  2    cur  S      2025-12-10T12:00:02    arch2025.eml
 mlopez    INBOX         1    cur  S      2026-03-17T15:11:11    maria1.eml
 mlopez    INBOX         2    new  -      2026-03-18T09:30:02    maria2.eml
+mlopez    Sent          1    cur  S      2026-03-02T08:00:01    rota.eml
+mlopez    Sent          2    cur  S      2026-03-03T08:30:01    scan.eml

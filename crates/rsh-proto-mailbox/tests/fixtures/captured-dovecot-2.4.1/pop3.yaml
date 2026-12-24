@@ -45,6 +45,7 @@ errors:
   message_deleted: "-ERR Message is deleted."
   server_failure: "-ERR [SYS/TEMP] Internal error occurred. Refer to server log for more information."
   trailing_noise: "-ERR Noise after message number: {arg}"
+  noise_keeps_cr: true
   invalid_size: "-ERR Invalid size: {arg}"
   size_noise: "-ERR Noise after size: {arg}"
   number_too_large: "-ERR Message number too large: {arg}"
@@ -105,6 +106,7 @@ maildrop:
   top_ok: "+OK"
   dele_ok: "+OK Marked to be deleted."
   retr_marks_seen: true
+  seen_at_quit: true
 replies:
   capa_ok: "+OK"
   noop_ok: "+OK"

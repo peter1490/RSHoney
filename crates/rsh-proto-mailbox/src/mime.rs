@@ -12,6 +12,8 @@ use std::ops::Range;
 const MAX_FIELDS: usize = 1024;
 /// Deepest comment nesting followed in structured fields.
 const MAX_COMMENT_DEPTH: usize = 16;
+/// Most parameters read of one header value.
+const MAX_PARAMS: usize = 64;
 /// Most addresses parsed from one field.
 pub(crate) const MAX_ADDRESSES: usize = 256;
 
@@ -22,6 +24,9 @@ pub(crate) struct MimeLimits {
     pub depth: usize,
     /// Parts in total.
     pub parts: usize,
+    /// A multipart closed right before an outer delimiter keeps the line break after its
+    /// closing delimiter; by RFC 2046 it belongs to the outer one.
+    pub keep_close_break: bool,
 }
 
 /// One header field, as offsets into the message.
@@ -44,6 +49,8 @@ pub(crate) struct ContentType {
     /// The header was present and parsable.
     #[allow(dead_code)]
     pub explicit: bool,
+    /// The header was present and not parsable: what could be read of the type.
+    pub broken: Option<String>,
 }
 
 impl ContentType {
@@ -79,6 +86,10 @@ pub(crate) struct Part {
     pub children: Vec<Part>,
     /// Encapsulated message of a message/rfc822 part.
     pub message: Option<Box<Part>>,
+    /// A multipart whose closing delimiter was found.
+    closed: bool,
+    /// The last line of the part is the closing delimiter of it or of a part inside it.
+    ends_in_close: bool,
 }
 
 impl Part {
@@ -123,8 +134,15 @@ fn parse_entity(
         fields,
         children: Vec::new(),
         message: None,
+        closed: false,
+        ends_in_close: false,
     };
-    let ct = part.field(raw, "Content-Type").and_then(parse_content_type);
+    let ct = part.field(raw, "Content-Type").map(read_content_type);
+    let (ct, broken) = match ct {
+        Some(Ok(c)) => (Some(c), None),
+        Some(Err(b)) => (None, Some(b)),
+        None => (None, None),
+    };
     part.ctype = match ct {
         Some(c) => c,
         None if digest => ContentType {
@@ -132,12 +150,14 @@ fn parse_entity(
             subtype: "rfc822".into(),
             params: Vec::new(),
             explicit: false,
+            broken,
         },
         None => ContentType {
             mtype: "text".into(),
             subtype: "plain".into(),
             params: vec![("charset".into(), "us-ascii".into())],
             explicit: false,
+            broken,
         },
     };
     let deeper = depth.saturating_add(1) < ctx.limits.depth && ctx.parts < ctx.limits.parts;
@@ -146,13 +166,22 @@ fn parse_entity(
             && !b.is_empty()
         {
             let is_digest = part.ctype.subtype.eq_ignore_ascii_case("digest");
-            for r in split_multipart(raw, body.clone(), b.as_bytes()) {
+            let split = split_multipart(raw, body.clone(), b.as_bytes());
+            for (r, next_delimiter) in split.parts {
                 if ctx.parts >= ctx.limits.parts {
                     break;
                 }
-                let child = parse_entity(raw, r, depth.saturating_add(1), is_digest, ctx);
+                let mut child = parse_entity(raw, r, depth.saturating_add(1), is_digest, ctx);
+                if ctx.limits.keep_close_break && child.ends_in_close {
+                    extend(&mut child, next_delimiter);
+                }
                 part.children.push(child);
             }
+            part.closed = split.closed_at.is_some();
+            part.ends_in_close = match split.closed_at {
+                Some(at) => at == range.end,
+                None => part.children.last().is_some_and(|c| c.ends_in_close),
+            };
         }
         if part.children.is_empty() {
             // A multipart without parts: RFC 3501 needs at least one; treat the body as an
@@ -166,16 +195,32 @@ fn parse_entity(
                     subtype: "plain".into(),
                     params: vec![("charset".into(), "us-ascii".into())],
                     explicit: false,
+                    broken: None,
                 },
                 children: Vec::new(),
                 message: None,
+                closed: false,
+                ends_in_close: false,
             });
         }
     } else if part.ctype.is_message() && deeper {
         let inner = parse_entity(raw, body, depth.saturating_add(1), false, ctx);
+        part.ends_in_close = inner.ends_in_close;
         part.message = Some(Box::new(inner));
     }
     part
+}
+
+/// Moves the end of a part, and of what reaches its end, to `end`.
+fn extend(part: &mut Part, end: usize) {
+    part.body.end = end;
+    if let Some(m) = &mut part.message {
+        extend(m, end);
+    } else if !part.closed
+        && let Some(last) = part.children.last_mut()
+    {
+        extend(last, end);
+    }
 }
 
 /// Finds the header block in `range`: returns its range (blank line included) and fields.
@@ -202,16 +247,11 @@ fn parse_header(raw: &[u8], range: Range<usize>) -> (Range<usize>, Vec<Field>) {
             continue;
         }
         match content.iter().position(|&b| b == b':') {
-            Some(colon)
-                if colon > 0
-                    && content
-                        .get(..colon)
-                        .is_some_and(|n| n.iter().all(|b| b.is_ascii_graphic())) =>
-            {
+            Some(colon) if name_len(content, colon) > 0 => {
                 if fields.len() < MAX_FIELDS {
                     let vstart = pos + colon + 1;
                     fields.push(Field {
-                        name: pos..pos + colon,
+                        name: pos..pos + name_len(content, colon),
                         value: vstart..pos + content.len(),
                         line: pos..line_end,
                     });
@@ -234,14 +274,36 @@ fn line_end(raw: &[u8], pos: usize, end: usize) -> usize {
         .map_or(end, |i| pos + i + 1)
 }
 
+/// Length of the field name before the colon at `colon` (blanks may precede the colon,
+/// RFC 5322 §4.5); 0 when what is there is not a name.
+fn name_len(line: &[u8], colon: usize) -> usize {
+    let mut name = line.get(..colon).unwrap_or(&[]);
+    while let Some(rest) = name.strip_suffix(b" ").or_else(|| name.strip_suffix(b"\t")) {
+        name = rest;
+    }
+    if name.iter().all(|b| b.is_ascii_graphic()) {
+        name.len()
+    } else {
+        0
+    }
+}
+
 fn trim_eol(line: &[u8]) -> &[u8] {
     let l = line.strip_suffix(b"\n").unwrap_or(line);
     l.strip_suffix(b"\r").unwrap_or(l)
 }
 
-/// Body ranges of the parts of a multipart body.
-fn split_multipart(raw: &[u8], body: Range<usize>, boundary: &[u8]) -> Vec<Range<usize>> {
+/// The parts of a multipart body.
+struct Split {
+    /// Body range of each part, and where the delimiter after it starts.
+    parts: Vec<(Range<usize>, usize)>,
+    /// Where the text of the closing delimiter line ends, if there is one.
+    closed_at: Option<usize>,
+}
+
+fn split_multipart(raw: &[u8], body: Range<usize>, boundary: &[u8]) -> Split {
     let end = body.end.min(raw.len());
+    let mut closed_at = None;
     let mut delims: Vec<(usize, usize, bool)> = Vec::new(); // (line start, line end, closing)
     let mut pos = body.start;
     while pos < end {
@@ -259,6 +321,7 @@ fn split_multipart(raw: &[u8], body: Range<usize>, boundary: &[u8]) -> Vec<Range
             if tail.iter().all(|b| *b == b' ' || *b == b'\t') {
                 delims.push((pos, le, closing));
                 if closing {
+                    closed_at = Some(pos.saturating_add(content.len()));
                     break;
                 }
             }
@@ -287,9 +350,14 @@ fn split_multipart(raw: &[u8], body: Range<usize>, boundary: &[u8]) -> Vec<Range
             }
             None => end,
         };
-        out.push(open_end..part_end.max(open_end));
+        let part_end = part_end.max(open_end);
+        let next = delims.get(w + 1).map_or(part_end, |d| d.0);
+        out.push((open_end..part_end, next));
     }
-    out
+    Split {
+        parts: out,
+        closed_at,
+    }
 }
 
 /// Removes CRLF/LF folding from a field value; trims surrounding whitespace.
@@ -357,81 +425,247 @@ fn strip_comments(v: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Parses `type/subtype; k=v; k="v"`. `None` when the type is unusable.
-pub(crate) fn parse_content_type(v: &[u8]) -> Option<ContentType> {
-    let (main, params) = parse_params_value(v);
-    let main = String::from_utf8_lossy(&main).into_owned();
-    let (t, s) = main.split_once('/')?;
-    let (t, s) = (t.trim(), s.trim());
-    let token = |x: &str| {
-        !x.is_empty()
-            && x.bytes()
-                .all(|b| b.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?=".contains(&b))
-    };
-    if !token(t) || !token(s) {
-        return None;
+/// Bytes a MIME token is made of (RFC 2045 §5.1: no space, control or `tspecials`).
+fn is_token(b: u8) -> bool {
+    b >= 0x80 || (b.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?=".contains(&b))
+}
+
+/// Bytes an atom is made of (RFC 5322 §3.2.3; 8-bit ones are taken too).
+fn is_atext(b: u8) -> bool {
+    b >= 0x80 || (b.is_ascii_graphic() && !b"()<>@,;:\\\".[]".contains(&b))
+}
+
+/// A reader of a structured header value. It only moves forward, save for the bounded
+/// retries of the address grammar.
+struct Cursor<'a> {
+    v: &'a [u8],
+    i: usize,
+    /// The text of the last comment passed.
+    comment: Vec<u8>,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(v: &'a [u8]) -> Self {
+        Self {
+            v,
+            i: 0,
+            comment: Vec::new(),
+        }
     }
-    Some(ContentType {
-        mtype: t.to_owned(),
-        subtype: s.to_owned(),
-        params,
+
+    fn peek(&self) -> Option<u8> {
+        self.v.get(self.i).copied()
+    }
+
+    fn at(&self, b: u8) -> bool {
+        self.peek() == Some(b)
+    }
+
+    fn bump(&mut self) {
+        self.i = self.i.saturating_add(1).min(self.v.len());
+    }
+
+    /// Passes folding white space and comments. `Some(true)` when something follows,
+    /// `Some(false)` at the end, `None` for a comment which does not end.
+    fn skip(&mut self) -> Option<bool> {
+        while let Some(b) = self.peek() {
+            match b {
+                b' ' | b'\t' | b'\r' | b'\n' => self.bump(),
+                b'(' => self.skip_comment()?,
+                _ => return Some(true),
+            }
+        }
+        Some(false)
+    }
+
+    fn skip_comment(&mut self) -> Option<()> {
+        self.comment.clear();
+        self.bump();
+        let mut depth = 1usize;
+        while let Some(b) = self.peek() {
+            self.bump();
+            match b {
+                b'(' => depth = depth.saturating_add(1),
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(());
+                    }
+                }
+                b'\\' => {
+                    if let Some(n) = self.peek() {
+                        self.comment.push(n);
+                        self.bump();
+                    }
+                    continue;
+                }
+                b'\r' | b'\n' => continue,
+                _ => {}
+            }
+            self.comment.push(b);
+        }
+        None
+    }
+
+    /// The run of bytes `class` accepts.
+    fn run(&mut self, class: fn(u8) -> bool) -> &'a [u8] {
+        let start = self.i;
+        while self.peek().is_some_and(class) {
+            self.bump();
+        }
+        self.v.get(start..self.i).unwrap_or(&[])
+    }
+
+    /// Appends the content of the quoted string starting here, and passes what follows it.
+    /// `None` when it does not end.
+    fn quoted(&mut self, out: &mut Vec<u8>) -> Option<bool> {
+        self.bump();
+        while let Some(b) = self.peek() {
+            self.bump();
+            match b {
+                b'"' => return self.skip(),
+                b'\\' => match self.peek() {
+                    Some(b'\r' | b'\n') => {}
+                    Some(n) => {
+                        out.push(n);
+                        self.bump();
+                    }
+                    None => return None,
+                },
+                b'\r' | b'\n' => {}
+                _ => out.push(b),
+            }
+        }
+        None
+    }
+
+    /// `;name=value` parameters up to the end. A piece which is not one is passed over, and
+    /// of two parameters with one name the first is kept.
+    fn params(&mut self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        while self.peek().is_some() && out.len() < MAX_PARAMS {
+            match self.param() {
+                Some((k, v)) => {
+                    let k = String::from_utf8_lossy(&k).into_owned();
+                    if !out.iter().any(|(x, _)| x.eq_ignore_ascii_case(&k)) {
+                        out.push((k, String::from_utf8_lossy(&v).into_owned()));
+                    }
+                }
+                None => self.bump(),
+            }
+        }
+        out
+    }
+
+    fn param(&mut self) -> Option<(Vec<u8>, Vec<u8>)> {
+        if !self.at(b';') {
+            return None;
+        }
+        self.bump();
+        if !self.skip()? {
+            return None;
+        }
+        let key = self.run(is_token).to_vec();
+        if !self.skip()? || !self.at(b'=') {
+            return None;
+        }
+        self.bump();
+        let mut value = Vec::new();
+        if !self.skip()? {
+            return Some((key, value));
+        }
+        match self.peek() {
+            Some(b'"') => {
+                self.quoted(&mut value)?;
+            }
+            // `name==?charset?…?=`, as some programs write it.
+            Some(b'=') => value
+                .extend_from_slice(self.run(|b| !matches!(b, b';' | b' ' | b'\t' | b'\r' | b'\n'))),
+            _ => {
+                value.extend_from_slice(self.run(is_token));
+                self.skip()?;
+            }
+        }
+        Some((key, value))
+    }
+}
+
+/// Parses `type/subtype; k=v; k="v"`. The error holds what could be read of the type.
+fn read_content_type(v: &[u8]) -> Result<ContentType, String> {
+    let mut c = Cursor::new(v);
+    let lossy = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    if c.skip() != Some(true) {
+        return Err(String::new());
+    }
+    let main = c.run(is_token);
+    match c.skip() {
+        // The value ends where the `/` should be.
+        Some(false) | None => return Err(lossy(main)),
+        Some(true) if main.is_empty() || !c.at(b'/') => return Err(String::new()),
+        Some(true) => c.bump(),
+    }
+    if c.skip() != Some(true) {
+        return Err(String::new());
+    }
+    let sub = c.run(is_token);
+    let more = c.skip().ok_or_else(String::new)?;
+    if sub.is_empty() || (more && !c.at(b';')) {
+        return Err(String::new());
+    }
+    Ok(ContentType {
+        mtype: lossy(main),
+        subtype: lossy(sub),
+        params: c.params(),
         explicit: true,
+        broken: None,
     })
 }
 
-/// Splits a structured value `main; k=v; …` into the main token and its parameters.
-pub(crate) fn parse_params_value(v: &[u8]) -> (Vec<u8>, Vec<(String, String)>) {
-    let v = strip_comments(&unfold(v));
-    let mut pieces: Vec<Vec<u8>> = Vec::new();
-    let mut cur = Vec::new();
-    let mut in_quote = false;
-    let mut i = 0;
-    while let Some(&b) = v.get(i) {
-        if in_quote {
-            cur.push(b);
-            if b == b'\\' {
-                if let Some(&n) = v.get(i + 1) {
-                    cur.push(n);
-                    i += 1;
-                }
-            } else if b == b'"' {
-                in_quote = false;
-            }
-        } else if b == b';' {
-            pieces.push(std::mem::take(&mut cur));
-        } else {
-            if b == b'"' {
-                in_quote = true;
-            }
-            cur.push(b);
+/// Parses `type/subtype; …`. `None` when the type is unusable.
+#[cfg(test)]
+pub(crate) fn parse_content_type(v: &[u8]) -> Option<ContentType> {
+    read_content_type(v).ok()
+}
+
+/// Parameters of a structured header value, names as written.
+pub(crate) type Params = Vec<(String, String)>;
+
+/// Splits a structured value `main; k=v; …` into the main token (which may be empty) and
+/// its parameters. `None` when not even the token can be read.
+pub(crate) fn parse_params_value(v: &[u8]) -> Option<(Vec<u8>, Params)> {
+    let mut c = Cursor::new(v);
+    c.skip()?;
+    let main = c.run(is_token).to_vec();
+    c.skip()?;
+    Some((main, c.params()))
+}
+
+/// The value as one token, if it is one and nothing else.
+pub(crate) fn single_token(v: &[u8]) -> Option<&[u8]> {
+    let mut c = Cursor::new(v);
+    c.skip()?;
+    let token = c.run(is_token);
+    (c.skip() == Some(false) && !token.is_empty()).then_some(token)
+}
+
+/// A comma-separated list of atoms, as far as it can be read (Content-Language).
+pub(crate) fn atom_list(v: &[u8], max: usize) -> Vec<&[u8]> {
+    let mut c = Cursor::new(v);
+    let mut out = Vec::new();
+    let mut more = c.skip() == Some(true);
+    while more && out.len() < max {
+        let atom = c.run(is_atext);
+        if atom.is_empty() {
+            break;
         }
-        i += 1;
-    }
-    pieces.push(cur);
-    let mut it = pieces.into_iter();
-    let main = it.next().map(|m| trim(&m).to_vec()).unwrap_or_default();
-    let mut params = Vec::new();
-    for p in it.take(64) {
-        let p = trim(&p);
-        let Some(eq) = p.iter().position(|&b| b == b'=') else {
-            continue;
-        };
-        let k = trim(p.get(..eq).unwrap_or(&[]));
-        let val = trim(p.get(eq + 1..).unwrap_or(&[]));
-        if k.is_empty() {
-            continue;
+        out.push(atom);
+        if c.skip() != Some(true) || !c.at(b',') {
+            break;
         }
-        let val = if val.first() == Some(&b'"') {
-            unquote(val)
-        } else {
-            val.to_vec()
-        };
-        params.push((
-            String::from_utf8_lossy(k).into_owned(),
-            String::from_utf8_lossy(&val).into_owned(),
-        ));
+        c.bump();
+        more = c.skip() == Some(true);
     }
-    (main, params)
+    out
 }
 
 /// One segment of an RFC 2231 parameter.
@@ -441,14 +675,15 @@ struct Segment {
     value: String,
 }
 
-/// `name*N*`, `name*N`, `name*` → (base name, index, encoded); `None` for a plain name.
-fn rfc2231_key(k: &str) -> Option<(&str, u32, bool)> {
+/// `name*N*`, `name*N`, `name*` → (base name, index if numbered, encoded); `None` for a
+/// plain name.
+fn rfc2231_key(k: &str) -> Option<(&str, Option<u32>, bool)> {
     let (base, rest) = k.split_once('*')?;
     if base.is_empty() {
         return None;
     }
     if rest.is_empty() {
-        return Some((base, 0, true));
+        return Some((base, None, true));
     }
     let (num, encoded) = match rest.strip_suffix('*') {
         Some(n) => (n, true),
@@ -460,7 +695,7 @@ fn rfc2231_key(k: &str) -> Option<(&str, u32, bool)> {
     if num.len() > 1 && num.starts_with('0') {
         return None;
     }
-    Some((base, num.parse().ok()?, encoded))
+    Some((base, Some(num.parse().ok()?), encoded))
 }
 
 /// Percent-encodes what an RFC 2231 extended value cannot carry as is.
@@ -495,65 +730,65 @@ fn pct_decode(v: &str) -> Vec<u8> {
     out
 }
 
-/// Joins RFC 2231 continuations (`name*0`, `name*1*`…) into one parameter per name, in the
-/// position of the first segment, and with `decode` turns an extended value
-/// (`charset'language'%XX`) into text. Segments that do not start at 0 or leave a gap are
-/// kept as they were.
+/// Adds a parameter unless one of that name is already there.
+fn push_first(out: &mut Vec<(String, String)>, name: String, value: String) {
+    if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case(&name)) {
+        out.push((name, value));
+    }
+}
+
+/// Joins RFC 2231 continuations (`name*0`, `name*1*`…) into one parameter per name, and
+/// with `decode` turns an extended value (`charset'language'%XX`) into text. The joined
+/// ones follow the others, in the order of their names; of two parameters with one name
+/// the first is kept. Segments which do not start at 0 or leave a gap stay apart.
 pub(crate) fn rfc2231(params: &[(String, String)], decode: bool) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::with_capacity(params.len());
-    // Groups by lower-case base name: (position in `out`, base as written, segments).
-    let mut groups: Vec<(usize, String, Vec<Segment>)> = Vec::new();
+    let mut numbered: Vec<(&str, Segment)> = Vec::new();
     for (k, v) in params {
         match rfc2231_key(k) {
-            None => out.push((k.clone(), v.clone())),
-            Some((base, index, encoded)) => {
-                let lower = base.to_ascii_lowercase();
-                let seg = Segment {
+            Some((base, Some(index), encoded)) => numbered.push((
+                base,
+                Segment {
                     index,
                     encoded,
                     value: v.clone(),
+                },
+            )),
+            Some((base, None, encoded)) if decode => {
+                let one = Segment {
+                    index: 0,
+                    encoded,
+                    value: v.clone(),
                 };
-                match groups.iter_mut().find(|g| g.1.eq_ignore_ascii_case(&lower)) {
-                    Some(g) => g.2.push(seg),
-                    None => {
-                        out.push((String::new(), String::new()));
-                        groups.push((out.len() - 1, base.to_owned(), vec![seg]));
-                    }
-                }
+                let (name, value) = join_segments(base, &[one], true);
+                push_first(&mut out, name, value);
+            }
+            _ => push_first(&mut out, k.clone(), v.clone()),
+        }
+    }
+    numbered.sort_by(|a, b| a.0.cmp(b.0).then(a.1.index.cmp(&b.1.index)));
+    let mut rest = numbered.into_iter().peekable();
+    while let Some((base, first)) = rest.next() {
+        let mut segs = vec![first];
+        while let Some((_, s)) = rest.next_if(|(b, _)| b.eq_ignore_ascii_case(base)) {
+            segs.push(s);
+        }
+        if segs.iter().enumerate().all(|(i, s)| s.index as usize == i) {
+            let (name, value) = join_segments(base, &segs, decode);
+            push_first(&mut out, name, value);
+            continue;
+        }
+        for s in segs {
+            if s.encoded && decode {
+                let name = format!("{base}*{}", s.index);
+                let (_, value) = join_segments(base, &[s], true);
+                push_first(&mut out, name, value);
+            } else {
+                let star = if s.encoded { "*" } else { "" };
+                push_first(&mut out, format!("{base}*{}{star}", s.index), s.value);
             }
         }
     }
-    let mut extra: Vec<(usize, (String, String))> = Vec::new();
-    for (slot, base, mut segs) in groups {
-        segs.sort_by_key(|s| s.index);
-        let usable = segs.iter().enumerate().all(|(i, s)| s.index as usize == i);
-        let joined = usable.then(|| join_segments(&base, &segs, decode));
-        match joined {
-            Some(pair) => {
-                if let Some(o) = out.get_mut(slot) {
-                    *o = pair;
-                }
-            }
-            None => {
-                // Kept raw: the first segment takes the slot, the others follow it.
-                let mut raw = segs.into_iter().map(|s| {
-                    let star = if s.encoded { "*" } else { "" };
-                    (format!("{base}*{}{star}", s.index), s.value)
-                });
-                if let (Some(o), Some(first)) = (out.get_mut(slot), raw.next()) {
-                    *o = first;
-                }
-                extra.extend(raw.map(|r| (slot, r)));
-            }
-        }
-    }
-    // Insert the kept segments after their first one, last slot first.
-    extra.sort_by_key(|(slot, _)| std::cmp::Reverse(*slot));
-    for (slot, pair) in extra {
-        let at = slot.saturating_add(1).min(out.len());
-        out.insert(at, pair);
-    }
-    out.retain(|(k, _)| !k.is_empty());
     out
 }
 
@@ -597,47 +832,19 @@ fn join_segments(base: &str, segs: &[Segment], decode: bool) -> (String, String)
     (format!("{base}*"), format!("{charset}'{lang}'{encoded}"))
 }
 
-fn trim(v: &[u8]) -> &[u8] {
-    let s = v
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .unwrap_or(v.len());
-    let e = v
-        .iter()
-        .rposition(|b| !b.is_ascii_whitespace())
-        .map_or(s, |p| p + 1);
-    v.get(s..e).unwrap_or(&[])
-}
-
-/// Removes the quotes and backslash escapes of a quoted string (tolerating a missing end
-/// quote).
-fn unquote(v: &[u8]) -> Vec<u8> {
-    let inner = v.strip_prefix(b"\"").unwrap_or(v);
-    let inner = inner.strip_suffix(b"\"").unwrap_or(inner);
-    let mut out = Vec::with_capacity(inner.len());
-    let mut esc = false;
-    for &b in inner {
-        if esc {
-            out.push(b);
-            esc = false;
-        } else if b == b'\\' {
-            esc = true;
-        } else {
-            out.push(b);
-        }
-    }
-    out
-}
-
 /// One element of an address list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Address {
-    /// A mailbox.
+    /// A mailbox. What the header does not say is `None`.
     Mailbox {
         name: Option<Vec<u8>>,
         route: Option<Vec<u8>>,
-        local: Vec<u8>,
+        local: Option<Vec<u8>>,
         domain: Option<Vec<u8>>,
+        /// The `<…>` could not be read to its end.
+        unreadable: bool,
+        /// The source route could not be read.
+        bad_route: bool,
     },
     /// Start of a group (`name:`).
     GroupStart(Vec<u8>),
@@ -645,173 +852,368 @@ pub(crate) enum Address {
     GroupEnd,
 }
 
+/// What has been read of one mailbox.
 #[derive(Default)]
-struct AddrAcc {
-    phrase: Vec<u8>,
-    plain: Vec<u8>,
-    angle: Option<Vec<u8>>,
-    comment: Option<Vec<u8>>,
+struct Mailbox {
+    name: Option<Vec<u8>>,
+    route: Option<Vec<u8>>,
+    local: Option<Vec<u8>>,
+    domain: Option<Vec<u8>>,
+    unreadable: bool,
+    bad_route: bool,
 }
 
-impl AddrAcc {
-    fn flush(&mut self, out: &mut Vec<Address>) {
-        let acc = std::mem::take(self);
-        let (spec, name) = if let Some(a) = acc.angle {
-            let n = collapse(&acc.phrase);
-            (a, if n.is_empty() { None } else { Some(n) })
-        } else {
-            let p = collapse(&acc.plain);
-            if p.is_empty() {
-                return;
+/// The outcome of one step of the address grammar: `Some(true)` when something follows,
+/// `Some(false)` at the end, `None` when it does not fit.
+type Step = Option<bool>;
+
+/// A tolerant reading of an RFC 5322 address list. What cannot be read ends the list, with
+/// whatever was made of it.
+struct Addresses<'a> {
+    c: Cursor<'a>,
+    out: Vec<Address>,
+}
+
+impl Addresses<'_> {
+    fn push(&mut self, a: Address) {
+        if self.out.len() < MAX_ADDRESSES {
+            self.out.push(a);
+        }
+    }
+
+    fn add(&mut self, m: Mailbox) {
+        self.push(Address::Mailbox {
+            name: m.name,
+            route: m.route,
+            local: m.local,
+            domain: m.domain.filter(|d| !d.is_empty()),
+            unreadable: m.unreadable,
+            bad_route: m.bad_route,
+        });
+    }
+
+    /// `word *(word / "." / CFWS)`, the words joined by single spaces.
+    fn phrase(&mut self, out: &mut Vec<u8>) -> Step {
+        match self.c.peek() {
+            None => return Some(false),
+            Some(b'.') => return None,
+            Some(_) => {}
+        }
+        loop {
+            let more = if self.c.at(b'"') {
+                self.c.quoted(out)?
+            } else {
+                out.extend_from_slice(self.c.run(|b| is_atext(b) || b == b'.'));
+                self.c.skip()?
+            };
+            if !more {
+                return Some(false);
             }
-            (p, acc.comment.filter(|c| !c.is_empty()))
-        };
-        let spec = trim(&spec).to_vec();
-        // Obsolete source route: `@a,@b:user@host`.
-        let (route, spec) = if spec.first() == Some(&b'@') {
-            match spec.iter().position(|&b| b == b':') {
-                Some(c) => (
-                    Some(spec.get(..c).unwrap_or(&[]).to_vec()),
-                    spec.get(c + 1..).unwrap_or(&[]).to_vec(),
-                ),
-                None => (None, spec),
+            if !self
+                .c
+                .peek()
+                .is_some_and(|b| is_atext(b) || b == b'"' || b == b'.')
+            {
+                return self.c.skip();
             }
-        } else {
-            (None, spec)
+            out.push(b' ');
+        }
+    }
+
+    fn atom(&mut self, out: &mut Vec<u8>) -> Step {
+        let atom = self.c.run(is_atext);
+        if atom.is_empty() {
+            return None;
+        }
+        out.extend_from_slice(atom);
+        self.c.skip()
+    }
+
+    fn dot_atom(&mut self, out: &mut Vec<u8>) -> Step {
+        loop {
+            if !self.atom(out)? {
+                return Some(false);
+            }
+            if !self.c.at(b'.') {
+                return Some(true);
+            }
+            self.c.bump();
+            out.push(b'.');
+            if !self.c.skip()? {
+                return None;
+            }
+        }
+    }
+
+    /// A local part, dots anywhere allowed.
+    fn local_part(&mut self, out: &mut Vec<u8>) -> Step {
+        if self.c.at(b'"') {
+            return self.c.quoted(out);
+        }
+        let mut ret = None;
+        loop {
+            while self.c.at(b'.') {
+                out.push(b'.');
+                self.c.bump();
+                if self.c.peek().is_none() {
+                    return Some(false);
+                }
+                ret = Some(true);
+            }
+            if self.c.at(b'@') {
+                return ret;
+            }
+            ret = self.atom(out);
+            if ret != Some(true) || !self.c.at(b'.') {
+                return ret;
+            }
+        }
+    }
+
+    /// The domain after the `@` which is here.
+    fn domain(&mut self, out: &mut Vec<u8>) -> Step {
+        self.c.bump();
+        if !self.c.skip()? {
+            return None;
+        }
+        if !self.c.at(b'[') {
+            return self.dot_atom(out);
+        }
+        out.push(b'[');
+        self.c.bump();
+        while let Some(b) = self.c.peek() {
+            self.c.bump();
+            match b {
+                b'[' => return None,
+                b']' => {
+                    out.push(b']');
+                    return self.c.skip();
+                }
+                b'\r' | b'\n' => {}
+                b'\\' => {
+                    out.push(b);
+                    if let Some(n) = self.c.peek() {
+                        self.c.bump();
+                        out.push(n);
+                    }
+                }
+                _ => out.push(b),
+            }
+        }
+        None
+    }
+
+    /// The obsolete `@a,@b` before the `:` of a route.
+    fn route(&mut self, m: &mut Mailbox) -> Step {
+        let mut route = Vec::new();
+        loop {
+            if self.c.peek().is_none() {
+                return Some(false);
+            }
+            if !self.c.at(b'@') {
+                break;
+            }
+            if !route.is_empty() {
+                route.push(b',');
+            }
+            route.push(b'@');
+            if !self.domain(&mut route)? {
+                return Some(false);
+            }
+            while self.c.skip() == Some(true) && self.c.at(b',') {
+                self.c.bump();
+            }
+        }
+        m.route = Some(route);
+        Some(true)
+    }
+
+    /// `<[route:]local@domain>`, the `<` being here.
+    fn angle(&mut self, m: &mut Mailbox) -> Step {
+        self.c.bump();
+        if !self.c.skip()? {
+            return None;
+        }
+        if self.c.at(b'@') {
+            if self.route(m) == Some(true) && self.c.at(b':') {
+                self.c.bump();
+            } else {
+                m.bad_route = true;
+                self.c.peek()?;
+            }
+            if !self.c.skip()? {
+                return None;
+            }
+        }
+        if !self.c.at(b'>') {
+            let mut local = Vec::new();
+            let ret = self.local_part(&mut local);
+            if ret.is_some() {
+                m.local = Some(local);
+            }
+            if ret != Some(true) {
+                return None;
+            }
+            if self.c.at(b'@') {
+                let mut domain = Vec::new();
+                let ret = self.domain(&mut domain);
+                if ret.is_some() {
+                    m.domain = Some(domain);
+                }
+                if ret != Some(true) {
+                    return None;
+                }
+            }
+        }
+        if !self.c.at(b'>') {
+            return None;
+        }
+        self.c.bump();
+        self.c.skip()
+    }
+
+    /// `[phrase] <…>`; `None` when this is not one.
+    fn name_addr(&mut self, m: &mut Mailbox) -> Step {
+        let mut name = Vec::new();
+        if self.phrase(&mut name) != Some(true) || !self.c.at(b'<') {
+            return None;
+        }
+        m.name = Some(name).filter(|n| !n.is_empty());
+        if self.angle(m).is_none() {
+            m.unreadable = true;
+        }
+        Some(self.c.peek().is_some())
+    }
+
+    /// `local@domain`, with the name of an old-style comment.
+    fn addr_spec(&mut self, m: &mut Mailbox) -> Step {
+        self.c.comment.clear();
+        let quoted = self.c.at(b'"');
+        let mut local = Vec::new();
+        let mut ret = self.local_part(&mut local);
+        if ret.is_some() {
+            m.local = Some(local.clone());
+        }
+        let mut domain_read = false;
+        if ret != Some(false) && self.c.at(b'@') {
+            let mut domain = Vec::new();
+            let r = self.domain(&mut domain);
+            if r.is_some() {
+                m.domain = Some(domain);
+            }
+            domain_read = true;
+            if r != Some(true) {
+                ret = r;
+            }
+        }
+        if !self.c.comment.is_empty() {
+            m.name = Some(std::mem::take(&mut self.c.comment));
+        } else if !domain_read {
+            // A word alone is a mailbox; followed by anything else it is a name.
+            local.push(b' ');
+            let before = local.len();
+            let _ = self.phrase(&mut local);
+            if local.len() != before {
+                m.local = None;
+                m.name = Some(local);
+            } else if !quoted {
+                m.domain = Some(Vec::new());
+            } else if m.name.is_none() {
+                m.name = m.local.take();
+            }
+            return None;
+        }
+        ret
+    }
+
+    fn mailbox(&mut self) -> Step {
+        let mut m = Mailbox::default();
+        let start = self.c.i;
+        let ret = match self.name_addr(&mut m) {
+            Some(more) => Some(more),
+            None => {
+                self.c.i = start;
+                m = Mailbox::default();
+                self.addr_spec(&mut m)
+            }
         };
-        let (local, domain) = match spec.iter().rposition(|&b| b == b'@') {
-            Some(at) => (
-                spec.get(..at).unwrap_or(&[]).to_vec(),
-                Some(spec.get(at + 1..).unwrap_or(&[]).to_vec()),
-            ),
-            None => (spec, None),
-        };
-        if out.len() < MAX_ADDRESSES {
-            out.push(Address::Mailbox {
-                name,
-                route,
-                local: unquote_if_quoted(&local),
-                domain,
-            });
+        self.add(m);
+        ret
+    }
+
+    /// `phrase ":" [mailboxes] ";"`; `Err` when this is not a group.
+    fn group(&mut self) -> Result<Step, ()> {
+        let mut name = Vec::new();
+        if self.phrase(&mut name) != Some(true) || !self.c.at(b':') {
+            return Err(());
+        }
+        self.c.bump();
+        let mut ret = self.c.skip();
+        self.push(Address::GroupStart(name));
+        if ret == Some(true) && !self.c.at(b';') {
+            while self.out.len() < MAX_ADDRESSES {
+                let _ = self.mailbox();
+                if !self.c.at(b',') {
+                    break;
+                }
+                self.c.bump();
+                if self.c.skip() != Some(true) {
+                    ret = None;
+                    break;
+                }
+            }
+        }
+        if ret.is_some() {
+            if self.c.at(b';') {
+                self.c.bump();
+                ret = self.c.skip();
+            } else {
+                ret = None;
+            }
+        }
+        // The end is told whether or not the list was full.
+        if self.out.len() <= MAX_ADDRESSES {
+            self.out.push(Address::GroupEnd);
+        }
+        Ok(ret)
+    }
+
+    fn list(&mut self) {
+        while self.out.len() < MAX_ADDRESSES {
+            let start = self.c.i;
+            let ret = match self.group() {
+                Ok(ret) => ret,
+                Err(()) => {
+                    self.c.i = start;
+                    self.mailbox()
+                }
+            };
+            if ret == Some(false) || !self.c.at(b',') {
+                break;
+            }
+            self.c.bump();
+            match self.c.skip() {
+                Some(true) => {}
+                Some(false) => break,
+                None => {
+                    self.add(Mailbox::default());
+                    break;
+                }
+            }
         }
     }
 }
 
-fn unquote_if_quoted(v: &[u8]) -> Vec<u8> {
-    if v.len() >= 2 && v.first() == Some(&b'"') && v.last() == Some(&b'"') {
-        unquote(v)
-    } else {
-        v.to_vec()
-    }
-}
-
-/// Collapses runs of whitespace and trims.
-fn collapse(v: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len());
-    let mut space = false;
-    for &b in trim(v) {
-        if b == b' ' || b == b'\t' {
-            if !space {
-                out.push(b' ');
-            }
-            space = true;
-        } else {
-            out.push(b);
-            space = false;
-        }
-    }
-    out
-}
-
-/// Parses an RFC 5322 address list (tolerantly) from an unfolded value.
+/// Parses an RFC 5322 address list, tolerantly, from a header value (folded or not).
 pub(crate) fn parse_addresses(v: &[u8]) -> Vec<Address> {
-    let mut out = Vec::new();
-    let mut acc = AddrAcc::default();
-    let mut in_group = false;
-    let mut i = 0;
-    while let Some(&b) = v.get(i) {
-        if out.len() >= MAX_ADDRESSES {
-            break;
-        }
-        match b {
-            b'"' => {
-                let start = i;
-                i += 1;
-                while let Some(&c) = v.get(i) {
-                    if c == b'\\' {
-                        i += 1;
-                    } else if c == b'"' {
-                        break;
-                    }
-                    i += 1;
-                }
-                let end = (i + 1).min(v.len());
-                let q = v.get(start..end).unwrap_or(&[]);
-                acc.phrase.extend_from_slice(&unquote(q));
-                acc.plain.extend_from_slice(q);
-            }
-            b'(' => {
-                let mut depth = 1usize;
-                let start = i + 1;
-                i += 1;
-                while let Some(&c) = v.get(i) {
-                    if c == b'\\' {
-                        i += 1;
-                    } else if c == b'(' {
-                        depth = (depth + 1).min(MAX_COMMENT_DEPTH);
-                    } else if c == b')' {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    i += 1;
-                }
-                let c = v.get(start..i.min(v.len())).unwrap_or(&[]);
-                if acc.comment.is_none() {
-                    acc.comment = Some(collapse(c));
-                }
-            }
-            b'<' => {
-                let start = i + 1;
-                while let Some(&c) = v.get(i) {
-                    if c == b'>' {
-                        break;
-                    }
-                    i += 1;
-                }
-                let a = v.get(start..i.min(v.len())).unwrap_or(&[]);
-                acc.angle = Some(
-                    a.iter()
-                        .copied()
-                        .filter(|b| !b.is_ascii_whitespace())
-                        .collect(),
-                );
-            }
-            b':' if !in_group && acc.angle.is_none() && !acc.plain.contains(&b'@') => {
-                let name = collapse(&acc.phrase);
-                acc = AddrAcc::default();
-                in_group = true;
-                out.push(Address::GroupStart(name));
-            }
-            b';' if in_group => {
-                acc.flush(&mut out);
-                out.push(Address::GroupEnd);
-                in_group = false;
-            }
-            b',' => acc.flush(&mut out),
-            _ => {
-                acc.phrase.push(b);
-                acc.plain.push(b);
-            }
-        }
-        i += 1;
+    let mut a = Addresses {
+        c: Cursor::new(v),
+        out: Vec::new(),
+    };
+    if a.c.skip() == Some(true) {
+        a.list();
     }
-    acc.flush(&mut out);
-    if in_group && out.len() < MAX_ADDRESSES.saturating_add(1) {
-        out.push(Address::GroupEnd);
-    }
-    out
+    a.out
 }
 
 /// Decodes RFC 2047 encoded words (B and Q) for search; UTF-8 and US-ASCII are kept,
@@ -821,9 +1223,10 @@ pub(crate) fn decode_words(v: &[u8]) -> Vec<u8> {
     let mut i = 0;
     let mut last_was_word = false;
     let mut pending_ws: Vec<u8> = Vec::new();
+    let mut ends = WordEnds::default();
     while i < v.len() {
         if v.get(i..i + 2) == Some(b"=?")
-            && let Some((decoded, len)) = decode_one_word(v.get(i..).unwrap_or(&[]))
+            && let Some((decoded, len)) = decode_one_word(v, i, &mut ends)
         {
             // Whitespace between adjacent encoded words is dropped.
             if !last_was_word {
@@ -849,9 +1252,33 @@ pub(crate) fn decode_words(v: &[u8]) -> Vec<u8> {
     out
 }
 
-fn decode_one_word(v: &[u8]) -> Option<(Vec<u8>, usize)> {
+/// Where the next `?=` is, remembered between words so that a value full of unfinished ones
+/// is read once.
+#[derive(Default)]
+struct WordEnds {
+    /// The first `?=` at or after the last place asked for; `len` when there is none.
+    next: Option<usize>,
+}
+
+impl WordEnds {
+    fn at_or_after(&mut self, v: &[u8], from: usize) -> Option<usize> {
+        let at = match self.next {
+            Some(at) if at >= from => at,
+            _ => v
+                .get(from..)?
+                .windows(2)
+                .position(|w| w == b"?=")
+                .map_or(v.len(), |p| from + p),
+        };
+        self.next = Some(at);
+        (at < v.len()).then_some(at)
+    }
+}
+
+/// The word starting at `start`: what it stands for and its length.
+fn decode_one_word(v: &[u8], start: usize, ends: &mut WordEnds) -> Option<(Vec<u8>, usize)> {
     // =?charset?enc?text?=
-    let body = v.get(2..)?;
+    let body = v.get(start + 2..)?;
     let q1 = body.iter().position(|&b| b == b'?')?;
     let charset = body.get(..q1)?;
     let enc = *body.get(q1 + 1)?;
@@ -860,11 +1287,12 @@ fn decode_one_word(v: &[u8]) -> Option<(Vec<u8>, usize)> {
     }
     let text_start = q1 + 3;
     let rest = body.get(text_start..)?;
-    let end = rest.windows(2).position(|w| w == b"?=")?;
-    let text = rest.get(..end)?;
-    if text.len() > 4096 {
+    let from = start + 2 + text_start;
+    let end = ends.at_or_after(v, from)? - from;
+    if end > 4096 {
         return None;
     }
+    let text = rest.get(..end)?;
     let raw = match enc.to_ascii_uppercase() {
         b'B' => decode_base64(text),
         b'Q' => {
@@ -1050,7 +1478,8 @@ fn zone_offset(z: &str) -> Option<i64> {
     Some(hours * 3600)
 }
 
-/// Case-insensitive (ASCII) substring test.
+/// Case-insensitive (ASCII) substring test, in time linear in both arguments (the needle is
+/// the client's and the text may be a whole message).
 pub(crate) fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
@@ -1058,8 +1487,35 @@ pub(crate) fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
     if needle.len() > hay.len() {
         return false;
     }
-    hay.windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
+    let needle: Vec<u8> = needle.iter().map(u8::to_ascii_lowercase).collect();
+    // For each prefix of the needle, the longest proper prefix which also ends it.
+    let mut fail = vec![0usize; needle.len()];
+    let mut k = 0usize;
+    for i in 1..needle.len() {
+        while k > 0 && needle.get(i) != needle.get(k) {
+            k = fail.get(k - 1).copied().unwrap_or(0);
+        }
+        if needle.get(i) == needle.get(k) {
+            k += 1;
+        }
+        if let Some(f) = fail.get_mut(i) {
+            *f = k;
+        }
+    }
+    let mut matched = 0usize;
+    for b in hay {
+        let b = b.to_ascii_lowercase();
+        while matched > 0 && needle.get(matched) != Some(&b) {
+            matched = fail.get(matched - 1).copied().unwrap_or(0);
+        }
+        if needle.get(matched) == Some(&b) {
+            matched += 1;
+        }
+        if matched == needle.len() {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1067,6 +1523,7 @@ mod tests {
     use super::*;
 
     const L: MimeLimits = MimeLimits {
+        keep_close_break: false,
         depth: 8,
         parts: 64,
     };
@@ -1108,6 +1565,7 @@ mod tests {
         let shallow = parse(
             raw.as_bytes(),
             MimeLimits {
+                keep_close_break: false,
                 depth: 1,
                 parts: 64,
             },
@@ -1142,8 +1600,10 @@ mod tests {
             Address::Mailbox {
                 name: Some(b"Doe, John".to_vec()),
                 route: None,
-                local: b"john".to_vec(),
-                domain: Some(b"example.com".to_vec())
+                local: Some(b"john".to_vec()),
+                domain: Some(b"example.com".to_vec()),
+                unreadable: false,
+                bad_route: false,
             }
         );
         assert!(matches!(&a[1], Address::Mailbox { name: Some(n), .. } if n == b"Jane"));
@@ -1152,6 +1612,41 @@ mod tests {
             Address::GroupStart(b"undisclosed-recipients".to_vec())
         );
         assert_eq!(a[3], Address::GroupEnd);
+    }
+
+    /// Values made to be read many times over: each takes one pass.
+    #[test]
+    fn hostile_values_are_read_once() {
+        let started = std::time::Instant::now();
+        let n = 1 << 20;
+        let list = format!("{}@ {}", "a".repeat(n), ":".repeat(n));
+        assert!(!parse_addresses(list.as_bytes()).is_empty());
+        let words = "=?a?q?x ".repeat(n / 4);
+        assert!(decode_words(words.as_bytes()) == words.as_bytes());
+        let hay = "a".repeat(8 * n);
+        let needle = format!("{}b", "a".repeat(8192));
+        assert!(!contains_ci(hay.as_bytes(), needle.as_bytes()));
+        // Far above what one pass takes in a debug build, far below a quadratic one.
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn substrings_ignore_case() {
+        for (hay, needle, found) in [
+            ("Hello World", "WORLD", true),
+            ("aaab", "AAB", true),
+            ("abababc", "ababc", true),
+            ("abc", "abcd", false),
+            ("abc", "", true),
+            ("abcabd", "abd", true),
+            ("abcab", "abd", false),
+        ] {
+            assert_eq!(
+                contains_ci(hay.as_bytes(), needle.as_bytes()),
+                found,
+                "{needle}"
+            );
+        }
     }
 
     #[test]

@@ -117,16 +117,17 @@ async fn main() {
             assert!(status.success(), "restart command failed");
             wait_ready(&a).await;
         }
-        let addr = match sc.service {
-            Service::Imap => &a.imap,
-            Service::Imaps => &a.imaps,
-            Service::Pop3 => &a.pop3,
-            Service::Pop3s => &a.pop3s,
+        let connect = async |service: Service| {
+            let addr = match service {
+                Service::Imap => &a.imap,
+                Service::Imaps => &a.imaps,
+                Service::Pop3 => &a.pop3,
+                Service::Pop3s => &a.pop3s,
+            };
+            let stream = TcpStream::connect(addr).await?;
+            Ok(Box::new(stream) as Box<dyn replay::Stream>)
         };
-        let stream = TcpStream::connect(addr).await.expect("connect");
-        let t = run_scenario(sc, Box::new(stream))
-            .await
-            .expect("scenario runs");
+        let t = run_scenario(sc, connect).await.expect("scenario runs");
         eprintln!("captured {}", sc.id);
         out.transcripts.push(t);
         // Written after every scenario, so that an interrupted run keeps what it saw.

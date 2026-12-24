@@ -350,6 +350,7 @@ impl Eval<'_> {
         let limits = mime::MimeLimits {
             depth: self.limits.mime_depth,
             parts: self.limits.mime_parts,
+            keep_close_break: false,
         };
         self.parsed.get_or_insert_with(|| mime::parse(raw, limits))
     }

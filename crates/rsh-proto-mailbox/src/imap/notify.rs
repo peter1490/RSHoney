@@ -505,19 +505,34 @@ impl Session {
         let (limit, deadline) = self.read_timeout(secs);
         let end = Instant::now() + limit;
         let mode = self.p.syntax.line_ending;
+        let mut watch = self.watch_changes();
+        // One look after a moment, for what happened before the watch began.
+        watch.due = watch
+            .watching()
+            .then(|| Instant::now() + poll.min(watch.delay()));
+        let mut next_poll = Instant::now() + poll;
         loop {
-            let left = end.saturating_duration_since(Instant::now());
-            match self
-                .stream
-                .read_line_early(max, left.min(poll), mode, early)
-                .await
-            {
+            let mut wake = end.min(next_poll);
+            if let Some(at) = watch.due {
+                wake = wake.min(at);
+            }
+            let wait = wake.saturating_duration_since(Instant::now());
+            let read = tokio::select! {
+                biased;
+                read = self.stream.read_line_early(max, wait, mode, early) => read,
+                () = watch.changed() => continue,
+            };
+            match read {
                 Ok(line) => return Ok(line),
                 Err(StreamError::Timeout)
                     if Instant::now() < end && self.stream.lost().is_none() =>
                 {
-                    self.notify_poll(false).await?;
-                    self.flush().await?;
+                    let now = Instant::now();
+                    if watch.take_due(now) || now >= next_poll {
+                        self.notify_poll(false).await?;
+                        self.flush().await?;
+                        next_poll = now + poll;
+                    }
                 }
                 Err(e) => {
                     let end: End = self.read_err(e, state, deadline).await;

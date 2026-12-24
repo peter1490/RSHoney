@@ -25,7 +25,7 @@ lab/down.sh dovecot-2.4.1        # remove containers, networks and volumes
 ## Credentials (lab only, fictional persona)
 
 - `jsmith` / `Northwind2026!` (INBOX with six messages, Sent, Drafts, Trash, Junk, Archive, Archive.2025).
-- `mlopez` / `Welcome123` (INBOX with two messages).
+- `mlopez` / `Welcome123` (INBOX with two messages, Sent with two that name no charset).
 
 ## Probe sets
 

@@ -330,6 +330,8 @@ pub(crate) struct Values<'a> {
     pub uidl: Option<&'a str>,
     pub guid: Option<&'a str>,
     pub arg: Option<&'a str>,
+    /// A bare CR in `arg` is echoed (it cannot end a line by itself).
+    pub arg_keeps_cr: bool,
     pub apop_timestamp: Option<&'a str>,
     pub timing: Option<&'a str>,
     pub modseq: Option<u64>,
@@ -389,6 +391,15 @@ impl RenderContext<'_> {
             Var::User => push_sanitised(x.user, out),
             Var::Mechanism => push_sanitised(x.mechanism, out),
             Var::Mailbox => push_sanitised(x.mailbox, out),
+            Var::Arg if x.arg_keeps_cr => {
+                if let Some(v) = x.arg {
+                    out.extend(
+                        v.chars()
+                            .filter(|&c| c == '\r' || !c.is_control())
+                            .take(MAX_ECHO_CHARS),
+                    );
+                }
+            }
             Var::Arg => push_sanitised(x.arg, out),
             Var::Capabilities => out.push_str(x.capabilities.unwrap_or("")),
             Var::Exists => num(out, x.exists),

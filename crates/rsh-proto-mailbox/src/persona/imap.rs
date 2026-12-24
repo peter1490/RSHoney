@@ -447,6 +447,11 @@ pub struct ImapCondstore {
     /// `replies.expunge_ok`.
     #[serde(default)]
     pub expunge_ok: Option<ImapReply>,
+    /// Updates which no UID command asked for (STORE by number, changes made elsewhere)
+    /// name the UID only once QRESYNC is enabled. By default they also do so once
+    /// CONDSTORE is in use and the server merely offers QRESYNC.
+    #[serde(default)]
+    pub uid_only_with_qresync_enabled: bool,
 }
 
 fn default_vanished_ranges() -> usize {
@@ -685,6 +690,9 @@ pub struct ImapLimits {
     /// Message bytes one SEARCH may scan for text keys, and header bytes one SORT or THREAD
     /// may read.
     pub search_scan_bytes_max: u64,
+    /// Bytes of one body part read for a PREVIEW or SNIPPET.
+    #[serde(default = "default_preview_scan_bytes")]
+    pub preview_scan_bytes_max: usize,
     /// Messages one SORT or THREAD orders; further matches are left out.
     #[serde(default = "default_sort_messages")]
     pub sort_messages_max: usize,
@@ -947,6 +955,11 @@ pub struct ImapAuth {
     pub authenticate_ok: ImapReply,
     /// Send `* CAPABILITY …` before a successful LOGIN/AUTHENTICATE response.
     pub untagged_capability_on_success: bool,
+    /// The reply to a successful LOGIN or AUTHENTICATE, after an untagged `* CAPABILITY …`,
+    /// for a client which sent CAPABILITY before authenticating (on a connection which
+    /// STARTTLS had not yet upgraded at that moment). Absent: as for any client.
+    #[serde(default)]
+    pub after_capability_ok: Option<ImapReply>,
     /// Failed LOGIN (`delay_ms` reproduces the product's failure delay).
     pub login_failed: ImapReply,
     /// Failed AUTHENTICATE.
@@ -1117,6 +1130,21 @@ pub struct ImapList {
     /// with these attributes instead of `\Noselect`. Absent: only for `%`, as `\Noselect`.
     #[serde(default)]
     pub missing_parent_attributes: Option<Vec<String>>,
+    /// The attributes of a parent which never was a mailbox (only implied by its
+    /// children), and the one an extended LIST gives a name without a mailbox. Such a
+    /// parent is listed for any pattern. Absent: as any missing parent.
+    #[serde(default)]
+    pub implied_parents: Option<ImpliedParents>,
+}
+
+/// How names without a mailbox are listed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImpliedParents {
+    /// Attributes in LIST and LSUB (usually `\Noselect`).
+    pub list: Vec<String>,
+    /// Attributes in an extended LIST (RFC 5258: `\NonExistent`).
+    pub extended: Vec<String>,
 }
 
 fn default_notify_mailboxes() -> usize {
@@ -1125,6 +1153,10 @@ fn default_notify_mailboxes() -> usize {
 
 fn default_metadata_entry() -> usize {
     256
+}
+
+fn default_preview_scan_bytes() -> usize {
+    1 << 20
 }
 
 fn default_acl_entries() -> usize {
@@ -1262,6 +1294,11 @@ pub struct ImapMailboxCommands {
     pub has_children: ImapReply,
     /// Name not acceptable (empty, too long, bad characters).
     pub invalid_name: ImapReply,
+    /// A mailbox name which is not valid modified UTF-7, for any command which names a
+    /// mailbox. Absent: `invalid_name` for CREATE and its like, and each other command's
+    /// reply for a mailbox which does not exist.
+    #[serde(default)]
+    pub undecodable_name: Option<ImapReply>,
     /// The store's folder limit is reached.
     pub limit_reached: ImapReply,
     /// CREATE or RENAME with an empty name. Absent: `invalid_name`.
@@ -1449,6 +1486,21 @@ pub struct ImapFetch {
     /// BINARY is advertised.
     #[serde(default)]
     pub unknown_cte: Option<ImapReply>,
+    /// A BINARY item whose encoding cannot be removed is left out of the reply line (which
+    /// gets the UID if that leaves it empty) instead of being sent as NIL or 0.
+    #[serde(default)]
+    pub unknown_cte_omits_item: bool,
+    /// Header texts in ENVELOPE and BODYSTRUCTURE (date, message ids, description and so
+    /// on) keep their trailing blanks and the blank of a folded first line. By default
+    /// they are unfolded and trimmed.
+    #[serde(default)]
+    pub header_blanks_kept: bool,
+    /// How ENVELOPE is made from header fields.
+    #[serde(default)]
+    pub envelope: EnvelopeStyle,
+    /// How BODY and BODYSTRUCTURE describe parts.
+    #[serde(default)]
+    pub structure: StructureStyle,
     /// RFC 2231 parameters in BODYSTRUCTURE.
     #[serde(default)]
     pub rfc2231_params: Rfc2231Mode,
@@ -1462,16 +1514,62 @@ pub struct ImapFetch {
     /// How a BODY[…] section of a missing part is sent.
     #[serde(default)]
     pub missing_section: MissingSection,
-    /// The `FLAGS (\Seen)` of an implicitly read message comes before the other items
-    /// instead of last.
+    /// The `FLAGS (\Seen)` of an implicitly read message comes before the items which are
+    /// not named in `items_ahead` (before everything when that is empty) instead of last.
     #[serde(default)]
     pub implicit_seen_first: bool,
+    /// With CONDSTORE, the new mod-sequence of a message read implicitly is not written
+    /// with its flags: a `FETCH (MODSEQ (n))` of its own follows the command's replies.
+    #[serde(default)]
+    pub implicit_seen_modseq_after: bool,
     /// BINARY data is always a literal8 (`~{n}`), not only when it holds a NUL.
     #[serde(default)]
     pub binary_literal8: bool,
     /// Once CONDSTORE is on, a FETCH that asks for FLAGS carries MODSEQ unasked.
     #[serde(default = "yes")]
     pub modseq_with_flags: bool,
+}
+
+/// How ENVELOPE strings and addresses are made. The defaults follow RFC 3501.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct EnvelopeStyle {
+    /// Of fields which occur more than once the addresses are all listed and the last
+    /// text is used. By default the first field is used.
+    pub combine_duplicates: bool,
+    /// A subject or display name with quotes, backslashes, control or 8-bit characters,
+    /// or surplus white space, goes as a literal with its white space collapsed.
+    pub collapse_text: bool,
+    /// Mailbox of an address without one. Absent: empty.
+    pub missing_mailbox: Option<String>,
+    /// Host of an address whose `<…>` cannot be read. Absent: as for any address.
+    pub syntax_error_host: Option<String>,
+    /// Route of an address whose source route cannot be read. Absent: what was read.
+    pub invalid_route: Option<String>,
+}
+
+/// How BODYSTRUCTURE describes a part.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct StructureStyle {
+    /// Added as the charset of a text part which names none. Absent: nothing is added to
+    /// a Content-Type header.
+    pub text_charset: Option<String>,
+    /// The transfer encoding written when the header is absent or is not one word. Absent:
+    /// the header value as it stands, else `7BIT`.
+    pub default_encoding: Option<String>,
+    /// A last line without a line break is not counted.
+    pub unterminated_line_not_counted: bool,
+    /// Content-Language is a list even when it names one language.
+    pub language_list_always: bool,
+    /// A Content-Type which cannot be read is shown as far as it goes (the type, an empty
+    /// subtype and no parameters) instead of `text/plain`.
+    pub broken_type_shown: bool,
+    /// A disposition without a type is shown with an empty one instead of NIL.
+    pub empty_disposition_shown: bool,
+    /// A multipart closed right before an outer delimiter keeps the line break after its
+    /// closing delimiter, which counts in the sizes of the parts around it.
+    pub closing_delimiter_line_break_kept: bool,
 }
 
 fn yes() -> bool {
@@ -1623,6 +1721,11 @@ pub struct ImapIdle {
     pub keepalive: Option<IdleKeepalive>,
     /// How often the store is polled for changes made by other sessions.
     pub poll_secs: u64,
+    /// How long after a change made by another session it is reported to a session in IDLE
+    /// or with NOTIFY, when the store can tell of changes ([`crate::MailStore::changes`]).
+    /// Absent: at the next poll only.
+    #[serde(default)]
+    pub push_delay_ms: Option<u64>,
     /// Only a line that is exactly `DONE` (in any case) ends IDLE well; spaces around it
     /// make it `bad_done`.
     #[serde(default)]
@@ -1877,6 +1980,12 @@ impl ImapPersona {
             l.search_scan_bytes_max,
             0,
             1 << 34,
+        )?;
+        check_range(
+            "limits.preview_scan_bytes_max",
+            l.preview_scan_bytes_max as u64,
+            1,
+            1 << 26,
         )?;
         check_range(
             "limits.sort_messages_max",
@@ -2300,7 +2409,13 @@ impl ImapPersona {
         if let StartTlsPipelined::Reject { reply } = &self.starttls.pipelined_input {
             f("starttls.pipelined_input.reply", true, reply);
         }
+        if let Some(r) = &self.mailboxes.undecodable_name {
+            f("mailboxes.undecodable_name", true, r);
+        }
         let a = &self.auth;
+        if let Some(r) = &a.after_capability_ok {
+            f("auth.after_capability_ok", true, r);
+        }
         for (p, r) in [
             ("auth.login_ok", &a.login_ok),
             ("auth.authenticate_ok", &a.authenticate_ok),

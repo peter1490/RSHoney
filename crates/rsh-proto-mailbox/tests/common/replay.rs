@@ -95,6 +95,15 @@ pub struct Step {
     /// Do not wait for a reply at all.
     #[serde(default)]
     pub no_read: bool,
+    /// Opens another connection of this name and reads its greeting.
+    #[serde(default)]
+    pub open: Option<String>,
+    /// The listener `open` connects to (the scenario's when absent).
+    #[serde(default)]
+    pub service: Option<Service>,
+    /// The connection this step talks to (the first one when absent).
+    #[serde(default)]
+    pub on: Option<String>,
 }
 
 /// See [`Step::flood`].
@@ -121,6 +130,9 @@ pub struct Exchange {
     pub ms: u64,
     /// The server closed the connection.
     pub eof: bool,
+    /// The connection this happened on (absent for the first one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
 }
 
 /// One scenario's observations.
@@ -273,25 +285,61 @@ fn step_bytes(step: &Step) -> (Vec<u8>, String) {
     (bytes, raw)
 }
 
-/// Runs one scenario over a connection that already reached the server (plaintext; TLS for
-/// the implicit-TLS services is negotiated here).
-pub async fn run_scenario(sc: &Scenario, io: Box<dyn Stream>) -> std::io::Result<Transcript> {
-    let mut io: Box<dyn Stream> = if sc.service.implicit_tls() {
+/// One connection of a conversation: implicit TLS is negotiated here.
+async fn open(
+    service: Service,
+    connect: &mut impl AsyncFnMut(Service) -> std::io::Result<Box<dyn Stream>>,
+) -> std::io::Result<Box<dyn Stream>> {
+    let io = connect(service).await?;
+    Ok(if service.implicit_tls() {
         client_tls(io).await?
     } else {
         io
-    };
+    })
+}
+
+/// Runs one scenario; `connect` reaches a listener of the server (plaintext: TLS for the
+/// implicit-TLS services is negotiated here).
+pub async fn run_scenario(
+    sc: &Scenario,
+    mut connect: impl AsyncFnMut(Service) -> std::io::Result<Box<dyn Stream>>,
+) -> std::io::Result<Transcript> {
+    let first = String::new();
+    let mut conns = std::collections::BTreeMap::new();
+    conns.insert(first.clone(), open(sc.service, &mut connect).await?);
     let mut exchanges = Vec::new();
     let quiet = Duration::from_millis(DEFAULT_QUIET_MS);
     let wait = Duration::from_millis(DEFAULT_WAIT_MS);
-    let (recv, ms, eof) = read_reply(&mut *io, quiet, wait).await;
-    exchanges.push(Exchange {
-        sent: None,
-        recv: latin1(&recv),
-        ms,
-        eof,
-    });
+    let greeting = async |name: &str,
+                          conns: &mut std::collections::BTreeMap<String, Box<dyn Stream>>,
+                          exchanges: &mut Vec<Exchange>| {
+        if let Some(io) = conns.get_mut(name) {
+            let (recv, ms, eof) = read_reply(&mut **io, quiet, wait).await;
+            exchanges.push(Exchange {
+                sent: None,
+                recv: latin1(&recv),
+                ms,
+                eof,
+                on: (!name.is_empty()).then(|| name.to_owned()),
+            });
+        }
+    };
+    greeting("", &mut conns, &mut exchanges).await;
     for step in &sc.steps {
+        if let Some(name) = &step.open {
+            let service = step.service.unwrap_or(sc.service);
+            conns.insert(name.clone(), open(service, &mut connect).await?);
+            greeting(name, &mut conns, &mut exchanges).await;
+            continue;
+        }
+        let name = step.on.clone().unwrap_or_default();
+        let Some(mut io) = conns.remove(&name) else {
+            return Err(std::io::Error::other(format!(
+                "{}: no connection {name:?}",
+                sc.id
+            )));
+        };
+        let on = step.on.clone();
         let (bytes, shown) = step_bytes(step);
         if !bytes.is_empty() {
             // A server that has gone away is an observation, not an error.
@@ -304,7 +352,9 @@ pub async fn run_scenario(sc: &Scenario, io: Box<dyn Stream>) -> std::io::Result
                 recv: String::new(),
                 ms: 0,
                 eof: false,
+                on,
             });
+            conns.insert(name, io);
             continue;
         }
         let quiet = Duration::from_millis(step.quiet_ms.unwrap_or(DEFAULT_QUIET_MS));
@@ -315,10 +365,12 @@ pub async fn run_scenario(sc: &Scenario, io: Box<dyn Stream>) -> std::io::Result
             recv: latin1(&recv),
             ms,
             eof,
+            on,
         });
         if step.starttls {
             io = client_tls(io).await?;
         }
+        conns.insert(name, io);
     }
     Ok(Transcript {
         id: sc.id.clone(),

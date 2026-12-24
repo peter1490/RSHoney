@@ -99,6 +99,7 @@ async fn replay_one(
     pop3: &Arc<Pop3Persona>,
     seed: &StoreSeed,
     tls: &Arc<dyn TlsUpgrader>,
+    captured_at: u64,
 ) -> Vec<Exchange> {
     let store = Arc::new(MemoryStore::new(seed, StoreLimits::default()).expect("store builds"));
     let services = Arc::new(
@@ -106,37 +107,43 @@ async fn replay_one(
             .with_auth_policy(Arc::new(LabAccounts))
             .with_tls(Arc::clone(tls)),
     );
-    let env: Arc<dyn Env> = LabEnv::shared();
-    let (client, server) = tokio::io::duplex(1 << 20);
-    let mut conn = ConnInfo::for_test();
-    conn.peer = "10.231.21.2:40000".parse().expect("address");
-    let service = sc.service;
-    let (imap, pop3, tls) = (Arc::clone(imap), Arc::clone(pop3), Arc::clone(tls));
-    let task = tokio::spawn(async move {
-        let mut io: BoxedIo = Box::new(server);
-        if service.implicit_tls() {
-            let (upgraded, summary) = tls.upgrade(io, &conn).await.expect("server handshake");
-            io = upgraded;
-            conn.tls = Some(summary);
-        }
-        match service {
-            Service::Imap | Service::Imaps => {
-                rsh_proto_mailbox::imap::serve_connection(io, conn, imap, services, env)
-                    .await
-                    .expect("persona accepted");
+    let env: Arc<dyn Env> = LabEnv::at(captured_at);
+    let mut tasks = Vec::new();
+    let connect = async |service: Service| {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let mut conn = ConnInfo::for_test();
+        conn.peer = "10.231.21.2:40000".parse().expect("address");
+        let (imap, pop3, tls) = (Arc::clone(imap), Arc::clone(pop3), Arc::clone(tls));
+        let (services, env) = (Arc::clone(&services), Arc::clone(&env));
+        tasks.push(tokio::spawn(async move {
+            let mut io: BoxedIo = Box::new(server);
+            if service.implicit_tls() {
+                let (upgraded, summary) = tls.upgrade(io, &conn).await.expect("server handshake");
+                io = upgraded;
+                conn.tls = Some(summary);
             }
-            Service::Pop3 | Service::Pop3s => {
-                rsh_proto_mailbox::pop3::serve_connection(io, conn, pop3, services, env)
-                    .await
-                    .expect("persona accepted");
+            match service {
+                Service::Imap | Service::Imaps => {
+                    rsh_proto_mailbox::imap::serve_connection(io, conn, imap, services, env)
+                        .await
+                        .expect("persona accepted");
+                }
+                Service::Pop3 | Service::Pop3s => {
+                    rsh_proto_mailbox::pop3::serve_connection(io, conn, pop3, services, env)
+                        .await
+                        .expect("persona accepted");
+                }
             }
-        }
-    });
-    let transcript = replay::run_scenario(sc, Box::new(client))
+        }));
+        Ok(Box::new(client) as Box<dyn replay::Stream>)
+    };
+    let transcript = replay::run_scenario(sc, connect)
         .await
         .expect("conversation");
-    task.abort();
-    let _ = task.await;
+    for task in tasks {
+        task.abort();
+        let _ = task.await;
+    }
     transcript.exchanges
 }
 
@@ -151,8 +158,9 @@ fn normalise(recv: &str) -> String {
         if let Some(after) = timing_suffix(rest) {
             out.push_str("(T secs)");
             rest = after;
-        } else if let Some(after) = capture_day_time(rest) {
-            out.push_str("23-Dec-2026 T");
+        } else if let Some((day, after)) = capture_day_time(rest) {
+            out.push_str(day);
+            out.push('T');
             rest = after;
         } else if let Some(after) = fresh_uid_validity(rest) {
             out.push_str("<new>");
@@ -184,8 +192,12 @@ fn timing_suffix(s: &str) -> Option<&str> {
     s.strip_prefix(" secs)")
 }
 
-fn capture_day_time(s: &str) -> Option<&str> {
-    let t = s.strip_prefix("23-Dec-2026 ")?;
+/// A time of day on one of the two capture days: the day as written, and what follows.
+fn capture_day_time(s: &str) -> Option<(&str, &str)> {
+    let day = ["23-Dec-2026 ", "24-Dec-2026 "]
+        .into_iter()
+        .find(|d| s.starts_with(d))?;
+    let t = s.strip_prefix(day)?;
     let clock = t.get(..8)?;
     let ok = clock.bytes().enumerate().all(|(i, b)| {
         if i == 2 || i == 5 {
@@ -194,7 +206,7 @@ fn capture_day_time(s: &str) -> Option<&str> {
             b.is_ascii_digit()
         }
     });
-    t.get(8..).filter(|_| ok)
+    t.get(8..).filter(|_| ok).map(|after| (day, after))
 }
 
 /// UIDVALIDITY of a mailbox created on the capture day (seeded ones are far below).
@@ -313,13 +325,58 @@ const GAPS: &[(&str, &[usize], &str)] = &[
         &[4],
         "after a refused NOTIFY SET the reference reports the mailboxes again",
     ),
+    (
+        "fix-condstore-by-fetch",
+        &[3],
+        "CONDSTORE first enabled on a selected mailbox, as for variant-fetch-more",
+    ),
+    (
+        "fix-idle-condstore",
+        &[7],
+        "once any session has enabled CONDSTORE, SELECT of the reference reports \\
+         HIGHESTMODSEQ to sessions which have not; the store keeps no such state",
+    ),
+    (
+        "fix-idle-qresync",
+        &[7],
+        "HIGHESTMODSEQ, as for fix-idle-condstore",
+    ),
+    (
+        "fix-unsolicited-commands",
+        &[9, 20],
+        "the reference searches what the session has been told (flags before the next \\
+         update, messages whose EXPUNGE is pending); the engine searches the mailbox as it is",
+    ),
+    ("fix-unsolicited-commands", &[24], "\\UnMarked, as above"),
+    (
+        "fix-create-implied-parents",
+        &[4, 15],
+        "LIST order of mailboxes made during the session: the reference follows the order \\
+         of its directory, which the store does not reproduce",
+    ),
+    ("fix-create-nested-ops", &[18, 20], "LIST order, as above"),
+    ("fix-list-inbox-case", &[14], "LIST order, as above"),
 ];
 
-/// The conversations and what the reference answered.
-const SUITES: &[(&str, &str)] = &[
-    ("scenarios.yaml", "transcripts.json"),
-    ("corpus-scenarios.yaml", "corpus-transcripts.json"),
-    ("variants-scenarios.yaml", "variants-transcripts.json"),
+/// The conversations, what the reference answered and when it was asked (the clock the
+/// replay runs on).
+const SUITES: &[(&str, &str, u64)] = &[
+    ("scenarios.yaml", "transcripts.json", lab::CAPTURE_TIME),
+    (
+        "corpus-scenarios.yaml",
+        "corpus-transcripts.json",
+        lab::CAPTURE_TIME,
+    ),
+    (
+        "variants-scenarios.yaml",
+        "variants-transcripts.json",
+        lab::CAPTURE_TIME,
+    ),
+    (
+        "fixes-scenarios.yaml",
+        "fixes-transcripts.json",
+        lab::SECOND_CAPTURE_TIME,
+    ),
 ];
 
 #[tokio::test(start_paused = true)]
@@ -327,11 +384,14 @@ async fn captured_conversations_replay() {
     let mut scenarios = Vec::new();
     let mut captured = Transcripts::default();
     let extra = std::env::var("PARITY_SUITE").ok();
-    let suites: Vec<(&str, &str)> = match &extra {
-        Some(pair) => vec![pair.split_once(':').expect("PARITY_SUITE is two paths")],
+    let suites: Vec<(&str, &str, u64)> = match &extra {
+        Some(pair) => {
+            let (asked, answered) = pair.split_once(':').expect("PARITY_SUITE is two paths");
+            vec![(asked, answered, lab::SECOND_CAPTURE_TIME)]
+        }
         None => SUITES.to_vec(),
     };
-    for (asked, answered) in &suites {
+    for (asked, answered, captured_at) in &suites {
         // An absolute path replaces the fixture directory.
         let s: Scenarios = serde_yaml_ng::from_str(&fixture(asked)).expect("scenarios parse");
         let t: Transcripts = serde_json::from_str(&fixture(answered)).expect("transcripts parse");
@@ -340,7 +400,7 @@ async fn captured_conversations_replay() {
             t.transcripts.len(),
             "{asked} and {answered}"
         );
-        scenarios.extend(s.scenarios);
+        scenarios.extend(s.scenarios.into_iter().map(|sc| (sc, *captured_at)));
         captured.transcripts.extend(t.transcripts);
     }
     let seed = lab::seed();
@@ -360,14 +420,14 @@ async fn captured_conversations_replay() {
     }
     let mut failures = Vec::new();
     let mut compared = 0usize;
-    for sc in &scenarios {
+    for (sc, captured_at) in &scenarios {
         if only.as_deref().is_some_and(|o| !sc.id.starts_with(o)) {
             continue;
         }
         let want = captured
             .get(&sc.id)
             .unwrap_or_else(|| panic!("{}: no captured transcript", sc.id));
-        let got = replay_one(sc, &imap, &pop3, &seed, &tls).await;
+        let got = replay_one(sc, &imap, &pop3, &seed, &tls, *captured_at).await;
         assert_eq!(got.len(), want.exchanges.len(), "{}: exchange count", sc.id);
         for (n, (w, g)) in want.exchanges.iter().zip(&got).enumerate() {
             compared += 1;
@@ -391,7 +451,7 @@ async fn captured_conversations_replay() {
             known.is_empty(),
             "known differences that name no exchange: {known:?}"
         );
-        assert!(compared > 2100, "only {compared} exchanges compared");
+        assert!(compared > 2800, "only {compared} exchanges compared");
     }
     println!(
         "{compared} exchanges compared, {} listed differences and {gaps} listed gaps",

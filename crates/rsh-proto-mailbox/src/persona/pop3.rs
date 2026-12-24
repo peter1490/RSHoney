@@ -238,6 +238,10 @@ pub struct Pop3Errors {
     /// `{arg}`. Absent: arguments are split at spaces and surplus ones ignored.
     #[serde(default)]
     pub trailing_noise: Option<Pop3Reply>,
+    /// The `{arg}` of `trailing_noise` and `size_noise` keeps a bare CR (a line ended
+    /// with CR CR LF). Other control characters are dropped either way.
+    #[serde(default)]
+    pub noise_keeps_cr: bool,
     /// TOP with a line count that is not a number (`{arg}`), with `trailing_noise`. Absent:
     /// `invalid_number`.
     #[serde(default)]
@@ -384,6 +388,10 @@ pub struct Pop3Maildrop {
     pub dele_ok: Pop3Reply,
     /// RETR and TOP mark the message `\Seen` in the store.
     pub retr_marks_seen: bool,
+    /// With `retr_marks_seen`: only RETR marks, and the marks are stored when the session
+    /// ends with QUIT, not as the messages are sent.
+    #[serde(default)]
+    pub seen_at_quit: bool,
     /// Error after a successful authentication when another session holds the maildrop
     /// (`{user}`; RFC 2449 `[IN-USE]`). The maildrop is locked through the store
     /// ([`crate::MailStore::lock_maildrop`]) for the whole transaction. Absent: sessions do
