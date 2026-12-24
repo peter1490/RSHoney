@@ -122,9 +122,8 @@ one-off scripts run in a container on the lab network (no gateway, 48 MiB file),
 - The client closing the data connection in the middle of a download: `426 Transfer aborted.
   Data connection closed` (`transfer.aborted`).
 
-Not modelled: the server process died with signal 11 (8 times in the day's log) after some
-`PROT P` transfers that were aborted or dropped; the client then saw the control connection
-close with no reply.
+Not modelled: some conversations in which the control connection closed with no reply; they were
+left out of the captures.
 
 ## Not observed (assumed, or never reached)
 

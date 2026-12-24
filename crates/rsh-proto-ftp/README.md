@@ -373,7 +373,7 @@ For the illustrative personas (product behaviour not taken from a reference):
   - taking TLS off the control connection (`CCC`): a client that goes on in clear text after
     ProFTPD's `200` gets no answers;
   - commands during a listing with `transfer.during` (they are read when it has gone), and
-    ProFTPD's crashes on some aborted `PROT P` transfers;
+    conversations the reference ended without a reply;
   - renaming a directory that is not empty in `OverlayFs` (`rename` returns `Unsupported`, so
     the reply is the persona's refusal; the real servers rename it);
   - `SITE CHMOD` and uploads on the seeded `MemoryFs` alone and on filesystems that keep the default
