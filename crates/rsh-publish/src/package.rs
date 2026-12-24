@@ -772,8 +772,10 @@ pub struct DisclosureInput {
 /// Disclosure options.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisclosureOptions {
-    /// Scrubs decoy addresses and names from every text (use the strict opsec policy with the
-    /// sensor networks and persona names filled in).
+    /// Scrubs decoy addresses and names from the texts of the report, the request and the
+    /// details (use the strict opsec policy with the sensor networks and persona names filled
+    /// in). The package reference and the actor go into `manifest.json` and `custody.json` as
+    /// given.
     pub opsec: OpsecPolicy,
     /// Include the raw request bytes as `request.bin` (unscrubbed: only when the request holds
     /// no decoy detail, which `request.txt` lets a reviewer check).

@@ -595,6 +595,12 @@ Against the Samba reference (`KNOWN_DIFFERENCES` in the replay tests, and the co
   home share instead of `nobody`'s. The engine lists the caller's own.
 * A symbolic link `smbclient` creates in a share root is listed with attributes `Ar` by smbd
   and `A` by the engine; not examined.
+* `CHANGE_NOTIFY`: basic information that names the creation time the file already has, while
+  another field changes, is not told to a watch with filter 0x40 (smbd tells it). A file moved
+  out of a sub-directory into the watched directory is told with other records.
+* Names are compared by upper-casing that turns `ß` (U+00DF) into `SS`, so `Q_NSS.TXT` opens a
+  file named with `ß`; smbd keeps the two names apart.
+* `TREE_CONNECT` with an empty path answers another status than smbd.
 * The order of the entries of a stored descriptor follows a POSIX ACL, sorted by uid and gid;
   the engine takes the last sub-authority of a SID for the number, which is right only where a
   SID ends in the account's uid or gid (not for domain accounts, whose SIDs end in a RID).
@@ -615,7 +621,9 @@ In the engine:
   was not looked for (200 ranges in one request were probed).
 * A renamed file is followed by its opens of the same name, here and on the other connections
   of a `CachingScope`; an open of another hard link keeps its own name. A directory with
-  anything open below it is not renamed. A connection learns of another's rename when it takes
+  anything open below it by a live connection is not renamed. An open kept for a durable
+  reconnect is not counted: its directory is renamed and the kept open is lost (what smbd does
+  was not captured). A connection learns of another's rename when it takes
   up what it was told, so a request it was already serving still uses the old name.
 * The reference zeroes a range of any size; the engine stops at `limits.max_zero_bytes`.
 * SMB1 reads and writes do not respect SMB2 byte-range locks, and SMB1 writes, renames and

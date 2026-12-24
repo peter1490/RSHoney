@@ -260,7 +260,11 @@ def set_survey(target, out_dir):
 # a row answers differently after a refused set (nsLoggingTable), destroy of a configured
 # vacmAccessTable row is refused until nsVacmStorageType was set. The survey's answers for
 # them other than the refusals by type, length and value are not used; fresh_rows asks the
-# reference again, each value of a row nothing has touched.
+# reference again, on a freshly started agent. Not every row it asks about is untouched,
+# though: the vacmAccessStatus sets can name the access entries that the
+# nsVacmAccessStatus sets after them ask about, so those answers can depend on the earlier
+# ones (not measured). Before the next capture, give the two tables different groups or a
+# fresh agent each.
 ADDRESS_STATUS = "1.3.6.1.2.1.4.34.1.10"
 ACCESS_STATUS = "1.3.6.1.4.1.8072.1.9.1.1.5"
 LOG_LEVEL = "1.3.6.1.4.1.8072.1.7.2.1.1.3"
@@ -285,8 +289,9 @@ def settled(obj, probe, status):
 
 
 def fresh_rows(client, set_pdu, rid):
-    """Sets of STATEFUL objects, each row touched once (nsLoggingTable has one row only, and
-    refusals leave it as it was). Run on a freshly started reference; recorded for replay."""
+    """Sets of STATEFUL objects, each row touched once per table (nsLoggingTable has one row only,
+    and refusals leave it as it was; see the note on STATEFUL about the two access tables). Run
+    on a freshly started reference; recorded for replay."""
     def rows(column):
         out, cur = [], column
         while True:

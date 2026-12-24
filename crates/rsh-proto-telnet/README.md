@@ -316,7 +316,9 @@ What the earlier list of assumptions became:
   reads options, banner and prompt together, misses the prompt, sends no name and gives up, so no
   credential is recorded for that connection; Hydra finds a password that it does not find on the
   real server. A review run without `TCP_NODELAY`, at 20 ms, gave the reference's results: do
-  not set it on sockets served with this persona.
+  not set it on sockets served with this persona. Without added latency Ncrack also needed
+  more connections against the engine (16 of 24 logged in, against 16 of 16 on the real
+  server).
 - **Urgent data.** inetutils sends its `IAC DM` as TCP urgent data; `Io` has no urgent mark, so
   only the bytes are the same. The references read a client's urgent byte in line. The engine
   does so only if the caller sets `SO_OOBINLINE` on the socket it hands over: without it the

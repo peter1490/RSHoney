@@ -226,9 +226,10 @@ map only, never from the document. Filters: `default`, `truncate`, `upper`, `low
 - **Spellings** (`spellings`). Names are found whatever their case, and addresses also in these
   forms: escaped (`%2E`, `%u002E`, `\x2e`, `\u002e`, `&#46;`, `&period;`, a backslash before
   punctuation), as UTF-16LE text whose NULs are kept or escaped, defanged (`[.]`, `(.)`, `{.}`,
-  `[dot]`, `[:]`, `hxxp[://]`), in full-width characters or with ideographic dots, with
-  characters of no width in between, as `inet_aton` reads them (octal, hexadecimal, one
-  integer, fewer parts), with `-` or `_` between the octets in either order, with commas as FTP
+  `[dot]`, `[:]`, `hxxp[://]`), in full-width characters or with ideographic dots, with soft
+  hyphens, zero-width spaces or joiners in between, as `inet_aton` reads them (octal,
+  hexadecimal, one integer, fewer parts), with `-` or `_` between the octets in either order,
+  with commas as FTP
   writes address and port, as `in-addr.arpa`, `ip6.arpa` or `.ipv6-literal.net` names, and
   every spelling of an IPv6 address, with a port after it or not. An escape right before an
   address does not hide it. A network written with its length (`/24` to `/31`, `/64` to `/127`)
@@ -372,22 +373,14 @@ Verified against a local mock only:
 - HTTP: axum on port 0;
 - syslog: a TCP listener, a TLS listener with an rcgen certificate, and a fake RELP
   collector that stops answering, refuses or drops the connection;
+- file sink: a temporary directory.
+
+Checked against real software:
+
 - RELP against rsyslog 8.2504.0 with `imrelp` (Debian trixie, `tests/relp/Dockerfile`),
   plain and over TLS with client and server certificates, through a restart between two
   batches and one in the middle of a batch of 20000 messages (`tests/relp_rsyslog.rs`,
   `SKIPPED` without the image);
-- file sink: a temporary directory.
-
-Nothing has been checked against a real product. In particular, these are **assumptions**:
-
-- **MISP.** The default attribute map (address/network → `ip-src`, fingerprint → `text` with
-  `to_ids=false`, hashes → `Payload delivery`) and the event layout are written from general
-  knowledge.
-- **Paging.** `PagingConfig::generic_body()` is a neutral example, not any vendor's schema.
-- **Webhook signing.** `X-RSH-*` headers, HMAC-SHA256 over `"{timestamp}.{body}"`. This is
-  RSHoney's own convention.
-- **Package signatures.** `manifest.sig` (Ed25519 over a domain-separated manifest) is
-  RSHoney's own convention, not a standard signature container.
 - **TAXII, against the OASIS client and reference server.** `tests/taxii_conformance.rs`
   drives this server and medallion 3.0.0 with taxii2-client 2.3.0 through the same
   additions, version filters, pages, manifests, versions, deletions and permission cases,
@@ -397,6 +390,18 @@ Nothing has been checked against a real product. In particular, these are **assu
   in the order versions were added (§3.5); a deleted version or object answers 404, as does a
   version the object never had, and a `DELETE` without `match[version]` removes every version
   (§5.7).
+
+Nothing else has been checked against a real product. In particular, these are
+**assumptions**:
+
+- **MISP.** The default attribute map (address/network → `ip-src`, fingerprint → `text` with
+  `to_ids=false`, hashes → `Payload delivery`) and the event layout are written from general
+  knowledge.
+- **Paging.** `PagingConfig::generic_body()` is a neutral example, not any vendor's schema.
+- **Webhook signing.** `X-RSH-*` headers, HMAC-SHA256 over `"{timestamp}.{body}"`. This is
+  RSHoney's own convention.
+- **Package signatures.** `manifest.sig` (Ed25519 over a domain-separated manifest) is
+  RSHoney's own convention, not a standard signature container.
 - **Public-suffix matching** follows the publisher's documented algorithm (exceptions,
   wildcards, implicit `*`); it has not been run against the published list.
 - **STIX.**
@@ -475,6 +480,15 @@ Nothing has been checked against a real product. In particular, these are **assu
 - **Cost of the filter on ordinary documents** is far above that of plain string matching. On
   a loaded 4-core machine, optimised, one event with 16 browser headers took 8 ms of CPU and
   100 such requests (83 kB) 0.8 s, some 10 ms for each kB (`cargo test --release --test
-  opsec_joins ordinary_requests_cost -- --nocapture` prints the figures).
+  opsec_joins ordinary_requests_cost -- --nocapture` prints the figures). A document made to be
+  costly takes about ten times as long, up to some 0.15 s of CPU for each kB (seen in review);
+  the cost stays about linear in its size. `submit()` filters on the calling task, once for
+  each destination: call it from a blocking thread for large documents.
+- **Disclosure packages**: the reference and the actor are written to `manifest.json` and
+  `custody.json` without the filter, so they must not hold a protected name or address.
+- **Two more spellings not found**: an IPv6 address broken by a line, behind a digit, a full
+  stop and a blank; and a name with a raw control character or a direction mark (U+0001,
+  U+007F, U+202E) inside it.
+- **Tests**: no fixed test covers a join of three or more values that gives out.
 - **Engine time.** The engine waits on tokio time while lanes read `Env::monotonic`, because
   `rsh_base::Env` has no async sleep. Under a manual `TestEnv` clock, drive `Lane` directly.

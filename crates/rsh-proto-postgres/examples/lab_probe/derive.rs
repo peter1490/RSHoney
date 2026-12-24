@@ -1258,7 +1258,6 @@ impl Derived {
         (!files.columns.is_empty()).then_some(files)
     }
 
-    /// The exchange descriptor.
     /// The conditions under which an answer seen in `contexts` is given.
     fn condition(&self, contexts: &[Context], spread: &Spread) -> Condition {
         let dbs: BTreeSet<String> = contexts.iter().map(|c| c.1.clone()).collect();
@@ -1342,6 +1341,7 @@ impl Derived {
         done
     }
 
+    /// The exchange descriptor.
     pub fn exchanges(&mut self) -> Exchanges {
         let server_files = self.server_files();
         // Group by (normalised statement, parameters), keeping first-seen order.

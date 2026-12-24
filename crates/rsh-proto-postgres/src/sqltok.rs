@@ -1146,8 +1146,6 @@ mod tests {
         out
     }
 
-    /// Runs of operator characters are read in one pass: a quadratic reading takes minutes on
-    /// these, a linear one well under a second.
     #[test]
     fn escape_strings_are_decoded() {
         let value = |sql: &str| {
@@ -1169,6 +1167,8 @@ mod tests {
         assert_eq!(e_escape(b"U00110000", &mut out), Err(EscapeFault::Unicode));
     }
 
+    /// Runs of operator characters are read in one pass: a quadratic reading takes minutes on
+    /// these, a linear one well under a second.
     #[test]
     fn long_operator_runs_are_read_once() {
         for unit in ["+-", "+", "-+", "*+-", "=-+", "<+", "~-+", "@"] {

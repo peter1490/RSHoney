@@ -441,6 +441,13 @@ not measured. Substitute holidays are not modelled.
   none of `Source`, `Replaces`, `Recommends`, `Suggests`, `Breaks`, `Conflicts`, `Homepage` or
   the long description.
 - The two process numbers of a `vsftpd` session (`CONNECT`, `LOGIN`) are unrelated.
+- The process list and the logs give different pids for the same daemon (`ps` against
+  `redis-server.log` or `mail.log`).
+- A world file from the operator is not bounded in every way when a host's files are built
+  from it: many thousand package runs take seconds (the work is runs times history rows), and
+  every mail delivery is held with its own copy of the body before a mailbox is cut to 1 MiB
+  (20 messages of 1 MB to 26 accounts: about 500 MB). In review nothing in the product built
+  host files from a world it had not generated itself.
 - The checker has no rule for mail logs against mailboxes, daemon process numbers, the order
   of a daemon's lines or log owners; `tests/debian.rs` asserts them on generated worlds.
 - DNS: no delegation, no public reverse zones; nothing here answers queries: an integration

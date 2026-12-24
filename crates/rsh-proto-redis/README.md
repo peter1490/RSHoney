@@ -358,7 +358,10 @@ Differences from the reference that remain, each one a choice not to act or a mo
   - In scripts also: `string.format` with `%y`, a lone `%` or `%i` of a huge number,
     `tonumber('1',1)`, a `gsub` replacement table holding `true`, `redis.breakpoint`,
     `redis.debug`, `FUNCTION LOAD REPLACE x y`; `redis.setresp(false)` and `redis.log('a','b')`
-    answer another error text.
+    answer another error text. Other replies also differ: `string.format('%c', 0)` gives one
+    byte (the reference none), `%s` is not cut at a NUL, `tonumber` of a negative number with a
+    base gives nil, and a `redis.pcall` error packed with `cmsgpack` lacks a field. In a review,
+    46 to 61 of 4,000 random programs got another reply and 7 to 14 were misses.
   - `ACL` rules the engine cannot decide, `LCS` of strings whose lengths multiply to more than
     4 M, float increments beyond 1.7e21, `SORT` patterns over more than 65 536 lookups,
     `LOLWUT` drawings of another size than the default one.

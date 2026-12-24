@@ -54,7 +54,7 @@ cargo run --example lab_scenarios -- merge \
 ```
 
 Earlier runs of the same scenarios (and one-off probe scripts) on the same day were used to
-write the persona; the checked-in transcripts are only those of the two sessions above. Two
+write the persona; the checked-in transcripts are only those of the sessions above. Two
 thresholds come from the probes, by bisection (lengths without CR LF): a command line of up
 to 4100 bytes is served and one of 4101 is dropped unanswered (the scenarios cover both), and
 one of 12306 bytes or more closes the connection (the scenarios cover 12000, still open, and

@@ -297,7 +297,7 @@ This is alpine 3.22 with strongSwan 5.9.14, about 36 MB. The test passes `tests/
 
 ## Verified vs assumed
 
-**Compared with a real system, strongSwan 6.0.1 as a responder** (the captured persona; `tests/captured_strongswan.rs`, `tests/ikescan.rs`): answers to IKE_SA_INIT and main/aggressive-mode offers, error and silence behaviour for malformed, unknown-version and unknown-exchange input, cookies and half-open limits, retransmission times, NAT-T, IKEv2 PSK IKE_AUTH outcomes and requests inside an IKE SA, IKEv1 main mode, XAUTH, mode-config and aggressive mode, signed-in IKEv1 SAs (quick mode, dead peer detection, deletion, repeats), what ike-scan prints and its backoff verdict. The known exceptions are listed in the fixtures' `PROVENANCE.md`.
+**Compared with a real system, strongSwan 6.0.1 as a responder** (the captured persona; `tests/captured_strongswan.rs`, `tests/ikescan.rs`): answers to IKE_SA_INIT and main/aggressive-mode offers, error and silence behaviour for malformed, unknown-version and unknown-exchange input, cookies and half-open limits, retransmission times, NAT-T, IKEv2 PSK IKE_AUTH outcomes and requests inside an IKE SA, IKEv1 main mode, XAUTH, mode-config and aggressive mode, signed-in IKEv1 SAs (quick mode, dead peer detection, deletion, repeats), what ike-scan prints for the captured cases and its backoff verdict. The known exceptions are listed in the fixtures' `PROVENANCE.md`.
 
 **Verified against an independent implementation (strongSwan 5.9.14 as an initiator, `tests/interop.rs`):**
 
@@ -321,6 +321,9 @@ This is alpine 3.22 with strongSwan 5.9.14, about 36 MB. The test passes `tests/
 - An IKEv1 quick mode or transaction message that cannot be read gets another notification than strongSwan's, or none, except for whole blocks of noise.
 - Some deletes and dead-peer-detection combinations end the SA here and not on strongSwan, so a later probe of the same SA is answered there only.
 - Several odd IKEv1 and IKEv2 requests (repeated or surplus payloads, short nonces, odd lengths, proposals with a shared number, partial NAT detection) are refused by one side and accepted by the other.
+- An empty encrypted payload under AES-CTR, a REKEY_SA with protocol 0 or 1 or without traffic
+  selectors, and IKEv1 exchange types 3 and 33 inside an SA are answered unlike strongSwan.
+- `ike-scan --nextpayload=2` prints another notification number than against strongSwan.
 - The default `Limits` drop one source's datagrams beyond a burst of 40 (decryptions beyond 64); a reference under test may take more, such as 255 fragments at once.
 - **IKEv1 coverage:**
   - DSS (method 2) and the RSA-encryption methods (4, 5) are not verified;

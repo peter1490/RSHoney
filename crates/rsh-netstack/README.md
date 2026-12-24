@@ -330,6 +330,7 @@ Done for Linux 6.18 (above): capture, compile, serve and compare. For another sy
 - A SYN-ACK advertises the persona's MSS whatever `ip.mtu` says (a learned path MTU lowers it under `advertise_learned`): keep them consistent.
 - Congestion control is Reno-shaped: after a reduction Linux's CUBIC departs from the stack's growth within a few round trips (the fourth flight after an ECE: 17 segments against 16). No RACK and no F-RTO: loss is detected by duplicate acknowledgments and SACK counts, and a spurious timeout is not undone.
 - A retransmission timeout that backed off stays backed off until a new segment has been timed (Karn); Linux, with timestamps, takes a sample from the next acknowledgment.
+- The echoed TCP timestamp moves where Linux's does not: after a bare ACK for data not sent yet, and after new data in TIME-WAIT.
 - IPv4 options of a datagram are never repeated in the reply to it.
 - Linux also draws a new IPv6 flow label when it sees the same data again or the peer's label change; the stack only on its own timeouts and repeated SYN-ACKs.
 - A ping to the all-nodes address `ff02::1` is not answered (Linux answers it).

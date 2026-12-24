@@ -390,6 +390,10 @@ For the illustrative personas (product behaviour not taken from a reference):
   order for them is its own. A directory made or renamed during a session does not change its
   parent's link count.
 - `OverlayFs` refuses paths of more than `OverlayLimits::max_depth` names (128).
+- ProFTPD persona: each name in a `CWD` argument is walked from the root again, so one long
+  line from a deep directory costs about 0.2 s of CPU. It is bounded by `line_max`, the depth
+  limit and `max_session_input_bytes`, but a client that streams such lines can keep a core
+  busy with little traffic.
 - A `SITE CPFR`, `CPTO` or `COPY` argument that ends in blanks is read without them; ProFTPD
   keeps them and fails.
 - A client that sends a broken TLS record after `AUTH` gets the TLS library's alert only. The

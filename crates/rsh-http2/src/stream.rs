@@ -53,7 +53,8 @@ pub(crate) enum Ctl {
 /// One part of a streamed request body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BodyChunk {
-    /// The payload of one DATA frame (padding removed).
+    /// The payload of one DATA frame (padding removed). When the handler falls behind,
+    /// several payloads are joined into one part.
     Data(Bytes),
     /// The trailer fields, in wire order.
     Trailers(Vec<DecodedField>),

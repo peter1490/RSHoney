@@ -400,14 +400,18 @@ result is sent at Parse.
   `\l+` and the like) get a syntax error no server would send; in `postgres`, statements on
   `northwind`'s table `shipments` are answered although the table is not there.
 - Startup `options` that are no valid argument (`work_mem=1`, `-c work_mem`, a bare `-c`,
-  a name `a..b`) are ignored and the login succeeds; two startup errors are sent with severity
-  `ERROR` where the server sends `FATAL` (an unsupported `client_encoding` is one).
+  a name `a..b`) are ignored and the login succeeds. An unsupported `client_encoding` is
+  refused with severity `ERROR` instead of `FATAL`, and an unknown `temp_tablespaces` at
+  startup is refused although the server accepts the login. After
+  `-c session_authorization=<role>` the engine reports that role, the server the logged-in one;
+  an unclosed quote in `DateStyle` gets another `DETAIL`.
 - Some refused Unicode escapes get another text, code or position than the server's, and
   escapes in the continuation of an `E'…'` string or before its missing quote are not checked.
 - Smaller differences in `SHOW`, `RESET`, `FETCH` and `SET`: `SHOW ;` errs at end of input, not
   at `;`; `RESET "all"` resets everything and `SHOW "all"` is not answered as `SHOW ALL`;
   `SET LOCAL` with a list outside a block sends no warning first; `SET search_path TO on, off`
-  and `DEFAULT, 1` are reported differently. After `COMMIT AND CHAIN`, an error and another
+  and `DEFAULT, 1` are reported differently; `FETCH select` and `FETCH FROM table` are
+  answered as unknown cursors, not as syntax errors. After `COMMIT AND CHAIN`, an error and another
   `COMMIT AND CHAIN`, the server keeps `serializable` and the engine does not.
 - Server files: what was recorded at capture (`postmaster.pid` keeps that run's process id and
   start time). `lo_import` stores nothing, and without an object identifier answers the

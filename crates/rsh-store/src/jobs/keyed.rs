@@ -5,8 +5,8 @@
 //!
 //! * The record of the erased source is **removed**: a pipeline record of a session, visit,
 //!   finding, trip, enrichment, credential or refused event whose every source address is in
-//!   the network, and a link with an end there. One of a session that a case under legal hold
-//!   names is kept, and listed.
+//!   the network (one of a session that a case under legal hold names is kept, and listed),
+//!   and a link with an end there, under a legal hold too.
 //! * Alert records are **rewritten**, as the alert rows and their history are.
 //! * Everything else that names the network is **listed** for a person: the working state a
 //!   program reads, records of other sources that mention the address, the platform's own

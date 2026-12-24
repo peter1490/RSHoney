@@ -143,8 +143,8 @@ the honeypot and are no behaviour of the reference.
 - `reactions.v1.overload`, `reactions.v2.overload`, `v1_not_supported`, `v2_not_supported`.
 - DPD probes held while XAUTH is pending: at most eight of at most 64 bytes, limits of the
   engine; one and two probes of four bytes were tried.
-- Empty encrypted payloads with ChaCha20-Poly1305 (handled as with AES-GCM) and AES-CTR (as
-  with AES-CBC): the capture client computes neither.
+- Empty encrypted payloads with ChaCha20-Poly1305 (handled as with AES-GCM): the capture
+  client does not compute it. AES-CTR is under "Seen in a review" below.
 
 ## Known differences from the reference
 
@@ -196,7 +196,17 @@ the honeypot and are no behaviour of the reference.
 - **Unprotected IKEv1 notifications** after message 2: an error notification ends the
   reference's exchange, a status notification gets N(INVALID_PAYLOAD_TYPE) and ends it too; the
   engine ignores both and answers message 3 (`v1-odd: clear-*-after-mm2`).
-The following were seen in a review on the lab reference (2026-12-24) and are in no transcript.
+- **IKEv1 transaction exchanges** after a plain pre-shared-key login or after aggressive mode:
+  only configuration requests are answered; other message types were not probed.
+- **MOBIKE**: the engine answers the NAT detection of an address update and goes on sending to
+  the address each request came from; it does not keep the new address for itself. A client that
+  changes its address was not captured.
+- **Bursts**: the reference reassembled 255 fragments sent back to back; the engine's default
+  operator limits drop datagrams of one source beyond a burst of 40 (and decryptions beyond 64).
+
+### Seen in a review, in no transcript
+
+Seen in a review on the lab reference (2026-12-24).
 
 - **IKEv1, repeats after sign-in**: a duplicated XAUTH reply or status acknowledgement gets an
   encrypted N(PAYLOAD_MALFORMED) from the engine and nothing from the reference. A repeated
@@ -227,10 +237,13 @@ The following were seen in a review on the lab reference (2026-12-24) and are in
   notifications or vendor IDs, N(17) or N(16387) without data, a delete of the IKE SA with an
   SPI; in CREATE_CHILD_SA, an 8-byte nonce or two SA payloads; in IKE_SA_INIT, a cookie of 0
   or 65 bytes.
-- **IKEv1 transaction exchanges** after a plain pre-shared-key login or after aggressive mode:
-  only configuration requests are answered; other message types were not probed.
-- **MOBIKE**: the engine answers the NAT detection of an address update and goes on sending to
-  the address each request came from; it does not keep the new address for itself. A client that
-  changes its address was not captured.
-- **Bursts**: the reference reassembled 255 fragments sent back to back; the engine's default
-  operator limits drop datagrams of one source beyond a burst of 40 (and decryptions beyond 64).
+- **IKEv1, aggressive-mode message 3 of 15 bytes**: notification type 23 from the reference,
+  16 from the engine.
+- **An empty encrypted payload with AES-CTR**: the reference ignores it, as with AES-GCM; the
+  engine handles it as with AES-CBC (N(7), the SA is gone).
+- **REKEY_SA with protocol 0 or 1, or a request without traffic selectors**: N(14) from the
+  reference, N(44) from the engine.
+- **IKEv1 exchange types 3 and 33 inside an SA**: N(7) from the reference; the engine sends
+  nothing or its quick-mode refusal.
+- **`ike-scan --nextpayload=2`** prints `Notify message 1` for the reference and
+  `Notify message 16` for the engine.

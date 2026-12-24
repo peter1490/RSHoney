@@ -538,8 +538,9 @@ These are the interpretations, and they are assumptions:
   store (`Buckets::keyed`; `ErasureReport.keyed_searched` says it did). It walks every
   unexpired entry (`CasActorStateStore::scan_after`) after dropping the expired ones. A record
   whose every source address is in the network is **removed** (session, visit, finding, trip,
-  enrichment, credential and refused event, and links with an end there), unless a case under
-  legal hold names one of its sessions: then it is kept and listed. Alert records are
+  enrichment, credential and refused event), unless a case under legal hold names one of its
+  sessions: then it is kept and listed. Links with an end in the network are removed, under a
+  legal hold too. Alert records are
   **rewritten** in their texts, every field and type kept. Everything else that names the
   network is **listed** (table `actor_state`, the address redacted from the identifier):
   records of other sources that mention it, working state a program reads, the platform's
@@ -689,6 +690,8 @@ might carry the old rules into the parts it has not reached yet: not tried.
   pipeline's envelope and record shapes from the writer's code (`rsh-workers`), and takes a
   record of a kind it removes for one of the source only when every source address in it is in
   the network. A record the pipeline cut to fit holds only its digest and is left alone.
+  Records that name the source only by the identifier of an erased session (link ends are
+  `session:<id>` with the pipeline's default `source_unit`) stay and are not listed.
 - The memory double cannot delete a roll-up network without enumerating it (at most 4096
   addresses); larger networks fall back to the addresses found in the events.
 - `session_list` is not used by the console yet: it reads the PostgreSQL `sessions` rows

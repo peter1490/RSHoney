@@ -105,7 +105,8 @@ The runs below were made on the lab path, without added latency. They do not hol
 with a round-trip time: in a review at 20 to 80 ms, with `TCP_NODELAY` on the engine's socket,
 Ncrack often missed the engine's prompt and sent no name, and Hydra found the password on the
 engine and not on the reference. The reference's writes are held by Nagle for a round trip;
-the engine's are not (not in the fixtures).
+the engine's are not (not in the fixtures). The same review measured a difference without added
+delay: with Ncrack, 16 of 16 connections logged in on the reference and 16 of 24 on the engine.
 
 - **THC-Hydra 9.5**, `-t 1`, one right password. Against the reference it was found in 13 of 16
   runs. Hydra never answered the questions behind the `LINEMODE` subnegotiation in 6 of the 20
