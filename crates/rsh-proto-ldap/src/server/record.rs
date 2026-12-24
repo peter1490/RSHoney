@@ -355,6 +355,7 @@ pub(super) fn outcome_of(r: Reaction) -> Outcome {
     match r {
         Reaction::Notice { outcome }
         | Reaction::NoticeTwice { outcome }
+        | Reaction::NoticeKept { outcome }
         | Reaction::Respond { outcome, .. } => outcome,
         Reaction::Ignore | Reaction::Close | Reaction::Stall => Outcome::ProtocolError,
     }
@@ -445,7 +446,10 @@ impl Conn {
                 Err(_) => None,
             };
             if filters.is_none() {
-                filters = control::parse_values_filter(&value.0, &ctx).ok();
+                // Read strictly: a value that does not read whole is taken to assert one.
+                filters = control::parse_values_filter(&value.0, &ctx, false)
+                    .ok()
+                    .map(|read| read.items);
             }
             let asserts = filters.is_none_or(|mut filters| {
                 let mut taken = Vec::new();

@@ -295,12 +295,12 @@ impl CldapResponder {
             return vec![Self::event(peer, None, None, "rate_limited", n, 0)];
         }
         let ctx = DecodeCtx::new(p.limits.decode, p.tolerance);
-        let framed = matches!(frame_len(bytes, &ctx), Ok(Some(l)) if l == n);
-        let decoded = if framed {
-            decode_message(bytes, p.limits.decode, p.tolerance).ok()
-        } else {
-            None
+        let first = match frame_len(bytes, &ctx) {
+            Ok(Some(l)) if l == n => Some(bytes),
+            Ok(Some(l)) if self.policy.ignores_trailing_bytes => bytes.get(..l),
+            _ => None,
         };
+        let decoded = first.and_then(|m| decode_message(m, p.limits.decode, p.tolerance).ok());
         let Some(d) = decoded else {
             let mut actions = vec![Self::event(peer, None, None, "malformed", n, 0)];
             actions.extend(self.anomaly(AnomalyKind::BadEnvelope, "cldap datagram", bytes, raw));
@@ -311,6 +311,8 @@ impl CldapResponder {
             ProtocolOp::SearchRequest(req) => req,
             op => {
                 let mut actions = vec![Self::event(peer, Some(id), None, "refused", n, 0)];
+                let answered = self.policy.answer_other_requests
+                    && !matches!(op, ProtocolOp::AbandonRequest(_));
                 // The event of a refused request says nothing of what it carried.
                 actions.extend(match op {
                     ProtocolOp::BindRequest(req) => Some(Self::bind_event(id, req)),
@@ -320,6 +322,9 @@ impl CldapResponder {
                             .map(|e| CldapAction::Event(Box::new(e)))
                     }
                 });
+                if answered {
+                    actions.extend(self.done(now, peer, id, n, Outcome::CldapBadRequest));
+                }
                 return actions;
             }
         };
@@ -332,25 +337,19 @@ impl CldapResponder {
         let mut shown = req.clone();
         let mut actions = self.take_asserted(id, &mut shown);
         if directory.is_none() && (!req.base.is_empty() || req.scope != 0) {
-            if self.policy.answer_bad_base && !req.base.is_empty() {
-                let done = self.result(Outcome::CldapBadBase, "", None);
-                let payload = encode_message(
-                    &LdapMessage::new(id, ProtocolOp::SearchResultDone(done)),
-                    &p.encoding.lengths,
-                );
+            let refusal = if !req.base.is_empty() {
+                (self.policy.answer_bad_base).then_some((Outcome::CldapBadBase, "bad_base"))
+            } else {
+                (self.policy.answer_bad_scope).then_some((Outcome::CldapBadScope, "bad_scope"))
+            };
+            if let Some((outcome, kind)) = refusal
+                && let Some(CldapAction::Reply { to, payload }) =
+                    self.done(now, peer, id, n, outcome)
+            {
                 let sent = payload.len();
-                if sent <= self.bound(n) && self.spend(now, sent) {
-                    actions.push(Self::event(
-                        peer,
-                        Some(id),
-                        Some(&shown),
-                        "bad_base",
-                        n,
-                        sent,
-                    ));
-                    actions.push(CldapAction::Reply { to: peer, payload });
-                    return actions;
-                }
+                actions.push(Self::event(peer, Some(id), Some(&shown), kind, n, sent));
+                actions.push(CldapAction::Reply { to, payload });
+                return actions;
             }
             actions.push(Self::event(peer, Some(id), Some(&shown), "refused", n, 0));
             return actions;
@@ -407,6 +406,24 @@ impl CldapResponder {
                 .map(|payload| CldapAction::Reply { to: peer, payload }),
         );
         actions
+    }
+
+    /// A search result done saying `outcome`, within the bounds of the request of `n` bytes.
+    fn done(
+        &mut self,
+        now: SystemTime,
+        peer: SocketAddr,
+        id: i64,
+        n: usize,
+        outcome: Outcome,
+    ) -> Option<CldapAction> {
+        let done = self.result(outcome, "", None);
+        let payload = encode_message(
+            &LdapMessage::new(id, ProtocolOp::SearchResultDone(done)),
+            &self.persona.encoding.lengths,
+        );
+        (payload.len() <= self.bound(n) && self.spend(now, payload.len()))
+            .then_some(CldapAction::Reply { to: peer, payload })
     }
 
     /// Most answer bytes a request of `n` bytes may get.

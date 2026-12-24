@@ -45,6 +45,13 @@ impl Dn {
     /// As [`Dn::parse`]; with `options`, a named attribute type (not a numeric OID) may carry
     /// attribute options (`cn;lang-fr=x`), which are dropped.
     pub fn parse_with(s: &[u8], options: bool) -> Result<Dn, DnError> {
+        Self::parse_reading(s, options, false)
+    }
+
+    /// As [`Dn::parse_with`]; with `strict_values`, attribute values are read as RFC 4514
+    /// §3 writes them and no further: `=` needs no escape, a backslash escapes only a
+    /// character the grammar names, and no value is empty (OpenLDAP).
+    pub fn parse_reading(s: &[u8], options: bool, strict_values: bool) -> Result<Dn, DnError> {
         if s.len() > MAX_DN_BYTES {
             return Err(DnError("too long".into()));
         }
@@ -151,11 +158,18 @@ impl Dn {
                                         .map_err(|_| DnError("bad hex escape".into()))?;
                                     v.push(b);
                                     pos += 3;
+                                } else if strict_values && !b" \"#+,;<=>\\".contains(&a) {
+                                    return Err(DnError(format!("unknown escape at {pos}")));
                                 } else {
                                     v.push(a);
                                     pos += 2;
                                 }
                                 trailing_unescaped_spaces = 0;
+                            }
+                            Some(b'=') if strict_values => {
+                                v.push(b'=');
+                                trailing_unescaped_spaces = 0;
+                                pos += 1;
                             }
                             Some(b'"') | Some(b'<') | Some(b'>') | Some(b'=') => {
                                 return Err(DnError(format!("unescaped special at {pos}")));
@@ -173,6 +187,9 @@ impl Dn {
                     }
                     if !quoted {
                         v.truncate(v.len().saturating_sub(trailing_unescaped_spaces));
+                    }
+                    if strict_values && v.is_empty() {
+                        return Err(DnError("empty value".into()));
                     }
                     v
                 };

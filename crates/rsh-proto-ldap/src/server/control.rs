@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use crate::ber::{DecodeCtx, Reader, Tag};
+use crate::ber::{self, DecodeCtx, Reader, Tag};
 use crate::events::{AnomalyKind, IdentityClass};
 use crate::filter::{Filter, FilterLimits, decode_filter};
 use crate::msg::Control;
@@ -21,6 +21,10 @@ pub(crate) struct Operation {
     /// The matched values filter of the search.
     pub values_filter: Option<ValuesFilter>,
     pub permissive: bool,
+    /// Deleting a value or attribute that is not there succeeds.
+    pub deletes_missing: bool,
+    /// A delete takes the entries below with it.
+    pub tree_delete: bool,
     pub relax: bool,
     /// No continuation references are sent.
     pub no_references: bool,
@@ -56,7 +60,8 @@ fn implied(kind: &ControlKind, op: ControlOp) -> bool {
     use ControlOp::{Add, Bind, Compare, Delete, Extended, Modify, Rename, Search};
     let write = matches!(op, Add | Modify | Delete | Rename);
     match kind {
-        ControlKind::Ignore => true,
+        ControlKind::Ignore | ControlKind::Unregistered { .. } => true,
+        ControlKind::TreeDelete => op == Delete,
         ControlKind::ManageDsaIt | ControlKind::Assertion => {
             write || matches!(op, Search | Compare)
         }
@@ -67,15 +72,29 @@ fn implied(kind: &ControlKind, op: ControlOp) -> bool {
         ControlKind::SessionTracking { .. } => {
             write || matches!(op, Bind | Search | Compare | Extended)
         }
-        ControlKind::PermissiveModify => op == Modify,
+        ControlKind::PermissiveModify { .. } => op == Modify,
         ControlKind::RelaxRules => write,
         _ => op == Search,
     }
 }
 
+/// What a matched values control asks for.
+pub(super) struct ValuesRead {
+    pub items: Vec<Filter>,
+    /// The list had elements, whether or not any of them is an item that can match.
+    pub any: bool,
+    /// An attribute value assertion that could not be read.
+    pub broken: bool,
+}
+
 /// The matched values filter carried by `v`: the items of a SEQUENCE. Bytes after it are
-/// not looked at.
-pub(super) fn parse_values_filter(v: &[u8], ctx: &DecodeCtx) -> Result<Vec<Filter>, ValuesFault> {
+/// not looked at. With `lenient`, each item is read on its own (see
+/// `ControlKind::MatchedValues::lenient_items`).
+pub(super) fn parse_values_filter(
+    v: &[u8],
+    ctx: &DecodeCtx,
+    lenient: bool,
+) -> Result<ValuesRead, ValuesFault> {
     let mut r = Reader::new(v, ctx);
     let seq = r.read().map_err(|_| ValuesFault::Undecodable)?;
     if seq.tag != Tag::SEQUENCE {
@@ -87,14 +106,39 @@ pub(super) fn parse_values_filter(v: &[u8], ctx: &DecodeCtx) -> Result<Vec<Filte
         max_depth: ctx.limits.max_filter_depth,
     };
     let mut items = Vec::new();
+    let (mut seen, mut broken) = (0u32, false);
     while !c.is_empty() {
-        if items.len() >= limits.max_items as usize {
+        if seen >= limits.max_items {
             return Err(ValuesFault::Undecodable);
         }
-        let t = c.read().map_err(|_| ValuesFault::Undecodable)?;
-        items.push(decode_filter(&c, &t, limits).map_err(|_| ValuesFault::Undecodable)?);
+        let t = match c.read() {
+            Ok(t) => t,
+            Err(_) if lenient => break,
+            Err(_) => return Err(ValuesFault::Undecodable),
+        };
+        seen += 1;
+        // The simple items are the context choices 3 to 9; `and`, `or` and `not` are none.
+        let simple = t.tag.class == ber::Class::Context && (3..=9).contains(&t.tag.number);
+        if lenient && !simple {
+            continue;
+        }
+        // Where the server reads filters by position, so are these.
+        let read = if lenient && ctx.tolerance.positional_search {
+            crate::positional::filter_of_value(t.raw, ctx).ok()
+        } else {
+            decode_filter(&c, &t, limits).ok()
+        };
+        match read {
+            Some(f) => items.push(f),
+            None if lenient => broken |= matches!(t.tag.number, 3 | 5 | 6 | 8),
+            None => return Err(ValuesFault::Undecodable),
+        }
     }
-    Ok(items)
+    Ok(ValuesRead {
+        any: seen > 0,
+        items,
+        broken,
+    })
 }
 
 /// `SEQUENCE { flags INTEGER }`.
@@ -158,10 +202,25 @@ impl Conn {
             }
             return Gate::Skip;
         }
+        if let ControlKind::Unregistered { refusal } = &spec.kind {
+            if !c.critical() {
+                return Gate::Skip;
+            }
+            tpl.oid = oid;
+            tpl.fault = Some(Box::new(refusal.clone()));
+            return Gate::Fail(Outcome::UnavailableCriticalExtension);
+        }
         if let Some(fault) = fault_of(spec, c, earlier) {
             tpl.oid = oid;
             tpl.fault = Some(Box::new(fault.clone()));
             return Gate::Fail(Outcome::ProtocolError);
+        }
+        if self.p.encoding.undecodable_control_as_unknown && !self.readable(&spec.kind, c) {
+            if c.critical() {
+                tpl.oid = oid;
+                return Gate::Fail(Outcome::UnavailableCriticalExtension);
+            }
+            return Gate::Skip;
         }
         Gate::Apply(spec.kind.clone())
     }
@@ -253,8 +312,15 @@ impl Conn {
                 }
                 None
             }
-            ControlKind::PermissiveModify => {
-                self.operation.permissive = true;
+            ControlKind::PermissiveModify {
+                missing_values_succeed,
+            } => {
+                self.operation.permissive = !missing_values_succeed;
+                self.operation.deletes_missing = *missing_values_succeed;
+                None
+            }
+            ControlKind::TreeDelete => {
+                self.operation.tree_delete = true;
                 None
             }
             ControlKind::RelaxRules => {

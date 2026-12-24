@@ -83,6 +83,18 @@ pub(super) fn split_name(name: &str) -> (String, Option<String>) {
     (name.to_owned(), None)
 }
 
+/// `name` up to its first NUL, without the spaces around it.
+fn trimmed(name: &[u8]) -> &[u8] {
+    let mut n = name.split(|b| *b == 0).next().unwrap_or_default();
+    while let [b' ', rest @ ..] = n {
+        n = rest;
+    }
+    while let [rest @ .., b' '] = n {
+        n = rest;
+    }
+    n
+}
+
 pub(super) fn secret_of(pw: &[u8]) -> CapturedSecret {
     if pw.is_empty() {
         return CapturedSecret::None;
@@ -220,7 +232,12 @@ impl Conn {
         t0: Duration,
     ) -> Result<(), EndReason> {
         self.sasl = None;
-        let name = lossy(&req.name);
+        // The name as it is looked up; the event keeps the bytes that were sent.
+        let looked_up = match self.p.bind.trims_name {
+            true => trimmed(&req.name),
+            false => &req.name,
+        };
+        let name = lossy(looked_up);
         let (user, domain) = split_name(&name);
         let cred = CapturedCredential {
             mechanism: "simple-bind".into(),
@@ -255,8 +272,11 @@ impl Conn {
             f.outcome = o;
             return self.finish_bind(id, req, f, tpl, t0).await;
         }
-        let decision = self.password_decision(&req.name, pw, &cred).await;
-        let (entry, invalid) = self.resolve_name(&req.name);
+        let decision = self.password_decision(looked_up, pw, &cred).await;
+        let (mut entry, invalid) = self.resolve_name(looked_up);
+        if self.p.bind.trims_name && looked_up.iter().any(u8::is_ascii_control) {
+            entry = None;
+        }
         let (outcome, principal) = self.decide(&decision, entry, invalid);
         f.decision = Some(decision);
         f.outcome = outcome;
@@ -881,7 +901,13 @@ impl Conn {
                 self.p
                     .writes
                     .canonical_forms
-                    .then(|| super::ops::canonical_dn(store.schema(), req.name.as_bytes()))
+                    .then(|| {
+                        super::ops::canonical_dn(
+                            store.schema(),
+                            req.name.as_bytes(),
+                            self.makes_objects(),
+                        )
+                    })
                     .flatten()
             });
         let sasl_spec = (f.method == "sasl")

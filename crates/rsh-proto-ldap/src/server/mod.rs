@@ -1,8 +1,11 @@
 //! The stream engine: framing, dispatch, reactions, responses.
 
 mod bind;
+mod checks;
+mod computed;
 mod control;
 mod layer;
+mod objects;
 mod ops;
 mod order;
 mod persist;
@@ -111,8 +114,11 @@ pub async fn serve_connection(
         operation: control::Operation::default(),
         persist: Vec::new(),
         framing_lost: false,
+        oversize: None,
         cut: None,
         template_counter: 0,
+        classes: std::sync::OnceLock::new(),
+        vlv_contexts: 0,
         summary: LdapSummary {
             tls,
             ..LdapSummary::default()
@@ -280,6 +286,8 @@ pub(crate) struct Tpl {
     pub class: String,
     pub other: String,
     pub change: &'static str,
+    /// A value the message quotes.
+    pub value: String,
     /// The persona's answer to a faulty control, ahead of the situation.
     pub fault: Option<Box<Diagnostic>>,
 }
@@ -353,11 +361,18 @@ pub(crate) struct Conn {
     /// A message that does not decode, or bytes that frame none, were received: what
     /// follows cannot be cut into requests with certainty.
     pub(crate) framing_lost: bool,
+    /// A request over the size limit still arriving
+    /// (`malformed.oversized_read_up_to`).
+    oversize: Option<Oversize>,
     /// The start of a request that a wrong declared length cut apart, gathered from what is
     /// consumed behind the cut.
     cut: Option<Vec<u8>>,
     /// Counter of persona BER templates on this connection.
     pub template_counter: u64,
+    /// The classes of `search.class_schema`, read when a computed attribute first needs them.
+    classes: std::sync::OnceLock<computed::ClassTable>,
+    /// Virtual list view contexts named so far.
+    vlv_contexts: u32,
     pub summary: LdapSummary,
     started: tokio::time::Instant,
 }
@@ -546,6 +561,14 @@ impl Conn {
         })
     }
 
+    /// What a presence filter finds on such an entry all the same
+    /// (`access.bare_entry_filterable`).
+    pub fn present_anyway(&self) -> Vec<String> {
+        let schema = self.h.directory().schema();
+        let keys = &self.p.access.bare_entry_filterable;
+        keys.iter().map(|a| schema.canonical(a)).collect()
+    }
+
     /// Self-only attribute keys of the current class.
     pub fn self_only_keys(&self) -> HashSet<String> {
         self.cp
@@ -606,6 +629,7 @@ impl Conn {
                 "class" => t.class.clone(),
                 "other" => t.other.clone(),
                 "change" => t.change.to_owned(),
+                "value" => t.value.clone(),
                 "principal" => principal.clone(),
                 _ => return None,
             })
@@ -822,6 +846,7 @@ impl Conn {
                 self.send_notice_with(outcome, t).await?;
                 Err(end)
             }
+            Reaction::NoticeKept { outcome } => self.send_notice_with(outcome, t).await,
             Reaction::Respond {
                 outcome,
                 then_close,
@@ -1059,6 +1084,11 @@ impl Conn {
                 self.record_whole();
             }
         }
+        // A request being dropped that never came whole.
+        self.drop_oversize(self.p.limits.max_event_bytes);
+        if let Some(over) = self.oversize.take() {
+            self.record_unserved(Incoming::Wrapped { raw: over.head });
+        }
         self.record_whole();
         let mut raw = self
             .layer
@@ -1266,7 +1296,59 @@ impl Conn {
             let consumed = std::mem::take(&mut self.inbuf);
             return Some((Incoming::Wrapped { raw }, consumed));
         }
+        if let Some(bound) = self.p.malformed.oversized_read_up_to {
+            return self.frame_oversized(bound, limits, tolerance, cap);
+        }
         frame(&mut self.inbuf, limits, tolerance, cap)
+    }
+
+    /// As [`frame`], for a persona that reads a request over its size limit to its end
+    /// before judging it: what arrives of one is dropped, so it takes no memory.
+    fn frame_oversized(
+        &mut self,
+        bound: usize,
+        limits: ber::DecodeLimits,
+        tolerance: ber::Tolerance,
+        cap: usize,
+    ) -> Option<(Incoming, Vec<u8>)> {
+        if self.oversize.is_none() {
+            let total = declared_length(&self.inbuf)?;
+            if total <= limits.max_message_bytes || total > bound {
+                return frame(&mut self.inbuf, limits, tolerance, cap);
+            }
+            self.oversize = Some(Oversize {
+                left: total,
+                head: Vec::new(),
+                declared: total,
+            });
+        }
+        self.drop_oversize(cap);
+        if self.oversize.as_ref()?.left > 0 {
+            return None;
+        }
+        let over = self.oversize.take()?;
+        let error = BerError::TooLarge {
+            declared: over.declared,
+            limit: limits.max_message_bytes,
+        };
+        let incoming = Incoming::Unframeable {
+            error,
+            raw: over.head,
+        };
+        Some((incoming, Vec::new()))
+    }
+
+    /// Drops what has arrived of a request over the size limit, keeping its first bytes.
+    fn drop_oversize(&mut self, cap: usize) {
+        let Some(over) = self.oversize.as_mut() else {
+            return;
+        };
+        let n = over.left.min(self.inbuf.len());
+        let keep = cap.saturating_sub(over.head.len()).min(n);
+        over.head
+            .extend_from_slice(self.inbuf.get(..keep).unwrap_or_default());
+        self.inbuf.drain(..n);
+        over.left = over.left.saturating_sub(n);
     }
 
     /// The layer of the bind just answered takes over.
@@ -1618,7 +1700,11 @@ impl Conn {
                         .malformed
                         .bad_parts
                         .iter()
-                        .find(|r| r.part == pt)
+                        .find(|r| {
+                            r.part == pt
+                                && r.operation
+                                    .is_none_or(|n| failure.op_tag.is_some_and(|t| t.number == n))
+                        })
                         .map(|r| r.reaction)
                 });
                 let (kind, reaction) = match (&failure.error, failure.message_id) {
@@ -1647,7 +1733,7 @@ impl Conn {
                     true,
                 );
                 // Its length may have been wrong: what follows is not certain either.
-                self.framing_lost = true;
+                self.framing_lost = !matches!(reaction, Reaction::NoticeKept { .. });
                 self.react(
                     reaction,
                     failure.message_id,
@@ -1865,6 +1951,40 @@ fn op_tag(op: &ProtocolOp) -> Option<Tag> {
 }
 
 /// The next message at the start of `buf`, once it is whole, taken out of it.
+/// A request being dropped as it arrives.
+struct Oversize {
+    /// Bytes of it still to come.
+    left: usize,
+    /// Its first bytes, for the event.
+    head: Vec<u8>,
+    declared: usize,
+}
+
+/// The whole length a `SEQUENCE` header at the start of `buf` declares, header included;
+/// `None` while the header is incomplete, `Some(0)` where it is not one of a definite length.
+fn declared_length(buf: &[u8]) -> Option<usize> {
+    let (&tag, rest) = buf.split_first()?;
+    if tag != 0x30 {
+        return Some(0);
+    }
+    let (&first, rest) = rest.split_first()?;
+    if first == 0x80 {
+        return Some(0);
+    }
+    if first < 0x80 {
+        return Some(usize::from(first).saturating_add(2));
+    }
+    let octets = usize::from(first & 0x7f);
+    if octets > 4 {
+        return Some(0);
+    }
+    let length = rest.get(..octets)?;
+    let length = length.iter().fold(0usize, |n, &b| {
+        n.saturating_mul(256).saturating_add(usize::from(b))
+    });
+    Some(length.saturating_add(octets).saturating_add(2))
+}
+
 fn frame(
     buf: &mut Vec<u8>,
     limits: ber::DecodeLimits,
@@ -1922,5 +2042,22 @@ fn frame_at(
             let raw = buf.get(..used.min(cap)).unwrap_or_default().to_vec();
             Some((Incoming::Unframeable { error, raw }, used))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::declared_length;
+
+    #[test]
+    fn a_length_is_read_from_a_sequence_header_only_once_it_is_whole() {
+        assert_eq!(declared_length(b""), None);
+        assert_eq!(declared_length(b"G"), Some(0));
+        assert_eq!(declared_length(&[0x30]), None);
+        assert_eq!(declared_length(&[0x30, 0x03]), Some(5));
+        assert_eq!(declared_length(&[0x30, 0x82, 0x01]), None);
+        assert_eq!(declared_length(&[0x30, 0x82, 0x01, 0x00]), Some(260));
+        assert_eq!(declared_length(&[0x30, 0x80]), Some(0));
+        assert_eq!(declared_length(&[0x30, 0x85, 1, 1, 1, 1, 1]), Some(0));
     }
 }

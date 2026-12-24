@@ -52,8 +52,19 @@ ldapdomaindump 0.10.0 and ldap3 2.9.1.
 | `run.sh dump OUT` | the whole directory, as `mlopez` and `Administrator` see it |
 | `run.sh tools IP OUT` | what each client tool prints against `IP` |
 | `run.sh probes IP OUT` | CLDAP and NTLM answers |
+| `run.sh windapsearch IP OUT BINARY` | what each windapsearch module prints against `IP` |
 
 `capture/gen_directory.py` turns the dump into `directory.yaml` of the engine fixture
 (`crates/rsh-proto-ldap/tests/fixtures/captured-samba-ad-4.22.11/`, which says what each
-file holds in its `PROVENANCE.md`). The tools do not include windapsearch: it is not on PyPI
-or in Debian, and its sources are on a host the build network does not allow.
+file holds in its `PROVENANCE.md`).
+
+windapsearch is not in the tools image: it is neither on PyPI nor in Debian. Release 0.3.0
+(BSD 3-Clause) builds from the Go module proxy, without cgo:
+
+```
+CGO_ENABLED=0 GOBIN=OUT go install github.com/ropnop/go-windapsearch/cmd/windapsearch@v0.3.0
+capture/run.sh windapsearch 10.231.28.10 RESULTS OUT/windapsearch
+```
+
+With `--secure` that release opens a plain TCP connection to port 636, so the script puts a
+TLS relay (socat, pinned by digest) between the tool and the target.

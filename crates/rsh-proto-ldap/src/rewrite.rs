@@ -10,20 +10,31 @@ use crate::schema::Schema;
 /// Ambiguous assertions expanded per filter; the rest are left alone (and match nothing).
 const MAX_EXPANSIONS: u32 = 16;
 
+/// The DN an assertion value written in another form stands for, by attribute name.
+pub(crate) type Resolve<'a> = dyn Fn(&str, &[u8]) -> Option<Vec<u8>> + 'a;
+
 /// `filter` as it is evaluated; `None` when it is read as written.
 pub(crate) fn rewrite(
     filter: &Filter,
     schema: &Schema,
     ambiguous: Option<&AmbiguousName>,
+    resolve: &Resolve<'_>,
 ) -> Option<Filter> {
     let mut budget = MAX_EXPANSIONS;
-    walk(filter, schema, ambiguous, &mut budget, 0)
+    // Looking an entry up costs a walk of the directory: a few assertions get one.
+    let lookups = std::cell::Cell::new(MAX_EXPANSIONS);
+    let resolve = |name: &str, value: &[u8]| {
+        lookups.set(lookups.get().checked_sub(1)?);
+        resolve(name, value)
+    };
+    walk(filter, schema, ambiguous, &resolve, &mut budget, 0)
 }
 
 fn walk(
     filter: &Filter,
     schema: &Schema,
     ambiguous: Option<&AmbiguousName>,
+    resolve: &Resolve<'_>,
     budget: &mut u32,
     depth: u32,
 ) -> Option<Filter> {
@@ -38,7 +49,10 @@ fn walk(
     };
     let aliased = |a: &Ava| {
         let name = std::str::from_utf8(&a.attribute.0).ok()?;
-        let value = schema.assertion_value(name, &a.value.0)?;
+        let value = schema.assertion_value(name, &a.value.0).or_else(|| {
+            let angled = a.value.0.first() == Some(&b'<') && a.value.0.last() == Some(&b'>');
+            angled.then(|| resolve(name, &a.value.0)).flatten()
+        })?;
         Some(Ava {
             attribute: a.attribute.clone(),
             value: Octets(value),
@@ -48,7 +62,7 @@ fn walk(
         Filter::And(items) | Filter::Or(items) => {
             let new: Vec<Option<Filter>> = items
                 .iter()
-                .map(|f| walk(f, schema, ambiguous, budget, depth + 1))
+                .map(|f| walk(f, schema, ambiguous, resolve, budget, depth + 1))
                 .collect();
             if new.iter().all(Option::is_none) {
                 return None;
@@ -64,7 +78,7 @@ fn walk(
             })
         }
         Filter::Not(f) => {
-            walk(f, schema, ambiguous, budget, depth + 1).map(|f| Filter::Not(Box::new(f)))
+            walk(f, schema, ambiguous, resolve, budget, depth + 1).map(|f| Filter::Not(Box::new(f)))
         }
         Filter::Equality(a) if is_ambiguous(&a.attribute) => {
             let names = ambiguous?;

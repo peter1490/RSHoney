@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::filter::{Ava, Extensible, Filter, SubstringPart, Substrings};
 use crate::overlay::{OverlayEntry, PrincipalView, Sight, ViewCache, constructed_in_view};
 use crate::phonetic;
-use crate::schema::{self, DescriptionKind, OBJECT_CLASS_KEY, RuleKind, Schema, Syntax, base_name};
+use crate::schema::{
+    self, DescriptionKind, OBJECT_CLASS_KEY, RuleKind, Schema, Syntax, ValueForm, base_name,
+};
 use crate::store::{DirectoryStore, Entry, EntryId};
 
 /// Three-valued filter result.
@@ -122,6 +124,14 @@ pub struct MatchingPolicy {
     /// Undefined, rather than compared.
     #[serde(default)]
     pub empty_assertion_undefined: bool,
+    /// A compare's assertion (description and value) is judged before the entry is looked
+    /// for, and the empty value is one of a DN and of an IA5 string.
+    #[serde(default)]
+    pub compare_assertion_first: bool,
+    /// An operational attribute takes no attribute option: a filter item naming one with
+    /// an option is undefined.
+    #[serde(default)]
+    pub options_undefined_on_operational: bool,
     /// What an evaluated approximate match compares (`approx: evaluate`).
     #[serde(default)]
     pub approx_algorithm: ApproxAlgorithm,
@@ -137,6 +147,100 @@ pub struct MatchingPolicy {
     /// matched.
     #[serde(default)]
     pub ignore_dn_attributes: bool,
+    /// Attributes no filter matches, though they can be read (computed ones a directory
+    /// keeps in its entries for reading only).
+    #[serde(default)]
+    pub unmatched_attributes: Vec<String>,
+    /// How integer assertion values are read.
+    #[serde(default)]
+    pub integer_form: IntegerForm,
+    /// An ordering assertion on a time whose value is not one compares as earlier than
+    /// every time, instead of being Undefined.
+    #[serde(default)]
+    pub invalid_time_is_earliest: bool,
+    /// A substring assertion one of whose pieces is made of spaces only matches nothing.
+    #[serde(default)]
+    pub blank_substrings_unmatched: bool,
+    /// Substring assertions on DN-valued attributes match nothing.
+    #[serde(default)]
+    pub dn_substrings_unmatched: bool,
+    /// A filter naming an attribute by its numeric OID matches nothing.
+    #[serde(default)]
+    pub numeric_descriptions_unmatched: bool,
+    /// An extensible match naming a rule but no attribute matches nothing.
+    #[serde(default)]
+    pub unattributed_rule_unmatched: bool,
+    /// The bit rules want numbers: an entry whose attribute, or an assertion whose value,
+    /// is not one ends the search in the `bit_rule_value` diagnostic.
+    #[serde(default)]
+    pub bit_rule_needs_numbers: bool,
+    /// What an assertion on a description whose option the server does not recognise
+    /// evaluates to (`attribute_options: distinct`).
+    #[serde(default = "undefined")]
+    pub unrecognised_option: UnknownEval,
+}
+
+fn undefined() -> UnknownEval {
+    UnknownEval::Undefined
+}
+
+/// How an integer assertion value is read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegerForm {
+    /// A decimal number, anything else being invalid.
+    #[default]
+    Decimal,
+    /// As the C library's `strtoll` with base 0 reads it: `0x` hexadecimal, a leading `0`
+    /// octal, what follows the digits ignored, no digits zero. A value from 2^31 to
+    /// 2^32-1 also stands for the 32-bit integer with the same bits.
+    CLiteral,
+}
+
+/// `v` as `strtoll(v, &end, 0)` reads it, and whether that read all of a non-empty `v`.
+pub(crate) fn c_integer(v: &[u8]) -> (i64, bool) {
+    let mut rest = v;
+    while let [c, tail @ ..] = rest {
+        if !(c.is_ascii_whitespace() || *c == 0x0b) {
+            break;
+        }
+        rest = tail;
+    }
+    let negative = rest.first() == Some(&b'-');
+    if matches!(rest.first(), Some(b'+' | b'-')) {
+        rest = rest.get(1..).unwrap_or_default();
+    }
+    let hexadecimal = matches!(rest, [b'0', b'x' | b'X', d, ..] if d.is_ascii_hexdigit());
+    let base: u32 = if hexadecimal {
+        rest = rest.get(2..).unwrap_or_default();
+        16
+    } else if rest.first() == Some(&b'0') {
+        8
+    } else {
+        10
+    };
+    let mut n: i64 = 0;
+    let mut digits = 0usize;
+    for c in rest {
+        let Some(d) = char::from(*c).to_digit(base) else {
+            break;
+        };
+        // Saturates, as `strtoll` does.
+        n = n.saturating_mul(i64::from(base));
+        n = if negative {
+            n.saturating_sub(i64::from(d))
+        } else {
+            n.saturating_add(i64::from(d))
+        };
+        digits += 1;
+    }
+    (n, digits > 0 && digits == rest.len())
+}
+
+/// The 32-bit integer with the same bits as `n`, where `n` is from 2^31 to 2^32-1.
+fn wrapped(n: i64) -> Option<i64> {
+    let bits = u32::try_from(n).ok()?;
+    (bits > i32::MAX as u32).then(|| i64::from(bits as i32))
 }
 
 /// The work budget ran out.
@@ -201,6 +305,10 @@ pub struct Evaluator<'a> {
     /// assertion on them is false, not Undefined.
     pub entry_absent: Option<&'a EntryHiddenFn<'a>>,
     pub now: SystemTime,
+    /// Canonical keys a presence assertion finds even where `entry_absent` withholds them.
+    present_anyway: Vec<String>,
+    /// Set once an entry has met a rule that cannot be applied to it.
+    faulted: Cell<bool>,
     overlay: Option<&'a PrincipalView>,
     cache: ViewCache,
     meter: Meter,
@@ -220,6 +328,8 @@ impl<'a> Evaluator<'a> {
             hidden,
             entry_hidden: None,
             entry_absent: None,
+            present_anyway: Vec::new(),
+            faulted: Cell::new(false),
             overlay: None,
             now,
             cache: ViewCache::default(),
@@ -244,6 +354,12 @@ impl<'a> Evaluator<'a> {
     /// Adds a per-entry rule for attributes the requester is not told exist.
     pub fn with_entry_absent(mut self, f: &'a (dyn Fn(&str, &Entry) -> bool + Sync)) -> Self {
         self.entry_absent = Some(f);
+        self
+    }
+
+    /// Attributes whose presence is found on an entry although their values are not.
+    pub(crate) fn with_present_anyway(mut self, keys: Vec<String>) -> Self {
+        self.present_anyway = keys;
         self
     }
 
@@ -294,16 +410,30 @@ impl<'a> Evaluator<'a> {
         let _ = self.meter.charge(steps);
     }
 
+    /// Whether an evaluation has met a value a bit rule cannot take
+    /// (`bit_rule_needs_numbers`).
+    pub fn faulted(&self) -> bool {
+        self.faulted.get()
+    }
+
     /// Whether the budget still holds. [`Evaluator::values`] returns less than everything
     /// once it does not.
     pub fn within_budget(&self) -> Result<(), Exhausted> {
         self.meter.charge(0)
     }
 
+    fn unmatched(&self, key: &str) -> bool {
+        let list = &self.policy.unmatched_attributes;
+        !list.is_empty() && list.iter().any(|a| self.schema().canonical(a) == key)
+    }
+
     /// All values of canonical `key` on `view`: stored values, then constructed ones.
     pub fn values<'v>(&self, view: EntryView<'v>, key: &str) -> Vec<Cow<'v, [u8]>> {
         let mut out: Vec<Cow<'v, [u8]>> = Vec::new();
-        if self.entry_absent.is_some_and(|f| f(key, view.entry)) {
+        if self.entry_absent.is_some_and(|f| f(key, view.entry))
+            || self.unmatched(key)
+            || key.starts_with('\0')
+        {
             return out;
         }
         if let Some(a) = view.entry.get(key) {
@@ -389,6 +519,10 @@ impl<'a> Evaluator<'a> {
             Filter::Not(i) => self.eval(i, view)?.not(),
             Filter::Equality(a) => self.equality(a, view)?,
             Filter::Approx(a) => match self.policy.approx {
+                // A syntax that is no text has no approximate rule: equality stands in.
+                UnknownEval::Evaluate if self.has_no_text(&a.attribute) => {
+                    self.equality(a, view)?
+                }
                 UnknownEval::Evaluate => match self.policy.approx_algorithm {
                     ApproxAlgorithm::Equality => self.equality(a, view)?,
                     ApproxAlgorithm::MetaphoneWords => self.sounds_like(a, view)?,
@@ -418,8 +552,19 @@ impl<'a> Evaluator<'a> {
 
     /// Resolves an attribute description to its key, or the early result when the
     /// attribute is hidden or unknown.
+    /// Whether the values of the type `desc` names are no text (`value_form`).
+    fn has_no_text(&self, desc: &[u8]) -> bool {
+        self.schema()
+            .attr(&String::from_utf8_lossy(desc))
+            .and_then(|a| a.value_form)
+            .is_some_and(|f| f != ValueForm::Ia5)
+    }
+
     fn key_for(&self, desc: &[u8], view: EntryView<'_>) -> Result<String, Tri> {
         let text = String::from_utf8_lossy(desc);
+        if self.numeric_unmatched(&text) {
+            return Err(Tri::False);
+        }
         let key = self.description_key(&text);
         if self.policy.hidden_is_undefined && self.is_hidden(&key, view) {
             return Err(Tri::Undefined);
@@ -435,6 +580,10 @@ impl<'a> Evaluator<'a> {
             return Err(t);
         }
         Ok(key)
+    }
+
+    fn numeric_unmatched(&self, desc: &str) -> bool {
+        self.policy.numeric_descriptions_unmatched && desc.starts_with(|c: char| c.is_ascii_digit())
     }
 
     /// Whether the schema lists `desc` or the directory constructs it.
@@ -472,13 +621,26 @@ impl<'a> Evaluator<'a> {
             Some(known) => match self.schema().description_kind(desc, known) {
                 DescriptionKind::Attribute => false,
                 DescriptionKind::Variant => true,
-                DescriptionKind::Unrecognised => return Some(Tri::Undefined),
+                DescriptionKind::Unrecognised => {
+                    return Some(match self.policy.unrecognised_option {
+                        UnknownEval::False => Tri::False,
+                        _ => Tri::Undefined,
+                    });
+                }
             },
         };
         if !variant {
             return None;
         }
         let key = self.schema().variant_key(desc);
+        // Some types take no options at all: the description is none.
+        if self.policy.options_undefined_on_operational
+            && self
+                .schema()
+                .is_operational(desc.split(';').next().unwrap_or_default())
+        {
+            return Some(Tri::Undefined);
+        }
         // Each of the entry's attributes may be compared with the name, once per filter
         // item: over budget shows in `within_budget`.
         let mut compared = 0u64;
@@ -492,6 +654,9 @@ impl<'a> Evaluator<'a> {
 
     fn present(&self, desc: &[u8], view: EntryView<'_>) -> Tri {
         let text = String::from_utf8_lossy(desc);
+        if self.numeric_unmatched(&text) {
+            return Tri::False;
+        }
         if let Some(t) = self.options_verdict(&text, view) {
             return t;
         }
@@ -508,10 +673,12 @@ impl<'a> Evaluator<'a> {
         if self.policy.hidden_is_undefined && self.is_hidden(&key, view) {
             return Tri::Undefined;
         }
-        if self.values(view, &key).is_empty() {
-            Tri::False
-        } else {
+        if (self.present_anyway.contains(&key) && view.entry.get(&key).is_some())
+            || !self.values(view, &key).is_empty()
+        {
             Tri::True
+        } else {
+            Tri::False
         }
     }
 
@@ -566,7 +733,14 @@ impl<'a> Evaluator<'a> {
             }
         }
         let syntax = self.schema().syntax(&key);
-        if self.policy.empty_assertion_undefined && a.value.is_empty() && syntax != Syntax::Octet {
+        // An integer read as C reads it has a value when empty: zero.
+        let read_as_zero =
+            syntax == Syntax::Integer && self.policy.integer_form == IntegerForm::CLiteral;
+        if self.policy.empty_assertion_undefined
+            && a.value.is_empty()
+            && syntax != Syntax::Octet
+            && !read_as_zero
+        {
             return Ok(Tri::Undefined);
         }
         self.match_syntax(syntax, &key, &a.value, view)
@@ -580,6 +754,14 @@ impl<'a> Evaluator<'a> {
         view: EntryView<'_>,
     ) -> Result<Tri, Exhausted> {
         self.step(assertion.len() as u64 / 256)?;
+        let mut also = None;
+        let read = (syntax == Syntax::Integer && self.policy.integer_form == IntegerForm::CLiteral)
+            .then(|| c_integer(assertion).0);
+        let text = read.map(|n| {
+            also = wrapped(n).map(|w| w.to_string().into_bytes());
+            n.to_string().into_bytes()
+        });
+        let assertion = text.as_deref().unwrap_or(assertion);
         let Some(want) = self.schema().normalize_value_of(key, syntax, assertion) else {
             return Ok(Tri::Undefined);
         };
@@ -588,7 +770,7 @@ impl<'a> Evaluator<'a> {
         let mut acc = Tri::False;
         for v in values {
             match self.schema().normalize_value_of(key, syntax, &v) {
-                Some(n) if n == want => return Ok(Tri::True),
+                Some(n) if n == want || Some(&n) == also.as_ref() => return Ok(Tri::True),
                 Some(_) => {}
                 None => acc = Tri::Undefined,
             }
@@ -597,6 +779,13 @@ impl<'a> Evaluator<'a> {
     }
 
     fn ordering(&self, a: &Ava, view: EntryView<'_>, ge: bool) -> Result<Tri, Exhausted> {
+        // Without a rule the type alone makes the item undefined, whatever the entry has.
+        if !self
+            .schema()
+            .has_ordering(&String::from_utf8_lossy(&a.attribute))
+        {
+            return Ok(Tri::Undefined);
+        }
         let key = match self.key_for(&a.attribute, view) {
             Ok(k) => k,
             Err(t) => return Ok(t),
@@ -617,8 +806,22 @@ impl<'a> Evaluator<'a> {
         ge: bool,
     ) -> Result<Tri, Exhausted> {
         self.step(assertion.len() as u64 / 256)?;
-        let Some(want) = self.schema().normalize_syntax(syntax, assertion) else {
+        let read = (syntax == Syntax::Integer && self.policy.integer_form == IntegerForm::CLiteral)
+            .then(|| {
+                let n = c_integer(assertion).0;
+                wrapped(n).unwrap_or(n).to_string().into_bytes()
+            });
+        let assertion = read.as_deref().unwrap_or(assertion);
+        if !self.schema().well_formed(key, assertion) {
             return Ok(Tri::Undefined);
+        }
+        let want = match self.schema().normalize_syntax(syntax, assertion) {
+            Some(want) => want,
+            // Sorts before every time, which starts with a digit.
+            None if syntax == Syntax::GeneralizedTime && self.policy.invalid_time_is_earliest => {
+                Vec::new()
+            }
+            None => return Ok(Tri::Undefined),
         };
         let values = self.values(view, key);
         self.compared(&values, 1)?;
@@ -646,6 +849,18 @@ impl<'a> Evaluator<'a> {
             return Ok(Tri::Undefined);
         }
         let syntax = self.schema().syntax(&key);
+        if self.policy.dn_substrings_unmatched && syntax == Syntax::Dn {
+            return Ok(Tri::False);
+        }
+        let blank = |p: &SubstringPart| {
+            let v = match p {
+                SubstringPart::Initial(v) | SubstringPart::Any(v) | SubstringPart::Final(v) => v,
+            };
+            !v.is_empty() && v.iter().all(|b| *b == b' ')
+        };
+        if self.policy.blank_substrings_unmatched && s.parts.iter().any(blank) {
+            return Ok(Tri::False);
+        }
         // No substrings at all (tolerated by some servers) asserts nothing.
         if !schema::supports_substrings(syntax) || s.parts.is_empty() {
             return Ok(Tri::Undefined);
@@ -739,6 +954,16 @@ impl<'a> Evaluator<'a> {
             },
             None => None,
         };
+        // The empty value is no string: the assertion is undefined whatever it is tried on.
+        if self.policy.empty_assertion_undefined
+            && e.value.is_empty()
+            && matches!(
+                rule,
+                Some(RuleKind::Equality(Syntax::CaseIgnore | Syntax::CaseExact))
+            )
+        {
+            return Ok(Tri::Undefined);
+        }
         let mut acc = Tri::False;
         let mut merge = |t: Tri| -> bool {
             match t {
@@ -759,13 +984,25 @@ impl<'a> Evaluator<'a> {
                     return Ok(Tri::True);
                 }
             }
+            None if self.policy.unattributed_rule_unmatched => {}
             None => {
+                // A string rule is not one of object identifiers, identifiers or change
+                // numbers.
+                let text_rule = matches!(
+                    rule,
+                    Some(RuleKind::Equality(Syntax::CaseIgnore | Syntax::CaseExact))
+                );
                 let keys: Vec<String> = view
                     .entry
                     .attributes
                     .iter()
                     .map(|a| a.key.to_string())
                     .filter(|k| !self.is_hidden(k, view))
+                    .filter(|k| {
+                        !(text_rule
+                            && (self.has_no_text(k.as_bytes())
+                                || k == OBJECT_CLASS_KEY && self.schema().has_object_classes()))
+                    })
                     .collect();
                 for k in keys {
                     let t = self.apply_rule(rule, &k, &e.value, view)?;
@@ -823,14 +1060,34 @@ impl<'a> Evaluator<'a> {
             Some(RuleKind::Ordering(s)) => self.order_values(s, key, assertion, view, true),
             Some(RuleKind::BitAnd) | Some(RuleKind::BitOr) => {
                 self.step(assertion.len() as u64 / 256)?;
-                let Some(want) = schema::parse_int(assertion) else {
+                let strict = self.policy.bit_rule_needs_numbers;
+                let read = |v: &[u8]| {
+                    if strict {
+                        let (n, whole) = c_integer(v);
+                        whole.then_some(i128::from(n))
+                    } else {
+                        schema::parse_int(v)
+                    }
+                };
+                let Some(want) = read(assertion) else {
+                    if !strict {
+                        return Ok(Tri::Undefined);
+                    }
+                    // Only an entry that has the attribute gets as far as the value.
+                    if self.values(view, key).is_empty() {
+                        return Ok(Tri::False);
+                    }
+                    self.faulted.set(true);
                     return Ok(Tri::Undefined);
                 };
                 let values = self.values(view, key);
                 self.compared(&values, 1)?;
                 let mut acc = Tri::False;
                 for v in values {
-                    let Some(n) = schema::parse_int(&v) else {
+                    let Some(n) = read(&v) else {
+                        if strict {
+                            self.faulted.set(true);
+                        }
                         acc = Tri::Undefined;
                         continue;
                     };

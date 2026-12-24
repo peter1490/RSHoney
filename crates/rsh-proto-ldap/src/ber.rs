@@ -168,6 +168,14 @@ pub struct Tolerance {
     /// A message that does not begin with a SEQUENCE is refused at its first octet, without
     /// waiting for the length it claims.
     pub sequence_only: bool,
+    /// Not a tolerated deviation but a way of reading: a message ID is read into 32 bits, so
+    /// what is above them is dropped and the request is answered with the signed number
+    /// that is left.
+    pub message_id_32_bits: bool,
+    /// Of what follows the controls position only the first element is read: what comes
+    /// after it need not be an element.
+    #[serde(default)]
+    pub first_trailing_only: bool,
 }
 
 impl Tolerance {
@@ -204,6 +212,8 @@ impl Tolerance {
             wrong_tag: true,
             positional_search: false,
             sequence_only: false,
+            message_id_32_bits: false,
+            first_trailing_only: false,
         }
     }
 }

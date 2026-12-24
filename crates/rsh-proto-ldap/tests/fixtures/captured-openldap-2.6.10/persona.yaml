@@ -65,6 +65,7 @@ tolerance:
   non_minimal_integer: true
   non_canonical_boolean: true
   trailing_data: true
+  first_trailing_only: true
   negative_message_id: true
   non_context_filter: true
   # mal-search-scope-string (scope sent as an OCTET STRING is read as 0),
@@ -242,6 +243,7 @@ results:
   unknown_request: { code: 2, message: "unknown LDAP request" }
   # mal-bad-controls.
   notice_bad_controls: { code: 2, message: "decoding controls error" }
+  notice_trailing: { code: 2, message: "unexpected data in PDU" }
   # mal-search-missing-filter.
   notice_bad_attributes: { code: 2, message: "decoding attrs error" }
   # assertion-control-false.
@@ -307,6 +309,10 @@ controls:
     computed: [entryDN, subschemaSubentry, hasSubordinates]
     not_sequence: { message: "error decoding vrFilter, expect SEQUENCE tag" }
     notice_and_continue: true
+    # zs-*: each item stands alone.
+    lenient_items: true
+    item_undecodable: { message: "Error decoding attribute value assertion" }
+    unknown_rule: { message: "matching rule not recognized" }
     faults:
       repeated: { message: "valuesReturnFilter control specified multiple times" }
       value_absent: { message: "valuesReturnFilter control value is absent" }
@@ -383,6 +389,11 @@ extended:
     accept: true
     with_old_password: password_modify_old_refused
     verify_old_password: true
+    # pw-*: the accepted password is written hashed (a 4-byte salt), with entryCSN and
+    # modifiersName following.
+    stored: { attribute: userPassword, salt_bytes: 4 }
+    # pv-13 and 300 further requests without a new password: 8 characters of these 64.
+    generate: { length: 8, alphabet: "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" }
     anonymous: false
     response_name: false
   # bind-*-whoami, whoami-with-value.
@@ -461,6 +472,11 @@ malformed:
   # tr-ctl-*: what follows a control value is read as the next control.
   control_surplus: { action: notice, outcome: notice_bad_controls }
   bad_parts:
+    # What follows the operation and is no element (a byte, a length past the end). An add
+    # is told and not performed, and the connection stays; an abandon says nothing.
+    - { part: after_operation, operation: 8, reaction: { action: notice_kept, outcome: notice_trailing } }
+    - { part: after_operation, operation: 16, reaction: { action: close } }
+    - { part: after_operation, reaction: { action: notice, outcome: notice_trailing } }
     # mal-bad-controls.
     - { part: controls, reaction: { action: notice, outcome: notice_bad_controls } }
     # mal-search-missing-filter.
@@ -661,9 +677,13 @@ matching:
   # on a type not transferred in binary and `;range=` are unrecognised.
   attribute_options: distinct
   known_options: ["lang-"]
+  # on-*: none on an operational attribute, whatever the value asserted.
+  options_undefined_on_operational: true
   # flt2-oc-unknown-not, flt2-cn-empty-not: Undefined, under NOT too.
   unknown_object_class: undefined
   empty_assertion_undefined: true
+  # zc-*: judged before the entry is looked for.
+  compare_assertion_first: true
   max_chain_depth: 16
   max_chain_nodes: 5000
 search:

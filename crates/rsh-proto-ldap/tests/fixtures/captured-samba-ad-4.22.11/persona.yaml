@@ -15,7 +15,9 @@ root_dse:
   ignore_filter: true
   # rootdse-one, rootdse-sub (anonymous): the access refusal comes before "empty base DN".
   access_checked_first: true
-  comparable: false
+  comparable: true
+  # e-cmp-root*, r-*: a compare against the root entry by a bound identity is always true.
+  compare_always_true: true
   attributes:
     - { name: configurationNamingContext, values: ["CN=Configuration,DC=northwind-trading,DC=example"] }
     - { name: defaultNamingContext, values: ["DC=northwind-trading,DC=example"] }
@@ -84,9 +86,14 @@ encoding:
   explicit_false_criticality: false
   # search-unknown-ctl-critical, paged-badvalue: an extendedResp with code 12 and no text.
   control_refusal_as_extended: true
+  # bad-*: a control value that cannot be read makes the control one the server does not
+  # know.
+  undecodable_control_as_unknown: true
   # ntlm follow-ups, ad tool traces: the entries and the result of an answer arrive together.
   write_gather_bytes: 131072
 tolerance:
+  # e-mid-*: a message ID is read into 32 bits.
+  message_id_32_bits: true
   # mal-negative-id, mal-zero-id: processed. The rest is not observed.
   non_minimal_length: true
   non_minimal_integer: true
@@ -104,8 +111,8 @@ tolerance:
   sequence_only: true
 limits:
   decode:
-    # Not observed (Samba's documented "ldap max anonymous request size"); long-length
-    # 0x7fffffff closes without a word.
+    # size/*: a request of 256,000 bytes is served and one of 256,001 is not, bound or
+    # not, though Samba documents a higher bound for authenticated requests.
     max_message_bytes: 256000
     # Not observed: engine bounds.
     max_depth: 200
@@ -114,10 +121,9 @@ limits:
     max_filter_depth: 128
     max_attributes: 2048
     max_values: 10000
-    max_controls: 16
+    # e-20ctl-*, e-60ctl-*: many controls are read.
+    max_controls: 256
     max_message_length_octets: 4
-  # Not observed (documented "ldap max authenticated request size").
-  max_message_bytes_authenticated: 16777216
   # Not observed: engine bounds.
   max_examined_entries: 500000
   max_filter_steps: 20000000
@@ -157,6 +163,8 @@ results:
   # anon-*.
   anonymous_denied: &anon { code: 1, message: "00002020: Operation unavailable without authentication" }
   insufficient_access: { code: 50 }
+  # v-nosort: a window over an unsorted search.
+  vlv_sort_missing: { code: 1, message: "error in module vlv: Operations error during LDB_SEARCH (1)" }
   # search-missing*, search-outside, compare-missing, search-baddn2.
   no_such_object: &noobj { code: 32, message: "acl_read: Error retrieving instanceType for base. at source4/dsdb/samdb/ldb_modules/acl_read.c:975" }
   # anon-baddn, search-baddn.
@@ -221,6 +229,9 @@ results:
   bind_channel_binding: { code: 49, message: "80090346: LdapErr: DSID-0C090711, comment: AcceptSecurityContext error, data 35b, v1db1" }
   # search-approx.
   approx_refused: { code: 1, message: "00002020: Indexed and full searches both failed!\n" }
+  # cl-scope*, cl-bind-*, cl-compare and the like.
+  cldap_bad_scope: { code: 1, message: "Invalid CLDAP scope" }
+  cldap_bad_request: { code: 1, message: "Invalid CLDAP request" }
   # cldap dir-base, dir-search.
   cldap_bad_base: { code: 1, message: "Invalid CLDAP basedn" }
 bind:
@@ -228,6 +239,8 @@ bind:
   # bind-v0 ... bind-version255, bind-anon-bad-version.
   accept_any_version: true
   anonymous: allow
+  # e-sp-*, e-nul, e-tab: spaces around a name are dropped and it ends at a NUL.
+  trims_name: true
   # bind-nt4-dns and the like: only an account the directory holds can bind.
   accept_requires_entry: true
   # keep-*: a failed bind leaves the identity of the one before it.
@@ -317,13 +330,30 @@ controls:
   # search-phantomroot, phantom-cn, domainscope-cn: flag 1 leaves references out, flag 2
   # searches the subordinate partitions too. Other flag bits are accepted (not observed).
   - { oid: 1.2.840.113556.1.4.1340, kind: search_options, known_flags: -1, unknown_flags: {}, domain_scope_flag: 1, phantom_root_flag: 2, phantom_order: ["CN=Schema,CN=Configuration,DC=northwind-trading,DC=example", "CN=Configuration,DC=northwind-trading,DC=example", "DC=DomainDnsZones,DC=northwind-trading,DC=example", "DC=ForestDnsZones,DC=northwind-trading,DC=example", "DC=northwind-trading,DC=example"] }
-  # The rest are accepted and have no observed effect here.
-  - { oid: 1.2.840.113556.1.4.1413, kind: ignore }
-  - { oid: 1.2.840.113556.1.4.841, kind: ignore }
-  - { oid: 2.16.840.1.113730.3.4.9, kind: ignore }
-  - { oid: 1.2.840.113556.1.4.1504, kind: ignore }
-  - { oid: 1.2.840.113556.1.4.805, kind: ignore }
-  - { oid: 1.2.840.113556.1.4.1338, kind: ignore }
+  # v-*, vn-*: a window over the sorted entries. No window is out of range or too large;
+  # the response names a context counted on the connection; without a sort the search is
+  # an operations error without the control, and with paging it is refused.
+  - { oid: 2.16.840.1.113730.3.4.9, kind: vlv, response_oid: 2.16.840.1.113730.3.4.10, max_window: 100000, too_large_result: 11, offset_range_result: 61, sort_missing_result: 60, sort_missing_bare: true, unchecked_window: true, assigns_context: true, paged_refusal: { code: 12, message: "error in module dsdb_paged_results: Unsupported critical extension during LDB_SEARCH (12)" } }
+  # asq*: the entries the base's attribute names; 21 for an attribute that is not of DN
+  # syntax, 53 for a search of more than the base.
+  - { oid: 1.2.840.113556.1.4.1504, kind: attribute_scoped_query, not_dn_result: 21, scope_result: 53 }
+  # ds-*: only a naming context, and without the object security flag only for a privileged
+  # identity. The answer is the plain search with the captured response control: the
+  # reference returns the replicated attributes alone (not reproduced).
+  - oid: 1.2.840.113556.1.4.841
+    kind: dir_sync
+    object_security_flag: 1
+    response: { oid: 1.2.840.113556.1.4.841, criticality: true, value: { hex: "3074020100020100046c4d53445303000000002dffcf9593dd01000000000000000028000000d4100000000000000000000000000000d410000000000000cf8a11c9579a2e44933bcc2225b31f5901000000000000000100000000000000cf8a11c9579a2e44933bcc2225b31f59d410000000000000" } }
+    denied: { code: 50, message: "error in module dirsync: insufficient access rights during LDB_SEARCH (50)" }
+    not_naming_context: { code: 50, message: "dN is not one of the naming context at source4/dsdb/samdb/ldb_modules/dirsync.c:1010" }
+  # td-*: deletes take the entries below along.
+  - { oid: 1.2.840.113556.1.4.805, kind: tree_delete, operations: [delete, search] }
+  # pm-*: deleting a value or an attribute that is not there succeeds; the rest is as without.
+  - { oid: 1.2.840.113556.1.4.1413, kind: permissive_modify, missing_values_succeed: true, operations: [modify, search] }
+  # c-*: not registered on this server.
+  - { oid: 1.2.840.113556.1.4.2065, kind: unregistered, refusal: { message: "Attempt to use critical non-registered control '{oid}'" } }
+  - { oid: 1.2.840.113556.1.4.619, kind: unregistered, refusal: { message: "Attempt to use critical non-registered control '{oid}'" } }
+  # Accepted on a search and observed to change nothing there.
   - { oid: 1.2.840.113556.1.4.2064, kind: ignore }
   - { oid: 1.2.840.113556.1.4.1341, kind: ignore }
 extended:
@@ -345,8 +375,11 @@ access:
   # order-*, bare-*: entries an ordinary user may list and read nothing of. The directory
   # generator marks them.
   bare_entry_attribute: labUnreadableEntry
+  # flt-*: a presence filter still finds these on them.
+  bare_entry_filterable: [name, objectGUID]
   privileged_principals: ["CN=Administrator,CN=Users,DC=northwind-trading,DC=example"]
-  privileged_filter: "(memberOf=CN=Domain Admins,CN=Users,DC=northwind-trading,DC=example)"
+  # sd-*: nested membership counts (dpatel is a domain administrator through IT-Admins).
+  privileged_filter: "(memberOf:1.2.840.113556.1.4.1941:=CN=Domain Admins,CN=Users,DC=northwind-trading,DC=example)"
   anonymous:
     # anon-*: nothing but the root entry, bind and whoami.
     search: false
@@ -383,6 +416,10 @@ malformed:
   # mal-long-length, mal-garbage, mal-text, mal-indefinite, mal-short-op, mal-unknown-op*,
   # mal-bad-filter, mal-bind-bad: closed without a word.
   oversized: { action: close }
+  # size/*: the connection closes once an oversize request has arrived whole. A declared
+  # 64 MiB was waited for and one of 256 MiB closed at once; where between them that
+  # changes was not measured.
+  oversized_read_up_to: 67108864
   undecodable: { action: close }
   bad_operation: { action: close }
   limit_exceeded: { action: close }
@@ -422,8 +459,10 @@ referrals:
   one_level_suffix: "??base"
   with_first_page: true
 writes:
-  # write-*: an ordinary account changes its own telephoneNumber and nothing else. Writes are
-  # kept in an overlay that only the writing account sees.
+  # write-*, self-*: an ordinary account writes the attributes of its own entry that the
+  # reference lists for it in allowedAttributesEffective (contact details, addresses,
+  # certificates, a few others) and none of anyone else's. Writes are kept in an overlay
+  # that only the writing account sees.
   mode: overlay
   visibility: actor
   anonymous: anonymous_denied
@@ -442,20 +481,155 @@ writes:
   access:
     denied: insufficient_access
     rules:
-      - { attributes: [telephoneNumber], who: [self, administrators] }
+      # self-*: the attributes the reference's allowedAttributesEffective names for an
+      # ordinary account's own entry.
+      - who: [self, administrators]
+        attributes: [
+          assistant, c, facsimileTelephoneNumber, homePhone, homePostalAddress, info,
+          internationalISDNNumber, ipPhone, l, mobile, msDS-cloudExtensionAttribute1,
+          msDS-cloudExtensionAttribute10, msDS-cloudExtensionAttribute11,
+          msDS-cloudExtensionAttribute12, msDS-cloudExtensionAttribute13,
+          msDS-cloudExtensionAttribute14, msDS-cloudExtensionAttribute15,
+          msDS-cloudExtensionAttribute16, msDS-cloudExtensionAttribute17,
+          msDS-cloudExtensionAttribute18, msDS-cloudExtensionAttribute19,
+          msDS-cloudExtensionAttribute2, msDS-cloudExtensionAttribute20,
+          msDS-cloudExtensionAttribute3, msDS-cloudExtensionAttribute4,
+          msDS-cloudExtensionAttribute5, msDS-cloudExtensionAttribute6,
+          msDS-cloudExtensionAttribute7, msDS-cloudExtensionAttribute8,
+          msDS-cloudExtensionAttribute9, msDS-ExternalDirectoryObjectId,
+          msDS-GeoCoordinatesAltitude, msDS-GeoCoordinatesLatitude,
+          msDS-GeoCoordinatesLongitude, msDS-SupportedEncryptionTypes, mSMQDigests,
+          mSMQSignCertificates, msPKI-CredentialRoamingTokens, msPKIAccountCredentials,
+          msPKIDPAPIMasterKeys, msPKIRoamingTimeStamp, otherFacsimileTelephoneNumber,
+          otherHomePhone, otherIpPhone, otherMobile, otherPager, otherTelephone, pager,
+          personalTitle, physicalDeliveryOfficeName, postalAddress, postalCode,
+          postOfficeBox, preferredDeliveryMethod, primaryInternationalISDNNumber,
+          primaryTelexNumber, registeredAddress, st, street, streetAddress, telephoneNumber,
+          teletexTerminalIdentifier, telexNumber, thumbnailPhoto, url, userCert,
+          userCertificate, userSharedFolder, userSharedFolderOther, userSMIMECertificate,
+          wWWHomePage, x121Address,
+          # Not in the reference's list, and judged by its value instead (x-self-sd).
+          msDS-AllowedToActOnBehalfOfOtherIdentity
+        ]
       # write-group-member, write-spn, write-unicodepwd-reset.
       - attributes: [member, servicePrincipalName, unicodePwd]
         who: [administrators]
         refusal: { code: 50, message: "error in module acl: insufficient access rights during LDB_MODIFY (50)" }
       - { who: [administrators] }
+    # dns-*: any account may add records to a zone, and then change and remove its own.
+    created:
+      - { class: dnsNode, parent_class: dnsZone }
+  # self-*, wx-*, wy-*, wadm-*: what the reference refuses for the attribute or the form of a
+  # value. The first two are read before anyone's rights are looked at.
+  checks:
+    - { test: always, attributes: [distinguishedName], before_access: true, operations: [modify], code: 21, message: "0000200B: objectclass_attrs: attribute '{attribute}' on entry '{dn}' contains at least one invalid value!" }
+    - { test: unknown_class, attributes: [objectClass], operations: [add], code: 16, message: "0000200A: objectclass {value} is not a valid objectClass in schema" }
+    - { test: not_dn, before_access: true, code: 34, message: "could not parse {value} as a 1.3.6.1.4.1.1466.115.121.1.12 DN" }
+    - test: not_dn_binary
+      attributes: [msDS-KeyCredentialLink, msPKIAccountCredentials, msPKIDPAPIMasterKeys, msPKI-CredentialRoamingTokens,
+        msDS-HasInstantiatedNCs, msDS-BridgeHeadServersUsed, msDS-RevealedUsers, mS-DS-ReplicatesNCReason,
+        proxiedObjectName, wellKnownObjects, otherWellKnownObjects]
+      before_access: true
+      code: 34
+      message: "could not parse {value} as a 1.2.840.113556.1.4.903 DN"
+    - { test: undefined, before_access: true, operations: [modify], code: 16, message: "acl_modify: attribute '{attribute}' on entry '{dn}' was not found in the schema!" }
+    - { test: undefined, operations: [add], code: 16, message: "0000200A: objectclass_attrs: attribute '{attribute}' on entry '{dn}' was not found in the schema!" }
+    - { test: no_such_entry, attributes: [manager, assistant, memberOf], code: 19, message: "000020B5: Referenced object not found at source4/dsdb/samdb/ldb_modules/extended_dn_store.c:357:extended_replace_callback" }
+    - { test: no_such_entry, attributes: [member], code: 32, message: "00000525: specified dn doesn't exist at source4/dsdb/samdb/ldb_modules/extended_dn_store.c:160:extended_dn_handle_fpo_attr" }
+    - { test: already_present, attributes: [member], operations: [modify], code: 68, message: "Attribute member already exists for target GUID {other}" }
+    - { test: not_present, attributes: [member], operations: [modify], code: 53, message: "Attribute member doesn't exist for target GUID {other}" }
+    - { test: always, attributes: [memberOf], code: 53, message: "00002035: objectclass_attrs: attribute 'memberOf' on entry '{dn}' must not be modified directly, it is a linked attribute" }
+    - { test: always, attributes: [cn], operations: [modify], code: 67, message: "00002016: Modify of RDN 'CN' on {dn} not permitted, must use 'rename' operation instead" }
+    - { test: always, attributes: [name], operations: [modify], code: 67, message: "00002016: Modify of 'name' on {dn} not permitted, must use 'rename' operation instead" }
+    - { test: always, attributes: [objectGUID, whenCreated], operations: [modify], code: 19, message: "0000202F: objectclass_attrs: attribute '{attribute}' on entry '{dn}' can only be modified as system" }
+    - { test: always, attributes: [msDS-AllowedToActOnBehalfOfOtherIdentity], code: 19, message: "0000202F: objectclass_attrs: attribute '{attribute}' on entry '{dn}' can only be modified as system" }
+    - { test: always, attributes: [objectSid], operations: [modify], code: 53, message: "00002035: samldb: objectSid must not be specified!" }
+    - { test: length_outside, attributes: [c], max: 3, code: 21, message: "0000200B: objectclass_attrs: attribute '{attribute}' on entry '{dn}' contains at least one invalid value!" }
+    - { test: length_outside, attributes: [mSMQDigests], min: 16, max: 16, code: 21, message: "0000200B: objectclass_attrs: attribute '{attribute}' on entry '{dn}' contains at least one invalid value!" }
+    - { test: not_integer, attributes: [msDS-SupportedEncryptionTypes], code: 21, message: "0000200B: objectclass_attrs: attribute '{attribute}' on entry '{dn}' contains at least one invalid value!" }
+    - { test: not_quoted_utf16, attributes: [unicodePwd], code: 53, message: "00002035: setup_io: it's not allowed to set the NT hash password directly'" }
+    - { test: quoted_shorter_than, attributes: [unicodePwd], min: 7, code: 19, message: "0000052D: Constraint violation - check_password_restrictions: the password is too short. It should be equal to or longer than 7 characters!" }
+    - { test: in_use, attributes: [sAMAccountName], code: 68, message: "00002071: samldb: sAMAccountName '{value}' already in use!" }
+    - { test: in_use, attributes: [userPrincipalName], code: 19, message: "0000202F: samldb: userPrincipalName '{value}' is already in use " }
+    - { test: in_use, attributes: [servicePrincipalName], code: 19, message: "0000202F: samldb: spn[{value}] would cause a conflict" }
+    - { test: not_in_class, code: 65, message: "00002014: objectclass_attrs: attribute '{attribute}' on entry '{dn}' does not exist in the specified objectclasses!" }
+  # wadm-add-*: what the server gives a new entry and keeps in step.
+  # r-*: the two operations asked of the root entry that were tried; "reindex" is not one.
+  root_operations:
+    - { attribute: schemaUpdateNow, denied: { code: 1, message: "00002020: operations error at source4/dsdb/samdb/ldb_modules/rootdse.c:1445" } }
+    - { attribute: becomeSchemaMaster, denied: { code: 50, message: "Denied rootDSE modify for non-administrator at source4/dsdb/samdb/ldb_modules/rootdse.c:1645" } }
+  objects:
+    guid_attribute: objectGUID
+    sid_attribute: objectSid
+    domain: "DC=northwind-trading,DC=example"
+    first_rid: 1300
+    name_attribute: name
+    dn_attribute: distinguishedName
+    usn_created_attribute: uSNCreated
+    usn_changed_attribute: uSNChanged
+    usn_root_attribute: highestCommittedUSN
+    hidden_attribute: showInAdvancedViewOnly
+    values: { instanceType: "4" }
+    order: [objectClass, cn, ou, "*", instanceType, whenCreated, whenChanged, uSNCreated, uSNChanged,
+      showInAdvancedViewOnly, name, objectGUID, userAccountControl, badPwdCount, codePage,
+      countryCode, badPasswordTime, lastLogoff, lastLogon, pwdLastSet, primaryGroupID, objectSid,
+      accountExpires, logonCount, sAMAccountName, sAMAccountType, groupType, dNSHostName,
+      servicePrincipalName, userPrincipalName, objectCategory, mail, isCriticalSystemObject,
+      dNSTombstoned, dnsRecord, dc, distinguishedName]
+    links: [{ forward: member, back: memberOf }]
+    # A flags value naming no account type gets the normal account bit (adm-add-uac-zero).
+    # x-adm-single, dl-desc-*: an account or group has one description.
+    single_valued: { classes: [user, group], attributes: [description] }
+    # dl-*: FLAG_DISALLOW_DELETE; refused whoever asks.
+    undeletable: { attribute: systemFlags, bits: 2147483648 }
+    account_flags: { attribute: userAccountControl, types: 15104, default: 512 }
+    classes:
+      - class: user
+        sid: true
+        generated_name: sAMAccountName
+        values:
+          userAccountControl: "546"
+          badPwdCount: "0"
+          codePage: "0"
+          countryCode: "0"
+          badPasswordTime: "0"
+          lastLogoff: "0"
+          lastLogon: "0"
+          pwdLastSet: "0"
+          primaryGroupID: "513"
+          accountExpires: "9223372036854775807"
+          logonCount: "0"
+          sAMAccountType: "805306368"
+      - class: computer
+        values:
+          primaryGroupID: "515"
+          sAMAccountType: "805306369"
+          isCriticalSystemObject: "FALSE"
+      - class: group
+        sid: true
+        generated_name: sAMAccountName
+        values:
+          sAMAccountType: "268435456"
+          groupType: "-2147483646"
   operational:
     on_add:
-      - { name: objectGUID, source: uuid }
       - { name: whenCreated, source: value, value: { rule: time, format: "%Y%m%d%H%M%S.0Z" } }
       - { name: whenChanged, source: value, value: { rule: time, format: "%Y%m%d%H%M%S.0Z" } }
     on_modify:
       - { name: whenChanged, source: value, value: { rule: time, format: "%Y%m%d%H%M%S.0Z" } }
 diagnostics:
+  # e-add-root, e-del-root, e-moddn-root.
+  add_root_dse: { code: 64, message: "00002037: rootdse_add: you cannot add a new rootdse entry!" }
+  delete_root_dse: { code: 32, message: "00002030: rootdse_remove: you cannot delete the rootdse entry!" }
+  rename_root_dse: { code: 32, message: "00002030: No such object" }
+  # dl-*, td-sys: a system object.
+  delete_not_permitted: { code: 53, message: "00002035: objectclass: Cannot delete {dn}, it isn't permitted!" }
+  # td-user: a tree delete without the right.
+  tree_delete_denied: { code: 50, message: "error in module acl: insufficient access rights during LDB_DELETE (50)" }
+  # bad-sort-seq0-*: a sort control without keys.
+  sort_empty_list: { code: 2, message: "error in module server_sort: Protocol error during LDB_SEARCH (2)" }
+  # flt-*: a bit rule meeting a value that is not a number.
+  bit_rule_value: { code: 1, message: "00002020: Indexed and full searches both failed!\n" }
   # search-baddn2: a base such as `CN=`.
   search_base_empty_value: { message: "acl_read: Error retrieving instanceType for base. at source4/dsdb/samdb/ldb_modules/acl_read.c:975" }
   # write-other-title, write-own-title, write-own-description, write-password-clear.
@@ -470,8 +644,32 @@ diagnostics:
   modify_target_missing: { code: 32, message: "00002030: No such Base DN: {dn}" }
   # write-delete-missing.
   delete_target_missing: { code: 32, message: "00002030: objectclass: Cannot delete {dn}, entry does not exist!" }
-  # write-nosuchattr.
-  attribute_undefined: { code: 16, message: "acl_modify: attribute '{attribute}' on entry '{dn}' was not found in the schema!" }
+  # wx-*, wy-*, wadm-*: refusals of writes, by administrators and others.
+  modify_without_changes: { code: 53, message: "00002035: objectclass: modify message must have elements/attributes!" }
+  modify_root_dse: { code: 53, message: "00002035: rootdse_modify: unknown attribute to change!" }
+  dn_invalid: { code: 34, message: "00002032: ldb_{op}: invalid dn '(null)'" }
+  rename_dn_invalid: { code: 32, message: "00002030: No such object" }
+  new_rdn_invalid: { code: 80, message: "00002095: Other" }
+  new_superior_invalid: { code: 34, message: "00002032: ldb_rename: invalid newdn '(null)'" }
+  new_superior_missing: { code: 80, message: "00002095: objectclass: Cannot rename {dn}, parent does not exist!" }
+  rename_target_missing: { code: 32, message: "00002030: objectclass: Cannot rename {dn}, entry does not exist!" }
+  entry_exists: { code: 68, message: "Entry {other} already exists" }
+  add_parent_missing: { code: 32, message: "00002030: objectclass: Cannot add {dn}, parent does not exist!" }
+  child_class_not_allowed: { code: 64, message: "00002037: structural objectClass {class} is not a valid child class for {other}" }
+  rename_child_class_not_allowed: { code: 64, message: "00002037: objectclass: structural objectClass {class} is not a valid child class for {other}" }
+  rdn_attribute_invalid: { code: 64, message: "00002037: objectclass: Invalid RDN '{attribute}' for objectclass '{class}'!" }
+  rdn_value_mismatch: { code: 34, message: "00002032: RDN mismatch on {dn}: {attribute} ({value}) should match one of: ({other})" }
+  not_leaf: { code: 66, message: "00002015: subtree_delete: Unable to delete a non-leaf node (it has {index} children)!" }
+  object_class_missing: { code: 65, message: "00002014: objectclass: Cannot add {dn}, no objectclass specified!" }
+  value_repeated: { code: 20, message: "attribute '{attribute}': value '{value}' on '{dn}' provided more than once in {change}" }
+  # The reference's number is not the index of the value and was not worked out.
+  value_exists: { code: 20, message: "attribute '{attribute}': value #{index} on '{dn}' already exists" }
+  value_missing: { code: 16, message: "attribute '{attribute}': no matching attribute value while deleting attribute on '{dn}'" }
+  attribute_missing: { code: 16, message: "attribute '{attribute}': no such attribute for delete on '{dn}'" }
+  single_valued: { code: 20, message: "0000200D: SINGLE-VALUE attribute {attribute} on {dn} specified more than once" }
+  single_valued_add: { code: 20, message: "0000200D: SINGLE-VALUE attribute {attribute} on {dn} specified more than once" }
+  change_needs_values: { code: 19, message: "attribute '{attribute}': attribute on '{dn}' specified, but with 0 values (illegal)" }
+  add_attribute_without_values: { code: 19, message: "attribute '{attribute}' on '{dn}' specified, but with 0 values (illegal)" }
   # anon-moddn.
   old_rdn_kept: { code: 53, message: "00002035: Unwilling to perform. Old RDN must be deleted" }
 matching:
@@ -481,6 +679,16 @@ matching:
   unsupported_rule: undefined
   # search-approx is refused before evaluation (search.refuse_approx).
   approx: evaluate
+  # cm-flt-*: no filter finds these, though they can be read.
+  unmatched_attributes:
+    - canonicalName
+    - structuralObjectClass
+    - subSchemaSubEntry
+    - tokenGroups
+    - msDS-User-Account-Control-Computed
+    - msDS-UserPasswordExpiryTimeComputed
+    - msDS-KeyVersionNumber
+    - nTSecurityDescriptor
   objectclass_always_present: true
   hidden_is_undefined: true
   unknown_object_class: undefined
@@ -509,6 +717,21 @@ matching:
     last: sn
   # search-ext-dnattr: the :dn: flag is not applied.
   ignore_dn_attributes: true
+  # flt-*: how assertion values and descriptions are read. Integers as C's strtoll reads
+  # them (0x, a leading 0 for octal, trailing junk ignored); a time that is not one sorts
+  # before every time; a substring piece of spaces, a substring on a DN, an OID in place of a
+  # name and a rule without an attribute match nothing; the bit rules want numbers.
+  integer_form: c_literal
+  invalid_time_is_earliest: true
+  blank_substrings_unmatched: true
+  dn_substrings_unmatched: true
+  numeric_descriptions_unmatched: true
+  unattributed_rule_unmatched: true
+  bit_rule_needs_numbers: true
+  # A description with any option names nothing.
+  attribute_options: distinct
+  known_options: []
+  unrecognised_option: "false"
 search:
   selectors: { all_user: "*", no_attributes: "1.1" }
   attribute_names: as_stored
@@ -516,7 +739,8 @@ search:
   work_exhausted: admin_limit_exceeded
   bad_scope: search_bad_scope
   # anon-baddn: the base is read before anything else is judged.
-  field_order: [base_dn, scope, deref, size_limit, time_limit]
+  # e-deref*, e-*neg-*: an unknown dereferencing mode and negative limits are ignored.
+  field_order: [base_dn, scope]
   # guid-base*, sid-base*, wellknown-base, wkguid-*: <GUID=>, <SID=> and <WKGUID=> bases.
   object_identifiers:
     guid_attribute: objectGUID
@@ -533,6 +757,37 @@ search:
   # order-*: results of an indexed filter and of one-level searches come in objectGUID
   # order, the rest in the database's order.
   entry_order: { order: index, key: objectGUID, one_level: true }
+  # cm-*: constructed attributes are returned when named; those about classes are worked
+  # out from the schema partition, which gives the reference's lists for a user, a group, an
+  # organizational unit and the domain.
+  class_schema: "CN=Schema,CN=Configuration,DC=northwind-trading,DC=example"
+  computed:
+    - { name: structuralObjectClass, place: leading, source: class_chain }
+    - { name: createTimeStamp, place: trailing, source: copy, of: whenCreated }
+    - { name: modifyTimeStamp, place: trailing, source: copy, of: whenChanged }
+    - { name: primaryGroupToken, source: rid, attribute: objectSid, object_class: group }
+    - { name: parentGUID, source: parent_value, attribute: objectGUID }
+    - { name: canonicalName, source: canonical_name }
+    - { name: msDS-User-Account-Control-Computed, source: copy, of: msDS-User-Account-Control-Computed }
+    - { name: msDS-UserPasswordExpiryTimeComputed, source: copy, of: msDS-UserPasswordExpiryTimeComputed }
+    - { name: msDS-KeyVersionNumber, source: copy, of: msDS-KeyVersionNumber }
+    - name: subSchemaSubEntry
+      source: constant
+      value: "CN=Aggregate,CN=Schema,CN=Configuration,DC=northwind-trading,DC=example"
+    - { name: tokenGroups, source: copy, of: tokenGroups }
+    - { name: tokenGroupsNoGCAcceptable, source: copy, of: tokenGroups }
+    - name: tokenGroupsGlobalAndUniversal
+      source: groups
+      of: tokenGroups
+      identifier: objectSid
+      type_attribute: groupType
+      # Global (2) and universal (8) groups.
+      any_bits: 10
+    - { name: allowedAttributes, place: final, source: class_attributes }
+    - { name: allowedAttributesEffective, place: final, source: writable_attributes }
+    - { name: allowedChildClasses, place: final, source: child_classes }
+    - { name: allowedChildClassesEffective, place: final, source: child_classes, privileged_only: true }
+    - { name: sDRightsEffective, place: final, source: by_reader, privileged: "15", other: "0", creator: "7" }
   # search-range: not observed beyond member;range.
   # search-range-beyond: a range past the last value returns the attribute without values.
   range: { max_values: 1500, automatic: true, beyond_empty: true }
@@ -547,6 +802,10 @@ cldap:
   filter_as_parameters: true
   single_datagram: true
   answer_bad_base: true
+  # cl-scope*, cl-bind-* and the other operations, cl-two-bad-second, cl-trailing.
+  answer_bad_scope: true
+  answer_other_requests: true
+  ignores_trailing_bytes: true
   # rootdse: no supportedSASLMechanisms over UDP.
   omit_attributes: [supportedSASLMechanisms]
   netlogon:

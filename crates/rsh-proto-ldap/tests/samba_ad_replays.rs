@@ -216,6 +216,169 @@ async fn the_engine_answers_a_collectors_searches_as_the_samba_domain_controller
     );
 }
 
+/// What the targeted recordings (`fixes-*`) are still answered differently about.
+const FIXES_KNOWN: [(&str, &str); 10] = [
+    // `replPropertyMetaData` of a naming context's objects is not generated.
+    ("cm/adm-config", "SearchResultEntry"),
+    ("cm/ord-cfgnc", "SearchResultEntry"),
+    ("cm/ord-config", "SearchResultEntry"),
+    // `tokenGroups` of the root DSE is not served.
+    ("rtg/rtg-adm", "SearchResultEntry"),
+    ("rtg/rtg-anon", "SearchResultEntry"),
+    ("rtg/rtg-dp", "SearchResultEntry"),
+    ("rtg/rtg-user", "SearchResultEntry"),
+    // DirSync answers the changed replicated attributes only; the engine answers the search.
+    ("vlv/ds-0-a", "SearchResultEntry"),
+    ("vlv/ds-1-a", "SearchResultEntry"),
+    ("vlv/ds-1-u", "SearchResultEntry"),
+];
+
+/// Netlogon pings over TCP and TLS, constructed attributes, security descriptor views,
+/// filters and controls, recorded in one run on a fresh domain controller.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_answers_the_targeted_reads_as_the_samba_domain_controller_did() {
+    let failures = replay(
+        "fixes-read-scenarios.yaml",
+        "fixes-read-reference.json",
+        &[],
+        &FIXES_KNOWN,
+    )
+    .await;
+    assert!(
+        failures.is_empty(),
+        "{} differences\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Attributes that follow from when a run happened, or count its own binds and changes.
+const RUN_DEPENDENT: [&str; 13] = [
+    "lastLogon",
+    "lastLogonTimestamp",
+    "logonCount",
+    "badPwdCount",
+    "badPasswordTime",
+    "msDS-LastSuccessfulInteractiveLogonTime",
+    "uSNCreated",
+    "uSNChanged",
+    "whenCreated",
+    "whenChanged",
+    "createTimeStamp",
+    "modifyTimeStamp",
+    "pwdLastSet",
+];
+
+/// A frame as text with what each run draws anew taken out: new GUIDs and SIDs, generated
+/// account names, the order of linked values (the server orders them by the GUID it drew)
+/// and the number of the value an `attribute or value exists` message names.
+fn comparable(frame: &str, descriptors: bool) -> String {
+    let mut bytes = hex::decode(frame).expect("hex");
+    blank_times(&mut bytes);
+    let limits = rsh_proto_ldap::ber::DecodeLimits {
+        max_message_bytes: 64 * 1024 * 1024,
+        ..Default::default()
+    };
+    let lenient = rsh_proto_ldap::ber::Tolerance::lenient();
+    let mut message = rsh_proto_ldap::decode_message(&bytes, limits, lenient)
+        .expect("a frame decodes")
+        .message;
+    match &mut message.op {
+        rsh_proto_ldap::ProtocolOp::SearchResultEntry(e) => {
+            e.attributes.retain(|a| {
+                let names = |n: &str| a.name.0.eq_ignore_ascii_case(n.as_bytes());
+                !RUN_DEPENDENT.iter().any(|n| names(n))
+                    && (descriptors || !names("nTSecurityDescriptor"))
+            });
+            for a in &mut e.attributes {
+                let name = String::from_utf8_lossy(&a.name.0).into_owned();
+                for v in &mut a.values {
+                    if matches!(name.as_str(), "objectGUID" | "objectSid") {
+                        v.0 = b"#".to_vec();
+                    } else if name == "sAMAccountName" && v.0.first() == Some(&b'$') {
+                        v.0 = b"$#".to_vec();
+                    }
+                }
+                if matches!(name.as_str(), "member" | "tokenGroups") {
+                    a.values.sort_by(|x, y| x.0.cmp(&y.0));
+                }
+            }
+        }
+        rsh_proto_ldap::ProtocolOp::ModifyResponse(r)
+        | rsh_proto_ldap::ProtocolOp::AddResponse(r) => {
+            if let Some(at) = r.message.0.windows(7).position(|w| w == b"value #") {
+                let digits = r.message.0[at + 7..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+                r.message.0.drain(at + 7..at + 7 + digits);
+            }
+        }
+        _ => {}
+    }
+    format!("{message:?}")
+}
+
+/// Writes by administrators and by users about themselves, in file order with one
+/// directory, as they were recorded on a fresh domain controller.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_answers_writes_as_the_samba_domain_controller_did() {
+    let fx = Arc::new(fixture::load());
+    let env: Arc<dyn rsh_base::Env> = Arc::new(rsh_base::SystemEnv::new());
+    let (handler, tls) = fixture::handler(&fx, env.clone());
+    let scenarios =
+        scenario::parse_scenarios(&read("fixes-write-scenarios.yaml")).expect("scenarios");
+    let reference: Transcripts =
+        serde_json::from_str(&read("fixes-write-reference.json")).expect("recording");
+    assert_eq!(scenarios.len(), reference.len());
+    let told = |t: &Transcript, descriptors: bool| -> Vec<(String, Vec<String>)> {
+        t.observed
+            .iter()
+            .map(|o| {
+                let frames = o.frames.iter().map(|f| comparable(f, descriptors));
+                (o.end.clone(), frames.collect())
+            })
+            .collect()
+    };
+    // Reads an entry the scenarios created: the reference gives it a security descriptor
+    // built from its parent's, the engine none.
+    const NEW_OBJECT_READS: [&str; 1] = ["wadm/adm-add-user"];
+    // A user's change of their own password within the minimum age is refused as too young
+    // on the reference, and for want of the right by the engine; `tokenGroups` is not
+    // recomputed when a user is added to a group.
+    const KNOWN: [&str; 2] = ["wadm/adm-add-into-group2", "wy/y-self-pwd-del"];
+    let mut failures = Vec::new();
+    let mut compared = 0usize;
+    for sc in &scenarios {
+        let got = engine::run_in_memory(sc, &fx, handler.clone(), tls.clone(), env.clone()).await;
+        let want = reference
+            .get(&sc.id)
+            .unwrap_or_else(|| panic!("{} is not recorded", sc.id));
+        compared += 1;
+        let descriptors = !NEW_OBJECT_READS.contains(&sc.id.as_str());
+        let (want, got) = (told(want, descriptors), told(&got, descriptors));
+        if KNOWN.contains(&sc.id.as_str()) {
+            if want == got {
+                failures.push(format!("{}: listed as differing, but matches", sc.id));
+            }
+        } else if want != got {
+            let first = want
+                .iter()
+                .zip(&got)
+                .find(|(a, b)| a != b)
+                .map(|(a, b)| format!("reference {a:.600?}\n    engine {b:.600?}"));
+            failures.push(format!("{}: {}", sc.id, first.unwrap_or_default()));
+        }
+    }
+    assert_eq!(compared, reference.len());
+    assert!(
+        failures.is_empty(),
+        "{} differences\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// One probe over CLDAP as recorded: the datagram sent and those received.
 #[derive(serde::Deserialize)]
 struct Probe {
@@ -228,8 +391,12 @@ struct Probe {
 #[test]
 fn the_engine_answers_cldap_as_the_samba_domain_controller_did() {
     let fx = fixture::load();
-    let probes: std::collections::BTreeMap<String, Probe> =
+    let mut probes: std::collections::BTreeMap<String, Probe> =
         serde_json::from_str(&read("cldap.json")).expect("probes");
+    // Other scopes and operations, several messages in a datagram, odd user names.
+    let fixes: std::collections::BTreeMap<String, Probe> =
+        serde_json::from_str(&read("cldap-fixes.json")).expect("probes");
+    probes.extend(fixes);
     let env = rsh_base::SystemEnv::new();
     let peer: std::net::SocketAddr = "10.231.28.2:40000".parse().expect("address");
     let normal = |hexed: &str| {

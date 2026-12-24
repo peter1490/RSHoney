@@ -5074,6 +5074,8 @@ dependencies = [
  "ring",
  "rsh-api",
  "rsh-base",
+ "rsh-cluster",
+ "rsh-store",
  "rustix",
  "rustls",
  "rustls-platform-verifier",

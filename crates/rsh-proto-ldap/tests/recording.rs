@@ -530,3 +530,25 @@ async fn a_password_is_recorded_wherever_a_wrong_length_cuts() {
         }
     }
 }
+
+/// A request over the size limit that the persona reads to its end before judging it: what
+/// came of one is recorded when the client leaves first, and nothing behind a whole one is
+/// served.
+#[tokio::test]
+async fn an_oversize_request_read_to_its_end_is_recorded() {
+    let mut setup = Setup::new("alpha");
+    let mut persona = (*setup.persona).clone();
+    persona.limits.decode.max_message_bytes = 1024;
+    persona.limits.max_message_bytes_authenticated = None;
+    persona.malformed.oversized_read_up_to = Some(1 << 20);
+    setup.persona = Arc::new(persona);
+    // Declares 4,096 bytes of content and sends a few hundred.
+    let mut cut = vec![0x30, 0x82, 0x10, 0x00, 0x02, 0x01, 0x01];
+    cut.resize(600, 0x41);
+    let events = run(&setup, &cut).await;
+    let recorded: Vec<&LdapEvent> = events
+        .iter()
+        .filter(|e| matches!(e, LdapEvent::Anomaly { raw, .. } if raw.0 == cut))
+        .collect();
+    assert_eq!(recorded.len(), 1, "{events:?}");
+}

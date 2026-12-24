@@ -47,6 +47,10 @@ for nc in "$B" "CN=Configuration,$B" "DC=DomainDnsZones,$B" "DC=ForestDnsZones,$
     '(objectClass=*)' >> /out/admin-deleted.ldif
 done
 
+# The security descriptors of the domain partition as an administrator reads them: all four
+# parts, the SACL among them. The engine cuts them to what each request and reader may have.
+asadmin -b "$B" -s sub '(objectClass=*)' nTSecurityDescriptor > /out/admin-sd.ldif
+
 # The schema's aggregate object, which describes itself only on request.
 search -b "CN=Aggregate,CN=Schema,CN=Configuration,$B" -s base '(objectClass=*)' \
   '*' attributeTypes objectClasses dITContentRules extendedAttributeInfo extendedClassInfo \

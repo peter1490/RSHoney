@@ -331,6 +331,8 @@ pub struct DecodeFailure {
 pub enum DecodePart {
     /// The controls of an otherwise decoded message.
     Controls,
+    /// What follows the operation where the controls belong, and is no element.
+    AfterOperation,
     /// The attribute selection of a search request.
     SearchAttributes,
     /// The filter of a search request read positionally
@@ -407,7 +409,10 @@ fn decode_inner(
     if !id_tlv.tag.same_slot(&Tag::INTEGER) || id_tlv.tag.constructed {
         return Err(BerError::malformed("message ID is not an INTEGER"));
     }
-    let id = r.integer(&id_tlv)?;
+    let mut id = r.integer(&id_tlv)?;
+    if ctx.tolerance.message_id_32_bits {
+        id = i64::from(id as i32);
+    }
     if !(i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&id) {
         return Err(BerError::malformed("message ID out of range"));
     }
@@ -485,7 +490,16 @@ fn decode_inner(
     if !r.is_empty() {
         ctx.deviate(Deviation::TrailingData)?;
         while !r.is_empty() {
-            trailing.push(Octets(r.read()?.raw.to_vec()));
+            if trailing.is_empty() {
+                *part = Some(DecodePart::AfterOperation);
+            }
+            match r.read() {
+                Ok(t) => trailing.push(Octets(t.raw.to_vec())),
+                // Only the first is looked at; the recording has the rest.
+                Err(_) if ctx.tolerance.first_trailing_only && !trailing.is_empty() => break,
+                Err(e) => return Err(e),
+            }
+            *part = None;
         }
     }
     Ok(LdapMessage {

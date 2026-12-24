@@ -124,6 +124,65 @@ pub struct AttributeTypeDef {
     /// Directory reads `(objectCategory=person)` as the DN of a schema class.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub value_aliases: BTreeMap<String, String>,
+    /// What a value of this syntax must look like beyond it: an assertion value that does
+    /// not is undefined, and a compare of it is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_form: Option<ValueForm>,
+}
+
+/// See [`AttributeTypeDef::value_form`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValueForm {
+    /// `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` in hexadecimal digits.
+    Uuid,
+    /// A change sequence number: `YYYYmmddHHMMSS[.ffffff]Z#cccccc#sss#mmmmmm`.
+    Csn,
+    /// ASCII characters only (IA5String); the empty value is one.
+    Ia5,
+    /// The name or numeric OID of an object class the schema knows.
+    ObjectClass,
+}
+
+impl ValueForm {
+    fn holds(self, v: &[u8]) -> bool {
+        match self {
+            Self::Uuid => {
+                v.len() == 36
+                    && v.iter().enumerate().all(|(i, b)| match i {
+                        8 | 13 | 18 | 23 => *b == b'-',
+                        _ => b.is_ascii_hexdigit(),
+                    })
+            }
+            Self::Csn => is_csn(v),
+            Self::Ia5 => v.is_ascii(),
+            // Judged by the schema, which knows the classes.
+            Self::ObjectClass => true,
+        }
+    }
+}
+
+fn is_csn(v: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(v) else {
+        return false;
+    };
+    let mut parts = text.split('#');
+    let (Some(time), Some(count), Some(sid), Some(modification), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let time = time.strip_suffix('Z').is_some_and(|t| {
+        let (whole, fraction) = t.split_once('.').map_or((t, None), |(a, b)| (a, Some(b)));
+        whole.len() == 14 && digits(whole) && fraction.is_none_or(digits)
+    });
+    time && hex(count, 6) && (hex(sid, 3) || hex(sid, 2)) && hex(modification, 6)
 }
 
 /// A text form of a binary value.
@@ -220,6 +279,7 @@ impl AttributeTypeDef {
             indexed: false,
             text_form: None,
             value_aliases: BTreeMap::new(),
+            value_form: None,
         }
     }
 }
@@ -308,6 +368,14 @@ pub struct SchemaDescriptor {
     /// dropped, rather than making the DN invalid (OpenLDAP).
     #[serde(default)]
     pub dn_attribute_options: bool,
+    /// DN values must be UTF-8 without NUL and of their attribute's `value_form`, or the DN
+    /// is invalid.
+    #[serde(default)]
+    pub checked_dn_values: bool,
+    /// DN values are read as RFC 4514 writes them and no further (see
+    /// [`dn::Dn::parse_reading`]).
+    #[serde(default)]
+    pub strict_dn_values: bool,
 }
 
 impl SchemaDescriptor {
@@ -322,6 +390,8 @@ impl SchemaDescriptor {
             strict_dn_attribute_types: false,
             reject_hex_dn_values: false,
             dn_attribute_options: false,
+            checked_dn_values: false,
+            strict_dn_values: false,
         }
     }
 }
@@ -346,6 +416,8 @@ pub struct Schema {
     open_classes: Vec<String>,
     strict_dn: bool,
     reject_hex_dn: bool,
+    checked_dn_values: bool,
+    strict_dn_values: bool,
     dn_options: bool,
     /// Canonical key → keys of its subtypes, direct and indirect.
     subtypes: HashMap<String, Vec<String>>,
@@ -492,6 +564,8 @@ impl Schema {
                 .collect(),
             strict_dn: d.strict_dn_attribute_types,
             reject_hex_dn: d.reject_hex_dn_values,
+            checked_dn_values: d.checked_dn_values,
+            strict_dn_values: d.strict_dn_values,
             dn_options: d.dn_attribute_options,
             subtypes,
             supertypes,
@@ -814,12 +888,33 @@ impl Schema {
         if self.reject_hex_dn && has_hex_value(s) {
             return Err(dn::DnError("value in hexadecimal form".into()));
         }
-        Ok(self.parse_dn(s)?.norm_with(&|t| self.canonical(t)))
+        if self.checked_dn_values && s.contains(&0) {
+            return Err(dn::DnError("NUL byte".into()));
+        }
+        let parsed = self.parse_dn(s)?;
+        if self.checked_dn_values {
+            let bad = parsed.rdns.iter().flatten().any(|ava| {
+                std::str::from_utf8(&ava.value).is_err() || !self.well_formed(&ava.attr, &ava.value)
+            });
+            if bad {
+                return Err(dn::DnError("value not of its attribute's syntax".into()));
+            }
+        }
+        Ok(parsed.norm_with(&|t| self.canonical(t)))
+    }
+
+    /// Whether `v` has the `value_form` of the attribute `desc` names.
+    pub fn well_formed(&self, desc: &str, v: &[u8]) -> bool {
+        match self.attr(desc).and_then(|a| a.value_form) {
+            Some(ValueForm::ObjectClass) => self.class_key(v).is_some(),
+            Some(form) => form.holds(v),
+            None => true,
+        }
     }
 
     /// Parses a DN as this directory reads them.
     pub fn parse_dn(&self, s: &[u8]) -> Result<dn::Dn, dn::DnError> {
-        dn::Dn::parse_with(s, self.dn_options)
+        dn::Dn::parse_reading(s, self.dn_options, self.strict_dn_values)
     }
 
     /// Classifies the options of `desc` for a server whose tagging options are those
@@ -854,10 +949,14 @@ impl Schema {
 
     /// As [`Schema::normalize`] for the canonical key `key`, comparing under `syntax`.
     pub fn normalize_value_of(&self, key: &str, syntax: Syntax, v: &[u8]) -> Option<Vec<u8>> {
-        if key == OBJECT_CLASS_KEY
+        let form = self.attr(key).and_then(|a| a.value_form);
+        if (key == OBJECT_CLASS_KEY || form == Some(ValueForm::ObjectClass))
             && let Some(class) = self.class_key(v)
         {
             return Some(class);
+        }
+        if !self.well_formed(key, v) {
+            return None;
         }
         self.normalize_syntax(syntax, v)
     }
@@ -893,7 +992,7 @@ impl Schema {
 
     /// Normalised form of `v` under `syntax`.
     pub fn normalize_syntax(&self, syntax: Syntax, v: &[u8]) -> Option<Vec<u8>> {
-        if syntax == Syntax::Dn && self.dn_options {
+        if syntax == Syntax::Dn && (self.dn_options || self.strict_dn_values) {
             let dn = self.parse_dn(v).ok()?;
             return Some(dn.norm_with(&|t| self.canonical(t)).into_bytes());
         }

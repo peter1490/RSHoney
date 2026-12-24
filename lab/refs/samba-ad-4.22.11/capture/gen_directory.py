@@ -10,7 +10,8 @@ What the output holds:
   * every entry of the five partitions, in the order the reference returned them in (which
     is the order of its database), as LDIF, the attributes in the order it returned them;
   * for the domain partition, the computed attributes (returned on request only) and the
-    nTSecurityDescriptor as read by an ordinary user with SD flags 7;
+    nTSecurityDescriptor as an administrator reads it (all four parts; cut with SD flags 7
+    it is byte for byte what an ordinary user read, which is checked);
   * an entry of which the ordinary user reads no attribute (it is listed with its DN only)
     holds the attributes an administrator reads, and the marker attribute labUnreadableEntry
     by which the persona hides them from everyone but privileged principals; the
@@ -161,8 +162,44 @@ def entry_lines(plain, full):
     return out
 
 
+def cut_to_flags_7(sd):
+    """A self-relative security descriptor without its SACL: owner, group and DACL."""
+    control = int.from_bytes(sd[2:4], "little")
+    kept, offsets, body = 0x8000, [0, 0, 0, 0], b""
+    parts = [(0x0001, 4, False), (0x0002, 8, False), (None, 12, True), (0x150C, 16, True)]
+    for i, (bits, field, is_acl) in enumerate(parts):
+        if bits is None:
+            continue
+        kept |= control & bits
+        at = int.from_bytes(sd[field : field + 4], "little")
+        if at == 0:
+            continue
+        size = int.from_bytes(sd[at + 2 : at + 4], "little") if is_acl else 8 + 4 * sd[at + 1]
+        offsets[i] = 20 + len(body)
+        body += sd[at : at + size]
+    head = bytes(sd[:2]) + kept.to_bytes(2, "little")
+    return head + b"".join(o.to_bytes(4, "little") for o in offsets) + body
+
+
+def with_admin_descriptor(lines, admin_record):
+    """`lines` with the descriptor the administrator read in place of the user's."""
+    found = by_name(admin_record).get(SD.lower(), [])
+    if not found:
+        return lines
+    admin_value = split(found[0])[1]
+    for i, line in enumerate(lines):
+        if line.startswith(SD + ":"):
+            if cut_to_flags_7(admin_value) != split(line)[1]:
+                sys.exit(f"the two views of one descriptor differ: {lines[0]}")
+            lines[i] = found[0]
+            return lines
+    if lines[-1] == f"{MARKER}: TRUE":
+        lines.insert(len(lines) - 1, found[0])
+    return lines
+
+
 def schema(entries):
-    attributes, categories = [], {}
+    attributes, categories, class_oids = [], {}, {}
     for r in entries:
         classes = [c.lower() for c in text(r, "objectClass")]
         if "classschema" in classes:
@@ -170,6 +207,8 @@ def schema(entries):
             for name in text(r, "lDAPDisplayName"):
                 if category:
                     categories[name] = category[0]
+                for oid in text(r, "governsID"):
+                    class_oids[oid] = name
     for r in entries:
         if "attributeschema" not in [c.lower() for c in text(r, "objectClass")]:
             continue
@@ -189,6 +228,9 @@ def schema(entries):
             a["text_form"] = "guid"
         if name == "objectCategory":
             a["value_aliases"] = dict(sorted(categories.items()))
+        if name == "objectClass":
+            # A class is matched by its OID too.
+            a["value_aliases"] = dict(sorted(class_oids.items()))
         if name in PASSWORDS:
             a["password"] = PASSWORDS[name]
         attributes.append(a)
@@ -210,6 +252,7 @@ def main(dumps, out_path):
         if part != "schema":
             admin.update({dn_of(r): r for r in records(f"{dumps}/admin-{part}.ldif")})
     deleted = records(f"{dumps}/admin-deleted.ldif")
+    descriptors = {dn_of(r): r for r in records(f"{dumps}/admin-sd.ldif")}
 
     attributes, ambiguous = schema(plain["schema"])
     known = {a["name"].lower() for a in attributes}
@@ -224,6 +267,8 @@ def main(dumps, out_path):
                 lines = entry_lines(admin[dn], None) + [f"{MARKER}: TRUE"]
             else:
                 lines = entry_lines(r, full.get(dn))
+            if dn in descriptors:
+                lines = with_admin_descriptor(lines, descriptors[dn])
             if dn == dn_of(aggregate):
                 extra = by_name(aggregate)
                 for name in AGGREGATE:

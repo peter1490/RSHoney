@@ -142,13 +142,14 @@ impl NetlogonPolicy {
             return None;
         }
         let known = user.is_empty() || self.knows(store, user, q.account_control);
-        let user = String::from_utf8_lossy(user);
+        // The extended record echoes the bytes sent; the older ones are UTF-16.
+        let text = String::from_utf8_lossy(user);
         if version & (V5EX | V5EX_WITH_IP) != 0 {
-            self.extended(version, &guid, &user, known)
+            self.extended(version, &guid, user, known)
         } else if version & V5 != 0 {
-            self.version5(&guid, &user, known)
+            self.version5(&guid, &text, known)
         } else {
-            Some(self.nt40(&user, known))
+            Some(self.nt40(&text, known))
         }
     }
 
@@ -234,7 +235,7 @@ impl NetlogonPolicy {
         Some(out)
     }
 
-    fn extended(&self, version: u32, guid: &[u8], user: &str, known: bool) -> Option<Vec<u8>> {
+    fn extended(&self, version: u32, guid: &[u8], user: &[u8], known: bool) -> Option<Vec<u8>> {
         let op = if known {
             OP_RESPONSE_EX
         } else {
@@ -246,16 +247,16 @@ impl NetlogonPolicy {
         names.out.extend_from_slice(&self.flags.to_le_bytes());
         names.out.extend_from_slice(guid);
         for n in [
-            self.forest.as_str(),
-            &self.domain,
-            &self.host,
-            &self.netbios_domain,
-            &self.netbios_computer,
+            self.forest.as_bytes(),
+            self.domain.as_bytes(),
+            self.host.as_bytes(),
+            self.netbios_domain.as_bytes(),
+            self.netbios_computer.as_bytes(),
             user,
-            &self.server_site,
-            &self.client_site,
+            self.server_site.as_bytes(),
+            self.client_site.as_bytes(),
         ] {
-            names.push(n).then_some(())?;
+            names.push_bytes(n).then_some(())?;
         }
         let mut out = names.out;
         let mut reply_version = 5;
@@ -284,12 +285,17 @@ fn trailer(out: &mut Vec<u8>, version: u32) {
 struct NameWriter {
     out: Vec<u8>,
     /// Suffixes written and where.
-    seen: Vec<(String, usize)>,
+    seen: Vec<(Vec<u8>, usize)>,
 }
 
 impl NameWriter {
     /// Appends `name`; `false` when a label is longer than 63 bytes.
     fn push(&mut self, name: &str) -> bool {
+        self.push_bytes(name.as_bytes())
+    }
+
+    /// Appends a name that need not be text.
+    fn push_bytes(&mut self, name: &[u8]) -> bool {
         let mut rest = name;
         while !rest.is_empty() {
             if let Some((_, at)) = self.seen.iter().find(|(s, _)| s == rest)
@@ -299,7 +305,7 @@ impl NameWriter {
                 self.out.extend_from_slice(&(0xc000 | at).to_be_bytes());
                 return true;
             }
-            let mut len = rest.find('.').unwrap_or(rest.len());
+            let mut len = rest.iter().position(|b| *b == b'.').unwrap_or(rest.len());
             // A final dot stays part of the last label.
             if rest.len() == len + 1 {
                 len += 1;
@@ -313,11 +319,11 @@ impl NameWriter {
             if size > 63 {
                 return false;
             }
-            self.seen.push((rest.to_owned(), self.out.len()));
+            self.seen.push((rest.to_vec(), self.out.len()));
             self.out.push(size);
-            self.out.extend_from_slice(label.as_bytes());
+            self.out.extend_from_slice(label);
             rest = rest.get(len..).unwrap_or_default();
-            rest = rest.strip_prefix('.').unwrap_or(rest);
+            rest = rest.strip_prefix(b".").unwrap_or(rest);
         }
         self.out.push(0);
         true

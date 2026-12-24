@@ -278,10 +278,21 @@ entries:
             attribute_options: AttributeOptions::Ignored,
             known_options: None,
             empty_assertion_undefined: false,
+            compare_assertion_first: false,
+            options_undefined_on_operational: false,
             unknown_present: UnknownEval::Evaluate,
             approx_algorithm: crate::eval::ApproxAlgorithm::Equality,
             ambiguous_name: None,
             ignore_dn_attributes: false,
+            unmatched_attributes: Vec::new(),
+            integer_form: Default::default(),
+            invalid_time_is_earliest: false,
+            blank_substrings_unmatched: false,
+            dn_substrings_unmatched: false,
+            numeric_descriptions_unmatched: false,
+            unattributed_rule_unmatched: false,
+            bit_rule_needs_numbers: false,
+            unrecognised_option: UnknownEval::Undefined,
         };
         let none = |_: &str| false;
         let evaluator = Evaluator::new(dir, &policy, &none, SystemTime::UNIX_EPOCH, 1_000_000);
