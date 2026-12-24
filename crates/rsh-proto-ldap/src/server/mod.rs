@@ -1637,6 +1637,9 @@ impl Conn {
             if let Err(e) = self.handle(inc).await {
                 return e;
             }
+            // Requests sent in one go are already here: without this, a worker would serve
+            // all of them before it turns to another connection.
+            tokio::task::yield_now().await;
             if !self.persist.is_empty()
                 && !self.gone()
                 && let Err(e) = self.push_persistent().await

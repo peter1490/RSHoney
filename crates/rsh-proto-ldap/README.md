@@ -170,11 +170,13 @@ handled per `sasl.on_wrapped_traffic`.
   the same answer with and without indexes for generated filters.
 - The step budget (`limits`) also pays for normalising stored and written values, and the
   values the principal wrote are resolved into one map per search.
-- A long search lets other connections run: between entries, and every 16 384 steps between
+- A connection lets others run after each request it is answered, so that requests sent in one
+  go do not hold a worker. A long search lets other connections run too: between entries, and every 16 384 steps between
   the items of a filter on one entry. Persistent searches give way between changes. What is
   judged in one go has a bound of the engine's own instead:
   - matched values: (items, plus one for every 64 bytes of the control) times the values of
-    an entry is at most 65 536; past it the search is answered as work exhausted (on the
+    an entry (a value counts once, and once more for every 256 bytes of it) is at most
+    65 536; past it the search is answered as work exhausted (on the
     root entry, the values are left out);
   - the assertion control of a write or compare: 65 536 steps, past which it does not hold;
   - a CLDAP search of the directory: 262 144 steps a datagram, or the persona's budget if
@@ -622,6 +624,7 @@ in the `illustrative-*` fixtures is invented. Behaviour that is assumed rather t
   again. A search stays within the persona's step budget and gives way meanwhile, but the
   budget is seconds of CPU in an unoptimised build, and a client can spend it with every
   message. One item (a chain rule, or an assertion on a very large attribute) is not
-  interrupted. How either reference answers past the engine's own bounds was not observed.
+  interrupted. Every open persistent search spends a budget of its own on each change. How
+  either reference answers past the engine's own bounds was not observed.
 - Two product profiles exist (OpenLDAP 2.6.10, Samba AD DC 4.22.11). Windows Active Directory
   and other products are not captured.

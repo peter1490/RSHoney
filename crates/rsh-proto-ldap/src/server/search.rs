@@ -48,9 +48,11 @@ pub(crate) enum Cand {
 /// A search gives way to other work after this many entries examined, or this many filter
 /// steps ([`YIELD_STEPS`]), whichever comes first.
 const YIELD_ENTRIES: u64 = 256;
-/// The most work of a matched values filter on one entry, its `weight` times the values:
-/// they are picked while the entry is written out, which nothing interrupts.
+/// The most work of a matched values filter on one entry, its `weight` times the values, a
+/// value counting once and once more for every [`VALUE_PAIR_OCTETS`] of it: they are picked
+/// while the entry is written out, which nothing interrupts.
 const MAX_VALUE_PAIRS: u64 = 65_536;
+const VALUE_PAIR_OCTETS: usize = 256;
 
 /// One requested attribute description.
 #[derive(Clone, Debug)]
@@ -1176,8 +1178,10 @@ impl Conn {
             if let Some(filter) = self.operation.values_filter.as_ref()
                 && !types_only
             {
-                let pairs = filter.weight.saturating_mul(values.len() as u64);
-                value_pairs = value_pairs.saturating_add(pairs);
+                let units = values.iter().fold(0u64, |n, (v, _)| {
+                    n.saturating_add(1 + (v.len() / VALUE_PAIR_OCTETS) as u64)
+                });
+                value_pairs = value_pairs.saturating_add(filter.weight.saturating_mul(units));
                 if value_pairs > MAX_VALUE_PAIRS {
                     // Too much to pick from in one go: the request is over its budget.
                     if let Some(seen) = seen {

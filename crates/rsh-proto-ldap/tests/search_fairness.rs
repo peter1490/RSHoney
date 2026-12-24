@@ -239,6 +239,85 @@ async fn matched_values_has_a_bound_on_items_times_values() {
     assert_eq!(out.code(), 11);
 }
 
+/// A long value costs its length for every item.
+#[tokio::test]
+async fn matched_values_counts_the_length_of_a_value() {
+    let mut s = setup();
+    let base = "dc=corp,dc=example";
+    let descriptor = SchemaDescriptor {
+        attributes: ["objectClass", "description"]
+            .map(AttributeTypeDef::named)
+            .to_vec(),
+        ..SchemaDescriptor::new(Syntax::CaseIgnore)
+    };
+    let schema = Schema::from_descriptor(&descriptor).expect("schema");
+    let mut b = MemDirectoryBuilder::new(schema, &[base.to_owned()]).expect("builder");
+    b.add(
+        base,
+        vec![
+            ("objectClass", vec![b"top".as_slice()]),
+            ("description", vec!["d".repeat(200_000).as_bytes()]),
+        ],
+    )
+    .expect("entry");
+    s.directory = Arc::new(b.build().expect("build"));
+    let (mut client, _server) = s.start();
+    for (items, expected) in [(3, 0), (1000, 11)] {
+        let mut value = Vec::new();
+        for i in 0..items {
+            value.extend(filter_value(&format!("(description=x{i})")));
+        }
+        let out = client
+            .search(
+                search(base, 0, "(objectClass=*)", &["description"]),
+                Some(vec![control(MATCHED_VALUES, tlv(0x30, &value))]),
+            )
+            .await;
+        assert_eq!(out.code(), expected, "{items}");
+    }
+}
+
+/// Requests sent in one go are not all served before another connection has its turn.
+#[tokio::test]
+async fn a_pipeline_of_requests_gives_way() {
+    let s = setup();
+    let (mut long, _server) = s.start();
+    let (mut quick, _other) = s.start();
+    const REQUESTS: usize = 12;
+    let assertion = filter_value(&long_filter("member", 100, "(cn=big)"));
+    let compare = ProtocolOp::CompareRequest(CompareRequest {
+        dn: Octets::from(BIG),
+        ava: Ava {
+            attribute: Octets::from("cn"),
+            value: Octets::from("big"),
+        },
+    });
+    let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = done.clone();
+    let reader = tokio::spawn(async move {
+        for _ in 0..REQUESTS {
+            let controls = vec![control(ASSERTION, assertion.clone())];
+            long.send(compare.clone(), Some(controls)).await;
+        }
+        for _ in 0..REQUESTS {
+            let m = long.recv().await.expect("an answer");
+            assert!(matches!(m.op, ProtocolOp::CompareResponse(_)));
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let out = quick
+        .search(search("", 0, "(objectClass=*)", &["1.1"]), None)
+        .await;
+    assert_eq!(out.code(), 0);
+    let served = done.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        served < REQUESTS / 2,
+        "the second connection waited for {served} requests of the first"
+    );
+    reader.await.expect("the pipeline is answered");
+}
+
 /// One entry with `n` values of `cn`.
 fn many_names(n: usize) -> MemDirectory {
     let attributes = ["objectClass", "cn"].map(AttributeTypeDef::named).to_vec();
