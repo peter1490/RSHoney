@@ -1031,7 +1031,8 @@ async fn protocol_corners() {
 }
 
 /// Bytes recorded from one protocol version are no answer to a client of another: an exchange
-/// that replays bytes says from which version on it holds.
+/// that replays bytes says from which version on it holds. What differs above that bound, rows
+/// with a bitmap of their NULLs, is rewritten at replay: `conditions_replay` holds that.
 #[test]
 fn recorded_bytes_name_their_protocol_version() {
     let text = read("exchanges.yaml");
@@ -1297,8 +1298,8 @@ async fn procedure_names() {
             Listed {
                 conversation: "forms_master",
                 missed: &[
-                    24, 64, 96, 97, 100, 101, 102, 103, 106, 107, 108, 109, 110, 111, 112, 113,
-                    120, 142,
+                    24, 96, 97, 100, 101, 102, 103, 106, 107, 108, 109, 110, 111, 112, 113, 120,
+                    142,
                 ],
                 moment: WHO,
                 other: QUALIFIED,
@@ -1306,7 +1307,7 @@ async fn procedure_names() {
             Listed {
                 conversation: "forms_northwind",
                 missed: &[
-                    24, 64, 96, 97, 102, 103, 106, 107, 108, 109, 110, 111, 112, 113, 120, 142,
+                    24, 96, 97, 102, 103, 106, 107, 108, 109, 110, 111, 112, 113, 120, 142,
                 ],
                 moment: WHO,
                 other: QUALIFIED,
@@ -1438,6 +1439,82 @@ async fn corners() {
                     "message 12: reference [ERROR 8179 \"Prepared statement not found: 100000\"] \
                      engine [ERROR 8179 \"Prepared statement not found: 0\"]",
                 ],
+            },
+        ],
+    )
+    .await;
+}
+
+/// Calls refused before anything runs, and the same names in a batch, inside a transaction
+/// and outside one; and what a reset does to prepared handles.
+#[tokio::test(start_paused = true)]
+async fn refused_calls_and_resets() {
+    check(
+        &["refused_in_transaction"],
+        &[Known {
+            name: "refused_batch_30",
+            why: "the syntax error of `EXEC ''` is not recorded, and a miss keeps the \
+                  transaction",
+            lines: &[
+                "message 3: reference [ERROR 33557097 \"syntax error near '''' at line 1 and character position 5\"] engine [ERROR 33557097 \"syntax error near '<EOF>' at line 1 and character position 0\"]",
+                "message 4: reference [ROW 00000000] engine [ROW 01000000]",
+                "message 5: reference [ROW 00000000] engine [ROW 01000000]",
+                "message 6: reference [ROW 00000000] engine [ROW 01000000]",
+            ],
+            moment: &[],
+        }],
+        &[],
+    )
+    .await;
+}
+
+/// Procedure names alone as batches, names with a meaning of their own, unclosed comments,
+/// column aliases, numbers out of range, save points in `sp_executesql` and long transaction
+/// names.
+#[tokio::test(start_paused = true)]
+async fn edges_of_names_and_values() {
+    /// Forms of a name the reference answers in ways of their own, which are not recorded:
+    /// a lower-case `n'…'`, `name@…`, the schemas `public` and `pg_toast`, a name with a
+    /// space in it.
+    const NAMES: &[usize] = &[10, 12, 13, 17, 18, 19, 20, 22, 23];
+    check_listed(
+        &["edges"],
+        &[
+            // `sp_who` lists the sessions of the moment, `sp_helpdb` the dates of its
+            // databases, `sp_helpuser` the identifiers its server handed out.
+            Listed {
+                conversation: "bare_master",
+                missed: NAMES,
+                moment: &[4, 5],
+                other: &[],
+            },
+            Listed {
+                conversation: "bare_northwind",
+                missed: NAMES,
+                moment: &[4, 7],
+                other: &[],
+            },
+            // Unclosed comments are syntax errors of their own, two of the aliases are asked
+            // in statements that are not recorded, and the engine takes a reserved word as the
+            // name of a transaction.
+            Listed {
+                conversation: "comments",
+                missed: &[2, 3, 4, 8, 10],
+                moment: &[],
+                other: &[
+                    "message 11: reference [ERROR 33557097 \"syntax error near '<EOF>' at line \
+                     1 and character position 17\"; DONEFD 2 2 0] engine [DONEFD 0 2 0]",
+                    "message 12: reference [ERROR 33557097 \"syntax error near 'from' at line \
+                     1 and character position 11\"; DONEFD 2 2 0] engine [DONEFD 0 2 0]",
+                    "message 13: reference [ROW 00000000] engine [ROW 02000000]",
+                ],
+            },
+            // The reference's words for a value `SET ROWCOUNT` cannot take are not recorded.
+            Listed {
+                conversation: "rowcount_values",
+                missed: &[2, 4],
+                moment: &[],
+                other: &[],
             },
         ],
     )

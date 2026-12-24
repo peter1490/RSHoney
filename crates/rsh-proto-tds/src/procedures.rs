@@ -20,6 +20,8 @@
 //!   known_in: { master_dbo: [ xp_qv ] }               # names of one database's schema
 //!   keywords: "select merge"                          # a batch starting so is not a call
 //!   exec_keywords: "select public"                    # no name after EXEC
+//!   rpc_keywords: "select public"                     # no name in a remote procedure call
+//!   unclaimed_schemas: [ pg_toast ]                   # schemas answered in ways of their own
 //!   refused: "sp_addlogin"                            # refused when written unqualified
 //!   refused_response: [ ... ]                         # {match1}: the name as written
 //!   missing: [ ... ]                                  # {signature}: name(types)
@@ -112,6 +114,12 @@ pub struct Procedures {
     pub keywords: String,
     /// Words that are no name after `EXEC`.
     pub exec_keywords: String,
+    /// Words that are no part of the name of a remote procedure call.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rpc_keywords: String,
+    /// Schemas of which the server says something that is not modelled: nothing is claimed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unclaimed_schemas: Vec<String>,
     /// Names refused when written without a qualifier, lower case.
     pub refused: String,
     /// What a refused name is answered with (`{match1}`: the name as written).
@@ -186,6 +194,7 @@ pub(crate) struct Compiled {
     refused: HashSet<String>,
     keywords: HashSet<String>,
     exec_keywords: HashSet<String>,
+    rpc_keywords: HashSet<String>,
 }
 
 fn words(text: &str) -> HashSet<String> {
@@ -195,6 +204,8 @@ fn words(text: &str) -> HashSet<String> {
 /// A name part without its delimiters.
 fn plain(token: &Token) -> Option<String> {
     match token.kind {
+        // `name@variable` is read as two things, not as one name.
+        Kind::Word if token.raw.contains('@') => None,
         Kind::Word => Some(token.raw.clone()),
         Kind::Delimited => {
             let close = if token.raw.starts_with('[') { ']' } else { '"' };
@@ -245,6 +256,7 @@ impl Compiled {
             refused: words(&data.refused),
             keywords: words(&data.keywords),
             exec_keywords: words(&data.exec_keywords),
+            rpc_keywords: words(&data.rpc_keywords),
             data,
         })
     }
@@ -252,6 +264,9 @@ impl Compiled {
     fn literal(&self, token: &Token, negative: bool) -> Option<&str> {
         let t = &self.data.literal_types;
         Some(match token.kind {
+            // Only an upper-case `N` marks a national string here; `n'...'` is read as
+            // something else.
+            Kind::String if token.national && token.raw.starts_with('n') => return None,
             Kind::String if token.national => &t.national_string,
             Kind::String => &t.string,
             Kind::Binary => &t.binary,
@@ -354,13 +369,15 @@ impl Compiled {
             t.is_some_and(|t| t.kind == Kind::Word && set.contains(&t.value.to_lowercase()))
         };
         let head = tokens.get(start);
-        let tail = after.checked_sub(1).and_then(|i| tokens.get(i));
         let starting = if exec {
             &self.exec_keywords
         } else {
             &self.keywords
         };
-        if word(head, starting) || word(tail, &self.exec_keywords) {
+        let rest = tokens
+            .get(start.saturating_add(1)..after)
+            .unwrap_or_default();
+        if word(head, starting) || rest.iter().any(|t| word(Some(t), &self.exec_keywords)) {
             return Verdict::Unclaimed;
         }
         let Some(arguments) = self.arguments(tokens, after) else {
@@ -418,7 +435,12 @@ impl Compiled {
             };
         }
         match name_parts(&lexed.tokens, 0) {
-            Some((parts, after)) if after == lexed.tokens.len() => {
+            Some((parts, after))
+                if after == lexed.tokens.len()
+                    && !parts
+                        .iter()
+                        .any(|p| self.rpc_keywords.contains(&p.to_lowercase())) =>
+            {
                 self.resolve(&parts, &arguments, current, true)
             }
             _ => Verdict::Unclaimed,
@@ -468,21 +490,32 @@ impl Compiled {
             };
             return say("procedure:unknown-database", response, database.clone());
         }
+        if schema
+            .as_ref()
+            .is_some_and(|s| data.unclaimed_schemas.contains(s))
+        {
+            return Verdict::Unclaimed;
+        }
         let per_database = |s: &str| data.database_schemas.iter().any(|d| d == s);
+        let prefix = |database: &str| data.databases.get(database).map_or("", String::as_str);
         if let Some(schema) = &schema
             && !per_database(schema)
             && !data.schemas.contains_key(schema)
         {
+            // Another database's schema is named with that database in front of it.
+            let of = database
+                .as_deref()
+                .filter(|d| *d != current)
+                .map_or("", prefix);
             return say(
                 "procedure:unknown-schema",
                 &data.unknown_schema,
-                schema.clone(),
+                format!("{of}{schema}"),
             );
         }
         // A system procedure is the same one from `dbo` and from every database.
         let default = data.default_schema.as_str();
         let plain_system = system && schema.as_deref().is_none_or(|s| s == default);
-        let prefix = |database: &str| data.databases.get(database).map_or("", String::as_str);
         let owned = |full: &str| {
             data.known_in
                 .get(full)

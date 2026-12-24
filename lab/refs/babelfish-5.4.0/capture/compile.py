@@ -24,6 +24,7 @@ SOURCES = [
     "views", "procedures", "set_more", "protocol", "catalog_names", "words", "txn_errors",
     "rpc_catalog", "serverproperty", "client_catalog",
 ]
+# conditions.json is not one of them: it says in which databases the answers of these hold.
 # Answers of these captures that a generic rule gives anyway are not listed one by one.
 COVERED_BY_RULES = {"words", "procedures", "txn_errors"}
 # generic.json, rpc_statement.json, folding.json, tm.json, savepoints.json, corners.json,
@@ -187,8 +188,11 @@ def b_varchar(data, at, width=1):
 DONES = {0xFD: "done", 0xFE: "done_proc", 0xFF: "done_in_proc"}
 
 
-def typed(payload, version):
-    """The answer as a list of typed tokens, read with the framing of `version`."""
+def typed(payload, version, bitmaps=False):
+    """The answer as a list of typed tokens, read with the framing of `version`. `bitmaps`:
+    rows that name their NULL columns in a bitmap (`NBCROW`) are read too. That is for
+    comparisons only: such an answer is replayed as bytes, and the engine turns the rows
+    into plain ones for a client that does not know them."""
     old = version < 0x72090002
     tokens = []
     columns = []
@@ -211,9 +215,17 @@ def typed(payload, version):
                     column["user_type"] = user_type
                 columns.append(column)
             tokens.append(("col_metadata", columns))
-        elif kind == 0xD1:
+        elif kind == 0xD1 or kind == 0xD2 and bitmaps:
+            absent = 0
+            if kind == 0xD2:
+                size = (len(columns) + 7) // 8
+                absent = int.from_bytes(payload[at:at + size], "little")
+                at += size
             row = []
-            for column in columns:
+            for number, column in enumerate(columns):
+                if absent >> number & 1:
+                    row.append(None)
+                    continue
                 value, at = parse_value(payload, at, column["sql_type"])
                 row.append(value)
             tokens.append(("row", row))
@@ -257,6 +269,15 @@ SESSION_VALUES = {
 }
 
 
+# Listings of the asking session itself: the columns that say who asks take these values.
+SESSION_COLUMNS = {
+    "SELECT * FROM SYS.DM_EXEC_SESSIONS WHERE SESSION_ID = @@SPID": {
+        "session_id": "{spid}", "host_name": "{client_host}", "program_name": "{app}",
+        "client_interface_name": "{client_library}", "login_name": "{user_lower}",
+    },
+}
+
+
 def normalize(text):
     """Close enough to the engine's normalisation to tell statements apart."""
     text = re.sub(r"--[^\n]*", " ", text)
@@ -295,8 +316,22 @@ def flow(value):
     return json.dumps(value, ensure_ascii=True)
 
 
+def load(directory, name):
+    """A capture: in `captures/` of a fixture directory, or straight in the directory the
+    capture scripts write."""
+    path = os.path.join(directory, "captures", name + ".json")
+    if not os.path.exists(path):
+        path = os.path.join(directory, name + ".json")
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
 class Exchange:
     def __init__(self, procedure, statement, database, payload, source, version, params=None):
+        # What asked for this answer: (message type, message, protocol version, database),
+        # and the requests that had to go before it on the same connection.
+        self.asked = None
+        self.setup = []
         # The parameters of a call that only that call is answered for (None: any).
         self.params = params
         self.version = version
@@ -477,15 +512,23 @@ def without_end_of_transaction(payload):
     return payload
 
 
-def collect(directory):
-    found = []
+def key_of(procedure, statement, params):
+    """What tells one recorded request from another."""
+    return (procedure, normalize(statement) if statement is not None else None,
+            None if params is None else repr(params))
+
+
+def gather(directory):
+    """{key: the answers heard, at most one for each database and framing}."""
     seen = {}
 
-    def add(procedure, statement, database, payload, source, version, params=None):
-        key = (procedure, normalize(statement) if statement is not None else None,
-               None if params is None else repr(params))
+    def add(procedure, statement, database, payload, source, version, params=None,
+            asked=None, setup=()):
+        key = key_of(procedure, statement, params)
         answers = seen.setdefault(key, [])
         new = Exchange(procedure, statement, database, payload, source, version, params)
+        new.asked = asked
+        new.setup = list(setup)
         for at, other in enumerate(answers):
             if other.database != database:
                 continue
@@ -498,9 +541,7 @@ def collect(directory):
         answers.append(new)
 
     for source in SOURCES:
-        with open(os.path.join(directory, "captures", source + ".json"), encoding="utf-8") as f:
-            capture = json.load(f)
-        for conversation in capture["conversations"]:
+        for conversation in load(directory, source)["conversations"]:
             name = conversation["name"].split("#")[0]
             if name in SKIPPED_CONVERSATIONS:
                 continue
@@ -551,7 +592,8 @@ def collect(directory):
                     if switch:
                         quiet = switch.group(1) == "ON"
                     if not handled_by_engine(normalize(text)) and (switch or not quiet):
-                        add(None, text, database, payload, label, version)
+                        add(None, text, database, payload, label, version,
+                            asked=(kind, sent, version, database))
                 elif kind == 3 and version >= 0x72090002 and not quiet:
                     try:
                         procedure, statement, handle, params = rpc_call(sent)
@@ -560,36 +602,152 @@ def collect(directory):
                         continue
                     if procedure is None:
                         continue
+                    setup = []
                     if procedure in ("sp_prepare", "sp_prepexec") and statement is not None:
-                        prepared[next_handle] = statement
+                        prepared[next_handle] = (statement, sent)
                         next_handle += 1
                     if procedure == "sp_execute" and params != []:
-                        statement = prepared.get(handle)
+                        statement, before = prepared.get(handle, (None, None))
                         if statement is None:
                             continue
+                        setup = [before]
                     if procedure == "sp_unprepare":
                         statement = None
                     wanted = only_for(procedure, statement, params)
                     if wanted is False:
                         continue
-                    add(procedure, statement, database, payload, label, version, wanted)
+                    add(procedure, statement, database, payload, label, version, wanted,
+                        asked=(kind, sent, version, database), setup=setup)
+    return seen
+
+
+def without_headers(message, version):
+    """A batch or RPC message of `version` without the headers TDS 7.2 put before it."""
+    return message[u32(message, 0):] if version >= FIRST_WIDE else message
+
+
+def request_of(answers):
+    """The request behind the answers of one key, as the group `conditions` of probe.py asks
+    it again: the statement of a batch, or the calls of an RPC, with the database it was
+    asked in. None for a batch that is not text."""
+    first = ([a for a in answers if a.version >= FIRST_WIDE] or answers)[0]
+    kind, sent, version, database = first.asked
+    request = {"label": first.source, "database": database or "master"}
+    if kind == 1:
+        try:
+            request.update(kind="batch", text=ucs2(without_headers(sent, version)))
+        except UnicodeDecodeError:
+            return None
+    else:
+        request.update(kind="rpc", body=without_headers(sent, version).hex())
+    if first.setup:
+        request["setup"] = [without_headers(m, version).hex() for m in first.setup]
+    return request
+
+
+def requests(directory):
+    """Every recorded request once."""
+    return [r for r in map(request_of, gather(directory).values()) if r is not None]
+
+
+def identity(request):
+    return (request["kind"], request["database"], request.get("text"), request.get("body"),
+            tuple(request.get("setup", ())))
+
+
+def asked_again(directory):
+    """{identity of a request: {database or TDS version: the reference's answer}} from the
+    sweep of the group `conditions`; empty without one."""
+    try:
+        found = load(directory, "conditions")
+    except FileNotFoundError:
+        return {}
+    payloads = [bytes.fromhex(p) for p in found["payloads"]]
+    said = [payloads[n] for r in found["requests"] for n in r["answers"].values()]
+    if sum(not p for p in said) * 20 > len(said):
+        # As a sweep of a server that was not seeded answers.
+        raise SystemExit("conditions.json: too many requests were not answered")
+    return {identity(r): {where: payloads[n] for where, n in r["answers"].items()}
+            for r in found["requests"]}
+
+
+# The databases of the persona: an answer goes to every database only when the reference
+# gave the same in each of these.
+DATABASES = ("master", "northwind", "tempdb", "msdb")
+
+
+def lasting(payload, statement):
+    """What of an answer of TDS 7.4 does not depend on the moment it was given: all of it but
+    dates, and the values of a session where the statement asks for those."""
+    try:
+        tokens = typed(payload, V74, bitmaps=True)
+    except (NotTyped, IndexError, struct.error, UnicodeDecodeError):
+        return payload
+    columns, out = [], []
+    for name, body in tokens:
+        if name == "col_metadata":
+            columns = body
+        elif name == "row":
+            said = SESSION_COLUMNS.get(statement, {})
+            body = ["*" if statement in SESSION_VALUES or column["name"] in said
+                    or value is not None and (column["sql_type"] == "datetime"
+                                              or "datetimn" in column["sql_type"]) else value
+                    for column, value in zip(columns, body)]
+        out.append((name, body))
+    return repr(out)
+
+
+def elsewhere(answers, heard):
+    """The answers of the databases in which a request was only asked by the sweep."""
+    own = {(a.database or "").lower() for a in answers}
+    newest = ([a for a in answers if a.version >= FIRST_WIDE] or answers)[0]
+    # The sweep has to have heard the reference say what the capture heard where it did:
+    # the same error, or the same first token.
+    again = heard.get((newest.database or "").lower())
+    if again is None or message_of(again) != message_of(newest.payload) \
+            or again[:1] != newest.payload[:1]:
+        return []
+    out = []
+    for database in DATABASES:
+        if database in own:
+            continue
+        answer = Exchange(newest.procedure, newest.statement, database, heard[database],
+                          "conditions/" + database, V74, newest.params)
+        out.append(answer)
+    return out
+
+
+def collect(directory):
+    """The recorded answers, each for every database only where the sweep shows that the
+    database makes no difference, and otherwise for the databases it was heard in."""
+    found = []
+    seen = gather(directory)
+    again = asked_again(directory)
+    not_asked = 0
     for key, answers in seen.items():
         newer = [a for a in answers if a.version >= FIRST_WIDE] or answers
         older = [a for a in answers if a.version < FIRST_WIDE] if newer != answers else []
         first = newer[0]
         same = all(a.payload == first.payload for a in newer)
         statement = key[1] or ""
-        bound = "SHIPMENTS" in statement or "DB_NAME()" in statement and statement != "SELECT DB_NAME()"
-        if statement == "SELECT DB_NAME()" or (same and not bound):
+        request = request_of(answers)
+        heard = again.get(identity(request)) if request is not None else None
+        not_asked += heard is None
+        independent = heard is not None and len(
+            {lasting(heard[database], statement) for database in DATABASES}) == 1
+        # The one value that depends on the database is filled in by the engine.
+        if statement == "SELECT DB_NAME()" or same and independent:
             kept = [first] + older[:1]
             for answer in kept:
                 answer.database = None
             found.extend(kept)
-        elif same:
-            found.extend([first] + older[:1])
-        else:
-            # What differs between databases is bound to its database.
-            found.extend(answers)
+            continue
+        found.extend(answers)
+        if heard is not None:
+            found.extend(elsewhere(answers, heard))
+    if not_asked:
+        print(f"{not_asked} recorded requests are not in conditions.json: their answers are "
+              "given only in the database they were heard in")
     return found
 
 
@@ -604,6 +762,15 @@ def substitutions(exchange):
         if at >= 0 and payload[at + 11:at + 14] == b"\x26\x04\x04":
             out.append((at + 14, "u32_le", "{handle}"))
     return out
+
+
+# A call of `host_name` answers with the caller's own host name in a RETURNVALUE, which is not
+# typed here: written from its recorded bytes (`nvarchar(max)`, then DONEPROC).
+HOST_NAME_CALL = [
+    "      - return_value: { status: 2, flags: 9, sql_type: { nvarchar_max: "
+    "{ collation: \"0904d00034\" } }, value: \"{client_host}\" }",
+    "      - done_proc: { status: 0, curcmd: 224, rowcount: 0 }",
+]
 
 
 def literal(text):
@@ -635,12 +802,13 @@ def cell(value):
     return str(value)
 
 
-def yaml_typed(tokens, values, login_name):
-    """`values` replace every row (a scalar about the session); `login_name` marks the login
-    name wherever it is part of a value."""
-    lines = []
+def yaml_typed(tokens, values, login_name, columns=None):
+    """`values` replace every row (a scalar about the session); `columns` replaces the named
+    columns of every row; `login_name` marks the login name wherever it is part of a value."""
+    lines, names = [], []
     for name, body in tokens:
         if name == "col_metadata":
+            names = [c["name"] for c in body]
             lines.append("      - col_metadata:")
             lines.append("          columns:")
             lines.extend("            - " + column_yaml(c) for c in body)
@@ -649,8 +817,10 @@ def yaml_typed(tokens, values, login_name):
                 row = values
             else:
                 row = []
-                for value in body:
-                    if isinstance(value, str):
+                for column, value in zip(names, body):
+                    if columns and column in columns:
+                        value = columns[column]
+                    elif isinstance(value, str):
                         value = literal(value)
                         if login_name:
                             value = value.replace(login_name, "{user_lower}")
@@ -716,9 +886,7 @@ MISS = "syntax error near '<EOF>' at line 1 and character position 0"
 
 def statements(directory, source):
     """(statement, answer) of every batch of a capture."""
-    with open(os.path.join(directory, "captures", source + ".json"), encoding="utf-8") as f:
-        capture = json.load(f)
-    for conversation in capture["conversations"]:
+    for conversation in load(directory, source)["conversations"]:
         request = None
         for direction, kind, payload in messages(conversation["events"]):
             if direction == "send":
@@ -749,8 +917,7 @@ def message_of(payload):
 
 
 def sweep(directory, name):
-    with open(os.path.join(directory, "captures", name + ".json"), encoding="utf-8") as f:
-        return json.load(f)
+    return load(directory, name)
 
 
 def words_swept(directory):
@@ -992,6 +1159,10 @@ def procedures_block(directory):
     lines += [f"    {schema}: [{', '.join(names)}]" for schema, names in sorted(owned.items())]
     lines += folded("keywords", keywords)
     lines += folded("exec_keywords", exec_keywords)
+    # Words that a remote procedure call does not read as the name of a missing procedure.
+    lines += folded("rpc_keywords", sorted(sweep(directory, "sweep_relations")["calls"]))
+    # The reference refuses the access, not the name: nothing is claimed.
+    lines.append("  unclaimed_schemas: [pg_toast]")
     lines += folded("refused", refused)
     for member, database, statement, old, new in [
             ("refused_response", "northwind", "sp_helprotect", "sp_helprotect", "{match1}"),
@@ -1062,6 +1233,14 @@ class Rule:
         return message
 
 
+def table_words(directory):
+    """The words for which `SELECT * FROM word` does not say that there is no such relation."""
+    words = sorted(sweep(directory, "sweep_relations")["answers"])
+    if not all(re.fullmatch(r"[a-z0-9_]+", w) for w in words):
+        raise SystemExit("sweep_relations.json: a word that is no word")
+    return "|".join(w.upper() for w in words)
+
+
 def rules(directory, unknown_property):
     words = word_classes(directory)
     catalog = "|".join(catalog_names(directory) + ["SHIPMENTS"])
@@ -1102,6 +1281,8 @@ def rules(directory, unknown_property):
         Rule("catalog-table",
              rf"^SELECT \* FROM (?:(?:SYS|INFORMATION_SCHEMA|MASTER|MSDB|TEMPDB)\..*|SYS[A-Z0-9_]*"
              rf"|PG_[A-Z0-9_]*|(?:DBO\.)?(?:{catalog}))$"),
+        # Words the reference reads as something else than the name of a missing table.
+        Rule("table-word", rf"^SELECT \* FROM (?:DBO\.)?(?:{table_words(directory)})$"),
         Rule("unknown-table",
              r"^SELECT \* FROM ((?:DBO\.)?[A-Z_][A-Z0-9_]{0,62}|#[A-Z0-9_]{1,62})$",
              'relation "{match1_lower}" does not exist'),
@@ -1176,13 +1357,16 @@ def write_exchanges(directory, exchanges):
             login_name = "babelfish_user"
         try:
             tokens = typed(exchange.payload, exchange.version)
-            lines.extend(yaml_typed(tokens, values, login_name))
+            lines.extend(yaml_typed(tokens, values, login_name, SESSION_COLUMNS.get(normalized)))
         except (NotTyped, IndexError, struct.error, UnicodeDecodeError) as why:
             if exchange.version < 0x72000000:
                 print(f"bytes of TDS 7.1 cannot be typed and are left out of replays: {exchange.source} "
                       f"{exchange.statement!r}: {why}")
             # Replayed bytes are framed for the version they were read at.
             lines.insert(len(lines) - 1, "    min_tds_version: 0x72000000")
+            if exchange.procedure == "host_name":
+                lines.extend(HOST_NAME_CALL)
+                continue
             subs = substitutions(exchange)
             if subs:
                 lines.append("      - raw:")

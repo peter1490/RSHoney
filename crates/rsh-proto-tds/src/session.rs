@@ -33,13 +33,14 @@ use crate::events::{
 use crate::handler::{RelayAnswer, RelayRequest, TdsHandler};
 use crate::persona::{
     EncMode, Failure, HeaderSpid, MarsConfig, OptionOrder, OptionWhen, PacketIdMode, PreloginValue,
-    Reaction, RelayMode, StrictMode, TdsPersona, Then, TypeReaction, Unlisted,
+    Reaction, RelayMode, StrictMode, TdsPersona, Then, TransactionManagerConfig, TypeReaction,
+    Unlisted,
 };
 use crate::reframe;
 use crate::responder::{Answer, Request, RequestContext, SessionView, statement_of};
 use crate::spec::{LoginAckData, RenderCtx, TokenSpec, render};
 use crate::sql::classify::{CallArg, Fact, Input, ProcCall, classify};
-use crate::sql::lexer::{Kind, Token, lex, normalize};
+use crate::sql::lexer::{Kind, Token, lex, normalize_lexed};
 use crate::sql::statements::{Builtin, TranName, builtin, set_statement_count};
 use crate::template::Vars;
 use crate::tls::{PacketTlsIo, PrefixedIo, SharedIo, TlsControl};
@@ -789,7 +790,7 @@ impl Session {
             },
         );
         let (text, _) = cap_chars(&batch.text, max);
-        let (normalized, _) = cap_chars(&normalize(&lexed.tokens), max);
+        let (normalized, _) = cap_chars(&normalize_lexed(&lexed), max);
         self.emit(TdsEventKind::Batch {
             text,
             truncated: true,
@@ -1524,6 +1525,7 @@ impl Session {
         self.vars.user = login.username.clone();
         self.vars.app = login.app_name.clone();
         self.vars.client_host = login.hostname.clone();
+        self.vars.client_library = login.client_interface.clone();
         self.vars.requested_database = login.database.clone();
         self.vars.requested_language = login.language.clone();
         self.vars.requested_packet_size = login.packet_size.to_string();
@@ -1976,6 +1978,31 @@ impl Session {
         Ok(answer)
     }
 
+    /// Whether a remote procedure call was refused before anything ran, so that an open
+    /// transaction stays.
+    fn refused_before_running(&self, checked: bool, info: Option<&AnswerInfo>) -> bool {
+        let Some(cfg) = &self.persona.session.error_in_transaction else {
+            return false;
+        };
+        checked && cfg.checks_keep
+            || info
+                .and_then(|i| i.rule.as_ref())
+                .is_some_and(|rule| cfg.keep_rules.contains(rule))
+    }
+
+    /// With a transaction open, some refusals are the last thing a connection is told.
+    fn close_after_refusal(&mut self, answer: &[u8]) {
+        let Some(cfg) = &self.persona.session.error_in_transaction else {
+            return;
+        };
+        if self.tran_depth > 0
+            && reframe::first_error_outside(answer, self.tds_version, &[])
+                .is_some_and(|(_, error)| cfg.close.contains(&error.number))
+        {
+            self.deaf = Some(Then::CloseOnNext);
+        }
+    }
+
     fn set_option(&mut self, name: String, value: String) {
         if let Some(slot) = self.options.iter_mut().find(|(n, _)| *n == name) {
             slot.1 = value;
@@ -2053,11 +2080,12 @@ impl Session {
             return None;
         }
         if let (Builtin::SetOptions(opts), Some(cfg)) = (&b, &self.persona.session.set_options)
-            && opts.iter().any(|(name, value)| {
-                cfg.counts.contains(name) && !value.bytes().all(|c| c.is_ascii_digit())
-            })
+            && (quoted_count(tokens, &cfg.counts)
+                || opts.iter().any(|(name, value)| {
+                    cfg.counts.contains(name) && !is_count(value, cfg.count_max)
+                }))
         {
-            // Not a number: the responder knows what the server says.
+            // Not a number it takes: the responder knows what the server says.
             return None;
         }
         if let (Builtin::SetOptions(opts), Some(cfg)) = (&b, &self.persona.session.set_options)
@@ -2110,6 +2138,16 @@ impl Session {
                 // A refused request to keep the transaction keeps nothing.
                 if !skip_tran || refusal.is_some() {
                     self.end_transaction();
+                }
+                if self
+                    .persona
+                    .session
+                    .prepared
+                    .as_ref()
+                    .is_some_and(|c| c.dropped_on_reset)
+                {
+                    self.prepared.clear();
+                    self.next_handle = 1;
                 }
                 let specs = self.persona.session.reset_ack.clone();
                 prefix = self.render(&specs)?;
@@ -2494,7 +2532,7 @@ impl Session {
                 "unterminated literal or comment",
             );
         }
-        let normalized = normalize(&lexed.tokens);
+        let normalized = normalize_lexed(&lexed);
         let facts = classify(
             self.handler.classifier(),
             &Input {
@@ -2707,7 +2745,7 @@ impl Session {
             };
             let normalized = statement
                 .as_deref()
-                .map(|s| normalize(&lex(s, self.handler.classifier().max_tokens).tokens));
+                .map(|s| normalize_lexed(&lex(s, self.handler.classifier().max_tokens)));
             let pcall = ProcCall {
                 name: proc.rsplit('.').next().unwrap_or(&proc).to_uppercase(),
                 full_name: proc.clone(),
@@ -2763,6 +2801,7 @@ impl Session {
                 tokens,
                 info,
                 missed,
+                refused: checked,
             } = self
                 .answer_call(
                     seen,
@@ -2773,7 +2812,11 @@ impl Session {
                     normalized.as_deref(),
                 )
                 .await?;
-            let tokens = self.abort_on_error(tokens, missed && info.is_none())?;
+            let tokens = if self.refused_before_running(checked, info.as_ref()) {
+                tokens
+            } else {
+                self.abort_on_error(tokens, missed && info.is_none())?
+            };
             let tokens = self.apply_options(tokens);
             // Only the answer to the last call says that the response is over.
             if let Some(from) = previous {
@@ -2951,7 +2994,12 @@ impl Session {
             };
         }
         if let Some(specs) = own {
-            return Ok(CallAnswer::own(self.render(&specs)?));
+            let tokens = self.render(&specs)?;
+            self.close_after_refusal(&tokens);
+            return Ok(CallAnswer {
+                refused: true,
+                ..CallAnswer::own(tokens)
+            });
         }
 
         let lexed = lex(
@@ -2984,6 +3032,7 @@ impl Session {
                     // A rule may answer and still say that it does not know the procedure.
                     missed: source == ResponseSource::Miss,
                     info: Some(AnswerInfo { source, rule }),
+                    refused: false,
                 },
                 Answer::Miss => {
                     let session = &self.persona.session;
@@ -2992,6 +3041,7 @@ impl Session {
                         tokens: self.render(&specs)?,
                         info: None,
                         missed: true,
+                        refused: false,
                     }
                 }
             });
@@ -3012,6 +3062,7 @@ impl Session {
                 tokens,
                 info: Some(AnswerInfo { source, rule }),
                 missed: false,
+                refused: false,
             },
             Answer::Respond {
                 tokens,
@@ -3021,8 +3072,16 @@ impl Session {
                 tokens,
                 info: Some(AnswerInfo { source, rule }),
                 missed: false,
+                refused: false,
             },
-            _ if let Some(specs) = bare => CallAnswer::own(self.render(&specs)?),
+            _ if let Some(specs) = bare => {
+                let tokens = self.render(&specs)?;
+                self.close_after_refusal(&tokens);
+                CallAnswer {
+                    refused: true,
+                    ..CallAnswer::own(tokens)
+                }
+            }
             _ if kind == StatementProc::Unprepare || lexed.tokens.is_empty() => {
                 CallAnswer::own(self.render(success)?)
             }
@@ -3038,6 +3097,7 @@ impl Session {
                             rule: Some(rule.into()),
                         }),
                         missed: false,
+                        refused: false,
                     }
                 }
             }
@@ -3050,11 +3110,13 @@ impl Session {
                 // A rule may answer and still say that it does not know the statement.
                 missed: source == ResponseSource::Miss,
                 info: Some(AnswerInfo { source, rule }),
+                refused: false,
             },
             Answer::Miss => CallAnswer {
                 tokens: self.render(&self.persona.session.miss.clone())?,
                 info: None,
                 missed: true,
+                refused: false,
             },
         };
         answer.tokens = self.limit_rows(answer.tokens);
@@ -3257,6 +3319,9 @@ impl Session {
                 return Ok((Vec::new(), TmAnswer::Short(cfg.short_request.clone())));
             };
             name = read;
+            if let Some(bytes) = self.long_name(cfg, &[name], false)? {
+                return Ok((bytes, TmAnswer::Answered("builtin:tm-name-too-long")));
+            }
             self.vars.isolation = isolation.to_string();
             if isolation > cfg.max_isolation {
                 let bytes = self.render(&cfg.invalid_isolation)?;
@@ -3327,6 +3392,10 @@ impl Session {
             };
             Some((isolation, next_name.to_vec()))
         };
+        let next_name = next.as_ref().map_or(&[][..], |(_, n)| n);
+        if let Some(bytes) = self.long_name(cfg, &[name, next_name], true)? {
+            return Ok((bytes, TmAnswer::Answered("builtin:tm-name-too-long")));
+        }
         if name.len() % 2 == 1 {
             let bytes = self.render(&cfg.odd_name)?;
             return Ok((bytes, TmAnswer::Answered(rule)));
@@ -3381,6 +3450,27 @@ impl Session {
         Ok((bytes, TmAnswer::Answered(rule)))
     }
 
+    /// The answer to a request one of whose names is over the persona's limit. `closes`:
+    /// the request is one after which the persona may stop answering.
+    fn long_name(
+        &mut self,
+        cfg: &TransactionManagerConfig,
+        names: &[&[u8]],
+        closes: bool,
+    ) -> Flow<Option<Vec<u8>>> {
+        let Some(max) = cfg.max_name_bytes else {
+            return Ok(None);
+        };
+        let Some(name) = names.iter().find(|n| n.len() > usize::from(max)) else {
+            return Ok(None);
+        };
+        self.vars.name_length = name.len().to_string();
+        if closes && cfg.long_name_closes {
+            self.deaf = Some(Then::CloseOnNext);
+        }
+        Ok(Some(self.render(&cfg.name_too_long)?))
+    }
+
     /// A save point.
     fn tm_save(&mut self, data: &[u8]) -> Flow<(Vec<u8>, TmAnswer)> {
         let s = self.persona.session.clone();
@@ -3388,6 +3478,9 @@ impl Session {
             return Ok((Vec::new(), TmAnswer::Missed));
         };
         let name = b_varbyte(data).map_or(&[][..], |(name, _)| name);
+        if let Some(bytes) = self.long_name(cfg, &[name], true)? {
+            return Ok((bytes, TmAnswer::Answered("builtin:tm-name-too-long")));
+        }
         let specs = if name.is_empty() {
             s.tm_save.as_ref().unwrap_or(&s.miss)
         } else if name.len() % 2 == 1 {
@@ -3499,12 +3592,30 @@ fn not_a_switch_value<'t>(tokens: &'t [Token], switches: &[String]) -> Option<&'
     })
 }
 
+/// Whether `value` is an unsigned number of at most `max`.
+fn is_count(value: &str, max: Option<u64>) -> bool {
+    value.bytes().all(|c| c.is_ascii_digit())
+        && max.is_none_or(|max| value.parse::<u64>().is_ok_and(|v| v <= max))
+}
+
+/// Whether a `SET` of one of `counts` gives its number in quotes.
+fn quoted_count(tokens: &[Token], counts: &[String]) -> bool {
+    tokens.windows(3).any(|w| match w {
+        [set, name, value] => {
+            set.is_word("SET") && counts.contains(&name.value) && value.kind == Kind::String
+        }
+        _ => false,
+    })
+}
+
 /// The answer to one procedure call.
 struct CallAnswer {
     tokens: Vec<u8>,
     /// Where it came from; `None` leaves what is reported for the request.
     info: Option<AnswerInfo>,
     missed: bool,
+    /// Refused by the engine's own checks: nothing was looked up or run.
+    refused: bool,
 }
 
 impl CallAnswer {
@@ -3513,6 +3624,7 @@ impl CallAnswer {
             tokens,
             info: None,
             missed: false,
+            refused: false,
         }
     }
 }

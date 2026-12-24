@@ -2,7 +2,12 @@
 //! procedure, under `SET NOCOUNT ON`, before the answer to a further call, or inside a
 //! transaction. A stream that does not decode is left as it is.
 
+use crate::codec::Cursor;
 use crate::codec::token::{MessageToken, Token, done_status, is_wide, tok, token_spans};
+use crate::codec::types::{ColumnDef, RawValue, ValueContext, encode_value, parse_value};
+
+/// TDS 7.3B, the version `NBCROW` came with.
+const FIRST_NBC_ROW: u32 = 0x730B_0003;
 
 /// Sets `bits` and clears `clear` in the status of the `DONE` token starting at `at`.
 fn patch_status(out: &mut [u8], at: usize, bits: u16, clear: u16) {
@@ -33,6 +38,61 @@ pub(crate) fn first_error_outside(
             Token::Error(m) if !keep.contains(&m.number) => Some((range.start, m)),
             _ => None,
         })
+}
+
+/// The stream as a client of `version` can read it. A client older than TDS 7.3B does not
+/// know `NBCROW`, the row that names its NULL columns in a bitmap: each becomes a `ROW` with
+/// the same values, their bytes kept as they are. For bytes recorded from a newer client; a
+/// stream that does not decode is left as it is.
+pub(crate) fn without_null_bitmaps(bytes: Vec<u8>, version: u32) -> Vec<u8> {
+    if version >= FIRST_NBC_ROW {
+        return bytes;
+    }
+    let Some(spans) = token_spans(&bytes, version) else {
+        return bytes;
+    };
+    let compressed = |t: &Token| matches!(t, Token::Row { token, .. } if *token == tok::NBCROW);
+    if !spans.iter().any(|(_, t)| compressed(t)) {
+        return bytes;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut columns: Vec<ColumnDef> = Vec::new();
+    for (range, token) in spans {
+        let original = bytes.get(range).unwrap_or_default();
+        match token {
+            Token::ColMetadata { columns: described } => {
+                columns = described.unwrap_or_default();
+                out.extend_from_slice(original);
+            }
+            Token::Row {
+                token: tok::NBCROW,
+                values,
+            } => match as_plain_row(original, &columns, &values) {
+                Some(row) => out.extend(row),
+                None => return bytes,
+            },
+            _ => out.extend_from_slice(original),
+        }
+    }
+    out
+}
+
+/// One `NBCROW` token as a `ROW`.
+fn as_plain_row(token: &[u8], columns: &[ColumnDef], values: &[RawValue]) -> Option<Vec<u8>> {
+    // The token byte and one bit for each column.
+    let body = token.get(columns.len().div_ceil(8).checked_add(1)?..)?;
+    let mut read = Cursor::new(body);
+    let mut row = vec![tok::ROW];
+    for (column, value) in columns.iter().zip(values) {
+        if value.null {
+            encode_value(&column.type_info, value, ValueContext::Row, &mut row).ok()?;
+        } else {
+            let start = read.pos();
+            parse_value(&mut read, &column.type_info, ValueContext::Row, usize::MAX).ok()?;
+            row.extend_from_slice(body.get(start..read.pos())?);
+        }
+    }
+    Some(row)
 }
 
 /// The answer to a batch as the answer of a procedure that ran it: each `DONE` becomes a
@@ -182,6 +242,7 @@ mod tests {
     use crate::codec::types::{ColumnDef, RawValue, TypeInfo, code};
 
     const V74: u32 = 0x7400_0004;
+    const V72: u32 = 0x7209_0002;
     const V71: u32 = 0x7100_0001;
 
     fn dones(bytes: &[u8], version: u32) -> Vec<(u8, u16, u64)> {
@@ -261,6 +322,76 @@ mod tests {
             assert_eq!((rows(&all), rows(&cut)), (6, 4));
             assert_eq!(limit_rows(all.clone(), version, 3), all);
         }
+    }
+
+    #[test]
+    fn null_bitmap_rows_reach_only_the_versions_that_know_them() {
+        let column = |type_info| ColumnDef {
+            user_type: 0,
+            flags: 1,
+            type_info,
+            name: "c".into(),
+            table_name: None,
+        };
+        let text = |ty, len| TypeInfo::ShortLen {
+            ty,
+            len,
+            collation: Some([9, 4, 0xD0, 0, 0x34]),
+        };
+        let columns = [
+            column(TypeInfo::ByteLen {
+                ty: code::INTN,
+                len: 4,
+            }),
+            column(text(code::NVARCHAR, 64)),
+            column(text(code::NVARCHAR, u16::MAX)),
+            column(TypeInfo::LongLen {
+                ty: code::TEXT,
+                len: 100,
+                collation: Some([9, 4, 0xD0, 0, 0x34]),
+            }),
+        ];
+        // A large value in two chunks: the conversion keeps the bytes as they are.
+        let mut chunked = 4u64.to_le_bytes().to_vec();
+        for chunk in [b"a\0", b"b\0"] {
+            chunked.extend(2u32.to_le_bytes());
+            chunked.extend_from_slice(chunk);
+        }
+        chunked.extend(0u32.to_le_bytes());
+        let mut head = TokenWriter::new(V74);
+        head.col_metadata(&columns).unwrap();
+        let mut tail = TokenWriter::new(V74);
+        tail.done(tok::DONE, done_status::COUNT, 193, 2);
+        let (head, tail) = (head.into_bytes(), tail.into_bytes());
+
+        // Columns 1 and 4 NULL in the first row, 2 and 3 in the second.
+        let mut compressed = head.clone();
+        compressed.extend([tok::NBCROW, 0b1001, 2, 0, b'x', 0]);
+        compressed.extend(&chunked);
+        compressed.extend([tok::NBCROW, 0b0110, 4, 7, 0, 0, 0, 0]);
+        compressed.extend(&tail);
+
+        let mut plain = head;
+        plain.extend([tok::ROW, 0, 2, 0, b'x', 0]);
+        plain.extend(&chunked);
+        plain.push(0);
+        plain.extend([tok::ROW, 4, 7, 0, 0, 0, 0xFF, 0xFF]);
+        plain.extend([0xFF; 8]);
+        plain.push(0);
+        plain.extend(&tail);
+
+        for version in [V72, 0x730A_0003] {
+            assert_eq!(without_null_bitmaps(compressed.clone(), version), plain);
+        }
+        for version in [0x730B_0003, V74] {
+            assert_eq!(
+                without_null_bitmaps(compressed.clone(), version),
+                compressed
+            );
+        }
+        // Bytes that are no token stream are left alone.
+        let cut = compressed[..compressed.len() - 20].to_vec();
+        assert_eq!(without_null_bitmaps(cut.clone(), V72), cut);
     }
 
     #[test]

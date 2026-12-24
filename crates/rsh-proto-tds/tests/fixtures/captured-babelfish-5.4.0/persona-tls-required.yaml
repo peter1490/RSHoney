@@ -166,6 +166,7 @@ session:
       - done: { status: 2, curcmd: 2, rowcount: 0 }
     switches: [ANSI_DEFAULTS, ANSI_NULL_DFLT_OFF, ANSI_NULL_DFLT_ON, ANSI_NULLS, ANSI_PADDING, ANSI_WARNINGS, ARITHABORT, ARITHIGNORE, BABELFISH_SHOWPLAN_ALL, CONCAT_NULL_YIELDS_NULL, CURSOR_CLOSE_ON_COMMIT, FIPS_FLAGGER, FMTONLY, FORCEPLAN, IMPLICIT_TRANSACTIONS, NOCOUNT, NOEXEC, NO_BROWSETABLE, NUMERIC_ROUNDABORT, PARSEONLY, QUOTED_IDENTIFIER, REMOTE_PROC_TRANSACTIONS, SHOWPLAN_ALL, SHOWPLAN_TEXT, SHOWPLAN_XML, XACT_ABORT]
     counts: [ROWCOUNT, TEXTSIZE]
+    count_max: 2147483647
     answers:
       OFFSETS: [ { done: { status: 0, curcmd: 253, rowcount: 0 } } ]
       STATISTICS: [ { done: { status: 0, curcmd: 253, rowcount: 0 } } ]
@@ -314,12 +315,25 @@ session:
       - done: { status: 2, curcmd: 2, rowcount: 0 }
     short_request: { close: true }
     max_savepoints: 64
+    # 32 characters. A begin with a longer name begins nothing; after any other request with
+    # one the reference closes on the next request.
+    max_name_bytes: 64
+    name_too_long:
+      - error: { number: 33557097, state: 1, class: 16, message: "Transaction name length {name_length} above limit 64", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    long_name_closes: true
   error_in_transaction:
     keep_on_miss: true
     keep: [628, 3902, 3903, 6401, 6615, 8134, 50000, 50001]
     silent: ["syntax error", "is not currently supported", "unrecognized configuration parameter"]
     notice:
       - env_change_bytes: { type: 10, new: empty, old: transaction }
+    # A procedure call refused before anything runs leaves the transaction open: by the
+    # server's own checks of the request, and by the name of a database or a schema.
+    checks_keep: true
+    keep_rules: ["procedure:unknown-database", "procedure:unknown-schema", "procedure:empty-name"]
+    # After these, inside a transaction, the next request finds the connection closed.
+    close: [8004, 8009, 16901, 16902, 16903]
   reset_skip_transaction:
     tokens:
       - error: { number: 33557097, state: 1, class: 16, message: "RESETCONSKIPTRAN is not supported", server: "{server}", procedure: "", line: 1 }
@@ -342,7 +356,7 @@ session:
           tokens:
             - return_value: { ordinal: 13, status: 1, flags: 9, sql_type: { intn: { len: 4 } }, value: "{handle}" }
       - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
-    statement_errors: [3902, 3903, 8134, 50000]
+    statement_errors: [3902, 3903, 6401, 8134, 50000]
     # The cursor procedures count only when called by their identifier.
     minimum_parameters: { sp_cursor: 4, sp_cursoropen: 2, sp_cursorprepare: 4, sp_cursorexecute: 2, sp_cursorprepexec: 3, sp_cursorunprepare: 1, sp_cursorfetch: 1, sp_cursoroption: 3, sp_cursorclose: 1, sp_executesql: 1, sp_prepare: 2, sp_prepexec: 2, sp_execute: 1, sp_unprepare: 1 }
     too_few_parameters:
@@ -379,6 +393,7 @@ session:
     - done: { status: 2, curcmd: 2, rowcount: 0 }
   prepared:
     max_statements: 64
+    dropped_on_reset: true
     unknown_handle:
       - error: { number: 8179, state: 1, class: 16, message: "Prepared statement not found: {handle}", server: "{server}", procedure: "", line: 1 }
       - done_proc: { status: 2, curcmd: 2, rowcount: 0 }

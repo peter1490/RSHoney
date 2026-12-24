@@ -13,7 +13,7 @@ for a licence to be accepted.
 | Image | `jonathanpotts/babelfishpg:BABEL_5_4_0__PG_17_7@sha256:ff2777cf3f4b43b7ede0a79504109dffe603face6f467cf82c8b218d899ea861`, a community build of the official release tarball (Dockerfile: github.com/jonathanpotts/docker-babelfishpg, MIT), Ubuntu 22.04.5, OpenSSL 3.0.2, linux/amd64 |
 | TLS variants | the same image with `ssl=on` (`sql-tls`), and also `babelfishpg_tds.tds_ssl_encrypt=on` (`sql-tls-required`) |
 | Clients | FreeTDS 1.3.17 (`tsql`, unixODBC), python-tds 1.16.0, impacket 0.12.0, nmap 7.95 (Debian trixie, `client/Dockerfile`), nmap 7.98 (`instrumentisto/nmap@sha256:96f6ed194519b62421a1a1c57809e65a7f94d2aa1c8c25676f247e5e148c0827`), go-sqlcmd 1.11.0 built from its Go module |
-| Captured | 2026-12-23T22:33Z (scripted conversations), 22:40Z (client programs); 2026-12-24 (the groups `words`, `procedures`, `views`, `catalog_names`, `generic`, `rpc_statement`, `folding`, `tm`, `txn_errors`, `set_more`, `protocol`, and nmap 7.98; 13:19Z to 13:40Z: `procedures`, `rpc_catalog`, `serverproperty`, `savepoints`, `corners`, `procedure_forms`, `procedure_held`, `sweep_names`, `sweep_words` and the client program that asks the catalog); x86_64 host |
+| Captured | 2026-12-23T22:33Z (scripted conversations), 22:40Z (client programs); 2026-12-24 (the groups `words`, `procedures`, `views`, `catalog_names`, `generic`, `rpc_statement`, `folding`, `tm`, `txn_errors`, `set_more`, `protocol`, and nmap 7.98; 13:19Z to 13:40Z: `procedures`, `rpc_catalog`, `serverproperty`, `savepoints`, `corners`, `procedure_forms`, `procedure_held`, `sweep_names`, `sweep_words` and the client program that asks the catalog; 16:58Z to 17:07Z: `refused_in_transaction`, `edges`, `sweep_relations`, on the instance `sql-tls` without TLS; 17:44Z onwards: `conditions`, on a fresh stack); x86_64 host |
 
 `captures/versions.txt` holds the versions the run itself recorded.
 
@@ -30,6 +30,15 @@ started with `lab/up.sh`, so their transaction numbers and dates are later ones;
 `compile.py` does not name in `SOURCES` (`generic`, `rpc_statement`, `savepoints`, `corners`,
 `procedure_forms`, `procedure_held` among them) are held to the reference by the replay, not
 compiled into recorded answers. `capture/names.py` lists the names the sweeps asked about.
+
+`refused_in_transaction`, `edges` and `sweep_relations` were run with `PROBE_PLAIN=sql-tls`,
+the second instance of the same image asked without TLS, after its database was seeded; their
+conversations name that instance, and the replay answers them with `persona-tls.yaml`.
+
+`conditions` asks every recorded request again, each on a connection of its own, after seeding:
+in `master`, `northwind`, `tempdb` and `msdb` by TDS 7.4 on the instance `sql`, and in the
+database it was recorded in by TDS 7.1, 7.2, 7.3A and 7.3B on the instance `sql-tls`.
+`conditions.json` holds each request and each distinct answer once.
 
 `probe.py` sends scripted conversations; `clients.py` runs the client programs through the
 recording relay `relay.py`; `nmap_modern.py` is the relay of the nmap 7.98 run. `compile.py` writes `exchanges.yaml`, `persona-tls.yaml` and
@@ -68,6 +77,9 @@ The database `northwind` and its table `dbo.shipments` are made by the group `se
 | `session.batch_transaction_names`, `rollback_consumes_savepoint` | `savepoints.json` |
 | `session.set_options.switches`, `counts`, `honour_rowcount`, `prepared.handle_not_int`, `login.embedded_nul`, the `RETURNVALUE` ordinal of `rpc_statement.success_with_handle` before TDS 7.2 | `corners.json` |
 | `limits.max_packet_len`, `packet_len_is_packet_size` | `limits.json` |
+| `session.error_in_transaction.checks_keep`, `keep_rules`, `close`, `prepared.dropped_on_reset` | `refused_in_transaction.json` |
+| `session.transaction_manager.max_name_bytes`, `name_too_long`, `long_name_closes`, `set_options.count_max`, 6401 in `rpc_statement.statement_errors` | `edges.json` |
+| `rpc_keywords` of the `procedures` block (words that are no name by RPC) | `sweep_relations.json` |
 | `timeouts.login_secs` | `timeouts.json`: closed after 60.0 s, whatever had been sent before the login |
 
 ## Values that are not observations
@@ -94,9 +106,24 @@ The database `northwind` and its table `dbo.shipments` are made by the group `se
   statement, as a batch would be.
 - Result sets are typed (`col_metadata`, `row`) where the types are ones the engine encodes
   and the client asked with TDS 7.2 or later; the rest are replayed bytes
-  (`min_tds_version: 0x72000000`), which a TDS 7.1 client gets as a miss. One captured TDS 7.1
-  answer (`EXEC sp_helpuser`, impacket) could not be typed and is left out.
-- Dates, times, sessions and catalog values are those of the capture.
+  (`min_tds_version: 0x72000000`), which a TDS 7.1 client gets as a miss. Rows of those bytes
+  that name their NULL columns in a bitmap reach a client below TDS 7.3B as plain rows, as the
+  reference sends them. One captured TDS 7.1 answer (`EXEC sp_helpuser`, impacket) could not
+  be typed and is left out.
+- An answer is given in every database only where the sweep `conditions` heard the same in
+  `master`, `northwind`, `tempdb` and `msdb` (dates and, for statements about the session,
+  values aside). Otherwise it is given in the database it was recorded in, and in the others
+  what the sweep heard there, when the sweep's answer where it was recorded agrees with the
+  recorded one. `SELECT DB_NAME()` is filled in by the engine.
+- Filled in for the asking connection: `@@SPID`, `HOST_NAME()`, `APP_NAME()` (also the call
+  `host_name` by RPC, written as a typed `RETURNVALUE` from its recorded layout), the login
+  name, and in `sys.dm_exec_sessions` of `@@SPID` the columns `session_id`, `host_name`,
+  `program_name`, `client_interface_name` and `login_name`. That the last of these columns
+  follow the login like this was seen for one client (the probe's names) only.
+- Dates, times, other sessions and catalog values are those of the capture. That holds for
+  `getdate`, `getutcdate`, `now` and `newid` called by RPC too, and for the role `a` in
+  `sys.database_principals` of `master`, which the sweep of the procedures had made
+  (`sp_addrole 'a'`) before the views were recorded.
 - Answers given under `SET NOCOUNT ON` are not recorded: the engine takes the counts out
   itself.
 
@@ -140,6 +167,7 @@ reference said.
 | `postgres-word`, `reserved-word`, `select-reserved-word`, `select-word` | the words the server reads in a way of its own; `reserved-word` and `select-word` claim nothing | `sweep_words.json` |
 | `unknown-column` | `SELECT word`: there is no such column (up to 63 characters) | `words.json`, `generic.json` |
 | `catalog-table` | claims nothing for catalog schemas, other databases' catalogs, `sys*`, `pg_*`, the catalog relations and the lab's table | `catalog_names.json`, `views.json` |
+| `table-word` | claims nothing for `SELECT * FROM word` where the word is one the server reads otherwise | `sweep_relations.json` |
 | `unknown-table` | `SELECT * FROM x` (or `dbo.x`, `#x`): there is no such relation | `generic.json` |
 
 What the generalisation assumes: that any other name of the same shape is read like the
@@ -159,6 +187,8 @@ fails if a listed one starts to match:
 | `login/packet_size_512`, `4095`, `8000`, `16384`, `32767`; `views/views_master`; `catalog_names` | the reference cuts a large `nvarchar(max)` value into chunks at packet boundaries; the engine sends one chunk |
 | `recovery/prelogin_bad_offset_then_good` | the reference answers the next pre-login with the version option alone |
 | `client_pyodbc` | the answer of a statement does not depend on parameter values |
+| `refused_in_transaction` (`refused_batch_30`) | the syntax error of `EXEC ''` is not recorded; the miss keeps the transaction the reference ends |
+| `edges` | a lower-case `n'...'`, `name@...`, the schemas `public` and `pg_toast`, a name with a space, unclosed comments, two aliased statements that are not recorded and a `SET ROWCOUNT` value that cannot be taken are the miss; the engine takes a reserved word after `BEGIN TRAN` as the name; `sp_who`, `sp_helpdb` and `sp_helpuser` name sessions, dates and identifiers of the moment |
 | `tm/tm_odd_names`, `tm_after_odd_name` | after a savepoint name of an odd length the reference closes that connection at a later request |
 | `generic/generic_northwind` | a national string literal has no rule (its column type depends on its length) |
 | `generic/unclaimed` | catalog relations, other databases' catalogs and relations of three parts are not claimed missing, though the reference says so |
@@ -171,5 +201,13 @@ fails if a listed one starts to match:
 The descriptors of transaction changes are renumbered on both sides, in the order they first
 appear, before comparing: the reference numbers transactions as PostgreSQL does. It counts
 statements and procedures run in between as well, which the engine does not.
+
+`tests/conditions_replay.rs` holds the answers to `conditions.json`, database by database and
+version by version. It leaves out of the comparison dates, GUIDs made on the spot, object
+identifiers and the estimated size of a table; compares only the columns of `SELECT @@SPID`,
+`sp_who`, `sys.dm_exec_sessions` and `sys.database_principals`; skips what the reference did not
+answer in time; and allows a miss at TDS 7.1. It also asks for every word of
+`sweep_relations.json` the server reads otherwise, where only a miss or the reference's own
+words pass.
 
 Timing is not compared.

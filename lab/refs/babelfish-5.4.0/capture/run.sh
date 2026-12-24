@@ -60,6 +60,10 @@ docker run --rm --name rshlab-babelfish-nmap --network "${project}_lab" "$NMAP_I
 docker stop -t 15 rshlab-babelfish-relay >/dev/null
 docker rm rshlab-babelfish-relay >/dev/null
 
+# Every recorded request again, in each database and by each older protocol version. It reads
+# what the two steps above recorded, so it comes after them, and takes the longest.
+client python3 -B /capture/probe.py /out conditions
+
 {
   docker image inspect jonathanpotts/babelfishpg:BABEL_5_4_0__PG_17_7@sha256:ff2777cf3f4b43b7ede0a79504109dffe603face6f467cf82c8b218d899ea861 \
     --format 'server image {{index .RepoDigests 0}} {{.Architecture}} created {{.Created}}'

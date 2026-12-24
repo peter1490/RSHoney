@@ -18,6 +18,7 @@
 //! | `{language}` | current language |
 //! | `{app}` | application name presented by the client (capped) |
 //! | `{client_host}` | host name presented by the client (capped) |
+//! | `{client_library}` | interface library named by the client (capped) |
 //! | `{client_ip}`, `{client_port}` | peer address |
 //! | `{local_ip}`, `{local_port}` | decoy address |
 //! | `{packet_size}`, `{old_packet_size}` | negotiated and initial packet size |
@@ -74,6 +75,7 @@ enum Var {
     Language,
     App,
     ClientHost,
+    ClientLibrary,
     ClientIp,
     ClientPort,
     LocalIp,
@@ -142,6 +144,7 @@ fn parse_var(name: &str) -> Option<Var> {
         "language" => Var::Language,
         "app" => Var::App,
         "client_host" => Var::ClientHost,
+        "client_library" => Var::ClientLibrary,
         "client_ip" => Var::ClientIp,
         "client_port" => Var::ClientPort,
         "local_ip" => Var::LocalIp,
@@ -313,6 +316,8 @@ pub struct Vars {
     pub app: String,
     /// `{client_host}` (attacker input).
     pub client_host: String,
+    /// `{client_library}` (attacker input).
+    pub client_library: String,
     /// `{client_ip}`.
     pub client_ip: String,
     /// `{client_port}`.
@@ -385,6 +390,7 @@ impl Vars {
             Var::Language => out.push_str(&cap(&self.language)),
             Var::App => out.push_str(&cap(&self.app)),
             Var::ClientHost => out.push_str(&cap(&self.client_host)),
+            Var::ClientLibrary => out.push_str(&cap(&self.client_library)),
             Var::ClientIp => out.push_str(&self.client_ip),
             Var::ClientPort => out.push_str(&self.client_port),
             Var::LocalIp => out.push_str(&self.local_ip),

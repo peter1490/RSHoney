@@ -17,11 +17,12 @@ import threading
 import time
 
 import names
-from compile import lone_error, typed
+from compile import lone_error, requests, typed
 from tds import *  # noqa: F401,F403
 
 USER, PASSWORD = "babelfish_user", "LabTds-2026"
-PLAIN, TLS, REQ = "sql", "sql-tls", "sql-tls-required"
+# PROBE_PLAIN names another instance of the same image, to ask it while the first is busy.
+PLAIN, TLS, REQ = os.environ.get("PROBE_PLAIN") or "sql", "sql-tls", "sql-tls-required"
 
 GROUPS = {}
 
@@ -62,9 +63,9 @@ def finish(c, wait=0.5):
 
 
 # --------------------------------------------------------------------------------------------
-@group
-def g_seed(run):
-    c = open_plain(run, "seed")
+def seed(run, host=PLAIN):
+    """The database and the table of the persona, where they are not there yet."""
+    c = open_plain(run, "seed", host)
     for text in [
         "IF DB_ID('northwind') IS NULL CREATE DATABASE northwind",
         "USE northwind",
@@ -73,6 +74,11 @@ def g_seed(run):
     ]:
         sql(c, text, timeout=60)
     finish(c)
+
+
+@group
+def g_seed(run):
+    seed(run)
 
 
 # --------------------------------------------------------------------------------------------
@@ -1636,9 +1642,240 @@ def g_sweep_words(run):
     keep(run, "sweep_words", run.meta, asked=" ".join(names.KEYWORDS), answers=answers)
 
 
+# --------------------------------------------------------------------------------------------
+# What a request that is refused before anything runs does to an open transaction and to the
+# connection; what the reset bit does to prepared handles; names and words that are read in
+# ways of their own; and the edges of names, batches and save points.
+def refused_calls():
+    """(label, RPC message): calls refused before any statement runs."""
+    bad_type = raw_param("@p", 0x1F, b"")
+    return [
+        ("unknown handle", rpc(12, [p_int("", 77)])),
+        ("unknown database", rpc("nosuch..foo", [])),
+        ("unknown schema", rpc("nosuch.foo", [])),
+        ("empty name", rpc("", [])),
+        ("missing procedure", rpc("nope", [])),
+        ("refused procedure", rpc("sp_addlogin", [])),
+        ("unknown type", rpc(10, [p_nvarchar("", "SELECT 1"), bad_type])),
+        ("execute nothing", rpc(12, [])),
+        ("executesql nothing", rpc(10, [])),
+        ("handle not int", rpc(12, [p_nvarchar("", "1")])),
+        ("statement not text", rpc(10, [p_int("", 1)])),
+        ("unknown proc id", rpc(99, [])),
+        ("proc id 14", rpc(14, [])),
+        ("proc id 16", rpc(16, [])),
+    ]
+
+
+@group
+def g_refused_in_transaction(run):
+    for transaction in (True, False):
+        for label, message in refused_calls():
+            tag = "in" if transaction else "out"
+            c = open_plain(run, f"refused_{tag}_{label.replace(' ', '_')}", database="northwind")
+            if transaction:
+                sql(c, "BEGIN TRAN")
+            c.request(RPC, message, label=label, timeout=5)
+            for _ in range(3):
+                if not c.closed:
+                    sql(c, "SELECT @@TRANCOUNT", timeout=5)
+            finish(c)
+
+    # The same names in a batch.
+    for text in ["EXEC nosuch..foo", "EXEC nosuch.foo", "EXEC ''", "EXEC nope",
+                 "EXEC sp_addlogin 'a'"]:
+        c = open_plain(run, f"refused_batch_{len(run.done)}", database="northwind")
+        sql(c, "BEGIN TRAN")
+        sql(c, text, timeout=30)
+        for _ in range(3):
+            if not c.closed:
+                sql(c, "SELECT @@TRANCOUNT", timeout=5)
+        finish(c)
+
+    c = open_plain(run, "reset_prepared", database="northwind")
+    def prepexec(text):
+        return rpc(13, [p_int("", None, status=1), p_nvarchar("", None), p_nvarchar("", text)])
+    c.request(RPC, prepexec("SELECT 1"), label="prepexec", timeout=5)
+    c.request(RPC, prepexec("SELECT 2"), label="prepexec 2", timeout=5)
+    c.request(BATCH, batch("SELECT 3"), label="reset batch", timeout=5, status_extra=RESET)
+    c.request(RPC, rpc(12, [p_int("", 1)]), label="execute 1", timeout=5)
+    c.request(RPC, rpc(12, [p_int("", 2)]), label="execute 2", timeout=5)
+    c.request(RPC, prepexec("SELECT 4"), label="prepexec after", timeout=5)
+    c.request(RPC, rpc(12, [p_int("", 1)]), label="execute 1 again", timeout=5)
+    c.request(RPC, rpc(12, [p_int("", 3)]), label="execute 3", timeout=5)
+    c.request(RPC, prepexec("SELECT 5"), label="prepexec more", timeout=5)
+    c.request(RPC, rpc(15, [p_int("", 3)]), label="unprepare 3", timeout=5)
+    c.request(RPC, rpc(11, [p_int("", None, status=1), p_nvarchar("", None),
+                            p_nvarchar("", "SELECT 6"), p_int("", 1)]), label="prepare", timeout=5,
+              status_extra=RESET)
+    c.request(RPC, prepexec("SELECT 7"), label="prepexec last", timeout=5)
+    finish(c)
+
+
+BARE_PROCEDURES = ["sp_databases", "sp_databases;", "sp_who", "sp_helpdb", "sp_tables",
+                   "sp_helpuser", "sp_server_info", "sp_datatype_info"]
+
+
+@group
+def g_edges(run):
+    for database in ("master", "northwind"):
+        c = open_plain(run, f"bare_{database}", database=database)
+        for text in BARE_PROCEDURES:
+            sql(c, text, timeout=90)
+        for text in ["EXEC foo n'x'", "EXEC foo N'x'", "EXEC foo@bar", "EXEC pg_toast.foo",
+                     "EXEC master.nosuch.foo", "EXEC tempdb.nosuch.foo", "EXEC northwind.nosuch.foo",
+                     "EXEC master.public.foo", "EXEC public.foo"]:
+            sql(c, text, timeout=60)
+        for name in ["public.foo", "pg_toast.foo", "master.nosuch.foo", "foo@bar", "a b"]:
+            c.request(RPC, rpc(name, []), label=f"rpc {name}", timeout=60)
+        finish(c)
+
+    c = open_plain(run, "comments", database="northwind")
+    for text in ["/*", "/* x", "select 1 /*", "/* a */", "--", "select 1 as N", "SELECT 1 AS Nn",
+                 "select @@version as Version", "SELECT 'a' AS Tag", "BEGIN TRAN select",
+                 "BEGIN TRAN from", "SELECT @@TRANCOUNT"]:
+        sql(c, text)
+    finish(c)
+
+    c = open_plain(run, "rowcount_values", database="northwind")
+    for text in ["SET ROWCOUNT 2147483648", "SELECT name FROM sys.databases",
+                 "SET ROWCOUNT '1'", "SELECT name FROM sys.databases",
+                 "SET ROWCOUNT 2147483647", "SELECT name FROM sys.databases",
+                 "SET ROWCOUNT 0"]:
+        sql(c, text)
+    finish(c)
+
+    c = open_plain(run, "executesql_savepoint", database="northwind")
+    sql(c, "BEGIN TRAN")
+    for text in ["ROLLBACK TRAN b", "SAVE TRAN a", "ROLLBACK TRAN a", "ROLLBACK TRAN b"]:
+        c.request(RPC, rpc(10, [p_nvarchar("", text)]), label=f"rpc {text}", timeout=5)
+    sql(c, "SELECT @@TRANCOUNT")
+    sql(c, "ROLLBACK")
+    finish(c)
+
+    # Names of transaction-manager requests: 32 characters are 64 bytes.
+    for length in (32, 33, 40, 127):
+        for kind, label in ((9, "save"), (5, "begin"), (7, "commit"), (8, "rollback"),
+                            (7, "commit_begin")):
+            c = open_plain(run, f"tm_{label}_{length}", database="northwind")
+            if kind != 5:
+                c.request(TM, tm_request(5, b"\x00\x00"), label="begin", timeout=5)
+            payload = name_of("n" * length)
+            body = {5: b"\x00" + payload, 9: payload}.get(kind, payload + b"\x00")
+            if label == "commit_begin":
+                body = b"\x00\x01\x00" + payload
+            c.request(TM, tm_request(kind, body), label=label, timeout=5)
+            for _ in range(3):
+                if not c.closed:
+                    sql(c, "SELECT @@TRANCOUNT", timeout=5)
+            finish(c)
+
+
+@group
+def g_sweep_relations(run):
+    """`SELECT * FROM word` and a call by name of every word of the lexer."""
+    sweep = Sweep(run, "relations", "northwind")
+    answers, calls = {}, {}
+    for word in names.KEYWORDS:
+        said = outcome(sweep.ask(f"SELECT * FROM {word}", timeout=5))
+        if said != f'33557097: relation "{word}" does not exist':
+            answers[word] = said
+    for number, word in enumerate(names.KEYWORDS):
+        if sweep.c.closed:
+            sweep = Sweep(run, f"relations_{number}", "northwind")
+        payload, _ = sweep.c.request(RPC, rpc(word, []), timeout=5)
+        sweep.c.events.clear()
+        said = outcome(payload)
+        if said != f"33557097: procedure {word}() does not exist":
+            calls[word] = said
+    sweep.c.close()
+    keep(run, "sweep_relations", run.meta, asked=" ".join(names.KEYWORDS), answers=answers,
+         calls=calls)
+
+
+# --------------------------------------------------------------------------------------------
+# The conditions of the recorded answers: every request that one of them is compiled from, asked
+# again in every database of the persona and by clients of every protocol version. compile.py
+# gives an answer to every database only where these say that the database makes no
+# difference, and the replay holds the engine to every one of them.
+CONDITION_DATABASES = ("master", "northwind", "tempdb", "msdb")
+CONDITION_VERSIONS = (("7.1", V71), ("7.2", V72), ("7.3A", 0x730A0003), ("7.3B", V73B))
+# The second instance of the same image, asked by protocol version while the first is asked
+# by database: two servers, so neither is seen in the other's sessions.
+SECOND = os.environ.get("PROBE_SECOND") or TLS
+
+
+def ask_alone(request, database, version, host):
+    """The answer to one request on a connection of its own (no state is carried over)."""
+    c = Conversation("condition", host)
+    try:
+        c.request(PRELOGIN, std_prelogin(encrypt=2))
+        login, _ = c.request(LOGIN7, login7(USER, PASSWORD, database=database, version=version),
+                             timeout=60)
+        # LOGINACK: a server without the database would answer every request with nothing.
+        if b"\xad" not in login or c.closed:
+            raise SystemExit(f"conditions: no login to {database!r} on {host}")
+        headers = all_headers() if version >= V72 else b""
+        for body in request.get("setup", []):
+            c.request(RPC, headers + bytes.fromhex(body), timeout=30)
+        if request["kind"] == "batch":
+            payload, _ = sql(c, request["text"], version=version, timeout=30)
+        else:
+            payload, _ = c.request(RPC, headers + bytes.fromhex(request["body"]), timeout=30)
+    finally:
+        c.close()
+    return payload
+
+
+@group
+def g_conditions(run):
+    asked = requests(run.out)
+    answers = [{} for _ in asked]
+    failed = []
+
+    def ask_all(passes, host):
+        try:
+            seed(Run(), host)
+            # One pass after the other, each in the order the requests were first recorded, so
+            # that what one request creates a later one drops again in every pass alike.
+            for tag, version in passes:
+                for request, said in zip(asked, answers):
+                    database = request["database"] if tag.startswith("7") else tag
+                    said[tag] = ask_alone(request, database, version, host)
+                print(f"conditions: {tag} done", flush=True)
+        except BaseException as why:  # noqa: B036 -- told to the thread that waits
+            failed.append(why)
+
+    second = threading.Thread(target=ask_all, args=(CONDITION_VERSIONS, SECOND))
+    second.start()
+    ask_all([(database, V74) for database in CONDITION_DATABASES], PLAIN)
+    second.join()
+    if failed:
+        raise failed[0]
+    payloads, numbers = [], {}
+    for request, said in zip(asked, answers):
+        request["answers"] = {}
+        for tag, payload in said.items():
+            if payload not in numbers:
+                numbers[payload] = len(payloads)
+                payloads.append(payload.hex())
+            request["answers"][tag] = numbers[payload]
+    with open(os.path.join(run.out, "conditions.json"), "w", encoding="utf-8") as f:
+        # One request and one answer a line.
+        f.write('{"meta": ' + json.dumps(run.meta) + ',\n"requests": [\n')
+        f.write(",\n".join(json.dumps(r, sort_keys=True) for r in asked))
+        f.write('\n],\n"payloads": [\n')
+        f.write(",\n".join(json.dumps(p) for p in payloads))
+        f.write("\n]}\n")
+
+
+# Groups that are not run unless named: `conditions` reads what the client programs left.
+NAMED_ONLY = {"conditions"}
+
+
 def main():
     out = sys.argv[1]
-    wanted = sys.argv[2:] or list(GROUPS)
+    wanted = sys.argv[2:] or [name for name in GROUPS if name not in NAMED_ONLY]
     os.makedirs(out, exist_ok=True)
     meta = {
         "reference": os.environ.get("LAB_REFERENCE", "unknown"),
@@ -1655,7 +1892,7 @@ def main():
             print(f"{name}: FAILED {type(err).__name__}: {err}", file=sys.stderr)
             save(os.path.join(out, f"{name}.json"), run.done, dict(meta, failed=str(err)))
             raise
-        if not name.startswith("sweep_"):
+        if not name.startswith("sweep_") and name not in NAMED_ONLY:
             save(os.path.join(out, f"{name}.json"), run.done, meta)
         print(f"{name}: {len(run.done)} conversations in {time.time() - started:.1f}s", flush=True)
 

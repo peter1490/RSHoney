@@ -65,6 +65,8 @@ pub struct Lexed {
     pub truncated: bool,
     /// An unterminated string, identifier or comment ran to the end.
     pub unterminated: bool,
+    /// It was a comment, of which no token is left.
+    pub open_comment: bool,
 }
 
 fn is_word_start(c: char) -> bool {
@@ -118,6 +120,7 @@ pub fn lex(sql: &str, max_tokens: usize) -> Lexed {
             }
             if !closed {
                 out.unterminated = true;
+                out.open_comment = true;
             }
             continue;
         }
@@ -276,6 +279,19 @@ fn closed(t: &Token, close: char) -> bool {
     false
 }
 
+/// The canonical text of a lexed batch. A comment that is never closed leaves its opening,
+/// so that the text never reads like one without it.
+pub fn normalize_lexed(lexed: &Lexed) -> String {
+    let mut out = normalize(&lexed.tokens);
+    if lexed.open_comment {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str("/*");
+    }
+    out
+}
+
 /// Canonical text of a batch for matching: comments dropped, whitespace collapsed, names and
 /// keywords upper-cased, simple delimited identifiers unwrapped, literals kept verbatim,
 /// trailing semicolons removed. A quote that is never closed is kept as written, so that the
@@ -324,6 +340,21 @@ pub fn normalize(tokens: &[Token]) -> String {
         prev = Some(p);
     }
     out
+}
+
+/// The names given with `AS`, as written (delimiters taken off), in order.
+pub fn aliases(tokens: &[Token]) -> Vec<&str> {
+    tokens
+        .windows(2)
+        .filter_map(|w| match w {
+            [word, name] if word.is_word("AS") && name.kind == Kind::Word => Some(&*name.raw),
+            [word, name] if word.is_word("AS") && name.kind == Kind::Delimited => {
+                let close = if name.raw.starts_with('[') { ']' } else { '"' };
+                name.raw.get(1..)?.strip_suffix(close)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Splits tokens into statements at `;`.

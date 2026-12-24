@@ -48,15 +48,22 @@ lab/refs/babelfish-5.4.0/capture/run.sh [OUT_DIR]     # default lab/out/babelfis
 Starts the stack fresh, runs `capture/probe.py` (scripted conversations: pre-login and
 encryption modes, login, session statements and catalog queries, views, system procedures,
 words as statements, procedure names in every form, catalog procedures by RPC,
-`SERVERPROPERTY`, RPC, transactions and save points, attention, malformed input, stages,
-recovery, limits, MARS, TLS, timeouts, and two sweeps that ask about every name of
-`capture/names.py`) and `capture/clients.py` (unmodified FreeTDS, python-tds, impacket, nmap
+`SERVERPROPERTY`, RPC, transactions and save points, refused calls and resets, edges of
+names and values, attention, malformed input, stages, recovery, limits, MARS, TLS, timeouts,
+and sweeps that ask about every name and word of `capture/names.py`) and `capture/clients.py` (unmodified FreeTDS, python-tds, impacket, nmap
 and go-sqlcmd through the recording relay `capture/relay.py`), runs nmap 7.98 from its own
 image against a recording relay (`capture/nmap_modern.py`), records the versions and stops
-the stack. It builds the client image (`client/Dockerfile`, pinned Debian snapshot) and, when
+the stack. Last, the group `conditions` asks every recorded request again, alone on a
+connection of its own, in each of `master`, `northwind`, `tempdb` and `msdb` and, in the
+database it was recorded in, by TDS 7.1, 7.2, 7.3A and 7.3B (the version passes ask the
+second instance, `sql-tls`, at the same time; `PROBE_SECOND` names another). It took 50
+minutes on a loaded host. It builds the client image (`client/Dockerfile`, pinned Debian snapshot) and, when
 the host has a Go toolchain, `go-sqlcmd` v1.11.0 into `lab/out/cache`; building it and
 pulling the nmap image need network access, capturing does not. A single group of `probe.py`
 can be run by naming it after the output directory, against a stack started with `lab/up.sh`.
+`PROBE_PLAIN=sql-tls` in the client's environment asks the second instance of the same image
+instead (seed it first: `probe.py <out> seed <groups>`), which leaves the first one's
+sessions alone while a long group runs against it.
 
 `capture/compile.py <fixture dir>` turns a capture into the persona's recorded answers; see
 `crates/rsh-proto-tds/tests/fixtures/captured-babelfish-5.4.0/PROVENANCE.md`.
@@ -80,3 +87,10 @@ None: `lab/corpus/` has no TDS set yet.
 - nmap 7.98 (`instrumentisto/nmap@sha256:96f6ed194519b62421a1a1c57809e65a7f94d2aa1c8c25676f247e5e148c0827`)
   runs: `ms-sql-info` reports "Microsoft SQL Server 2014 RTM", 12.00.2000.00, and
   `ms-sql-ntlm-info` prints nothing.
+- Inside a transaction, a procedure call refused before anything runs (unknown handle,
+  database or schema, empty name) leaves it open; after a call whose parameters or procedure
+  number the server does not take (8004, 8009, 16901 to 16903) the next request finds the
+  connection closed.
+- A connection reset forgets prepared handles; numbering starts at 1 again.
+- A transaction or save point name of more than 64 bytes is refused; after any
+  transaction-manager request but a begin the connection is then closed on the next request.

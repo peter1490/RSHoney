@@ -890,9 +890,13 @@ pub struct SetOptionsConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub switches: Vec<String>,
     /// Options whose value is an unsigned number (upper case): a batch that sets one to
-    /// anything else is left to the responder.
+    /// anything else, a quoted number too, is left to the responder.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub counts: Vec<String>,
+    /// The largest number one of `counts` takes; a larger one is left to the responder.
+    /// Absent: any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_max: Option<u64>,
     /// Answers that are not `set`, by the word after `SET` (upper case), for a batch of that
     /// one statement.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -943,6 +947,16 @@ pub struct TransactionManagerConfig {
     pub unknown_savepoint: Vec<TokenSpec>,
     /// A name with an odd number of bytes.
     pub odd_name: Vec<TokenSpec>,
+    /// The longest name, in bytes, of a transaction or save point. Absent: any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_name_bytes: Option<u16>,
+    /// A request holding a longer one (`{name_length}`, in bytes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub name_too_long: Vec<TokenSpec>,
+    /// After a longer name in any request but a begin nothing more is answered: the
+    /// connection is closed on the next request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub long_name_closes: bool,
     /// A begin, commit or rollback too short for what it must hold.
     pub short_request: Reaction,
     /// Save points remembered per transaction (the oldest is forgotten beyond it).
@@ -989,6 +1003,18 @@ pub struct ErrorInTransaction {
     /// Any other error ends it with these tokens before the error (`{transaction}` as in
     /// `env_change_bytes`).
     pub notice: Vec<TokenSpec>,
+    /// A remote procedure call the engine refuses by its own checks (parameter types and
+    /// count, handles, procedure numbers) is refused before anything runs and leaves the
+    /// transaction open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checks_keep: bool,
+    /// Rules whose answer to a remote procedure call leaves it open for the same reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep_rules: Vec<String>,
+    /// Error numbers after which, with a transaction open, nothing more is answered: the
+    /// connection is closed on the next request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub close: Vec<i32>,
 }
 
 /// The reset-but-keep-the-transaction request.
@@ -1047,6 +1073,10 @@ pub struct PreparedConfig {
     /// `sp_execute` with a handle that is not an integer. Empty: read as no handle at all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handle_not_int: Vec<TokenSpec>,
+    /// A connection reset forgets the statements, and handles are numbered from the start
+    /// again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dropped_on_reset: bool,
 }
 
 /// Bounds.
@@ -1251,6 +1281,7 @@ fn validate_session(s: &SessionConfig) -> Result<(), PersonaError> {
             ("rollback_savepoint", &t.rollback_savepoint),
             ("unknown_savepoint", &t.unknown_savepoint),
             ("odd_name", &t.odd_name),
+            ("name_too_long", &t.name_too_long),
         ] {
             check_specs(&format!("session.transaction_manager.{name}"), specs)?;
         }
@@ -1265,6 +1296,12 @@ fn validate_session(s: &SessionConfig) -> Result<(), PersonaError> {
             return Err(perr(
                 "session.transaction_manager.max_savepoints",
                 "outside 1..=1024",
+            ));
+        }
+        if t.max_name_bytes.is_some() && t.name_too_long.is_empty() {
+            return Err(perr(
+                "session.transaction_manager.max_name_bytes",
+                "needs name_too_long",
             ));
         }
     }

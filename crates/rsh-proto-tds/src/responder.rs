@@ -38,6 +38,8 @@
 //! block (see [`crate::procedures`]), which says what the recorded server says of the names
 //! it does not have.
 
+use std::borrow::Cow;
+
 use rsh_base::{BoxFuture, ConnInfo, Env};
 use serde::{Deserialize, Serialize};
 
@@ -46,8 +48,8 @@ use crate::events::ResponseSource;
 use crate::procedures::{Compiled as CompiledProcedures, Procedures, Stripped, Verdict};
 use crate::reframe;
 use crate::spec::{LoginAckData, RenderCtx, RenderError, TokenSpec, check, render};
-use crate::sql::lexer::{lex, normalize};
-use crate::template::Vars;
+use crate::sql::lexer::{aliases, lex, normalize_lexed};
+use crate::template::{Template, Vars};
 
 /// Session state a responder may use.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,7 +269,7 @@ impl Compiled {
     fn new(m: &TextMatch, max_tokens: usize) -> Result<Self, DescriptorError> {
         Ok(match m {
             TextMatch::Exact(s) => Compiled::Exact(s.clone()),
-            TextMatch::Normalized(s) => Compiled::Normalized(normalize(&lex(s, max_tokens).tokens)),
+            TextMatch::Normalized(s) => Compiled::Normalized(normalize_lexed(&lex(s, max_tokens))),
             TextMatch::Pattern(p) => Compiled::Pattern(
                 regex::RegexBuilder::new(p)
                     .size_limit(1 << 20)
@@ -299,6 +301,44 @@ struct Entry {
     procedure: Option<String>,
     text: Option<Compiled>,
     params: Option<Vec<ParamMatch>>,
+    /// The names a `normalized` text gives with `AS`, as recorded.
+    aliases: Vec<String>,
+}
+
+/// The response with the columns that `AS` names called as this request wrote them: a name is
+/// not case sensitive in a statement, the column shows the client's spelling.
+fn as_written<'a>(entry: &'a Entry, request: &Request<'_>) -> Cow<'a, [TokenSpec]> {
+    let recorded = Cow::Borrowed(entry.exchange.response.as_slice());
+    let text = match request {
+        Request::Batch { text, .. } => Some(*text),
+        Request::Rpc { statement, .. } => *statement,
+    };
+    let Some(text) = text.filter(|_| !entry.aliases.is_empty()) else {
+        return recorded;
+    };
+    let lexed = lex(text, 100_000);
+    let asked = aliases(&lexed.tokens);
+    if asked.len() != entry.aliases.len() || asked == entry.aliases {
+        return recorded;
+    }
+    let mut response = recorded.into_owned();
+    for spec in &mut response {
+        let TokenSpec::ColMetadata(metadata) = spec else {
+            continue;
+        };
+        for column in &mut metadata.columns {
+            let named = entry
+                .aliases
+                .iter()
+                .position(|a| column.name.is_static() && a == column.name.source());
+            if let Some(name) = named.and_then(|i| asked.get(i))
+                && name.eq_ignore_ascii_case(column.name.source())
+            {
+                column.name = Template::literal(name);
+            }
+        }
+    }
+    Cow::Owned(response)
 }
 
 fn same_parameters(call: &RpcCall, wanted: &[ParamMatch]) -> bool {
@@ -339,11 +379,24 @@ impl RecordedResponder {
                     r.params.clone(),
                 ),
             };
+            let given = match &ex.matcher {
+                ExchangeMatch::Batch(TextMatch::Normalized(t)) => Some(t),
+                ExchangeMatch::Rpc(RpcMatch {
+                    statement: Some(TextMatch::Normalized(t)),
+                    ..
+                }) => Some(t),
+                _ => None,
+            };
+            let aliases = given.map_or_else(Vec::new, |t| {
+                let tokens = lex(t, 100_000).tokens;
+                aliases(&tokens).iter().map(|a| (*a).to_owned()).collect()
+            });
             entries.push(Entry {
                 exchange: ex,
                 procedure,
                 text,
                 params,
+                aliases,
             });
         }
         let procedures = desc
@@ -447,17 +500,19 @@ impl RecordedResponder {
     /// The answer of an exchange.
     fn replay(&self, ctx: &RequestContext<'_>, entry: &Entry, request: &Request<'_>) -> Answer {
         let ex = &entry.exchange;
+        let response = as_written(entry, request);
         let rendered = match Self::capture(entry, request) {
             Some(group) => {
                 let mut vars = ctx.vars.clone();
                 vars.match1 = group;
-                ctx.render_with(&ex.response, &vars)
+                ctx.render_with(&response, &vars)
             }
-            None => ctx.render(&ex.response),
+            None => ctx.render(&response),
         };
         match rendered {
             Ok(tokens) => Answer::Respond {
-                tokens,
+                // Rows recorded from a newer client, in the form this one can read.
+                tokens: reframe::without_null_bitmaps(tokens, ctx.session.tds_version),
                 source: ex.source,
                 rule: Some(ex.name.clone()),
             },
@@ -484,7 +539,8 @@ impl RecordedResponder {
         };
         match verdict {
             Verdict::Known { call: Some(call) } => self.without_qualifiers(ctx, request, &call),
-            Verdict::Known { call: None } | Verdict::Unclaimed => Answer::Miss,
+            Verdict::Known { call: None } => self.bare_name(ctx, request),
+            Verdict::Unclaimed => Answer::Miss,
             Verdict::Say {
                 rule,
                 response,
@@ -514,6 +570,29 @@ impl RecordedResponder {
         }
     }
 
+    /// A batch that starts with the name of a procedure the server has, without `EXEC`, runs
+    /// it: the answer recorded with `EXEC` is its answer.
+    fn bare_name(&self, ctx: &RequestContext<'_>, asked: Request<'_>) -> Answer {
+        let Request::Batch { text, normalized } = asked else {
+            return Answer::Miss;
+        };
+        // `normalized` starts with the first word, upper case.
+        if matches!(normalized.split(' ').next(), Some("EXEC" | "EXECUTE")) {
+            return Answer::Miss;
+        }
+        let batch = format!("EXEC {text}");
+        let normalized = format!("EXEC {normalized}");
+        let request = Request::Batch {
+            text: &batch,
+            normalized: &normalized,
+        };
+        let database = Some(ctx.session.database.as_str());
+        match self.best(&request, database, ctx.session.tds_version) {
+            Some(entry) => self.replay(ctx, entry, &request),
+            None => Answer::Miss,
+        }
+    }
+
     /// The recorded answer of a system procedure asked with qualifiers it does not need: that
     /// of the name alone in the database named.
     fn without_qualifiers(
@@ -526,7 +605,7 @@ impl RecordedResponder {
         let database = Some(call.database.as_str());
         match asked {
             Request::Batch { .. } => {
-                let normalized = normalize(&lex(&call.batch, 100_000).tokens);
+                let normalized = normalize_lexed(&lex(&call.batch, 100_000));
                 let request = Request::Batch {
                     text: &call.batch,
                     normalized: &normalized,
