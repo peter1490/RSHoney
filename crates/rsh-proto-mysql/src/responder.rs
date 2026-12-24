@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rsh_base::{BoxFuture, ConnInfo};
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::{self, Catalog, CatalogSpec, Handled, Note};
 use crate::classify::StatementClass;
 use crate::codec::{BinParam, ColumnDef, types};
 use crate::matcher::{MatchIndex, MatchRule, StatementForms};
@@ -63,12 +64,47 @@ pub struct SessionState {
     /// Tables this session created and did not drop.
     #[serde(default)]
     pub created_tables: Vec<String>,
+    /// Databases of the reference this session dropped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_databases: Vec<String>,
+    /// What the session wrote: tables, accounts and files.
+    #[serde(default, skip_serializing_if = "Catalog::is_empty")]
+    pub catalog: Catalog,
+    /// Notes and warnings of the last statement (`SHOW WARNINGS`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<Note>,
+    /// The last statement raised warnings whose texts are not known.
+    #[serde(default)]
+    pub notes_unknown: bool,
+    /// The client asked for found rather than changed rows (`CLIENT_FOUND_ROWS`).
+    #[serde(default)]
+    pub client_found_rows: bool,
+    /// `GLOBAL` values this session set: lower-case name → (canonical name, value).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub global_variables: BTreeMap<String, (String, String)>,
+    /// `FOUND_ROWS()`.
+    #[serde(default)]
+    pub found_rows: u64,
+    /// `ROW_COUNT()`.
+    #[serde(default)]
+    pub row_count: i64,
+    /// `LAST_INSERT_ID()`.
+    #[serde(default)]
+    pub last_insert_id: u64,
 }
 
 impl SessionState {
     /// Variable value, case-insensitive.
     pub fn variable(&self, name: &str) -> Option<&str> {
         self.variables
+            .get(&name.to_ascii_lowercase())
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// The GLOBAL value of a variable, when it is not the session's: set with `SET GLOBAL`,
+    /// or the one the session started with after it changed its own.
+    pub(crate) fn global_value(&self, name: &str) -> Option<&str> {
+        self.global_variables
             .get(&name.to_ascii_lowercase())
             .map(|(_, v)| v.as_str())
     }
@@ -196,6 +232,14 @@ pub enum Effect {
     DropTable(String),
     /// Wait this long before answering (`SLEEP`), in milliseconds.
     Delay(u64),
+    /// What the session wrote, as it stands after this statement.
+    Catalog(Box<Catalog>),
+    /// Notes and warnings of this statement.
+    Notes(Vec<Note>),
+    /// The id `LAST_INSERT_ID()` returns from now on.
+    LastInsertId(u64),
+    /// The rows `FOUND_ROWS()` returns after this query.
+    FoundRows(u64),
 }
 
 /// Kind of a user variable's value, as the literal that set it shows.
@@ -384,6 +428,9 @@ pub struct Exchanges {
     /// Select lists of functions and literals, and the layouts of computed columns.
     #[serde(default)]
     pub expressions: Option<Expressions>,
+    /// Writes and administration worked out over the recorded tables, kept per session.
+    #[serde(default)]
+    pub catalog: Option<CatalogSpec>,
 }
 
 fn default_max_rows() -> usize {
@@ -777,11 +824,17 @@ const SUBSTITUTIONS: &[&str] = &[
     "conn.id",
     "conn.peer_ip",
     "conn.peer_port",
+    "conn.tls_version",
+    "conn.tls_cipher",
+    "tls",
     "session.user",
     "session.database",
     "now",
     "now_unix",
     "rows",
+    "session.found_rows",
+    "session.row_count",
+    "session.last_insert_id",
     "uptime",
     "statement",
     "error.code",
@@ -798,6 +851,101 @@ fn known_substitution(n: &str) -> bool {
 fn check_tpl(t: &Template, path: &str) -> Result<(), DescriptorError> {
     t.check(&known_substitution)
         .map_err(|e| derr(path, e.to_string()))
+}
+
+fn check_error(
+    e: &ErrorRef,
+    path: &str,
+    known: &dyn Fn(&str) -> bool,
+) -> Result<(), DescriptorError> {
+    let check = |t: &Template| t.check(known).map_err(|e| derr(path, e.to_string()));
+    match e {
+        ErrorRef::Key { vars, .. } => {
+            for t in vars.values() {
+                check(t)?;
+            }
+        }
+        ErrorRef::Inline { state, message, .. } => {
+            if state.len() != 5 {
+                return Err(derr(path, "state must be 5 characters"));
+            }
+            check(message)?;
+        }
+    }
+    Ok(())
+}
+
+/// Names the `catalog` section's errors may use besides the usual substitutions.
+const CATALOG_VARIABLES: &[&str] = &[
+    "command",
+    "clause",
+    "column",
+    "constraint",
+    "db",
+    "ip",
+    "key",
+    "line",
+    "near",
+    "operation",
+    "path",
+    "plugin",
+    "row",
+    "table",
+    "tables",
+    "type",
+    "user",
+    "host",
+    "value",
+    "variable",
+    "account",
+    "users",
+    "privilege",
+    "name",
+    "referenced",
+    "referenced_column",
+];
+
+fn check_catalog(c: &CatalogSpec) -> Result<(), DescriptorError> {
+    if let Some(key) = c.missing_error() {
+        return Err(derr("catalog.errors", format!("`{key}` is missing")));
+    }
+    let known = |n: &str| CATALOG_VARIABLES.contains(&n) || known_substitution(n);
+    for (key, e) in &c.errors {
+        check_error(e, &format!("catalog.errors.{key}"), &known)?;
+    }
+    for (i, column) in c.columns().iter().enumerate() {
+        // The column of `SHOW GRANTS` is named after the account.
+        let known = |n: &str| n == "user" || n == "host" || known_substitution(n);
+        column
+            .name
+            .check(&known)
+            .map_err(|e| derr(format!("catalog.columns[{i}]"), e.to_string()))?;
+        check_tpl(&column.schema, &format!("catalog.columns[{i}]"))?;
+        if types::by_name(&column.type_name).is_none() {
+            return Err(derr(
+                format!("catalog.columns[{i}]"),
+                format!("unknown type `{}`", column.type_name),
+            ));
+        }
+    }
+    for (name, t) in &c.column_types {
+        if types::by_name(&t.type_name).is_none() {
+            return Err(derr(
+                format!("catalog.column_types.{name}"),
+                format!("unknown type `{}`", t.type_name),
+            ));
+        }
+    }
+    let info = [("records", &c.info.records), ("matched", &c.info.matched)];
+    for (name, t) in info {
+        let known = |n: &str| {
+            ["records", "duplicates", "warnings", "matched", "changed"].contains(&n)
+                || known_substitution(n)
+        };
+        t.check(&known)
+            .map_err(|e| derr(format!("catalog.info.{name}"), e.to_string()))?;
+    }
+    Ok(())
 }
 
 fn check_column(c: &ColumnSpec, path: &str) -> Result<(), DescriptorError> {
@@ -870,19 +1018,8 @@ impl Exchanges {
                 if let Some(o) = &r.ok {
                     check_tpl(&o.info, &format!("{rp}.ok.info"))?;
                 }
-                match &r.error {
-                    Some(ErrorRef::Key { vars, .. }) => {
-                        for t in vars.values() {
-                            check_tpl(t, &format!("{rp}.error"))?;
-                        }
-                    }
-                    Some(ErrorRef::Inline { state, message, .. }) => {
-                        if state.len() != 5 {
-                            return Err(derr(format!("{rp}.error"), "state must be 5 characters"));
-                        }
-                        check_tpl(message, &format!("{rp}.error"))?;
-                    }
-                    None => {}
+                if let Some(e) = &r.error {
+                    check_error(e, &format!("{rp}.error"), &known_substitution)?;
                 }
             }
         }
@@ -952,6 +1089,9 @@ impl Exchanges {
                 }
             }
         }
+        if let Some(c) = &self.catalog {
+            check_catalog(c)?;
+        }
         let compiled = Tables::compile(&self.tables, &self.shows)
             .map_err(|(path, reason)| derr(path, reason))?;
         let escalate: BTreeSet<String> = self
@@ -987,6 +1127,27 @@ impl std::fmt::Debug for RecordedResponder {
     }
 }
 
+/// A cipher suite under the name the server's TLS library gives it, from its IANA name. TLS
+/// 1.3 suites have one name.
+fn suite_name(iana: &str) -> String {
+    let Some((exchange, cipher)) = iana
+        .strip_prefix("TLS_")
+        .and_then(|s| s.split_once("_WITH_"))
+    else {
+        return iana.to_owned();
+    };
+    let cipher = cipher.replace("AES_", "AES").replace('_', "-");
+    let cipher = cipher
+        .strip_suffix("-SHA256")
+        .filter(|c| c.starts_with("CHACHA20"))
+        .map_or(cipher.clone(), str::to_owned);
+    if exchange == "RSA" {
+        cipher
+    } else {
+        format!("{}-{cipher}", exchange.replace('_', "-"))
+    }
+}
+
 pub(crate) struct Subst<'a> {
     pub(crate) req: &'a QueryRequest<'a>,
     pub(crate) captures: &'a [String],
@@ -1000,8 +1161,18 @@ impl Subst<'_> {
             "conn.id" => Some(r.conn_id.to_string()),
             "conn.peer_ip" => Some(r.conn.peer.ip().to_string()),
             "conn.peer_port" => Some(r.conn.peer.port().to_string()),
+            "conn.tls_version" => r.conn.tls.as_ref().map(|t| t.version.clone()),
+            "conn.tls_cipher" => r.conn.tls.as_ref().map(|t| suite_name(&t.cipher_suite)),
+            // `{tls:over TLS|in clear text}`.
+            "tls" => arg.map(|a| {
+                let (secure, plain) = a.split_once('|').unwrap_or((a, ""));
+                if r.conn.tls.is_some() { secure } else { plain }.to_owned()
+            }),
             "session.user" => Some(r.session.user.clone()),
             "session.database" => Some(r.session.database.clone().unwrap_or_default()),
+            "session.found_rows" => Some(r.session.found_rows.to_string()),
+            "session.row_count" => Some(r.session.row_count.to_string()),
+            "session.last_insert_id" => Some(r.session.last_insert_id.to_string()),
             "rows" => Some(self.rows.to_string()),
             "statement" => Some(r.statement.raw.clone()),
             "error.code" => r.session.last_error.as_ref().map(|(c, _)| c.to_string()),
@@ -1187,7 +1358,13 @@ pub(crate) fn variable_layout<'a>(
         .or_else(|| raw.strip_prefix("global."))
         .or_else(|| raw.strip_prefix("local."))
         .unwrap_or(raw);
-    let Some(v) = req.session.variable(name) else {
+    let global = raw.starts_with("global.");
+    let Some(v) = req.session.variable(name).map(|v| {
+        global
+            .then(|| req.session.global_value(name))
+            .flatten()
+            .unwrap_or(v)
+    }) else {
         return Some(Err(name.to_owned()));
     };
     let lname = name.to_ascii_lowercase();
@@ -1275,7 +1452,7 @@ fn name_after(st: &Statement, words: &[&str]) -> Option<String> {
 
 /// SQL `LIKE` with `%` and `_`, case-insensitive, `\` escapes.
 fn like(pattern: &str, text: &str) -> bool {
-    tables::like_match(&pattern.to_lowercase(), &text.to_lowercase())
+    tables::like_match(pattern, text, true)
 }
 
 /// Value text of a `SET` right-hand side.
@@ -1414,11 +1591,14 @@ impl RecordedResponder {
     /// answering (a write, or a read of data that changes): a caller with a twin of the
     /// decoy hands the actor over on the next connection.
     pub fn escalates(&self, source: &str) -> bool {
-        self.escalate.contains(source) || self.compiled.escalates(source)
+        // What a write of the `catalog` section changed lasts as long as the connection.
+        source.starts_with("write:")
+            || self.escalate.contains(source)
+            || self.compiled.escalates(source)
     }
 
-    /// A recorded table, `SHOW` rule or expression list.
-    fn recorded_statement(&self, req: &QueryRequest<'_>) -> Option<StatementResult> {
+    /// The recorded tables, `SHOW` rules and expression lists.
+    fn recorded(&self) -> tables::Recorded<'_> {
         tables::Recorded {
             tables: &self.descriptor.tables,
             shows: &self.descriptor.shows,
@@ -1426,8 +1606,8 @@ impl RecordedResponder {
             variables: self.descriptor.session.select_variables.as_ref(),
             compiled: &self.compiled,
             max_rows: self.descriptor.max_rows,
+            catalog: self.descriptor.catalog.as_ref(),
         }
-        .answer(req)
     }
 
     fn results_for(
@@ -1702,6 +1882,13 @@ impl RecordedResponder {
                 _ => return None,
             }
         }
+        // A `GLOBAL` value is what a later connection would expect to find.
+        if r.effects
+            .iter()
+            .any(|e| matches!(e, Effect::SetVariable { global: true, .. }))
+        {
+            r.source = "write:set_global".to_owned();
+        }
         Some(r)
     }
 
@@ -1883,7 +2070,11 @@ impl RecordedResponder {
             }
         }
         r.columns = Some(columns);
-        for (canonical, value) in req.session.variables.values() {
+        for (key, (canonical, value)) in &req.session.variables {
+            let value = match global {
+                Some(_) => req.session.global_value(key).unwrap_or(value),
+                None => value,
+            };
             if pattern.as_deref().is_none_or(|p| like(p, canonical)) {
                 r.rows.push(vec![
                     Cell::Value(canonical.as_bytes().to_vec()),
@@ -1897,13 +2088,39 @@ impl RecordedResponder {
 
 impl QueryResponder for RecordedResponder {
     fn respond<'a>(&'a self, req: &'a QueryRequest<'a>) -> BoxFuture<'a, Answer> {
+        let answer = self.answer(req);
+        Box::pin(async move { answer })
+    }
+}
+
+impl RecordedResponder {
+    fn answer(&self, req: &QueryRequest<'_>) -> Answer {
         let st = req.statement;
+        let toks = tables::statement_tokens(&st.tokens);
+        // Writes and administration are worked out before anything recorded is looked at;
+        // a recorded answer to them would not see what the session changed.
+        let mut stale = false;
+        if let Some(spec) = &self.descriptor.catalog
+            && !req.whole_query
+        {
+            let recorded = self.recorded();
+            match catalog::answer(&catalog::Cx {
+                spec,
+                recorded: &recorded,
+                req,
+                toks,
+            }) {
+                Handled::Results(r) => return Answer::Results(r),
+                Handled::Miss => return Answer::Miss,
+                Handled::No => {}
+            }
+            stale = catalog::reads_changed(req, toks);
+        }
         let forms = StatementForms {
             raw: &st.raw,
             normalized: &st.normalized,
             normalized_literals: &st.normalized_literals,
         };
-        let mut answer = None;
         // Recorded tables and expression lists are tried after the exact rules and before the
         // patterns: a table's query is more specific than a pattern over statements.
         let mut tables_tried = req.whole_query;
@@ -1911,8 +2128,11 @@ impl QueryResponder for RecordedResponder {
             if std::mem::replace(tried, true) {
                 return None;
             }
-            self.recorded_statement(req)
-                .map(|r| Answer::Results(vec![r]))
+            match self.recorded().answer(req) {
+                Handled::Results(r) => Some(Answer::Results(r)),
+                Handled::Miss => Some(Answer::Miss),
+                Handled::No => None,
+            }
         };
         for c in self.index.candidates(&forms) {
             let Some(x) = self.descriptor.exchanges.get(c.index) else {
@@ -1924,31 +2144,34 @@ impl QueryResponder for RecordedResponder {
             if matches!(x.rule, MatchRule::Pattern(_))
                 && let Some(a) = tables(&mut tables_tried)
             {
-                answer = Some(a);
-                break;
+                return a;
+            }
+            // Rules written for what the session made stay.
+            if stale
+                && !x.miss
+                && x.when.table_created.is_none()
+                && x.when.database_created.is_none()
+            {
+                continue;
             }
             if when_holds(&x.when, req) {
-                answer = Some(if x.miss {
+                return if x.miss {
                     Answer::Miss
                 } else {
                     Answer::Results(self.results_for(x, &c.captures, req))
-                });
-                break;
+                };
             }
         }
-        let answer = answer.unwrap_or_else(|| {
-            if req.whole_query {
-                return Answer::Miss;
-            }
-            if let Some(a) = tables(&mut tables_tried) {
-                return a;
-            }
-            match self.session_statement(req) {
-                Some(r) => Answer::Results(vec![r]),
-                None => Answer::Miss,
-            }
-        });
-        Box::pin(async move { answer })
+        if req.whole_query {
+            return Answer::Miss;
+        }
+        if let Some(a) = tables(&mut tables_tried) {
+            return a;
+        }
+        match self.session_statement(req) {
+            Some(r) => Answer::Results(vec![r]),
+            None => Answer::Miss,
+        }
     }
 }
 

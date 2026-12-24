@@ -565,6 +565,15 @@ fn recorded() -> &'static rsh_proto_mysql::RecordedResponder {
 }
 
 async fn respond_to(sql: &[u8], user: &str, database: Option<&str>) -> rsh_proto_mysql::Answer {
+    respond_with(sql, user, database, &Default::default()).await
+}
+
+async fn respond_with(
+    sql: &[u8],
+    user: &str,
+    database: Option<&str>,
+    catalog: &rsh_proto_mysql::catalog::Catalog,
+) -> rsh_proto_mysql::Answer {
     use rsh_proto_mysql::{QueryPath, QueryRequest, QueryResponder, SessionState, Statement};
     let toks = sqltok::tokenize(sql, &sqltok::Dialect::MYSQL, 4096);
     let statement = Statement {
@@ -578,6 +587,7 @@ async fn respond_to(sql: &[u8], user: &str, database: Option<&str>) -> rsh_proto
         database: database.map(str::to_owned),
         principal: Some(user.to_owned()),
         autocommit: true,
+        catalog: catalog.clone(),
         ..SessionState::default()
     };
     for (name, value) in [("version", "8.4.13"), ("version_comment", "x")] {
@@ -649,6 +659,72 @@ proptest! {
         runtime.block_on(async {
             for sql in [text.as_bytes(), tight.as_bytes(), &bytes] {
                 check_answer(&respond_to(sql, user, database).await);
+            }
+        });
+    }
+}
+
+/// Writes and administration of the `catalog` section, built from fragments and applied one
+/// after another, so that later statements read what earlier ones left.
+fn write_statement() -> impl Strategy<Value = String> {
+    let template = prop::sample::select(vec![
+        "create table t1 (id int auto_increment primary key, v varchar(8) {x})",
+        "create table t2 like {x}",
+        "create database d1",
+        "drop database {x}",
+        "drop table {x}",
+        "alter table t1 {x}",
+        "rename table t1 to {x}",
+        "truncate {x}",
+        "insert into t1 (v) values ({x}), ('a')",
+        "insert ignore into t1 set id = {x}",
+        "replace into t1 select {x}",
+        "insert into customers (name) values ({x}) on duplicate key update name = {x}",
+        "update t1 set v = {x} where id = {x}",
+        "delete from customers where {x}",
+        "select * from t1 where {x} order by id limit 2",
+        "select {x} into outfile '/var/lib/mysql-files/f'",
+        "select load_file('/var/lib/mysql-files/f')",
+        "create user {x}",
+        "grant {x} on *.* to u1",
+        "revoke {x} on northwind_erp.* from u1",
+        "rename user u1 to {x}",
+        "drop user {x}",
+        "show grants for {x}",
+        "show create table {x}",
+        "show full columns from {x}",
+        "show tables from {x}",
+        "set password for {x} = 'p'",
+        "analyze table {x}",
+        "use {x}",
+    ]);
+    (template, prop::collection::vec(fragment(), 0..4))
+        .prop_map(|(t, x)| t.replace("{x}", &x.join(" ")))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn catalog_survives_any_sequence_of_writes(
+        statements in prop::collection::vec(write_statement(), 1..12),
+        erp in any::<bool>(),
+    ) {
+        let user = if erp { "erp_app" } else { "root" };
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(async {
+            let mut catalog = rsh_proto_mysql::catalog::Catalog::default();
+            for sql in &statements {
+                let answer =
+                    respond_with(sql.as_bytes(), user, Some("northwind_erp"), &catalog).await;
+                check_answer(&answer);
+                if let rsh_proto_mysql::Answer::Results(results) = answer {
+                    for effect in results.into_iter().flat_map(|r| r.effects) {
+                        if let rsh_proto_mysql::Effect::Catalog(next) = effect {
+                            catalog = *next;
+                        }
+                    }
+                }
             }
         });
     }

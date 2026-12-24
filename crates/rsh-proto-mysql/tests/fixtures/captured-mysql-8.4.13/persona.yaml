@@ -9,7 +9,7 @@ facts:
   hostname: nwt-db01
   server_uuid: "3e067676-f93c-11f1-b23f-d74331fa16f7"
   # Start of the server for {uptime} (COM_STATISTICS); a deployment sets its own.
-  boot_unix: "1797403200"
+  boot_unix: "1798104800"
 greeting:
   layout:
     - u8: 10
@@ -113,6 +113,7 @@ compression:
   level: 6
 session:
   databases: [information_schema, mysql, northwind_erp, performance_schema, sys]
+  ignore_case_databases: [information_schema]
   database_access:
     - users: [erp_app]
       databases: [information_schema, northwind_erp, performance_schema]
@@ -158,51 +159,51 @@ session:
   implicit_transaction_words: [from, into, update, table, join]
   # BEGIN derived (derive.py persona): SHOW VARIABLES, SET SESSION … = DEFAULT, SELECT @@…
   variables:
-    - { name: activate_all_roles_on_login, value: "OFF", set_error: global_variable, values: &boolean { "1": "ON", "0": "OFF", "on": "ON", "off": "OFF", "true": "ON", "false": "OFF" }, invalid_error: wrong_value }
+    - { name: activate_all_roles_on_login, value: "OFF", set_error: global_variable, global_only: true, values: &boolean { "1": "ON", "0": "OFF", "on": "ON", "off": "OFF", "true": "ON", "false": "OFF" }, invalid_error: wrong_value }
     - { name: admin_address, value: "", read_only: true }
     - { name: admin_port, value: "33062", read_only: true }
-    - { name: admin_ssl_ca, value: "", set_error: global_variable }
-    - { name: admin_ssl_capath, value: "", set_error: global_variable }
-    - { name: admin_ssl_cert, value: "", set_error: global_variable }
-    - { name: admin_ssl_cipher, value: "", set_error: global_variable }
-    - { name: admin_ssl_crl, value: "", set_error: global_variable }
-    - { name: admin_ssl_crlpath, value: "", set_error: global_variable }
-    - { name: admin_ssl_key, value: "", set_error: global_variable }
-    - { name: admin_tls_ciphersuites, value: "", set_error: global_variable }
-    - { name: admin_tls_version, value: "TLSv1.2,TLSv1.3", set_error: global_variable }
-    - { name: authentication_policy, value: "*,,", set_error: global_variable }
+    - { name: admin_ssl_ca, value: "", set_error: global_variable, global_only: true }
+    - { name: admin_ssl_capath, value: "", set_error: global_variable, global_only: true }
+    - { name: admin_ssl_cert, value: "", set_error: global_variable, global_only: true }
+    - { name: admin_ssl_cipher, value: "", set_error: global_variable, global_only: true }
+    - { name: admin_ssl_crl, value: "", set_error: global_variable, global_only: true }
+    - { name: admin_ssl_crlpath, value: "", set_error: global_variable, global_only: true }
+    - { name: admin_ssl_key, value: "", set_error: global_variable, global_only: true }
+    - { name: admin_tls_ciphersuites, value: "", set_error: global_variable, global_only: true }
+    - { name: admin_tls_version, value: "TLSv1.2,TLSv1.3", set_error: global_variable, global_only: true }
+    - { name: authentication_policy, value: "*,,", set_error: global_variable, global_only: true }
     - { name: auto_generate_certs, value: "ON", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: auto_increment_increment, value: "1" }
     - { name: auto_increment_offset, value: "1" }
     - { name: autocommit, value: "ON", track: true, values: *boolean, invalid_error: wrong_value }
-    - { name: automatic_sp_privileges, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: automatic_sp_privileges, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: back_log, value: "151", read_only: true }
     - { name: basedir, value: "/usr/", read_only: true }
     - { name: big_tables, value: "OFF", values: *boolean, invalid_error: wrong_value }
     - { name: bind_address, value: "*", read_only: true }
-    - { name: binlog_cache_size, value: "32768", set_error: global_variable }
-    - { name: binlog_checksum, value: "CRC32", set_error: global_variable }
+    - { name: binlog_cache_size, value: "32768", set_error: global_variable, global_only: true }
+    - { name: binlog_checksum, value: "CRC32", set_error: global_variable, global_only: true }
     - { name: binlog_direct_non_transactional_updates, value: "OFF", set_error: variable_admin_required, set_error_exempt: &admins [root], values: *boolean, invalid_error: wrong_value }
-    - { name: binlog_encryption, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: binlog_error_action, value: "ABORT_SERVER", set_error: global_variable }
-    - { name: binlog_expire_logs_auto_purge, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: binlog_expire_logs_seconds, value: "2592000", set_error: global_variable }
+    - { name: binlog_encryption, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: binlog_error_action, value: "ABORT_SERVER", set_error: global_variable, global_only: true }
+    - { name: binlog_expire_logs_auto_purge, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: binlog_expire_logs_seconds, value: "2592000", set_error: global_variable, global_only: true }
     - { name: binlog_format, value: "ROW", set_error: variable_admin_required, set_error_exempt: *admins }
-    - { name: binlog_group_commit_sync_delay, value: "0", set_error: global_variable }
-    - { name: binlog_group_commit_sync_no_delay_count, value: "0", set_error: global_variable }
+    - { name: binlog_group_commit_sync_delay, value: "0", set_error: global_variable, global_only: true }
+    - { name: binlog_group_commit_sync_no_delay_count, value: "0", set_error: global_variable, global_only: true }
     - { name: binlog_gtid_simple_recovery, value: "ON", read_only: true, values: *boolean, invalid_error: wrong_value }
-    - { name: binlog_max_flush_queue_time, value: "0", set_error: global_variable }
-    - { name: binlog_order_commits, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: binlog_max_flush_queue_time, value: "0", set_error: global_variable, global_only: true }
+    - { name: binlog_order_commits, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: binlog_rotate_encryption_master_key_at_startup, value: "OFF", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: binlog_row_event_max_size, value: "8192", read_only: true }
     - { name: binlog_row_image, value: "FULL", set_error: variable_admin_required, set_error_exempt: *admins }
-    - { name: binlog_row_metadata, value: "MINIMAL", set_error: global_variable }
+    - { name: binlog_row_metadata, value: "MINIMAL", set_error: global_variable, global_only: true }
     - { name: binlog_row_value_options, value: "", set_error: variable_admin_required, set_error_exempt: *admins }
     - { name: binlog_rows_query_log_events, value: "OFF", set_error: variable_admin_required, set_error_exempt: *admins, values: *boolean, invalid_error: wrong_value }
-    - { name: binlog_stmt_cache_size, value: "32768", set_error: global_variable }
+    - { name: binlog_stmt_cache_size, value: "32768", set_error: global_variable, global_only: true }
     - { name: binlog_transaction_compression, value: "OFF", set_error: variable_admin_required, set_error_exempt: *admins, values: *boolean, invalid_error: wrong_value }
     - { name: binlog_transaction_compression_level_zstd, value: "3", set_error: variable_admin_required, set_error_exempt: *admins }
-    - { name: binlog_transaction_dependency_history_size, value: "25000", set_error: global_variable }
+    - { name: binlog_transaction_dependency_history_size, value: "25000", set_error: global_variable, global_only: true }
     - { name: block_encryption_mode, value: "aes-128-ecb" }
     - { name: build_id, value: "8f7b5f24517bbc74a4df8b956f55c6d3f2285495", read_only: true }
     - { name: bulk_insert_buffer_size, value: "8388608", set_error: variable_admin_required, set_error_exempt: *admins }
@@ -218,13 +219,13 @@ session:
     - { name: character_set_server, value: "utf8mb4" }
     - { name: character_set_system, value: "utf8mb3", read_only: true }
     - { name: character_sets_dir, value: "/usr/share/mysql-8.4/charsets/", read_only: true }
-    - { name: check_proxy_users, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: check_proxy_users, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: collation_connection, value: "utf8mb4_0900_ai_ci" }
     - { name: collation_database, value: "utf8mb4_0900_ai_ci", set_warnings: 1 }
     - { name: collation_server, value: "utf8mb4_0900_ai_ci" }
     - { name: completion_type, value: "NO_CHAIN" }
-    - { name: concurrent_insert, value: "AUTO", set_error: global_variable }
-    - { name: connect_timeout, value: "10", set_error: global_variable }
+    - { name: concurrent_insert, value: "AUTO", set_error: global_variable, global_only: true }
+    - { name: connect_timeout, value: "10", set_error: global_variable, global_only: true }
     - { name: connection_memory_chunk_size, value: "8192", set_error: variable_admin_required, set_error_exempt: *admins }
     - { name: connection_memory_limit, value: "18446744073709551615", set_error: variable_admin_required, set_error_exempt: *admins }
     - { name: core_file, value: "OFF", read_only: true, values: *boolean, invalid_error: wrong_value }
@@ -232,48 +233,48 @@ session:
     - { name: cte_max_recursion_depth, value: "1000" }
     - { name: datadir, value: "/var/lib/mysql/", read_only: true }
     - { name: default_collation_for_utf8mb4, value: "utf8mb4_0900_ai_ci", set_warnings: 1 }
-    - { name: default_password_lifetime, value: "0", set_error: global_variable }
+    - { name: default_password_lifetime, value: "0", set_error: global_variable, global_only: true }
     - { name: default_storage_engine, value: "InnoDB" }
     - { name: default_table_encryption, value: "OFF", values: *boolean, invalid_error: wrong_value }
     - { name: default_tmp_storage_engine, value: "InnoDB" }
     - { name: default_week_format, value: "0" }
-    - { name: delay_key_write, value: "ON", set_error: global_variable }
-    - { name: delayed_insert_limit, value: "100", set_error: global_variable }
-    - { name: delayed_insert_timeout, value: "300", set_error: global_variable }
-    - { name: delayed_queue_size, value: "1000", set_error: global_variable }
+    - { name: delay_key_write, value: "ON", set_error: global_variable, global_only: true }
+    - { name: delayed_insert_limit, value: "100", set_error: global_variable, global_only: true }
+    - { name: delayed_insert_timeout, value: "300", set_error: global_variable, global_only: true }
+    - { name: delayed_queue_size, value: "1000", set_error: global_variable, global_only: true }
     - { name: disabled_storage_engines, value: "", read_only: true }
     - { name: disconnect_on_expired_password, value: "ON", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: div_precision_increment, value: "4" }
     - { name: end_markers_in_json, value: "OFF", values: *boolean, invalid_error: wrong_value }
-    - { name: enforce_gtid_consistency, value: "OFF", set_error: global_variable }
+    - { name: enforce_gtid_consistency, value: "OFF", set_error: global_variable, global_only: true }
     - { name: eq_range_index_dive_limit, value: "200" }
     - { name: error_count, value: "0", read_only: true }
-    - { name: event_scheduler, value: "ON", set_error: global_variable }
+    - { name: event_scheduler, value: "ON", set_error: global_variable, global_only: true }
     - { name: explain_format, value: "TRADITIONAL" }
     - { name: explain_json_format_version, value: "1" }
     - { name: explicit_defaults_for_timestamp, value: "ON", values: *boolean, invalid_error: wrong_value }
     - { name: external_user, value: "", read_only: true }
-    - { name: flush, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: flush_time, value: "0", set_error: global_variable }
+    - { name: flush, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: flush_time, value: "0", set_error: global_variable, global_only: true }
     - { name: foreign_key_checks, value: "ON", values: *boolean, invalid_error: wrong_value }
-    - { name: ft_boolean_syntax, value: "+ -><()~*:\"\"&|", set_error: global_variable }
+    - { name: ft_boolean_syntax, value: "+ -><()~*:\"\"&|", set_error: global_variable, global_only: true }
     - { name: ft_max_word_len, value: "84", read_only: true }
     - { name: ft_min_word_len, value: "4", read_only: true }
     - { name: ft_query_expansion_limit, value: "20", read_only: true }
     - { name: ft_stopword_file, value: "(built-in)", read_only: true }
-    - { name: general_log, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: general_log_file, value: "/var/lib/mysql/{fact.hostname}.log", set_error: global_variable }
+    - { name: general_log, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: general_log_file, value: "/var/lib/mysql/{fact.hostname}.log", set_error: global_variable, global_only: true, directories: &log_dirs [/tmp, /var/tmp, /var/lib/mysql, /var/lib/mysql/mysql, /var/lib/mysql/northwind_erp, /var/lib/mysql/sys, /var/lib/mysql/performance_schema, /var/lib/mysql-files, /var/lib/mysql-keyring, /var/run/mysqld, /run/mysqld, /dev/shm], invalid_error: wrong_value, type_error: wrong_type }
     - { name: generated_random_password_length, value: "20" }
-    - { name: global_connection_memory_limit, value: "18446744073709551615", set_error: global_variable }
+    - { name: global_connection_memory_limit, value: "18446744073709551615", set_error: global_variable, global_only: true }
     - { name: global_connection_memory_tracking, value: "OFF", set_error: variable_admin_required, set_error_exempt: *admins, values: *boolean, invalid_error: wrong_value }
     - { name: group_concat_max_len, value: "1024" }
     - { name: group_replication_consistency, value: "BEFORE_ON_PRIMARY_FAILOVER" }
     - { name: gtid_executed, value: "", read_only: true }
-    - { name: gtid_executed_compression_period, value: "0", set_error: global_variable }
-    - { name: gtid_mode, value: "OFF", set_error: global_variable }
+    - { name: gtid_executed_compression_period, value: "0", set_error: global_variable, global_only: true }
+    - { name: gtid_mode, value: "OFF", set_error: global_variable, global_only: true }
     - { name: gtid_next, value: "AUTOMATIC", set_error: variable_admin_required_applier, set_error_exempt: *admins, global_error: session_variable }
     - { name: gtid_owned, value: "", read_only: true }
-    - { name: gtid_purged, value: "", set_error: global_variable }
+    - { name: gtid_purged, value: "", set_error: global_variable, global_only: true }
     - { name: have_compress, value: "YES", read_only: true }
     - { name: have_dynamic_loading, value: "YES", read_only: true }
     - { name: have_geometry, value: "YES", read_only: true }
@@ -283,161 +284,161 @@ session:
     - { name: have_statement_timeout, value: "YES", read_only: true }
     - { name: have_symlink, value: "DISABLED", read_only: true }
     - { name: histogram_generation_max_mem_size, value: "20000000", set_error: variable_admin_required, set_error_exempt: *admins }
-    - { name: host_cache_size, value: "0", set_error: global_variable }
+    - { name: host_cache_size, value: "0", set_error: global_variable, global_only: true }
     - { name: hostname, value: "{fact.hostname}", read_only: true }
     - { name: identity, value: "0", default_error: no_default_value, global_error: session_variable }
     - { name: immediate_server_version, value: "999999", set_error: variable_admin_required_applier, set_error_exempt: *admins, global_error: session_variable }
     - { name: information_schema_stats_expiry, value: "86400" }
-    - { name: init_connect, value: "", set_error: global_variable }
+    - { name: init_connect, value: "", set_error: global_variable, global_only: true }
     - { name: init_file, value: "", read_only: true }
-    - { name: init_replica, value: "", set_error: global_variable }
-    - { name: init_slave, value: "", set_error: global_variable }
-    - { name: innodb_adaptive_flushing, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_adaptive_flushing_lwm, value: "10", set_error: global_variable }
-    - { name: innodb_adaptive_hash_index, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: init_replica, value: "", set_error: global_variable, global_only: true }
+    - { name: init_slave, value: "", set_error: global_variable, global_only: true }
+    - { name: innodb_adaptive_flushing, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_adaptive_flushing_lwm, value: "10", set_error: global_variable, global_only: true }
+    - { name: innodb_adaptive_hash_index, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: innodb_adaptive_hash_index_parts, value: "8", read_only: true }
-    - { name: innodb_adaptive_max_sleep_delay, value: "150000", set_error: global_variable }
-    - { name: innodb_api_bk_commit_interval, value: "5", set_error: global_variable }
+    - { name: innodb_adaptive_max_sleep_delay, value: "150000", set_error: global_variable, global_only: true }
+    - { name: innodb_api_bk_commit_interval, value: "5", set_error: global_variable, global_only: true }
     - { name: innodb_api_disable_rowlock, value: "OFF", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: innodb_api_enable_binlog, value: "OFF", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: innodb_api_enable_mdl, value: "OFF", read_only: true, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_api_trx_level, value: "0", set_error: global_variable }
-    - { name: innodb_autoextend_increment, value: "64", set_error: global_variable }
+    - { name: innodb_api_trx_level, value: "0", set_error: global_variable, global_only: true }
+    - { name: innodb_autoextend_increment, value: "64", set_error: global_variable, global_only: true }
     - { name: innodb_autoinc_lock_mode, value: "2", read_only: true }
     - { name: innodb_buffer_pool_chunk_size, value: "134217728", read_only: true }
-    - { name: innodb_buffer_pool_dump_at_shutdown, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_buffer_pool_dump_now, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_buffer_pool_dump_pct, value: "25", set_error: global_variable }
-    - { name: innodb_buffer_pool_filename, value: "ib_buffer_pool", set_error: global_variable }
-    - { name: innodb_buffer_pool_in_core_file, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_buffer_pool_dump_at_shutdown, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_buffer_pool_dump_now, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_buffer_pool_dump_pct, value: "25", set_error: global_variable, global_only: true }
+    - { name: innodb_buffer_pool_filename, value: "ib_buffer_pool", set_error: global_variable, global_only: true }
+    - { name: innodb_buffer_pool_in_core_file, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: innodb_buffer_pool_instances, value: "1", read_only: true }
-    - { name: innodb_buffer_pool_load_abort, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_buffer_pool_load_abort, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: innodb_buffer_pool_load_at_startup, value: "ON", read_only: true, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_buffer_pool_load_now, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_buffer_pool_size, value: "134217728", set_error: global_variable }
-    - { name: innodb_change_buffer_max_size, value: "25", set_error: global_variable }
-    - { name: innodb_change_buffering, value: "none", set_error: global_variable }
-    - { name: innodb_checksum_algorithm, value: "crc32", set_error: global_variable }
-    - { name: innodb_cmp_per_index_enabled, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_commit_concurrency, value: "0", set_error: global_variable }
-    - { name: innodb_compression_failure_threshold_pct, value: "5", set_error: global_variable }
-    - { name: innodb_compression_level, value: "6", set_error: global_variable }
-    - { name: innodb_compression_pad_pct_max, value: "50", set_error: global_variable }
-    - { name: innodb_concurrency_tickets, value: "5000", set_error: global_variable }
+    - { name: innodb_buffer_pool_load_now, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_buffer_pool_size, value: "134217728", set_error: global_variable, global_only: true }
+    - { name: innodb_change_buffer_max_size, value: "25", set_error: global_variable, global_only: true }
+    - { name: innodb_change_buffering, value: "none", set_error: global_variable, global_only: true }
+    - { name: innodb_checksum_algorithm, value: "crc32", set_error: global_variable, global_only: true }
+    - { name: innodb_cmp_per_index_enabled, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_commit_concurrency, value: "0", set_error: global_variable, global_only: true }
+    - { name: innodb_compression_failure_threshold_pct, value: "5", set_error: global_variable, global_only: true }
+    - { name: innodb_compression_level, value: "6", set_error: global_variable, global_only: true }
+    - { name: innodb_compression_pad_pct_max, value: "50", set_error: global_variable, global_only: true }
+    - { name: innodb_concurrency_tickets, value: "5000", set_error: global_variable, global_only: true }
     - { name: innodb_data_file_path, value: "ibdata1:12M:autoextend", read_only: true }
     - { name: innodb_data_home_dir, value: "", read_only: true }
     - { name: innodb_ddl_buffer_size, value: "1048576" }
     - { name: innodb_ddl_threads, value: "4" }
-    - { name: innodb_deadlock_detect, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_deadlock_detect, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: innodb_dedicated_server, value: "OFF", read_only: true, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_default_row_format, value: "dynamic", set_error: global_variable }
+    - { name: innodb_default_row_format, value: "dynamic", set_error: global_variable, global_only: true }
     - { name: innodb_directories, value: "", read_only: true }
-    - { name: innodb_disable_sort_file_cache, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_doublewrite, value: "ON", set_error: global_variable }
+    - { name: innodb_disable_sort_file_cache, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_doublewrite, value: "ON", set_error: global_variable, global_only: true }
     - { name: innodb_doublewrite_batch_size, value: "0", read_only: true }
     - { name: innodb_doublewrite_dir, value: "", read_only: true }
     - { name: innodb_doublewrite_files, value: "2", read_only: true }
     - { name: innodb_doublewrite_pages, value: "128", read_only: true }
-    - { name: innodb_extend_and_initialize, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_fast_shutdown, value: "1", set_error: global_variable }
-    - { name: innodb_file_per_table, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_fill_factor, value: "100", set_error: global_variable }
-    - { name: innodb_flush_log_at_timeout, value: "1", set_error: global_variable }
-    - { name: innodb_flush_log_at_trx_commit, value: "1", set_error: global_variable }
+    - { name: innodb_extend_and_initialize, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_fast_shutdown, value: "1", set_error: global_variable, global_only: true }
+    - { name: innodb_file_per_table, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_fill_factor, value: "100", set_error: global_variable, global_only: true }
+    - { name: innodb_flush_log_at_timeout, value: "1", set_error: global_variable, global_only: true }
+    - { name: innodb_flush_log_at_trx_commit, value: "1", set_error: global_variable, global_only: true }
     - { name: innodb_flush_method, value: "O_DIRECT", read_only: true }
-    - { name: innodb_flush_neighbors, value: "0", set_error: global_variable }
-    - { name: innodb_flush_sync, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_flushing_avg_loops, value: "30", set_error: global_variable }
+    - { name: innodb_flush_neighbors, value: "0", set_error: global_variable, global_only: true }
+    - { name: innodb_flush_sync, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_flushing_avg_loops, value: "30", set_error: global_variable, global_only: true }
     - { name: innodb_force_load_corrupted, value: "OFF", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: innodb_force_recovery, value: "0", read_only: true }
-    - { name: innodb_fsync_threshold, value: "0", set_error: global_variable }
-    - { name: innodb_ft_aux_table, value: "", set_error: global_variable }
+    - { name: innodb_fsync_threshold, value: "0", set_error: global_variable, global_only: true }
+    - { name: innodb_ft_aux_table, value: "", set_error: global_variable, global_only: true }
     - { name: innodb_ft_cache_size, value: "8000000", read_only: true }
-    - { name: innodb_ft_enable_diag_print, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_ft_enable_diag_print, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: innodb_ft_enable_stopword, value: "ON", values: *boolean, invalid_error: wrong_value }
     - { name: innodb_ft_max_token_size, value: "84", read_only: true }
     - { name: innodb_ft_min_token_size, value: "3", read_only: true }
-    - { name: innodb_ft_num_word_optimize, value: "2000", set_error: global_variable }
-    - { name: innodb_ft_result_cache_limit, value: "2000000000", set_error: global_variable }
-    - { name: innodb_ft_server_stopword_table, value: "", set_error: global_variable }
+    - { name: innodb_ft_num_word_optimize, value: "2000", set_error: global_variable, global_only: true }
+    - { name: innodb_ft_result_cache_limit, value: "2000000000", set_error: global_variable, global_only: true }
+    - { name: innodb_ft_server_stopword_table, value: "", set_error: global_variable, global_only: true }
     - { name: innodb_ft_sort_pll_degree, value: "2", read_only: true }
     - { name: innodb_ft_total_cache_size, value: "640000000", read_only: true }
     - { name: innodb_ft_user_stopword_table, value: "" }
-    - { name: innodb_idle_flush_pct, value: "100", set_error: global_variable }
-    - { name: innodb_io_capacity, value: "10000", set_error: global_variable }
-    - { name: innodb_io_capacity_max, value: "20000", set_error: global_variable }
+    - { name: innodb_idle_flush_pct, value: "100", set_error: global_variable, global_only: true }
+    - { name: innodb_io_capacity, value: "10000", set_error: global_variable, global_only: true }
+    - { name: innodb_io_capacity_max, value: "20000", set_error: global_variable, global_only: true }
     - { name: innodb_lock_wait_timeout, value: "50" }
-    - { name: innodb_log_buffer_size, value: "67108864", set_error: global_variable }
-    - { name: innodb_log_checksums, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_log_compressed_pages, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_log_buffer_size, value: "67108864", set_error: global_variable, global_only: true }
+    - { name: innodb_log_checksums, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_log_compressed_pages, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: innodb_log_file_size, value: "50331648", read_only: true }
     - { name: innodb_log_files_in_group, value: "2", read_only: true }
     - { name: innodb_log_group_home_dir, value: "./", read_only: true }
-    - { name: innodb_log_spin_cpu_abs_lwm, value: "80", set_error: global_variable }
-    - { name: innodb_log_spin_cpu_pct_hwm, value: "50", set_error: global_variable }
-    - { name: innodb_log_wait_for_flush_spin_hwm, value: "400", set_error: global_variable }
-    - { name: innodb_log_write_ahead_size, value: "8192", set_error: global_variable }
-    - { name: innodb_log_writer_threads, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_lru_scan_depth, value: "1024", set_error: global_variable }
-    - { name: innodb_max_dirty_pages_pct, value: "90.000000", set_error: global_variable }
-    - { name: innodb_max_dirty_pages_pct_lwm, value: "10.000000", set_error: global_variable }
-    - { name: innodb_max_purge_lag, value: "0", set_error: global_variable }
-    - { name: innodb_max_purge_lag_delay, value: "0", set_error: global_variable }
-    - { name: innodb_max_undo_log_size, value: "1073741824", set_error: global_variable }
-    - { name: innodb_monitor_disable, value: "", set_error: global_variable }
-    - { name: innodb_monitor_enable, value: "", set_error: global_variable }
-    - { name: innodb_monitor_reset, value: "", set_error: global_variable }
-    - { name: innodb_monitor_reset_all, value: "", set_error: global_variable }
-    - { name: innodb_old_blocks_pct, value: "37", set_error: global_variable }
-    - { name: innodb_old_blocks_time, value: "1000", set_error: global_variable }
-    - { name: innodb_online_alter_log_max_size, value: "134217728", set_error: global_variable }
+    - { name: innodb_log_spin_cpu_abs_lwm, value: "80", set_error: global_variable, global_only: true }
+    - { name: innodb_log_spin_cpu_pct_hwm, value: "50", set_error: global_variable, global_only: true }
+    - { name: innodb_log_wait_for_flush_spin_hwm, value: "400", set_error: global_variable, global_only: true }
+    - { name: innodb_log_write_ahead_size, value: "8192", set_error: global_variable, global_only: true }
+    - { name: innodb_log_writer_threads, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_lru_scan_depth, value: "1024", set_error: global_variable, global_only: true }
+    - { name: innodb_max_dirty_pages_pct, value: "90.000000", set_error: global_variable, global_only: true }
+    - { name: innodb_max_dirty_pages_pct_lwm, value: "10.000000", set_error: global_variable, global_only: true }
+    - { name: innodb_max_purge_lag, value: "0", set_error: global_variable, global_only: true }
+    - { name: innodb_max_purge_lag_delay, value: "0", set_error: global_variable, global_only: true }
+    - { name: innodb_max_undo_log_size, value: "1073741824", set_error: global_variable, global_only: true }
+    - { name: innodb_monitor_disable, value: "", set_error: global_variable, global_only: true }
+    - { name: innodb_monitor_enable, value: "", set_error: global_variable, global_only: true }
+    - { name: innodb_monitor_reset, value: "", set_error: global_variable, global_only: true }
+    - { name: innodb_monitor_reset_all, value: "", set_error: global_variable, global_only: true }
+    - { name: innodb_old_blocks_pct, value: "37", set_error: global_variable, global_only: true }
+    - { name: innodb_old_blocks_time, value: "1000", set_error: global_variable, global_only: true }
+    - { name: innodb_online_alter_log_max_size, value: "134217728", set_error: global_variable, global_only: true }
     - { name: innodb_open_files, value: "4000", read_only: true }
-    - { name: innodb_optimize_fulltext_only, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_optimize_fulltext_only, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: innodb_page_cleaners, value: "1", read_only: true }
     - { name: innodb_page_size, value: "16384", read_only: true }
     - { name: innodb_parallel_read_threads, value: "4" }
-    - { name: innodb_print_all_deadlocks, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_print_ddl_logs, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_purge_batch_size, value: "300", set_error: global_variable }
-    - { name: innodb_purge_rseg_truncate_frequency, value: "128", set_error: global_variable }
+    - { name: innodb_print_all_deadlocks, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_print_ddl_logs, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_purge_batch_size, value: "300", set_error: global_variable, global_only: true }
+    - { name: innodb_purge_rseg_truncate_frequency, value: "128", set_error: global_variable, global_only: true }
     - { name: innodb_purge_threads, value: "1", read_only: true }
-    - { name: innodb_random_read_ahead, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_read_ahead_threshold, value: "56", set_error: global_variable }
+    - { name: innodb_random_read_ahead, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_read_ahead_threshold, value: "56", set_error: global_variable, global_only: true }
     - { name: innodb_read_io_threads, value: "7", read_only: true }
     - { name: innodb_read_only, value: "OFF", read_only: true, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_redo_log_archive_dirs, value: "", set_error: global_variable }
-    - { name: innodb_redo_log_capacity, value: "104857600", set_error: global_variable }
-    - { name: innodb_redo_log_encrypt, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_replication_delay, value: "0", set_error: global_variable }
+    - { name: innodb_redo_log_archive_dirs, value: "", set_error: global_variable, global_only: true }
+    - { name: innodb_redo_log_capacity, value: "104857600", set_error: global_variable, global_only: true }
+    - { name: innodb_redo_log_encrypt, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_replication_delay, value: "0", set_error: global_variable, global_only: true }
     - { name: innodb_rollback_on_timeout, value: "OFF", read_only: true, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_rollback_segments, value: "128", set_error: global_variable }
-    - { name: innodb_segment_reserve_factor, value: "12.500000", set_error: global_variable }
+    - { name: innodb_rollback_segments, value: "128", set_error: global_variable, global_only: true }
+    - { name: innodb_segment_reserve_factor, value: "12.500000", set_error: global_variable, global_only: true }
     - { name: innodb_sort_buffer_size, value: "1048576", read_only: true }
-    - { name: innodb_spin_wait_delay, value: "6", set_error: global_variable }
-    - { name: innodb_spin_wait_pause_multiplier, value: "50", set_error: global_variable }
-    - { name: innodb_stats_auto_recalc, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_stats_include_delete_marked, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_stats_method, value: "nulls_equal", set_error: global_variable }
-    - { name: innodb_stats_on_metadata, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_stats_persistent, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_stats_persistent_sample_pages, value: "20", set_error: global_variable }
-    - { name: innodb_stats_transient_sample_pages, value: "8", set_error: global_variable }
-    - { name: innodb_status_output, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_status_output_locks, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_spin_wait_delay, value: "6", set_error: global_variable, global_only: true }
+    - { name: innodb_spin_wait_pause_multiplier, value: "50", set_error: global_variable, global_only: true }
+    - { name: innodb_stats_auto_recalc, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_stats_include_delete_marked, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_stats_method, value: "nulls_equal", set_error: global_variable, global_only: true }
+    - { name: innodb_stats_on_metadata, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_stats_persistent, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_stats_persistent_sample_pages, value: "20", set_error: global_variable, global_only: true }
+    - { name: innodb_stats_transient_sample_pages, value: "8", set_error: global_variable, global_only: true }
+    - { name: innodb_status_output, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_status_output_locks, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: innodb_strict_mode, value: "ON", values: *boolean, invalid_error: wrong_value }
     - { name: innodb_sync_array_size, value: "1", read_only: true }
-    - { name: innodb_sync_spin_loops, value: "30", set_error: global_variable }
+    - { name: innodb_sync_spin_loops, value: "30", set_error: global_variable, global_only: true }
     - { name: innodb_table_locks, value: "ON", values: *boolean, invalid_error: wrong_value }
     - { name: innodb_temp_data_file_path, value: "ibtmp1:12M:autoextend", read_only: true }
     - { name: innodb_temp_tablespaces_dir, value: "./#innodb_temp/", read_only: true }
-    - { name: innodb_thread_concurrency, value: "0", set_error: global_variable }
-    - { name: innodb_thread_sleep_delay, value: "10000", set_error: global_variable }
+    - { name: innodb_thread_concurrency, value: "0", set_error: global_variable, global_only: true }
+    - { name: innodb_thread_sleep_delay, value: "10000", set_error: global_variable, global_only: true }
     - { name: innodb_tmpdir, value: "" }
     - { name: innodb_undo_directory, value: "./", read_only: true }
-    - { name: innodb_undo_log_encrypt, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_undo_log_truncate, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: innodb_undo_tablespaces, value: "2", set_error: global_variable }
-    - { name: innodb_use_fdatasync, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_undo_log_encrypt, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_undo_log_truncate, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: innodb_undo_tablespaces, value: "2", set_error: global_variable, global_only: true }
+    - { name: innodb_use_fdatasync, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: innodb_use_native_aio, value: "ON", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: innodb_validate_tablespace_paths, value: "ON", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: innodb_version, value: "8.4.13", read_only: true }
@@ -447,11 +448,11 @@ session:
     - { name: internal_tmp_mem_storage_engine, value: "TempTable", set_error: variable_admin_required_no_super, set_error_exempt: *admins }
     - { name: join_buffer_size, value: "262144" }
     - { name: keep_files_on_create, value: "OFF", values: *boolean, invalid_error: wrong_value }
-    - { name: key_buffer_size, value: "8388608", set_error: global_variable }
-    - { name: key_cache_age_threshold, value: "300", set_error: global_variable }
-    - { name: key_cache_block_size, value: "1024", set_error: global_variable }
-    - { name: key_cache_division_limit, value: "100", set_error: global_variable }
-    - { name: keyring_operations, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: key_buffer_size, value: "8388608", set_error: global_variable, global_only: true }
+    - { name: key_cache_age_threshold, value: "300", set_error: global_variable, global_only: true }
+    - { name: key_cache_block_size, value: "1024", set_error: global_variable, global_only: true }
+    - { name: key_cache_division_limit, value: "100", set_error: global_variable, global_only: true }
+    - { name: keyring_operations, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: large_files_support, value: "ON", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: large_page_size, value: "0", read_only: true }
     - { name: large_pages, value: "OFF", read_only: true, values: *boolean, invalid_error: wrong_value }
@@ -460,41 +461,41 @@ session:
     - { name: lc_messages_dir, value: "/usr/share/mysql-8.4/", read_only: true }
     - { name: lc_time_names, value: "en_US" }
     - { name: license, value: "GPL", read_only: true }
-    - { name: local_infile, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: local_infile, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: lock_wait_timeout, value: "31536000" }
     - { name: locked_in_memory, value: "OFF", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: log_bin, value: "ON", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: log_bin_basename, value: "/var/lib/mysql/binlog", read_only: true }
     - { name: log_bin_index, value: "/var/lib/mysql/binlog.index", read_only: true }
-    - { name: log_bin_trust_function_creators, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: log_bin_trust_function_creators, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: log_error, value: "stderr", read_only: true }
-    - { name: log_error_services, value: "log_filter_internal; log_sink_internal", set_error: global_variable }
-    - { name: log_error_suppression_list, value: "", set_error: global_variable }
-    - { name: log_error_verbosity, value: "2", set_error: global_variable }
-    - { name: log_output, value: "FILE", set_error: global_variable }
-    - { name: log_queries_not_using_indexes, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: log_raw, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: log_error_services, value: "log_filter_internal; log_sink_internal", set_error: global_variable, global_only: true }
+    - { name: log_error_suppression_list, value: "", set_error: global_variable, global_only: true }
+    - { name: log_error_verbosity, value: "2", set_error: global_variable, global_only: true }
+    - { name: log_output, value: "FILE", set_error: global_variable, global_only: true }
+    - { name: log_queries_not_using_indexes, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: log_raw, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: log_replica_updates, value: "ON", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: log_slave_updates, value: "ON", read_only: true, values: *boolean, invalid_error: wrong_value }
-    - { name: log_slow_admin_statements, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: log_slow_extra, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: log_slow_replica_statements, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: log_slow_slave_statements, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: log_statements_unsafe_for_binlog, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: log_throttle_queries_not_using_indexes, value: "0", set_error: global_variable }
-    - { name: log_timestamps, value: "UTC", set_error: global_variable }
+    - { name: log_slow_admin_statements, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: log_slow_extra, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: log_slow_replica_statements, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: log_slow_slave_statements, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: log_statements_unsafe_for_binlog, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: log_throttle_queries_not_using_indexes, value: "0", set_error: global_variable, global_only: true }
+    - { name: log_timestamps, value: "UTC", set_error: global_variable, global_only: true }
     - { name: long_query_time, value: "10.000000" }
     - { name: low_priority_updates, value: "OFF", set_error: variable_admin_required_no_super, set_error_exempt: *admins, values: *boolean, invalid_error: wrong_value }
     - { name: lower_case_file_system, value: "OFF", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: lower_case_table_names, value: "0", read_only: true }
-    - { name: mandatory_roles, value: "", set_error: global_variable }
-    - { name: master_verify_checksum, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: mandatory_roles, value: "", set_error: global_variable, global_only: true }
+    - { name: master_verify_checksum, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: max_allowed_packet, value: "67108864", set_error: session_read_only }
-    - { name: max_binlog_cache_size, value: "18446744073709547520", set_error: global_variable }
-    - { name: max_binlog_size, value: "1073741824", set_error: global_variable }
-    - { name: max_binlog_stmt_cache_size, value: "18446744073709547520", set_error: global_variable }
-    - { name: max_connect_errors, value: "100", set_error: global_variable }
-    - { name: max_connections, value: "151", set_error: global_variable }
+    - { name: max_binlog_cache_size, value: "18446744073709547520", set_error: global_variable, global_only: true }
+    - { name: max_binlog_size, value: "1073741824", set_error: global_variable, global_only: true }
+    - { name: max_binlog_stmt_cache_size, value: "18446744073709547520", set_error: global_variable, global_only: true }
+    - { name: max_connect_errors, value: "100", set_error: global_variable, global_only: true }
+    - { name: max_connections, value: "151", set_error: global_variable, global_only: true }
     - { name: max_delayed_threads, value: "20", set_error: variable_admin_required_no_super, set_error_exempt: *admins }
     - { name: max_digest_length, value: "1024", read_only: true }
     - { name: max_error_count, value: "1024", set_error: variable_admin_required_no_super, set_error_exempt: *admins }
@@ -504,36 +505,36 @@ session:
     - { name: max_join_size, value: "18446744073709551615" }
     - { name: max_length_for_sort_data, value: "4096", set_warnings: 1 }
     - { name: max_points_in_geometry, value: "65536" }
-    - { name: max_prepared_stmt_count, value: "16382", set_error: global_variable }
-    - { name: max_relay_log_size, value: "0", set_error: global_variable }
+    - { name: max_prepared_stmt_count, value: "16382", set_error: global_variable, global_only: true }
+    - { name: max_relay_log_size, value: "0", set_error: global_variable, global_only: true }
     - { name: max_seeks_for_key, value: "18446744073709551615" }
     - { name: max_sort_length, value: "1024" }
     - { name: max_sp_recursion_depth, value: "0" }
     - { name: max_user_connections, value: "0", set_error: session_read_only }
-    - { name: max_write_lock_count, value: "18446744073709551615", set_error: global_variable }
+    - { name: max_write_lock_count, value: "18446744073709551615", set_error: global_variable, global_only: true }
     - { name: min_examined_row_limit, value: "0", set_error: variable_admin_required_no_super, set_error_exempt: *admins }
-    - { name: myisam_data_pointer_size, value: "6", set_error: global_variable }
-    - { name: myisam_max_sort_file_size, value: "9223372036853727232", set_error: global_variable }
+    - { name: myisam_data_pointer_size, value: "6", set_error: global_variable, global_only: true }
+    - { name: myisam_max_sort_file_size, value: "9223372036853727232", set_error: global_variable, global_only: true }
     - { name: myisam_mmap_size, value: "18446744073709551615", read_only: true }
     - { name: myisam_recover_options, value: "OFF", read_only: true }
     - { name: myisam_sort_buffer_size, value: "8388608" }
     - { name: myisam_stats_method, value: "nulls_unequal" }
-    - { name: myisam_use_mmap, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: mysql_native_password_proxy_users, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: myisam_use_mmap, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: mysql_native_password_proxy_users, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: mysqlx_bind_address, value: "*", read_only: true }
-    - { name: mysqlx_compression_algorithms, value: "DEFLATE_STREAM,LZ4_MESSAGE,ZSTD_STREAM", set_error: global_variable }
-    - { name: mysqlx_connect_timeout, value: "30", set_error: global_variable }
-    - { name: mysqlx_deflate_default_compression_level, value: "3", set_error: global_variable }
-    - { name: mysqlx_deflate_max_client_compression_level, value: "5", set_error: global_variable }
-    - { name: mysqlx_document_id_unique_prefix, value: "0", set_error: global_variable }
-    - { name: mysqlx_enable_hello_notice, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: mysqlx_idle_worker_thread_timeout, value: "60", set_error: global_variable }
-    - { name: mysqlx_interactive_timeout, value: "28800", set_error: global_variable }
-    - { name: mysqlx_lz4_default_compression_level, value: "2", set_error: global_variable }
-    - { name: mysqlx_lz4_max_client_compression_level, value: "8", set_error: global_variable }
-    - { name: mysqlx_max_allowed_packet, value: "67108864", set_error: global_variable }
-    - { name: mysqlx_max_connections, value: "100", set_error: global_variable }
-    - { name: mysqlx_min_worker_threads, value: "2", set_error: global_variable }
+    - { name: mysqlx_compression_algorithms, value: "DEFLATE_STREAM,LZ4_MESSAGE,ZSTD_STREAM", set_error: global_variable, global_only: true }
+    - { name: mysqlx_connect_timeout, value: "30", set_error: global_variable, global_only: true }
+    - { name: mysqlx_deflate_default_compression_level, value: "3", set_error: global_variable, global_only: true }
+    - { name: mysqlx_deflate_max_client_compression_level, value: "5", set_error: global_variable, global_only: true }
+    - { name: mysqlx_document_id_unique_prefix, value: "0", set_error: global_variable, global_only: true }
+    - { name: mysqlx_enable_hello_notice, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: mysqlx_idle_worker_thread_timeout, value: "60", set_error: global_variable, global_only: true }
+    - { name: mysqlx_interactive_timeout, value: "28800", set_error: global_variable, global_only: true }
+    - { name: mysqlx_lz4_default_compression_level, value: "2", set_error: global_variable, global_only: true }
+    - { name: mysqlx_lz4_max_client_compression_level, value: "8", set_error: global_variable, global_only: true }
+    - { name: mysqlx_max_allowed_packet, value: "67108864", set_error: global_variable, global_only: true }
+    - { name: mysqlx_max_connections, value: "100", set_error: global_variable, global_only: true }
+    - { name: mysqlx_min_worker_threads, value: "2", set_error: global_variable, global_only: true }
     - { name: mysqlx_port, value: "33060", read_only: true }
     - { name: mysqlx_port_open_timeout, value: "0", read_only: true }
     - { name: mysqlx_read_timeout, value: "30" }
@@ -547,14 +548,14 @@ session:
     - { name: mysqlx_ssl_key, value: "", read_only: true }
     - { name: mysqlx_wait_timeout, value: "28800" }
     - { name: mysqlx_write_timeout, value: "60" }
-    - { name: mysqlx_zstd_default_compression_level, value: "3", set_error: global_variable }
-    - { name: mysqlx_zstd_max_client_compression_level, value: "11", set_error: global_variable }
+    - { name: mysqlx_zstd_default_compression_level, value: "3", set_error: global_variable, global_only: true }
+    - { name: mysqlx_zstd_max_client_compression_level, value: "11", set_error: global_variable, global_only: true }
     - { name: net_buffer_length, value: "16384", set_error: session_read_only }
     - { name: net_read_timeout, value: "30" }
     - { name: net_retry_count, value: "10" }
     - { name: net_write_timeout, value: "60" }
     - { name: ngram_token_size, value: "2", read_only: true }
-    - { name: offline_mode, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: offline_mode, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: old_alter_table, value: "OFF", values: *boolean, invalid_error: wrong_value }
     - { name: open_files_limit, value: "1048576", read_only: true }
     - { name: optimizer_max_subgraph_pairs, value: "100000" }
@@ -569,10 +570,10 @@ session:
     - { name: original_commit_timestamp, value: "36028797018963968", set_error: variable_admin_required_applier, set_error_exempt: *admins, global_error: session_variable }
     - { name: original_server_version, value: "999999", set_error: variable_admin_required_applier, set_error_exempt: *admins, global_error: session_variable }
     - { name: parser_max_mem_size, value: "18446744073709551615" }
-    - { name: partial_revokes, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: password_history, value: "0", set_error: global_variable }
-    - { name: password_require_current, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: password_reuse_interval, value: "0", set_error: global_variable }
+    - { name: partial_revokes, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: password_history, value: "0", set_error: global_variable, global_only: true }
+    - { name: password_require_current, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: password_reuse_interval, value: "0", set_error: global_variable, global_only: true }
     - { name: performance_schema, value: "ON", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: performance_schema_accounts_size, value: "-1", read_only: true }
     - { name: performance_schema_digests_size, value: "10000", read_only: true }
@@ -589,7 +590,7 @@ session:
     - { name: performance_schema_max_cond_classes, value: "150", read_only: true }
     - { name: performance_schema_max_cond_instances, value: "-1", read_only: true }
     - { name: performance_schema_max_digest_length, value: "1024", read_only: true }
-    - { name: performance_schema_max_digest_sample_age, value: "60", set_error: global_variable }
+    - { name: performance_schema_max_digest_sample_age, value: "60", set_error: global_variable, global_only: true }
     - { name: performance_schema_max_file_classes, value: "80", read_only: true }
     - { name: performance_schema_max_file_handles, value: "32768", read_only: true }
     - { name: performance_schema_max_file_instances, value: "-1", read_only: true }
@@ -619,7 +620,7 @@ session:
     - { name: performance_schema_session_connect_attrs_size, value: "512", read_only: true }
     - { name: performance_schema_setup_actors_size, value: "-1", read_only: true }
     - { name: performance_schema_setup_objects_size, value: "-1", read_only: true }
-    - { name: performance_schema_show_processlist, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: performance_schema_show_processlist, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: performance_schema_users_size, value: "-1", read_only: true }
     - { name: persist_only_admin_x509_subject, value: "", read_only: true }
     - { name: persist_sensitive_variables_in_plaintext, value: "ON", read_only: true, values: *boolean, invalid_error: wrong_value }
@@ -631,7 +632,7 @@ session:
     - { name: print_identified_with_as_hex, value: "OFF", values: *boolean, invalid_error: wrong_value }
     - { name: profiling, value: "OFF", values: *boolean, invalid_error: wrong_value, set_warnings: 1 }
     - { name: profiling_history_size, value: "15", set_warnings: 1 }
-    - { name: protocol_compression_algorithms, value: "zlib,zstd,uncompressed", set_error: global_variable }
+    - { name: protocol_compression_algorithms, value: "zlib,zstd,uncompressed", set_error: global_variable, global_only: true }
     - { name: protocol_version, value: "10", read_only: true }
     - { name: proxy_user, value: "", read_only: true }
     - { name: pseudo_replica_mode, value: "OFF", set_error: variable_admin_required_applier, set_error_exempt: *admins, values: *boolean, invalid_error: wrong_value, global_error: session_variable }
@@ -645,53 +646,53 @@ session:
     - { name: range_optimizer_max_mem_size, value: "8388608" }
     - { name: rbr_exec_mode, value: "STRICT" }
     - { name: read_buffer_size, value: "131072" }
-    - { name: read_only, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: read_only, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: read_rnd_buffer_size, value: "262144" }
-    - { name: regexp_stack_limit, value: "8000000", set_error: global_variable }
-    - { name: regexp_time_limit, value: "32", set_error: global_variable }
+    - { name: regexp_stack_limit, value: "8000000", set_error: global_variable, global_only: true }
+    - { name: regexp_time_limit, value: "32", set_error: global_variable, global_only: true }
     - { name: relay_log, value: "{fact.hostname}-relay-bin", read_only: true }
     - { name: relay_log_basename, value: "/var/lib/mysql/nwt-db01-relay-bin", read_only: true }
     - { name: relay_log_index, value: "/var/lib/mysql/{fact.hostname}-relay-bin.index", read_only: true }
-    - { name: relay_log_purge, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: relay_log_purge, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: relay_log_recovery, value: "OFF", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: relay_log_space_limit, value: "0", read_only: true }
-    - { name: replica_allow_batching, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: replica_checkpoint_group, value: "512", set_error: global_variable }
-    - { name: replica_checkpoint_period, value: "300", set_error: global_variable }
-    - { name: replica_compressed_protocol, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: replica_exec_mode, value: "STRICT", set_error: global_variable }
+    - { name: replica_allow_batching, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: replica_checkpoint_group, value: "512", set_error: global_variable, global_only: true }
+    - { name: replica_checkpoint_period, value: "300", set_error: global_variable, global_only: true }
+    - { name: replica_compressed_protocol, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: replica_exec_mode, value: "STRICT", set_error: global_variable, global_only: true }
     - { name: replica_load_tmpdir, value: "/tmp", read_only: true }
-    - { name: replica_max_allowed_packet, value: "1073741824", set_error: global_variable }
-    - { name: replica_net_timeout, value: "60", set_error: global_variable }
-    - { name: replica_parallel_type, value: "LOGICAL_CLOCK", set_error: global_variable }
-    - { name: replica_parallel_workers, value: "4", set_error: global_variable }
-    - { name: replica_pending_jobs_size_max, value: "134217728", set_error: global_variable }
-    - { name: replica_preserve_commit_order, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: replica_max_allowed_packet, value: "1073741824", set_error: global_variable, global_only: true }
+    - { name: replica_net_timeout, value: "60", set_error: global_variable, global_only: true }
+    - { name: replica_parallel_type, value: "LOGICAL_CLOCK", set_error: global_variable, global_only: true }
+    - { name: replica_parallel_workers, value: "4", set_error: global_variable, global_only: true }
+    - { name: replica_pending_jobs_size_max, value: "134217728", set_error: global_variable, global_only: true }
+    - { name: replica_preserve_commit_order, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: replica_skip_errors, value: "OFF", read_only: true }
-    - { name: replica_sql_verify_checksum, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: replica_transaction_retries, value: "10", set_error: global_variable }
-    - { name: replica_type_conversions, value: "", set_error: global_variable }
-    - { name: replication_optimize_for_static_plugin_config, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: replication_sender_observe_commit_only, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: replica_sql_verify_checksum, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: replica_transaction_retries, value: "10", set_error: global_variable, global_only: true }
+    - { name: replica_type_conversions, value: "", set_error: global_variable, global_only: true }
+    - { name: replication_optimize_for_static_plugin_config, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: replication_sender_observe_commit_only, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: report_host, value: "", read_only: true }
     - { name: report_password, value: "", read_only: true }
     - { name: report_port, value: "3306", read_only: true }
     - { name: report_user, value: "", read_only: true }
     - { name: require_row_format, value: "OFF", values: *boolean, invalid_error: wrong_value }
-    - { name: require_secure_transport, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: require_secure_transport, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: restrict_fk_on_non_standard_key, value: "ON", values: *boolean, invalid_error: wrong_value, set_warnings: 1 }
     - { name: resultset_metadata, value: "FULL", values: { "full": "FULL", "1": "FULL", "none": "NONE", "0": "NONE" }, invalid_error: wrong_value, global_error: session_variable }
-    - { name: rpl_read_size, value: "8192", set_error: global_variable }
-    - { name: rpl_stop_replica_timeout, value: "31536000", set_error: global_variable }
-    - { name: rpl_stop_slave_timeout, value: "31536000", set_error: global_variable }
-    - { name: schema_definition_cache, value: "256", set_error: global_variable }
+    - { name: rpl_read_size, value: "8192", set_error: global_variable, global_only: true }
+    - { name: rpl_stop_replica_timeout, value: "31536000", set_error: global_variable, global_only: true }
+    - { name: rpl_stop_slave_timeout, value: "31536000", set_error: global_variable, global_only: true }
+    - { name: schema_definition_cache, value: "256", set_error: global_variable, global_only: true }
     - { name: secondary_engine_cost_threshold, value: "100000.000000" }
     - { name: secure_file_priv, value: "/var/lib/mysql-files/", read_only: true }
     - { name: select_into_buffer_size, value: "131072", set_error: variable_admin_required_no_super, set_error_exempt: *admins }
     - { name: select_into_disk_sync, value: "OFF", values: *boolean, invalid_error: wrong_value }
     - { name: select_into_disk_sync_delay, value: "0", set_error: variable_admin_required_no_super, set_error_exempt: *admins }
-    - { name: server_id, value: "1", set_error: global_variable }
-    - { name: server_id_bits, value: "32", set_error: global_variable }
+    - { name: server_id, value: "1", set_error: global_variable, global_only: true }
+    - { name: server_id_bits, value: "32", set_error: global_variable, global_only: true }
     - { name: server_uuid, value: "{fact.server_uuid}", read_only: true }
     - { name: session_track_gtids, value: "OFF" }
     - { name: session_track_schema, value: "ON", values: *boolean, invalid_error: wrong_value }
@@ -701,7 +702,7 @@ session:
     - { name: set_operations_buffer_size, value: "262144" }
     - { name: sha256_password_auto_generate_rsa_keys, value: "ON", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: sha256_password_private_key_path, value: "private_key.pem", read_only: true }
-    - { name: sha256_password_proxy_users, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: sha256_password_proxy_users, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: sha256_password_public_key_path, value: "public_key.pem", read_only: true }
     - { name: show_create_table_skip_secondary_engine, value: "OFF", values: *boolean, invalid_error: wrong_value }
     - { name: show_create_table_verbosity, value: "OFF", values: *boolean, invalid_error: wrong_value }
@@ -712,28 +713,28 @@ session:
     - { name: skip_replica_start, value: "OFF", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: skip_show_database, value: "OFF", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: skip_slave_start, value: "OFF", read_only: true, values: *boolean, invalid_error: wrong_value }
-    - { name: slave_allow_batching, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: slave_checkpoint_group, value: "512", set_error: global_variable }
-    - { name: slave_checkpoint_period, value: "300", set_error: global_variable }
-    - { name: slave_compressed_protocol, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: slave_exec_mode, value: "STRICT", set_error: global_variable }
+    - { name: slave_allow_batching, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: slave_checkpoint_group, value: "512", set_error: global_variable, global_only: true }
+    - { name: slave_checkpoint_period, value: "300", set_error: global_variable, global_only: true }
+    - { name: slave_compressed_protocol, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: slave_exec_mode, value: "STRICT", set_error: global_variable, global_only: true }
     - { name: slave_load_tmpdir, value: "/tmp", read_only: true }
-    - { name: slave_max_allowed_packet, value: "1073741824", set_error: global_variable }
-    - { name: slave_net_timeout, value: "60", set_error: global_variable }
-    - { name: slave_parallel_type, value: "LOGICAL_CLOCK", set_error: global_variable }
-    - { name: slave_parallel_workers, value: "4", set_error: global_variable }
-    - { name: slave_pending_jobs_size_max, value: "134217728", set_error: global_variable }
-    - { name: slave_preserve_commit_order, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: slave_max_allowed_packet, value: "1073741824", set_error: global_variable, global_only: true }
+    - { name: slave_net_timeout, value: "60", set_error: global_variable, global_only: true }
+    - { name: slave_parallel_type, value: "LOGICAL_CLOCK", set_error: global_variable, global_only: true }
+    - { name: slave_parallel_workers, value: "4", set_error: global_variable, global_only: true }
+    - { name: slave_pending_jobs_size_max, value: "134217728", set_error: global_variable, global_only: true }
+    - { name: slave_preserve_commit_order, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: slave_skip_errors, value: "OFF", read_only: true }
-    - { name: slave_sql_verify_checksum, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: slave_transaction_retries, value: "10", set_error: global_variable }
-    - { name: slave_type_conversions, value: "", set_error: global_variable }
-    - { name: slow_launch_time, value: "2", set_error: global_variable }
-    - { name: slow_query_log, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: slow_query_log_file, value: "/var/lib/mysql/{fact.hostname}-slow.log", set_error: global_variable }
+    - { name: slave_sql_verify_checksum, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: slave_transaction_retries, value: "10", set_error: global_variable, global_only: true }
+    - { name: slave_type_conversions, value: "", set_error: global_variable, global_only: true }
+    - { name: slow_launch_time, value: "2", set_error: global_variable, global_only: true }
+    - { name: slow_query_log, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: slow_query_log_file, value: "/var/lib/mysql/{fact.hostname}-slow.log", set_error: global_variable, global_only: true, directories: *log_dirs, invalid_error: wrong_value, type_error: wrong_type }
     - { name: socket, value: "/var/run/mysqld/mysqld.sock", read_only: true }
     - { name: sort_buffer_size, value: "262144" }
-    - { name: source_verify_checksum, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: source_verify_checksum, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: sql_auto_is_null, value: "OFF", values: *boolean, invalid_error: wrong_value }
     - { name: sql_big_selects, value: "ON", values: *boolean, invalid_error: wrong_value }
     - { name: sql_buffer_result, value: "OFF", values: *boolean, invalid_error: wrong_value }
@@ -743,49 +744,49 @@ session:
     - { name: sql_mode, value: "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION" }
     - { name: sql_notes, value: "ON", values: *boolean, invalid_error: wrong_value }
     - { name: sql_quote_show_create, value: "ON", values: *boolean, invalid_error: wrong_value }
-    - { name: sql_replica_skip_counter, value: "0", set_error: global_variable }
+    - { name: sql_replica_skip_counter, value: "0", set_error: global_variable, global_only: true }
     - { name: sql_require_primary_key, value: "OFF", set_error: variable_admin_required, set_error_exempt: *admins, values: *boolean, invalid_error: wrong_value }
     - { name: sql_safe_updates, value: "OFF", values: *boolean, invalid_error: wrong_value }
     - { name: sql_select_limit, value: "18446744073709551615" }
-    - { name: sql_slave_skip_counter, value: "0", set_error: global_variable }
+    - { name: sql_slave_skip_counter, value: "0", set_error: global_variable, global_only: true }
     - { name: sql_warnings, value: "OFF", values: *boolean, invalid_error: wrong_value }
-    - { name: ssl_ca, value: "ca.pem", set_error: global_variable }
-    - { name: ssl_capath, value: "", set_error: global_variable }
-    - { name: ssl_cert, value: "server-cert.pem", set_error: global_variable }
-    - { name: ssl_cipher, value: "", set_error: global_variable }
-    - { name: ssl_crl, value: "", set_error: global_variable }
-    - { name: ssl_crlpath, value: "", set_error: global_variable }
+    - { name: ssl_ca, value: "ca.pem", set_error: global_variable, global_only: true }
+    - { name: ssl_capath, value: "", set_error: global_variable, global_only: true }
+    - { name: ssl_cert, value: "server-cert.pem", set_error: global_variable, global_only: true }
+    - { name: ssl_cipher, value: "", set_error: global_variable, global_only: true }
+    - { name: ssl_crl, value: "", set_error: global_variable, global_only: true }
+    - { name: ssl_crlpath, value: "", set_error: global_variable, global_only: true }
     - { name: ssl_fips_mode, value: "OFF", read_only: true }
-    - { name: ssl_key, value: "server-key.pem", set_error: global_variable }
-    - { name: ssl_session_cache_mode, value: "ON", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: ssl_session_cache_timeout, value: "300", set_error: global_variable }
+    - { name: ssl_key, value: "server-key.pem", set_error: global_variable, global_only: true }
+    - { name: ssl_session_cache_mode, value: "ON", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: ssl_session_cache_timeout, value: "300", set_error: global_variable, global_only: true }
     - { name: statement_id, value: "150", read_only: true }
-    - { name: stored_program_cache, value: "256", set_error: global_variable }
-    - { name: stored_program_definition_cache, value: "256", set_error: global_variable }
-    - { name: super_read_only, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: sync_binlog, value: "1", set_error: global_variable }
-    - { name: sync_master_info, value: "10000", set_error: global_variable }
-    - { name: sync_relay_log, value: "10000", set_error: global_variable }
-    - { name: sync_relay_log_info, value: "10000", set_error: global_variable }
-    - { name: sync_source_info, value: "10000", set_error: global_variable }
+    - { name: stored_program_cache, value: "256", set_error: global_variable, global_only: true }
+    - { name: stored_program_definition_cache, value: "256", set_error: global_variable, global_only: true }
+    - { name: super_read_only, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: sync_binlog, value: "1", set_error: global_variable, global_only: true }
+    - { name: sync_master_info, value: "10000", set_error: global_variable, global_only: true }
+    - { name: sync_relay_log, value: "10000", set_error: global_variable, global_only: true }
+    - { name: sync_relay_log_info, value: "10000", set_error: global_variable, global_only: true }
+    - { name: sync_source_info, value: "10000", set_error: global_variable, global_only: true }
     - { name: system_time_zone, value: "UTC", read_only: true }
-    - { name: table_definition_cache, value: "2000", set_error: global_variable }
-    - { name: table_encryption_privilege_check, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
-    - { name: table_open_cache, value: "4000", set_error: global_variable }
+    - { name: table_definition_cache, value: "2000", set_error: global_variable, global_only: true }
+    - { name: table_encryption_privilege_check, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
+    - { name: table_open_cache, value: "4000", set_error: global_variable, global_only: true }
     - { name: table_open_cache_instances, value: "16", read_only: true }
-    - { name: tablespace_definition_cache, value: "256", set_error: global_variable }
-    - { name: temptable_max_mmap, value: "0", set_error: global_variable }
-    - { name: temptable_max_ram, value: "1073741824", set_error: global_variable }
-    - { name: temptable_use_mmap, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
+    - { name: tablespace_definition_cache, value: "256", set_error: global_variable, global_only: true }
+    - { name: temptable_max_mmap, value: "0", set_error: global_variable, global_only: true }
+    - { name: temptable_max_ram, value: "1073741824", set_error: global_variable, global_only: true }
+    - { name: temptable_use_mmap, value: "OFF", set_error: global_variable, global_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: terminology_use_previous, value: "NONE", set_warnings: 1 }
-    - { name: thread_cache_size, value: "9", set_error: global_variable }
+    - { name: thread_cache_size, value: "9", set_error: global_variable, global_only: true }
     - { name: thread_handling, value: "one-thread-per-connection", read_only: true }
     - { name: thread_stack, value: "1048576", read_only: true }
     - { name: time_zone, value: "SYSTEM", track: true }
     - { name: timestamp, value: "{now_unix}.{now:[subsecond digits:6]}", global_error: session_variable }
     - { name: tls_certificates_enforced_validation, value: "OFF", read_only: true, values: *boolean, invalid_error: wrong_value }
-    - { name: tls_ciphersuites, value: "", set_error: global_variable }
-    - { name: tls_version, value: "TLSv1.2,TLSv1.3", set_error: global_variable }
+    - { name: tls_ciphersuites, value: "", set_error: global_variable, global_only: true }
+    - { name: tls_version, value: "TLSv1.2,TLSv1.3", set_error: global_variable, global_only: true }
     - { name: tmp_table_size, value: "16777216" }
     - { name: tmpdir, value: "/tmp", read_only: true }
     - { name: transaction_alloc_block_size, value: "8192" }
@@ -1325,6 +1326,11 @@ errors:
     code: 1210
     state: "HY000"
     message: "Incorrect arguments to with cursor"
+  # SET GLOBAL general_log_file = 123 (2026-12-24).
+  wrong_type:
+    code: 1232
+    state: "42000"
+    message: "Incorrect argument type to variable '{name}'"
   # variables-invalid-boolean, metadata-variable.
   wrong_value:
     code: 1231

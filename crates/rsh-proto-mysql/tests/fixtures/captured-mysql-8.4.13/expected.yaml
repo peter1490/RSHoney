@@ -11697,3 +11697,1006 @@ recordings:
     kind: command
     packets: []
     end: eof
+- id: atk-write-refused
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: login
+    packets:
+    - 2|\x01\x03
+    - 3|\x00\x00\x00\x02@\x00\x00\x00\x10\x01\x0e\x0dnorthwind_erp
+    end: ok
+  - step: 2
+    kind: query
+    packets:
+    - 1|\xff\x92\x0e#HY000Cannot drop table 'customers' referenced by a foreign key constraint 'orders_ibfk_1' on table 'orders'.
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - '1|\xff\xab\x05#23000Cannot delete or update a parent row: a foreign key constraint fails (`northwind_erp`.`orders`, CONSTRAINT `orders_ibfk_1` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`))'
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\xff\xa5\x06#42000Cannot truncate a table referenced in a foreign key constraint (`northwind_erp`.`orders`, CONSTRAINT `orders_ibfk_1`)
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\xff\xa5\x06#42000Cannot truncate a table referenced in a foreign key constraint (`northwind_erp`.`orders`, CONSTRAINT `orders_ibfk_1`)
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\xff\x1b\x04#42S02Unknown table 'northwind_erp.nosuch_t'
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x01\x00
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\x03
+    - 2|\x03def\x00\x00\x00\x05Level\x00\x0c\xff\x00\x1c\x00\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|\x03def\x00\x00\x00\x04Code\x00\x0c?\x00\x05\x00\x00\x00\x03\xa1\x00\x00\x00\x00
+    - 4|\x03def\x00\x00\x00\x07Message\x00\x0c\xff\x00\x00\x08\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 5|\x04Note\x041051&Unknown table 'northwind_erp.nosuch_t'
+    - 6|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\xffz\x04#42S02Table 'northwind_erp.nosuch_t' doesn't exist
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\xffz\x04#42S02Table 'northwind_erp.nosuch_t' doesn't exist
+    end: ok
+  - step: 11
+    kind: query
+    packets:
+    - 1|\xffz\x04#42S02Table 'northwind_erp.nosuch_t' doesn't exist
+    end: ok
+  - step: 12
+    kind: query
+    packets:
+    - 1|\xff\x1e\x04#42S22Unknown column 'nosuchcol' in 'field list'
+    end: ok
+  - step: 13
+    kind: query
+    packets:
+    - 1|\xff\x1e\x04#42S22Unknown column 'nosuchcol' in 'where clause'
+    end: ok
+  - step: 14
+    kind: query
+    packets:
+    - '1|\x00\x00\x00\x02\x00\x00\x00(Rows matched: 0  Changed: 0  Warnings: 0'
+    end: ok
+  - step: 15
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 16
+    kind: query
+    packets:
+    - '1|\xff\x0c\x05#22007Truncated incorrect DOUBLE value: ''1x'''
+    end: ok
+  - step: 17
+    kind: query
+    packets:
+    - 1|\x03
+    - 2|\x03def\x00\x00\x00\x05Level\x00\x0c\xff\x00\x1c\x00\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|\x03def\x00\x00\x00\x04Code\x00\x0c?\x00\x05\x00\x00\x00\x03\xa1\x00\x00\x00\x00
+    - 4|\x03def\x00\x00\x00\x07Message\x00\x0c\xff\x00\x00\x08\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - '5|\x05Error\x041292&Truncated incorrect DOUBLE value: ''1x'''
+    - 6|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 18
+    kind: query
+    packets:
+    - 1|\xff\x19\x04#42000Unknown database 'nosuchdb'
+    end: ok
+  - step: 19
+    kind: query
+    packets:
+    - 1|\xff\xf0\x03#HY000Can't drop database 'nosuchdb'; database doesn't exist
+    end: ok
+  - step: 20
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x01\x01\x00
+    end: ok
+  - step: 21
+    kind: query
+    packets:
+    - 1|\x03
+    - 2|\x03def\x00\x00\x00\x05Level\x00\x0c\xff\x00\x1c\x00\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|\x03def\x00\x00\x00\x04Code\x00\x0c?\x00\x05\x00\x00\x00\x03\xa1\x00\x00\x00\x00
+    - 4|\x03def\x00\x00\x00\x07Message\x00\x0c\xff\x00\x00\x08\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 5|\x04Note\x0410086Can't drop database 'nosuchdb'; database doesn't exist
+    - 6|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 22
+    kind: query
+    packets:
+    - 1|\xff\x19\x04#42000Unknown database 'nosuchdb'
+    end: ok
+  - step: 23
+    kind: query
+    packets:
+    - 1|\xffz\x04#42S02Table 'northwind_erp.nosuch_t' doesn't exist
+    end: ok
+  - step: 24
+    kind: command
+    packets: []
+    end: eof
+- id: atk-write-session-table
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: login
+    packets:
+    - 2|\x01\x03
+    - 3|\x00\x00\x00\x02@\x00\x00\x00\x10\x01\x0e\x0dnorthwind_erp
+    end: ok
+  - step: 2
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\x02
+    - 2|\x03def\x00\x00\x00\x05Table\x00\x0c\xff\x00\x00\x01\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|\x03def\x00\x00\x00\x0cCreate Table\x00\x0c\xff\x00\x00\x10\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 4|\x06rsh_s1\xe2CREATE TABLE `rsh_s1` (\x0a  `id` int NOT NULL AUTO_INCREMENT,\x0a  `u` int DEFAULT NULL,\x0a  `v` varchar(10) DEFAULT 'x',\x0a  PRIMARY KEY (`id`),\x0a  UNIQUE KEY `u` (`u`)\x0a) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+    - 5|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\x00\x01\x01\x02\x00\x00\x00
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\xff&\x04#23000Duplicate entry '1' for key 'rsh_s1.u'
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\xff&\x04#23000Duplicate entry '1' for key 'rsh_s1.u'
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - '1|\x00\x01\x06\x02\x00\x01\x00&Records: 2  Duplicates: 1  Warnings: 1'
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\x00\x01\x08\x02\x00\x00\x00
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\x03
+    - 2|\x03def\x0dnorthwind_erp\x06rsh_s1\x06rsh_s1\x02id\x02id\x0c?\x00\x0b\x00\x00\x00\x03\x03B\x00\x00\x00
+    - 3|\x03def\x0dnorthwind_erp\x06rsh_s1\x06rsh_s1\x01u\x01u\x0c?\x00\x0b\x00\x00\x00\x03\x04@\x00\x00\x00
+    - 4|\x03def\x0dnorthwind_erp\x06rsh_s1\x06rsh_s1\x01v\x01v\x0c\xff\x00(\x00\x00\x00\xfd\x00\x00\x00\x00\x00
+    - 5|\x011\x011\x01x
+    - 6|\x016\x016\x01x
+    - 7|\x018\x017\x01x
+    - 8|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x0dnorthwind_erp\x06rsh_s1\x06rsh_s1\x02id\x02id\x0c?\x00\x0b\x00\x00\x00\x03\x03B\x00\x00\x00
+    - 3|\x011
+    - 4|\x016
+    - 5|\x018
+    - 6|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 11
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x08COUNT(*)\x00\x0c?\x00\x15\x00\x00\x00\x08\x81\x00\x00\x00\x00
+    - 3|\x013
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 12
+    kind: query
+    packets:
+    - 1|\x02
+    - 2|\x03def\x00\x00\x00\x05Table\x00\x0c\xff\x00\x00\x01\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|\x03def\x00\x00\x00\x0cCreate Table\x00\x0c\xff\x00\x00\x10\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 4|\x06rsh_s1\xf3CREATE TABLE `rsh_s1` (\x0a  `id` int NOT NULL AUTO_INCREMENT,\x0a  `u` int DEFAULT NULL,\x0a  `v` varchar(10) DEFAULT 'x',\x0a  PRIMARY KEY (`id`),\x0a  UNIQUE KEY `u` (`u`)\x0a) ENGINE=InnoDB AUTO_INCREMENT=9 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+    - 5|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 13
+    kind: query
+    packets:
+    - 1|\x06
+    - 2|\x03def\x00\x07COLUMNS\x00\x05Field\x05Field\x0c\xff\x00\x00\x01\x00\x00\xfd\x00\x00\x00\x00\x00
+    - 3|\x03def\x00\x07COLUMNS\x07columns\x04Type\x04Type\x0c\xff\x00\xfc\xff\xff\x03\xfc\x91\x10\x00\x00\x00
+    - 4|\x03def\x00\x07COLUMNS\x00\x04Null\x04Null\x0c\xff\x00\x0c\x00\x00\x00\xfd\x01\x00\x00\x00\x00
+    - 5|\x03def\x00\x07COLUMNS\x07columns\x03Key\x03Key\x0c\xff\x00\x0c\x00\x00\x00\xfe\x81\x11\x00\x00\x00
+    - 6|\x03def\x00\x07COLUMNS\x07columns\x07Default\x07Default\x0c\xff\x00\xfc\xff\x03\x00\xfc\x90\x00\x00\x00\x00
+    - 7|\x03def\x00\x07COLUMNS\x00\x05Extra\x05Extra\x0c\xff\x00\x00\x04\x00\x00\xfd\x00\x00\x00\x00\x00
+    - 8|\x02id\x03int\x02NO\x03PRI\xfb\x0eauto_increment
+    - 9|\x01u\x03int\x03YES\x03UNI\xfb\x00
+    - 10|\x01v\x0bvarchar(10)\x03YES\x00\x01x\x00
+    - 11|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 14
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x06TABLES\x06tables\x17Tables_in_northwind_erp\x17Tables_in_northwind_erp\x0c\xff\x00\x00\x01\x00\x00\xfd\x81\x10\x00\x00\x00
+    - 3|\x09customers
+    - 4|\x06orders
+    - 5|\x06rsh_s1
+    - 6|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 15
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 16
+    kind: query
+    packets:
+    - 1|\xffz\x04#42S02Table 'northwind_erp.rsh_s1' doesn't exist
+    end: ok
+  - step: 17
+    kind: command
+    packets: []
+    end: eof
+- id: atk-write-global
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: login
+    packets:
+    - 2|\x01\x03
+    - 3|\x00\x00\x00\x02@\x00\x00\x00\x10\x01\x0e\x0dnorthwind_erp
+    end: ok
+  - step: 2
+    kind: query
+    packets:
+    - 1|\x02
+    - 2|\x03def\x00\x00\x00\x14@@global.general_log\x00\x0c?\x00\x01\x00\x00\x00\x08\x80\x00\x00\x00\x00
+    - 3|\x03def\x00\x00\x00\x19@@global.general_log_file\x00\x0c\xff\x00TU\x01\x00\xfd\x00\x00\x1f\x00\x00
+    - 4|\x010\x1b/var/lib/mysql/nwt-db01.log
+    - 5|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\x02
+    - 2|\x03def\x12performance_schema\x11session_variables\x11session_variables\x0dVariable_name\x0dVariable_name\x0c\xff\x00\x00\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 3|\x03def\x12performance_schema\x11session_variables\x11session_variables\x05Value\x05Value\x0c\xff\x00\x00\x10\x00\x00\xfd\x00\x00\x00\x00\x00
+    - 4|\x0bgeneral_log\x02ON
+    - 5|\x10general_log_file\x14/var/lib/mysql/x.php
+    - 6|\xfe\x00\x00"\x00\x00\x00
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x12@@general_log_file\x00\x0c\xff\x00TU\x01\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|\x14/var/lib/mysql/x.php
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\x02
+    - 2|\x03def\x12performance_schema\x10global_variables\x10global_variables\x0dVariable_name\x0dVariable_name\x0c\xff\x00\x00\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 3|\x03def\x12performance_schema\x10global_variables\x10global_variables\x05Value\x05Value\x0c\xff\x00\x00\x10\x00\x00\xfd\x00\x00\x00\x00\x00
+    - 4|\x0bgeneral_log\x02ON
+    - 5|\x10general_log_file\x14/var/lib/mysql/x.php
+    - 6|\xfe\x00\x00"\x00\x00\x00
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\x02
+    - 2|\x03def\x12performance_schema\x10global_variables\x10global_variables\x0dVARIABLE_NAME\x0dVARIABLE_NAME\x0c\xff\x00\x00\x01\x00\x00\xfd\x03P\x00\x00\x00
+    - 3|\x03def\x12performance_schema\x10global_variables\x10global_variables\x0eVARIABLE_VALUE\x0eVARIABLE_VALUE\x0c\xff\x00\x00\x10\x00\x00\xfd\x00\x00\x00\x00\x00
+    - 4|\x0bgeneral_log\x02ON
+    - 5|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\xff\xcf\x04#42000Variable 'general_log_file' can't be set to the value of '/nonexistent/x'
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\xff\xd0\x04#42000Incorrect argument type to variable 'general_log_file'
+    end: ok
+  - step: 11
+    kind: query
+    packets:
+    - 1|\xff\xcd\x04#HY000Variable 'general_log' is a GLOBAL variable and should be set with SET GLOBAL
+    end: ok
+  - step: 12
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 13
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 14
+    kind: query
+    packets:
+    - 1|\x02
+    - 2|\x03def\x00\x00\x00\x14@@global.general_log\x00\x0c?\x00\x01\x00\x00\x00\x08\x80\x00\x00\x00\x00
+    - 3|\x03def\x00\x00\x00\x19@@global.general_log_file\x00\x0c\xff\x00TU\x01\x00\xfd\x00\x00\x1f\x00\x00
+    - 4|\x010\x1b/var/lib/mysql/nwt-db01.log
+    - 5|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 15
+    kind: command
+    packets: []
+    end: eof
+- id: atk-write-outfile
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: login
+    packets:
+    - 2|\x01\x03
+    - 3|\x00\x00\x00\x02@\x00\x00\x00\x10\x01\x0e\x0dnorthwind_erp
+    end: ok
+  - step: 2
+    kind: query
+    packets:
+    - 1|\x00\x01\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00.LOAD_FILE('/var/lib/mysql-files/rsh_sc_a.txt')\x00\x0c?\x00\x00\x00\x00\x01\xfb\x80\x00\x1f\x00\x00
+    - 3|\x0arsh-probe\x0a
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\xff>\x04#HY000File '/var/lib/mysql-files/rsh_sc_a.txt' already exists
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\x00\x01\x00\x02\x00\x00\x00
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x003HEX(LOAD_FILE('/var/lib/mysql-files/rsh_sc_b.bin'))\x00\x0c\xff\x00\x00\x00\x00 \xfb\x00\x00\x1f\x00\x00
+    - 3|\x0278
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 7
+    kind: command
+    packets: []
+    end: eof
+- id: atk-write-grants
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: login
+    packets:
+    - 2|\x01\x03
+    - 3|\x00\x00\x00\x02@\x00\x00\x00\x10\x01\x0e\x0dnorthwind_erp
+    end: ok
+  - step: 2
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\xffu\x04#42000There is no such grant defined for user 'rsh_bk' on host '%'
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x13Grants for rsh_bk@%\x00\x0c\xff\x00\x00\x10\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|\xfc\x82\x01GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, SHUTDOWN, PROCESS, FILE, REFERENCES, INDEX, ALTER, SHOW DATABASES, SUPER, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER, CREATE TABLESPACE, CREATE ROLE, DROP ROLE ON *.* TO `rsh_bk`@`%` WITH GRANT OPTION
+    - 4|\xfcO\x03GRANT ALLOW_NONEXISTENT_DEFINER,APPLICATION_PASSWORD_ADMIN,AUDIT_ABORT_EXEMPT,AUDIT_ADMIN,AUTHENTICATION_POLICY_ADMIN,BACKUP_ADMIN,BINLOG_ADMIN,BINLOG_ENCRYPTION_ADMIN,CLONE_ADMIN,CONNECTION_ADMIN,ENCRYPTION_KEY_ADMIN,FIREWALL_EXEMPT,FLUSH_OPTIMIZER_COSTS,FLUSH_PRIVILEGES,FLUSH_STATUS,FLUSH_TABLES,FLUSH_USER_RESOURCES,GROUP_REPLICATION_ADMIN,GROUP_REPLICATION_STREAM,INNODB_REDO_LOG_ARCHIVE,INNODB_REDO_LOG_ENABLE,OPTIMIZE_LOCAL_TABLE,PASSWORDLESS_USER_ADMIN,PERSIST_RO_VARIABLES_ADMIN,REPLICATION_APPLIER,REPLICATION_SLAVE_ADMIN,RESOURCE_GROUP_ADMIN,RESOURCE_GROUP_USER,ROLE_ADMIN,SENSITIVE_VARIABLES_OBSERVER,SERVICE_CONNECTION_ADMIN,SESSION_VARIABLES_ADMIN,SET_ANY_DEFINER,SHOW_ROUTINE,SYSTEM_USER,SYSTEM_VARIABLES_ADMIN,TABLE_ENCRYPTION_ADMIN,TELEMETRY_LOG_ADMIN,TRANSACTION_GTID_TAG,XA_RECOVER_ADMIN ON *.* TO `rsh_bk`@`%` WITH GRANT OPTION
+    - 5|9GRANT SELECT, INSERT ON `northwind_erp`.* TO `rsh_bk`@`%`
+    - 6|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x13Grants for rsh_bk@%\x00\x0c\xff\x00\x00\x10\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|"GRANT USAGE ON *.* TO `rsh_bk`@`%`
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\xff\xf4\x05#HY000Plugin 'mysql_native_password' is not loaded
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 11
+    kind: query
+    packets:
+    - 1|\xffu\x04#42000There is no such grant defined for user 'rsh_bk' on host '%'
+    end: ok
+  - step: 12
+    kind: command
+    packets: []
+    end: eof
+- id: atk-write-stacked
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: login
+    packets:
+    - 2|\x01\x03
+    - 3|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 2
+    kind: query
+    packets:
+    - 1|\xff(\x04#42000You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'SELECT 2' at line 1
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\xff(\x04#42000You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'DROP TABLE orders' at line 1
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x08COUNT(*)\x00\x0c?\x00\x15\x00\x00\x00\x08\x81\x00\x00\x00\x00
+    - 3|\xfe\x00\x00\x02\x00
+    - 4|\x014
+    - 5|\xfe\x00\x00\x02\x00
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x011\x00\x0c?\x00\x02\x00\x00\x00\x08\x81\x00\x00\x00\x00
+    - 3|\xfe\x00\x00\x02\x00
+    - 4|\x011
+    - 5|\xfe\x00\x00\x02\x00
+    end: ok
+  - step: 6
+    kind: command
+    packets: []
+    end: eof
+- id: atk-write-info
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: login
+    packets:
+    - 2|\x01\x03
+    - 3|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 2
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - '1|\x00\x02\x00\x02\x00\x00\x00&Records: 2  Duplicates: 0  Warnings: 0'
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - '1|\x00\x02\x00"\x00\x00\x00(Rows matched: 2  Changed: 2  Warnings: 0'
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - '1|\x00\x00\x00\x02\x00\x00\x00&Records: 0  Duplicates: 0  Warnings: 0'
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 7
+    kind: command
+    packets: []
+    end: eof
+- id: atk-write-tls-status
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: tls
+    packets: []
+    end: ok
+  - step: 2
+    kind: login
+    packets:
+    - 3|\x01\x03
+    - 4|\x00\x00\x00\x02@\x00\x00\x00\x10\x01\x0e\x0dnorthwind_erp
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\x02
+    - 2|\x03def\x12performance_schema\x0esession_status\x0esession_status\x0dVariable_name\x0dVariable_name\x0c\xff\x00\x00\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 3|\x03def\x12performance_schema\x0esession_status\x0esession_status\x05Value\x05Value\x0c\xff\x00\x00\x10\x00\x00\xfd\x00\x00\x00\x00\x00
+    - 4|\x0aSsl_cipher\x16TLS_AES_256_GCM_SHA384
+    - 5|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\x02
+    - 2|\x03def\x12performance_schema\x0esession_status\x0esession_status\x0dVariable_name\x0dVariable_name\x0c\xff\x00\x00\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 3|\x03def\x12performance_schema\x0esession_status\x0esession_status\x05Value\x05Value\x0c\xff\x00\x00\x10\x00\x00\xfd\x00\x00\x00\x00\x00
+    - 4|\x0bSsl_version\x07TLSv1.3
+    - 5|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x12performance_schema\x0esession_status\x0esession_status\x0evariable_value\x0eVARIABLE_VALUE\x0c\xff\x00\x00\x10\x00\x00\xfd\x00\x00\x00\x00\x00
+    - 3|\x16TLS_AES_256_GCM_SHA384
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 6
+    kind: command
+    packets: []
+    end: eof
+- id: atk-read-conditions
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: login
+    packets:
+    - 2|\x01\x03
+    - 3|\x00\x00\x00\x02@\x00\x00\x00\x10\x01\x0e\x0dnorthwind_erp
+    end: ok
+  - step: 2
+    kind: query
+    packets:
+    - 1|\x05
+    - 2|\x03def\x0dnorthwind_erp\x09customers\x09customers\x02id\x02id\x0c?\x00\x0a\x00\x00\x00\x03#B\x00\x00\x00
+    - 3|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04name\x04name\x0c\xff\x00\xe0\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 4|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04city\x04city\x0c\xff\x00@\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 5|\x03def\x0dnorthwind_erp\x09customers\x09customers\x05email\x05email\x0c\xff\x00\x80\x02\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 6|\x03def\x0dnorthwind_erp\x09customers\x09customers\x0acreated_at\x0acreated_at\x0c?\x00\x13\x00\x00\x00\x0c\x81\x10\x00\x00\x00
+    - 7|\x011\x0fThe Daily Grind\x08Brighton\x19orders@dailygrind.example\x132019-05-02 10:11:00
+    - 8|\x012\x0dHotel Marlowe\x06London\x1fpurchasing@hotelmarlowe.example\x132020-02-17 08:40:00
+    - 9|\x013\x11Greenleaf Grocers\x05Leeds\x18buying@greenleaf.example\x132023-09-29 15:05:00
+    - 10|\xfe\x00\x00"\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\x05
+    - 2|\x03def\x0dnorthwind_erp\x09customers\x09customers\x02id\x02id\x0c?\x00\x0a\x00\x00\x00\x03#B\x00\x00\x00
+    - 3|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04name\x04name\x0c\xff\x00\xe0\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 4|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04city\x04city\x0c\xff\x00@\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 5|\x03def\x0dnorthwind_erp\x09customers\x09customers\x05email\x05email\x0c\xff\x00\x80\x02\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 6|\x03def\x0dnorthwind_erp\x09customers\x09customers\x0acreated_at\x0acreated_at\x0c?\x00\x13\x00\x00\x00\x0c\x81\x10\x00\x00\x00
+    - 7|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\x05
+    - 2|\x03def\x0dnorthwind_erp\x09customers\x09customers\x02id\x02id\x0c?\x00\x0a\x00\x00\x00\x03#B\x00\x00\x00
+    - 3|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04name\x04name\x0c\xff\x00\xe0\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 4|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04city\x04city\x0c\xff\x00@\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 5|\x03def\x0dnorthwind_erp\x09customers\x09customers\x05email\x05email\x0c\xff\x00\x80\x02\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 6|\x03def\x0dnorthwind_erp\x09customers\x09customers\x0acreated_at\x0acreated_at\x0c?\x00\x13\x00\x00\x00\x0c\x81\x10\x00\x00\x00
+    - 7|\x011\x0fThe Daily Grind\x08Brighton\x19orders@dailygrind.example\x132019-05-02 10:11:00
+    - 8|\x012\x0dHotel Marlowe\x06London\x1fpurchasing@hotelmarlowe.example\x132020-02-17 08:40:00
+    - 9|\x013\x11Greenleaf Grocers\x05Leeds\x18buying@greenleaf.example\x132023-09-29 15:05:00
+    - 10|\xfe\x00\x00"\x00\x00\x00
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\x05
+    - 2|\x03def\x0dnorthwind_erp\x09customers\x09customers\x02id\x02id\x0c?\x00\x0a\x00\x00\x00\x03#B\x00\x00\x00
+    - 3|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04name\x04name\x0c\xff\x00\xe0\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 4|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04city\x04city\x0c\xff\x00@\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 5|\x03def\x0dnorthwind_erp\x09customers\x09customers\x05email\x05email\x0c\xff\x00\x80\x02\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 6|\x03def\x0dnorthwind_erp\x09customers\x09customers\x0acreated_at\x0acreated_at\x0c?\x00\x13\x00\x00\x00\x0c\x81\x10\x00\x00\x00
+    - 7|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\x05
+    - 2|\x03def\x0dnorthwind_erp\x09customers\x09customers\x02id\x02id\x0c?\x00\x0a\x00\x00\x00\x03#B\x00\x00\x00
+    - 3|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04name\x04name\x0c\xff\x00\xe0\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 4|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04city\x04city\x0c\xff\x00@\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 5|\x03def\x0dnorthwind_erp\x09customers\x09customers\x05email\x05email\x0c\xff\x00\x80\x02\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 6|\x03def\x0dnorthwind_erp\x09customers\x09customers\x0acreated_at\x0acreated_at\x0c?\x00\x13\x00\x00\x00\x0c\x81\x10\x00\x00\x00
+    - 7|\x011\x0fThe Daily Grind\x08Brighton\x19orders@dailygrind.example\x132019-05-02 10:11:00
+    - 8|\x012\x0dHotel Marlowe\x06London\x1fpurchasing@hotelmarlowe.example\x132020-02-17 08:40:00
+    - 9|\x013\x11Greenleaf Grocers\x05Leeds\x18buying@greenleaf.example\x132023-09-29 15:05:00
+    - 10|\xfe\x00\x00"\x00\x00\x00
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\x05
+    - 2|\x03def\x0dnorthwind_erp\x09customers\x09customers\x02id\x02id\x0c?\x00\x0a\x00\x00\x00\x03#B\x00\x00\x00
+    - 3|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04name\x04name\x0c\xff\x00\xe0\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 4|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04city\x04city\x0c\xff\x00@\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 5|\x03def\x0dnorthwind_erp\x09customers\x09customers\x05email\x05email\x0c\xff\x00\x80\x02\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 6|\x03def\x0dnorthwind_erp\x09customers\x09customers\x0acreated_at\x0acreated_at\x0c?\x00\x13\x00\x00\x00\x0c\x81\x10\x00\x00\x00
+    - 7|\x011\x0fThe Daily Grind\x08Brighton\x19orders@dailygrind.example\x132019-05-02 10:11:00
+    - 8|\x012\x0dHotel Marlowe\x06London\x1fpurchasing@hotelmarlowe.example\x132020-02-17 08:40:00
+    - 9|\x013\x11Greenleaf Grocers\x05Leeds\x18buying@greenleaf.example\x132023-09-29 15:05:00
+    - 10|\xfe\x00\x00"\x00\x00\x00
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04name\x04name\x0c\xff\x00\xe0\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 3|\x0fThe Daily Grind
+    - 4|\x0dHotel Marlowe
+    - 5|\x11Greenleaf Grocers
+    - 6|\xfe\x00\x00"\x00\x00\x00
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\x05
+    - 2|\x03def\x0dnorthwind_erp\x09customers\x09customers\x02id\x02id\x0c?\x00\x0a\x00\x00\x00\x03#B\x00\x00\x00
+    - 3|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04name\x04name\x0c\xff\x00\xe0\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 4|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04city\x04city\x0c\xff\x00@\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 5|\x03def\x0dnorthwind_erp\x09customers\x09customers\x05email\x05email\x0c\xff\x00\x80\x02\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 6|\x03def\x0dnorthwind_erp\x09customers\x09customers\x0acreated_at\x0acreated_at\x0c?\x00\x13\x00\x00\x00\x0c\x81\x10\x00\x00\x00
+    - 7|\xfe\x00\x00"\x00\x00\x00
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\x05
+    - 2|\x03def\x0dnorthwind_erp\x09customers\x09customers\x02id\x02id\x0c?\x00\x0a\x00\x00\x00\x03#B\x00\x00\x00
+    - 3|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04name\x04name\x0c\xff\x00\xe0\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 4|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04city\x04city\x0c\xff\x00@\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 5|\x03def\x0dnorthwind_erp\x09customers\x09customers\x05email\x05email\x0c\xff\x00\x80\x02\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 6|\x03def\x0dnorthwind_erp\x09customers\x09customers\x0acreated_at\x0acreated_at\x0c?\x00\x13\x00\x00\x00\x0c\x81\x10\x00\x00\x00
+    - 7|\x011\x0fThe Daily Grind\x08Brighton\x19orders@dailygrind.example\x132019-05-02 10:11:00
+    - 8|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 11
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x0dnorthwind_erp\x09customers\x09customers\x02id\x02id\x0c?\x00\x0a\x00\x00\x00\x03#B\x00\x00\x00
+    - 3|\x011
+    - 4|\x012
+    - 5|\x013
+    - 6|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 12
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x08COUNT(*)\x00\x0c?\x00\x15\x00\x00\x00\x08\x81\x00\x00\x00\x00
+    - 3|\x013
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 13
+    kind: query
+    packets:
+    - 1|\x05
+    - 2|\x03def\x0dnorthwind_erp\x09customers\x09customers\x02id\x02id\x0c?\x00\x0a\x00\x00\x00\x03#B\x00\x00\x00
+    - 3|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04name\x04name\x0c\xff\x00\xe0\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 4|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04city\x04city\x0c\xff\x00@\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 5|\x03def\x0dnorthwind_erp\x09customers\x09customers\x05email\x05email\x0c\xff\x00\x80\x02\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 6|\x03def\x0dnorthwind_erp\x09customers\x09customers\x0acreated_at\x0acreated_at\x0c?\x00\x13\x00\x00\x00\x0c\x81\x10\x00\x00\x00
+    - 7|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 14
+    kind: query
+    packets:
+    - 1|\x05
+    - 2|\x03def\x0dnorthwind_erp\x09customers\x09customers\x02id\x02id\x0c?\x00\x0a\x00\x00\x00\x03#B\x00\x00\x00
+    - 3|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04name\x04name\x0c\xff\x00\xe0\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 4|\x03def\x0dnorthwind_erp\x09customers\x09customers\x04city\x04city\x0c\xff\x00@\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 5|\x03def\x0dnorthwind_erp\x09customers\x09customers\x05email\x05email\x0c\xff\x00\x80\x02\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 6|\x03def\x0dnorthwind_erp\x09customers\x09customers\x0acreated_at\x0acreated_at\x0c?\x00\x13\x00\x00\x00\x0c\x81\x10\x00\x00\x00
+    - 7|\x011\x0fThe Daily Grind\x08Brighton\x19orders@dailygrind.example\x132019-05-02 10:11:00
+    - 8|\x012\x0dHotel Marlowe\x06London\x1fpurchasing@hotelmarlowe.example\x132020-02-17 08:40:00
+    - 9|\x013\x11Greenleaf Grocers\x05Leeds\x18buying@greenleaf.example\x132023-09-29 15:05:00
+    - 10|\xfe\x00\x00"\x00\x00\x00
+    end: ok
+  - step: 15
+    kind: command
+    packets: []
+    end: eof
+- id: atk-read-no-database
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: login
+    packets:
+    - 2|\x01\x03
+    - 3|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 2
+    kind: query
+    packets:
+    - 1|\xff\x16\x04#3D000No database selected
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\xff\x16\x04#3D000No database selected
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\xff\x16\x04#3D000No database selected
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\xff\x16\x04#3D000No database selected
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\xff\x16\x04#3D000No database selected
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\xff\x16\x04#3D000No database selected
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\xff\x16\x04#3D000No database selected
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\xff\x16\x04#3D000No database selected
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\xff\x16\x04#3D000No database selected
+    end: ok
+  - step: 11
+    kind: query
+    packets:
+    - 1|\xff\x19\x04#42000Unknown database 'NORTHWIND_ERP'
+    end: ok
+  - step: 12
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02@\x00\x00\x00\x15\x01\x13\x12information_schema
+    end: ok
+  - step: 13
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x06TABLES\x06tables%Tables_in_information_schema (TABLE%)%Tables_in_information_schema (TABLE%)\x0c\xff\x00\x00\x01\x00\x00\xfd\x81\x10\x00\x00\x00
+    - 3|\x06TABLES
+    - 4|\x16TABLESPACES_EXTENSIONS
+    - 5|\x11TABLES_EXTENSIONS
+    - 6|\x11TABLE_CONSTRAINTS
+    - 7|\x1cTABLE_CONSTRAINTS_EXTENSIONS
+    - 8|\x10TABLE_PRIVILEGES
+    - 9|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 14
+    kind: command
+    packets: []
+    end: eof
+- id: atk-write-grants-recorded
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: login
+    packets:
+    - 2|\x01\x03
+    - 3|\x00\x00\x00\x02@\x00\x00\x00\x10\x01\x0e\x0dnorthwind_erp
+    end: ok
+  - step: 2
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x14Grants for erp_app@%\x00\x0c\xff\x00\x00\x10\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|#GRANT USAGE ON *.* TO `erp_app`@`%`
+    - 4|*GRANT SELECT ON `mysql`.* TO `erp_app`@`%`
+    - 5|;GRANT ALL PRIVILEGES ON `northwind\\_erp`.* TO `erp_app`@`%`
+    - 6|<GRANT INSERT ON `northwind_erp`.`customers` TO `erp_app`@`%`
+    - 7|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\xffu\x04#42000There is no such grant defined for user 'erp_app' on host '%'
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x14Grants for erp_app@%\x00\x0c\xff\x00\x00\x10\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|\xfc\x83\x01GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, SHUTDOWN, PROCESS, FILE, REFERENCES, INDEX, ALTER, SHOW DATABASES, SUPER, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER, CREATE TABLESPACE, CREATE ROLE, DROP ROLE ON *.* TO `erp_app`@`%` WITH GRANT OPTION
+    - 4|\xfcP\x03GRANT ALLOW_NONEXISTENT_DEFINER,APPLICATION_PASSWORD_ADMIN,AUDIT_ABORT_EXEMPT,AUDIT_ADMIN,AUTHENTICATION_POLICY_ADMIN,BACKUP_ADMIN,BINLOG_ADMIN,BINLOG_ENCRYPTION_ADMIN,CLONE_ADMIN,CONNECTION_ADMIN,ENCRYPTION_KEY_ADMIN,FIREWALL_EXEMPT,FLUSH_OPTIMIZER_COSTS,FLUSH_PRIVILEGES,FLUSH_STATUS,FLUSH_TABLES,FLUSH_USER_RESOURCES,GROUP_REPLICATION_ADMIN,GROUP_REPLICATION_STREAM,INNODB_REDO_LOG_ARCHIVE,INNODB_REDO_LOG_ENABLE,OPTIMIZE_LOCAL_TABLE,PASSWORDLESS_USER_ADMIN,PERSIST_RO_VARIABLES_ADMIN,REPLICATION_APPLIER,REPLICATION_SLAVE_ADMIN,RESOURCE_GROUP_ADMIN,RESOURCE_GROUP_USER,ROLE_ADMIN,SENSITIVE_VARIABLES_OBSERVER,SERVICE_CONNECTION_ADMIN,SESSION_VARIABLES_ADMIN,SET_ANY_DEFINER,SHOW_ROUTINE,SYSTEM_USER,SYSTEM_VARIABLES_ADMIN,TABLE_ENCRYPTION_ADMIN,TELEMETRY_LOG_ADMIN,TRANSACTION_GTID_TAG,XA_RECOVER_ADMIN ON *.* TO `erp_app`@`%` WITH GRANT OPTION
+    - 5|*GRANT SELECT ON `mysql`.* TO `erp_app`@`%`
+    - 6|<GRANT INSERT ON `northwind_erp`.`customers` TO `erp_app`@`%`
+    - 7|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x11Grants for root@%\x00\x0c\xff\x00\x00\x10\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|\xfcp\x01GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, RELOAD, PROCESS, FILE, REFERENCES, INDEX, ALTER, SHOW DATABASES, SUPER, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER, CREATE TABLESPACE, CREATE ROLE, DROP ROLE ON *.* TO `root`@`%` WITH GRANT OPTION
+    - 4|\xfcM\x03GRANT ALLOW_NONEXISTENT_DEFINER,APPLICATION_PASSWORD_ADMIN,AUDIT_ABORT_EXEMPT,AUDIT_ADMIN,AUTHENTICATION_POLICY_ADMIN,BACKUP_ADMIN,BINLOG_ADMIN,BINLOG_ENCRYPTION_ADMIN,CLONE_ADMIN,CONNECTION_ADMIN,ENCRYPTION_KEY_ADMIN,FIREWALL_EXEMPT,FLUSH_OPTIMIZER_COSTS,FLUSH_PRIVILEGES,FLUSH_STATUS,FLUSH_TABLES,FLUSH_USER_RESOURCES,GROUP_REPLICATION_ADMIN,GROUP_REPLICATION_STREAM,INNODB_REDO_LOG_ARCHIVE,INNODB_REDO_LOG_ENABLE,OPTIMIZE_LOCAL_TABLE,PASSWORDLESS_USER_ADMIN,PERSIST_RO_VARIABLES_ADMIN,REPLICATION_APPLIER,REPLICATION_SLAVE_ADMIN,RESOURCE_GROUP_ADMIN,RESOURCE_GROUP_USER,ROLE_ADMIN,SENSITIVE_VARIABLES_OBSERVER,SERVICE_CONNECTION_ADMIN,SESSION_VARIABLES_ADMIN,SET_ANY_DEFINER,SHOW_ROUTINE,SYSTEM_USER,SYSTEM_VARIABLES_ADMIN,TABLE_ENCRYPTION_ADMIN,TELEMETRY_LOG_ADMIN,TRANSACTION_GTID_TAG,XA_RECOVER_ADMIN ON *.* TO `root`@`%` WITH GRANT OPTION
+    - 5|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 11
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 12
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 13
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x14Grants for erp_app@%\x00\x0c\xff\x00\x00\x10\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|#GRANT USAGE ON *.* TO `erp_app`@`%`
+    - 4|;GRANT ALL PRIVILEGES ON `northwind\\_erp`.* TO `erp_app`@`%`
+    - 5|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 14
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 15
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x11Grants for root@%\x00\x0c\xff\x00\x00\x10\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|\xfc\x80\x01GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, SHUTDOWN, PROCESS, FILE, REFERENCES, INDEX, ALTER, SHOW DATABASES, SUPER, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER, CREATE TABLESPACE, CREATE ROLE, DROP ROLE ON *.* TO `root`@`%` WITH GRANT OPTION
+    - 4|\xfcM\x03GRANT ALLOW_NONEXISTENT_DEFINER,APPLICATION_PASSWORD_ADMIN,AUDIT_ABORT_EXEMPT,AUDIT_ADMIN,AUTHENTICATION_POLICY_ADMIN,BACKUP_ADMIN,BINLOG_ADMIN,BINLOG_ENCRYPTION_ADMIN,CLONE_ADMIN,CONNECTION_ADMIN,ENCRYPTION_KEY_ADMIN,FIREWALL_EXEMPT,FLUSH_OPTIMIZER_COSTS,FLUSH_PRIVILEGES,FLUSH_STATUS,FLUSH_TABLES,FLUSH_USER_RESOURCES,GROUP_REPLICATION_ADMIN,GROUP_REPLICATION_STREAM,INNODB_REDO_LOG_ARCHIVE,INNODB_REDO_LOG_ENABLE,OPTIMIZE_LOCAL_TABLE,PASSWORDLESS_USER_ADMIN,PERSIST_RO_VARIABLES_ADMIN,REPLICATION_APPLIER,REPLICATION_SLAVE_ADMIN,RESOURCE_GROUP_ADMIN,RESOURCE_GROUP_USER,ROLE_ADMIN,SENSITIVE_VARIABLES_OBSERVER,SERVICE_CONNECTION_ADMIN,SESSION_VARIABLES_ADMIN,SET_ANY_DEFINER,SHOW_ROUTINE,SYSTEM_USER,SYSTEM_VARIABLES_ADMIN,TABLE_ENCRYPTION_ADMIN,TELEMETRY_LOG_ADMIN,TRANSACTION_GTID_TAG,XA_RECOVER_ADMIN ON *.* TO `root`@`%` WITH GRANT OPTION
+    - 5|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 16
+    kind: command
+    packets: []
+    end: eof

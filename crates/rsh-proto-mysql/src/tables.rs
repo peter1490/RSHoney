@@ -8,11 +8,13 @@
 //! persona's miss answer). Work is bounded by the descriptor's row counts and by the limits in
 //! this module.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::{self, CatalogSpec, Handled, TableData, TableState};
 use crate::codec::{column_flags, status};
 use crate::responder::{
     Cell, ColumnSpec, Effect, ErrorOut, ErrorRef, QueryRequest, SelectVariables, StatementResult,
@@ -51,6 +53,8 @@ pub enum RowSource {
     Recorded,
     /// One row (name, value) per variable of the session.
     SessionVariables,
+    /// One row (name, value) per variable of the session, with the GLOBAL value.
+    GlobalVariables,
 }
 
 /// The rows recorded cover only these values of one column.
@@ -61,6 +65,13 @@ pub struct Partial {
     pub column: String,
     /// Values whose rows are all recorded.
     pub values: Vec<String>,
+    /// A query restricted to names of `name_column` is answered when every row of this table
+    /// with such a name has one of `values` in `column`.
+    #[serde(default)]
+    pub listing: Option<String>,
+    /// The column of names, here and in `listing`.
+    #[serde(default)]
+    pub name_column: Option<String>,
 }
 
 /// A recorded table.
@@ -111,6 +122,209 @@ pub struct TableSpec {
     /// Reading it is reported as needing a stateful server ([`RecordedResponder::escalates`]).
     #[serde(default)]
     pub escalate: bool,
+}
+
+impl TableSpec {
+    /// A table of these columns and no recorded rows, for one a session holds.
+    pub(crate) fn computed(schema: &str, name: &str, columns: Vec<ColumnSpec>) -> Self {
+        Self {
+            id: "session".into(),
+            schema: schema.to_owned(),
+            name: name.to_owned(),
+            names: ColumnNames::Written,
+            columns,
+            rows: Vec::new(),
+            rows_from: RowSource::Recorded,
+            when: When::default(),
+            status_add: 0,
+            warnings: 0,
+            partial: None,
+            indexed: Vec::new(),
+            covering: false,
+            index_order: Vec::new(),
+            escalate: false,
+        }
+    }
+}
+
+/// A statement whose answer cannot be told: nothing else may answer it either.
+pub(crate) struct Unknowable;
+
+#[allow(
+    clippy::large_enum_variant,
+    reason = "made and taken apart within one read; a box would allocate on every read"
+)]
+enum Resolved<'a> {
+    Table(Cow<'a, TableSpec>),
+    Error(Box<StatementResult>),
+    /// Not something the recorded tables or the session know.
+    Unrecorded,
+}
+
+/// The rows a condition keeps.
+pub(crate) struct Filtered {
+    pub(crate) keep: Vec<usize>,
+    /// The condition is read through an index.
+    pub(crate) indexed: bool,
+    /// Error keys with the value and column of the conversions the server warns about.
+    pub(crate) warnings: Vec<(&'static str, String, String)>,
+}
+
+/// The rows of `rows` that the condition `toks` (without `WHERE`) accepts.
+pub(crate) fn filter(
+    req: &QueryRequest<'_>,
+    table: &TableSpec,
+    database: &str,
+    name: &str,
+    toks: &[Token],
+    rows: &[Vec<Cell>],
+) -> Result<Filtered, Refused> {
+    let scope = Scope {
+        table,
+        written: name.to_owned(),
+        schema: database.to_owned(),
+    };
+    let condition = parse_where(req, &scope, toks)?;
+    let mut coercions = Coercions::default();
+    let keep = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            condition
+                .as_ref()
+                .is_none_or(|c| c.holds(table, r, &mut coercions))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if coercions.fatal.is_some() {
+        return Err(Refused::Unhandled);
+    }
+    let indexed = condition.as_ref().is_some_and(|c| {
+        c.uses(&|i| {
+            table.columns.get(i).is_some_and(|column| {
+                table
+                    .indexed
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(column.name.as_str()))
+            })
+        })
+    });
+    Ok(Filtered {
+        indexed,
+        keep,
+        warnings: coercions.warnings(table),
+    })
+}
+
+/// The statement with its comments removed and one space wherever there was any, strings in
+/// single quotes: what the `SHOW` patterns are written for.
+fn canonical_text(req: &QueryRequest<'_>) -> Option<String> {
+    let raw = &req.statement.raw;
+    if raw.len() > MAX_SHOW_STATEMENT {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut end = None;
+    for t in statement_tokens(&req.statement.tokens) {
+        if end.is_some_and(|e| e < t.span.start) {
+            out.push(' ');
+        }
+        end = Some(t.span.end);
+        let written = raw.get(t.span.clone())?;
+        match written
+            .strip_prefix('"')
+            .and_then(|w| w.strip_suffix('"'))
+            .filter(|_| t.kind == TokenKind::String)
+        {
+            Some(inner) => {
+                out.push('\'');
+                out.push_str(&inner.replace("\"\"", "\"").replace('\'', "''"));
+                out.push('\'');
+            }
+            None => out.push_str(written),
+        }
+    }
+    Some(out)
+}
+
+/// `[schema.]name [[AS] alias]` and what follows it.
+type From<'t> = (Option<String>, String, Option<String>, &'t [Token]);
+
+fn from_clause<'t>(req: &QueryRequest<'_>, rest: &'t [Token]) -> Option<From<'t>> {
+    let (schema, name, mut used) = match rest {
+        [a, dot, b, ..] if is_name(a) && dot.is_punct(".") && is_name(b) => {
+            (Some(name_of(req, a)), name_of(req, b), 3)
+        }
+        [a, ..] if is_name(a) => (None, name_of(req, a), 1),
+        _ => return None,
+    };
+    let mut alias = None;
+    if rest.get(used).is_some_and(|t| t.is_word("as")) {
+        used += 1;
+        let t = rest.get(used)?;
+        alias = is_name(t).then(|| name_of(req, t));
+        alias.as_ref()?;
+        used += 1;
+    } else if let Some(t) = rest.get(used)
+        && is_name(t)
+        && ![
+            "where",
+            "order",
+            "limit",
+            "group",
+            "union",
+            "join",
+            "having",
+            "into",
+            "for",
+            "lock",
+            "procedure",
+            "left",
+            "right",
+            "inner",
+            "cross",
+            "natural",
+            "use",
+            "force",
+            "ignore",
+            "partition",
+            "window",
+        ]
+        .iter()
+        .any(|w| t.is_word(w))
+    {
+        alias = Some(name_of(req, t));
+        used += 1;
+    }
+    Some((schema, name, alias, rest.get(used..)?))
+}
+
+/// Columns a query reads.
+fn columns_read(
+    outputs: &[Output],
+    condition: Option<&Condition>,
+    order: &[(usize, bool)],
+) -> BTreeSet<usize> {
+    let mut out: BTreeSet<usize> = order.iter().map(|o| o.0).collect();
+    let args = |a: &[Arg], out: &mut BTreeSet<usize>| {
+        out.extend(a.iter().filter_map(|a| match a {
+            Arg::Column(i) => Some(*i),
+            Arg::Literal(_) => None,
+        }))
+    };
+    for o in outputs {
+        match &o.kind {
+            OutputKind::Column(i) | OutputKind::Count(Some(i)) => {
+                out.insert(*i);
+            }
+            OutputKind::GroupConcat { args: a, .. } | OutputKind::Concat(a) => args(a, &mut out),
+            OutputKind::Count(None) | OutputKind::Literal(..) => {}
+        }
+    }
+    if let Some(c) = condition {
+        c.columns(&mut out);
+    }
+    out
 }
 
 /// A `SHOW` (or `DESCRIBE`) statement that lists a table's rows.
@@ -181,6 +395,9 @@ pub struct FunctionSpec {
     /// Sessions it applies to.
     #[serde(default)]
     pub when: When,
+    /// Key of the descriptor's `catalog.errors` whose text is the warning it raises.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 /// Column layouts and known functions for select lists.
@@ -308,36 +525,51 @@ pub(crate) struct Recorded<'a> {
     pub(crate) variables: Option<&'a SelectVariables>,
     pub(crate) compiled: &'a Tables,
     pub(crate) max_rows: usize,
+    pub(crate) catalog: Option<&'a CatalogSpec>,
 }
 
-impl Recorded<'_> {
+impl<'a> Recorded<'a> {
     /// Answers `req` from a `SHOW` rule, a recorded table or a list of expressions.
-    pub(crate) fn answer(&self, req: &QueryRequest<'_>) -> Option<StatementResult> {
+    pub(crate) fn answer(&self, req: &QueryRequest<'_>) -> Handled {
         let toks = statement_tokens(&req.statement.tokens);
-        let first = toks.first()?;
-        if first.ident_eq("select") {
-            return self.select(req, toks.get(1..)?);
-        }
-        if ["show", "describe", "desc", "explain"]
+        let Some(first) = toks.first() else {
+            return Handled::No;
+        };
+        let answer = if first.ident_eq("select") {
+            return match self.select_from(req, toks.get(1..).unwrap_or_default()) {
+                Ok(Some(r)) => Handled::one(r),
+                Ok(None) => Handled::No,
+                Err(Unknowable) => Handled::Miss,
+            };
+        } else if ["show", "describe", "desc", "explain"]
             .iter()
             .any(|w| first.ident_eq(w))
         {
-            return self.show(req);
-        }
-        None
+            self.show(req)
+        } else {
+            None
+        };
+        answer.map_or(Handled::No, Handled::one)
     }
 
-    fn table_by_id(&self, id: &str, req: &QueryRequest<'_>) -> Option<&TableSpec> {
+    /// The result of a `SELECT` given as its tokens, `select` first; `None` when it is not
+    /// handled.
+    pub(crate) fn select(&self, req: &QueryRequest<'_>, toks: &[Token]) -> Option<StatementResult> {
+        if !toks.first()?.ident_eq("select") {
+            return None;
+        }
+        self.select_from(req, toks.get(1..)?).ok().flatten()
+    }
+
+    pub(crate) fn table_by_id(&self, id: &str, req: &QueryRequest<'_>) -> Option<&'a TableSpec> {
         self.tables
             .iter()
             .find(|t| t.id == id && when_holds(&t.when, req))
     }
 
     fn show(&self, req: &QueryRequest<'_>) -> Option<StatementResult> {
-        let raw = req.statement.raw.trim().trim_end_matches(';').trim_end();
-        if raw.len() > MAX_SHOW_STATEMENT {
-            return None;
-        }
+        let raw = canonical_text(req)?;
+        let raw = raw.as_str();
         for (spec, re) in self.shows.iter().zip(&self.compiled.shows) {
             if !when_holds(&spec.when, req) {
                 continue;
@@ -397,11 +629,7 @@ impl Recorded<'_> {
                 rows.retain(|r| match r.get(i) {
                     Some(Cell::Value(v)) => {
                         let v = String::from_utf8_lossy(v);
-                        if spec.like_ignore_case {
-                            like_match(&pattern.to_lowercase(), &v.to_lowercase())
-                        } else {
-                            like_match(pattern, &v)
-                        }
+                        like_match(pattern, &v, spec.like_ignore_case || ignore_case)
                     }
                     _ => false,
                 });
@@ -417,6 +645,12 @@ impl Recorded<'_> {
                         && spec.like_suffix
                         && let Some(l) = &like
                     {
+                        // A pattern on `information_schema` is compared in capitals.
+                        let l = &if ignore_case {
+                            l.to_ascii_uppercase()
+                        } else {
+                            l.clone()
+                        };
                         def.name = format!("{} ({l})", def.name);
                         if !def.org_name.is_empty() {
                             def.org_name = format!("{} ({l})", def.org_name);
@@ -464,9 +698,14 @@ impl Recorded<'_> {
             })
     }
 
-    fn select(&self, req: &QueryRequest<'_>, toks: &[Token]) -> Option<StatementResult> {
+    fn select_from(
+        &self,
+        req: &QueryRequest<'_>,
+        toks: &[Token],
+    ) -> Result<Option<StatementResult>, Unknowable> {
         let mut toks = toks;
         let mut distinct = false;
+        let mut calc_rows = false;
         while let Some(t) = toks.first() {
             if [
                 "sql_no_cache",
@@ -478,31 +717,45 @@ impl Recorded<'_> {
             .iter()
             .any(|w| t.is_word(w))
             {
+            } else if t.is_word("sql_calc_found_rows") {
+                calc_rows = true;
             } else if t.is_word("distinct") {
                 distinct = true;
             } else {
                 break;
             }
-            toks = toks.get(1..)?;
+            let Some(rest) = toks.get(1..) else {
+                return Ok(None);
+            };
+            toks = rest;
         }
         let from = depth0(toks, |t| t.is_word("from"));
         let Some(from) = from else {
-            return self.expression_list(req, toks);
+            return Ok(if calc_rows {
+                None
+            } else {
+                self.expression_list(req, toks)
+            });
         };
-        let list = toks.get(..from)?;
-        let rest = toks.get(from + 1..)?;
+        let (Some(list), Some(rest)) = (toks.get(..from), toks.get(from.saturating_add(1)..))
+        else {
+            return Ok(None);
+        };
         if rest.len() == 1 && rest.first().is_some_and(|t| t.is_word("dual")) {
-            return self.expression_list(req, list);
+            return Ok(self.expression_list(req, list));
         }
-        self.table_select(req, list, rest, distinct)
+        self.table_select(req, list, rest, distinct, calc_rows)
     }
 
     /// `SELECT f(), 1, 'a', @@v …` without a table.
     fn expression_list(&self, req: &QueryRequest<'_>, toks: &[Token]) -> Option<StatementResult> {
         let ex = self.expressions?;
-        let toks = match toks {
-            [rest @ .., l, n] if l.is_word("limit") && n.kind == TokenKind::Number => rest,
-            _ => toks,
+        let (toks, limit) = match depth0(toks, |t| t.is_word("limit")) {
+            Some(at) => (
+                toks.get(..at)?,
+                parse_limit(toks.get(at.saturating_add(1)..)?)?,
+            ),
+            None => (toks, parse_limit(&[])?),
         };
         let items = split_top(toks, ",");
         if items.is_empty() || items.len() > MAX_ITEMS {
@@ -519,6 +772,7 @@ impl Recorded<'_> {
         let mut columns = Vec::new();
         let mut row = Vec::new();
         let mut warnings = 0u16;
+        let mut notes = Vec::new();
         let mut delay_ms = 0u64;
         for item in items {
             let (expr, alias) = split_alias(item)?;
@@ -553,6 +807,15 @@ impl Recorded<'_> {
                         (f.expr == exact || f.expr == loose) && when_holds(&f.when, req)
                     })?;
                     warnings = warnings.saturating_add(f.warnings);
+                    if let (Some(key), Some(catalog)) = (&f.note, self.catalog) {
+                        notes.extend(catalog::note_of(
+                            catalog,
+                            req,
+                            catalog::NoteLevel::Warning,
+                            key,
+                            &[],
+                        ));
+                    }
                     if f.delay {
                         let secs = expr
                             .iter()
@@ -573,12 +836,303 @@ impl Recorded<'_> {
             columns.push(def);
             row.push(cell);
         }
-        let mut r = StatementResult::with_rows("expressions", columns, vec![row]);
+        let mut r = StatementResult::with_rows("expressions", columns, limit.apply(vec![row]));
         r.warnings = warnings;
+        if !notes.is_empty() {
+            r.effects.push(Effect::Notes(notes));
+        }
         if delay_ms > 0 {
             r.effects.push(Effect::Delay(delay_ms.min(ex.max_delay_ms)));
         }
         Some(r)
+    }
+
+    /// The table a `SELECT` names, as the session sees it.
+    fn resolve_table(
+        &self,
+        req: &QueryRequest<'_>,
+        schema: &str,
+        name: &str,
+    ) -> Result<Resolved<'a>, Unknowable> {
+        let session = req.session;
+        let spec = self.catalog;
+        let missing = || {
+            spec.map(|c| {
+                let vars = [("db", schema), ("table", name)];
+                Resolved::Error(Box::new(catalog::error_result(
+                    c,
+                    req,
+                    "no_such_table",
+                    &vars,
+                )))
+            })
+        };
+        let unknown_database = || {
+            spec.map(|c| {
+                let vars = [("db", schema)];
+                Resolved::Error(Box::new(catalog::error_result(
+                    c,
+                    req,
+                    "unknown_database",
+                    &vars,
+                )))
+            })
+        };
+        if let Some(c) = spec {
+            let exists = catalog::database_exists(c, req, schema);
+            if !exists
+                && session.dropped_databases.iter().any(|d| d == schema)
+                && let Some(r) = unknown_database()
+            {
+                return Ok(r);
+            }
+            match session.catalog.table(schema, name).map(|t| &t.state) {
+                Some(TableState::Dropped) => return Ok(missing().unwrap_or(Resolved::Unrecorded)),
+                Some(TableState::Opaque) => return Err(Unknowable),
+                Some(TableState::Data(d)) => {
+                    let t = self
+                        .session_table(c, req, schema, name, d)
+                        .ok_or(Unknowable)?;
+                    return Ok(Resolved::Table(Cow::Owned(t)));
+                }
+                None if exists && session.created_databases.iter().any(|d| d == schema) => {
+                    return Ok(missing().unwrap_or(Resolved::Unrecorded));
+                }
+                None => {}
+            }
+        }
+        let same = |t: &TableSpec, a: &str, b: &str| {
+            if t.schema == "information_schema" {
+                a.eq_ignore_ascii_case(b)
+            } else {
+                a == b
+            }
+        };
+        let found = self.tables.iter().find(|t| {
+            !t.schema.is_empty()
+                && same(t, &t.schema, schema)
+                && same(t, &t.name, name)
+                && when_holds(&t.when, req)
+        });
+        if let Some(t) = found {
+            return Ok(Resolved::Table(Cow::Borrowed(t)));
+        }
+        let Some(c) = spec else {
+            return Ok(Resolved::Unrecorded);
+        };
+        let Some(access) = c.accounts.get(&session.user) else {
+            return Ok(Resolved::Unrecorded);
+        };
+        let ignores_case = c
+            .ignore_case_databases
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(schema));
+        if ignores_case || schema == "performance_schema" || schema == "sys" {
+            return Ok(Resolved::Unrecorded);
+        }
+        if !access.global && !access.databases.iter().any(|d| d == schema) {
+            let user = session.user.clone();
+            let ip = req.conn.peer.ip().to_string();
+            let vars = [
+                ("command", "SELECT"),
+                ("user", user.as_str()),
+                ("ip", ip.as_str()),
+                ("table", name),
+            ];
+            return Ok(Resolved::Error(Box::new(catalog::error_result(
+                c,
+                req,
+                "table_denied",
+                &vars,
+            ))));
+        }
+        if !catalog::database_exists(c, req, schema) {
+            return Ok(unknown_database().unwrap_or(Resolved::Unrecorded));
+        }
+        let listed = self
+            .table_by_id(&format!("tables.{schema}"), req)
+            .is_some_and(|t| {
+                rows_of(t, req, self.max_rows)
+                    .iter()
+                    .any(|r| matches!(r.first(), Some(Cell::Value(v)) if v == name.as_bytes()))
+            });
+        let recorded = self
+            .tables
+            .iter()
+            .any(|t| t.schema == schema && t.name == name);
+        if listed || recorded {
+            return Ok(Resolved::Unrecorded);
+        }
+        Ok(missing().unwrap_or(Resolved::Unrecorded))
+    }
+
+    /// The layout and rows of a table the session holds.
+    fn session_table(
+        &self,
+        spec: &CatalogSpec,
+        req: &QueryRequest<'_>,
+        schema: &str,
+        name: &str,
+        data: &TableData,
+    ) -> Option<TableSpec> {
+        let recorded = self
+            .tables
+            .iter()
+            .find(|t| t.schema == schema && t.name == name && when_holds(&t.when, req));
+        let mut columns = Vec::with_capacity(data.columns.len());
+        for c in &data.columns {
+            let own = recorded.and_then(|t| {
+                t.columns
+                    .iter()
+                    .find(|x| x.org_name.eq_ignore_ascii_case(&c.name))
+            });
+            columns.push(match own {
+                Some(x) => x.clone(),
+                None => catalog::column_spec(spec, schema, name, c)?,
+            });
+        }
+        let has = |n: &String| data.columns.iter().any(|c| c.name.eq_ignore_ascii_case(n));
+        let keys: Vec<String> = data
+            .columns
+            .iter()
+            .filter(|c| c.primary || c.unique)
+            .map(|c| c.name.clone())
+            .collect();
+        let indexed: Vec<String> = match recorded {
+            Some(t) => t.indexed.iter().filter(|n| has(n)).cloned().collect(),
+            None => keys,
+        };
+        let primary = data
+            .columns
+            .iter()
+            .filter(|c| c.primary)
+            .map(|c| c.name.clone())
+            .collect();
+        let mut t = TableSpec::computed(schema, name, columns);
+        t.indexed = indexed;
+        t.index_order = match recorded {
+            Some(r) => r.index_order.iter().filter(|n| has(n)).cloned().collect(),
+            None => primary,
+        };
+        t.covering = recorded.is_some_and(|r| r.covering);
+        t.status_add = recorded.map_or(status::NO_INDEX_USED, |r| r.status_add);
+        t.rows = data
+            .rows
+            .iter()
+            .map(|r| r.iter().map(|v| v.clone().map(ValueSpec::Text)).collect())
+            .collect();
+        Some(t)
+    }
+
+    /// Whether the recorded rows of a partially recorded table hold every row the condition
+    /// could accept.
+    fn complete(
+        &self,
+        req: &QueryRequest<'_>,
+        t: &TableSpec,
+        p: &Partial,
+        condition: Option<&Condition>,
+    ) -> bool {
+        let Some(condition) = condition else {
+            return false;
+        };
+        let Some(column) = column_index(t, &p.column) else {
+            return false;
+        };
+        let mut known = p.values.clone();
+        // What the session made is known whole.
+        known.extend(req.session.created_databases.iter().cloned());
+        if condition.restricted_to(column, &known) {
+            return true;
+        }
+        let (Some(listing), Some(name_column)) = (&p.listing, &p.name_column) else {
+            return false;
+        };
+        let Some(names) = column_index(t, name_column).and_then(|i| condition.values_of(i)) else {
+            return false;
+        };
+        let Some(listing) = self.table_by_id(listing, req) else {
+            return false;
+        };
+        let (Some(at_name), Some(at_column)) = (
+            column_index(listing, name_column),
+            column_index(listing, &p.column),
+        ) else {
+            return false;
+        };
+        rows_of(listing, req, self.max_rows).iter().all(|r| {
+            let text = |i: usize| match r.get(i) {
+                Some(Cell::Value(v)) => String::from_utf8_lossy(v).into_owned(),
+                _ => String::new(),
+            };
+            !names.iter().any(|n| n.eq_ignore_ascii_case(&text(at_name)))
+                || known
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(&text(at_column)))
+        })
+    }
+
+    /// The syntax error at a token.
+    fn syntax_error(&self, req: &QueryRequest<'_>, at: Option<&Token>) -> Option<StatementResult> {
+        let catalog = self.catalog?;
+        let t = at?;
+        let tail = req.statement.raw.get(t.span.start..)?;
+        let mut end = tail.len().min(80);
+        while !tail.is_char_boundary(end) {
+            end = end.saturating_sub(1);
+        }
+        let line = req
+            .statement
+            .raw
+            .get(..t.span.start)
+            .map_or(1, |s| s.matches('\n').count().saturating_add(1))
+            .to_string();
+        let vars = [("near", tail.get(..end)?), ("line", line.as_str())];
+        Some(catalog::error_result(catalog, req, "syntax", &vars))
+    }
+
+    /// The notes of the implicit conversions, and how many there were.
+    fn coercion_notes(
+        &self,
+        req: &QueryRequest<'_>,
+        t: &TableSpec,
+        c: &Coercions,
+    ) -> (Vec<catalog::Note>, u16) {
+        let found = c.warnings(t);
+        let count = u16::try_from(c.count()).unwrap_or(u16::MAX);
+        let Some(catalog) = self.catalog else {
+            return (Vec::new(), count);
+        };
+        let notes = found
+            .iter()
+            .filter_map(|(key, value, column)| {
+                let vars = [
+                    ("value", value.as_str()),
+                    ("column", column.as_str()),
+                    ("type", "datetime"),
+                    ("row", "1"),
+                ];
+                catalog::note_of(catalog, req, catalog::NoteLevel::Warning, key, &vars)
+            })
+            .collect();
+        (notes, count)
+    }
+
+    fn coercion_error(
+        &self,
+        req: &QueryRequest<'_>,
+        t: &TableSpec,
+        e: &Fatal,
+    ) -> Option<StatementResult> {
+        let _ = t;
+        match e {
+            Fatal::Datetime(value) => {
+                let catalog = self.catalog?;
+                let vars = [("value", value.as_str())];
+                Some(catalog::error_result(catalog, req, "wrong_datetime", &vars))
+            }
+            Fatal::Unknown => None,
+        }
     }
 
     fn table_select(
@@ -587,72 +1141,33 @@ impl Recorded<'_> {
         list: &[Token],
         rest: &[Token],
         distinct: bool,
-    ) -> Option<StatementResult> {
-        let ex = self.expressions?;
+        calc_rows: bool,
+    ) -> Result<Option<StatementResult>, Unknowable> {
+        let Some(ex) = self.expressions else {
+            return Ok(None);
+        };
         // FROM [schema.]name [[AS] alias]
-        let (schema, name, mut used) = match rest {
-            [a, dot, b, ..] if is_name(a) && dot.is_punct(".") && is_name(b) => {
-                (Some(name_of(req, a)), name_of(req, b), 3)
+        let Some((schema, name, alias, tail)) = from_clause(req, rest) else {
+            return Ok(None);
+        };
+        let Some(schema_name) = schema.or_else(|| req.session.database.clone()) else {
+            // A table named without any database (`dual` is none).
+            if self.catalog.is_none() || name.eq_ignore_ascii_case("dual") {
+                return Ok(None);
             }
-            [a, ..] if is_name(a) => (None, name_of(req, a), 1),
-            _ => return None,
+            let mut r = StatementResult::named("catalog:no_database");
+            r.error = Some(ErrorOut::Persona {
+                key: "no_database".into(),
+                vars: Vec::new(),
+            });
+            return Ok(Some(r));
         };
-        let mut alias = None;
-        if rest.get(used).is_some_and(|t| t.is_word("as")) {
-            used += 1;
-            let t = rest.get(used)?;
-            alias = is_name(t).then(|| name_of(req, t));
-            alias.as_ref()?;
-            used += 1;
-        } else if let Some(t) = rest.get(used)
-            && is_name(t)
-            && ![
-                "where",
-                "order",
-                "limit",
-                "group",
-                "union",
-                "join",
-                "having",
-                "into",
-                "for",
-                "lock",
-                "procedure",
-                "left",
-                "right",
-                "inner",
-                "cross",
-                "natural",
-                "use",
-                "force",
-                "ignore",
-                "partition",
-                "window",
-            ]
-            .iter()
-            .any(|w| t.is_word(w))
-        {
-            alias = Some(name_of(req, t));
-            used += 1;
-        }
-        let tail = rest.get(used..)?;
-        let schema_name = match &schema {
-            Some(s) => s.clone(),
-            None => req.session.database.clone()?,
+        let t = match self.resolve_table(req, &schema_name, &name)? {
+            Resolved::Table(t) => t,
+            Resolved::Error(r) => return Ok(Some(*r)),
+            Resolved::Unrecorded => return Ok(None),
         };
-        let t = self.tables.iter().find(|t| {
-            let same = |a: &str, b: &str| {
-                if t.schema == "information_schema" {
-                    a.eq_ignore_ascii_case(b)
-                } else {
-                    a == b
-                }
-            };
-            !t.schema.is_empty()
-                && same(&t.schema, &schema_name)
-                && same(&t.name, &name)
-                && when_holds(&t.when, req)
-        })?;
+        let t: &TableSpec = &t;
         let scope = Scope {
             table: t,
             written: alias.clone().unwrap_or_else(|| name.clone()),
@@ -669,22 +1184,22 @@ impl Recorded<'_> {
         {
             let end =
                 depth0(after, |t| t.is_word("order") || t.is_word("limit")).unwrap_or(after.len());
-            where_toks = after.get(..end)?;
+            where_toks = after.get(..end).unwrap_or_default();
             if where_toks.is_empty() {
-                return None;
+                return Ok(None);
             }
-            tail = after.get(end..)?;
+            tail = after.get(end..).unwrap_or_default();
         }
         if let [o, by, after @ ..] = tail
             && o.is_word("order")
             && by.is_word("by")
         {
             let end = depth0(after, |t| t.is_word("limit")).unwrap_or(after.len());
-            order_toks = after.get(..end)?;
+            order_toks = after.get(..end).unwrap_or_default();
             if order_toks.is_empty() {
-                return None;
+                return Ok(None);
             }
-            tail = after.get(end..)?;
+            tail = after.get(end..).unwrap_or_default();
         }
         if let [l, after @ ..] = tail
             && l.is_word("limit")
@@ -693,19 +1208,33 @@ impl Recorded<'_> {
             tail = &[];
         }
         if !tail.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let limit = parse_limit(limit_toks)?;
+        let Some(limit) = parse_limit(limit_toks) else {
+            return Ok(None);
+        };
 
         // Select list.
         let mut outputs = Vec::new();
-        for item in split_top(list, ",") {
+        for (position, item) in split_top(list, ",").into_iter().enumerate() {
             if outputs.len() > MAX_ITEMS {
-                return None;
+                return Ok(None);
             }
-            if let [star] = item
-                && star.is_punct("*")
-            {
+            // A bare `*` may only come first: anywhere else it is a syntax error.
+            if position > 0 && item.first().is_some_and(|t| t.is_punct("*")) {
+                return Ok(self.syntax_error(req, item.first()));
+            }
+            let star = match item {
+                [star] => star.is_punct("*"),
+                [q, dot, star] => {
+                    is_name(q)
+                        && dot.is_punct(".")
+                        && star.is_punct("*")
+                        && name_of(req, q).eq_ignore_ascii_case(&scope.written)
+                }
+                _ => false,
+            };
+            if star {
                 for (i, c) in t.columns.iter().enumerate() {
                     outputs.push(Output {
                         name: c.name.as_str().to_owned(),
@@ -714,30 +1243,28 @@ impl Recorded<'_> {
                 }
                 continue;
             }
-            let (expr, al) = split_alias(item)?;
+            let Some((expr, al)) = split_alias(item) else {
+                return Ok(None);
+            };
             let al = al.map(|a| alias_text(req, a));
             match self.output(req, &scope, expr, al) {
                 Ok(o) => outputs.push(o),
-                Err(Refused::Unhandled) => return None,
-                Err(Refused::Column(c)) => return unknown_column(req, ex, t, &c, "field list"),
+                Err(Refused::Unhandled) => return Ok(None),
+                Err(Refused::Column(c)) => return Ok(unknown_column(req, ex, t, &c, "field list")),
             }
         }
         if outputs.is_empty() || outputs.len() > MAX_ITEMS {
-            return None;
+            return Ok(None);
         }
         let condition = match parse_where(req, &scope, where_toks) {
             Ok(c) => c,
-            Err(Refused::Unhandled) => return None,
-            Err(Refused::Column(c)) => return unknown_column(req, ex, t, &c, "where clause"),
+            Err(Refused::Unhandled) => return Ok(None),
+            Err(Refused::Column(c)) => return Ok(unknown_column(req, ex, t, &c, "where clause")),
         };
-        if let Some(p) = &t.partial {
-            let i = column_index(t, &p.column)?;
-            if !condition
-                .as_ref()
-                .is_some_and(|c| c.restricted_to(i, &p.values))
-            {
-                return None;
-            }
+        if let Some(p) = &t.partial
+            && !self.complete(req, t, p, condition.as_ref())
+        {
+            return Ok(None);
         }
         let mut order = Vec::new();
         for key in split_top(order_toks, ",") {
@@ -752,8 +1279,13 @@ impl Recorded<'_> {
             // A position, or a name of the select list, which comes before the table's.
             let output = match expr {
                 [n] if n.kind == TokenKind::Number => {
-                    let n: usize = n.value.parse().ok()?;
-                    Some(outputs.get(n.checked_sub(1)?)?)
+                    let Ok(n) = n.value.parse::<usize>() else {
+                        return Ok(None);
+                    };
+                    let Some(o) = n.checked_sub(1).and_then(|n| outputs.get(n)) else {
+                        return Ok(None);
+                    };
+                    Some(o)
                 }
                 [n] if is_name(n) => {
                     let name = name_of(req, n);
@@ -765,12 +1297,12 @@ impl Recorded<'_> {
                 Some(OutputKind::Column(i)) => *i,
                 // Every row has the same value: nothing to order by.
                 Some(OutputKind::Literal(..)) => continue,
-                Some(_) => return None,
+                Some(_) => return Ok(None),
                 None => match column_ref(req, &scope, expr) {
                     Ok(i) => i,
-                    Err(Refused::Unhandled) => return None,
+                    Err(Refused::Unhandled) => return Ok(None),
                     Err(Refused::Column(c)) => {
-                        return unknown_column(req, ex, t, &c, "order clause");
+                        return Ok(unknown_column(req, ex, t, &c, "order clause"));
                     }
                 },
             };
@@ -785,9 +1317,22 @@ impl Recorded<'_> {
             )
         });
         let indexed = index_used(t, aggregated, &outputs, condition.as_ref(), &order);
-        let mut rows = rows_of(t, req, self.max_rows);
+        let listed = rows_of(t, req, self.max_rows);
+        let listing = catalog::listing_rows(self, req, t, listed).ok_or(Unknowable)?;
+        if !listing.unknown.is_empty()
+            && columns_read(&outputs, condition.as_ref(), &order)
+                .iter()
+                .any(|i| listing.unknown.contains(i))
+        {
+            return Err(Unknowable);
+        }
+        let mut rows = listing.rows;
+        let mut coercions = Coercions::default();
         if let Some(c) = &condition {
-            rows.retain(|r| c.holds(t, r));
+            rows.retain(|r| c.holds(t, r, &mut coercions));
+        }
+        if let Some(e) = coercions.fatal.take() {
+            return Ok(self.coercion_error(req, t, &e));
         }
         if indexed && !t.index_order.is_empty() {
             let keys: Vec<usize> = t
@@ -821,9 +1366,10 @@ impl Recorded<'_> {
                 )
             })
         {
-            return None;
+            return Ok(None);
         }
         let mut warnings = t.warnings;
+        let found;
         let out_rows = if aggregated {
             let mut row = Vec::new();
             for o in &outputs {
@@ -863,6 +1409,7 @@ impl Recorded<'_> {
                     _ => Cell::Null,
                 });
             }
+            found = 1;
             limit.apply(vec![row])
         } else {
             let mut projected: Vec<Vec<Cell>> = rows
@@ -894,22 +1441,46 @@ impl Recorded<'_> {
                     )
                 });
             }
+            found = projected.len();
             limit.apply(projected)
         };
 
         let s = subst(req, out_rows.len());
-        let columns = outputs
+        let Some(columns) = outputs
             .iter()
             .map(|o| self.output_def(&scope, ex, &s, o))
-            .collect::<Option<Vec<_>>>()?;
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        let found = if calc_rows { found } else { out_rows.len() };
         let mut r = StatementResult::with_rows(&format!("table:{}", t.id), columns, out_rows);
         r.status_add = if indexed {
             t.status_add & !status::NO_INDEX_USED
         } else {
             t.status_add
         };
+        let (mut notes, counted) = self.coercion_notes(req, t, &coercions);
+        warnings = warnings.saturating_add(counted);
+        if calc_rows {
+            warnings = warnings.saturating_add(1);
+            if let Some(catalog) = self.catalog {
+                notes.extend(catalog::note_of(
+                    catalog,
+                    req,
+                    catalog::NoteLevel::Warning,
+                    "calc_found_rows_deprecated",
+                    &[],
+                ));
+            }
+        }
         r.warnings = warnings;
-        Some(r)
+        r.effects
+            .push(Effect::FoundRows(u64::try_from(found).unwrap_or(u64::MAX)));
+        if !notes.is_empty() {
+            r.effects.push(Effect::Notes(notes));
+        }
+        Ok(Some(r))
     }
 
     fn output_def(
@@ -1058,8 +1629,29 @@ impl Recorded<'_> {
 }
 
 /// Whether such a query is answered from an index, so that the status does not say
-/// `no_index_used`: an aggregate over indexed columns, a condition on an indexed column, an
-/// order that starts with one, or (covering tables) only indexed columns without condition.
+/// Whether one key of a table of the session holds every column read. Its primary key's
+/// columns (`index_order`) are part of every key.
+fn covered(t: &TableSpec, outputs: &[Output]) -> bool {
+    let named = |i: usize, key: &String| {
+        t.columns
+            .get(i)
+            .is_some_and(|c| key.eq_ignore_ascii_case(c.name.as_str()))
+    };
+    let within = |key: Option<&String>| {
+        outputs.iter().all(|o| match o.kind {
+            OutputKind::Column(i) => {
+                t.index_order.iter().any(|p| named(i, p)) || key.is_some_and(|k| named(i, k))
+            }
+            OutputKind::Literal(..) => true,
+            _ => false,
+        })
+    };
+    !t.indexed.is_empty() && (within(None) || t.indexed.iter().any(|k| within(Some(k))))
+}
+
+/// `no_index_used`: a condition that reads by index, an aggregate over indexed columns only,
+/// an order that starts with an indexed column, or (covering tables) only indexed columns
+/// without condition.
 fn index_used(
     t: &TableSpec,
     aggregated: bool,
@@ -1067,6 +1659,16 @@ fn index_used(
     condition: Option<&Condition>,
     order: &[(usize, bool)],
 ) -> bool {
+    // A table of the session without a key is read whole, unless nothing can match.
+    if t.id == "session" && t.indexed.is_empty() {
+        return matches!(
+            condition,
+            Some(Condition::Constant {
+                value: false,
+                folds: true
+            })
+        );
+    }
     let indexed = |i: usize| {
         t.columns.get(i).is_some_and(|c| {
             t.indexed
@@ -1074,11 +1676,8 @@ fn index_used(
                 .any(|n| n.eq_ignore_ascii_case(c.name.as_str()))
         })
     };
-    if let Some(c) = condition {
-        return c.uses(&indexed);
-    }
-    if aggregated {
-        return outputs.iter().all(|o| match &o.kind {
+    let only_indexed = || {
+        outputs.iter().all(|o| match &o.kind {
             OutputKind::Count(None) => true,
             OutputKind::Count(Some(i)) => indexed(*i),
             OutputKind::Literal(..) => true,
@@ -1087,7 +1686,29 @@ fn index_used(
                 Arg::Literal(_) => true,
             }),
             _ => false,
-        });
+        })
+    };
+    // A condition that always holds is as none.
+    let condition = condition.filter(|c| {
+        !matches!(
+            c,
+            Condition::Constant {
+                value: true,
+                folds: true
+            }
+        )
+    });
+    if let Some(c) = condition {
+        let mut read = BTreeSet::new();
+        c.columns(&mut read);
+        return c.uses(&indexed)
+            || (aggregated && read.iter().all(|&i| indexed(i)) && only_indexed());
+    }
+    if aggregated {
+        return only_indexed();
+    }
+    if t.id == "session" && order.is_empty() {
+        return covered(t, outputs);
     }
     if order.first().is_some_and(|o| indexed(o.0)) {
         return true;
@@ -1119,14 +1740,19 @@ fn literal(
 ) -> Option<(crate::codec::ColumnDef, Cell)> {
     let number = |t: &Token| t.kind == TokenKind::Number && !t.value.contains(['e', 'E']);
     Some(match expr {
-        [t] if t.kind == TokenKind::String => {
-            let mut d = column_def(&ex.string, s, Some(&t.value));
-            d.length = u32_of(t.value.chars().count().saturating_mul(4));
-            (d, Cell::Value(t.value.clone().into_bytes()))
+        // Adjacent strings are one; the column is named after the first.
+        [first, ..] if expr.iter().all(|t| t.kind == TokenKind::String) => {
+            let value: String = expr.iter().map(|t| t.value.as_str()).collect();
+            let mut d = column_def(&ex.string, s, Some(&first.value));
+            d.length = u32_of(value.chars().count().saturating_mul(4));
+            (d, Cell::Value(value.into_bytes()))
         }
-        [t] if number(t) => number_literal(ex, s, &t.value, false)?,
+        [t] if number(t) => number_literal(ex, s, &t.value, false, &t.value)?,
         [sign, t] if (sign.is_punct("-") || sign.is_punct("+")) && number(t) => {
-            number_literal(ex, s, &t.value, sign.is_punct("-"))?
+            let negative = sign.is_punct("-");
+            // `+1` is named `1`, `- 1` as written.
+            let name = if negative { written } else { &t.value };
+            number_literal(ex, s, &t.value, negative, name)?
         }
         [t] if t.is_word("null") => (column_def(&ex.null, s, Some("NULL")), Cell::Null),
         [t] if t.is_word("true") || t.is_word("false") => (
@@ -1137,27 +1763,51 @@ fn literal(
     })
 }
 
+/// A number literal: the value is printed without the zeros that do not count, the length
+/// follows the digits as written.
 fn number_literal(
     ex: &Expressions,
     s: &Subst<'_>,
     digits: &str,
     negative: bool,
+    name: &str,
 ) -> Option<(crate::codec::ColumnDef, Cell)> {
-    let text = if negative {
-        format!("-{digits}")
-    } else {
-        digits.to_owned()
-    };
+    let (integer, fraction) = digits
+        .split_once('.')
+        .map_or((digits, None), |(i, f)| (i, Some(f)));
     let count = digits.bytes().filter(u8::is_ascii_digit).count();
-    let d = if let Some((_, fraction)) = digits.split_once('.') {
-        let mut d = column_def(&ex.decimal, s, Some(&text));
-        d.length = u32_of(count.saturating_add(2));
+    let integer = integer.trim_start_matches('0');
+    let integer = if integer.is_empty() { "0" } else { integer };
+    let fraction = fraction.unwrap_or_default();
+    let zero = integer == "0" && fraction.bytes().all(|b| b == b'0');
+    let sign = if negative && !zero { "-" } else { "" };
+    let text = if fraction.is_empty() {
+        format!("{sign}{integer}")
+    } else {
+        format!("{sign}{integer}.{fraction}")
+    };
+    let d = if digits.contains('.') {
+        let mut d = column_def(&ex.decimal, s, Some(name));
+        let point = usize::from(!fraction.is_empty());
+        d.length = u32_of(count.saturating_add(1).saturating_add(point));
         d.decimals = u8::try_from(fraction.len()).unwrap_or(30).min(30);
         d
     } else {
-        let mut d = column_def(&ex.integer, s, Some(&text));
-        d.length = u32_of(count.saturating_add(1));
-        d
+        // Past `BIGINT` the type changes; only the unsigned range is known.
+        match text.parse::<i64>() {
+            Ok(_) => {
+                let mut d = column_def(&ex.integer, s, Some(name));
+                d.length = u32_of(count.saturating_add(1));
+                d
+            }
+            Err(_) if !negative && integer.parse::<u64>().is_ok() => {
+                let mut d = column_def(&ex.integer, s, Some(name));
+                d.length = u32_of(count);
+                d.flags |= column_flags::UNSIGNED;
+                d
+            }
+            Err(_) => return None,
+        }
     };
     Some((d, Cell::Value(text.into_bytes())))
 }
@@ -1258,7 +1908,7 @@ fn subst<'a>(req: &'a QueryRequest<'a>, rows: usize) -> Subst<'a> {
     }
 }
 
-fn error_out(req: &QueryRequest<'_>, e: &ErrorRef, vars: &[(&str, &str)]) -> ErrorOut {
+pub(crate) fn error_out(req: &QueryRequest<'_>, e: &ErrorRef, vars: &[(&str, &str)]) -> ErrorOut {
     let s = subst(req, 0);
     match e {
         ErrorRef::Key { key, vars: own } => ErrorOut::Persona {
@@ -1306,7 +1956,7 @@ fn unknown_column(
     Some(r)
 }
 
-enum Refused {
+pub(crate) enum Refused {
     /// Outside the grammar.
     Unhandled,
     /// A column the table does not have (the name as written).
@@ -1480,7 +2130,7 @@ fn raw_text(req: &QueryRequest<'_>, toks: &[Token]) -> Option<String> {
 }
 
 /// The statement without its terminating `;`.
-fn statement_tokens(toks: &[Token]) -> &[Token] {
+pub(crate) fn statement_tokens(toks: &[Token]) -> &[Token] {
     match toks.last() {
         Some(t) if t.is_punct(";") => toks.get(..toks.len() - 1).unwrap_or_default(),
         _ => toks,
@@ -1542,6 +2192,7 @@ fn split_alias(item: &[Token]) -> Option<(&[Token], Option<&Token>)> {
         }
         [.., prev, a]
             if aliasable(a)
+                && !(a.kind == TokenKind::String && prev.kind == TokenKind::String)
                 && !["null", "true", "false", "end"]
                     .iter()
                     .any(|w| a.is_word(w))
@@ -1562,14 +2213,20 @@ fn split_alias(item: &[Token]) -> Option<(&[Token], Option<&Token>)> {
 }
 
 /// The rows of a table rendered for this request.
-fn rows_of(t: &TableSpec, req: &QueryRequest<'_>, max_rows: usize) -> Vec<Vec<Cell>> {
-    if t.rows_from == RowSource::SessionVariables {
+pub(crate) fn rows_of(t: &TableSpec, req: &QueryRequest<'_>, max_rows: usize) -> Vec<Vec<Cell>> {
+    if t.rows_from != RowSource::Recorded {
+        let global = t.rows_from == RowSource::GlobalVariables;
         return req
             .session
             .variables
-            .values()
+            .iter()
             .take(max_rows)
-            .map(|(name, value)| {
+            .map(|(key, (name, value))| {
+                let value = if global {
+                    req.session.global_value(key).unwrap_or(value)
+                } else {
+                    value
+                };
                 vec![
                     Cell::Value(name.as_bytes().to_vec()),
                     Cell::Value(value.as_bytes().to_vec()),
@@ -1648,7 +2305,7 @@ enum Condition {
     Compare {
         column: usize,
         op: Op,
-        value: String,
+        value: Operand,
     },
     Like {
         column: usize,
@@ -1657,13 +2314,26 @@ enum Condition {
     },
     In {
         column: usize,
-        values: Vec<String>,
+        values: Vec<Operand>,
         negated: bool,
     },
     Null {
         column: usize,
         negated: bool,
     },
+    /// A condition of literals only. The reference folds one of a single type away (and
+    /// reports no full scan for it); one that mixes a number and a string it does not.
+    Constant {
+        value: bool,
+        folds: bool,
+    },
+}
+
+/// A literal compared with a column.
+#[derive(Clone, Debug)]
+struct Operand {
+    text: String,
+    number: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1676,25 +2346,215 @@ enum Op {
     Ge,
 }
 
+impl Op {
+    fn accepts(self, o: Ordering) -> bool {
+        match self {
+            Op::Eq => o == Ordering::Equal,
+            Op::Ne => o != Ordering::Equal,
+            Op::Lt => o == Ordering::Less,
+            Op::Le => o != Ordering::Greater,
+            Op::Gt => o == Ordering::Greater,
+            Op::Ge => o != Ordering::Less,
+        }
+    }
+}
+
+/// A literal the server refuses.
+#[derive(Debug)]
+enum Fatal {
+    /// Not a date or time.
+    Datetime(String),
+    /// A comparison whose outcome is not known here.
+    Unknown,
+}
+
+/// Implicit conversions a condition made: once for a literal, once per row for a column's
+/// value.
+#[derive(Default)]
+struct Coercions {
+    literals: BTreeSet<(u8, String, usize)>,
+    rows: Vec<(String, usize)>,
+    row_count: usize,
+    fatal: Option<Fatal>,
+}
+
+const NOT_A_NUMBER: u8 = 0;
+const NOT_A_DATE: u8 = 1;
+/// Conversions of column values that are kept for the diagnostics area.
+const MAX_ROW_WARNINGS: usize = 64;
+
+impl Coercions {
+    fn literal(&mut self, kind: u8, value: &str, column: usize) {
+        self.literals.insert((kind, value.to_owned(), column));
+    }
+
+    fn row(&mut self, value: &str, column: usize) {
+        self.row_count = self.row_count.saturating_add(1);
+        if self.rows.len() < MAX_ROW_WARNINGS {
+            self.rows.push((value.to_owned(), column));
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.literals.len().saturating_add(self.row_count)
+    }
+
+    /// Error keys with value and column name.
+    fn warnings(&self, t: &TableSpec) -> Vec<(&'static str, String, String)> {
+        let name = |i: usize| {
+            t.columns
+                .get(i)
+                .map(|c| c.name.as_str().to_owned())
+                .unwrap_or_default()
+        };
+        let key = |k: u8| {
+            if k == NOT_A_DATE {
+                "incorrect_datetime"
+            } else {
+                "truncated_double"
+            }
+        };
+        self.literals
+            .iter()
+            .map(|(k, v, c)| (key(*k), v.clone(), name(*c)))
+            .chain(
+                self.rows
+                    .iter()
+                    .map(|(v, c)| ("truncated_double", v.clone(), name(*c))),
+            )
+            .collect()
+    }
+}
+
+/// A string as the server converts it to a number: the longest numeric prefix, and whether
+/// anything else was left over.
+fn to_number(s: &str) -> (f64, bool) {
+    let s = s.trim_start();
+    let b = s.as_bytes();
+    let digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
+    let mut end = usize::from(matches!(b.first(), Some(b'+' | b'-')));
+    let start = end;
+    while digit(end) {
+        end += 1;
+    }
+    if b.get(end) == Some(&b'.') {
+        end += 1;
+        while digit(end) {
+            end += 1;
+        }
+    }
+    if end == start || (end == start + 1 && b.get(start) == Some(&b'.')) {
+        return (0.0, true);
+    }
+    if matches!(b.get(end), Some(b'e' | b'E')) {
+        let sign = usize::from(matches!(b.get(end + 1), Some(b'+' | b'-')));
+        if digit(end + 1 + sign) {
+            end += 1 + sign;
+            while digit(end) {
+                end += 1;
+            }
+        }
+    }
+    let value = s
+        .get(..end)
+        .and_then(|n| n.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let rest = s.get(end..).unwrap_or_default();
+    (value, !rest.trim_end().is_empty())
+}
+
+fn temporal(t: &TableSpec, column: usize) -> bool {
+    t.columns
+        .get(column)
+        .is_some_and(|c| matches!(c.type_name.as_str(), "datetime" | "timestamp" | "date"))
+}
+
 impl Condition {
-    /// Whether an index could narrow the rows: an equality or `IN` on an indexed column that
-    /// every row has to satisfy.
+    /// Whether the reference reads by index, so that its status does not say
+    /// `no_index_used`: a comparison, `IN` or `IS NULL` on an indexed column in every branch.
     fn uses(&self, indexed: &dyn Fn(usize) -> bool) -> bool {
         match self {
             Condition::And(v) => v.iter().any(|c| c.uses(indexed)),
             Condition::Or(v) => !v.is_empty() && v.iter().all(|c| c.uses(indexed)),
-            Condition::Compare { column, op, .. } => *op == Op::Eq && indexed(*column),
-            Condition::In {
-                column, negated, ..
-            } => !*negated && indexed(*column),
-            Condition::Like { .. } | Condition::Null { .. } => false,
+            Condition::Compare { column, .. } | Condition::In { column, .. } => indexed(*column),
+            Condition::Null { column, negated } => !*negated && indexed(*column),
+            Condition::Like { .. } => false,
+            // An impossible condition reads nothing; one that always holds is dropped, and
+            // the statement then reads the whole table.
+            Condition::Constant { value, folds } => *folds && !*value,
         }
     }
 
-    fn holds(&self, t: &TableSpec, row: &[Cell]) -> bool {
+    /// Columns the condition reads.
+    fn columns(&self, out: &mut BTreeSet<usize>) {
         match self {
-            Condition::Or(v) => v.iter().any(|c| c.holds(t, row)),
-            Condition::And(v) => v.iter().all(|c| c.holds(t, row)),
+            Condition::And(v) | Condition::Or(v) => v.iter().for_each(|c| c.columns(out)),
+            Condition::Compare { column, .. }
+            | Condition::In { column, .. }
+            | Condition::Null { column, .. }
+            | Condition::Like { column, .. } => {
+                out.insert(*column);
+            }
+            Condition::Constant { .. } => {}
+        }
+    }
+
+    /// Removes constants that decide or do not matter.
+    fn fold(self) -> Condition {
+        let constant = |value| Condition::Constant { value, folds: true };
+        match self {
+            Condition::And(v) | Condition::Or(v) if v.is_empty() => constant(true),
+            Condition::And(v) => {
+                let mut out = Vec::new();
+                for c in v.into_iter().map(Condition::fold) {
+                    match c {
+                        Condition::Constant {
+                            value: false,
+                            folds: true,
+                        } => return constant(false),
+                        Condition::Constant {
+                            value: true,
+                            folds: true,
+                        } => {}
+                        c => out.push(c),
+                    }
+                }
+                match out.len() {
+                    0 => constant(true),
+                    1 => out.pop().unwrap_or_else(|| constant(true)),
+                    _ => Condition::And(out),
+                }
+            }
+            Condition::Or(v) => {
+                let mut out = Vec::new();
+                for c in v.into_iter().map(Condition::fold) {
+                    match c {
+                        Condition::Constant {
+                            value: true,
+                            folds: true,
+                        } => return constant(true),
+                        Condition::Constant {
+                            value: false,
+                            folds: true,
+                        } => {}
+                        c => out.push(c),
+                    }
+                }
+                match out.len() {
+                    0 => constant(false),
+                    1 => out.pop().unwrap_or_else(|| constant(false)),
+                    _ => Condition::Or(out),
+                }
+            }
+            c => c,
+        }
+    }
+
+    fn holds(&self, t: &TableSpec, row: &[Cell], notes: &mut Coercions) -> bool {
+        match self {
+            Condition::Or(v) => v.iter().any(|c| c.holds(t, row, notes)),
+            Condition::And(v) => v.iter().all(|c| c.holds(t, row, notes)),
+            Condition::Constant { value, .. } => *value,
             Condition::Null { column, negated } => {
                 matches!(row.get(*column), Some(Cell::Null) | None) != *negated
             }
@@ -1702,15 +2562,8 @@ impl Condition {
                 let Some(Cell::Value(v)) = row.get(*column) else {
                     return false;
                 };
-                let o = compare_text(t, *column, &String::from_utf8_lossy(v), value);
-                match op {
-                    Op::Eq => o == Ordering::Equal,
-                    Op::Ne => o != Ordering::Equal,
-                    Op::Lt => o == Ordering::Less,
-                    Op::Le => o != Ordering::Greater,
-                    Op::Gt => o == Ordering::Greater,
-                    Op::Ge => o != Ordering::Less,
-                }
+                compare_operand(t, *column, &String::from_utf8_lossy(v), value, notes)
+                    .is_some_and(|o| op.accepts(o))
             }
             Condition::Like {
                 column,
@@ -1721,12 +2574,7 @@ impl Condition {
                     return false;
                 };
                 let v = String::from_utf8_lossy(v);
-                let found = if ignores_case(t, *column) {
-                    like_match(&pattern.to_lowercase(), &v.to_lowercase())
-                } else {
-                    like_match(pattern, &v)
-                };
-                found != *negated
+                like_match(pattern, &v, ignores_case(t, *column)) != *negated
             }
             Condition::In {
                 column,
@@ -1739,7 +2587,7 @@ impl Condition {
                 let v = String::from_utf8_lossy(v);
                 values
                     .iter()
-                    .any(|x| compare_text(t, *column, &v, x) == Ordering::Equal)
+                    .any(|x| compare_operand(t, *column, &v, x, notes) == Some(Ordering::Equal))
                     != *negated
             }
         }
@@ -1747,7 +2595,7 @@ impl Condition {
 
     /// Every row the condition accepts has one of `values` in `column`.
     fn restricted_to(&self, column: usize, values: &[String]) -> bool {
-        let known = |v: &String| values.iter().any(|x| x == v);
+        let known = |v: &Operand| values.contains(&v.text);
         match self {
             Condition::And(v) => v.iter().any(|c| c.restricted_to(column, values)),
             Condition::Or(v) => !v.is_empty() && v.iter().all(|c| c.restricted_to(column, values)),
@@ -1761,9 +2609,94 @@ impl Condition {
                 values: v,
                 negated: false,
             } => *c == column && v.iter().all(known),
+            Condition::Constant { value, .. } => !*value,
             _ => false,
         }
     }
+
+    /// The values `column` is restricted to, when every accepted row has one of a list.
+    fn values_of(&self, column: usize) -> Option<Vec<String>> {
+        match self {
+            Condition::And(v) => v.iter().find_map(|c| c.values_of(column)),
+            Condition::Or(v) => {
+                let mut out = Vec::new();
+                for c in v {
+                    out.extend(c.values_of(column)?);
+                    if out.len() > MAX_IN {
+                        return None;
+                    }
+                }
+                (!v.is_empty()).then_some(out)
+            }
+            Condition::Compare {
+                column: c,
+                op: Op::Eq,
+                value,
+            } if *c == column => Some(vec![value.text.clone()]),
+            Condition::In {
+                column: c,
+                values,
+                negated: false,
+            } if *c == column => Some(values.iter().map(|v| v.text.clone()).collect()),
+            _ => None,
+        }
+    }
+}
+
+/// How a column's value stands to a literal, with the conversions the server makes.
+fn compare_operand(
+    t: &TableSpec,
+    column: usize,
+    value: &str,
+    literal: &Operand,
+    notes: &mut Coercions,
+) -> Option<Ordering> {
+    let order = |a: f64, b: f64| a.partial_cmp(&b).unwrap_or(Ordering::Equal);
+    if numeric(t, column) {
+        let (x, _) = to_number(value);
+        let (y, left_over) = to_number(&literal.text);
+        if left_over {
+            notes.literal(NOT_A_NUMBER, &literal.text, column);
+        }
+        return Some(order(x, y));
+    }
+    if temporal(t, column) {
+        if literal.number {
+            notes.fatal = Some(Fatal::Unknown);
+            return None;
+        }
+        let Some(of_row) = catalog::parse_datetime(value) else {
+            notes.fatal = Some(Fatal::Unknown);
+            return None;
+        };
+        return match catalog::parse_datetime(&literal.text) {
+            Some(wanted) => Some(of_row.cmp(&wanted)),
+            // A bare number is converted to the zero date, with a warning.
+            None if !literal.text.is_empty()
+                && literal.text.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                notes.literal(NOT_A_DATE, &literal.text, column);
+                Some(Ordering::Greater)
+            }
+            None => {
+                notes.fatal = Some(Fatal::Datetime(literal.text.clone()));
+                None
+            }
+        };
+    }
+    if literal.number {
+        let (x, left_over) = to_number(value);
+        if left_over {
+            notes.row(value, column);
+        }
+        let (y, _) = to_number(&literal.text);
+        return Some(order(x, y));
+    }
+    Some(if ignores_case(t, column) {
+        value.to_lowercase().cmp(&literal.text.to_lowercase())
+    } else {
+        value.cmp(&literal.text)
+    })
 }
 
 /// Character columns without the `BINARY` flag compare without regard to case.
@@ -1790,6 +2723,7 @@ fn numeric(t: &TableSpec, column: usize) -> bool {
     })
 }
 
+/// The order of two values of one column, as `ORDER BY` sorts them.
 fn compare_text(t: &TableSpec, column: usize, a: &str, b: &str) -> Ordering {
     if numeric(t, column)
         && let (Ok(x), Ok(y)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>())
@@ -1837,7 +2771,7 @@ fn parse_where(
     if p.at != toks.len() {
         return Err(Refused::Unhandled);
     }
-    Ok(Some(c))
+    Ok(Some(c.fold()))
 }
 
 struct Parser<'a> {
@@ -1885,6 +2819,81 @@ impl Parser<'_> {
         })
     }
 
+    fn operator(&mut self) -> Option<Op> {
+        let op = match self.peek() {
+            Some(t) if t.is_punct("=") => Op::Eq,
+            Some(t) if t.is_punct("!=") || t.is_punct("<>") => Op::Ne,
+            Some(t) if t.is_punct("<") => Op::Lt,
+            Some(t) if t.is_punct("<=") => Op::Le,
+            Some(t) if t.is_punct(">") => Op::Gt,
+            Some(t) if t.is_punct(">=") => Op::Ge,
+            _ => return None,
+        };
+        self.at += 1;
+        Some(op)
+    }
+
+    /// `1`, `TRUE`, `1=1`, `'a'='a'`.
+    fn constant(&mut self) -> Result<Option<Condition>, Refused> {
+        let is_constant = |t: &Token| {
+            matches!(t.kind, TokenKind::Number | TokenKind::String)
+                || t.is_word("true")
+                || t.is_word("false")
+        };
+        if !self.peek().is_some_and(is_constant) {
+            return Ok(None);
+        }
+        let operand = |p: &mut Self| -> Result<Operand, Refused> {
+            let t = p
+                .peek()
+                .filter(|t| is_constant(t))
+                .ok_or(Refused::Unhandled)?;
+            let out = match t.kind {
+                TokenKind::Number => Operand {
+                    text: t.value.clone(),
+                    number: true,
+                },
+                TokenKind::String => Operand {
+                    text: t.value.clone(),
+                    number: false,
+                },
+                _ => Operand {
+                    text: if t.value == "true" { "1" } else { "0" }.into(),
+                    number: true,
+                },
+            };
+            p.at += 1;
+            Ok(out)
+        };
+        let left = operand(self)?;
+        let number = |o: &Operand| {
+            let (v, left_over) = to_number(&o.text);
+            if left_over {
+                Err(Refused::Unhandled)
+            } else {
+                Ok(v)
+            }
+        };
+        let Some(op) = self.operator() else {
+            return Ok(Some(Condition::Constant {
+                value: number(&left)? != 0.0,
+                folds: left.number,
+            }));
+        };
+        let right = operand(self)?;
+        let order = if left.number || right.number {
+            number(&left)?
+                .partial_cmp(&number(&right)?)
+                .unwrap_or(Ordering::Equal)
+        } else {
+            left.text.to_lowercase().cmp(&right.text.to_lowercase())
+        };
+        Ok(Some(Condition::Constant {
+            value: op.accepts(order),
+            folds: left.number == right.number,
+        }))
+    }
+
     fn primary(&mut self, depth: usize) -> Result<Condition, Refused> {
         if depth > MAX_DEPTH {
             return Err(Refused::Unhandled);
@@ -1900,6 +2909,9 @@ impl Parser<'_> {
             }
             return Ok(c);
         }
+        if let Some(c) = self.constant()? {
+            return Ok(c);
+        }
         // The column, up to the operator.
         let start = self.at;
         while self.peek().is_some_and(|t| is_name(t) || t.is_punct("."))
@@ -1913,7 +2925,7 @@ impl Parser<'_> {
         let column = column_ref(self.req, self.scope, toks)?;
         let negated = self.eat(|t| t.is_word("not"));
         if self.eat(|t| t.is_word("like")) {
-            let pattern = self.literal()?;
+            let pattern = self.literal()?.text;
             if pattern.chars().count() > MAX_LIKE {
                 return Err(Refused::Unhandled);
             }
@@ -1956,26 +2968,20 @@ impl Parser<'_> {
             }
             return Ok(Condition::Null { column, negated });
         }
-        let op = match self.peek() {
-            Some(t) if t.is_punct("=") => Op::Eq,
-            Some(t) if t.is_punct("!=") || t.is_punct("<>") => Op::Ne,
-            Some(t) if t.is_punct("<") => Op::Lt,
-            Some(t) if t.is_punct("<=") => Op::Le,
-            Some(t) if t.is_punct(">") => Op::Gt,
-            Some(t) if t.is_punct(">=") => Op::Ge,
-            _ => return Err(Refused::Unhandled),
-        };
-        self.at += 1;
+        let op = self.operator().ok_or(Refused::Unhandled)?;
         let value = self.literal()?;
         Ok(Condition::Compare { column, op, value })
     }
 
     /// A string or number, or `database()`, `schema()`.
-    fn literal(&mut self) -> Result<String, Refused> {
+    fn literal(&mut self) -> Result<Operand, Refused> {
         let t = self.peek().ok_or(Refused::Unhandled)?;
         match t.kind {
             TokenKind::String | TokenKind::Number => {
-                let v = t.value.clone();
+                let v = Operand {
+                    text: t.value.clone(),
+                    number: t.kind == TokenKind::Number,
+                };
                 self.at += 1;
                 Ok(v)
             }
@@ -1986,7 +2992,10 @@ impl Parser<'_> {
                     return Err(Refused::Unhandled);
                 }
                 self.at += 3;
-                Ok(self.req.session.database.clone().unwrap_or_default())
+                Ok(Operand {
+                    text: self.req.session.database.clone().unwrap_or_default(),
+                    number: false,
+                })
             }
             _ => Err(Refused::Unhandled),
         }
@@ -2018,10 +3027,17 @@ fn unescape_like(s: &str) -> String {
     out
 }
 
-/// SQL `LIKE` with `%`, `_` and `\` escapes (case as given).
-pub(crate) fn like_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+/// SQL `LIKE` with `%`, `_` and `\` escapes.
+pub(crate) fn like_match(pattern: &str, text: &str, ignore_case: bool) -> bool {
+    let fold = |s: &str| -> Vec<char> {
+        if ignore_case {
+            s.to_lowercase().chars().collect()
+        } else {
+            s.chars().collect()
+        }
+    };
+    let p = fold(pattern);
+    let t = fold(text);
     // Iterative matcher with backtracking on the last `%`.
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;

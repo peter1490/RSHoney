@@ -17,6 +17,7 @@ use crate::auth::{
     ed25519_verify, native_crackable, native_response, parsec_salt, parsec_verify, rsa_password,
 };
 use crate::budget::Charge;
+use crate::catalog::{MAX_NOTES, SessionTable};
 use crate::classify::{Classification, truncate_str};
 use crate::codec::{
     BinParam, ChangeUser, ClientHello, CodecError, ColumnDef, Command, HandshakeResponse,
@@ -201,8 +202,8 @@ pub(crate) struct Session {
     last_prepared: Option<u32>,
     /// Prepared statement whose execution is being answered (metadata caching).
     current_stmt: Option<u32>,
-    /// Databases this session created and dropped (`CREATE` / `DROP DATABASE` answered OK).
-    dropped_databases: Vec<String>,
+    /// The session's tables before the open transaction first changed them.
+    tables_before: Option<Vec<SessionTable>>,
     /// The response sent before an authentication switch, until the attempt's event takes it.
     pending_initial: Option<Box<InitialResponse>>,
     /// The persona's facts, and `auth_public_key` from its key pair.
@@ -403,7 +404,7 @@ impl Session {
             next_stmt: 1,
             upload_index: 0,
             auth_rounds: 0,
-            dropped_databases: Vec::new(),
+            tables_before: None,
             pending_initial: None,
             rsa,
             logged_in: false,
@@ -1421,7 +1422,7 @@ impl Session {
             .database
             .as_ref()
             .filter(|d| !d.is_empty())
-            .map(|d| cut(d, MAX_IDENTIFIER));
+            .map(|d| self.canonical_database(&cut(d, MAX_IDENTIFIER)));
         self.interactive = h.caps & caps::INTERACTIVE != 0;
         self.state.multi_statements = self.caps & caps::MULTI_STATEMENTS != 0;
         let names = caps::NAMES
@@ -1473,6 +1474,7 @@ impl Session {
             return Err(self.fail(key, &[("database", db)]).await);
         }
         self.init_session();
+        self.state.client_found_rows = self.caps & caps::FOUND_ROWS != 0;
         self.apply_client_collation(u16::from(h.charset));
         if persona.session.track.login_schema
             && let Some(db) = self.state.database.clone()
@@ -1502,23 +1504,41 @@ impl Session {
         Ok(())
     }
 
+    /// `db` as the server names it: a schema it compares without regard to case
+    /// (`information_schema`) is reported under its own name.
+    fn canonical_database(&self, db: &str) -> String {
+        self.persona
+            .session
+            .ignore_case_databases
+            .iter()
+            .find(|d| d.eq_ignore_ascii_case(db))
+            .cloned()
+            .unwrap_or_else(|| db.to_owned())
+    }
+
     /// Error key refusing `db` to the current user, if any.
     fn database_refusal(&self, db: &str) -> Option<&'static str> {
         let s = &self.persona.session;
         if db.is_empty() && self.persona.errors.contains_key("no_database") {
             return Some("no_database");
         }
+        let named = self.canonical_database(db);
         let denied = s
             .database_access
             .iter()
             .find(|a| a.users.contains(&self.state.user))
-            .is_some_and(|a| !a.databases.iter().any(|d| d == db));
+            .is_some_and(|a| !a.databases.contains(&named));
         if denied {
             return Some("database_access_denied");
         }
-        let exists = self.state.created_databases.iter().any(|d| d == db)
+        let ignores_case = s
+            .ignore_case_databases
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(db));
+        let exists = ignores_case
+            || self.state.created_databases.iter().any(|d| d == db)
             || (s.databases.iter().any(|d| d == db)
-                && !self.dropped_databases.iter().any(|d| d == db));
+                && !self.state.dropped_databases.iter().any(|d| d == db));
         (!exists).then_some("unknown_database")
     }
 
@@ -1552,12 +1572,24 @@ impl Session {
     }
 
     /// Sets a session variable without effects, tracking or events.
+    /// Keeps the `GLOBAL` value of a variable whose session value is about to differ.
+    fn keep_global(&mut self, key: &str) {
+        if !self.state.global_variables.contains_key(key)
+            && let Some(current) = self.state.variables.get(key)
+        {
+            let current = current.clone();
+            self.state.global_variables.insert(key.to_owned(), current);
+        }
+    }
+
     fn set_variable_quietly(&mut self, name: &str, value: &str) {
-        if let Some(v) = self.persona.variable(name) {
-            self.state.variables.insert(
-                v.name.to_ascii_lowercase(),
-                (v.name.clone(), value.to_owned()),
-            );
+        let persona = self.persona.clone();
+        if let Some(v) = persona.variable(name) {
+            let key = v.name.to_ascii_lowercase();
+            self.keep_global(&key);
+            self.state
+                .variables
+                .insert(key, (v.name.clone(), value.to_owned()));
         }
     }
 
@@ -1601,12 +1633,25 @@ impl Session {
             .and_then(|r| m.get(&r.to_ascii_lowercase()))
             .and_then(|(_, v)| persona.charsets.default_of(v));
         self.results = self.default_results;
-        self.state.variables = m.clone();
-        self.initial_vars = m;
+        self.initial_vars = m.clone();
+        // A session starts from the global values, which this connection may have changed.
+        for (key, value) in &self.state.global_variables {
+            m.insert(key.clone(), value.clone());
+        }
+        self.state.variables = m;
+        self.state.notes.clear();
+        self.state.notes_unknown = false;
+        self.state.found_rows = 0;
+        self.state.row_count = 0;
+        self.state.last_insert_id = 0;
         self.state.user_variables.clear();
         self.state.user_variable_kinds.clear();
         self.state.autocommit = persona.session.autocommit;
         self.state.in_transaction = false;
+        // An open transaction is rolled back.
+        if let Some(tables) = self.tables_before.take() {
+            self.state.catalog.tables = tables;
+        }
         self.track = Track::default();
     }
 
@@ -2758,7 +2803,7 @@ impl Session {
             return Ok(Some(self.fail(&key, &[("value", charset)]).await));
         }
         self.state.user = user;
-        self.state.database = database;
+        self.state.database = database.map(|d| self.canonical_database(&d));
         self.state.principal = None;
         self.auth_rounds = 0;
         let client_plugin = c.plugin.as_deref().map(lossy);
@@ -3129,12 +3174,14 @@ impl Session {
         whole: bool,
         params: Option<&[BinParam]>,
     ) -> Answer {
-        // Every statement but the two that read it starts an empty diagnostics area.
-        if !["show warnings", "show errors"]
+        // Every statement but those that read it starts an empty diagnostics area.
+        if !["show warnings", "show errors", "show count"]
             .iter()
             .any(|p| st.normalized.starts_with(p))
         {
             self.state.last_error = None;
+            self.state.notes.clear();
+            self.state.notes_unknown = false;
         }
         let words = &self.persona.session.implicit_transaction_words;
         self.touches_tables = words.is_empty()
@@ -3190,6 +3237,24 @@ impl Session {
             return Ok(());
         }
         let split = !open && (self.state.multi_statements || spans.len() == 1);
+        // A client that did not ask for several statements: the server reads one, finds more
+        // text and refuses the whole query at the start of the second. Nothing runs.
+        if !split && let Some(second) = spans.get(1) {
+            let (whole, partial) = self.statement(text);
+            if partial {
+                self.anomaly(AnomalyKind::PartialTokenisation);
+            }
+            let c = self.classify(&whole);
+            self.embedded_uploads(&whole).await;
+            let (rest, _) = self.statement(text.get(second.text.start..).unwrap_or_default());
+            self.pace().await;
+            self.miss_error(&rest);
+            let outcome = StatementOutcome::Refused {
+                error: "miss".into(),
+            };
+            self.record_statement(path, &whole, c, &attrs, outcome);
+            return Ok(());
+        }
         let mut pieces: Vec<Range<usize>> = if split {
             spans.iter().map(|s| s.text.clone()).collect()
         } else {
@@ -3386,6 +3451,7 @@ impl Session {
         cursor: Option<u32>,
     ) -> bool {
         if let Some(e) = &r.error {
+            self.apply_kept(&r.effects);
             self.put_error_out(e);
             // For an error, `warnings` is the number of conditions it leaves (default one).
             self.diag = self.diag.saturating_add(r.warnings.saturating_sub(1));
@@ -3395,7 +3461,10 @@ impl Session {
             self.put_error_out(&e);
             return true;
         }
-        let session_rule = r.source.starts_with("session:");
+        let session_rule = r.source.starts_with("session:")
+            || r.source == "write:set_global"
+            // Data definition ends a transaction and opens none.
+            || r.effects.contains(&Effect::Commit);
         for e in &r.effects {
             if let Effect::SetVariable {
                 name,
@@ -3411,6 +3480,17 @@ impl Session {
         if !session_rule && !self.state.autocommit && self.touches_tables {
             // Assumption: with autocommit off, a statement naming tables opens a transaction.
             self.state.in_transaction = true;
+        }
+        // `ROW_COUNT()`: rows changed, or -1 after a result set.
+        self.state.row_count = match &r.columns {
+            Some(_) => -1,
+            None => i64::try_from(r.ok.affected_rows).unwrap_or(i64::MAX),
+        };
+        if r.columns.is_some() && !r.effects.iter().any(|e| matches!(e, Effect::FoundRows(_))) {
+            self.state.found_rows = u64::try_from(r.rows.len()).unwrap_or(u64::MAX);
+        }
+        if r.warnings > 0 && !r.effects.iter().any(|e| matches!(e, Effect::Notes(_))) {
+            self.state.notes_unknown = true;
         }
         let extra = r.status_add | if more { status::MORE_RESULTS_EXISTS } else { 0 };
         match &r.columns {
@@ -3558,8 +3638,25 @@ impl Session {
             .trim()
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        if let (Some(key), None, true) = (&v.invalid_error, stored, literal) {
+        // A file variable has no list of values: its type and its place are judged.
+        if v.directories.is_empty()
+            && let (Some(key), None, true) = (&v.invalid_error, stored, literal)
+        {
             return Some(refuse(key));
+        }
+        if !v.directories.is_empty() {
+            let text = value.trim();
+            if let Some(key) = &v.type_error
+                && !text.is_empty()
+                && text.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Some(refuse(key));
+            }
+            if let Some(key) = &v.invalid_error
+                && !self.in_directories(&v.directories, text)
+            {
+                return Some(refuse(key));
+            }
         }
         let spec = self.persona.session.optional_metadata.as_ref()?;
         let key = spec.unsupported_error.as_ref()?;
@@ -3575,13 +3672,47 @@ impl Session {
             .then(|| refuse(key))
     }
 
+    /// Whether the file `path` names would be in one of the directories.
+    fn in_directories(&self, directories: &[String], path: &str) -> bool {
+        let base = self.state.variable("datadir").unwrap_or("/");
+        let mut parts: Vec<&str> = Vec::new();
+        let full = [(!path.starts_with('/')).then_some(base), Some(path)];
+        for part in full.into_iter().flatten().flat_map(|p| p.split('/')) {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                p => parts.push(p),
+            }
+        }
+        // The file itself.
+        if parts.pop().is_none() || path.ends_with('/') {
+            return false;
+        }
+        let parent = parts.join("/");
+        directories.iter().any(|d| d.trim_matches('/') == parent)
+    }
+
+    /// What the server keeps of a statement that failed: a change of the session's tables.
+    fn apply_kept(&mut self, effects: &[Effect]) {
+        for effect in effects {
+            if matches!(effect, Effect::Catalog(_)) {
+                self.apply_effects(std::slice::from_ref(effect));
+            }
+        }
+    }
+
     fn apply_effects(&mut self, effects: &[Effect]) {
         let persona = self.persona.clone();
         let track = persona.session.track;
         let mut changed = false;
+        // Data definition commits what was open and is not undone by a later rollback.
+        let definition = effects.contains(&Effect::Commit);
         for e in effects {
             match e {
                 Effect::Use(db) => {
+                    let db = &self.canonical_database(db);
                     self.state.database = Some(db.clone());
                     self.emit(MyEventKind::DatabaseChanged {
                         database: db.clone(),
@@ -3591,16 +3722,23 @@ impl Session {
                     }
                     changed = true;
                 }
-                Effect::SetVariable { name, value, .. } => {
+                Effect::SetVariable {
+                    name,
+                    value,
+                    global,
+                } => {
                     let Some(v) = persona.variable(name) else {
                         continue;
                     };
                     let key = v.name.to_ascii_lowercase();
+                    // `DEFAULT` is the global value for the session, the start value for
+                    // the global one.
                     let val = match value {
                         Some(x) => x.clone(),
-                        None => self
-                            .initial_vars
-                            .get(&key)
+                        None => (!*global)
+                            .then(|| self.state.global_variables.get(&key))
+                            .flatten()
+                            .or_else(|| self.initial_vars.get(&key))
                             .map(|(_, x)| x.clone())
                             .unwrap_or_default(),
                     };
@@ -3610,11 +3748,28 @@ impl Session {
                         .cloned()
                         .unwrap_or(val);
                     let val = self.truncate_text(&val);
+                    // A `GLOBAL` value of a variable that also has a session value leaves
+                    // this session as it is.
+                    if *global && v.global_error.is_none() {
+                        self.state
+                            .global_variables
+                            .insert(key.clone(), (v.name.clone(), val.clone()));
+                        if !v.global_only {
+                            self.emit(MyEventKind::VariableChanged {
+                                name: v.name.clone(),
+                                value: val,
+                            });
+                            continue;
+                        }
+                    } else {
+                        self.keep_global(&key);
+                    }
                     if key == "autocommit"
                         && let Some(on) = parse_bool(&val)
                     {
                         if on {
                             self.state.in_transaction = false;
+                            self.tables_before = None;
                         }
                         self.state.autocommit = on;
                     }
@@ -3664,11 +3819,38 @@ impl Session {
                         self.state.user_variable_kinds.insert(key, *kind);
                     }
                 }
-                Effect::Begin => self.state.in_transaction = true,
-                Effect::Commit | Effect::Rollback => self.state.in_transaction = false,
+                Effect::Begin => {
+                    // Starting a transaction commits the one that was open.
+                    self.tables_before = None;
+                    self.state.in_transaction = true;
+                }
+                Effect::Commit => {
+                    self.tables_before = None;
+                    self.state.in_transaction = false;
+                }
+                Effect::Rollback => {
+                    if let Some(tables) = self.tables_before.take() {
+                        self.state.catalog.tables = tables;
+                    }
+                    self.state.in_transaction = false;
+                }
+                Effect::Catalog(catalog) => {
+                    if !definition
+                        && (self.state.in_transaction || !self.state.autocommit)
+                        && self.tables_before.is_none()
+                    {
+                        self.tables_before = Some(self.state.catalog.tables.clone());
+                    }
+                    self.state.catalog = (**catalog).clone();
+                }
+                Effect::Notes(notes) => {
+                    self.state.notes = notes.iter().take(MAX_NOTES).cloned().collect();
+                }
+                Effect::LastInsertId(id) => self.state.last_insert_id = *id,
+                Effect::FoundRows(n) => self.state.found_rows = *n,
                 Effect::FlushAuthCache => self.handler.auth_cache_flush(),
                 Effect::CreateDatabase(db) => {
-                    self.dropped_databases.retain(|d| d != db);
+                    self.state.dropped_databases.retain(|d| d != db);
                     if self.state.created_databases.len() < MAX_SESSION_DATABASES
                         && !self.state.created_databases.contains(db)
                     {
@@ -3677,10 +3859,10 @@ impl Session {
                 }
                 Effect::DropDatabase(db) => {
                     self.state.created_databases.retain(|d| d != db);
-                    if self.dropped_databases.len() < MAX_SESSION_DATABASES
-                        && !self.dropped_databases.contains(db)
+                    if self.state.dropped_databases.len() < MAX_SESSION_DATABASES
+                        && !self.state.dropped_databases.contains(db)
                     {
-                        self.dropped_databases.push(db.clone());
+                        self.state.dropped_databases.push(db.clone());
                     }
                     if self.state.database.as_deref() == Some(db.as_str()) {
                         self.state.database = None;
@@ -4348,6 +4530,7 @@ impl Session {
                 self.check_effects(&r)
             };
             if let Some(e) = refusal {
+                self.apply_kept(&r.effects);
                 self.put_error_out(&e);
                 self.record_statement(
                     path,

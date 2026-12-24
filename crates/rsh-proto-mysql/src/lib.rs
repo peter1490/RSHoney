@@ -32,6 +32,7 @@
 
 pub mod auth;
 mod budget;
+pub mod catalog;
 pub mod classify;
 pub mod codec;
 mod events;

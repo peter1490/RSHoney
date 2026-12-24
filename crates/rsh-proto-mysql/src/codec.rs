@@ -1478,8 +1478,10 @@ pub mod enc {
             {
                 put_lenenc_bytes(&mut p, s);
             }
-        } else {
-            p.extend_from_slice(info);
+        } else if !info.is_empty() {
+            // Without session tracking both servers still write the information with its
+            // length (MySQL 8.4.13 and MariaDB 11.8.10, read from the wire).
+            put_lenenc_bytes(&mut p, info);
         }
         p
     }

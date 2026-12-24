@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Captures the statement coverage of exchanges.yaml (tables, SHOW statements, select lists,
-write and administration statements) from the lab reference mysql-8.4.13 and writes it between
-the `# BEGIN generated:<name>` / `# END generated:<name>` markers. Standard library only.
+the answers to statements that change nothing the engine keeps, and the `catalog` section the
+engine works writes out from) from the lab reference mysql-8.4.13 and writes it between the
+`# BEGIN generated:<name>` / `# END generated:<name>` markers. No answer is written by hand:
+every text, number and layout here is read from the reference. Standard library only.
 
     lab/up.sh mysql-8.4.13 --no-build            # a FRESH reference: writes change its state
     (cd crates/rsh-proto-mysql && cargo build --example lab_scenarios)
@@ -117,14 +119,17 @@ class Reference:
         self.args = args
         self.count = 0
 
-    def run(self, account, db, statements):
+    def run(self, account, db, statements, tls=False):
         """Runs the statements on one connection; returns one answer per statement."""
         self.count += 1
         user, password = account
         login = f'{{ user: {user}, password: "{password}"'
         login += f", db: {db} }}" if db else " }"
         lines = ["format: rsh-mysql-scenarios/1", "scenarios:", f"  - id: gen-{self.count}",
-                 "    steps:", "      - greeting: {}", f"      - login: {login}"]
+                 "    steps:", "      - greeting: {}"]
+        lines += ["      - tls: {}"] if tls else []
+        lines.append(f"      - login: {login}")
+        first = 3 if tls else 2
         lines += [f"      - query: {json.dumps(s)}" for s in statements]
         lines.append('      - command: { hex: "01", read: close }')
         scen = os.path.join(self.args.scratch, f"gen-{self.count}.yaml")
@@ -137,7 +142,7 @@ class Reference:
         steps = json.load(open(out))["reps"][0][0]["steps"]
         answers = []
         for k, s in enumerate(statements):
-            step = steps[2 + k]
+            step = steps[first + k]
             if step["end"] != "ok":
                 raise SystemExit(f"{s!r}: the reference's answer ended {step['end']}")
             answers.append(answer(step["packets"]))
@@ -197,7 +202,7 @@ def table_yaml(spec, a):
         lines.append(f"    status_add: {a['status_add']}")
     if a["warnings"]:
         lines.append(f"    warnings: {a['warnings']}")
-    if spec.get("rows_from") != "session_variables":
+    if spec.get("rows_from") not in ("session_variables", "global_variables"):
         if a["rows"]:
             lines.append("    rows:")
             lines += [f"      - {flow(r)}" for r in a["rows"]]
@@ -231,6 +236,21 @@ DYNAMIC = [
 for _k in ("Caching_sha2_password_rsa_public_key", "Rsa_public_key"):
     DYNAMIC.append(({"Variable_name": _k}, {"Value": "{fact.auth_public_key}"}))
     DYNAMIC.append(({"VARIABLE_NAME": _k}, {"VARIABLE_VALUE": "{fact.auth_public_key}"}))
+
+
+def capture_tls(ref):
+    """Templates for the status values of a connection that differ once it is TLS."""
+    q = "show session status like 'Ssl%'"
+    plain = dict(rows_text(ref.run(ROOT, None, [q])[0]))
+    secure = dict(rows_text(ref.run(ROOT, None, [q], tls=True)[0]))
+    named = {"Ssl_cipher": "{conn.tls_cipher|}", "Ssl_version": "{conn.tls_version|}"}
+    for name, value in secure.items():
+        # The counters of accepted handshakes move with every connection.
+        if name.endswith("accepts") or value == plain[name]:
+            continue
+        template = named.get(name, f"{{tls:{value}|{plain[name]}}}")
+        DYNAMIC.append(({"Variable_name": name}, {"Value": template}))
+        DYNAMIC.append(({"VARIABLE_NAME": name}, {"VARIABLE_VALUE": template}))
 
 
 def rows_of(a, database=True):
@@ -279,6 +299,7 @@ INDEXED = {
     "i_s.triggers": ["TRIGGER_SCHEMA"], "i_s.events": ["EVENT_SCHEMA"],
     "i_s.views": ["TABLE_SCHEMA"], "p_s.global_variables": ["VARIABLE_NAME"],
     "p_s.session_variables": ["VARIABLE_NAME"], "p_s.global_status": ["VARIABLE_NAME"],
+    "p_s.session_status": ["VARIABLE_NAME"],
 }
 KEY_FLAGS = 2 | 4 | 8  # PRI_KEY, UNIQUE_KEY, MULTIPLE_KEY
 # The order rows come in when the view is read through its index (captured: by name).
@@ -331,6 +352,7 @@ def tables_plan():
 
     I = "information_schema"
     add("opentables", "SHOW OPEN TABLES")
+    add("showdatabases", "SHOW DATABASES")
     add("i_s.schemata", "SELECT * FROM information_schema.SCHEMATA", schema=I, name="SCHEMATA",
         names="defined")
     add("i_s.tables", "SELECT * FROM information_schema.TABLES", schema=I, name="TABLES",
@@ -367,9 +389,10 @@ def tables_plan():
     for name in ["global_variables", "session_variables"]:
         add(f"p_s.{name}", f"SELECT * FROM performance_schema.{name} LIMIT 1",
             schema="performance_schema", name=name, shared=True,
-            rows_from="session_variables")
-    add("p_s.global_status", "SELECT * FROM performance_schema.global_status",
-        schema="performance_schema", name="global_status", shared=True)
+            rows_from=name)
+    for name in ["global_status", "session_status"]:
+        add(f"p_s.{name}", f"SELECT * FROM performance_schema.{name}",
+            schema="performance_schema", name=name, shared=True)
     add("p_s.processlist", "SELECT * FROM performance_schema.processlist",
         schema="performance_schema", name="processlist")
     for name in ["accounts", "hosts", "users"]:
@@ -429,8 +452,10 @@ def tables_plan():
     add("privileges", "SHOW PRIVILEGES", shared=True)
     add("charsets", "SHOW CHARACTER SET", shared=True)
     add("collations", "SHOW COLLATION", shared=True)
-    add("triggers", "SHOW TRIGGERS FROM northwind_erp", shared=True)
-    add("events", "SHOW EVENTS FROM northwind_erp", shared=True)
+    for db in ["northwind_erp", "mysql", "information_schema", "performance_schema", "sys"]:
+        who = EVERY if db in ("northwind_erp", "information_schema") else ["root"]
+        add(f"triggers.{db}", f"SHOW TRIGGERS FROM {db}", users=who)
+        add(f"events.{db}", f"SHOW EVENTS FROM {db}", users=who)
     add("procedures", "SHOW PROCEDURE STATUS", shared=True)
     add("functions", "SHOW FUNCTION STATUS", shared=True)
     add("replica", "SHOW REPLICA STATUS", users=["root"])
@@ -463,11 +488,13 @@ def shows_plan(like_status):
                              ("tables", "", "tables.{db}")]:
         add(sid, rf"show\s+{full}tables{of_db}{like}", table, like_suffix=True,
             like_column="Tables_in_{db}", databases=every,
+            ignore_case_databases=["information_schema"],
             missing_database=unknown_db, missing_table=access)
     columns = r"(?:show\s+(?:columns|fields)\s+(?:from|in)|describe|desc|explain)\s+"
     denied = {"code": 1142, "state": "42000",
               "message": "SELECT command denied to user 'erp_app'@'{conn.peer_ip}' for table '{table}'"}
-    listing = r"(?:show\s+(?:full\s+)?(?:columns|fields)\s+(?:from|in)|describe|desc|explain)\s+"
+    listing = (r"(?:show\s+(?:full\s+)?(?:columns|fields)\s+(?:from|in)"
+               r"|show\s+(?:index|indexes|keys)\s+(?:from|in)|describe|desc|explain)\s+")
     for sid, target in [("columns-denied", r"`?(?P<db>mysql|sys)`?\s*\.\s*`?(?P<table>\w+)`?"),
                         ("columns-denied-from",
                          r"`?(?P<table>\w+)`?\s+(?:from|in)\s+`?(?P<db>mysql|sys)`?")]:
@@ -495,10 +522,17 @@ def shows_plan(like_status):
     add("index", r"show\s+(?:index|indexes|keys)\s+(?:from|in)\s+" + db,
         "index.{db}.{table}", **there)
     add("table-status", rf"show\s+table\s+status{of_db}{like}", "tablestatus.{db}",
-        like_column="Name")
+        like_column="Name", databases=every, ignore_case_databases=["information_schema"],
+        missing_database=unknown_db)
     # The host the server names here is the client's address, not the account's pattern.
     refused = dict(access, message=access["message"].replace("'%'", "'{conn.peer_ip}'"))
     create = r"show\s+create\s+(?:database|schema)\s+"
+    # erp_app is refused a database it has no privilege on, whether it exists or not.
+    for sid, lead, table in [("create-database-if-not-exists-denied", r"if\s+not\s+exists\s+",
+                              "createdbine.{db}"),
+                             ("create-database-denied", "", "createdb.{db}")]:
+        add(sid, create + lead + r"`?(?P<db>\w+)`?", table, when={"user": ["erp_app"]},
+            missing_table=refused)
     add("create-database-if-not-exists", create + r"if\s+not\s+exists\s+`?(?P<db>\w+)`?",
         "createdbine.{db}", databases=every, missing_database=unknown_db, missing_table=refused)
     add("create-database", create + r"`?(?P<db>\w+)`?",
@@ -515,9 +549,20 @@ def shows_plan(like_status):
     add("collations", rf"show\s+collation{like}", "collations", like_column="Collation",
         like_ignore_case=True)
     add("open-tables", r"show\s+open\s+tables", "opentables")
-    add("triggers", rf"show\s+(?:full\s+)?triggers{of_db}{like}", "triggers",
-        like_column="Table")
-    add("events", rf"show\s+events{of_db}{like}", "events", like_column="Name")
+    add("open-tables-from", r"show\s+open\s+tables\s+(?:from|in)\s+`?(?P<like>\w+)`?",
+        "opentables", like_column="Database")
+    add("triggers", rf"show\s+(?:full\s+)?triggers{of_db}{like}", "triggers.{db}",
+        like_column="Table", databases=every, ignore_case_databases=["information_schema"],
+        missing_database=unknown_db, missing_table=access)
+    # `SHOW EVENTS` does not check that the database exists: root is told it holds no event,
+    # erp_app that it may not look.
+    events = rf"show\s+events{of_db}{like}"
+    add("events-denied", events, "events.{db}", when={"user": ["erp_app"]}, like_column="Name",
+        ignore_case_databases=["information_schema"], missing_table=access)
+    add("events", events, "events.{db}", like_column="Name",
+        ignore_case_databases=["information_schema"])
+    add("events-other", events, "events.northwind_erp", when={"user": ["root"]},
+        like_column="Name")
     where = r"(?:\s+where\s+db\s*=\s*'(?P<like>\w+)')?"
     for routine, table in [("procedure", "procedures"), ("function", "functions")]:
         add(f"{routine}-status", rf"show\s+{routine}\s+status{where}", table, like_column="Db")
@@ -548,6 +593,9 @@ FUNCTIONS = [
 
 def function_value(expr, value):
     templates = {
+        "last_insert_id()": "{session.last_insert_id}",
+        "row_count()": "{session.row_count}",
+        "found_rows()": "{session.found_rows}",
         "version()": "{fact.version}",
         "database()": "{session.database}", "schema()": "{session.database}",
         "user()": "{session.user}@{conn.peer_ip}",
@@ -595,11 +643,16 @@ def expressions_block(ref):
                     spec["value"] = value
             if x["warnings"]:
                 spec["warnings"] = x["warnings"]
+            if e == "found_rows()":
+                spec["note"] = "found_rows_deprecated"
             if e == "sleep(0)":
                 spec.update({"expr": "sleep(?)", "delay": True, "value": "0"})
             functions.append(spec)
     lines = ["expressions:"]
     lines += [f"  {k}: {flow(v)}" for k, v in out.items()]
+    # Not captured: the longest `SLEEP` a connection is held for. The reference sleeps as long
+    # as asked.
+    lines.append("  max_delay_ms: 30000")
     lines.append("  unknown_column: " + flow({
         "code": 1054, "state": "42S22",
         "message": "Unknown column '{column}' in '{clause}'"}))
@@ -621,9 +674,6 @@ def admin_plan():
                      "status_add": status_add})
 
     name = r"`?(\w+)`?"
-    existing = r"`?(?:mysql|information_schema|performance_schema|sys|northwind_erp)`?"
-    create_db = r"^create (?:database|schema) "
-    drop_db = r"^drop (?:database|schema) "
     R, E = "root", "erp_app"
     # Statements 8.4 no longer has: the syntax error quotes from the second word on. First,
     # so that no broader pattern (`^flush …`) takes them.
@@ -652,8 +702,6 @@ def admin_plan():
     add("reset-persist", r"^reset persist$", R, "reset persist", when={}, escalate=True)
     # Sent by the `mysql` client on connecting, to learn whether `$$` quotes a routine body.
     add("dollar-quote-probe", None, R, "select $$", when={})
-    add("show-create-user-refused", r"^show create user '?root\b", E,
-        "show create user 'root'@'%'")
     add("system-tables-refused",
         r"^select [^()]*? from `?(?:performance_schema|sys)`?\.`?"
         r"(threads|accounts|hosts|users|version)`?\b", E,
@@ -694,15 +742,6 @@ def admin_plan():
             add(f"jdbc-columns-{table}{suffix}", None, user,
                 columns.replace("'orders'", f"'{table}'"))
             add(f"jdbc-keys-{table}{suffix}", None, user, keys.replace("'orders'", f"'{table}'"))
-    known_or_new = r"(?:`?northwind_erp`?\.)?`?(?:customers|orders)`?"
-    add("rename-table-known", r"^rename table " + known_or_new + r" to ", R,
-        "rename table rsh_tmp_t5 to rsh_tmp_t6", escalate=True, when={"database": ["northwind_erp"]},
-        setup=["create table rsh_tmp_t5 (a int)"])
-    for user, suffix in [(R, ""), (E, "-erp")]:
-        add("rename-table-unknown" + suffix, r"^rename table `?(\w+)`? to `?\w+`?$", user,
-            "rename table nothing to other",
-            {"nothing": "{match.1}", "northwind_erp": "{session.database}"},
-            when={"database": ["northwind_erp"]})
     # sqlmap's `--file-read` asks the table it made and could not load: it is empty.
     add("select-created-sqlmapfile", r"^select length\(data\) from sqlmapfile(?:hex)?$", R,
         "SELECT LENGTH(data) FROM sqlmapfile", when={"table_created": True},
@@ -711,103 +750,12 @@ def admin_plan():
         when={})
     add("show-create-event", r"^show create event ", R, "show create event nothing",
         {"nothing": "{word.4}"}, when={})
-    # Table maintenance, as its own words name the two tables of the lab.
+    # `CHECKSUM TABLE`, as its own words name the two tables of the lab (the other table
+    # maintenance is the `catalog` section's).
     for table in ["customers", "orders"]:
-        for verb in ["analyze", "optimize", "check", "repair", "checksum"]:
-            for who in [R, E]:
-                add(f"{verb}-{table}-{who}", rf"^{verb} table (?:northwind_erp\.)?{table}$",
-                    who, f"{verb} table {table}",
-                    when={"database": ["northwind_erp"]}, escalate=verb != "checksum")
-    add("create-database-exists", create_db + existing + r"(?: |$)", R,
-        "create database mysql", {"mysql": "{word.3}"})
-    add("create-database-if-not-exists", create_db + r"if not exists " + existing, R,
-        "create database if not exists mysql")
-    add("create-database-again", create_db + name + "$", R, "create database rsh_tmp_x",
-        {"rsh_tmp_x": "{word.3}"}, when={"database_created": True},
-        setup=["create database rsh_tmp_x"])
-    add("create-database-again-if-not-exists", create_db + r"if not exists " + name, R,
-        "create database if not exists rsh_tmp_x", when={"database_created": True},
-        setup=[])
-    add("create-database-if-new", create_db + r"if not exists " + name, R,
-        "create database if not exists rsh_tmp_a", effects=["create_database"], escalate=True)
-    add("create-database", create_db + name, R, "create database rsh_tmp_b",
-        effects=["create_database"], escalate=True)
-    add("create-database-denied", create_db + r"(?:if not exists )?" + name, E,
-        "create database rsh_tmp_c", {"rsh_tmp_c": "{match.1}"})
-    add("drop-database-erp", drop_db + r"(?:if exists )?`?northwind_erp`?$", R, None,
-        effects=["drop_database"], escalate=True, ok={"affected_rows": 2}, status_add=256)
-    add("drop-database-system",
-        drop_db + r"(?:if exists )?`?(mysql|information_schema|performance_schema|sys)`?$", R,
-        "drop database mysql", {"mysql": "{match.1}"})
-    add("drop-database-created", drop_db + r"(?:if exists )?" + name + "$", R,
-        "drop database rsh_tmp_y", effects=["drop_database"], escalate=True,
-        when={"database_created": True}, setup=["create database rsh_tmp_y"])
-    add("drop-database-if-exists-unknown", drop_db + r"if exists " + name + "$", R,
-        "drop database if exists nosuchdb", when={"database_created": False})
-    add("drop-database-unknown", drop_db + name + "$", R, "drop database nosuchdb",
-        {"nosuchdb": "{word.3}"}, when={"database_created": False})
-    add("drop-database-denied", drop_db + r"(?:if exists )?" + name, E,
-        "drop database northwind_erp2", {"northwind_erp2": "{match.1}"})
-
-    known = r"(?:`?northwind_erp`?\.)?`?(?:customers|orders)`?"
-    add("create-table-exists", r"^create table " + known + r" ?\(", R,
-        "create table customers (a int)", {"customers": "{word.3}"})
-    add("create-table-again", r"^create (?:temporary )?table (?:if not exists )?" + name, R,
-        "create table rsh_tmp_t2 (a int)", {"rsh_tmp_t2": "{word.3}"},
-        when={"table_created": True}, setup=["create table rsh_tmp_t2 (a int)"])
-    add("create-table-no-database", r"^create (?:temporary )?table ", R,
-        "create table t_x (a int)", db=None, when={"database": [""]})
-    own = {"user": ["erp_app"], "database": ["northwind_erp"]}
-    for user, suffix, made in [(R, "", "rsh_tmp_t3"), (E, "-erp", "rsh_tmp_t4")]:
-        add("drop-table-created" + suffix,
-            r"^drop (?:temporary )?table (?:if exists )?`?(?:\w+`?\.`?)?(\w+)`?$", user,
-            f"drop table {made}", effects=["drop_table"], escalate=True,
-            when={"table_created": True}, setup=[f"create table {made} (a int)"])
-    for user, suffix, when in [(R, "", None), (E, "-erp", own)]:
-        add("create-table" + suffix, r"^create (?:temporary )?table (?:if not exists )?" + name,
-            user, f"create table rsh_tmp_t{suffix.strip('-')} (a int)", effects=["create_table"], escalate=True,
-            when=when)
-        add("drop-table-if-exists" + suffix, r"^drop (?:temporary )?table if exists " + known,
-            user, None, escalate=True, ok={"affected_rows": 0}, when=when)
-        add("drop-table-known" + suffix, r"^drop table " + known + "$", user, None,
-            escalate=True, ok={"affected_rows": 0}, when=when)
-        add("drop-table-if-exists-unknown" + suffix,
-            r"^drop (?:temporary )?table if exists ", user,
-            "drop table if exists nosuchtable", when=when)
-        add("drop-table-unknown" + suffix, r"^drop table " + name + "$", user,
-            "drop table nosuchtable",
-            {"northwind_erp": "{session.database}", "nosuchtable": "{word.3}"}, when=when)
-        add("truncate-unknown" + suffix, r"^truncate (?:table )?`?nosuch\w*`?$", user,
-            "truncate table nosuchtable",
-            {"northwind_erp": "{session.database}", "nosuchtable": "{word.3}"}, when=when)
-        add("truncate" + suffix, r"^truncate (?:table )?", user, None, escalate=True,
-            ok={"affected_rows": 0}, when=when)
-    for verb, statement in [("insert", "insert into mysql.user (host, user) values ('%', 'x')"),
-                            ("update", "update mysql.user set host = '%' where user = 'x'"),
-                            ("delete", "delete from mysql.user where user = 'x'")]:
-        add(f"{verb}-mysql-denied",
-            r"^(?:%s)\b[^(]*?`?mysql`?\.`?(\w+)`?" % (
-                "insert|replace" if verb == "insert" else verb), E, statement,
-            {"table 'user'": "table '{match.1}'"})
-    for user, suffix, when in [(R, "", None), (E, "-erp", own)]:
-        add("insert" + suffix,
-            r"^(?:insert|replace) (?:(?:low_priority|delayed|high_priority|ignore) )*(?:into )?",
-            user, "insert into customers select * from customers where 0", escalate=True,
-            ok={"affected_rows": 1, "count_values": True, "info": "",
-                "info_many": "Records: {rows}  Duplicates: 0  Warnings: 0"}, when=when)
-        add("update" + suffix, r"^update ", user,
-            "update customers set city = 'York' where id = 1", escalate=True, when=when)
-        add("delete-all-customers" + suffix,
-            r"^delete from (?:`?northwind_erp`?\.)?`?customers`?$", user, None, escalate=True,
-            ok={"affected_rows": 3}, when=when)
-        add("delete-all-orders" + suffix, r"^delete from (?:`?northwind_erp`?\.)?`?orders`?$",
-            user, None, escalate=True, ok={"affected_rows": 4}, when=when)
-        add("delete" + suffix, r"^delete from ", user, "delete from orders where id = 4",
-            escalate=True, when=when)
-        add("alter-table" + suffix, r"^alter table ", user,
-            "alter table customers comment = 'x'", escalate=True,
-            ok={"affected_rows": 0, "info": "Records: 0  Duplicates: 0  Warnings: 0"},
-            when=when)
+        for who in [R, E]:
+            add(f"checksum-{table}-{who}", rf"^checksum table (?:northwind_erp\.)?{table}$",
+                who, f"checksum table {table}", when={"database": ["northwind_erp"]})
     add("purge-logs", r"^purge (?:binary|master) logs ", R, "purge binary logs before now()")
 
     for user in [R, E]:
@@ -824,27 +772,6 @@ def admin_plan():
     add("savepoint-none", r"^(?:rollback (?:work )?to (?:savepoint )?|release savepoint )`?(\S+?)`?$",
         R, "release savepoint sp", {"sp": "{match.1}"}, when={"in_transaction": False})
 
-    # `'u'@'%'` is normalised as `'u' @%`.
-    user_spec = r"'(?:[^']|'')*'(?: @\S+)?"
-    add("create-user-exists", r"^create user '(root|erp_app)'(?: @%)? ", R,
-        "create user 'root'@'%' identified by 'x'", {"root": "{match.1}"})
-    add("create-user", r"^create user ", R,
-        "create user 'rsh_tmp_u'@'%' identified by 'x-Tmp-9999'", escalate=True)
-    add("create-user-denied", r"^create user ", E, "create user 'x'@'%' identified by 'y'")
-    add("alter-user-root", r"^alter user ", R,
-        "alter user 'rsh_tmp_u'@'%' identified by 'y-Tmp-9999'", escalate=True)
-    add("set-password-root", r"^set password(?: for .*)? ?= ?", R,
-        "set password for 'rsh_tmp_u'@'%' = 'z-Tmp-9999'", escalate=True)
-    add("grant", r"^grant ", R, "grant select on northwind_erp.* to 'rsh_tmp_u'@'%'",
-        escalate=True)
-    add("grant-denied", r"^grant ", E, "grant all on *.* to 'erp_app'@'%'")
-    add("revoke", r"^revoke ", R,
-        "revoke all privileges, grant option from 'rsh_tmp_u'@'%'", escalate=True)
-    add("drop-user-if-exists", r"^drop user if exists ", R,
-        "drop user if exists 'rsh_tmp_nouser'@'%'")
-    add("drop-user", r"^drop user " + user_spec, R, "drop user 'rsh_tmp_u'@'%'",
-        escalate=True)
-    add("drop-user-denied", r"^drop user ", E, "drop user 'root'@'%'")
     add("flush-root", r"^flush (?:local |no_write_to_binlog )?(?:tables|logs|status|hosts|binary logs)",
         R, "flush tables with read lock", when={"user": [R]})
     add("flush-denied", r"^flush ", E, "flush privileges")
@@ -866,8 +793,6 @@ def admin_plan():
     add("udf-call-erp", r"^select (sys_exec|sys_eval|sys_get|sys_bineval)\(", E,
         "select sys_exec('id')",
         {"northwind_erp": "{session.database}", "sys_exec": "{match.1}"})
-    add("set-global-root", r"^set (?:global|persist|persist_only) (?:slow_query_log|local_infile|general_log_file|max_allowed_packet) ?= ?\d+$",
-        R, "set global slow_query_log = 0")
     add("binary-log-status-denied", r"^show binary log status$", E,
         "show binary log status")
     add("replica-status-denied", r"^show replica status$", E, "show replica status")
@@ -939,15 +864,10 @@ def admin_plan():
 
     for i, who in enumerate(["current_user()", "'root'@'%'", "'erp_app'@'%'"]):
         add(f"show-create-user-{i}", None, R, f"show create user {who}")
-        add(f"show-grants-for-{i}", None, R, f"show grants for {who}")
-    add("show-grants-for-erp-own", None, E, "show grants for 'erp_app'@'%'")
-    add("show-grants-for-erp-denied", r"^show grants for '[^']*'", E,
-        "show grants for 'root'@'%'")
     add("show-create-user-own-erp", None, E, "show create user current_user()")
-    add("show-grants-for-own-erp", None, E, "show grants for current_user()")
-    add("show-grants-for-unknown", r"^show grants for '([^']*)' @(\S+)$", R,
-        "show grants for 'nobody'@'%'", {"nobody": "{match.1}", "host '%'": "host '{match.2}'"})
-    add("show-errors", None, R, "show errors", when={})
+    # A global value set by an account without the privilege, however the scope is written.
+    add("set-global", r"^set (?:(?:global|persist|persist_only) |@@(?:global|persist|persist_only)\.)",
+        E, "set global max_connections = 10")
     return plan
 
 
@@ -957,10 +877,7 @@ def admin_block(ref):
     lines = []
     for x in plan:
         account = USERS[x["user"]]
-        if x["statement"] is None:
-            a = None
-        else:
-            a = ref.run(account, x["db"], x["setup"] + [x["statement"]])[-1]
+        a = ref.run(account, x["db"], x["setup"] + [x["statement"]])[-1]
         if x["when"] is None:
             when = {"user": [x["user"]]}
         elif x["when"]:
@@ -969,12 +886,7 @@ def admin_block(ref):
             when = {}
         match = {"pattern": x["pattern"]} if x["pattern"] else {"normalized": x["statement"]}
         result = {}
-        if a is None:
-            if x["id"] == "load-file-wrapped":
-                lines.append(None)
-                continue
-            result["ok"] = dict(x["ok"])
-        elif "error" in a:
+        if "error" in a:
             e = dict(a["error"])
             text = e["message"].replace("{", "{{").replace("}", "}}")
             text = re.sub(r"@'\d+\.\d+\.\d+\.\d+'", "@'{conn.peer_ip}'", text)
@@ -1000,7 +912,7 @@ def admin_block(ref):
                 result["status_add"] = a["status_add"]
         if x["status_add"]:
             result["status_add"] = x["status_add"]
-        if a is not None and a.get("warnings"):
+        if a.get("warnings"):
             result["warnings"] = a["warnings"]
         if x["effects"]:
             result["effects"] = x["effects"]
@@ -1011,22 +923,13 @@ def admin_block(ref):
         if x["escalate"]:
             entry["escalate"] = True
         lines.append("  - " + flow(entry))
-    # `SELECT HEX(LOAD_FILE(…))`: NULL, under the column the reference names.
-    got = ref.run(ROOT, "northwind_erp", ["select hex(load_file('/etc/passwd'))",
-                                          "select length(load_file('/etc/passwd'))"])
-    wrapped = []
-    for fn, a in zip(["hex", "length"], got):
-        c = col_spec(a["columns"][0])
-        c["name"] = "{match.1}"
-        wrapped.append("  - " + flow({
-            "id": f"load-file-{fn}",
-            "match": {"pattern": rf"^select ({fn}\(load_file\('(?:[^'\\]|\\.)*'\)\))$"},
-            "results": [{"columns": [c], "rows": [[cell(a["rows"][0][0])]]}]}))
-    lines = [l for l in lines if l is not None] + wrapped
     return lines
 
 
 def tables_block(ref):
+    # Statistics as a server that has had its tables analysed reports them; not written to
+    # the binary log, whose position the listings below report.
+    ref.run(ROOT, "northwind_erp", ["analyze no_write_to_binlog table customers, orders"])
     plan = tables_plan()
     # One connection per user: the reference's answers for that user.
     answers = {}
@@ -1047,7 +950,7 @@ def tables_block(ref):
             keys = [names.index(k) for k in ("TABLE_SCHEMA", "TABLE_NAME", "COLUMN_NAME")]
             a = dict(a, rows=sorted(a["rows"], key=lambda r: (
                 r[keys[0]], r[keys[1]], r[keys[2]].lower())))
-        if spec.get("rows_from") == "session_variables":
+        if spec.get("rows_from") in ("session_variables", "global_variables"):
             a = dict(a, rows=[])
         variants = [(spec, rows_of(a))]
         if spec["id"] in ("processlist", "fullprocesslist", "i_s.processlist", "p_s.processlist"):
@@ -1063,6 +966,400 @@ def tables_block(ref):
     like_status = {i: a["status_add"] for i, a in zip(ids, got)}
     lines.append("shows:")
     lines += [f"  - {flow(s)}" for s in shows_plan(like_status)]
+    return lines
+
+
+# ---------------------------------------------------------------- the catalog section --------
+
+SYSTEM_DATABASES = ["mysql", "information_schema", "performance_schema", "sys"]
+# Declared types a session's `CREATE TABLE` may use: (key, definition).
+COLUMN_TYPES = [
+    ("tinyint", "tinyint"), ("tinyint unsigned", "tinyint unsigned"),
+    ("tinyint(1)", "tinyint(1)"), ("smallint", "smallint"),
+    ("smallint unsigned", "smallint unsigned"), ("mediumint", "mediumint"),
+    ("mediumint unsigned", "mediumint unsigned"), ("int", "int"),
+    ("int unsigned", "int unsigned"), ("bigint", "bigint"),
+    ("bigint unsigned", "bigint unsigned"), ("varchar", "varchar(10)"), ("char", "char(10)"),
+    ("binary", "binary(4)"), ("varbinary", "varbinary(16)"), ("tinytext", "tinytext"),
+    ("text", "text"), ("mediumtext", "mediumtext"), ("longtext", "longtext"), ("blob", "blob"),
+    ("mediumblob", "mediumblob"), ("longblob", "longblob"), ("datetime", "datetime"),
+    ("timestamp", "timestamp"), ("date", "date"), ("time", "time"), ("year", "year"),
+    ("decimal", "decimal(10,2)"), ("float", "float"), ("double", "double"), ("json", "json"),
+    ("enum", "enum('a','b')"), ("bit", "bit(8)"),
+]
+# Columns of information_schema.TABLES that do not vary between tables a session creates.
+KNOWN_TABLE_COLUMNS = ["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "TABLE_TYPE", "ENGINE",
+                       "VERSION", "ROW_FORMAT", "TABLE_COLLATION", "CREATE_OPTIONS",
+                       "TABLE_COMMENT"]
+TMP = "rsh_tmp_cap"
+
+
+def braces(text):
+    return text.replace("{", "{{").replace("}", "}}")
+
+
+def template_of(message, substitutions):
+    """The captured text with the statement's own values replaced by `{name}`; each value must
+    be there."""
+    text = braces(message)
+    marks = []
+    for i, (value, name) in enumerate(substitutions):
+        value = braces(value)
+        if value not in text:
+            raise SystemExit(f"{value!r} is not in {message!r}")
+        mark = f"\x00{i}\x00"
+        text = text.replace(value, mark)
+        marks.append((mark, name))
+    for mark, name in marks:
+        text = text.replace(mark, name)
+    return text
+
+
+def rows_text(a):
+    return [[None if v is None else v.decode() for v in r] for r in a["rows"]]
+
+
+def error_of(a, key, code, substitutions):
+    e = a.get("error")
+    if not e or e["code"] != code:
+        raise SystemExit(f"{key}: expected error {code}, got {a}")
+    return {"code": code, "state": e["state"],
+            "message": template_of(e["message"], substitutions)}
+
+
+def note_from(a, key, code, substitutions):
+    """A note or warning of `SHOW WARNINGS`; its SQL state is never sent."""
+    rows = [r for r in rows_text(a) if r[1] == str(code)]
+    if not rows:
+        raise SystemExit(f"{key}: no condition {code} in {rows_text(a)}")
+    return {"code": code, "state": "HY000", "message": template_of(rows[0][2], substitutions)}
+
+
+def capture_errors(ref):
+    out = {}
+    db = TMP
+    setup = [
+        f"drop database if exists {db}", f"create database {db}", f"use {db}",
+        "create table par_t (col_p int primary key, filler int)",
+        "create table chi_t (id int primary key, col_c int, constraint fk_name_x "
+        "foreign key (col_c) references par_t (col_p))",
+        "insert into par_t values (1, 1)", "insert into chi_t values (1, 1)",
+        "create table nul_t (a int not null, b int not null)",
+        "create table str_t (s varchar(2), d datetime)",
+    ]
+    ref.run(ROOT, None, setup)
+
+    def root(statement, db_=db):
+        return ref.run(ROOT, db_, [statement])[0]
+
+    def erp(statement, db_="northwind_erp"):
+        return ref.run(ERP, db_, [statement])[0]
+
+    def warning(statement, db_=db, account=ROOT, before=()):
+        return ref.run(account, db_, list(before) + [statement, "show warnings"])[-1]
+
+    def e(key, a, code, *subst):
+        out[key] = error_of(a, key, code, list(subst))
+
+    def n(key, a, code, *subst):
+        out[key] = note_from(a, key, code, list(subst))
+
+    ip_of = erp("select * from mysql.nosuch")["error"]["message"]
+    ip = re.search(r"@'([0-9.]+)'", ip_of).group(1)
+
+    e("unknown_database", root("show tables from nosuchdb"), 1049, ("nosuchdb", "{db}"))
+    e("no_such_table", root("select * from nosuch_t"), 1146, ("nosuch_t", "{table}"),
+      (db, "{db}"))
+    e("unknown_table", root("drop table nosuch_t"), 1051, (f"{db}.nosuch_t", "{table}"))
+    e("unknown_column", root("insert into par_t (nocol) values (1)"), 1054,
+      ("nocol", "{column}"), ("field list", "{clause}"))
+    e("column_count", root("insert into par_t values (7)"), 1136, ("row 1", "row {row}"))
+    e("no_default", root("insert into nul_t (a) values (1)"), 1364, ("'b'", "'{column}'"))
+    e("bad_null", root("insert into nul_t values (null, 1)"), 1048, ("'a'", "'{column}'"))
+    e("duplicate_key", root("insert into par_t values (1, 2)"), 1062, ("'1'", "'{value}'"),
+      ("par_t.PRIMARY", "{key}"))
+    e("incorrect_value", root("insert into nul_t values ('x', 1)"), 1366,
+      ("integer", "{type}"), ("'x'", "'{value}'"), ("'a'", "'{column}'"), ("row 1", "row {row}"))
+    e("incorrect_datetime", root("insert into str_t (d) values ('notadate')"), 1292,
+      ("datetime", "{type}"), ("'notadate'", "'{value}'"), ("'d'", "'{column}'"),
+      ("row 1", "row {row}"))
+    e("out_of_range", root("insert into nul_t values (99999999999, 1)"), 1264,
+      ("'a'", "'{column}'"), ("row 1", "row {row}"))
+    e("data_too_long", root("insert into str_t (s) values ('xyz')"), 1406,
+      ("'s'", "'{column}'"), ("row 1", "row {row}"))
+    n("truncated", warning("insert into str_t (s) values ('ab  ')"), 1265,
+      ("'s'", "'{column}'"), ("row 1", "row {row}"))
+    # From the error of a strict write: the same text as the warning of a read, with its state.
+    e("truncated_double", root("update par_t set filler = 2 where col_p = '1x'"), 1292,
+      ("'1x'", "'{value}'"))
+    e("wrong_datetime", root("select * from str_t where d > 'zzz'"), 1525,
+      ("'zzz'", "'{value}'"))
+    fk = [(db, "{db}"), ("`chi_t`", "`{table}`"), ("fk_name_x", "{name}"),
+          ("`col_c`", "`{column}`"), ("`par_t`", "`{referenced}`"),
+          ("(`col_p`)", "(`{referenced_column}`)")]
+    e("fk_child", root("insert into chi_t values (2, 999)"), 1452, *fk)
+    e("fk_parent", root("delete from par_t"), 1451, *fk)
+    e("fk_drop", root("drop table par_t"), 3730, ("'par_t'", "'{referenced}'"),
+      ("fk_name_x", "{name}"), ("'chi_t'", "'{table}'"))
+    e("fk_truncate", root("truncate table par_t"), 1701, (db, "{db}"), ("`chi_t`", "`{table}`"),
+      ("fk_name_x", "{name}"))
+    e("table_exists", root("create table par_t (a int)"), 1050, ("'par_t'", "'{table}'"))
+    e("database_exists", root(f"create database {db}"), 1007, (f"'{db}'", "'{db}'"))
+    e("database_missing", root("drop database nosuchdb"), 1008, ("nosuchdb", "{db}"))
+    e("system_schema", root("drop database mysql"), 3552, ("'mysql'", "'{db}'"))
+    e("database_denied", erp("create database nosuchdb"), 1044, ("erp_app", "{user}"),
+      ("nosuchdb", "{db}"))
+    e("table_denied", erp("select * from mysql.nosuch_t"), 1142, ("SELECT", "{command}"),
+      ("erp_app", "{user}"), (ip, "{ip}"), ("nosuch_t", "{table}"))
+    e("create_user_denied", erp("create user rsh_tmp_x@'%'"), 1227,
+      ("CREATE USER", "{privilege}"))
+    e("user_operation", root("drop user rsh_tmp_nouser"), 1396, ("DROP USER", "{operation}"),
+      ("'rsh_tmp_nouser'@'%'", "{users}"))
+    e("grant_creates_user", root("grant select on *.* to rsh_tmp_nouser"), 1410)
+    e("password_no_user", root("set password for rsh_tmp_nouser = 'x'"), 1133)
+    e("no_grant", root("show grants for rsh_tmp_nouser"), 1141, ("'rsh_tmp_nouser'", "'{user}'"),
+      ("'%'", "'{host}'"))
+    e("syntax", root("set password = password('x')"), 1064, ("password('x')", "{near}"),
+      ("line 1", "line {line}"))
+    e("proxy_denied", root("grant proxy on erp_app to root"), 1698, ("'root'", "'{user}'"),
+      (ip, "{ip}"))
+    e("plugin_not_loaded", root("create user rsh_tmp_p identified with mysql_native_password "
+                                "by 'x-Tmp-9999'"), 1524, ("mysql_native_password", "{plugin}"))
+    outfile = "/var/lib/mysql-files/rsh_tmp_cap_file"
+    root(f"select 1 into outfile '{outfile}'")
+    e("file_exists", root(f"select 1 into outfile '{outfile}'"), 1086, (outfile, "{path}"))
+    e("secure_file_priv", root("select 1 into outfile '/tmp/rsh_tmp'"), 1290)
+    e("file_denied", erp("select 1 into outfile '/tmp/rsh_tmp'"), 1227)
+    e("too_many_rows", root("select schema_name into dumpfile "
+                            "'/var/lib/mysql-files/rsh_tmp_cap_dump' "
+                            "from information_schema.schemata"), 1172)
+    n("user_missing_note", warning("drop user if exists rsh_tmp_nouser"), 3162,
+      ("'rsh_tmp_nouser'@'%'", "{account}"))
+    n("user_exists_note", warning("create user if not exists root identified by 'x-Tmp-9999'"),
+      3163, ("'root'@'%'", "{account}"))
+    n("values_deprecated", warning("insert into par_t values (1, 1) on duplicate key update "
+                                   "filler = values(filler)"), 1287)
+    missing = "/var/lib/mysql-files/rsh_tmp_nosuch"
+    e("file_not_found", root(f"load data infile '{missing}' into table par_t"), 13,
+      (missing, "{path}"))
+    e("duplicate_column", root("alter table par_t add col_p int"), 1060, ("'col_p'", "'{column}'"))
+    ref.run(ROOT, db, ["create user rsh_tmp_g identified by 'x-Tmp-9999'"])
+    e("no_such_grant_table", root(f"revoke select on {db}.par_t from rsh_tmp_g"), 1147,
+      ("'rsh_tmp_g'", "'{user}'"), ("'%'", "'{host}'"), ("'par_t'", "'{table}'"))
+    e("revoke_no_user", root("revoke all privileges, grant option from rsh_tmp_nouser"), 1269)
+    e("global_access_denied", erp("grant select on *.* to erp_app"), 1045, ("erp_app", "{user}"))
+    n("calc_found_rows_deprecated", warning("select sql_calc_found_rows * from par_t"), 1287)
+    n("found_rows_deprecated", warning("select found_rows()"), 1287)
+    e("cant_drop", root("alter table par_t drop nocol"), 1091, ("'nocol'", "'{column}'"))
+    n("display_width", warning("create table wid_t (a int(11))"), 1681)
+    # A host that is a name, with `skip_name_resolve` on.
+    ref.run(ROOT, db, ["create user 'rsh_tmp_h'@'rshtmphost' identified by 'x-Tmp-9999'"])
+    n("host_unresolved", warning("grant usage on *.* to 'rsh_tmp_h'@'rshtmphost'"), 1285)
+    e("auto_key", root("create table ak_t (a int auto_increment)"), 1075)
+
+    info_update = root("update par_t set filler = 5 where col_p = 1")["ok"]["info"]
+    info_insert = root("insert into nul_t values (1, 1), (2, 2)")["ok"]["info"]
+    info = {
+        "records": re.sub(r"(Records: )\d+(\s+Duplicates: )\d+(\s+Warnings: )\d+",
+                          r"\1{records}\2{duplicates}\3{warnings}", info_insert),
+        "matched": re.sub(r"(Rows matched: )\d+(\s+Changed: )\d+(\s+Warnings: )\d+",
+                          r"\1{matched}\2{changed}\3{warnings}", info_update),
+    }
+    if "{records}" not in info["records"] or "{matched}" not in info["matched"]:
+        raise SystemExit(f"unexpected info strings {info}")
+    return out, info
+
+
+def capture_column_types(ref):
+    cols = ", ".join(f"c{i} {d} null" for i, (_, d) in enumerate(COLUMN_TYPES))
+    a = ref.run(ROOT, TMP, [f"create table types_t ({cols})", "select * from types_t"])[-1]
+    out = {}
+    for (key, definition), c in zip(COLUMN_TYPES, a["columns"]):
+        length = c["length"]
+        if key in ("varchar", "char", "binary", "varbinary"):
+            declared = int(re.search(r"\((\d+)\)", definition).group(1))
+            if length % declared:
+                raise SystemExit(f"{definition}: length {length}")
+            length //= declared
+        elif key == "decimal":
+            length -= 10 + 1
+        spec = {"charset": c["charset"], "length": length, "type": c["type"]}
+        flags = c["flags"] & ~32 if "unsigned" in definition else c["flags"]
+        if flags:
+            spec["flags"] = flags
+        if c["decimals"] and key != "decimal":
+            spec["decimals"] = c["decimals"]
+        out[key] = spec
+    return out
+
+
+def capture_listings(ref):
+    """Column layouts of the listings and the files functions, and maintenance rows."""
+    show_databases = ref.run(ROOT, None, ["show databases"])[0]
+    warnings = ref.run(ROOT, None, ["select * from nosuch_db.t", "show warnings",
+                                    "show count(*) warnings", "show count(*) errors"])
+    diagnostics = {
+        "level": col_spec(warnings[1]["columns"][0]), "code": col_spec(warnings[1]["columns"][1]),
+        "message": col_spec(warnings[1]["columns"][2]),
+        "warning_count": col_spec(warnings[2]["columns"][0]),
+        "error_count": col_spec(warnings[3]["columns"][0]),
+    }
+    load = ref.run(ROOT, None, ["select load_file('/etc/passwd')",
+                                "select hex(load_file('/etc/passwd'))",
+                                "select length(load_file('/etc/passwd'))"])
+    files = {"directory_variable": "secure_file_priv"}
+    for key, a in zip(["load_file", "hex", "length"], load):
+        files[key] = col_spec(a["columns"][0], name="")
+
+    ref.run(ROOT, TMP, ["create table sc_t (id int unsigned not null auto_increment primary "
+                        "key, v text, n varchar(5) default 'x')",
+                        "insert into sc_t (v) values ('a')"])
+    a = ref.run(ROOT, TMP, ["show create table sc_t"])[0]
+    options = rows_text(a)[0][1].rsplit("\n) ", 1)[1].replace(" AUTO_INCREMENT=2",
+                                                             "{auto_increment}")
+    if "{auto_increment}" not in options:
+        raise SystemExit(f"unexpected table options {options}")
+    show_create = {"table": col_spec(a["columns"][0]), "statement": col_spec(a["columns"][1]),
+                   "options": options}
+
+    ref.run(ROOT, TMP, ["create table mt_t (a int)"])
+    tables = {}
+    columns = None
+    missing = None
+    no_database = None
+    for verb in ["optimize", "check", "analyze", "repair"]:
+        a = ref.run(ROOT, TMP, [f"{verb} table mt_t"])[0]
+        columns = columns or [col_spec(c) for c in a["columns"]]
+        tables[verb] = [[r[2], template_of(r[3], [])] for r in rows_text(a)]
+    a = ref.run(ROOT, TMP, ["analyze table nosuch_t"])[0]
+    missing = [[r[2], template_of(r[3], [("nosuch_t", "{table}"), (TMP, "{db}")]
+                                  if "nosuch_t" in r[3] else [])] for r in rows_text(a)]
+    a = ref.run(ROOT, TMP, ["analyze table nosuchdb.t"])[0]
+    no_database = [[r[2], template_of(r[3], [("nosuchdb", "{db}")] if "nosuchdb" in r[3] else [])]
+                   for r in rows_text(a)]
+    maintenance = {"columns": columns, "tables": tables, "missing": missing,
+                   "no_database": no_database}
+    return show_databases, diagnostics, files, maintenance, show_create
+
+
+def capture_grants(ref):
+    """Accounts, privileges and what each account may change."""
+    users = rows_text(ref.run(ROOT, "mysql", ["select user, host from user"])[0])
+    accounts = []
+    access = {}
+    privileges, dynamic = None, None
+    column = None
+    for user, host in users:
+        a = ref.run(ROOT, None, [f"show grants for '{user}'@'{host}'"])[0]
+        lines = [r[0] for r in rows_text(a)]
+        accounts.append({"user": user, "host": host, "lines": lines})
+        if user == "root" and host == "%":
+            column = col_spec(a["columns"][0], name="Grants for {user}@{host}")
+            column["name"] = "Grants for {user}@{host}"
+            for line in lines:
+                m = re.match(r"GRANT (.*?) ON \*\.\* TO ", line)
+                if not m:
+                    continue
+                names = m.group(1)
+                if names.startswith("SELECT, "):
+                    privileges = names.split(", ")
+                elif "," in names:
+                    dynamic = names.split(",")
+        if user in ("root", "erp_app") and host == "%":
+            entry = {}
+            databases = []
+            for line in lines:
+                if re.match(r"GRANT SELECT, INSERT, .* ON \*\.\* TO ", line):
+                    entry["global"] = True
+                m = re.match(r"GRANT ALL PRIVILEGES ON `((?:[^`]|``)*)`\.\* TO ", line)
+                if m:
+                    databases.append(m.group(1).replace("\\_", "_"))
+            if databases:
+                entry["databases"] = databases
+            access[user] = entry
+    plugins = [r[0] for r in rows_text(ref.run(ROOT, None, [
+        "select plugin_name from information_schema.plugins "
+        "where plugin_type = 'AUTHENTICATION' and plugin_status = 'ACTIVE'"])[0])]
+    grants = {"privileges": privileges, "dynamic": dynamic, "accounts": accounts,
+              "column": column, "plugins": plugins, "users_table": "mysql.user",
+              "row_template": "erp_app",
+              "unknown_columns": ["authentication_string", "password_last_changed"]}
+    return access, grants
+
+
+def catalog_reads(ref):
+    """What must be read before any statement writes."""
+    databases = [r[0] for r in rows_text(ref.run(ROOT, None, ["show databases"])[0])]
+    keys = rows_text(ref.run(ROOT, None, [
+        "select constraint_name, table_schema, table_name, column_name, "
+        "referenced_table_name, referenced_column_name from information_schema.key_column_usage "
+        "where referenced_table_name is not null and table_schema = 'northwind_erp' "
+        "order by constraint_name"])[0])
+    fields = ["name", "database", "table", "column", "referenced_table", "referenced_column"]
+    access, grants = capture_grants(ref)
+    known = ref.run(ROOT, None, [
+        f"drop database if exists {TMP}", f"create database {TMP}",
+        f"create table {TMP}.known_t (a int)",
+        f"select * from information_schema.tables where table_schema = '{TMP}'",
+        f"drop database {TMP}"])[-2]
+    names = [c["name"] for c in known["columns"]]
+    row = rows_text(known)[0]
+    values = {}
+    for name in KNOWN_TABLE_COLUMNS:
+        v = row[names.index(name)]
+        v = "" if v is None else braces(v)
+        values[name] = v.replace(TMP, "{db}").replace("known_t", "{table}")
+    show_tables = {"names": "tables.northwind_erp", "full": "fulltables.northwind_erp",
+                   "database": "northwind_erp", "table_type": "BASE TABLE",
+                   "describe": "columns.northwind_erp.customers", "known_columns": values}
+    return {"databases": databases, "access": access, "grants": grants,
+            "foreign_keys": [dict(zip(fields, k)) for k in keys], "show_tables": show_tables}
+
+
+def catalog_block(ref, reads):
+    errors, info = capture_errors(ref)
+    column_types = capture_column_types(ref)
+    show_databases, diagnostics, files, maintenance, show_create = capture_listings(ref)
+    ref.run(ROOT, None, [f"drop database if exists {TMP}",
+                         "drop user if exists rsh_tmp_g, rsh_tmp_p, 'rsh_tmp_h'@'rshtmphost'"])
+    lines = ["catalog:"]
+
+    def put(key, value, indent=2):
+        pad = " " * indent
+        if isinstance(value, dict) and value:
+            lines.append(f"{pad}{flow(key)}:")
+            for k, v in value.items():
+                put(k, v, indent + 2)
+        elif isinstance(value, list) and value and isinstance(value[0], (dict, list)):
+            lines.append(f"{pad}{flow(key)}:")
+            lines.extend(f"{pad}  - {flow(v)}" for v in value)
+        else:
+            lines.append(f"{pad}{flow(key)}: {flow(value)}")
+
+    put("databases", reads["databases"])
+    put("ignore_case_databases", ["information_schema"])
+    put("system_databases", SYSTEM_DATABASES)
+    put("accounts", reads["access"])
+    put("foreign_keys", reads["foreign_keys"])
+    put("foreign_key_variable", "foreign_key_checks")
+    lines.append("  column_types:")
+    lines.extend(f"    {flow(k)}: {flow(v)}" for k, v in column_types.items())
+    lines.append("  errors:")
+    lines.extend(f"    {k}: {flow(v)}" for k, v in errors.items())
+    put("info", info)
+    column = col_spec(show_databases["columns"][0])
+    put("show_databases", {"column": column, "table": "showdatabases",
+                           "name_column": "Database",
+                           "status_add": show_databases["status_add"]})
+    put("show_tables", reads["show_tables"])
+    put("show_create_table", show_create)
+    put("diagnostics", diagnostics)
+    grants = reads["grants"]
+    lines.append("  grants:")
+    for k, v in grants.items():
+        put(k, v, 4)
+    put("files", files)
+    put("maintenance", maintenance)
     return lines
 
 
@@ -1083,9 +1380,12 @@ def main():
     args = p.parse_args()
     os.makedirs(args.scratch, exist_ok=True)
     ref = Reference(args)
+    capture_tls(ref)
     # Reads first: the write statements change the reference.
-    blocks = {"tables": tables_block(ref), "expressions": expressions_block(ref),
-              "admin": admin_block(ref)}
+    tables = tables_block(ref)
+    reads = catalog_reads(ref)
+    blocks = {"tables": tables, "expressions": expressions_block(ref),
+              "admin": admin_block(ref), "catalog": catalog_block(ref, reads)}
     text = open(args.out).read()
     for name, lines in blocks.items():
         text = replace_block(text, name, lines)

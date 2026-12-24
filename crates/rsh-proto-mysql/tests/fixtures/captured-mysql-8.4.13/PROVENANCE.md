@@ -166,6 +166,37 @@ values of one installation: table times and sizes, InnoDB statistics, binary log
 open-table list, status counters, `Ssl_server_not_before`/`not_after`, password hashes of the
 lab accounts.
 
+## Fourth capture (2026-12-24): writes worked out per connection
+
+Same image and digest, x86_64 host, `lab/up.sh mysql-8.4.13 --no-build`, `127.0.0.1:18150`, the
+server brought up again before each recording (the statements change it).
+
+- The generated blocks of `exchanges.yaml` (now with `generated:catalog`: errors, info strings,
+  listing layouts, grants, files, maintenance, `SHOW CREATE TABLE` options) are rewritten by
+  `gen_statements.py`, command as above. The status values that differ over TLS come from
+  `SHOW SESSION STATUS LIKE 'Ssl%'` over TLS 1.3 and in clear text; the suite's OpenSSL name was
+  checked over TLS 1.2 (`ECDHE-RSA-AES256-GCM-SHA384`).
+- `persona.yaml` `boot_unix` and the clock of `tests/captured_mysql_8_4.rs` follow the run that
+  generated the listings (table times).
+- `persona.yaml` `global_only`, the file variables' `directories`, `type_error`: `SET x = 1`
+  and `SET GLOBAL general_log_file = …` of each directory, read back.
+- Eleven more `atk-write-*`/`atk-read-*` scenarios, recorded with one repetition after a login
+  of root had filled the authentication cache, and appended to `expected.yaml`:
+
+```sh
+<lab_scenarios> --target 127.0.0.1:18150 --scenarios scenarios.yaml --reps 1 \
+    --only atk-write-refused,… --expected <new file>
+```
+
+Probes that are not kept as scenarios (each statement sent to the reference and to
+`examples/lab_candidate`, packets compared): destructive statements, writes on what does not
+exist, `SHOW` listings, accounts and grants (also the order of the lines of `SHOW GRANTS` after
+grants to accounts the server had: global, then databases, then tables, each by name), ids
+used up by refused rows, TLS status. They led
+to the behaviour; the scenarios are what keeps it.
+
+`expressions.max_delay_ms` (30 000) is not captured.
+
 ## Where each value was observed
 
 Scenario names refer to `scenarios.yaml`; "corpus" to the `lab/corpus/mysql` captures.

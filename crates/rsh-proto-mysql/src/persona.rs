@@ -855,6 +855,17 @@ pub struct Variable {
     /// value. Absent: the statement changes the session's value.
     #[serde(default)]
     pub global_error: Option<String>,
+    /// Only a `GLOBAL` value exists: `SET GLOBAL` changes what `SELECT @@name` reads.
+    #[serde(default)]
+    pub global_only: bool,
+    /// A file-name variable: a value is accepted only when its directory (a relative name is
+    /// under the `datadir` variable) is one of these; else `invalid_error` answers. Empty: no
+    /// such restriction.
+    #[serde(default)]
+    pub directories: Vec<String>,
+    /// Error key answering a number given to a variable with `directories`.
+    #[serde(default)]
+    pub type_error: Option<String>,
 }
 
 /// Session tracking.
@@ -895,6 +906,9 @@ pub enum SetOptionReply {
 pub struct SessionConfig {
     /// Databases that exist.
     pub databases: Vec<String>,
+    /// Those of them whose name ignores case (`information_schema`).
+    #[serde(default)]
+    pub ignore_case_databases: Vec<String>,
     /// System variables.
     pub variables: Vec<Variable>,
     /// Autocommit at login.
@@ -1563,9 +1577,16 @@ impl MyPersona {
                 &v.default_error,
                 &v.invalid_error,
                 &v.global_error,
+                &v.type_error,
             ];
             for k in keys.into_iter().flatten() {
                 need(&format!("session.variables[{i}]"), k)?;
+            }
+            if !v.directories.is_empty() && v.invalid_error.is_none() {
+                return Err(perr(
+                    format!("session.variables[{i}]"),
+                    "`directories` needs `invalid_error`",
+                ));
             }
         }
         if let Some(k) = self
