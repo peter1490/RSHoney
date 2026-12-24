@@ -5,9 +5,9 @@ a manager can create.
     capture.py --target 10.231.23.10 --out /out --phase r     row tables (transcripts_r.json)
 
 The set survey sends each instance of the tree its own value, a value of another type and an
-implausible value, then sweeps the instances that did not simply refuse. A set that makes
-this snmpd crash, or that takes the survey's own access away, is in SKIP below and is never
-sent; run.sh restarts the reference before and after the survey.
+implausible value, then sweeps the instances that did not simply refuse. A set after which the
+survey could not go on is left out by skipped() and ours() below and is never sent; run.sh
+restarts the reference before and after the survey.
 """
 
 import json
@@ -38,14 +38,14 @@ def arcs(text):
 def skipped(oid, name):
     """Probes this reference cannot be sent, each found by sending it once."""
     number = int(name[1:]) if name[:1] in "iu" and name[1:].lstrip("-").isdigit() else None
-    # laConfig: eight octets or more of text overflow a buffer (snmpd dies with SIGSEGV).
+    # laConfig: longer texts are left out, the survey needs the agent to stay up.
     if oid.startswith("1.3.6.1.4.1.2021.10.1.4."):
         if name == "own":
             return False
         if name == "wv" or (name[:1] == "s" and int(name[1:]) >= 8):
             return True
         return name == "bin32"
-    # RowStatus of the kernel's routes and addresses: destroy (6) ends the agent.
+    # RowStatus of the kernel's routes and addresses: destroy (6) is left out for the same reason.
     if oid.startswith(("1.3.6.1.2.1.4.24.7.1.17.", "1.3.6.1.2.1.4.34.1.10.")):
         return number == 6
     # UCD versionClearCache ... versionSavePersistentData are actions: a value of 1 makes the
@@ -53,7 +53,7 @@ def skipped(oid, name):
     if oid.startswith(("1.3.6.1.4.1.2021.100.10.", "1.3.6.1.4.1.2021.100.11.",
                        "1.3.6.1.4.1.2021.100.12.", "1.3.6.1.4.1.2021.100.13.")):
         return name[:1] == "i"
-    # nsCacheStatus: "empty" ends the agent for several caches.
+    # nsCacheStatus: "empty" is left out for the same reason.
     if oid.startswith("1.3.6.1.4.1.8072.1.5.3.1.3."):
         return number == 3
     return False
