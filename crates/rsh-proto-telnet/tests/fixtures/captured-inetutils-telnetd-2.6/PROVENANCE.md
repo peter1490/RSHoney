@@ -12,7 +12,7 @@ Everything in this directory was read from the Golden Lab reference `inetutils-t
 | Base image | `debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0`, packages from snapshot.debian.org `20261123T000000Z`, Debian 13.8 |
 | Image | `rshlab/inetutils-telnetd:2.6-3-deb13u3`, local build, x86_64: id `sha256:66c89093720e…` for the captures of 2026-12-23; `sha256:8b77bc0f1bba…`, rebuilt from the same pinned sources, for those of 2026-12-24 |
 | Configuration | The package's inetd line enabled with `update-inetd --enable telnet`; no `/etc/pam.d/remote`, so PAM uses the `other` stack |
-| Captured | 2026-12-23, and 2026-12-24 UTC (the conversations added for typing during a delay, `^S`, the server's `BINARY`, `LOGOUT`, options offered unasked, wrong answers, commands next to `CR`, the reprint buffer, and the two client sessions on port 23), from a client container inside the lab network (no gateway): the server saw `10.231.20.50` |
+| Captured | 2026-12-23, and 2026-12-24 UTC (the conversations added for typing during a delay, `^S`, the server's `BINARY`, `LOGOUT`, options offered unasked, wrong answers, commands next to `CR`, the reprint buffer, the two client sessions on port 23, and `followups.json`), from a client container inside the lab network (no gateway): the server saw `10.231.20.50` |
 
 ## Files
 
@@ -20,11 +20,15 @@ Everything in this directory was read from the Golden Lab reference `inetutils-t
 |---|---|---|
 | `persona.yaml` | The engine persona | Compiled from the observations below |
 | `transcripts.json` | 159 conversations: every event with its time, direction and bytes | `lab/refs/inetutils-telnetd-2.6/capture.py` with `scenarios_inetutils.py` |
+| `followups.json` | 93 conversations on the login program's start, refused options, typeahead, echo, long lines, `^D` and `^S`, `LINEMODE` and the time limit | the same recorder with `followups_inetutils.py` |
 | `real-client.json` | A wrong password, a login and `exit` typed into the GNU `telnet` client on a pseudo-terminal, three sessions (below) | A recording relay between client and server |
 | `nmap.json` | The 9 connections of `nmap -sT -sV -sC --version-intensity 7` | The same relay |
 
-`tests/captured.rs` replays all of them byte for byte, with the captured client pauses, with one
-exception: of `reprint-ring-four` only the number of bytes is compared (below).
+`tests/captured.rs` replays them byte for byte, with the captured client pauses, and fails too
+if the engine has sent something the server had not yet sent when the client spoke (checked when
+the client waited 5 ms or more). The exceptions: of `reprint-ring-four` only the number of bytes
+is compared, `blind0` is left out, and in `rtt20` and `n-iac-nul` the engine may send early
+(both below).
 
 ## The client sessions
 
@@ -67,13 +71,34 @@ The last two were recorded on 2026-12-24 with `lab/refs/inetutils-telnetd-2.6/re
 | Line endings and 8th bit | `line-endings`, `cr-nul-inside`, `lf-nul`, `iac-iac-data`, `eighth-bit`, `binary-input` |
 | `login` | `good*`, `unknown-user`, `empty-*`, `dash-name`, `five-failures`, `pipelined*`, `typed-ahead-after-failure`, `early-data` |
 | `failure_delay_ms` 2000 ±50 % | 160 timed failures: min 1273, p5 1509, p25 1808, p50 2072, p75 2257, p95 2573, max 2733, mean 2029 ms |
-| `timeouts` | `login-timeout`, `login-timeout-password`: 60 s from the first prompt, then the text and the close; not reset by input |
+| `timeouts` | `login-timeout`, `login-timeout-password`: 60 s, then the text and the close; not reset by input |
+| `start_login: {flush_ms: 5, prompt_ms: 40}` | `rtt*`, `blind*`, `blindname*`: typeahead sent with the answers is thrown away when they come at once and used when they come 20 ms or later. Probed apart, a name sent 0 to 60 ms after the last answer, five times each: all dropped at 0 and 1 ms, mixed from 2 to 6, all used from 8. 40 ms is the time from the banner to the first prompt for a client that answers at once (the kernel holds the prompt until the banner is acknowledged) |
+| `await_negotiation` for `ECHO` only `if_remote: [naws]`; `assume_remote: [echo]` | `noecho-*`, `echo-not-naws`, `naws-then-nothing-sga`, `late-wont-echo`, `late-will-echo` |
+| `login_secs` runs from the start of the login program | `tmo-delay`, `tmo-naws-late` (window size sent after 8 s: the limit still ends at 60 s from the connection), `tmo-naws-never` (closed at 60 s without a text) |
+| `login_ends_stopped` unset | `tmo-stopped-pw`, `tmo-stopped-fail`, `tmo-stopped-long-start`: a login program held by `^S` stays past the limit and ends when `^Q` lets it write |
+| `discard_typeahead.success` | `pwcmd-*`, `pwmany`: a command in the segment of the accepted password is neither echoed nor run |
+| `restores_echo`, `echo_while_unanswered` | `noecho-delay`, `dontecho-delay`, `dont-echo-name`, `echo-refused`, `late-*` |
+| `on_remote_refused` of `timing_mark`; `status.omit_remote` | `noecho-refuse`, `noecho-do-status`, `late-wont-echo`; `late-status` |
+| `linemode.mode_mask` 0x1b, `mode_ack_masked`, `mode_trailer`, `MODE` sent as the server's | `lm-mode`, `lm-mode-same`, `lm-ff` |
+| `linemode.slc_table` | `lm-slc0-var` (before and after the first request for the defaults), `lm-slc0-default`, `lm-two-defaults`, `lm-variable-after-*`; a setting already held gets nothing (`lm-same-*`), a request for a default gets the server's own (`lm-level-default`); `max_triplets` 33 from `lm-many` and `lm-two-defaults`; `max_function` 18 from `lm-func-high` |
+| `SB LINEMODE` is read although the server said `DONT` and no `WONT` came | `lm-early` and the other `lm-*` |
+| `tty` kill and word erase through the echo buffer (`echo_replay` 3807) | `kill-*`, `werase-long`, `werase-2000`: past 1365 columns only the rest modulo the buffer is written, and the newest 3807 operations again before the next output |
+| `tty.latin1_words` | `werase-high`, `werase-high2`, `werase-punct` |
+| Text handed over by `^D` cannot be erased or reprinted; its newline | `eof-hold-*`, `eof-text-ahead*` |
+| Signals and rejected names with text behind them | `intr-and-text2`, `susp-and-text`, `flood-dash*` |
+| `^S` across the failure delay: what was typed meanwhile is flushed | `d-stop-*`, `s-stop-dash5` |
 
 ## What varies on the real server and is not emulated
 
 - **Time to the opening.** 2 to 10 ms after an idle server, about 700 ms (1 s in the nmap run)
   for a connection that follows another closely. The replay does not compare the time to the
   first byte.
+- **Typeahead sent with the first answers** is echoed before the first prompt or after it
+  (`blind0` recorded after, the earlier runs of the same bytes before). The engine writes it
+  before.
+- **Nagle.** The server's banner or prompt can wait in the kernel for the client to
+  acknowledge the bytes before it (`rtt20`, `n-iac-nul`: it left with the client's next
+  bytes). The engine writes at once.
 - **Kernel release and pty number** in the banner are those of the lab host: the persona holds
   the captured text (`pts/0`). Every captured session got `pts/0` because they ran one at a
   time.
@@ -87,6 +112,13 @@ The last two were recorded on 2026-12-24 with `lab/refs/inetutils-telnetd-2.6/re
 (the shell is the backend's), and the behaviour of the server for `AUTHENTICATION` or `ENCRYPT`
 exchanges past the first reply to each. Also not reproduced:
 
+- **A client that closes its write side** with a name or a password pending: the server closes
+  without writing more; the engine writes the next prompt first. Probed apart, not in the
+  fixtures.
+- **`WILL ECHO` sent before the server asked** makes the server wait, with no banner, for the
+  client's `WONT ECHO` (watched for 6 s); the engine goes on without it. Probed apart.
+- **Typed lines after an accepted password**, sent a few ms later, are echoed by the terminal
+  and again by the shell when it reads them. The engine echoes them once.
 - **Several reprints of a long line in one read** (`reprint-ring-four`, the same bytes in three
   runs): the server writes 3417 bytes, the engine the same number. The real split depends on how
   much of the typed line the kernel had already written when its echo buffer overflowed.

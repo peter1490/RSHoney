@@ -35,6 +35,7 @@ input:
     echo_control: true
     expand_tabs: true
     word_erase: [0x17]
+    latin1_words: true
     reprint: [0x12]
     literal_next: [0x16]
     stop: [0x13]
@@ -81,6 +82,8 @@ login:
 session:
   input_mode: line
   echo: chars
+  # The shell edits its own line: what was typed with the password is echoed after its prompt.
+  typeahead_after_output_ms: 1000
 commands:
   ayt_raw: "ff ff f1"
   interrupt_at_login: ignore
@@ -102,6 +105,8 @@ limits:
   held_input_max: 65536
 timeouts:
   login_secs: 60
+  # The alarm handler does not wait for a stopped terminal.
+  login_ends_stopped: true
   login_from_prompt: true
   login_text: "\r\r\nLogin timed out after 60 seconds\r\r\n"
   idle_secs: 3600

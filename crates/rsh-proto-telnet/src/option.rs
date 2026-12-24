@@ -278,6 +278,8 @@ pub enum QState {
 struct Q {
     state: QState,
     opposite: bool,
+    /// Taken as agreed without an answer (see [`OptionTable::assume_remote`]).
+    assumed: bool,
 }
 
 /// What a received negotiation produced.
@@ -341,6 +343,12 @@ impl OptionTable {
         self.state(side, opt) == QState::Yes
     }
 
+    /// Whether an option still applies to what the peer sends: enabled, or asked to be
+    /// disabled and not yet confirmed.
+    pub fn in_force(&self, side: Side, opt: u8) -> bool {
+        matches!(self.state(side, opt), QState::Yes | QState::WantNo)
+    }
+
     /// A `WILL`/`WONT`/`DO`/`DONT` received from the peer; `answer` is the policy for a new
     /// request.
     pub fn receive(&mut self, verb: Verb, opt: u8, answer: Answer) -> Outcome {
@@ -352,6 +360,13 @@ impl OptionTable {
         };
         let q = self.q(side, opt);
         let mut o = Outcome::default();
+        if std::mem::take(&mut q.assumed) && enable {
+            // The offer comes after the server went on without it: refused.
+            q.state = QState::No;
+            o.reply = Some(negative(side));
+            o.changed = Some(false);
+            return o;
+        }
         if enable {
             match (q.state, q.opposite) {
                 (QState::No, _) => match answer {
@@ -411,10 +426,21 @@ impl OptionTable {
         o
     }
 
+    /// Takes a remote option that is still being asked for as agreed, with nothing sent.
+    /// Its `WILL`, if it comes after all, is refused.
+    pub fn assume_remote(&mut self, opt: u8) {
+        let q = self.q(Side::Remote, opt);
+        if q.state == QState::WantYes && !q.opposite {
+            q.state = QState::Yes;
+            q.assumed = true;
+        }
+    }
+
     /// We ask to enable (`true`) or disable an option on one side. Returns the verb to send,
     /// if the state machine sends one.
     pub fn request(&mut self, side: Side, opt: u8, enable: bool) -> Option<Verb> {
         let q = self.q(side, opt);
+        q.assumed = false;
         if enable {
             match (q.state, q.opposite) {
                 (QState::No, _) => {
@@ -462,6 +488,35 @@ mod tests {
         assert_eq!(TelnetOption(39).to_string(), "new_environ");
         assert_eq!(TelnetOption(200).to_string(), "200");
         assert!(TelnetOption::parse("nope").is_none());
+    }
+
+    #[test]
+    fn an_assumed_option_is_refused_when_offered_late() {
+        let mut t = OptionTable::default();
+        assert_eq!(t.request(Side::Remote, 1, true), Some(Verb::Do));
+        t.assume_remote(1);
+        assert!(t.enabled(Side::Remote, 1));
+        let o = t.receive(Verb::Will, 1, Answer::Refuse);
+        assert_eq!(o.reply, Some(Verb::Dont));
+        assert!(!t.enabled(Side::Remote, 1));
+        assert_eq!(
+            t.receive(Verb::Will, 1, Answer::Refuse).reply,
+            Some(Verb::Dont)
+        );
+
+        let mut t = OptionTable::default();
+        t.request(Side::Remote, 1, true);
+        t.assume_remote(1);
+        assert_eq!(
+            t.receive(Verb::Wont, 1, Answer::Refuse).reply,
+            Some(Verb::Dont)
+        );
+        assert_eq!(t.receive(Verb::Wont, 1, Answer::Refuse).reply, None);
+
+        // Nothing was asked: nothing is assumed.
+        let mut t = OptionTable::default();
+        t.assume_remote(1);
+        assert!(!t.enabled(Side::Remote, 1));
     }
 
     #[test]

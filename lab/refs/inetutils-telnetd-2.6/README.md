@@ -43,6 +43,10 @@ python3 -I capture.py --target 10.231.20.11:23 --scenarios scenarios_busybox.py 
 python3 -I capture.py --show out.json ID...       # readable form
 ```
 
+`followups_inetutils.py` and `followups_busybox.py` are a second set (login start against the
+client's speed, typeahead, echo, long lines, `^S`, `LINEMODE`, the time limit), recorded the same
+way into `followups.json`.
+
 `--only id,id` runs a subset. The committed transcripts are in
 `crates/rsh-proto-telnet/tests/fixtures/captured-*`, which also has their provenance and the
 observations the personas rest on. A full run of each scenario file takes several minutes

@@ -1,6 +1,8 @@
 //! The line editor: terminators, erase and kill keys, echo, the line limit and keystroke
 //! timing. Runs on clean data (after `IAC` decoding).
 
+use std::collections::VecDeque;
+
 use crate::events::{LineEnd, LineFate};
 use crate::persona::{Echo, InputRules, NonPrintable, OverLong, Terminator, TtyRules};
 
@@ -73,6 +75,67 @@ struct Ring {
     ops: usize,
     /// Positions of the second byte of each `^X` written by a reprint.
     pairs: Vec<usize>,
+    /// The newest operations, at most as many as are replayed, and how many they are.
+    newest: VecDeque<(u8, Op)>,
+    newest_ops: usize,
+    /// The buffer has been overrun.
+    overrun: bool,
+}
+
+/// What a byte of the echo buffer's output is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    /// One operation.
+    Whole,
+    /// The second byte of a `^X`: a buffer is not read from the middle of one.
+    Second,
+    /// The `CR` output processing puts before a newline: no operation of the buffer.
+    Added,
+}
+
+impl Ring {
+    fn new(start: usize) -> Self {
+        Self {
+            from: start,
+            counted: start,
+            ops: 0,
+            pairs: Vec::new(),
+            newest: VecDeque::new(),
+            newest_ops: 0,
+            overrun: false,
+        }
+    }
+
+    /// Remembers the newest `replay` operations of what was added.
+    fn remember(&mut self, at: usize, byte: u8, added: bool, replay: usize) {
+        let op = if added {
+            Op::Added
+        } else if self.pairs.binary_search(&at).is_ok() {
+            Op::Second
+        } else {
+            Op::Whole
+        };
+        self.newest.push_back((byte, op));
+        if op != Op::Added {
+            self.newest_ops = self.newest_ops.saturating_add(1);
+        }
+        while self.newest_ops > replay {
+            match self.newest.pop_front() {
+                Some((_, Op::Added)) => {}
+                Some(_) => self.newest_ops = self.newest_ops.saturating_sub(1),
+                None => break,
+            }
+        }
+    }
+
+    /// What is written again after the buffer was overrun.
+    fn replayed(self) -> Vec<u8> {
+        self.newest
+            .into_iter()
+            .skip_while(|(_, op)| *op == Op::Second)
+            .map(|(b, _)| b)
+            .collect()
+    }
 }
 
 /// Output of the programs on the terminal held while it is stopped is cut here.
@@ -82,6 +145,15 @@ const HELD_PROGRAM_MAX: usize = 1 << 20;
 pub(crate) struct LineEditor {
     /// Columns the echo of each byte of `buf` used.
     widths: Vec<u8>,
+    /// Their sum.
+    columns: u32,
+    /// Bytes at the start of `buf` that an end-of-file character has handed to the program:
+    /// the terminal can no longer erase or reprint them.
+    committed: usize,
+    /// What the terminal's echo buffer will write again after it was overrun, and where in
+    /// the output of the running [`Self::feed`] the key that overran it ended.
+    stale: Vec<u8>,
+    stale_at: Option<usize>,
     /// Output column at which the pending line's echo starts (after the prompt).
     column: u32,
     /// Columns of the pending line that earlier reads had typed, and so already echoed.
@@ -128,7 +200,15 @@ impl LineEditor {
 
     /// Columns the echo of the pending line uses.
     fn line_columns(&self) -> u32 {
-        self.widths.iter().map(|w| u32::from(*w)).sum()
+        self.columns
+    }
+
+    /// Empties the line.
+    fn clear_line(&mut self) {
+        self.buf.clear();
+        self.widths.clear();
+        self.columns = 0;
+        self.committed = 0;
     }
 
     /// Where the cursor is: the column the line started at plus its echo.
@@ -172,6 +252,7 @@ impl LineEditor {
         // A signal character also restarts stopped output, without the echo that waited.
         self.stopped = false;
         self.held_echo.clear();
+        self.stale.clear();
     }
 
     /// Whether the terminal's output is stopped.
@@ -191,6 +272,9 @@ impl LineEditor {
 
     /// Output of a program on the terminal: written, or held while the terminal is stopped.
     pub fn write_program(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        if !self.stopped {
+            out.append(&mut self.stale);
+        }
         if self.stopped {
             let room = HELD_PROGRAM_MAX.saturating_sub(self.held_program.len());
             self.held_program
@@ -265,7 +349,7 @@ impl LineEditor {
             (true, _) => LineFate::Truncated,
         };
         let edited = std::mem::take(&mut self.buf);
-        self.widths.clear();
+        self.clear_line();
         self.column = 0;
         self.literal = false;
         self.held_eof = false;
@@ -304,8 +388,7 @@ impl LineEditor {
 
     /// Discards the current line (an interrupt).
     pub fn reset(&mut self) {
-        self.buf.clear();
-        self.widths.clear();
+        self.clear_line();
         self.literal = false;
         self.held_eof = false;
         self.raw.clear();
@@ -370,10 +453,14 @@ impl LineEditor {
 
     /// Takes back the columns of the last byte of the line.
     fn pop_char(&mut self, echo: Echo, cfg: &EditorConfig<'_>, out: &mut Vec<u8>) -> bool {
+        if self.buf.len() <= self.committed {
+            return false;
+        }
         let Some(b) = self.buf.pop() else {
             return false;
         };
         let w = self.widths.pop().unwrap_or(1);
+        self.columns = self.columns.saturating_sub(u32::from(w));
         if echo != Echo::None {
             for _ in 0..w {
                 if b == b'\t' && cfg.tty().is_some() {
@@ -394,29 +481,62 @@ impl LineEditor {
     /// Empties the line, echoing `kill_echo` or one `erase_echo` per column.
     pub fn kill_line(&mut self, echo: Echo, cfg: &EditorConfig<'_>, out: &mut Vec<u8>) {
         if echo != Echo::None
-            && !self.buf.is_empty()
+            && self.buf.len() > self.committed
             && let Some(once) = &cfg.input.kill_echo
         {
             out.extend_from_slice(&once.0);
-            self.buf.clear();
-            self.widths.clear();
+            self.buf.truncate(self.committed);
+            self.widths.truncate(self.committed);
+            self.columns = self.widths.iter().map(|w| u32::from(*w)).sum();
             return;
         }
+        let start = out.len();
         while self.pop_char(echo, cfg, out) {}
+        self.through_echo_buffer(start, cfg, out);
+    }
+
+    /// What one key produced from `start` on passes the terminal's echo buffer: beyond its
+    /// size the oldest is lost.
+    fn through_echo_buffer(&mut self, start: usize, cfg: &EditorConfig<'_>, out: &mut Vec<u8>) {
+        let Some(tty) = cfg.tty() else {
+            return;
+        };
+        let ring = self.ring.get_or_insert_with(|| Ring::new(start));
+        Self::overwrite(ring, tty, out);
+        if ring.overrun {
+            self.stale_at = Some(out.len());
+        }
+    }
+
+    /// The keys of this call are through the echo buffer: after an overrun its newest
+    /// content waits to be written again.
+    fn end_ring(&mut self) {
+        if let Some(ring) = self.ring.take()
+            && ring.overrun
+        {
+            self.stale = ring.replayed();
+        }
     }
 
     /// `VWERASE`: trailing non-word characters, then the word.
     fn erase_word(&mut self, echo: Echo, cfg: &EditorConfig<'_>, out: &mut Vec<u8>) {
+        let latin1 = cfg.tty().is_some_and(|t| t.latin1_words);
+        let start = out.len();
         let mut in_word = false;
         while let Some(&c) = self.buf.last() {
-            let word = c.is_ascii_alphanumeric() || c == b'_';
+            let word = c.is_ascii_alphanumeric()
+                || c == b'_'
+                || (latin1 && matches!(c, 0xc0..=0xd6 | 0xd8..=0xf6 | 0xf8..=0xff));
             if word {
                 in_word = true;
             } else if in_word {
                 break;
             }
-            self.pop_char(echo, cfg, out);
+            if !self.pop_char(echo, cfg, out) {
+                break;
+            }
         }
+        self.through_echo_buffer(start, cfg, out);
     }
 
     /// `VREPRINT`: the character, a newline, then the line.
@@ -424,14 +544,8 @@ impl LineEditor {
         if echo == Echo::None {
             return;
         }
-        let size = cfg.tty().map_or(0, |t| t.echo_buffer).max(64);
         let start = out.len();
-        let ring = self.ring.get_or_insert_with(|| Ring {
-            from: start,
-            counted: start,
-            ops: 0,
-            pairs: Vec::new(),
-        });
+        let ring = self.ring.get_or_insert_with(|| Ring::new(start));
         let caret = |b: u8, out: &Vec<u8>, pairs: &mut Vec<usize>| {
             if (b < 0x20 || b == 0x7f) && b != b'\t' && cfg.echo_control() {
                 pairs.push(out.len().saturating_sub(1));
@@ -444,33 +558,52 @@ impl LineEditor {
         self.column = 0;
         if self.reprinted < cfg.reprint_max {
             let mut column = 0u32;
-            for (&b, width) in self.buf.iter().zip(self.widths.iter_mut()) {
+            for (i, (&b, width)) in self.buf.iter().zip(self.widths.iter_mut()).enumerate() {
+                if i < self.committed {
+                    *width = 0;
+                    continue;
+                }
                 *width = Self::width_at(b, column, cfg);
                 column = column.wrapping_add(u32::from(*width));
                 Self::echo_byte(b, *width, echo, cfg, out);
                 caret(b, out, &mut ring.pairs);
             }
+            self.columns = column;
         }
         self.reprinted = self
             .reprinted
             .saturating_add(out.len().saturating_sub(start) as u64);
-        Self::overwrite(ring, size, out);
+        if let Some(tty) = cfg.tty() {
+            Self::overwrite(ring, tty, out);
+            if ring.overrun {
+                self.stale_at = Some(out.len());
+            }
+        }
     }
 
-    /// A terminal's echo buffer of `size` operations: once more than that waits, the oldest
-    /// are overwritten and only the last `total mod size` are written out.
-    fn overwrite(ring: &mut Ring, size: usize, out: &mut Vec<u8>) {
+    /// A terminal's echo buffer of `echo_buffer` operations: once more than that waits, the
+    /// oldest are overwritten and only the last `total mod size` are written out. The newest
+    /// `echo_replay` are kept in `stale`, to be written again.
+    fn overwrite(ring: &mut Ring, tty: &TtyRules, out: &mut Vec<u8>) {
+        let size = tty.echo_buffer.max(64);
         let is_cr = |out: &[u8], at: usize| {
             out.get(at) == Some(&b'\r') && out.get(at.saturating_add(1)) == Some(&b'\n')
         };
-        let new = (ring.counted..out.len())
-            .filter(|at| !is_cr(out, *at))
-            .count();
+        let replay = tty.echo_replay.min(size.saturating_sub(1));
+        let mut new = 0usize;
+        for (at, &b) in out.iter().enumerate().skip(ring.counted) {
+            let added = is_cr(out, at);
+            if !added {
+                new = new.saturating_add(1);
+            }
+            ring.remember(at, b, added, replay);
+        }
         ring.ops = ring.ops.saturating_add(new);
         ring.counted = out.len();
         if ring.ops < size {
             return;
         }
+        ring.overrun = true;
         let lost = ring.ops - ring.ops % size;
         let (mut at, mut skipped) = (ring.from, 0usize);
         while skipped < lost && at < out.len() {
@@ -529,6 +662,7 @@ impl LineEditor {
         }
         let w = self.width_of(b, cfg);
         self.widths.push(w);
+        self.columns = self.columns.wrapping_add(u32::from(w));
         self.buf.push(b);
         Self::echo_byte(b, w, echo, cfg, out);
         None
@@ -554,6 +688,7 @@ impl LineEditor {
 
     /// Keeps the line, remembering that an end-of-file character was seen.
     pub fn hold_eof(&mut self) {
+        self.committed = self.buf.len();
         self.held_eof = true;
         self.typed_since_eof = false;
     }
@@ -580,8 +715,19 @@ impl LineEditor {
         self.feed_from = out.len();
         self.released_to = None;
         self.ring = None;
+        self.stale_at = None;
+        if echo != Echo::None {
+            out.append(&mut self.stale);
+        }
         let r = self.feed_inner(data, read, now_ms, echo, cfg, out);
-        self.ring = None;
+        self.end_ring();
+        // Echo that followed the overrun in this very read comes behind what is replayed.
+        if let Some(at) = self.stale_at.take()
+            && out.len() > at
+            && echo != Echo::None
+        {
+            out.splice(at..at, std::mem::take(&mut self.stale));
+        }
         if self.stopped {
             // Output is stopped: what this call echoed waits for the start character.
             let room = cfg
@@ -887,6 +1033,8 @@ mod tests {
                 no_flush: false,
                 echo_buffer: 4096,
                 expand_tabs: false,
+                echo_replay: 3807,
+                latin1_words: false,
             }),
             ..rules(vec![])
         }

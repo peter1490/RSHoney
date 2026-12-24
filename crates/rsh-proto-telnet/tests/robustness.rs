@@ -100,7 +100,7 @@ fn all_options() -> TelnetPersona {
         mode_mask: Some(0x1b),
         slc: SlcAnswer::Ack,
         max_answers: 64,
-        defer_slc: false,
+        ..LinemodeRules::default()
     });
     p.negotiation.charset = Some(CharsetRules {
         accept: vec!["UTF-8".into()],
@@ -283,6 +283,21 @@ fn terminal_noise() -> impl Strategy<Value = Vec<u8>> {
             .prop_map(|(o, d)| [vec![IAC, SB, o], d, vec![IAC, SE]].concat()),
         Just(b"jsmith\r".to_vec()),
         Just(b"-x\r".to_vec()),
+        // `LINEMODE` lists of special characters and modes.
+        prop::collection::vec((0u8..=40, any::<u8>(), any::<u8>()), 0..80).prop_map(|list| {
+            let mut v = vec![IAC, 251, 34, IAC, SB, 34, 3];
+            for (func, flags, value) in list {
+                for x in [func, flags, value] {
+                    v.push(x);
+                    if x == IAC {
+                        v.push(IAC);
+                    }
+                }
+            }
+            v.extend_from_slice(&[IAC, SE]);
+            v
+        }),
+        any::<u8>().prop_map(|mode| vec![IAC, SB, 34, 1, mode, IAC, SE]),
     ];
     prop::collection::vec(piece, 0..24).prop_map(|v| v.concat())
 }

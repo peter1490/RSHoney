@@ -26,6 +26,10 @@ negotiation:
         - when: { remote: [ttype], send: [ { sb: { option: ttype, hex: "01" } } ] }
     - await_negotiation:
         subnegotiations: [tspeed, xdisploc, new_environ, environ, ttype]
+    # telnetd starts login here and carries on. Login flushes its terminal at once, and telnetd
+    # hands it what the client typed only after the opening: a client that answers without
+    # delay loses what it sent early, one that takes a round trip of its own does not.
+    - start_login: { flush_ms: 5, prompt_ms: 40 }
     - send:
         - will: sga
         - do: echo
@@ -34,7 +38,12 @@ negotiation:
         - will: status
         - do: lflow
     - await_negotiation:
-        answers: [echo, naws]
+        answers: [naws]
+    # A client that refuses NAWS is not waited for over ECHO: telnetd goes on as if it had
+    # agreed, without DONT ECHO.
+    - await_negotiation:
+        answers: [echo]
+        if_remote: [naws]
     - send:
         # A client that offered LFLOW before it was asked gets the settings after DO BINARY.
         - when: { remote: [lflow], not_remote_unasked: [lflow], send: [ { raw: { hex: "fffa2103fff000" } } ] }
@@ -46,7 +55,7 @@ negotiation:
         - when: { remote_unasked: [lflow], send: [ { raw: { hex: "fffa2103fff000" } } ] }
         - when: { remote: [linemode], send: [ { dont: linemode }, { deferred_slc: true } ] }
         - text: "\r\nLinux 6.18.44-fc-v5705 (nwt-term01.northwind-trading.example) (pts/0)\r\n\r\n"
-    - pause_ms: 40
+    - assume_remote: [echo]
   options:
     binary: { local: accept, remote: accept }
     echo: { local: accept, remote: refuse }
@@ -57,6 +66,10 @@ negotiation:
       remote: silent
       on_remote_enabled:
         - wont: sga
+      # A client that refuses the timing mark is offered SGA and ECHO again.
+      on_remote_refused:
+        - will: sga
+        - will: echo
     logout: { local: accept, remote: refuse, close_on_local_enabled: true }
     ttype: { local: refuse, remote: accept }
     naws: { local: refuse, remote: accept }
@@ -66,9 +79,11 @@ negotiation:
       local: refuse
       remote: accept
       on_remote_enabled:
-        - raw: { hex: "fffa220103fff000" }
+        - sb: { option: linemode, hex: "0103" }
+        - raw: { hex: "00" }
       on_remote_enabled_unasked:
-        - raw: { hex: "fffa220110fff000" }
+        - sb: { option: linemode, hex: "0110" }
+        - raw: { hex: "00" }
     xdisploc: { local: refuse, remote: accept }
     environ: { local: refuse, remote: accept }
     new_environ: { local: refuse, remote: accept }
@@ -97,10 +112,19 @@ negotiation:
             wsvt25m, xterm, xterm-256color, xterm-color, xterm-debian, xterm-mono, xterm-r5,
             xterm-r6, xterm-vt220, xterm-xfree86]
   linemode:
+    mode_mask: 0x1b
+    mode_ack_masked: true
+    mode_trailer: "00"
     slc: { action: ack_supported }
     defer_slc: true
+    slc_table:
+      max_function: 18
+      max_triplets: 33
+      initial: "0a0300 0b0300 0c0300 0d0300 0e0300"
+      defaults: "036203 04220f 07621c 080204 09421a 0a027f 0b0215 0c0217 0d0212 0e0216 0f0111 100113"
   status:
     pending: true
+    omit_remote: [timing_mark]
     suffixes:
       - remote: lflow
         hex: "fa2101f0fa2103f0"
@@ -119,6 +143,7 @@ input:
     echo_control: true
     word_erase: [0x17]
     reprint: [0x12]
+    latin1_words: true
     literal_next: [0x16]
     stop: [0x13]
     start: [0x11]
@@ -147,9 +172,6 @@ login:
       echo: none
       newline_without_echo: true
       eof: { with_text: submit, empty: fail_now }
-  before_first_prompt:
-    - will: sga
-    - will: echo
   failure: "Login incorrect\r\n\r\n"
   final_failure: "\r\nLogin incorrect\r\n"
   failure_delay_ms: 2000
@@ -162,7 +184,9 @@ login:
   reject_username_prefix: "-"
   empty_username: accept
   echo_requires_will_echo: true
-  discard_typeahead: { first_prompt: true, username: true, failure: true }
+  restores_echo: true
+  echo_while_unanswered: true
+  discard_typeahead: { first_prompt: true, username: true, failure: true, success: true }
 session:
   input_mode: line
   echo: chars

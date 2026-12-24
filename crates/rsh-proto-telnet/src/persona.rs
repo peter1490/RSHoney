@@ -202,8 +202,26 @@ pub enum OpeningStep {
         /// Options that, if the client performs them, must have sent their subnegotiation
         /// (the terminal type: the whole cycle of `ttype_cycle` must have ended).
         subnegotiations: Vec<TelnetOption>,
+        /// Wait only if the client performs every one of these; otherwise go on at once.
+        if_remote: Vec<TelnetOption>,
         /// Longest wait; absent, only `limits.session_secs` bounds it.
         max_ms: Option<u64>,
+    },
+    /// Options asked of the client with `DO` and still unanswered are taken as agreed,
+    /// with nothing sent: the server goes on as if the client had said `WILL`. A `WILL` that
+    /// arrives later is refused with `DONT` each time; a `WONT` is answered with `DONT` once.
+    AssumeRemote(Vec<TelnetOption>),
+    /// The login program starts here and runs beside the rest of the opening. Input reaches
+    /// it only once the opening is over, and `flush_ms` after this step it throws away what it
+    /// has been handed (`login.discard_typeahead.first_prompt`): a client that takes longer
+    /// than that to finish the opening loses nothing. The first prompt follows the opening by
+    /// `prompt_ms` when the opening ended within `flush_ms`, at once otherwise.
+    /// `timeouts.login_secs` counts from this step.
+    StartLogin {
+        /// From this step to the program throwing its input away, in milliseconds.
+        flush_ms: u64,
+        /// From the end of a quick opening to the first prompt, in milliseconds.
+        prompt_ms: u64,
     },
 }
 
@@ -307,8 +325,18 @@ struct AwaitNegotiationRepr {
     answers: Vec<TelnetOption>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     subnegotiations: Vec<TelnetOption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    if_remote: Vec<TelnetOption>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_ms: Option<u64>,
+}
+
+/// `start_login` body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartLoginRepr {
+    flush_ms: u64,
+    prompt_ms: u64,
 }
 
 /// Serde form of [`OpeningStep`].
@@ -323,26 +351,38 @@ struct OpeningStepRepr {
     await_replies: Option<AwaitRepr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     await_negotiation: Option<AwaitNegotiationRepr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assume_remote: Option<Vec<TelnetOption>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_login: Option<StartLoginRepr>,
 }
 
 impl TryFrom<OpeningStepRepr> for OpeningStep {
     type Error = String;
     fn try_from(r: OpeningStepRepr) -> Result<Self, String> {
-        match (r.send, r.pause_ms, r.await_replies, r.await_negotiation) {
-            (Some(items), None, None, None) => Ok(Self::Send(items)),
-            (None, Some(ms), None, None) => Ok(Self::PauseMs(ms)),
-            (None, None, Some(a), None) => Ok(Self::AwaitReplies {
-                quiet_ms: a.quiet_ms,
-                max_ms: a.max_ms,
-            }),
-            (None, None, None, Some(a)) => Ok(Self::AwaitNegotiation {
-                answers: a.answers,
-                subnegotiations: a.subnegotiations,
-                max_ms: a.max_ms,
-            }),
+        let mut found: Vec<OpeningStep> = Vec::new();
+        found.extend(r.send.map(Self::Send));
+        found.extend(r.pause_ms.map(Self::PauseMs));
+        found.extend(r.await_replies.map(|a| Self::AwaitReplies {
+            quiet_ms: a.quiet_ms,
+            max_ms: a.max_ms,
+        }));
+        found.extend(r.await_negotiation.map(|a| Self::AwaitNegotiation {
+            answers: a.answers,
+            subnegotiations: a.subnegotiations,
+            if_remote: a.if_remote,
+            max_ms: a.max_ms,
+        }));
+        found.extend(r.assume_remote.map(Self::AssumeRemote));
+        found.extend(r.start_login.map(|a| Self::StartLogin {
+            flush_ms: a.flush_ms,
+            prompt_ms: a.prompt_ms,
+        }));
+        match (found.pop(), found.is_empty()) {
+            (Some(step), true) => Ok(step),
             _ => Err(
                 "an opening step needs exactly one of send, pause_ms, await_replies, \
-                 await_negotiation"
+                 await_negotiation, assume_remote, start_login"
                     .into(),
             ),
         }
@@ -361,12 +401,24 @@ impl From<OpeningStep> for OpeningStepRepr {
             OpeningStep::AwaitNegotiation {
                 answers,
                 subnegotiations,
+                if_remote,
                 max_ms,
             } => {
                 r.await_negotiation = Some(AwaitNegotiationRepr {
                     answers,
                     subnegotiations,
+                    if_remote,
                     max_ms,
+                });
+            }
+            OpeningStep::AssumeRemote(options) => r.assume_remote = Some(options),
+            OpeningStep::StartLogin {
+                flush_ms,
+                prompt_ms,
+            } => {
+                r.start_login = Some(StartLoginRepr {
+                    flush_ms,
+                    prompt_ms,
                 });
             }
         }
@@ -394,6 +446,10 @@ pub struct OptionPolicy {
     /// server has asked for it (a client that speaks first).
     #[serde(default)]
     pub on_remote_enabled_unasked: Option<Vec<OutItem>>,
+    /// Sent for each `WONT` of the option from the client, after what the negotiation itself
+    /// answers (inetutils offers `SGA` and `ECHO` again when `TIMING-MARK` is refused).
+    #[serde(default)]
+    pub on_remote_refused: Vec<OutItem>,
     /// The connection ends once the server side becomes enabled (`DO LOGOUT`).
     #[serde(default)]
     pub close_on_local_enabled: bool,
@@ -487,6 +543,10 @@ pub struct StatusRules {
     /// Options asked for and not yet answered are listed as if they were agreed.
     #[serde(default)]
     pub pending: bool,
+    /// Options never listed as the client's, whatever their state (inetutils does not keep
+    /// `TIMING-MARK` as agreed).
+    #[serde(default)]
+    pub omit_remote: Vec<TelnetOption>,
 }
 
 /// Bytes added to `SB STATUS IS` while an option is enabled.
@@ -619,6 +679,32 @@ pub struct LinemodeRules {
     /// The answer to the client's `SLC` is held until a `deferred_slc` item sends it.
     #[serde(default)]
     pub defer_slc: bool,
+    /// The `MODE` answer is always `(mask & mode_mask) | MODE_ACK`, whatever bits were
+    /// dropped, and a mode that equals the current one after masking is not answered. Unset:
+    /// a mask with bits outside `mode_mask` gets `MODE (mask & mode_mask)` without `MODE_ACK`.
+    #[serde(default)]
+    pub mode_ack_masked: bool,
+    /// Bytes sent after each `MODE` answer (inetutils sends one NUL).
+    #[serde(default)]
+    pub mode_trailer: HexBytes,
+    /// The server's own special characters: `SLC` requests for the whole list (function 0)
+    /// and functions the server does not know.
+    #[serde(default)]
+    pub slc_table: Option<SlcTable>,
+}
+
+/// What a server knows of the `LINEMODE SLC` functions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlcTable {
+    /// Highest function known. A triplet above it is answered `function 0 0`.
+    pub max_function: u8,
+    /// Triplets sent for `0 SLC_DEFAULT 0`, and for `0 SLC_VARIABLE 0` after that.
+    pub defaults: HexBytes,
+    /// Triplets sent for `0 SLC_VARIABLE 0` before any `0 SLC_DEFAULT 0`.
+    pub initial: HexBytes,
+    /// Triplets in one answer at most; the rest is left out.
+    pub max_triplets: u8,
 }
 
 fn default_linemode_answers() -> u32 {
@@ -798,6 +884,15 @@ pub struct TtyRules {
     /// session's output (`stty tab3`).
     #[serde(default)]
     pub expand_tabs: bool,
+    /// After what one key produces has overrun `echo_buffer` (a reprint, or erasing a long
+    /// line), the newest this many operations are written once more, before the next echo or
+    /// program output. A signal throws them away. 0: nothing.
+    #[serde(default = "default_echo_replay")]
+    pub echo_replay: usize,
+    /// Bytes 0xc0 to 0xff, multiplication and division signs excepted, count as letters for
+    /// `word_erase`, as in Linux's Latin-1 character table.
+    #[serde(default)]
+    pub latin1_words: bool,
 }
 
 impl Default for TtyRules {
@@ -815,6 +910,8 @@ impl Default for TtyRules {
             no_flush: false,
             echo_buffer: default_echo_buffer(),
             expand_tabs: false,
+            echo_replay: default_echo_replay(),
+            latin1_words: false,
         }
     }
 }
@@ -835,6 +932,11 @@ fn yes() -> bool {
 
 fn default_echo_buffer() -> usize {
     4096
+}
+
+/// Linux: the 4096-byte buffer less the 288 it keeps free, less one.
+fn default_echo_replay() -> usize {
+    3807
 }
 
 /// Conversion of bare line breaks in backend output.
@@ -1067,7 +1169,8 @@ pub struct LoginRules {
     /// Waited between the last failure text and the close.
     #[serde(default)]
     pub at_limit_delay_ms: u64,
-    /// With `empty_username: reprompt`, the connection ends at this many empty names.
+    /// With `empty_username: reprompt`, the connection ends at this many empty names in one
+    /// attempt.
     #[serde(default)]
     pub max_empty_usernames: Option<u32>,
     /// A longer user name ends the connection.
@@ -1085,6 +1188,16 @@ pub struct LoginRules {
     /// used to log in).
     #[serde(default)]
     pub discard_typeahead: DiscardTypeahead,
+    /// Once a password has been read the program puts back the terminal's echo as it found it
+    /// when it started: a `DONT ECHO` sent since is undone, at the prompts and in the session,
+    /// until another one. A client that had refused `ECHO` when the program started stays
+    /// without it. Matters with `echo_requires_will_echo`.
+    #[serde(default)]
+    pub restores_echo: bool,
+    /// With `echo_requires_will_echo`: input is echoed until the client says `DONT ECHO`,
+    /// whether or not it has said `DO ECHO` (the pty of inetutils has echo on until then).
+    #[serde(default)]
+    pub echo_while_unanswered: bool,
 }
 
 /// When pending input is thrown away.
@@ -1100,6 +1213,10 @@ pub struct DiscardTypeahead {
     /// After a failed attempt, before the next prompt.
     #[serde(default)]
     pub failure: bool,
+    /// Once the last step succeeded: what was typed beyond it is recorded and thrown away,
+    /// without echo, and the session never sees it. Off: the session reads it.
+    #[serde(default)]
+    pub success: bool,
 }
 
 /// Input handling in the session.
@@ -1129,6 +1246,11 @@ pub struct SessionRules {
     /// Session echo only once `WILL ECHO` is agreed. Absent: `login.echo_requires_will_echo`.
     #[serde(default)]
     pub echo_requires_will_echo: Option<bool>,
+    /// Input that arrives before the backend has written anything is taken up (and echoed)
+    /// only once it has, or after this long: a shell that edits its own line echoes what was
+    /// typed ahead after its first prompt. Absent: taken up at once.
+    #[serde(default)]
+    pub typeahead_after_output_ms: Option<u64>,
 }
 
 /// Effect of `IAC IP` or `IAC BRK` during login.
@@ -1306,9 +1428,14 @@ pub struct Timeouts {
     /// Text sent when it expires.
     #[serde(default)]
     pub session_idle_text: Option<Template>,
-    /// `login_secs` is counted from the first prompt, not from the connection start.
+    /// `login_secs` is counted from the first prompt, not from the connection start. A
+    /// `start_login` opening step counts it from that step instead.
     #[serde(default)]
     pub login_from_prompt: bool,
+    /// At the login limit the connection closes even while the terminal is stopped, and the
+    /// text is lost with what was held; otherwise the program ends once it could write.
+    #[serde(default)]
+    pub login_ends_stopped: bool,
 }
 
 fn range(path: &str, v: u64, min: u64, max: u64) -> Result<(), PersonaError> {
@@ -1486,6 +1613,25 @@ impl TelnetPersona {
                 "whole triplets, within limits.subneg_max",
             ));
         }
+        if let Some(t) = n.linemode.as_ref().and_then(|x| x.slc_table.as_ref()) {
+            for (name, hex) in [("defaults", &t.defaults), ("initial", &t.initial)] {
+                if hex.0.len() % 3 != 0 || hex.0.len() > usize::from(t.max_triplets) * 3 {
+                    return Err(perr(
+                        format!("negotiation.linemode.slc_table.{name}"),
+                        "whole triplets, at most max_triplets",
+                    ));
+                }
+            }
+        }
+        if n.linemode
+            .as_ref()
+            .is_some_and(|x| x.mode_trailer.0.len() > 16)
+        {
+            return Err(perr(
+                "negotiation.linemode.mode_trailer",
+                "at most 16 bytes",
+            ));
+        }
         if let Some(t) = &n.start_tls {
             check_items(
                 "negotiation.start_tls.after_handshake",
@@ -1521,6 +1667,15 @@ impl TelnetPersona {
                     }
                     total_ms = total_ms.saturating_add(*max_ms);
                 }
+                OpeningStep::AssumeRemote(_) => {}
+                OpeningStep::StartLogin {
+                    flush_ms,
+                    prompt_ms,
+                } => {
+                    total_ms = total_ms
+                        .saturating_add(*flush_ms)
+                        .saturating_add(*prompt_ms);
+                }
             }
         }
         if total_ms > 120_000 {
@@ -1535,6 +1690,11 @@ impl TelnetPersona {
             check_items(
                 &format!("negotiation.options.{opt}.on_remote_enabled"),
                 &pol.on_remote_enabled,
+                l.subneg_max,
+            )?;
+            check_items(
+                &format!("negotiation.options.{opt}.on_remote_refused"),
+                &pol.on_remote_refused,
                 l.subneg_max,
             )?;
             if let Some(items) = &pol.on_remote_enabled_unasked {

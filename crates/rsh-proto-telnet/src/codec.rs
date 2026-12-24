@@ -88,13 +88,6 @@ impl Decoder {
         self
     }
 
-    /// Forgets a command of which only part has arrived (not a subnegotiation).
-    pub fn abandon_command(&mut self) {
-        if matches!(self.state, State::Iac | State::Neg(_) | State::Third(_)) {
-            self.state = State::Data;
-        }
-    }
-
     /// Forgets whatever part of a command or subnegotiation has arrived, except an `IAC`
     /// alone (simple framing that works on one network read at a time).
     pub fn abandon_partial(&mut self) {
@@ -518,11 +511,6 @@ mod tests {
         // The other subnegotiation's payload is data: only its three bytes are consumed.
         assert_eq!(data, b"a\xffbcdevt");
         assert!(out.contains(&Token::Command(246)));
-        // What is left of a command at the end of a read can be forgotten.
-        d.abandon_command();
-        let mut out = Vec::new();
-        d.feed(b"x", &mut out);
-        assert_eq!(out, vec![Token::Data(b"x".to_vec())]);
     }
 
     proptest::proptest! {

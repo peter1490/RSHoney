@@ -90,6 +90,11 @@ impl SessionBackend for LabShell {
                     }
                     return BackendExit::Closed;
                 }
+                if matches!(&input, BackendInput::Line(l) if l.as_ref() == b"id") {
+                    let who = b"uid=1000(jsmith) gid=1000(jsmith) groups=1000(jsmith)\n";
+                    let _ = io.output.send(Bytes::from_static(who)).await;
+                    let _ = io.output.send(shell.prompt.clone()).await;
+                }
                 if matches!(&input, BackendInput::Line(l) if l.as_ref() == br"printf 'a\tb\n'") {
                     let _ = io.output.send(Bytes::from_static(b"a\tb\n")).await;
                     let _ = io.output.send(shell.prompt.clone()).await;
@@ -109,6 +114,9 @@ struct Reference {
     /// reprints of a long line in one read, where the kernel's echo buffer had written part
     /// of the typed line before it overflowed. See PROVENANCE.md.
     lengths_only: &'static [&'static str],
+    /// Transcripts in which the engine may send something before the client bytes that the
+    /// real server sent after them: the two crossed on the wire. See PROVENANCE.md.
+    early: &'static [&'static str],
     /// The range the real server drew its failure delay from, in ms (PAM adds +-50%).
     jitter: Option<(f64, f64)>,
 }
@@ -116,8 +124,13 @@ struct Reference {
 fn inetutils() -> Reference {
     Reference {
         dir: "captured-inetutils-telnetd-2.6",
-        races: &[],
+        // Typeahead sent with the first answers is echoed before or after the first prompt,
+        // as `telnetd` and `login` happen to run; `blind0` recorded the other order.
+        races: &["blind0"],
         lengths_only: &["reprint-ring-four"],
+        // The real server's banner waited in the kernel for the client's ACK (Nagle), which
+        // came with the client's next bytes.
+        early: &["rtt20", "n-iac-nul"],
         jitter: Some((900.0, 3100.0)),
         shell: LabShell {
             prompt: Bytes::from_static(
@@ -136,6 +149,7 @@ fn busybox() -> Reference {
         // recorded it being thrown away; the engine uses it.
         races: &["early-data"],
         lengths_only: &["reprint-ring-four"],
+        early: &[],
         jitter: None,
         shell: LabShell {
             prompt: Bytes::from_static(b"~ $ "),
@@ -190,6 +204,9 @@ fn check_wait(
         ))
     }
 }
+
+/// Below this pause since the previous event, a client byte and server bytes may cross.
+const CROSSING_MS: f64 = 5.0;
 
 /// Sends a transcript to the engine and compares. `Err` describes the first difference.
 async fn replay(r: &Reference, t: &Transcript) -> Result<Vec<TelnetEvent>, String> {
@@ -261,7 +278,9 @@ async fn replay(r: &Reference, t: &Transcript) -> Result<Vec<TelnetEvent>, Strin
                         Err(_) => return Err(fail("output missing", n, &want, &got)),
                     }
                 }
-                if got != want && !r.lengths_only.contains(&t.id.as_str()) {
+                if got.get(..want.len()) != Some(&want[..])
+                    && !r.lengths_only.contains(&t.id.as_str())
+                {
                     return Err(fail("different output", n, &want, &got));
                 }
                 // The time to the first byte is not compared: it varied between 2 ms and 1 s
@@ -275,6 +294,22 @@ async fn replay(r: &Reference, t: &Transcript) -> Result<Vec<TelnetEvent>, Strin
                 let pause = (e.t - prev_t).max(0.0);
                 tokio::time::sleep(Duration::from_micros((pause * 1000.0) as u64)).await;
                 (prev_t, prev_at) = (e.t, tokio::time::Instant::now());
+                // What the real server had not sent when the client spoke, the engine has not
+                // either. A client that spoke at once may have crossed with the server.
+                if pause >= CROSSING_MS
+                    && !want.is_empty()
+                    && !ended
+                    && !r.lengths_only.contains(&t.id.as_str())
+                {
+                    let mut early = [0u8; 4096];
+                    let read = tokio::time::timeout(Duration::ZERO, rd.read(&mut early)).await;
+                    if let Ok(Ok(k)) = read {
+                        got.extend_from_slice(&early[..k]);
+                    }
+                    if got.len() > want.len() && !r.early.contains(&t.id.as_str()) {
+                        return Err(fail("output sent too early", n, &want, &got));
+                    }
+                }
                 match e.ctl.as_deref() {
                     // Urgent data is ordinary data to both servers and to the engine.
                     None | Some("oob") => {
@@ -374,6 +409,19 @@ async fn busybox_uses_input_sent_before_its_opening() {
         &e.kind,
         rsh_proto_telnet::TelnetEventKind::Line { edited, .. } if edited.as_slice() == b"jsmith"
     )));
+}
+
+/// Behaviour the first set did not reach: the login program's start against the client's
+/// speed, refused options, input typed ahead, long lines, `LINEMODE` and the time limit
+/// (`lab/refs/inetutils-telnetd-2.6/followups_*.py`).
+#[tokio::test(start_paused = true)]
+async fn inetutils_follow_up_conversations_replay() {
+    assert_eq!(replay_file(&inetutils(), "followups.json").await, 93);
+}
+
+#[tokio::test(start_paused = true)]
+async fn busybox_follow_up_conversations_replay() {
+    assert_eq!(replay_file(&busybox(), "followups.json").await, 25);
 }
 
 /// What `nmap -sV -sC` sent to each reference, as a relay in front of it recorded it.

@@ -104,11 +104,11 @@ complete, commented examples, both invented. Top-level sections:
 | `negotiation.unlisted` | The policy for every other option. |
 | `negotiation.ttype_requests` | Total `SB TTYPE SEND`s. The engine asks again while the name changes (RFC 1091 cycling). |
 | `negotiation.subneg_iac` | `IAC x` inside a subnegotiation: `end_and_process` (default: ends it, `x` processed), `end_and_drop`, `keep` (both bytes kept, goes on to `IAC SE`). |
-| `negotiation.subneg_when_disabled` | `use` (default: parsed, recorded, flagged and used) or `record_only`. |
+| `negotiation.subneg_when_disabled` | `use` (default: parsed, recorded, flagged and used) or `record_only`. An option the server asked to disable counts as enabled until the client confirms. |
 | `negotiation.over_budget` | Beyond `negotiations_per_option`: `ignore` (default) or `refuse` (`WILL` → `DONT`, `DO` → `WONT`). |
 | `negotiation.subneg_replies` | Fixed answers: `{option, prefix (hex), reply: [items], max_times}`. |
 | `negotiation.charset` | `{accept: [names], max_answers}`: `CHARSET REQUEST` answered `ACCEPTED` with the first accepted name the client offers, else `REJECTED`. A client request that crosses one the server has sent is `REJECTED` (RFC 2066). |
-| `negotiation.linemode` | `{mode_mask, slc: {action: ignore\|ack\|fixed, hex}, max_answers}`: answers to the client's `MODE` and `SLC`. A `MODE` with `MODE_ACK`, or equal to the mode in use, gets nothing. A mode inside `mode_mask` is agreed with `MODE_ACK` set; a wider one is answered with the common bits, without it (RFC 1184 §2.2). |
+| `negotiation.linemode` | `{mode_mask, slc: {action: ignore\|ack\|fixed, hex}, max_answers}`: answers to the client's `MODE` and `SLC`. A `MODE` with `MODE_ACK`, or equal to the mode in use, gets nothing. A mode inside `mode_mask` is agreed with `MODE_ACK` set; a wider one is answered with the common bits, without it (RFC 1184 §2.2). With `mode_ack_masked` the answer is always the common bits with `MODE_ACK`, as inetutils does; `mode_trailer` is sent after it. `slc_table: {max_function, defaults, initial, max_triplets}` gives the server's own special characters: what each function is set to is then kept, a setting it already has gets nothing, and requests for function 0 or a default are answered from the table. |
 | `negotiation.start_tls` | `{require_server_follows, reset_options, after_handshake: [items], only_before_login, handshake_timeout_secs}`: the client's `SB START_TLS FOLLOWS` (after `WILL START_TLS`) starts the handshake through the handler's `TlsUpgrader`; TLS bytes sent with it are kept, also when `WILL START_TLS`, `FOLLOWS` and the ClientHello arrive in one read. |
 | `negotiation.authentication` | `{reply (hex), max_answers (default 1)}`: a client's `AUTHENTICATION IS` with a token is answered `REPLY <the client's type pair> <reply>` (RFC 2941). Absent: recorded only. The `SEND` list the server offers is an `on_remote_enabled` item, for example `sb: {option: authentication, hex: "0102020f00"}`. |
 | `input` | `line_endings` ⊂ {`crlf`, `cr_nul`, `lf`, `cr`} (`cr` swallows a following LF or NUL); `erase`, `erase_echo`, `kill`; `non_printable: keep\|drop`; `echo_newline`. Optional: `echo_newline_without_echo`, `kill_echo` (sent once instead of `erase_echo` per character), `high_bytes_printable` (default true), `escape_marks_binary`, `binary_line_endings` (while the client's `BINARY` is on). |
@@ -118,7 +118,7 @@ complete, commented examples, both invented. Top-level sections:
 | `session` | `input_mode: line\|raw`, `echo`, `motd`, `exit_text`; optional `echo_requires_will_echo` (absent: the login rule) |
 | `commands` | `ayt` text; `interrupt_at_login: ignore\|restart\|disconnect`; optional `break_at_login` (absent: as `interrupt_at_login`); `erase_commands` (EC and EL) |
 | `limits` | `line_max`, `over_long: {action: truncate\|discard\|disconnect, text}`, `subneg_max`, `negotiations_per_option`, `negotiations_total` (every control sequence received), `max_input_bytes`, `session_secs`, `write_timeout_secs`, `backend_queue`, `backend_chunk`, `max_keystroke_gaps`, `max_line_events`, `max_anomaly_events`, `held_input_max`, `read_buffer` (default 4096), `close_grace_ms` (default 2000), `close_grace_bytes` (default 262144), `hang_up_ms` (default 100), `unserved_credentials_max` (default 64), `reprint_max_bytes` (default 2 MiB of reprinted text per connection, then only the key and the newline), `output_buffer_max` (default 16384: queued output past it is written before more input is processed or read, and backend output held for a stopped terminal is bounded by it) |
-| `timeouts` | `login_secs` + `login_text`, `idle_secs` + `idle_text`, `session_idle_secs` + `session_idle_text` |
+| `timeouts` | `login_secs` + `login_text`, `idle_secs` + `idle_text`, `session_idle_secs` + `session_idle_text`; optional `login_ends_stopped` (the limit also ends a login whose terminal `^S` holds, as BusyBox does) |
 
 ### Fields a terminal-driver server needs
 
@@ -126,7 +126,10 @@ Every field below has a default that keeps the behaviour without it.
 
 | Field | Meaning |
 |---|---|
-| `negotiation.opening` `await_negotiation: {answers, subnegotiations, max_ms}` | Wait until the client has answered these options (and, for those it agreed to, sent their subnegotiation); no `max_ms`: for ever. |
+| `negotiation.opening` `await_negotiation: {answers, subnegotiations, max_ms, if_remote}` | Wait until the client has answered these options (and, for those it agreed to, sent their subnegotiation); no `max_ms`: for ever. With `if_remote`, only if the client agreed to those. |
+| `negotiation.opening` `assume_remote: [options]` | Take the client's `WILL` as received where it has not answered; a `WILL` that comes later is refused. |
+| `negotiation.opening` `start_login: {flush_ms, prompt_ms}` | The login program starts here: its time limit runs, what it had not been given `flush_ms` later is flushed (if negotiation was still running, nothing is lost), and the first prompt comes `prompt_ms` after. |
+| option `on_remote_refused` | Sent for each `WONT` of the option (inetutils offers `SGA` and `ECHO` again after a refused `TIMING-MARK`). |
 | items `when: {local, not_local, remote, not_remote, remote_unasked, not_remote_unasked, send}` | Send only in this option state (nesting at most 3). `remote_unasked`: the client offered the option before the server asked for it. |
 | option `on_remote_enabled_unasked` | Sent instead of `on_remote_enabled` to a client that offered the option unasked (GNU `telnet` on port 23 speaks first). |
 | `negotiation.answer_prefix`, `ttype_cycle.other_answer_ends` | Which payloads answer what `await_negotiation` waits for. |
@@ -135,16 +138,19 @@ Every field below has a default that keeps the behaviour without it.
 | `negotiation.silent` | Never answer a negotiation. |
 | `negotiation.framing: {two_byte_commands, naws_payload, drop_partial_at_read_end}` | The parser of BusyBox `telnetd`: these commands are two bytes, `SB NAWS` takes exactly its payload, everything else consumes three bytes; a sequence cut by the end of a read is dropped, except a lone `IAC`. |
 | `negotiation.ttype_cycle: {known, max_requests}` | Ask for terminal types until a known one or a repeat, as inetutils `telnetd` does. |
-| `negotiation.status: {suffixes}` | Answer `SB STATUS SEND` with the options in force, then these bytes. |
+| `negotiation.status: {suffixes, omit_remote}` | Answer `SB STATUS SEND` with the options in force (but the `omit_remote` ones of the client), then these bytes. |
 | `negotiation.linemode.slc: {action: ack_supported}`, `defer_slc` | Acknowledge the client's `SLC` triplets with a level, later. |
 | option `local`/`remote`: `always`, `silent`; `close_on_local_enabled` | Reply each time without changing state; act without replying; `LOGOUT`. |
-| `input.tty: {echo_control, word_erase, reprint, literal_next, stop, start, eof, signals, flush_mark, no_flush, echo_buffer, expand_tabs}` | A canonical terminal: `^X` echo, column-exact tab erase counted from the prompt, `^W ^R ^V ^S ^Q ^D`, signal keys that flush the line and its echo (with `flush_mark`, e.g. `IAC DM`). `echo_buffer` (default 4096, 64 to 65536): what a reprint produces in one read overwrites the oldest beyond it. `expand_tabs`: tabs become spaces in echo and session output. |
+| `input.tty: {echo_control, word_erase, reprint, literal_next, stop, start, eof, signals, flush_mark, no_flush, echo_buffer, expand_tabs}` | A canonical terminal: `^X` echo, column-exact tab erase counted from the prompt, `^W ^R ^V ^S ^Q ^D`, signal keys that flush the line and its echo (with `flush_mark`, e.g. `IAC DM`). `echo_buffer` (default 4096, 64 to 65536): what a reprint produces in one read overwrites the oldest beyond it. `expand_tabs`: tabs become spaces in echo and session output. A kill or word erase goes through the echo buffer too: past it only the rest modulo its size is written, and the newest `echo_replay` (default 3807) operations again before the next output. `latin1_words`: bytes >= 0x80 that are Latin-1 letters belong to a word. |
 | `input.strip_high_bit_unless_binary`, `cr_swallow_same_read_only`, `binary_cr_keeps_next`, `echo_beyond_limit`, `drop_trailing_nul_per_read`, `command_ends_cr_swallow` | Terminal and server details, each observed on a reference. |
 | step `newline_without_echo`, `extra_newline_at`, `eof: {with_text, empty, after_hold}`, `signals: [{byte, action}]`, `prompt_before_setup` | What a prompt does with Enter without echo, a line that filled the buffer, `^D` and signal keys; whether it is written before the terminal is switched over (seen when `^S` holds it). |
 | `login.c_strings` | A `NUL` ends a name or password for the policy; the events keep every byte of the line. |
 | `login.before_first_prompt`, `failure_delay_spread_pct`, `final_failure`, `at_limit_delay_ms`, `max_empty_usernames`, `username_max`, `username_first_word`, `reject_username_prefix`, `discard_typeahead: {first_prompt, username, failure}` | The dialogue of `login`. Typeahead that is flushed is still recorded, passwords as refused credentials, and never used to log in. |
 | `commands.ayt_raw`, `commands.as_input: [{command, input, send}]` | `IAC AYT` answered with raw bytes; in-band commands that become terminal input. |
-| `timeouts.login_from_prompt` | The login limit runs from the first prompt. |
+| `timeouts.login_from_prompt` | The login limit runs from the first prompt, without `start_login`. |
+| `login.discard_typeahead.success` | Input behind the accepted password, in the same read, is recorded and neither echoed nor run. |
+| `login.restores_echo`, `echo_while_unanswered` | The login program turns echo back on after a password (undoing a `DONT ECHO` that came after it started); echo does not wait for `DO ECHO`. |
+| `session.typeahead_after_output_ms` | What was typed ahead is taken up, and echoed, only after the backend's first output (a shell that edits its own line), or after this long. |
 
 `LINEMODE` `FORWARDMASK` (RFC 1184 §2.3) is persona data too: an `on_remote_enabled` item of
 `linemode` whose payload is `DO FORWARDMASK` and the mask (`hex: "fd02…"`; an `IAC` in the
@@ -230,10 +236,13 @@ server's too. Each fixture directory has a `PROVENANCE.md`.
 
 | Persona (`tests/fixtures/`) | Server | Replayed |
 |---|---|---|
-| `captured-inetutils-telnetd-2.6` | GNU inetutils `telnetd` 2.6 and util-linux `login`, Debian 13 | 159 scripted conversations, three sessions of the GNU `telnet` client (two on port 23), 9 `nmap -sV -sC` connections |
-| `captured-busybox-telnetd-1.37.0` | BusyBox 1.37.0 `telnetd` and `login` | 92 of 93 scripted conversations (`early-data` is a race of the real server, see its `PROVENANCE.md`), three client sessions, 3 nmap connections |
+| `captured-inetutils-telnetd-2.6` | GNU inetutils `telnetd` 2.6 and util-linux `login`, Debian 13 | 159 scripted conversations and 92 of 93 follow-ups, three sessions of the GNU `telnet` client (two on port 23), 9 `nmap -sV -sC` connections |
+| `captured-busybox-telnetd-1.37.0` | BusyBox 1.37.0 `telnetd` and `login` | 92 of 93 scripted conversations and 25 follow-ups, three client sessions, 3 nmap connections |
 
-In one conversation per server (`reprint-ring-four`) only the number of bytes is compared.
+The two left out (`early-data`, `blind0`) are races of the real server. In one conversation per
+server (`reprint-ring-four`) only the number of bytes is compared. The replay also fails if the
+engine has sent something the server had not yet sent when a client that waited spoke (two
+conversations allow it, where the server's kernel held a segment). See the `PROVENANCE.md` files.
 
 Behaviour of these servers that is in the personas: negotiation order and what each step waits
 for, terminal-type cycling, `STATUS`, `LINEMODE` `MODE`/`SLC` with the GNU client, `BINARY`,
@@ -282,8 +291,21 @@ What the earlier list of assumptions became:
   next byte. `IAC DM` is recorded, and the data before it is not discarded.
 - **Races of the real servers** are not emulated: whether BusyBox flushes input sent before its
   opening (the engine uses it), its echo of a password typed within a millisecond of the prompt,
-  and which of a signal's echo and the data around it survives when both are inside one segment
-  with a subnegotiation.
+  whether typeahead sent with inetutils's first answers is echoed before or after its prompt,
+  which of a signal's echo and the data around it survives when both are in one segment, and
+  input sent a few ms after an accepted password, which the terminal echoes and the shell then
+  echoes again.
+- **Login start** (`flush_ms` 5, `prompt_ms` 40) is one number for each. On the reference a name
+  sent 2 to 6 ms after the last answer was sometimes lost and sometimes used, and the values
+  move with the host's load. The server's Nagle delays are not imitated.
+- **Typed-ahead lines.** A shell echoes several lines sent with the password one at a time, each
+  before running it; the engine echoes them together.
+- **A client that closes its write side** with a name or password pending: inetutils closes
+  without writing more; the engine writes the next prompt first.
+- **An early `WILL ECHO`** (before the server asked) makes inetutils wait for the client's
+  `WONT ECHO` before its banner; the engine does not wait.
+- **`SLC` values the server cannot change** (`CANTCHANGE` against `CANTCHANGE` and the like)
+  are acknowledged like any other; only the cases in the recordings are known to match.
 - **Time to the first byte** varied from 2 ms to 1 s on the references and is not imitated.
 - **LINEMODE.** The engine keeps editing lines itself whatever mode or forward mask the client
   acknowledges.

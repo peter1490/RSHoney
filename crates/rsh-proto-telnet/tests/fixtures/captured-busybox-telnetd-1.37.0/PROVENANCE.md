@@ -19,11 +19,13 @@ Everything in this directory was read from the Golden Lab reference `inetutils-t
 |---|---|---|
 | `persona.yaml` | The engine persona | Compiled from the observations below |
 | `transcripts.json` | 93 conversations | `lab/refs/inetutils-telnetd-2.6/capture.py` with `scenarios_busybox.py` |
+| `followups.json` | 25 conversations on input typed ahead of the shell, empty names, long lines, names with control characters and the time limit | the same recorder with `followups_busybox.py`, 2026-12-24 |
 | `real-client.json` | A wrong password, a login and `exit` typed into the GNU `telnet` client: one session on a port other than 23 (number not recorded), and `gnu-port-23`, `gnu-port-23-binary` (`-8`) on port 23 of the relay, where the client speaks first | A recording relay; the last two with `lab/refs/inetutils-telnetd-2.6/realclient.py` |
 | `nmap.json` | The 3 connections of `nmap -sT -sV -sC`, which names the server `BusyBox telnetd` | The same relay |
 
 `tests/captured.rs` replays them byte for byte, except `early-data` (below) and `reprint-ring-four`,
-of which only the number of bytes is compared.
+of which only the number of bytes is compared. It fails too if the engine has sent something the
+server had not yet sent when a client that waited 5 ms or more spoke.
 
 ## Where the persona values come from
 
@@ -45,6 +47,11 @@ of which only the number of bytes is compared.
 | `^S` holds what programs write, `^Q` releases | `stop-*` |
 | `c_strings`, `username_max`, `username_first_word` | `nul-in-name`, `nul-in-password`, `name-padded-61`, `name-padded-62` (the bound is on the line behind its leading blanks), `name-led-long`, `name-vertical-tab` |
 | `tty.echo_buffer` 4096 (default) | `reprint-ring-four` (3417 bytes; the split between typed echo and reprint is the kernel's and is not reproduced) |
+| `session.typeahead_after_output_ms` | `pwcmd-*`, `pwpart-*`, `pwsep100`: a command sent with the password is echoed by the shell after its prompt. The 1000 ms is the honeypot's bound for a backend that writes nothing |
+| `login_ends_stopped` | `tmo-stopped-pw`, `tmo-stopped-fail`, `tmo-name-held`: closed at 60 s without a text while `^S` holds the terminal; `tmo-delay` |
+| `latin1_words`, kill and word erase through the echo buffer | `werase-*`, `kill-*` |
+| Empty names are counted across the connection | `empties-then-fail`, `empty-nine` |
+| A name starts at its first character that is not blank | `name-ctrl-lead`, `name-ctrl-only`, `name-esc` |
 
 ## What depends on a race, and what was done about it
 
@@ -55,6 +62,9 @@ of which only the number of bytes is compared.
   client that sends within about a millisecond can see its password echoed (seen once in three
   attempts in an earlier run). The scenarios wait 200 ms after the prompt, as a person would,
   and the engine never echoes a password.
+
+- **Several lines typed ahead of the shell** are echoed by it one at a time, each before it is
+  run; the engine echoes them together. Probed apart, not in the fixtures.
 
 ## Not captured
 
