@@ -57,6 +57,19 @@ impl BindFacts {
     }
 }
 
+/// Whether the NTLM AUTHENTICATE in `token` (bare or wrapped) asks for signing or sealing.
+fn asks_protection(token: &[u8]) -> bool {
+    const HEAD: &[u8] = b"NTLMSSP\0\x03\0\0\0";
+    // The flags follow the signature, the type and six fields of eight octets.
+    const FLAGS_AT: usize = 60;
+    const SIGN_OR_SEAL: u8 = 0x30;
+    token
+        .windows(HEAD.len())
+        .position(|w| w == HEAD)
+        .and_then(|at| token.get(at.saturating_add(FLAGS_AT)))
+        .is_some_and(|flags| flags & SIGN_OR_SEAL != 0)
+}
+
 /// Splits a bind name into (user, domain) for the captured credential.
 pub(super) fn split_name(name: &str) -> (String, Option<String>) {
     if !name.contains('=') {
@@ -123,7 +136,7 @@ impl Conn {
             let f = BindFacts::new(method, Outcome::BindInvalidDn);
             return self.finish_bind(id, &req, f, &tpl, t0).await;
         }
-        if !self.p.bind.versions.contains(&req.version) {
+        if !self.p.bind.accept_any_version && !self.p.bind.versions.contains(&req.version) {
             self.sasl = None;
             let o = if self.p.bind.historical_versions.contains(&req.version) {
                 Outcome::BindVersionHistorical
@@ -229,13 +242,15 @@ impl Conn {
             };
             return self.finish_bind(id, req, f, tpl, t0).await;
         }
-        if pw.is_empty() {
+        if pw.is_empty() && !self.security_covers_empty_passwords() {
             f.outcome = match self.p.bind.unauthenticated {
                 Permit::Allow => Outcome::BindSuccess,
                 Permit::Refuse => Outcome::BindUnauthenticatedRefused,
             };
             return self.finish_bind(id, req, f, tpl, t0).await;
         }
+        // A transport the persona refuses for passwords is refused before the name is
+        // looked at.
         if let Some(o) = self.security_rule(MethodMatch::Simple) {
             f.outcome = o;
             return self.finish_bind(id, req, f, tpl, t0).await;
@@ -265,7 +280,13 @@ impl Conn {
             .sasl
             .mechanisms
             .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(&mech))
+            .find(|m| {
+                if self.p.sasl.exact_mechanism_names {
+                    m.name == mech
+                } else {
+                    m.name.eq_ignore_ascii_case(&mech)
+                }
+            })
             .cloned();
         let mut f = BindFacts::new("sasl", Outcome::BindMethodUnsupported);
         f.mechanism = Some(mech.clone());
@@ -447,6 +468,14 @@ impl Conn {
                 )
                 .await
             }
+            OtherAuthRole::Close => {
+                self.sasl = None;
+                f.outcome = Outcome::BindAuthChoiceUnsupported;
+                // What the choice carried is recorded; nothing is sent back.
+                self.muted = true;
+                self.finish_bind(id, req, f, tpl, t0).await?;
+                Err(EndReason::Refused)
+            }
             OtherAuthRole::Response => {
                 let (field, continue_outcome) = match &self.sasl {
                     Some(s) if s.key == "other" => (s.field, Outcome::BindSaslInProgress),
@@ -544,22 +573,58 @@ impl Conn {
                     (_, Some(u)) => u.clone(),
                     _ => String::new(),
                 };
-                let (entry, invalid) = if name.is_empty() {
+                let (mut entry, invalid) = if name.is_empty() {
                     (None, false)
                 } else {
                     self.resolve_name(name.as_bytes())
                 };
-                let (outcome, principal) = self.decide(&decision, entry, invalid);
+                if entry.is_none()
+                    && let Some(attribute) = &self.p.sasl.account_attribute
+                    && let Some(user) = credential.username.as_deref().filter(|u| !u.is_empty())
+                {
+                    let h = Arc::clone(&self.h);
+                    entry = self.find_by_attr(h.directory(), attribute, user.as_bytes());
+                }
+                let anonymous = self.p.sasl.anonymous_exchange
+                    && matches!(decision, AuthDecision::Accept { .. })
+                    && credential.username.as_deref().is_none_or(str::is_empty)
+                    && matches!(credential.secret, CapturedSecret::None);
+                let (mut outcome, principal) = if anonymous {
+                    (Outcome::BindSuccess, None)
+                } else {
+                    self.decide(&decision, entry, invalid)
+                };
+                let mut context = None;
+                if self.lacks_channel_binding(f.binding.as_ref()) {
+                    outcome = Outcome::BindChannelBinding;
+                } else if anonymous {
+                    let protects = asks_protection(&token);
+                    if self.p.sasl.require_protection_on_cleartext && !self.tls && !protects {
+                        outcome = Outcome::SaslUnprotectedRefused;
+                    } else if protects && !self.tls {
+                        self.stalled = true;
+                    }
+                } else if outcome == Outcome::BindSuccess {
+                    context = done.and_then(|mut s| s.exchange.security_context());
+                    let sasl = &self.p.sasl;
+                    if sasl.require_protection_on_cleartext && !self.tls && context.is_none() {
+                        outcome = Outcome::SaslUnprotectedRefused;
+                    } else if sasl.refuse_protection_over_tls && self.tls && context.is_some() {
+                        outcome = Outcome::SaslProtectionOverTls;
+                    }
+                }
                 if outcome == Outcome::BindSuccess && layer {
                     self.layer_possible = true;
-                    self.next_layer = done.and_then(|mut s| s.exchange.security_context());
+                    self.next_layer = context;
                 }
                 f.credential = Some(credential);
                 f.decision = Some(decision);
                 f.outcome = outcome;
                 f.principal = principal;
                 f.entry = entry;
-                f.token = output;
+                f.token = output.filter(|_| {
+                    outcome == Outcome::BindSuccess || !self.p.sasl.token_only_on_success
+                });
                 self.finish_bind(id, req, f, tpl, t0).await
             }
             TokenStep::Failed { output, reason } => {
@@ -575,6 +640,22 @@ impl Conn {
                 f.token = output;
                 self.finish_bind(id, req, f, tpl, t0).await
             }
+        }
+    }
+
+    /// Whether `sasl.require_channel_binding_over_tls` refuses this AUTHENTICATE: the
+    /// connection is TLS and the message has no binding, a zero one, or another
+    /// certificate's.
+    fn lacks_channel_binding(&self, binding: Option<&ChannelBinding>) -> bool {
+        if !self.p.sasl.require_channel_binding_over_tls || !self.tls {
+            return false;
+        }
+        match binding {
+            Some(ChannelBinding::Ntlm { value, matches, .. }) => {
+                value.as_ref().is_none_or(|v| v.0.iter().all(|&b| b == 0))
+                    || *matches == Some(false)
+            }
+            _ => false,
         }
     }
 
@@ -612,7 +693,7 @@ impl Conn {
         };
         let Some(written) = self
             .account(name)
-            .and_then(|ndn| overlay.password(&h.author(&self.conn), &ndn))
+            .and_then(|ndn| overlay.password(&self.password_key(), &ndn))
         else {
             return decision;
         };
@@ -657,6 +738,16 @@ impl Conn {
                             return (*o, None);
                         }
                     }
+                }
+                if e.is_none() && self.p.bind.accept_requires_entry {
+                    return (
+                        if invalid_dn {
+                            Outcome::BindInvalidDn
+                        } else {
+                            Outcome::BindNoSuchUser
+                        },
+                        None,
+                    );
                 }
                 (Outcome::BindSuccess, Some(principal.clone()))
             }
@@ -718,6 +809,15 @@ impl Conn {
                         return (Some(id), false);
                     }
                 }
+                IdentityForm::AtDomain { attribute, domains } => {
+                    if !text.contains('=')
+                        && let Some((u, d)) = text.rsplit_once('@')
+                        && domains.iter().any(|x| x.eq_ignore_ascii_case(d))
+                        && let Some(id) = self.find_by_attr(store, attribute, u.as_bytes())
+                    {
+                        return (Some(id), false);
+                    }
+                }
                 IdentityForm::Plain { attribute } => {
                     if !text.contains('=')
                         && !text.contains('@')
@@ -774,8 +874,23 @@ impl Conn {
         let entry_dn = f
             .entry
             .and_then(|e| store.entry(e))
-            .map(|e| e.dn.to_string());
-        let mut result = self.result(f.outcome, tpl);
+            .map(|e| e.dn.to_string())
+            // A name no stored entry has, in the directory's forms where the persona has
+            // them (a DN; other names are kept as sent).
+            .or_else(|| {
+                self.p
+                    .writes
+                    .canonical_forms
+                    .then(|| super::ops::canonical_dn(store.schema(), req.name.as_bytes()))
+                    .flatten()
+            });
+        let sasl_spec = (f.method == "sasl")
+            .then(|| self.p.sasl.results.get(&f.outcome))
+            .flatten();
+        let mut result = match sasl_spec {
+            Some(spec) => self.result_as(spec, tpl),
+            None => self.result(f.outcome, tpl),
+        };
         let mut creds = None;
         if let Some(tok) = f.token.clone() {
             match f.field {
@@ -784,13 +899,19 @@ impl Conn {
                 TokenField::ServerSaslCreds => creds = Some(Octets(tok)),
             }
         } else if f.method == "sasl"
-            && f.outcome == Outcome::BindSuccess
-            && self.p.encoding.empty_sasl_creds_on_success
+            && (self.p.sasl.always_send_creds
+                || (f.outcome == Outcome::BindSuccess
+                    && self.p.encoding.empty_sasl_creds_on_success))
         {
             creds = Some(Octets::default());
         }
         let success = f.outcome == Outcome::BindSuccess;
-        self.bound_ndn = None;
+        // A failed bind leaves the session anonymous, unless the server keeps who was
+        // bound before (`bind.failed_bind_keeps_identity`).
+        let keeps = !success && self.p.bind.failed_bind_keeps_identity;
+        if !keeps {
+            self.bound_ndn = None;
+        }
         match (&f.principal, success) {
             (Some(p), true) => {
                 let class = self.class_for(p, f.entry);
@@ -808,7 +929,9 @@ impl Conn {
                 self.summary.principal = Some(p.clone());
             }
             _ => {
-                self.identity = Identity::Anonymous;
+                if !keeps {
+                    self.identity = Identity::Anonymous;
+                }
                 // A layer already in place outlives a failed bind (RFC 4513 §4).
                 if !success {
                     self.layer_possible = self.layer.is_some();

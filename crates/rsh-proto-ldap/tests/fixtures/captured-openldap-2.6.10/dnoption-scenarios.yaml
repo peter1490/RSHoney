@@ -1,0 +1,215 @@
+# DNs naming attribute types with options, and the authorization DN of binds by names written
+# in other ways, recorded from the lab reference openldap-2.6.10. The scenarios run in order
+# against one server (the last ones add an entry and delete it). Replayed in order by
+# tests/openldap_replays.rs.
+scenarios:
+  - id: dn-00-base
+    steps:
+      - send: {"id": 1, "op": "search", "base": "cn;lang-fr=x,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-01-bind
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn;lang-fr=x,dc=northwind-trading,dc=example", "password": "x"}
+      - recv: {}
+  - id: dn-02-base
+    steps:
+      - send: {"id": 1, "op": "search", "base": "cn;lang-fr=Jean,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-03-bind
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn;lang-fr=Jean,ou=people,dc=northwind-trading,dc=example", "password": "x"}
+      - recv: {}
+  - id: dn-04-base
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid;lang-fr=jsmith,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-05-bind
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid;lang-fr=jsmith,ou=people,dc=northwind-trading,dc=example", "password": "x"}
+      - recv: {}
+  - id: dn-06-base
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid;x-y=jsmith,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-07-bind
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid;x-y=jsmith,ou=people,dc=northwind-trading,dc=example", "password": "x"}
+      - recv: {}
+  - id: dn-08-base
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid;binary=jsmith,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-09-bind
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid;binary=jsmith,ou=people,dc=northwind-trading,dc=example", "password": "x"}
+      - recv: {}
+  - id: dn-10-base
+    steps:
+      - send: {"id": 1, "op": "search", "base": "ou;lang-fr=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-11-bind
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "ou;lang-fr=people,dc=northwind-trading,dc=example", "password": "x"}
+      - recv: {}
+  - id: dn-12-base
+    steps:
+      - send: {"id": 1, "op": "search", "base": "cn;=x,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-13-bind
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn;=x,dc=northwind-trading,dc=example", "password": "x"}
+      - recv: {}
+  - id: dn-14-base
+    steps:
+      - send: {"id": 1, "op": "search", "base": "cn;;lang-fr=x,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-15-bind
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn;;lang-fr=x,dc=northwind-trading,dc=example", "password": "x"}
+      - recv: {}
+  - id: dn-16-base
+    steps:
+      - send: {"id": 1, "op": "search", "base": "cn;lang fr=x,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-17-bind
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn;lang fr=x,dc=northwind-trading,dc=example", "password": "x"}
+      - recv: {}
+  - id: dn-18-base
+    steps:
+      - send: {"id": 1, "op": "search", "base": "nosuch;lang-fr=x,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-19-bind
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "nosuch;lang-fr=x,dc=northwind-trading,dc=example", "password": "x"}
+      - recv: {}
+  - id: dn-20-base
+    steps:
+      - send: {"id": 1, "op": "search", "base": "2.5.4.3;lang-fr=x,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-21-bind
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "2.5.4.3;lang-fr=x,dc=northwind-trading,dc=example", "password": "x"}
+      - recv: {}
+  - id: dn-22-base
+    steps:
+      - send: {"id": 1, "op": "search", "base": "cn;lang-fr=x+sn=y,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-23-bind
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn;lang-fr=x+sn=y,dc=northwind-trading,dc=example", "password": "x"}
+      - recv: {}
+  - id: dn-24-base
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid=jsmith,ou;lang-fr=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-25-bind
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid=jsmith,ou;lang-fr=people,dc=northwind-trading,dc=example", "password": "x"}
+      - recv: {}
+  - id: dn-90-add
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn=admin,dc=northwind-trading,dc=example", "password": "LabAdmin-2026"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "cn;lang-fr=Zed,ou=people,dc=northwind-trading,dc=example", "attrs": {"objectClass": ["inetOrgPerson"], "cn;lang-fr": ["Zed"], "cn": ["Zed"], "sn": ["Z"], "userPassword": ["Zed-Pass-1"]}}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "cn;lang-fr=Zed,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["*", "entryDN"]}
+      - recv: {}
+      - send: {"id": 4, "op": "search", "base": "cn=Zed,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+      - send: {"id": 5, "op": "search", "base": "CN;LANG-FR=zed,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+      - send: {"id": 6, "op": "compare", "dn": "cn;lang-fr=Zed,ou=people,dc=northwind-trading,dc=example", "attr": "sn", "value": "Z"}
+      - recv: {}
+  - id: dn-91-bind-added
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn;lang-fr=Zed,ou=people,dc=northwind-trading,dc=example", "password": "Zed-Pass-1"}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3"}
+      - recv: {}
+  - id: dn-92-delete
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn=admin,dc=northwind-trading,dc=example", "password": "LabAdmin-2026"}
+      - recv: {}
+      - send: {"id": 2, "op": "delete", "dn": "cn;lang-fr=Zed,ou=people,dc=northwind-trading,dc=example"}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "ou=people,dc=northwind-trading,dc=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-93-add-option-absent
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn=admin,dc=northwind-trading,dc=example", "password": "LabAdmin-2026"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "cn;lang-de=Zed,ou=people,dc=northwind-trading,dc=example", "attrs": {"objectClass": ["inetOrgPerson"], "cn": ["Zed"], "sn": ["Z"]}}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "ou=people,dc=northwind-trading,dc=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: dn-94-delete
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn=admin,dc=northwind-trading,dc=example", "password": "LabAdmin-2026"}
+      - recv: {}
+      - send: {"id": 2, "op": "delete", "dn": "cn;lang-de=Zed,ou=people,dc=northwind-trading,dc=example"}
+      - recv: {}
+  - id: dn-70-whoami
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "UID=JSmith, OU=People, dc=northwind-trading,dc=example", "password": "Northwind2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3"}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "UID=JSmith, OU=People, dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-71-whoami
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid;lang-fr=JSmith,ou=people,dc=northwind-trading,dc=example", "password": "Northwind2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3"}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "uid;lang-fr=JSmith,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-72-whoami
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid=jsmith ,  ou=people,dc=northwind-trading,dc=example", "password": "Northwind2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3"}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "uid=jsmith ,  ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-73-whoami
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "CN=Admin,dc=northwind-trading,dc=example", "password": "LabAdmin-2026"}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3"}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "CN=Admin,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-74-whoami
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn;x-y=admin,dc=northwind-trading,dc=example", "password": "LabAdmin-2026"}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3"}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "cn;x-y=admin,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-75-whoami
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "commonName=admin,dc=northwind-trading,dc=example", "password": "LabAdmin-2026"}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3"}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "commonName=admin,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-76-whoami
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "2.5.4.3=admin,dc=northwind-trading,dc=example", "password": "LabAdmin-2026"}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3"}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "2.5.4.3=admin,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: dn-77-whoami
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "userid=jsmith,ou=people,dc=northwind-trading,dc=example", "password": "Northwind2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3"}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "userid=jsmith,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}

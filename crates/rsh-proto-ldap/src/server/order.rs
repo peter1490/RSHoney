@@ -129,6 +129,55 @@ fn added_under<'a>(
         })
 }
 
+/// Whether an index answers `filter` ([`EntryOrder::Index`]): an equality assertion on an
+/// indexed attribute, an AND with such a part, or an OR of such parts.
+fn from_index(filter: &Filter, schema: &crate::schema::Schema, depth: u32) -> bool {
+    if depth > 1024 {
+        return false;
+    }
+    match filter {
+        Filter::Equality(a) => schema.is_indexed(&lossy(&a.attribute)),
+        Filter::And(items) => items.iter().any(|f| from_index(f, schema, depth + 1)),
+        Filter::Or(items) => {
+            !items.is_empty() && items.iter().all(|f| from_index(f, schema, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+/// [`EntryOrder::Index`]: where the search is answered from an index, puts `cands` in the
+/// byte order of their `key` value (those without one last).
+pub(super) fn by_index(
+    cands: &mut [Cand],
+    store: &dyn DirectoryStore,
+    view: Option<&PrincipalView>,
+    filter: &Filter,
+    scope: i64,
+    policy: &EntryOrder,
+) {
+    let EntryOrder::Index { key, one_level } = policy else {
+        return;
+    };
+    let schema = store.schema();
+    if !((scope == 1 && *one_level) || from_index(filter, schema, 0)) {
+        return;
+    }
+    let key = schema.canonical(key);
+    cands.sort_by_cached_key(|c| {
+        let value = match c {
+            Cand::Store(i) => store.entry(*i),
+            Cand::Added(n) => view.and_then(|v| match v.get(n) {
+                Some(OverlayEntry::Present(e)) => Some(e),
+                _ => None,
+            }),
+        }
+        .and_then(|e| e.get(&key))
+        .and_then(|a| a.values.first())
+        .map(|v| v.bytes.to_vec());
+        (value.is_none(), value)
+    });
+}
+
 /// Puts `cands` (entries within the scope of `base_ndn`, the principal's added ones
 /// included) in the persona's order. `true` when that is the order the entries were
 /// created in, where an entry reached twice is returned once.

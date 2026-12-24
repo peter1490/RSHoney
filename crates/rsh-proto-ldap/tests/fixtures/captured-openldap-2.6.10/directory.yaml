@@ -12,6 +12,9 @@ schema:
   # the schema does not define is an invalid DN (34 "invalid DN").
   strict_dn_attribute_types: true
   reject_hex_dn_values: true
+  # dn-*: attribute options in a DN's types are accepted and dropped (`uid;lang-fr=jsmith` names
+  # jsmith; an entry added as `cn;lang-de=Zed` is `cn=Zed`).
+  dn_attribute_options: true
   # alias-*: extensibleObject entries take any attribute.
   open_classes: ["extensibleObject"]
   attributes:

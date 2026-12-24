@@ -1,0 +1,30 @@
+# The forms attribute options take when written (lower-cased, once each, in order), recorded
+# from the lab reference openldap-2.6.10: an entry added, changed and deleted by the
+# administrator. Replayed in order by tests/openldap_replays.rs.
+scenarios:
+  - id: ow-add
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn=admin,dc=northwind-trading,dc=example", "password": "LabAdmin-2026"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "uid=optw,ou=people,dc=northwind-trading,dc=example", "attrs": {"objectClass": ["inetOrgPerson"], "uid": ["optw"], "cn": ["W"], "sn": ["W"], "Description;Lang-FR": ["a"], "givenName;lang-fr;lang-ca": ["b"], "title;lang-x;lang-a;LANG-X": ["c"]}}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "uid=optw,ou=people,dc=northwind-trading,dc=example", "scope": 0, "attrs": ["*"]}
+      - recv: {}
+  - id: ow-mod
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn=admin,dc=northwind-trading,dc=example", "password": "LabAdmin-2026"}
+      - recv: {}
+      - send: {"id": 2, "op": "modify", "dn": "uid=optw,ou=people,dc=northwind-trading,dc=example", "changes": [{"op": "add", "attr": "description;LANG-DE", "values": ["d"]}]}
+      - recv: {}
+      - send: {"id": 3, "op": "modify", "dn": "uid=optw,ou=people,dc=northwind-trading,dc=example", "changes": [{"op": "add", "attr": "description;lang-ca;lang-AB", "values": ["e"]}]}
+      - recv: {}
+      - send: {"id": 4, "op": "modify", "dn": "uid=optw,ou=people,dc=northwind-trading,dc=example", "changes": [{"op": "replace", "attr": "GIVENNAME;lang-ca;lang-fr", "values": ["f"]}]}
+      - recv: {}
+      - send: {"id": 5, "op": "search", "base": "uid=optw,ou=people,dc=northwind-trading,dc=example", "scope": 0, "attrs": ["*"]}
+      - recv: {}
+  - id: ow-del
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn=admin,dc=northwind-trading,dc=example", "password": "LabAdmin-2026"}
+      - recv: {}
+      - send: {"id": 2, "op": "delete", "dn": "uid=optw,ou=people,dc=northwind-trading,dc=example"}
+      - recv: {}

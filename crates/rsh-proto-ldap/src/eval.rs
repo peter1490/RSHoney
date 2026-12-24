@@ -9,9 +9,9 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dn::Dn;
 use crate::filter::{Ava, Extensible, Filter, SubstringPart, Substrings};
 use crate::overlay::{OverlayEntry, PrincipalView, Sight, ViewCache, constructed_in_view};
+use crate::phonetic;
 use crate::schema::{self, DescriptionKind, OBJECT_CLASS_KEY, RuleKind, Schema, Syntax, base_name};
 use crate::store::{DirectoryStore, Entry, EntryId};
 
@@ -56,6 +56,35 @@ pub enum AttributeOptions {
     Distinct,
 }
 
+/// How `~=` compares.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApproxAlgorithm {
+    /// As equality.
+    #[default]
+    Equality,
+    /// On case-ignore and case-exact attributes, word by word by sound: every word of the
+    /// assertion, reduced to a Metaphone code of four characters, is among the value's words
+    /// in order (OpenLDAP). Other syntaxes compare as equality.
+    MetaphoneWords,
+}
+
+/// Ambiguous name resolution: an assertion on `attribute` is one on each of `attributes`
+/// (a prefix match, or an equality match for a value beginning `=`), and a value of two
+/// words also a match of `first` and `last`, either way round.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AmbiguousName {
+    /// The attribute standing for the names (`anr`).
+    pub attribute: String,
+    /// The naming attributes it is resolved against.
+    pub attributes: Vec<String>,
+    /// The given-name attribute.
+    pub first: String,
+    /// The surname attribute.
+    pub last: String,
+}
+
 /// Matching behaviour as data. Persona section `matching`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,6 +122,21 @@ pub struct MatchingPolicy {
     /// Undefined, rather than compared.
     #[serde(default)]
     pub empty_assertion_undefined: bool,
+    /// What an evaluated approximate match compares (`approx: evaluate`).
+    #[serde(default)]
+    pub approx_algorithm: ApproxAlgorithm,
+    /// Presence assertions on attributes the schema does not list: `evaluate` (the default)
+    /// finds no such attribute, so False and True under NOT; `undefined` stays Undefined
+    /// under NOT.
+    #[serde(default)]
+    pub unknown_present: UnknownEval,
+    /// An attribute that stands for several names (`anr`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambiguous_name: Option<AmbiguousName>,
+    /// The `:dn:` flag of an extensible match is ignored: only the entry's attributes are
+    /// matched.
+    #[serde(default)]
+    pub ignore_dn_attributes: bool,
 }
 
 /// The work budget ran out.
@@ -153,6 +197,9 @@ pub struct Evaluator<'a> {
     pub hidden: &'a (dyn Fn(&str) -> bool + Sync),
     /// Canonical keys hidden from the requester on a given entry (self-only attributes).
     pub entry_hidden: Option<&'a EntryHiddenFn<'a>>,
+    /// Canonical keys a given entry does not have as far as the requester can tell: an
+    /// assertion on them is false, not Undefined.
+    pub entry_absent: Option<&'a EntryHiddenFn<'a>>,
     pub now: SystemTime,
     overlay: Option<&'a PrincipalView>,
     cache: ViewCache,
@@ -172,6 +219,7 @@ impl<'a> Evaluator<'a> {
             policy,
             hidden,
             entry_hidden: None,
+            entry_absent: None,
             overlay: None,
             now,
             cache: ViewCache::default(),
@@ -190,6 +238,12 @@ impl<'a> Evaluator<'a> {
     /// Adds a per-entry hiding rule.
     pub fn with_entry_hidden(mut self, f: &'a (dyn Fn(&str, &Entry) -> bool + Sync)) -> Self {
         self.entry_hidden = Some(f);
+        self
+    }
+
+    /// Adds a per-entry rule for attributes the requester is not told exist.
+    pub fn with_entry_absent(mut self, f: &'a (dyn Fn(&str, &Entry) -> bool + Sync)) -> Self {
+        self.entry_absent = Some(f);
         self
     }
 
@@ -249,6 +303,9 @@ impl<'a> Evaluator<'a> {
     /// All values of canonical `key` on `view`: stored values, then constructed ones.
     pub fn values<'v>(&self, view: EntryView<'v>, key: &str) -> Vec<Cow<'v, [u8]>> {
         let mut out: Vec<Cow<'v, [u8]>> = Vec::new();
+        if self.entry_absent.is_some_and(|f| f(key, view.entry)) {
+            return out;
+        }
         if let Some(a) = view.entry.get(key) {
             out.extend(a.values.iter().map(|v| Cow::Borrowed(&*v.bytes)));
         }
@@ -332,7 +389,10 @@ impl<'a> Evaluator<'a> {
             Filter::Not(i) => self.eval(i, view)?.not(),
             Filter::Equality(a) => self.equality(a, view)?,
             Filter::Approx(a) => match self.policy.approx {
-                UnknownEval::Evaluate => self.equality(a, view)?,
+                UnknownEval::Evaluate => match self.policy.approx_algorithm {
+                    ApproxAlgorithm::Equality => self.equality(a, view)?,
+                    ApproxAlgorithm::MetaphoneWords => self.sounds_like(a, view)?,
+                },
                 UnknownEval::False => Tri::False,
                 UnknownEval::Undefined => Tri::Undefined,
             },
@@ -360,17 +420,11 @@ impl<'a> Evaluator<'a> {
     /// attribute is hidden or unknown.
     fn key_for(&self, desc: &[u8], view: EntryView<'_>) -> Result<String, Tri> {
         let text = String::from_utf8_lossy(desc);
-        let schema = self.schema();
         let key = self.description_key(&text);
         if self.policy.hidden_is_undefined && self.is_hidden(&key, view) {
             return Err(Tri::Undefined);
         }
-        let constructed = self
-            .store
-            .constructed_rules()
-            .iter()
-            .any(|r| schema.canonical(r.attribute()) == schema.canonical(&text));
-        if !schema.is_known(&text) && !constructed {
+        if !self.names_an_attribute(&text) {
             match self.policy.unknown_attribute {
                 UnknownEval::Undefined => return Err(Tri::Undefined),
                 UnknownEval::False => return Err(Tri::False),
@@ -381,6 +435,17 @@ impl<'a> Evaluator<'a> {
             return Err(t);
         }
         Ok(key)
+    }
+
+    /// Whether the schema lists `desc` or the directory constructs it.
+    fn names_an_attribute(&self, desc: &str) -> bool {
+        let schema = self.schema();
+        schema.is_known(desc)
+            || self
+                .store
+                .constructed_rules()
+                .iter()
+                .any(|r| schema.canonical(r.attribute()) == schema.canonical(desc))
     }
 
     /// The key `desc` is looked up by. Its options are the client's, so reading them is
@@ -434,6 +499,12 @@ impl<'a> Evaluator<'a> {
         if key == OBJECT_CLASS_KEY && self.policy.objectclass_always_present {
             return Tri::True;
         }
+        if self.policy.unknown_present != UnknownEval::Evaluate && !self.names_an_attribute(&text) {
+            return match self.policy.unknown_present {
+                UnknownEval::False => Tri::False,
+                _ => Tri::Undefined,
+            };
+        }
         if self.policy.hidden_is_undefined && self.is_hidden(&key, view) {
             return Tri::Undefined;
         }
@@ -442,6 +513,35 @@ impl<'a> Evaluator<'a> {
         } else {
             Tri::True
         }
+    }
+
+    /// An approximate match by sound where the attribute holds text, else equality.
+    fn sounds_like(&self, a: &Ava, view: EntryView<'_>) -> Result<Tri, Exhausted> {
+        let key = match self.key_for(&a.attribute, view) {
+            Ok(k) => k,
+            Err(t) => return Ok(t),
+        };
+        let syntax = self.schema().syntax(&key);
+        if key == OBJECT_CLASS_KEY
+            || !matches!(syntax, Syntax::CaseIgnore | Syntax::CaseExact)
+            || !self.schema().has_equality(&key)
+        {
+            return self.equality(a, view);
+        }
+        if self.policy.empty_assertion_undefined && a.value.is_empty() {
+            return Ok(Tri::Undefined);
+        }
+        let values = self.values(view, &key);
+        let words = a.value.iter().filter(|b| **b == b' ').count() as u64 + 1;
+        self.compared(&values, words)?;
+        for v in values {
+            self.step(v.len() as u64 / 16)?;
+            let codes: Vec<Vec<u8>> = phonetic::words(&v).collect();
+            if phonetic::matches(&codes, &a.value) {
+                return Ok(Tri::True);
+            }
+        }
+        Ok(Tri::False)
     }
 
     fn equality(&self, a: &Ava, view: EntryView<'_>) -> Result<Tri, Exhausted> {
@@ -676,7 +776,8 @@ impl<'a> Evaluator<'a> {
             }
         }
         if e.dn_attributes == Some(true)
-            && let Ok(dn) = Dn::parse(view.entry.dn.as_bytes())
+            && !self.policy.ignore_dn_attributes
+            && let Ok(dn) = self.schema().parse_dn(view.entry.dn.as_bytes())
         {
             let want_key = e
                 .attribute

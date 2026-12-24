@@ -278,6 +278,10 @@ entries:
             attribute_options: AttributeOptions::Ignored,
             known_options: None,
             empty_assertion_undefined: false,
+            unknown_present: UnknownEval::Evaluate,
+            approx_algorithm: crate::eval::ApproxAlgorithm::Equality,
+            ambiguous_name: None,
+            ignore_dn_attributes: false,
         };
         let none = |_: &str| false;
         let evaluator = Evaluator::new(dir, &policy, &none, SystemTime::UNIX_EPOCH, 1_000_000);

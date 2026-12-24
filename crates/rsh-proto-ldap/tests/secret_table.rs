@@ -677,7 +677,6 @@ fn secret_bytes(secret: &CapturedSecret) -> &[u8] {
 /// What is wrong with the events of one connection, if anything.
 fn fault(
     form: &Form,
-    state: State,
     stream: &[u8],
     events: &[LdapEvent],
     summary: &LdapSummary,
@@ -712,10 +711,9 @@ fn fault(
             .count();
         let received =
             find(stream, secret).is_some_and(|at| summary.bytes_in >= (at + secret.len()) as u64);
-        // A wrong length cuts the stream elsewhere than the client did, and the secret
-        // can stand on the cut.
-        let expected = received && state != State::BehindAWrongLength;
-        if holding > 1 || (expected && holding != 1) {
+        // A wrong length cuts the stream elsewhere than the client did: the request is
+        // still put together from both sides of the cut.
+        if holding > 1 || (received && holding != 1) {
             return Some(format!(
                 "{holding} credential events hold {:?} (received: {received}, {:?})",
                 String::from_utf8_lossy(&text),
@@ -767,7 +765,7 @@ async fn a_secret_is_in_one_credential_event_and_nowhere_else() {
                     {
                         delivered += 1;
                     }
-                    if let Some(f) = fault(&form, state, &plan.stream, &events, &summary) {
+                    if let Some(f) = fault(&form, &plan.stream, &events, &summary) {
                         faults.push(format!(
                             "{} / {state:?} / {end:?} / {packets:?}: {f}",
                             form.name
@@ -835,7 +833,7 @@ fn a_secret_in_a_datagram_is_in_one_credential_event_and_nowhere_else() {
             bytes_in: datagram.len() as u64,
             ..LdapSummary::default()
         };
-        let f = fault(&form, State::Fresh, &datagram, &events, &summary);
+        let f = fault(&form, &datagram, &events, &summary);
         assert!(f.is_none(), "{}: {f:?} in {events:?}", form.name);
     }
 }

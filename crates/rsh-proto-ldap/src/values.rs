@@ -80,6 +80,15 @@ fn unix_parts(now: SystemTime, offset: i64) -> (i64, u32) {
     (secs.saturating_add(offset), nanos)
 }
 
+/// `now` as a Windows FILETIME: 100-nanosecond units since 1601-01-01 UTC.
+pub(crate) fn filetime(now: SystemTime) -> i64 {
+    const EPOCH_DIFFERENCE_SECS: i64 = 11_644_473_600;
+    let (secs, nanos) = unix_parts(now, 0);
+    secs.saturating_add(EPOCH_DIFFERENCE_SECS)
+        .saturating_mul(10_000_000)
+        .saturating_add(i64::from(nanos / 100))
+}
+
 /// Proleptic Gregorian date of a day count since 1970-01-01.
 pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days.saturating_add(719_468);

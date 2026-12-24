@@ -18,7 +18,7 @@ use rsh_proto_ldap::msg::{
 };
 use rsh_proto_ldap::persona::{
     BerTemplate, CldapDirectory, ControlKind, ControlSpec, DeclaredResponse, ExtendedKind,
-    ExtendedSpec, IntermediateSpec,
+    ExtendedSpec, IntermediateSpec, Visibility,
 };
 use rsh_proto_ldap::{
     CldapAction, CldapResponder, LdapEvent, LdapPersona, Octets, Outcome, ProtocolOp,
@@ -322,6 +322,107 @@ async fn persistent_search_sends_the_current_entries_first_unless_told_not_to() 
     assert_eq!(dn(&first[0]), BOB);
 }
 
+/// `writes.visibility` says which sessions meet a write: the principal's own, its author's,
+/// or everybody's. Persistent searches follow the same changes.
+#[tokio::test]
+async fn writes_reach_the_sessions_of_their_scope() {
+    let zed = format!("uid=zed,{PEOPLE}");
+    // What these see of judy's write: a session of judy's address that is not bound, one
+    // bound as somebody else, and one from another address bound as somebody else.
+    for (visibility, expected) in [
+        (Visibility::Principal, [false, false, false]),
+        (Visibility::Actor, [true, true, false]),
+        (Visibility::Shared, [true, true, true]),
+    ] {
+        let mut s = with(|p| {
+            psearch_persona(p);
+            p.writes.visibility = visibility;
+            p.access.anonymous.search = true;
+        });
+        let (mut watcher, _tw) = s.start();
+        watcher.bind(ALICE, "Alice-Pass-1").await;
+        watcher
+            .send(
+                search(PEOPLE, 1, "(uid=zed)", &["cn"]),
+                Some(vec![psearch(15, true, true)]),
+            )
+            .await;
+        assert!(quiet(&mut watcher).await.is_empty());
+
+        let (mut writer, _t) = s.start();
+        writer.bind(JUDY, "Judy-Pass-1").await;
+        ok(&mut writer, add_person("zed")).await;
+
+        let pushed = quiet(&mut watcher).await;
+        assert_eq!(
+            pushed.len(),
+            usize::from(expected[1]),
+            "{visibility:?}: {pushed:?}"
+        );
+
+        let here = s.conn.peer;
+        let there = "192.0.2.77:40000".parse().expect("address");
+        for (peer, bind, seen) in [
+            (here, None, expected[0]),
+            (here, Some((ALICE, "Alice-Pass-1")), expected[1]),
+            (there, Some((ALICE, "Alice-Pass-1")), expected[2]),
+            // The writer itself, on another connection, whatever the scope.
+            (here, Some((JUDY, "Judy-Pass-1")), true),
+        ] {
+            s.conn.peer = peer;
+            let (mut c, _t) = s.start();
+            if let Some((name, password)) = bind {
+                c.bind(name, password).await;
+            }
+            let r = c
+                .request(search(&zed, 0, "(objectClass=*)", &["cn"]), None)
+                .await;
+            let code = code(r.last().expect("done"));
+            assert_eq!(
+                (r.len(), code),
+                if seen { (2, 0) } else { (1, 32) },
+                "{visibility:?}: {peer} {bind:?}: {r:?}"
+            );
+        }
+    }
+}
+
+/// A view that is full of authors makes room for a new one by dropping the oldest.
+#[tokio::test]
+async fn an_actor_scope_drops_the_oldest_author() {
+    let mut s = with(|p| {
+        p.writes.visibility = Visibility::Actor;
+        p.writes.max_principals = 2;
+    });
+    let zed = format!("uid=zed,{PEOPLE}");
+    for (author, ip) in ["192.0.2.1:1", "192.0.2.2:1", "192.0.2.3:1"]
+        .iter()
+        .enumerate()
+    {
+        s.conn.peer = ip.parse().expect("address");
+        let (mut c, _t) = s.start();
+        c.bind(JUDY, "Judy-Pass-1").await;
+        ok(&mut c, add_person("zed")).await;
+        assert_eq!(
+            s.overlay.as_ref().expect("overlay").principals(),
+            (author + 1).min(2)
+        );
+    }
+    for (ip, found) in [
+        ("192.0.2.1:1", false),
+        ("192.0.2.2:1", true),
+        ("192.0.2.3:1", true),
+    ] {
+        s.conn.peer = ip.parse().expect("address");
+        let (mut c, _t) = s.start();
+        c.bind(JUDY, "Judy-Pass-1").await;
+        let r = c
+            .request(search(&zed, 0, "(objectClass=*)", &["cn"]), None)
+            .await;
+        assert_eq!(r.len(), if found { 2 } else { 1 }, "{ip}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Content synchronisation resumed from a cookie
 // ---------------------------------------------------------------------------------------------
@@ -445,6 +546,52 @@ async fn sync_resumes_from_its_cookie() {
         o => panic!("{o:?}"),
     }
     assert!(msgs.iter().all(|m| m.message_id == id));
+}
+
+/// Content synchronisation follows the same scope: a session sees what others of it changed,
+/// while it stays connected and from a cookie taken before.
+#[tokio::test]
+async fn sync_follows_the_changes_of_the_other_sessions_of_the_scope() {
+    let s = with(|p| {
+        sync_persona(p);
+        p.writes.visibility = Visibility::Actor;
+    });
+    let (mut reader, _tr) = s.start();
+    reader.bind(ALICE, "Alice-Pass-1").await;
+    let (full, rc, cookie, _) = refresh(&mut reader, None, false).await;
+    assert_eq!(rc, 0);
+    let listening = reader
+        .send(
+            search(PEOPLE, 1, "(objectClass=person)", &["cn"]),
+            Some(vec![sync(3, Some(&cookie), false)]),
+        )
+        .await;
+    let before = quiet(&mut reader).await;
+    assert_eq!(
+        before.len(),
+        1,
+        "only the end of the refresh stage: {before:?}"
+    );
+
+    let (mut writer, _tw) = s.start();
+    writer.bind(JUDY, "Judy-Pass-1").await;
+    ok(&mut writer, add_person("zed")).await;
+
+    let zed = format!("uid=zed,{PEOPLE}");
+    let pushed = quiet(&mut reader).await;
+    assert_eq!(pushed.len(), 1, "{pushed:?}");
+    assert_eq!(
+        (pushed[0].message_id, dn(&pushed[0])),
+        (listening, zed.clone())
+    );
+
+    reader
+        .send(ProtocolOp::AbandonRequest(listening), None)
+        .await;
+    let (changes, rc, _, deletes) = refresh(&mut reader, Some(&cookie), false).await;
+    assert_eq!((rc, deletes), (0, true));
+    assert_eq!(changes.keys().collect::<Vec<_>>(), [&zed]);
+    assert!(!full.contains_key(&zed));
 }
 
 /// A cookie older than the change log, or from elsewhere: e-syncRefreshRequired (the

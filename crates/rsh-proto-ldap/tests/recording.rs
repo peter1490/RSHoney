@@ -482,3 +482,51 @@ async fn a_bind_with_a_name_that_is_no_dn_keeps_its_credential() {
         Some("jsmith")
     );
 }
+
+/// Wherever a wrong declared length puts the cut, the password is recorded, whole and once.
+#[tokio::test]
+async fn a_password_is_recorded_wherever_a_wrong_length_cuts() {
+    const SECRET: &str = "Cut-Anywhere-Secret-42";
+    let change = ProtocolOp::ModifyRequest(ModifyRequest {
+        dn: Octets::from(USER),
+        changes: vec![Change {
+            operation: 2,
+            modification: PartialAttribute {
+                name: Octets::from("userPassword"),
+                values: vec![Octets::from(SECRET)],
+            },
+        }],
+    });
+    let requests = [
+        encode_minimal(&LdapMessage::new(2, simple_bind(USER, SECRET))),
+        encode_minimal(&LdapMessage::new(2, change)),
+    ];
+    let ahead = encode_minimal(&LdapMessage::new(1, search("", 0, "(objectClass=*)", &[])));
+    let behind = encode_minimal(&LdapMessage::new(3, ProtocolOp::UnbindRequest));
+    let once = |events: &[LdapEvent]| {
+        credentials(events)
+            .iter()
+            .filter(|c| holds(c, SECRET))
+            .count()
+    };
+    for request in &requests {
+        assert!(request[1] < 0x80, "one byte of length");
+        // A request ahead declares more than it has, and takes in the start of this one.
+        for extra in 1..=request.len() + 3 {
+            let mut bytes = ahead.clone();
+            bytes[1] += u8::try_from(extra).expect("a short message");
+            bytes.extend_from_slice(request);
+            // Enough behind, that the frame is complete whatever it declares.
+            bytes.extend_from_slice(&behind);
+            let events = run(&captured(), &bytes).await;
+            assert_eq!(once(&events), 1, "{extra} more declared: {events:?}");
+        }
+        // The request itself declares less than it has.
+        for short in 1..=usize::from(request[1]) - 8 {
+            let mut bytes = request.clone();
+            bytes[1] -= u8::try_from(short).expect("a short message");
+            let events = run(&captured(), &bytes).await;
+            assert_eq!(once(&events), 1, "{short} less declared: {events:?}");
+        }
+    }
+}

@@ -30,6 +30,7 @@ async fn hundred_thousand_entries() {
     p.search.range = Some(rsh_proto_ldap::persona::RangePolicy {
         max_values: 1500,
         automatic: true,
+        beyond_empty: false,
     });
     let mut s = Setup::new("alpha");
     s.directory = dir.clone();

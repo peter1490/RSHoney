@@ -19,12 +19,12 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rsh_base::{BoxedIo, ConnInfo, Env, Io, SecurityContext, TokenExchange, random_array};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use crate::ber::{self, BerError, Class, DecodeCtx, Tag};
+use crate::ber::{self, BerError, Class, DecodeCtx, Deviation, Tag};
 use crate::eval::{EntryView, Evaluator, Tri};
 use crate::events::{AnomalyKind, EndReason, IdentityClass, LdapEvent, LdapHandler, LdapSummary};
 use crate::filter::Filter;
@@ -35,9 +35,11 @@ use crate::msg::{
 use crate::octets::Octets;
 use crate::overlay::PrincipalView;
 use crate::persona::{
-    ClassPolicy, ControlKind, Delay, Diagnostic, LdapPersona, MatchedDn, MethodMatch, Outcome,
-    PersonaError, Reaction, Situation, TokenField, TransportMatch, expand_template,
+    ClassPolicy, ControlKind, DecodePart, Delay, Diagnostic, LdapPersona, MatchedDn, MethodMatch,
+    Outcome, PersonaError, Reaction, ResultSpec, Situation, TokenField, TransportMatch,
+    expand_template,
 };
+use crate::positional::ParseFault;
 use crate::store::DirectoryStore;
 use crate::store::{Entry, EntryId};
 use layer::Opened;
@@ -48,6 +50,22 @@ pub enum LdapError {
     #[error(transparent)]
     Persona(#[from] PersonaError),
 }
+
+/// The text of the DN above `dn`, as written: what follows its first unescaped comma.
+fn parent_of(dn: &str) -> String {
+    let mut escaped = false;
+    for (i, c) in dn.char_indices() {
+        match c {
+            ',' if !escaped => return dn.get(i + 1..).unwrap_or_default().to_owned(),
+            '\\' => escaped = !escaped,
+            _ => escaped = false,
+        }
+    }
+    String::new()
+}
+
+/// The result code unavailableCriticalExtension (RFC 4511 appendix A).
+const UNAVAILABLE_CRITICAL_EXTENSION: i64 = 12;
 
 /// Serves one LDAP connection until it ends, and returns its summary.
 ///
@@ -62,7 +80,7 @@ pub async fn serve_connection(
     env: Arc<dyn Env>,
 ) -> Result<LdapSummary, LdapError> {
     persona.validate()?;
-    let compiled = Compiled::new(&persona, handler.as_ref())?;
+    let compiled = Compiled::new(&persona, handler.as_ref(), env.now())?;
     let tls = conn.tls.is_some();
     let mut c = Conn {
         io: Some(Box::new(io)),
@@ -76,6 +94,8 @@ pub async fn serve_connection(
         eof: false,
         gone: None,
         muted: false,
+        stalled: false,
+        gathered: Vec::new(),
         waited: false,
         zero_cookie_given: false,
         identity: Identity::Anonymous,
@@ -84,12 +104,14 @@ pub async fn serve_connection(
         layer: None,
         next_layer: None,
         tls,
+        implicit_tls: tls,
         pages: Vec::new(),
         cookie_counter: 0,
         bound_ndn: None,
         operation: control::Operation::default(),
         persist: Vec::new(),
         framing_lost: false,
+        cut: None,
         template_counter: 0,
         summary: LdapSummary {
             tls,
@@ -107,6 +129,9 @@ pub async fn serve_connection(
     Ok(c.summary)
 }
 
+/// Whether an attribute (by key) of an entry is kept from the identity.
+type EntryRule = Box<dyn Fn(&str, &Entry) -> bool + Send + Sync>;
+
 /// Persona parts parsed once per connection.
 pub(crate) struct Compiled {
     pub state_rules: Vec<(Filter, Outcome, bool)>,
@@ -117,6 +142,8 @@ pub(crate) struct Compiled {
     /// Indexed by [`class_index`]: attributes shown only on the bound identity's own entry.
     pub self_only: [HashSet<String>; 3],
     pub never: HashSet<String>,
+    /// `access.bare_entry_attribute`, by key.
+    pub bare: Option<String>,
 }
 
 fn parse_filter(field: &str, f: &str) -> Result<Filter, PersonaError> {
@@ -127,15 +154,19 @@ fn parse_filter(field: &str, f: &str) -> Result<Filter, PersonaError> {
 }
 
 impl Compiled {
-    fn new(p: &LdapPersona, h: &dyn LdapHandler) -> Result<Self, PersonaError> {
+    fn new(p: &LdapPersona, h: &dyn LdapHandler, now: SystemTime) -> Result<Self, PersonaError> {
         let schema = h.directory().schema();
         let keys = |list: &[String]| -> HashSet<String> {
             list.iter().map(|a| schema.canonical(a)).collect()
         };
         let mut state_rules = Vec::new();
         for r in &p.bind.state_rules {
+            // `{now_filetime}` is the time the connection started, as a Windows FILETIME.
+            let filter = r
+                .filter
+                .replace("{now_filetime}", &crate::values::filetime(now).to_string());
             state_rules.push((
-                parse_filter("bind.state_rules", &r.filter)?,
+                parse_filter("bind.state_rules", &filter)?,
                 r.outcome,
                 r.requires_valid_password,
             ));
@@ -170,6 +201,11 @@ impl Compiled {
                 keys(&p.access.privileged.self_only_attributes),
             ],
             never: keys(&p.access.never_returned),
+            bare: p
+                .access
+                .bare_entry_attribute
+                .as_deref()
+                .map(|a| schema.canonical(a)),
         })
     }
 }
@@ -288,6 +324,10 @@ pub(crate) struct Conn {
     gone: Option<Gone>,
     /// The search being served was given up before it started: nothing is sent for it.
     pub(crate) muted: bool,
+    /// The next message closes the connection ([`Reaction::Stall`]).
+    pub(crate) stalled: bool,
+    /// Messages of a response not written yet.
+    gathered: Vec<u8>,
     /// The request being served had arrived before the one ahead of it was done with.
     waited: bool,
     /// A page size of 0 has been answered with the persona's cookie.
@@ -300,6 +340,8 @@ pub(crate) struct Conn {
     /// The context of the bind being answered: it takes over after the response.
     pub(crate) next_layer: Option<Box<dyn SecurityContext>>,
     pub tls: bool,
+    /// TLS from the first byte (not turned on by StartTLS).
+    pub(crate) implicit_tls: bool,
     pub pages: Vec<PageState>,
     pub cookie_counter: u64,
     /// Normalised DN of the bound identity (its entry, or the bind name).
@@ -311,6 +353,9 @@ pub(crate) struct Conn {
     /// A message that does not decode, or bytes that frame none, were received: what
     /// follows cannot be cut into requests with certainty.
     pub(crate) framing_lost: bool,
+    /// The start of a request that a wrong declared length cut apart, gathered from what is
+    /// consumed behind the cut.
+    cut: Option<Vec<u8>>,
     /// Counter of persona BER templates on this connection.
     pub template_counter: u64,
     pub summary: LdapSummary,
@@ -463,6 +508,44 @@ impl Conn {
             || (self.self_only_keys().contains(key) && self.bound_ndn.as_deref() != Some(ndn))
     }
 
+    /// Whether nothing of `entry` is shown to the current identity: it may list it, and
+    /// read none of its attributes (`access.bare_entry_attribute`).
+    pub fn is_bare(&self, entry: &Entry) -> bool {
+        self.bare_key().is_some_and(|k| entry.get(k).is_some())
+    }
+
+    fn bare_key(&self) -> Option<&str> {
+        if self.identity.class() == IdentityClass::Privileged {
+            return None;
+        }
+        self.cp.bare.as_deref()
+    }
+
+    /// The hiding rule that depends on the entry, as an owned closure (for evaluators):
+    /// self-only attributes on others' entries.
+    pub fn entry_rule(&self) -> EntryRule {
+        let self_only = self.self_only_keys();
+        let bound = self.bound_ndn.clone();
+        Box::new(move |k: &str, e: &Entry| {
+            self_only.contains(k) && bound.as_deref() != Some(&*e.ndn)
+        })
+    }
+
+    /// What a filter does not find on an entry the identity can only list: every attribute
+    /// but the DN and the mark of a deleted entry, as though the entry had none.
+    pub fn absent_rule(&self) -> EntryRule {
+        let bare = self.bare_key().map(str::to_owned);
+        let schema = self.h.directory().schema();
+        let mut seen = vec![schema.canonical("distinguishedName")];
+        seen.extend(self.p.controls.iter().filter_map(|c| match &c.kind {
+            ControlKind::ShowDeleted { attribute } => Some(schema.canonical(attribute)),
+            _ => None,
+        }));
+        Box::new(move |k: &str, e: &Entry| {
+            bare.as_deref().is_some_and(|b| e.get(b).is_some()) && !seen.iter().any(|s| s == k)
+        })
+    }
+
     /// Self-only attribute keys of the current class.
     pub fn self_only_keys(&self) -> HashSet<String> {
         self.cp
@@ -493,6 +576,11 @@ impl Conn {
                 ..LdapResult::default()
             };
         };
+        self.result_as(spec, t)
+    }
+
+    /// A result as `spec` words it.
+    pub(super) fn result_as(&self, spec: &ResultSpec, t: &Tpl) -> LdapResult {
         let principal = self.identity.principal().unwrap_or_default().to_owned();
         let diagnostic = t
             .fault
@@ -507,6 +595,7 @@ impl Conn {
         let vars = |n: &str| -> Option<String> {
             Some(match n {
                 "dn" => t.dn.clone(),
+                "parent" => parent_of(&t.dn),
                 "user" => t.user.clone(),
                 "oid" => t.oid.clone(),
                 "attribute" => t.attribute.clone(),
@@ -617,6 +706,26 @@ impl Conn {
         if self.muted {
             return Ok(());
         }
+        let op = match op {
+            // `encoding.control_refusal_as_extended`: whatever the operation was.
+            ProtocolOp::SearchResultDone(result)
+            | ProtocolOp::ModifyResponse(result)
+            | ProtocolOp::AddResponse(result)
+            | ProtocolOp::DelResponse(result)
+            | ProtocolOp::ModifyDnResponse(result)
+            | ProtocolOp::CompareResponse(result)
+                if self.p.encoding.control_refusal_as_extended
+                    && result.code == UNAVAILABLE_CRITICAL_EXTENSION
+                    && result.message.0.is_empty() =>
+            {
+                ProtocolOp::ExtendedResponse {
+                    result,
+                    name: None,
+                    value: None,
+                }
+            }
+            op => op,
+        };
         let m = LdapMessage {
             message_id: id,
             op,
@@ -631,29 +740,42 @@ impl Conn {
                 | ProtocolOp::IntermediateResponse { .. }
         );
         let bytes = encode_message(&m, &self.p.encoding.lengths);
-        let room = self.p.sasl.response_buffer_bytes;
-        match self.layer.as_mut() {
-            Some(l) if room > 0 && l.active() => {
-                l.gathered.extend_from_slice(&bytes);
-                if more && l.gathered.len() < room {
-                    return Ok(());
-                }
-                self.send_gathered().await
-            }
-            _ => self.send(&bytes).await,
+        let layered = self.layer.as_ref().is_some_and(layer::Layer::active);
+        let room = if layered {
+            self.p.sasl.response_buffer_bytes
+        } else {
+            self.p.encoding.write_gather_bytes
+        };
+        if room == 0 {
+            return self.send(&bytes).await;
         }
+        self.gathered.extend_from_slice(&bytes);
+        // What is full leaves at once, wherever that cuts a message.
+        while let Some(full) = self.full_buffer(room) {
+            self.send(&full).await?;
+        }
+        if more {
+            return Ok(());
+        }
+        self.send_gathered().await
     }
 
-    /// Writes what was gathered for the next buffer of the security layer.
+    /// The first `room` octets gathered, once there are that many.
+    fn full_buffer(&mut self, room: usize) -> Option<Vec<u8>> {
+        if self.gathered.len() < room {
+            return None;
+        }
+        let rest = self.gathered.split_off(room);
+        Some(std::mem::replace(&mut self.gathered, rest))
+    }
+
+    /// Writes what was gathered for the next write (or buffer of the security layer).
     async fn send_gathered(&mut self) -> Result<(), EndReason> {
-        match self.layer.as_mut().map(|l| std::mem::take(&mut l.gathered)) {
-            Some(bytes) if !bytes.is_empty() => self.send(&bytes).await,
-            _ => Ok(()),
+        if self.gathered.is_empty() {
+            return Ok(());
         }
-    }
-
-    pub async fn send_notice(&mut self, o: Outcome) -> Result<(), EndReason> {
-        self.send_notice_with(o, &Tpl::default()).await
+        let bytes = std::mem::take(&mut self.gathered);
+        self.send(&bytes).await
     }
 
     pub(crate) async fn send_notice_with(
@@ -686,14 +808,18 @@ impl Conn {
     ) -> Result<(), EndReason> {
         match r {
             Reaction::Ignore => Ok(()),
+            Reaction::Stall => {
+                self.stalled = true;
+                Ok(())
+            }
             Reaction::Close => Err(end),
             Reaction::Notice { outcome } => {
-                self.send_notice(outcome).await?;
+                self.send_notice_with(outcome, t).await?;
                 Err(end)
             }
             Reaction::NoticeTwice { outcome } => {
-                self.send_notice(outcome).await?;
-                self.send_notice(outcome).await?;
+                self.send_notice_with(outcome, t).await?;
+                self.send_notice_with(outcome, t).await?;
                 Err(end)
             }
             Reaction::Respond {
@@ -707,7 +833,7 @@ impl Conn {
                             self.send_msg(id, op, None).await?;
                         }
                     }
-                    None => self.send_notice(outcome).await?,
+                    None => self.send_notice_with(outcome, t).await?,
                 }
                 if then_close { Err(end) } else { Ok(()) }
             }
@@ -788,7 +914,7 @@ impl Conn {
         op: &ProtocolOp,
         controls: &[Control],
         surplus: &[Surplus],
-    ) -> Option<Reaction> {
+    ) -> Option<(Reaction, Option<Situation>)> {
         let kind = |c: &Control| {
             let oid = lossy(&c.oid);
             self.p
@@ -821,7 +947,7 @@ impl Conn {
                     Some(_) => false,
                 });
             if !answered {
-                return Some(r);
+                return Some((r, None));
             }
         }
         let r = self.p.malformed.assertion_value?;
@@ -832,16 +958,28 @@ impl Conn {
         controls
             .iter()
             .filter(|c| kind(c) == Some(&ControlKind::Assertion))
-            .any(|c| {
-                matches!(
-                    search::parse_assertion(c.value.as_ref().map(|v| v.0.as_slice()), &ctx),
-                    Err(search::AssertionFault::Undecodable)
-                )
+            .find_map(|c| {
+                match search::parse_assertion(c.value.as_ref().map(|v| v.0.as_slice()), &ctx) {
+                    Err(search::AssertionFault::Undecodable) => Some((r, None)),
+                    Err(search::AssertionFault::Read(f)) => Some((r, Situation::of_fault(f))),
+                    _ => None,
+                }
             })
-            .then_some(r)
     }
 
     /// The first security rule matching this bind, if any.
+    pub fn security_covers_empty_passwords(&self) -> bool {
+        self.p.security.iter().any(|r| {
+            r.without_password
+                && matches!(r.method, MethodMatch::Simple | MethodMatch::Any)
+                && match r.transport {
+                    TransportMatch::Any => true,
+                    TransportMatch::Clear => !self.tls,
+                    TransportMatch::Tls => self.tls,
+                }
+        })
+    }
+
     pub fn security_rule(&self, method: MethodMatch) -> Option<Outcome> {
         self.p
             .security
@@ -882,14 +1020,16 @@ impl Conn {
         // Every whole request is told apart, whatever their number: a password must not
         // depend on what stands before it.
         let mut at = 0;
-        while let Some((incoming, used)) = frame_at(
+        while let Some((mut incoming, used)) = frame_at(
             rest.get(at..).unwrap_or_default(),
             limits,
             self.p.tolerance,
             cap,
         ) {
+            let end = at.saturating_add(used);
+            self.consumed(&mut incoming, rest.get(at..end).unwrap_or_default());
             held.push(incoming);
-            at = at.saturating_add(used);
+            at = end;
         }
         rest.drain(..at.min(rest.len()));
         if !rest.is_empty() {
@@ -926,6 +1066,12 @@ impl Conn {
             .map(|l| std::mem::take(&mut l.plain))
             .unwrap_or_default();
         raw.append(&mut self.inbuf);
+        let taken = self.follow_cut(&raw);
+        raw.drain(..taken.min(raw.len()));
+        // A request cut apart that never came whole is recorded as far as it did.
+        if let Some(partial) = self.cut.take() {
+            self.record_unserved(Incoming::Wrapped { raw: partial });
+        }
         if !raw.is_empty() {
             self.request_anomaly(
                 AnomalyKind::Unframeable,
@@ -954,7 +1100,8 @@ impl Conn {
         let mut at = 0;
         loop {
             let rest = input.get(at..).unwrap_or_default();
-            if let Some((incoming, used)) = frame_at(rest, limits, self.p.tolerance, cap) {
+            if let Some((mut incoming, used)) = frame_at(rest, limits, self.p.tolerance, cap) {
+                self.consumed(&mut incoming, rest.get(..used).unwrap_or_default());
                 self.record_unserved(incoming);
                 at = at.saturating_add(used);
                 continue;
@@ -966,9 +1113,11 @@ impl Conn {
             let Some(garbage) = rest.get(..end).filter(|_| end < rest.len()) else {
                 break;
             };
-            self.record_unserved(Incoming::Wrapped {
+            let mut incoming = Incoming::Wrapped {
                 raw: garbage.to_vec(),
-            });
+            };
+            self.consumed(&mut incoming, garbage);
+            self.record_unserved(incoming);
             at = at.saturating_add(end);
         }
         self.inbuf = input.get(at..).unwrap_or_default().to_vec();
@@ -999,14 +1148,104 @@ impl Conn {
         }
     }
 
+    /// Takes account of `bytes`, consumed from the stream as `incoming`: what of them
+    /// belongs to a request cut apart before is left out of what `incoming` records, and a
+    /// request that `incoming` itself cuts apart is noted.
+    fn consumed(&mut self, incoming: &mut Incoming, bytes: &[u8]) {
+        let taken = self.follow_cut(bytes);
+        let raw = match incoming {
+            // A length that takes in whole requests too many: they are recorded as
+            // themselves.
+            Incoming::Msg { decoded, raw } => {
+                let after = &decoded.message.trailing;
+                if after.iter().any(|t| record::is_request(t.as_bytes())) {
+                    let length: usize = after.iter().map(|t| t.as_bytes().len()).sum();
+                    raw.truncate(raw.len().saturating_sub(length));
+                    for element in after {
+                        if record::is_request(element.as_bytes()) {
+                            self.record_cut(element.as_bytes().to_vec());
+                        }
+                    }
+                }
+                return;
+            }
+            Incoming::Bad { raw, .. } => raw,
+            Incoming::Unframeable { raw, .. } | Incoming::Wrapped { raw } => {
+                raw.drain(..taken.min(raw.len()));
+                return;
+            }
+        };
+        if taken > 0 {
+            raw.drain(..taken.min(raw.len()));
+            return;
+        }
+        let max = self.decode_limits().max_message_bytes;
+        if self.cut.is_none()
+            && let Some(found) = record::cut_apart(raw, max)
+        {
+            raw.truncate(found.keep);
+            self.cut = Some(found.bytes);
+        }
+    }
+
+    /// Adds `consumed` to the request cut apart, if there is one, and records it once it is
+    /// whole. Returns how much of `consumed` it took.
+    fn follow_cut(&mut self, consumed: &[u8]) -> usize {
+        let Some(mut bytes) = self.cut.take() else {
+            return 0;
+        };
+        let held = bytes.len();
+        let max = self.decode_limits().max_message_bytes;
+        let room = max.saturating_sub(held);
+        bytes.extend_from_slice(consumed.get(..consumed.len().min(room)).unwrap_or_default());
+        match record::whole_length(&bytes) {
+            Some(Some(length)) if length <= bytes.len() => {
+                bytes.truncate(length);
+                self.record_cut(bytes);
+                length.saturating_sub(held)
+            }
+            Some(length) if length.is_none_or(|n| n <= max) => {
+                let taken = bytes.len().saturating_sub(held);
+                self.cut = Some(bytes);
+                taken
+            }
+            // No request after all: what was held back is recorded as bytes not served,
+            // and what was consumed now stays with what consumed it.
+            _ => {
+                bytes.truncate(held);
+                self.record_unserved(Incoming::Wrapped { raw: bytes });
+                0
+            }
+        }
+    }
+
+    /// Records a request put together from the two sides of a cut: received and not served.
+    fn record_cut(&mut self, bytes: Vec<u8>) {
+        let incoming = match msg::decode_message(&bytes, self.decode_limits(), self.p.tolerance) {
+            Ok(d) => Incoming::Msg {
+                decoded: Box::new(d),
+                raw: bytes,
+            },
+            Err(_) => Incoming::Wrapped { raw: bytes },
+        };
+        self.record_unserved(incoming);
+    }
+
     fn try_frame(&mut self) -> Option<Incoming> {
+        let (mut incoming, bytes) = self.next_frame()?;
+        self.consumed(&mut incoming, &bytes);
+        Some(incoming)
+    }
+
+    /// The next message of the input, and the bytes consumed for it.
+    fn next_frame(&mut self) -> Option<(Incoming, Vec<u8>)> {
         let cap = self.p.limits.max_event_bytes;
         let limits = self.decode_limits();
         let tolerance = self.p.tolerance;
         if let Some(layer) = self.layer.as_mut() {
             loop {
-                if let Some(incoming) = frame(&mut layer.plain, limits, tolerance, cap) {
-                    return Some(incoming);
+                if let Some(framed) = frame(&mut layer.plain, limits, tolerance, cap) {
+                    return Some(framed);
                 }
                 if !layer.reads(&self.inbuf) {
                     break;
@@ -1014,7 +1253,7 @@ impl Conn {
                 match layer.open(&mut self.inbuf, limits.max_message_bytes, cap) {
                     Opened::Buffer => {}
                     Opened::More => return None,
-                    Opened::Bad(raw) => return Some(Incoming::Wrapped { raw }),
+                    Opened::Bad(raw) => return Some((Incoming::Wrapped { raw }, Vec::new())),
                 }
             }
         } else if self.layer_possible && self.inbuf.first().is_some_and(|b| *b != 0x30) {
@@ -1024,8 +1263,8 @@ impl Conn {
                 .get(..self.inbuf.len().min(cap))
                 .unwrap_or_default()
                 .to_vec();
-            self.inbuf.clear();
-            return Some(Incoming::Wrapped { raw });
+            let consumed = std::mem::take(&mut self.inbuf);
+            return Some((Incoming::Wrapped { raw }, consumed));
         }
         frame(&mut self.inbuf, limits, tolerance, cap)
     }
@@ -1064,8 +1303,8 @@ impl Conn {
         let idle = Duration::from_secs(self.p.connection.idle_timeout_secs);
         let wait = idle.min(remaining);
         let h = Arc::clone(&self.h);
-        let watched = match (h.overlay(), self.identity.principal()) {
-            (Some(o), Some(p)) if !self.persist.is_empty() => Some((o, p.to_owned())),
+        let watched = match (h.overlay(), self.overlay_key()) {
+            (Some(o), Some(key)) if !self.persist.is_empty() => Some((o, key)),
             _ => None,
         };
         let wake = {
@@ -1075,12 +1314,12 @@ impl Conn {
             self.inbuf.reserve(16 * 1024);
             let read = tokio::time::timeout(wait, io.read_buf(&mut self.inbuf));
             match &watched {
-                Some((overlay, principal)) => {
+                Some((overlay, key)) => {
                     let changed = overlay.changed();
                     tokio::pin!(changed);
                     changed.as_mut().enable();
                     let seen = self.persist.iter().map(|p| p.seen).min().unwrap_or(0);
-                    if overlay.seq(principal) > seen {
+                    if overlay.seq(key) > seen {
                         Wake::Changed
                     } else {
                         tokio::select! {
@@ -1321,8 +1560,13 @@ impl Conn {
                 self.summary.messages = self.summary.messages.saturating_add(1);
                 let id = decoded.message.message_id;
                 let tag = op_tag(&decoded.message.op);
-                if self.summary.messages > self.p.connection.max_operations {
-                    let r = self.p.connection.over_operations;
+                let over = self.summary.messages > self.p.connection.max_operations;
+                if over || self.stalled {
+                    let r = if over {
+                        self.p.connection.over_operations
+                    } else {
+                        Reaction::Close
+                    };
                     let controls = decoded.message.controls.unwrap_or_default();
                     self.record_refused(
                         id,
@@ -1332,9 +1576,12 @@ impl Conn {
                         &raw,
                         record::outcome_of(r),
                     );
-                    return self
-                        .react(r, Some(id), tag, &Tpl::default(), EndReason::MaxOperations)
-                        .await;
+                    let end = if over {
+                        EndReason::MaxOperations
+                    } else {
+                        EndReason::Malformed
+                    };
+                    return self.react(r, Some(id), tag, &Tpl::default(), end).await;
                 }
                 if !decoded.deviations.is_empty() {
                     self.request_anomaly(
@@ -1379,7 +1626,13 @@ impl Conn {
                         BerError::Limit { .. } | BerError::TooManyElements | BerError::TooDeep,
                         Some(_),
                     ) => (AnomalyKind::LimitExceeded, self.p.malformed.limit_exceeded),
-                    (_, None) => (AnomalyKind::BadEnvelope, self.p.malformed.undecodable),
+                    (_, None) => (
+                        AnomalyKind::BadEnvelope,
+                        self.p
+                            .malformed
+                            .bad_envelope
+                            .unwrap_or(self.p.malformed.undecodable),
+                    ),
                     (_, Some(_)) => (
                         AnomalyKind::BadOperation,
                         by_part.unwrap_or(self.p.malformed.bad_operation),
@@ -1439,16 +1692,30 @@ impl Conn {
         let Decoded {
             message,
             filter_raw,
-            ..
+            fault,
+            deviations,
         } = d;
         let id = message.message_id;
         let tag = op_tag(&message.op);
+        // A request read positionally that stops the reading: its fields are judged first.
+        if let Some(fault) = fault
+            && let ProtocolOp::SearchRequest(search) = &message.op
+            && self.search_field_fault(search).is_none()
+        {
+            return self
+                .unreadable_search(id, tag, fault, deviations, &raw)
+                .await;
+        }
         let controls = message.controls.unwrap_or_default();
-        if let Some(r) = self.control_fault(&message.op, &controls, &message.surplus) {
+        if let Some((r, situation)) = self.control_fault(&message.op, &controls, &message.surplus) {
             let outcome = record::outcome_of(r);
             self.record_refused(id, message.op, &controls, filter_raw, &raw, outcome);
+            let tpl = Tpl {
+                situation,
+                ..Tpl::default()
+            };
             return self
-                .react(r, Some(id), tag, &Tpl::default(), EndReason::Malformed)
+                .react(r, Some(id), tag, &tpl, EndReason::Malformed)
                 .await;
         }
         let served = self
@@ -1456,6 +1723,44 @@ impl Conn {
             .await;
         self.end_operation();
         served
+    }
+
+    /// Answers a search whose filter or attribute selection does not read.
+    async fn unreadable_search(
+        &mut self,
+        id: i64,
+        tag: Option<Tag>,
+        fault: ParseFault,
+        deviations: Vec<Deviation>,
+        raw: &[u8],
+    ) -> Result<(), EndReason> {
+        let part = match fault {
+            ParseFault::Attributes => DecodePart::SearchAttributes,
+            _ => DecodePart::SearchFilter,
+        };
+        let reaction = self
+            .p
+            .malformed
+            .bad_parts
+            .iter()
+            .find(|r| r.part == part)
+            .map_or(self.p.malformed.bad_operation, |r| r.reaction);
+        self.request_anomaly(
+            AnomalyKind::BadOperation,
+            Some(id),
+            &format!("search request does not read: {fault:?}"),
+            deviations,
+            raw,
+            true,
+        );
+        // Its length may have been wrong: what follows is not certain either.
+        self.framing_lost = true;
+        let tpl = Tpl {
+            situation: Situation::of_fault(fault),
+            ..Tpl::default()
+        };
+        self.react(reaction, Some(id), tag, &tpl, EndReason::Malformed)
+            .await
     }
 
     async fn serve(
@@ -1565,10 +1870,10 @@ fn frame(
     limits: ber::DecodeLimits,
     tolerance: ber::Tolerance,
     cap: usize,
-) -> Option<Incoming> {
+) -> Option<(Incoming, Vec<u8>)> {
     let (incoming, used) = frame_at(buf, limits, tolerance, cap)?;
-    buf.drain(..used.min(buf.len()));
-    Some(incoming)
+    let consumed = buf.drain(..used.min(buf.len())).collect();
+    Some((incoming, consumed))
 }
 
 /// The next message at the start of `buf`, once it is whole, and its length. Bytes that

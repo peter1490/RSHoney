@@ -22,6 +22,11 @@ pub(crate) struct Operation {
     pub values_filter: Option<ValuesFilter>,
     pub permissive: bool,
     pub relax: bool,
+    /// No continuation references are sent.
+    pub no_references: bool,
+    /// Entries of the partitions below the base are searched too, answered in this order
+    /// of partitions.
+    pub phantom: Option<Vec<String>>,
 }
 
 /// The matched values control of a search.
@@ -220,10 +225,19 @@ impl Conn {
             ControlKind::SearchOptions {
                 known_flags,
                 unknown_flags,
+                domain_scope_flag,
+                phantom_root_flag,
+                phantom_order,
             } => {
                 let Some(flags) = parse_flags(value, &ctx) else {
                     return unreadable(tpl);
                 };
+                if flags & (domain_scope_flag | phantom_root_flag) != 0 {
+                    self.operation.no_references = true;
+                }
+                if flags & phantom_root_flag != 0 {
+                    self.operation.phantom = Some(phantom_order.clone());
+                }
                 if flags & !known_flags != 0 && c.critical() {
                     tpl.fault = Some(Box::new(unknown_flags.clone()));
                     return Some(Outcome::UnwillingToPerform);

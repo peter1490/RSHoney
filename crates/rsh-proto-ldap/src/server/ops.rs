@@ -12,7 +12,7 @@ use super::record::{Holds, PASSWD_MODIFY_OID};
 use super::search::{AssertionFault, parse_assertion};
 use super::{Conn, Identity, Tpl, lossy};
 use crate::ber::{DecodeCtx, Reader, Tag};
-use crate::dn::{self, Ava, Dn};
+use crate::dn::{self, Ava};
 use crate::eval::{AttributeOptions, EntryView, Evaluator, UnknownEval};
 use crate::events::{AnomalyKind, EndReason, IdentityClass, LdapEvent, WriteEvent};
 use crate::msg::{
@@ -24,9 +24,9 @@ use crate::overlay::{
     ChangeKind, ChangeNote, OverlayEntry, OverlayLimits, PrincipalView, has_children,
 };
 use crate::persona::{
-    ControlKind, ControlOp, ExtendedKind, ExtendedSpec, GeneratedPassword, IntermediateSpec,
-    OperationalSource, Outcome, PipelinedAction, Situation, TemplateInput, WriteMode, Writer,
-    expand_template,
+    ControlKind, ControlOp, Diagnostic, ExtendedKind, ExtendedSpec, GeneratedPassword,
+    IntermediateSpec, OperationalSource, Outcome, PipelinedAction, Situation, TemplateInput,
+    Visibility, WriteMode, WriteRule, Writer, expand_template,
 };
 use crate::schema::{DescriptionKind, OBJECT_CLASS_KEY, PasswordEncoding, Schema, Syntax};
 use crate::secrets;
@@ -158,6 +158,8 @@ struct Refusal {
     /// The second object class of a message about two.
     other: String,
     change: &'static str,
+    /// What the rule that refused says in place of the outcome.
+    rule: Option<Box<Diagnostic>>,
 }
 
 impl From<Outcome> for Refusal {
@@ -170,6 +172,7 @@ impl From<Outcome> for Refusal {
             class: String::new(),
             other: String::new(),
             change: "",
+            rule: None,
         }
     }
 }
@@ -195,6 +198,9 @@ impl Refusal {
     /// Puts what the message needs into `tpl`.
     fn apply(self, tpl: &mut Tpl) -> Outcome {
         tpl.situation = self.situation;
+        if self.rule.is_some() {
+            tpl.fault = self.rule;
+        }
         if let Some(a) = self.attribute {
             tpl.attribute = a;
         }
@@ -393,8 +399,18 @@ fn apply_changes(
 fn canonical_attribute(schema: &Schema, pa: &PartialAttribute) -> PartialAttribute {
     let name = lossy(&pa.name);
     let key = schema.canonical(&name);
+    // Options are kept lower-cased, once each and in order.
     let new_name = match (schema.attr(&name), name.split_once(';')) {
-        (Some(d), Some((_, options))) => format!("{};{options}", d.name),
+        (Some(d), Some((_, options))) => {
+            let mut options: Vec<String> = options
+                .split(';')
+                .filter(|o| !o.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect();
+            options.sort_unstable();
+            options.dedup();
+            options.iter().fold(d.name.clone(), |n, o| n + ";" + o)
+        }
         (Some(d), None) => d.name.clone(),
         (None, _) => name.clone(),
     };
@@ -422,8 +438,9 @@ fn canonical_attribute(schema: &Schema, pa: &PartialAttribute) -> PartialAttribu
     }
 }
 
-fn canonical_dn(schema: &Schema, dn: &[u8]) -> Option<String> {
-    dn::pretty_with(dn, &|t| schema_name(schema, t)).ok()
+pub(super) fn canonical_dn(schema: &Schema, dn: &[u8]) -> Option<String> {
+    let parsed = schema.parse_dn(dn).ok()?;
+    Some(dn::write_back(&parsed, &|t| schema_name(schema, t)))
 }
 
 /// A write request in the directory's forms.
@@ -545,9 +562,9 @@ fn parse_passwd_modify(v: &[u8], ctx: &DecodeCtx) -> Option<PasswdModify> {
 
 impl Conn {
     fn current_view(&self) -> Option<PrincipalView> {
-        let principal = self.identity.principal()?;
+        let key = self.overlay_key()?;
         let h = Arc::clone(&self.h);
-        Some(h.overlay()?.view(principal))
+        Some(h.overlay()?.view(&key))
     }
 
     /// Whether the authentication policy accepts the old password of a password change
@@ -656,13 +673,14 @@ impl Conn {
             Ok(f) => f,
             Err(AssertionFault::Undecodable) => return Some((Outcome::ProtocolError, None)),
             Err(AssertionFault::Missing(s)) => return Some((Outcome::ProtocolError, Some(s))),
+            Err(AssertionFault::Read(f)) => {
+                return Some((Outcome::ProtocolError, Situation::of_fault(f)));
+            }
         };
         let h = Arc::clone(&self.h);
         let hidden = self.hidden_keys();
-        let self_only = self.self_only_keys();
-        let bound = self.bound_ndn.as_deref();
-        let entry_rule =
-            |k: &str, e: &Entry| -> bool { self_only.contains(k) && bound != Some(&*e.ndn) };
+        let entry_rule = self.entry_rule();
+        let absent_rule = self.absent_rule();
         let view = self.overlay_view();
         let ev = Evaluator::new(
             h.directory(),
@@ -671,7 +689,8 @@ impl Conn {
             self.env.now(),
             p.limits.max_filter_steps,
         )
-        .with_entry_hidden(&entry_rule)
+        .with_entry_hidden(&*entry_rule)
+        .with_entry_absent(&*absent_rule)
         .with_overlay(view.as_ref());
         match ev.eval(&f, EntryView { entry, id }) {
             Ok(crate::eval::Tri::True) => None,
@@ -768,6 +787,10 @@ impl Conn {
         let distinct = p.matching.attribute_options == AttributeOptions::Distinct;
         let key = write_key(schema, &attr, distinct);
         // A description that is not one, or with an option the server does not know.
+        if attr.is_empty() && self.enforces(Situation::FilterAttributeEmpty) {
+            tpl.situation = Some(Situation::FilterAttributeEmpty);
+            return Outcome::UndefinedAttribute;
+        }
         if self.enforces(Situation::FilterAttributeInvalid)
             && !attr
                 .bytes()
@@ -782,7 +805,7 @@ impl Conn {
         {
             return Outcome::UndefinedAttribute;
         }
-        if self.hidden_attr_on(&key, &e.ndn) {
+        if self.hidden_attr_on(&key, &e.ndn) || self.is_bare(&e) {
             return Outcome::InsufficientAccess;
         }
         if schema.attr(&attr).is_some_and(|d| !d.equality) {
@@ -945,26 +968,12 @@ impl Conn {
                 .collect(),
             ProtocolOp::DelRequest(d) => {
                 if let (Some(o), Ok(ndn)) = (h.overlay(), schema.normalize_dn(d)) {
-                    o.remove_account(&h.author(&self.conn), &ndn);
+                    o.remove_account(&self.password_key(), &ndn);
                 }
                 return;
             }
-            ProtocolOp::ModifyDnRequest(m) => {
-                if let (Some(o), Ok(from)) = (h.overlay(), schema.normalize_dn(&m.dn)) {
-                    let parent = match &m.new_superior {
-                        Some(s) => lossy(s),
-                        None => dn::split_first(&from).1.to_owned(),
-                    };
-                    let new_dn = match parent.is_empty() {
-                        true => lossy(&m.new_rdn),
-                        false => format!("{},{parent}", lossy(&m.new_rdn)),
-                    };
-                    if let Ok(to) = schema.normalize_dn(new_dn.as_bytes()) {
-                        o.rename_account(&h.author(&self.conn), &from, &to);
-                    }
-                }
-                return;
-            }
+            // A rename moves them as it is made (see `write`).
+            ProtocolOp::ModifyDnRequest(_) => return,
             _ => return,
         };
         // Deleting a password beside the new one replaces it, as a password change does.
@@ -1011,7 +1020,7 @@ impl Conn {
         let principal = (self.bound_ndn.as_deref() == Some(ndn))
             .then(|| self.identity.principal().map(str::to_owned))
             .flatten();
-        overlay.set_password(&h.author(&self.conn), ndn, values, replaced, principal);
+        overlay.set_password(&self.password_key(), ndn, values, replaced, principal);
     }
 
     /// Records a write that meets a reaction instead of being performed.
@@ -1211,22 +1220,41 @@ impl Conn {
     /// Whether `writes.access` lets the bound identity write the attribute with canonical
     /// key `attribute` (`None`: the entry itself: add, delete, rename) of the entry `ndn`.
     pub(super) fn may_write(&self, schema: &Schema, ndn: &str, attribute: Option<&str>) -> bool {
-        let Some(access) = &self.p.writes.access else {
+        if self.p.writes.access.is_none() {
             return true;
-        };
-        let rule = access.rules.iter().find(|r| match attribute {
-            Some(k) => {
-                r.attributes.is_empty() || r.attributes.iter().any(|a| schema.canonical(a) == k)
-            }
-            None => r.attributes.is_empty(),
-        });
-        rule.is_some_and(|r| {
+        }
+        self.write_rule(schema, attribute).is_some_and(|r| {
             r.who.iter().any(|w| match w {
                 Writer::Anyone => true,
                 Writer::Administrators => self.identity.class() == IdentityClass::Privileged,
                 Writer::Own => self.bound_ndn.as_deref() == Some(ndn),
             })
         })
+    }
+
+    /// The first rule of `writes.access` about `attribute`.
+    fn write_rule(&self, schema: &Schema, attribute: Option<&str>) -> Option<&WriteRule> {
+        self.p
+            .writes
+            .access
+            .as_ref()?
+            .rules
+            .iter()
+            .find(|r| match attribute {
+                Some(k) => {
+                    r.attributes.is_empty() || r.attributes.iter().any(|a| schema.canonical(a) == k)
+                }
+                None => r.attributes.is_empty(),
+            })
+    }
+
+    /// The first value of `attribute` of the entry the identity is bound as.
+    fn bound_value(&self, attribute: &str) -> Option<String> {
+        let store = self.h.directory();
+        let id = store.lookup(self.bound_ndn.as_deref()?)?;
+        let key = store.schema().canonical(attribute);
+        let value = store.entry(id)?.get(&key)?.values.first()?;
+        Some(lossy(&value.bytes))
     }
 
     /// The outcome `writes.access` gives a refused write.
@@ -1497,7 +1525,7 @@ impl Conn {
                 }
             }
             ProtocolOp::ModifyDnRequest(m) if self.enforces(Situation::NewRdnInvalid) => {
-                let fine = Dn::parse(&m.new_rdn).is_ok_and(|d| {
+                let fine = schema.parse_dn(&m.new_rdn).is_ok_and(|d| {
                     matches!(d.rdns.as_slice(), [rdn] if rdn.iter().all(|a| schema.is_known(&a.attr)))
                 });
                 if !fine {
@@ -1608,7 +1636,7 @@ impl Conn {
         }
         // The RDN's values must be among the entry's: reported before a missing required
         // attribute (pm-delreqattr-*).
-        if let Ok(parsed) = Dn::parse(e.dn.as_bytes())
+        if let Ok(parsed) = schema.parse_dn(e.dn.as_bytes())
             && let Some(first) = parsed.rdns.first()
         {
             for ava in first {
@@ -1827,6 +1855,14 @@ impl Conn {
         }
         let reads = self.read_requests(id, controls)?;
         let p = Arc::clone(&self.p);
+        if p.writes.require_delete_old_rdn
+            && matches!(op, ProtocolOp::ModifyDnRequest(m) if !m.delete_old_rdn)
+        {
+            return Err(Refusal::new(
+                Outcome::UnwillingToPerform,
+                Situation::OldRdnKept,
+            ));
+        }
         let h = Arc::clone(&self.h);
         let overlay = h.overlay().filter(|_| p.writes.mode == WriteMode::Overlay);
         let checks_first = p.writes.checks_before_refusal;
@@ -1943,6 +1979,7 @@ impl Conn {
         };
         let checks = p.writes.schema_checks;
         let mut effect = Effect::default();
+        let target_ndn = ndn.clone();
         let (batch, note): (Vec<(String, OverlayEntry)>, ChangeNote) = match op {
             ProtocolOp::AddRequest(a) => {
                 if !in_context(&ndn) || store.naming_contexts().contains(&ndn) {
@@ -1975,7 +2012,7 @@ impl Conn {
                     attributes: attributes_from(schema, &a.attributes, distinct),
                     token: None,
                 };
-                if let Ok(parsed) = Dn::parse(&a.dn)
+                if let Ok(parsed) = schema.parse_dn(&a.dn)
                     && let Some(first) = parsed.rdns.first()
                 {
                     add_naming_values(schema, &mut entry, first);
@@ -2003,11 +2040,17 @@ impl Conn {
             ProtocolOp::DelRequest(_) => {
                 let Some((e, eid)) = Self::lookup_view(store, view, &ndn) else {
                     tpl.matched = Self::closest(store, view, &ndn);
-                    return Err(Outcome::NoSuchObject.into());
+                    return Err(Refusal::new(
+                        Outcome::NoSuchObject,
+                        Situation::DeleteTargetMissing,
+                    ));
                 };
                 if self.entry_hidden(&e, eid) {
                     tpl.matched = Self::closest(store, view, &ndn);
-                    return Err(Outcome::NoSuchObject.into());
+                    return Err(Refusal::new(
+                        Outcome::NoSuchObject,
+                        Situation::DeleteTargetMissing,
+                    ));
                 }
                 if let Some((o, situation)) = self.assertion_outcome(controls, &e, eid) {
                     return Err(Refusal {
@@ -2039,11 +2082,17 @@ impl Conn {
             ProtocolOp::ModifyRequest(m) => {
                 let Some((e, eid)) = Self::lookup_view(store, view, &ndn) else {
                     tpl.matched = Self::closest(store, view, &ndn);
-                    return Err(Outcome::NoSuchObject.into());
+                    return Err(Refusal::new(
+                        Outcome::NoSuchObject,
+                        Situation::ModifyTargetMissing,
+                    ));
                 };
                 if self.entry_hidden(&e, eid) {
                     tpl.matched = Self::closest(store, view, &ndn);
-                    return Err(Outcome::NoSuchObject.into());
+                    return Err(Refusal::new(
+                        Outcome::NoSuchObject,
+                        Situation::ModifyTargetMissing,
+                    ));
                 }
                 if let Some((o, situation)) = self.assertion_outcome(controls, &e, eid) {
                     return Err(Refusal {
@@ -2054,13 +2103,22 @@ impl Conn {
                 if let Some(o) = refusal {
                     return Err(o.into());
                 }
-                if (m.changes.is_empty() && !self.may_write(schema, &ndn, None))
-                    || m.changes.iter().any(|c| {
-                        let key = schema.canonical(&lossy(&c.modification.name));
-                        !self.may_write(schema, &ndn, Some(&key))
-                    })
-                {
+                if m.changes.is_empty() && !self.may_write(schema, &ndn, None) {
                     return Err(self.denied(Situation::ModifyDenied));
+                }
+                if let Some(key) = m
+                    .changes
+                    .iter()
+                    .map(|c| schema.canonical(&lossy(&c.modification.name)))
+                    .find(|key| !self.may_write(schema, &ndn, Some(key)))
+                {
+                    return Err(Refusal {
+                        rule: self
+                            .write_rule(schema, Some(&key))
+                            .and_then(|r| r.refusal.clone())
+                            .map(Box::new),
+                        ..self.denied(Situation::ModifyDenied)
+                    });
                 }
                 effect.before = Some(e.clone().into_owned());
                 let before = e.get(OBJECT_CLASS_KEY).cloned();
@@ -2125,10 +2183,23 @@ impl Conn {
                 responses.push(self.read_entry(id, store, view, entry, r, disclosed));
             }
         }
-        if overlay
-            .put_noted(&principal, batch, limits, vec![note])
-            .is_err()
-        {
+        // What a rename leaves behind, below the entry too: the accounts go with it.
+        let moved: Vec<(String, String)> = match op {
+            ProtocolOp::ModifyDnRequest(_) => batch
+                .iter()
+                .filter(|(_, state)| matches!(state, OverlayEntry::Deleted))
+                .filter_map(|(old, _)| {
+                    let below = old.strip_suffix(target_ndn.as_str())?;
+                    Some((old.clone(), format!("{below}{}", note.ndn)))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let key = self.overlay_key().unwrap_or(principal);
+        if p.writes.visibility == Visibility::Actor {
+            overlay.make_room(&key, limits.max_principals);
+        }
+        if overlay.put_noted(&key, batch, limits, vec![note]).is_err() {
             self.anomaly(
                 AnomalyKind::Other,
                 Some(id),
@@ -2137,6 +2208,9 @@ impl Conn {
                 &[],
             );
             return Err(Outcome::OverlayFull.into());
+        }
+        for (from, to) in moved {
+            overlay.rename_account(&self.password_key(), &from, &to);
         }
         if let Some(entry) = &effect.after {
             let written = self.current_view();
@@ -2266,7 +2340,9 @@ impl Conn {
         } else {
             Vec::new()
         };
-        let rdn = Dn::parse(&m.new_rdn).map_err(|_| Outcome::InvalidDnSyntax)?;
+        let rdn = schema
+            .parse_dn(&m.new_rdn)
+            .map_err(|_| Outcome::InvalidDnSyntax)?;
         let [new_rdn] = rdn.rdns.as_slice() else {
             return Err(Outcome::InvalidDnSyntax.into());
         };
@@ -2324,7 +2400,7 @@ impl Conn {
         let mut next = e.into_owned();
         // Old RDN values, when asked to remove them.
         if m.delete_old_rdn
-            && let Ok(old) = Dn::parse(next.dn.as_bytes())
+            && let Ok(old) = schema.parse_dn(next.dn.as_bytes())
             && let Some(first) = old.rdns.first()
         {
             for ava in first {
@@ -2364,9 +2440,11 @@ impl Conn {
         }
         batch.push((new_ndn.clone(), OverlayEntry::Present(next)));
         // Descendants keep their relative names under the new DN.
-        let base_rdns = Dn::parse(old_dn.as_bytes()).map_or(0, |d| d.rdns.len());
+        let base_rdns = schema
+            .parse_dn(old_dn.as_bytes())
+            .map_or(0, |d| d.rdns.len());
         for mut d in subtree {
-            let depth = Dn::parse(d.dn.as_bytes()).map_or(0, |x| x.rdns.len());
+            let depth = schema.parse_dn(d.dn.as_bytes()).map_or(0, |x| x.rdns.len());
             let rel = depth.saturating_sub(base_rdns);
             let mut rest: &str = &d.dn;
             let mut parts: Vec<&str> = Vec::new();
@@ -2519,20 +2597,29 @@ impl Conn {
                 ExtendedKind::WhoAmI {
                     template,
                     anonymous_value,
+                    anonymous_no_value,
+                    value_of,
                 } => {
                     let text = match &self.identity {
-                        Identity::Anonymous => anonymous_value.clone(),
+                        Identity::Anonymous => {
+                            (!*anonymous_no_value).then(|| anonymous_value.clone())
+                        }
                         Identity::Bound { principal, dn, .. } => {
                             let dn = dn.clone().unwrap_or_default();
                             let principal = principal.clone();
-                            expand_template(template, &|n| match n {
+                            let value = value_of
+                                .as_deref()
+                                .and_then(|a| self.bound_value(a))
+                                .unwrap_or_else(|| principal.clone());
+                            Some(expand_template(template, &|n| match n {
                                 "dn" => Some(dn.clone()),
                                 "principal" => Some(principal.clone()),
+                                "value" => Some(value.clone()),
                                 _ => None,
-                            })
+                            }))
                         }
                     };
-                    resp_value = Some(Octets::from(text));
+                    resp_value = text.map(Octets::from);
                     Outcome::ExtendedSuccess
                 }
                 ExtendedKind::PasswordModify {

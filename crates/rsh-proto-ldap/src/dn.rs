@@ -39,6 +39,12 @@ fn is_type_char(b: u8) -> bool {
 impl Dn {
     /// Parses a DN string. The empty string is the root (zero RDNs).
     pub fn parse(s: &[u8]) -> Result<Dn, DnError> {
+        Self::parse_with(s, false)
+    }
+
+    /// As [`Dn::parse`]; with `options`, a named attribute type (not a numeric OID) may carry
+    /// attribute options (`cn;lang-fr=x`), which are dropped.
+    pub fn parse_with(s: &[u8], options: bool) -> Result<Dn, DnError> {
         if s.len() > MAX_DN_BYTES {
             return Err(DnError("too long".into()));
         }
@@ -66,6 +72,17 @@ impl Dn {
                 }
                 let attr =
                     String::from_utf8_lossy(s.get(start..pos).unwrap_or_default()).into_owned();
+                if options
+                    && s.get(start).is_some_and(u8::is_ascii_alphabetic)
+                    && s.get(pos) == Some(&b';')
+                {
+                    while s
+                        .get(pos)
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b';'))
+                    {
+                        pos += 1;
+                    }
+                }
                 skip_ws(&mut pos);
                 if s.get(pos) != Some(&b'=') {
                     return Err(DnError(format!("expected '=' at {pos}")));
@@ -264,7 +281,11 @@ fn escape_norm_value(out: &mut String, v: &[u8]) {
 /// around separators, the AVAs of one RDN ordered by type, special characters as `\XX`.
 /// Values keep their case.
 pub fn pretty_with(s: &[u8], name: &dyn Fn(&str) -> String) -> Result<String, DnError> {
-    let dn = Dn::parse(s)?;
+    Ok(write_back(&Dn::parse(s)?, name))
+}
+
+/// [`pretty_with`] of a parsed DN.
+pub(crate) fn write_back(dn: &Dn, name: &dyn Fn(&str) -> String) -> String {
     let mut out = String::new();
     for (i, rdn) in dn.rdns.iter().enumerate() {
         if i > 0 {
@@ -288,7 +309,7 @@ pub fn pretty_with(s: &[u8], name: &dyn Fn(&str) -> String) -> Result<String, Dn
             out.push_str(v);
         }
     }
-    Ok(out)
+    out
 }
 
 fn escape_hex_value(out: &mut String, v: &[u8]) {

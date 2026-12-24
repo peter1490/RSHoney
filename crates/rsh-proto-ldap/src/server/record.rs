@@ -149,6 +149,156 @@ pub(crate) fn garbage_end(raw: &[u8]) -> usize {
         .unwrap_or(raw.len())
 }
 
+/// Header and content lengths of the element at the start of `raw`, where its header is
+/// there and definite.
+fn element(raw: &[u8]) -> Option<(usize, usize)> {
+    let mut at = 1usize;
+    if raw.first()? & 0x1f == 0x1f {
+        while raw.get(at)? & 0x80 != 0 {
+            at = at.checked_add(1).filter(|n| *n <= 5)?;
+        }
+        at = at.checked_add(1)?;
+    }
+    let first = *raw.get(at)?;
+    at = at.checked_add(1)?;
+    if first < 0x80 {
+        return Some((at, usize::from(first)));
+    }
+    let count = usize::from(first & 0x7f);
+    if count == 0 || count > 4 {
+        return None;
+    }
+    let mut length = 0usize;
+    for _ in 0..count {
+        length = length
+            .checked_mul(256)?
+            .checked_add(usize::from(*raw.get(at)?))?;
+        at = at.checked_add(1)?;
+    }
+    Some((at, length))
+}
+
+/// Whether what there is of `tail` can be the start of a request's envelope.
+fn may_start_request(tail: &[u8]) -> bool {
+    let mut bytes = tail.iter().copied();
+    if bytes.next() != Some(0x30) {
+        return false;
+    }
+    let Some(first) = bytes.next() else {
+        return true;
+    };
+    if first == 0x80 || first > 0x84 {
+        return false;
+    }
+    for _ in 0..first.saturating_sub(0x80) {
+        if bytes.next().is_none() {
+            return true;
+        }
+    }
+    if bytes.next().is_some_and(|b| b != 0x02) {
+        return false;
+    }
+    !bytes.next().is_some_and(|b| !(1..=4).contains(&b))
+}
+
+/// The start of a request that a wrong declared length cuts apart from the rest of it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CutApart {
+    /// Its bytes so far, as the request is to be read.
+    pub bytes: Vec<u8>,
+    /// How much of the frame stays a thing of its own.
+    pub keep: usize,
+}
+
+/// Whether `bytes` start like a request.
+pub(crate) fn is_request(bytes: &[u8]) -> bool {
+    envelope(bytes, 0).is_some()
+}
+
+/// The request that `frame`, which did not decode, leaves in two pieces at its declared
+/// length: its own, where its operation says it goes on behind the end, or one that starts
+/// inside it and goes on behind it.
+pub(crate) fn cut_apart(frame: &[u8], max: usize) -> Option<CutApart> {
+    if let Some(cut) = longer_than_said(frame, max) {
+        return Some(cut);
+    }
+    let mut at = 1;
+    while at < frame.len() {
+        let tail = frame.get(at..)?;
+        if envelope(frame, at).is_some() {
+            let (header, content) = element(tail)?;
+            let length = header.checked_add(content)?;
+            if length <= tail.len() {
+                at = at.saturating_add(length);
+                continue;
+            }
+            return (length <= max).then(|| CutApart {
+                bytes: tail.to_vec(),
+                keep: at,
+            });
+        }
+        // Too little of it is here to say what it is: the frame keeps what it has.
+        if tail.len() <= 12 && may_start_request(tail) && operation_number(tail).is_none() {
+            return Some(CutApart {
+                bytes: tail.to_vec(),
+                keep: frame.len(),
+            });
+        }
+        at = at.saturating_add(1);
+    }
+    None
+}
+
+/// A message whose operation is longer than the message says it is, with its envelope
+/// put right.
+fn longer_than_said(frame: &[u8], max: usize) -> Option<CutApart> {
+    if frame.first() != Some(&0x30) {
+        return None;
+    }
+    let (header, _) = element(frame)?;
+    let id = frame.get(header..)?;
+    if id.first() != Some(&0x02) {
+        return None;
+    }
+    let (id_header, id_length) = element(id)?;
+    let op_at = header.checked_add(id_header)?.checked_add(id_length)?;
+    let op = frame.get(op_at..)?;
+    // Bind, search, modify, add, compare, extended: what can carry a secret.
+    if op
+        .first()
+        .is_none_or(|tag| tag & 0xc0 != 0x40 || !matches!(tag & 0x1f, 0 | 3 | 6 | 8 | 14 | 23))
+    {
+        return None;
+    }
+    let (op_header, op_length) = element(op)?;
+    let end = op_at.checked_add(op_header)?.checked_add(op_length)?;
+    if end <= frame.len() || end > max {
+        return None;
+    }
+    let content = end.checked_sub(header)?;
+    let mut bytes = vec![0x30];
+    crate::ber::push_len(&mut bytes, content, crate::ber::LengthForm::Minimal);
+    bytes.extend_from_slice(frame.get(header..)?);
+    Some(CutApart { bytes, keep: 0 })
+}
+
+/// How far the request that starts `bytes` goes: its length once its header is there,
+/// `Some(None)` while it is not, `None` when this is no request.
+pub(crate) fn whole_length(bytes: &[u8]) -> Option<Option<usize>> {
+    match element(bytes) {
+        Some((header, content)) => {
+            if bytes.first() != Some(&0x30) {
+                return None;
+            }
+            let length = header.checked_add(content)?;
+            // What is there must still look like a request.
+            (envelope(bytes, 0).is_some() || bytes.len() < header.saturating_add(8))
+                .then_some(Some(length))
+        }
+        None => (bytes.len() <= 12 && may_start_request(bytes)).then_some(None),
+    }
+}
+
 /// The event that keeps the bytes of a request that cannot be read and can hold a
 /// secret.
 pub(crate) fn unread_event(
@@ -206,7 +356,7 @@ pub(super) fn outcome_of(r: Reaction) -> Outcome {
         Reaction::Notice { outcome }
         | Reaction::NoticeTwice { outcome }
         | Reaction::Respond { outcome, .. } => outcome,
-        Reaction::Ignore | Reaction::Close => Outcome::ProtocolError,
+        Reaction::Ignore | Reaction::Close | Reaction::Stall => Outcome::ProtocolError,
     }
 }
 
@@ -476,6 +626,26 @@ impl Conn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Whatever was received, looking for a request cut apart ends and stays inside.
+        #[test]
+        fn looking_for_a_cut_survives_any_bytes(
+            bytes in proptest::collection::vec(prop_oneof![
+                Just(0x30u8), Just(0x02), Just(0x01), Just(0x60), Just(0x63), Just(0x84),
+                Just(0x81), Just(0x7f), Just(0xff), any::<u8>(),
+            ], 0..300),
+        ) {
+            if let Some(cut) = cut_apart(&bytes, 4096) {
+                prop_assert!(cut.keep <= bytes.len());
+                prop_assert!(cut.bytes.len() <= bytes.len() + 6);
+                let _ = whole_length(&cut.bytes);
+            }
+            let _ = whole_length(&bytes);
+            let _ = is_request(&bytes);
+        }
+    }
 
     #[test]
     fn classification_of_received_bytes() {

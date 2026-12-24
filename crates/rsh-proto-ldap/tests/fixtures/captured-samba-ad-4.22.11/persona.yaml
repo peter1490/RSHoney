@@ -1,0 +1,577 @@
+# Captured from the lab reference samba-ad-4.22.11 (Samba 4.22.11 AD domain controller,
+# Debian 13 package; lab/refs/samba-ad-4.22.11), with the fictional lab domain
+# NORTHWIND-TRADING.EXAMPLE. Result codes, texts, root-entry values, controls and
+# extended-operation reactions were read from the reference transcript `reference.json` and
+# the CLDAP captures `cldap.json` in this directory; PROVENANCE.md names the capture behind
+# each section.
+#
+# Values marked "not observed" keep the persona loadable and the engine bounded and are not
+# claims about the reference.
+name: captured-samba-ad-4.22.11
+root_dse:
+  # rootdse-*: every attribute is a user attribute, "+" and "1.1" return none of them, the
+  # filter and typesOnly are ignored.
+  anonymous_readable: true
+  ignore_filter: true
+  # rootdse-one, rootdse-sub (anonymous): the access refusal comes before "empty base DN".
+  access_checked_first: true
+  comparable: false
+  attributes:
+    - { name: configurationNamingContext, values: ["CN=Configuration,DC=northwind-trading,DC=example"] }
+    - { name: defaultNamingContext, values: ["DC=northwind-trading,DC=example"] }
+    - { name: rootDomainNamingContext, values: ["DC=northwind-trading,DC=example"] }
+    - { name: schemaNamingContext, values: ["CN=Schema,CN=Configuration,DC=northwind-trading,DC=example"] }
+    - { name: subschemaSubentry, values: ["CN=Aggregate,CN=Schema,CN=Configuration,DC=northwind-trading,DC=example"] }
+    - name: supportedCapabilities
+      values:
+        - 1.2.840.113556.1.4.800
+        - 1.2.840.113556.1.4.1670
+        - 1.2.840.113556.1.4.1791
+        - 1.2.840.113556.1.4.1935
+        - 1.2.840.113556.1.4.2080
+    - { name: supportedLDAPVersion, values: ["2", "3"] }
+    - { name: vendorName, values: ["Samba Team (https://www.samba.org)"] }
+    - { name: isSynchronized, values: ["TRUE"] }
+    - { name: dsServiceName, values: ["CN=NTDS Settings,CN=NWT-DC01,CN=Servers,CN=Default-First-Site-Name,CN=Sites,CN=Configuration,DC=northwind-trading,DC=example"] }
+    - { name: serverName, values: ["CN=NWT-DC01,CN=Servers,CN=Default-First-Site-Name,CN=Sites,CN=Configuration,DC=northwind-trading,DC=example"] }
+    - { name: dnsHostName, values: ["NWT-DC01.northwind-trading.example"] }
+    - { name: ldapServiceName, values: ["northwind-trading.example:nwt-dc01$@NORTHWIND-TRADING.EXAMPLE"] }
+    - { name: currentTime, values: [{ rule: time, format: "%Y%m%d%H%M%S.0Z" }] }
+    - name: supportedControl
+      values:
+        - 1.2.840.113556.1.4.1413
+        - 1.2.840.113556.1.4.1413
+        - 1.2.840.113556.1.4.1413
+        - 1.2.840.113556.1.4.1413
+        - 1.2.840.113556.1.4.1413
+        - 1.2.840.113556.1.4.528
+        - 1.2.840.113556.1.4.841
+        - 1.2.840.113556.1.4.319
+        - 2.16.840.1.113730.3.4.9
+        - 1.2.840.113556.1.4.473
+        - 1.2.840.113556.1.4.1504
+        - 1.2.840.113556.1.4.801
+        - 1.2.840.113556.1.4.801
+        - 1.2.840.113556.1.4.801
+        - 1.2.840.113556.1.4.805
+        - 1.2.840.113556.1.4.1338
+        - 1.2.840.113556.1.4.529
+        - 1.2.840.113556.1.4.417
+        - 1.2.840.113556.1.4.2064
+        - 1.2.840.113556.1.4.1339
+        - 1.2.840.113556.1.4.1340
+        - 1.2.840.113556.1.4.1413
+        - 1.2.840.113556.1.4.1341
+    - name: namingContexts
+      values:
+        - DC=northwind-trading,DC=example
+        - CN=Configuration,DC=northwind-trading,DC=example
+        - CN=Schema,CN=Configuration,DC=northwind-trading,DC=example
+        - DC=DomainDnsZones,DC=northwind-trading,DC=example
+        - DC=ForestDnsZones,DC=northwind-trading,DC=example
+    - { name: supportedSASLMechanisms, values: [GSS-SPNEGO, GSSAPI, NTLM] }
+    - { name: highestCommittedUSN, values: ["4309"] }
+    - { name: domainFunctionality, values: ["4"] }
+    - { name: forestFunctionality, values: ["4"] }
+    - { name: domainControllerFunctionality, values: ["4"] }
+    - { name: isGlobalCatalogReady, values: ["TRUE"] }
+encoding:
+  # Every frame is minimal BER. sasl-*: every SASL bind response carries serverSaslCreds.
+  lengths: { message: minimal, protocol_op: minimal, constructed: minimal, primitive: minimal }
+  empty_sasl_creds_on_success: true
+  # anon-unknown-ext, anon-passmod: the unknown name comes back as responseName.
+  echo_unknown_extended_name: true
+  explicit_false_criticality: false
+  # search-unknown-ctl-critical, paged-badvalue: an extendedResp with code 12 and no text.
+  control_refusal_as_extended: true
+  # ntlm follow-ups, ad tool traces: the entries and the result of an answer arrive together.
+  write_gather_bytes: 131072
+tolerance:
+  # mal-negative-id, mal-zero-id: processed. The rest is not observed.
+  non_minimal_length: true
+  non_minimal_integer: true
+  non_canonical_boolean: true
+  trailing_data: true
+  negative_message_id: true
+  non_context_filter: false
+  wrong_tag: false
+  empty_substrings: true
+  positional_search: false
+  indefinite_length: false
+  high_tag_form: false
+  constructed_string: false
+  # mal-text: anything that does not begin a SEQUENCE is closed at once.
+  sequence_only: true
+limits:
+  decode:
+    # Not observed (Samba's documented "ldap max anonymous request size"); long-length
+    # 0x7fffffff closes without a word.
+    max_message_bytes: 256000
+    # Not observed: engine bounds.
+    max_depth: 200
+    max_elements: 100000
+    max_filter_items: 8192
+    max_filter_depth: 128
+    max_attributes: 2048
+    max_values: 10000
+    max_controls: 16
+    max_message_length_octets: 4
+  # Not observed (documented "ldap max authenticated request size").
+  max_message_bytes_authenticated: 16777216
+  # Not observed: engine bounds.
+  max_examined_entries: 500000
+  max_filter_steps: 20000000
+  max_event_bytes: 4096
+results:
+  success: { code: 0 }
+  compare_true: { code: 6 }
+  compare_false: { code: 5 }
+  bind_success: { code: 0 }
+  # bind-nouser, bind-nouser-dn, bind-sam, bind-cn, bind-nt4-dns, bind-baddn, bind-anon-pw,
+  # bind-unauth, bind-guest, bind-krbtgt, bind-computer: all the same text.
+  bind_no_such_user: &e52e { code: 49, message: "80090308: LdapErr: DSID-0C0903A9, comment: AcceptSecurityContext error, data 52e, v1db1" }
+  bind_wrong_password: *e52e
+  # bind-disabled, bind-expired, bind-mustchange, bind-hours, bind-workstation.
+  bind_account_disabled: { code: 49, message: "80090308: LdapErr: DSID-0C0903A9, comment: AcceptSecurityContext error, data 533, v1db1" }
+  bind_account_expired: { code: 49, message: "80090308: LdapErr: DSID-0C0903A9, comment: AcceptSecurityContext error, data 701, v1db1" }
+  # Not observed (documented Active Directory codes 532 and 775).
+  bind_password_expired: { code: 49, message: "80090308: LdapErr: DSID-0C0903A9, comment: AcceptSecurityContext error, data 532, v1db1" }
+  bind_locked_out: { code: 49, message: "80090308: LdapErr: DSID-0C0903A9, comment: AcceptSecurityContext error, data 775, v1db1" }
+  bind_must_change_password: { code: 49, message: "80090308: LdapErr: DSID-0C0903A9, comment: AcceptSecurityContext error, data 773, v1db1" }
+  bind_restricted: { code: 49, message: "80090308: LdapErr: DSID-0C0903A9, comment: AcceptSecurityContext error, data 530, v1db1" }
+  bind_workstation_restricted: { code: 49, message: "80090308: LdapErr: DSID-0C0903A9, comment: AcceptSecurityContext error, data 531, v1db1" }
+  # Not observed (anonymous binds are allowed).
+  bind_anonymous_refused: *e52e
+  bind_unauthenticated_refused: *e52e
+  # Not observed: every version is accepted (bind-v0 ... bind-version255).
+  bind_version_unsupported: { code: 2 }
+  # sasl-unknown-*: every other mechanism name, the empty one and lowercase ones.
+  bind_method_unsupported: &nomech { code: 1, message: "SASL: Failed to start authentication system: NT_STATUS_INVALID_PARAMETER" }
+  bind_sasl_mechanism_missing: *nomech
+  # sasl-spnego-nocreds, sasl-gssapi.
+  bind_sasl_in_progress: { code: 14 }
+  # sasl-ntlm-garbage, sasl-spnego-garbage.
+  bind_sasl_failed: { code: 49, message: "8009030C: LdapErr: DSID-0C0904DC, comment: AcceptSecurityContext error, data 57, v1db1" }
+  # bind-baddn: a name that is no DN fails like any other.
+  bind_invalid_dn: *e52e
+  # anon-*.
+  anonymous_denied: &anon { code: 1, message: "00002020: Operation unavailable without authentication" }
+  insufficient_access: { code: 50 }
+  # search-missing*, search-outside, compare-missing, search-baddn2.
+  no_such_object: &noobj { code: 32, message: "acl_read: Error retrieving instanceType for base. at source4/dsdb/samdb/ldb_modules/acl_read.c:975" }
+  # anon-baddn, search-baddn.
+  invalid_dn_syntax: { code: 34, message: "00002032: ldb_search: invalid basedn '(null)'" }
+  outside_naming_contexts: *noobj
+  # Not observed.
+  referral: { code: 10 }
+  # rootdse-bound-one, rootdse-bound-sub.
+  root_dse_non_base: { code: 32, message: "empty base DN at source4/dsdb/samdb/ldb_modules/partition.c:821" }
+  # Not reached: client size and time limits are ignored (search-size*).
+  size_limit_exceeded: { code: 4 }
+  time_limit_exceeded: { code: 3 }
+  admin_limit_exceeded: { code: 11 }
+  # search-unknown-ctl-critical (sent as an extendedResp without a name).
+  unavailable_critical_extension: { code: 12 }
+  protocol_error: { code: 2 }
+  # compare-noattr, compare-unknown, compare-badint.
+  no_such_attribute: { code: 5 }
+  undefined_attribute: { code: 5 }
+  # paged-badcookie.
+  paging_invalid_cookie: { code: 53, message: "error in module dsdb_paged_results: Unwilling to perform during LDB_SEARCH (53)" }
+  # Not observed.
+  unwilling_to_perform: { code: 53 }
+  write_refused: { code: 50 }
+  # write-own-phone.
+  write_accepted: { code: 0, message: "00000000: Success" }
+  # Not observed (the account that was used may not add).
+  entry_already_exists: { code: 68 }
+  not_allowed_on_non_leaf: { code: 66 }
+  overlay_full: { code: 51 }
+  # anon-unknown-ext, anon-passmod.
+  extended_unsupported: { code: 2, message: "Extended Operation({oid}) not supported" }
+  extended_success: { code: 0 }
+  start_tls_success: { code: 0 }
+  # Not observed.
+  start_tls_unavailable: { code: 52 }
+  # starttls-twice, starttls-on-ldaps.
+  start_tls_already_active: { code: 1, message: "START-TLS: TLS is already enabled on this LDAP session" }
+  password_modify_accepted: { code: 0 }
+  password_modify_refused: { code: 50 }
+  # Not observed: the reference closes without notices.
+  notice_of_disconnection: { code: 2 }
+  busy: { code: 51 }
+  idle_timeout: { code: 3 }
+  sasl_layer_refused: { code: 1 }
+  stronger_auth_required: { code: 8 }
+  # bind-cleartext-*, bind-unauth-clear: simple binds need TLS.
+  confidentiality_required: { code: 8, message: "BindSimple: Transport encryption required." }
+  # mal-bad-scope, search-scope3.
+  search_bad_scope: { code: 2, message: "00002021: Protocol error. Invalid scope" }
+  # paged-badvalue.
+  paging_bad_value: { code: 12 }
+  # paged-other-search.
+  paging_cookie_mismatch: { code: 12, message: "error in module dsdb_paged_results: Unsupported critical extension during LDB_SEARCH (12)" }
+  # paged-zero.
+  paging_abandoned: { code: 0 }
+  # sasl-ntlm-clear-unsigned, sasl-spnego-clear-unsigned.
+  sasl_unprotected_refused: { code: 8, message: "SASL:[{mechanism}]: Sign or Seal are required." }
+  # ntlmtls-*-signed.
+  sasl_protection_over_tls: { code: 53, message: "SASL:[{mechanism}]: Sign or Seal are not allowed if TLS is used" }
+  # ntlmtls-*: no, zero or wrong channel binding over TLS.
+  bind_channel_binding: { code: 49, message: "80090346: LdapErr: DSID-0C090711, comment: AcceptSecurityContext error, data 35b, v1db1" }
+  # search-approx.
+  approx_refused: { code: 1, message: "00002020: Indexed and full searches both failed!\n" }
+  # cldap dir-base, dir-search.
+  cldap_bad_base: { code: 1, message: "Invalid CLDAP basedn" }
+bind:
+  versions: [3]
+  # bind-v0 ... bind-version255, bind-anon-bad-version.
+  accept_any_version: true
+  anonymous: allow
+  # bind-nt4-dns and the like: only an account the directory holds can bind.
+  accept_requires_entry: true
+  # keep-*: a failed bind leaves the identity of the one before it.
+  failed_bind_keeps_identity: true
+  # bind-unauth (over TLS; in clear the transport is refused first).
+  unauthenticated: refuse
+  # bind-dn, bind-upn, bind-nt4, bind-at-netbios: DN, userPrincipalName,
+  # sAMAccountName@domain (DNS or NetBIOS) and NETBIOS\sAMAccountName. A bare name, a CN,
+  # DNS-domain\name and other domains fail.
+  identity:
+    - { form: dn }
+    - { form: upn, attribute: userPrincipalName }
+    - { form: at_domain, attribute: sAMAccountName, domains: [northwind-trading.example, NORTHWIND] }
+    - { form: down_level, attribute: sAMAccountName, domains: [NORTHWIND] }
+  # bind-disabled, bind-expired, bind-mustchange, bind-hours, bind-workstation: told only
+  # to someone who knows the password (the -bad variants get 52e).
+  state_rules:
+    - { filter: "(userAccountControl:1.2.840.113556.1.4.803:=2)", outcome: bind_account_disabled, requires_valid_password: true }
+    - { filter: "(&(accountExpires>=1)(accountExpires<={now_filetime}))", outcome: bind_account_expired, requires_valid_password: true }
+    - { filter: "(&(pwdLastSet=0)(!(userAccountControl:1.2.840.113556.1.4.803:=65536)))", outcome: bind_must_change_password, requires_valid_password: true }
+    # The lab's night account allows no hour at all.
+    - { filter: "(logonHours=\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00)", outcome: bind_restricted, requires_valid_password: true }
+    # A simple bind names no workstation, so any restriction refuses it.
+    - { filter: "(userWorkstations=*)", outcome: bind_workstation_restricted, requires_valid_password: true }
+sasl:
+  # rootdse: GSS-SPNEGO, GSSAPI, NTLM. Names match as written (sasl-lowercase).
+  exact_mechanism_names: true
+  # The answers of one request leave the security layer in buffers of 131072 octets, the
+  # 16 octets of the signature included.
+  response_buffer_bytes: 131056
+  mechanisms:
+    - { name: GSS-SPNEGO, behaviour: exchange, mechanism: spnego, may_negotiate_layer: true }
+    - { name: NTLM, behaviour: exchange, mechanism: ntlm, may_negotiate_layer: true }
+    # sasl-gssapi: Kerberos is not served; the reference answers a bad token with "in
+    # progress" and no credentials.
+    - { name: GSSAPI, behaviour: refuse, outcome: bind_sasl_in_progress }
+  # bind-sicily-*: the choice is not answered, the connection closes.
+  other_auth:
+    - { tag: 1, role: { role: close } }
+    - { tag: 4, role: { role: close } }
+    - { tag: 9, role: { role: close } }
+    - { tag: 10, role: { role: close } }
+    - { tag: 11, role: { role: close } }
+  # sasl-*: every SASL response carries serverSaslCreds.
+  always_send_creds: true
+  # ntlm*: a refusal after the exchange carries empty serverSaslCreds; a plain message after a
+  # bind that negotiated a layer ends the connection; anonymous NTLM binds.
+  token_only_on_success: true
+  plain_until_first_buffer: false
+  anonymous_exchange: true
+  # sasl-ntlm-clear-unsigned.
+  require_protection_on_cleartext: true
+  # ntlmtls-*-signed.
+  refuse_protection_over_tls: true
+  # ntlmtls-*-nobinding, -zerobinding, -wrongbinding.
+  require_channel_binding_over_tls: true
+  # ntlmtls clear-*-seal-dnsdomain, -wrongdomain, -upn: any domain is taken.
+  account_attribute: sAMAccountName
+  results:
+    # sasl-ntlm-*-badpw, -nouser, -disabled ...
+    bind_no_such_user: &s52e { code: 49, message: "8009030C: LdapErr: DSID-0C0904DC, comment: AcceptSecurityContext error, data 52e, v1db1" }
+    bind_wrong_password: *s52e
+    bind_account_disabled: { code: 49, message: "8009030C: LdapErr: DSID-0C0904DC, comment: AcceptSecurityContext error, data 533, v1db1" }
+    bind_account_expired: { code: 49, message: "8009030C: LdapErr: DSID-0C0904DC, comment: AcceptSecurityContext error, data 701, v1db1" }
+    bind_must_change_password: { code: 49, message: "8009030C: LdapErr: DSID-0C0904DC, comment: AcceptSecurityContext error, data 773, v1db1" }
+    bind_restricted: { code: 49, message: "8009030C: LdapErr: DSID-0C0904DC, comment: AcceptSecurityContext error, data 530, v1db1" }
+    bind_workstation_restricted: { code: 49, message: "8009030C: LdapErr: DSID-0C0904DC, comment: AcceptSecurityContext error, data 531, v1db1" }
+  on_wrapped_traffic: { action: close }
+  max_legs: 4
+controls:
+  # paged-*.
+  - { oid: 1.2.840.113556.1.4.319, kind: paged_results }
+  # sd-flags-*: nTSecurityDescriptor is returned only with this control, cut to its parts.
+  - { oid: 1.2.840.113556.1.4.801, kind: sd_flags, attribute: nTSecurityDescriptor }
+  # search-sort*: entries sorted, no response control; an unknown attribute leaves the order.
+  - { oid: 1.2.840.113556.1.4.473, kind: server_sort, response_oid: 1.2.840.113556.1.4.474, max_entries: 100000, too_many_result: 11, bad_key_result: 0, omit_response: true }
+  # search-domain-scope: no continuation references.
+  - { oid: 1.2.840.113556.1.4.1339, kind: manage_dsa_it }
+  # extdn-*: DNs carry GUID and SID, hex without a value or with format 0, text with format
+  # 1; format 2 closes the connection.
+  - { oid: 1.2.840.113556.1.4.529, kind: extended_dn, other_format: { action: close } }
+  # search-deleted-*: the Deleted Objects containers are listed only with this control.
+  - { oid: 1.2.840.113556.1.4.417, kind: show_deleted, attribute: isDeleted }
+  # search-notification: nothing is sent until a change. The limit of five per connection is
+  # assumed (not captured).
+  - { oid: 1.2.840.113556.1.4.528, kind: notification, max_per_connection: 5 }
+  # search-phantomroot, phantom-cn, domainscope-cn: flag 1 leaves references out, flag 2
+  # searches the subordinate partitions too. Other flag bits are accepted (not observed).
+  - { oid: 1.2.840.113556.1.4.1340, kind: search_options, known_flags: -1, unknown_flags: {}, domain_scope_flag: 1, phantom_root_flag: 2, phantom_order: ["CN=Schema,CN=Configuration,DC=northwind-trading,DC=example", "CN=Configuration,DC=northwind-trading,DC=example", "DC=DomainDnsZones,DC=northwind-trading,DC=example", "DC=ForestDnsZones,DC=northwind-trading,DC=example", "DC=northwind-trading,DC=example"] }
+  # The rest are accepted and have no observed effect here.
+  - { oid: 1.2.840.113556.1.4.1413, kind: ignore }
+  - { oid: 1.2.840.113556.1.4.841, kind: ignore }
+  - { oid: 2.16.840.1.113730.3.4.9, kind: ignore }
+  - { oid: 1.2.840.113556.1.4.1504, kind: ignore }
+  - { oid: 1.2.840.113556.1.4.805, kind: ignore }
+  - { oid: 1.2.840.113556.1.4.1338, kind: ignore }
+  - { oid: 1.2.840.113556.1.4.2064, kind: ignore }
+  - { oid: 1.2.840.113556.1.4.1341, kind: ignore }
+extended:
+  # starttls, starttls-value: the value is not looked at.
+  - { oid: 1.3.6.1.4.1.1466.20037, kind: start_tls, anonymous: true, response_name: true, reject_value: false }
+  # whoami-dn, whoami-nt4, whoami-upn: u:NETBIOS\sAMAccountName. anon-whoami: no value.
+  - oid: 1.3.6.1.4.1.4203.1.11.3
+    kind: who_am_i
+    template: "u:NORTHWIND\\{value}"
+    value_of: sAMAccountName
+    anonymous_value: ""
+    anonymous_no_value: true
+    anonymous: true
+    response_name: true
+    reject_value: false
+access:
+  # Passwords are never readable.
+  never_returned: [unicodePwd, userPassword, supplementalCredentials, labUnreadableEntry]
+  # order-*, bare-*: entries an ordinary user may list and read nothing of. The directory
+  # generator marks them.
+  bare_entry_attribute: labUnreadableEntry
+  privileged_principals: ["CN=Administrator,CN=Users,DC=northwind-trading,DC=example"]
+  privileged_filter: "(memberOf=CN=Domain Admins,CN=Users,DC=northwind-trading,DC=example)"
+  anonymous:
+    # anon-*: nothing but the root entry, bind and whoami.
+    search: false
+    compare: false
+    denied: anonymous_denied
+    size_limit: 0
+    time_limit_secs: 0
+  authenticated:
+    search: true
+    compare: true
+    denied: insufficient_access
+    # search-size*: client limits are not applied; schema_all: 1770 entries unpaged.
+    size_limit: 0
+    time_limit_secs: 0
+  privileged:
+    search: true
+    compare: true
+    denied: insufficient_access
+    size_limit: 0
+    time_limit_secs: 0
+paging:
+  # paged-*: the cookie is a per-connection decimal handle and a NUL, kept across the pages
+  # of one search; the size field is the number of results, 0 on the last page.
+  max_page_size: 1000000
+  max_concurrent: 16
+  cookie: { format: handle, start: 1 }
+  report_total: true
+  total_zero_on_last_page: true
+  bypasses_size_limit: true
+  strict_cookie: true
+  zero_size_abandon: true
+  control_on_size_limit: false
+malformed:
+  # mal-long-length, mal-garbage, mal-text, mal-indefinite, mal-short-op, mal-unknown-op*,
+  # mal-bad-filter, mal-bind-bad: closed without a word.
+  oversized: { action: close }
+  undecodable: { action: close }
+  bad_operation: { action: close }
+  limit_exceeded: { action: close }
+  unknown_operation: { action: close }
+  # mal-response-op: an extendedResp with code 2 and no text, then on it goes.
+  response_from_client: { action: respond, outcome: protocol_error, then_close: false }
+  # mal-empty-seq, mal-no-id: nothing is said; the connection closes at the next request.
+  bad_envelope: { action: stall }
+  notice_name: 1.3.6.1.4.1.1466.20036
+  assertion_value: { action: close }
+  control_surplus: { action: close }
+security:
+  # bind-cleartext-*, bind-unauth-clear.
+  - { transport: clear, method: simple, outcome: confidentiality_required, without_password: true }
+start_tls:
+  # Not observed.
+  pipelined: discard
+  allowed_after_bind: true
+  resets_identity: false
+connection:
+  # Not observed: engine bounds.
+  idle_timeout_secs: 900
+  idle_reaction: { action: close }
+  max_connection_secs: 3600
+  max_operations: 100000
+  over_operations: { action: close }
+  max_read_ahead: 128
+referrals:
+  outside: { mode: no_such_object }
+  # search-domain-sub, search-config-sub ...: the other partitions are referred to, not
+  # returned; one-level searches add "??base"; only the first page of a paged search has them.
+  continuations:
+    - { at: "CN=Configuration,DC=northwind-trading,DC=example", urls: ["{scheme}://northwind-trading.example/CN=Configuration,DC=northwind-trading,DC=example"] }
+    - { at: "CN=Schema,CN=Configuration,DC=northwind-trading,DC=example", urls: ["{scheme}://northwind-trading.example/CN=Schema,CN=Configuration,DC=northwind-trading,DC=example"] }
+    - { at: "DC=DomainDnsZones,DC=northwind-trading,DC=example", urls: ["{scheme}://northwind-trading.example/DC=DomainDnsZones,DC=northwind-trading,DC=example"] }
+    - { at: "DC=ForestDnsZones,DC=northwind-trading,DC=example", urls: ["{scheme}://northwind-trading.example/DC=ForestDnsZones,DC=northwind-trading,DC=example"] }
+  one_level_suffix: "??base"
+  with_first_page: true
+writes:
+  # write-*: an ordinary account changes its own telephoneNumber and nothing else. Writes are
+  # kept in an overlay that only the writing account sees.
+  mode: overlay
+  visibility: actor
+  anonymous: anonymous_denied
+  checks_before_refusal: true
+  schema_checks: false
+  canonical_forms: true
+  replaced_attribute_last: true
+  rename_subtrees: true
+  rename_access_first: true
+  # anon-moddn.
+  require_delete_old_rdn: true
+  # Not observed: overlay bounds.
+  max_entries_per_principal: 256
+  max_bytes_per_principal: 262144
+  max_principals: 16
+  access:
+    denied: insufficient_access
+    rules:
+      - { attributes: [telephoneNumber], who: [self, administrators] }
+      # write-group-member, write-spn, write-unicodepwd-reset.
+      - attributes: [member, servicePrincipalName, unicodePwd]
+        who: [administrators]
+        refusal: { code: 50, message: "error in module acl: insufficient access rights during LDB_MODIFY (50)" }
+      - { who: [administrators] }
+  operational:
+    on_add:
+      - { name: objectGUID, source: uuid }
+      - { name: whenCreated, source: value, value: { rule: time, format: "%Y%m%d%H%M%S.0Z" } }
+      - { name: whenChanged, source: value, value: { rule: time, format: "%Y%m%d%H%M%S.0Z" } }
+    on_modify:
+      - { name: whenChanged, source: value, value: { rule: time, format: "%Y%m%d%H%M%S.0Z" } }
+diagnostics:
+  # search-baddn2: a base such as `CN=`.
+  search_base_empty_value: { message: "acl_read: Error retrieving instanceType for base. at source4/dsdb/samdb/ldb_modules/acl_read.c:975" }
+  # write-other-title, write-own-title, write-own-description, write-password-clear.
+  modify_denied: { code: 50, message: "00002098: Object {dn} has no write property access\n" }
+  # write-add-user, write-add-computer.
+  add_denied: { code: 50, message: "acl: unable to get access to {dn}\n" }
+  # write-delete-other, write-delete-nonleaf.
+  delete_denied: { code: 50, message: "dsdb_access: Access check failed on {parent}" }
+  # write-moddn-other.
+  rename_denied: { code: 50, message: "00002098: Object {dn} has no wp on name\n" }
+  # write-missing.
+  modify_target_missing: { code: 32, message: "00002030: No such Base DN: {dn}" }
+  # write-delete-missing.
+  delete_target_missing: { code: 32, message: "00002030: objectclass: Cannot delete {dn}, entry does not exist!" }
+  # write-nosuchattr.
+  attribute_undefined: { code: 16, message: "acl_modify: attribute '{attribute}' on entry '{dn}' was not found in the schema!" }
+  # anon-moddn.
+  old_rdn_kept: { code: 53, message: "00002035: Unwilling to perform. Old RDN must be deleted" }
+matching:
+  # unk-5: (!(nosuchattr=zz)) matches, so an assertion on an unknown attribute is false.
+  unknown_attribute: "false"
+  unknown_present: undefined
+  unsupported_rule: undefined
+  # search-approx is refused before evaluation (search.refuse_approx).
+  approx: evaluate
+  objectclass_always_present: true
+  hidden_is_undefined: true
+  unknown_object_class: undefined
+  empty_assertion_undefined: true
+  max_chain_depth: 32
+  max_chain_nodes: 20000
+  # anr-*: the attributes searchFlags marks for ambiguous name resolution.
+  ambiguous_name:
+    attribute: anr
+    attributes:
+      - msDS-PhoneticDisplayName
+      - msDS-PhoneticCompanyName
+      - displayName
+      - sAMAccountName
+      - name
+      - msDS-PhoneticDepartment
+      - sn
+      - legacyExchangeDN
+      - msDS-PhoneticFirstName
+      - msDS-AdditionalSamAccountName
+      - physicalDeliveryOfficeName
+      - givenName
+      - proxyAddresses
+      - msDS-PhoneticLastName
+    first: givenName
+    last: sn
+  # search-ext-dnattr: the :dn: flag is not applied.
+  ignore_dn_attributes: true
+search:
+  selectors: { all_user: "*", no_attributes: "1.1" }
+  attribute_names: as_stored
+  attribute_order: entry
+  work_exhausted: admin_limit_exceeded
+  bad_scope: search_bad_scope
+  # anon-baddn: the base is read before anything else is judged.
+  field_order: [base_dn, scope, deref, size_limit, time_limit]
+  # guid-base*, sid-base*, wellknown-base, wkguid-*: <GUID=>, <SID=> and <WKGUID=> bases.
+  object_identifiers:
+    guid_attribute: objectGUID
+    sid_attribute: objectSid
+    well_known_attribute: wellKnownObjects
+    unknown: { code: 32, message: "Base-DN '{dn}' not found", no_matched_dn: true }
+    malformed: { code: 34, message: "00002032: ldb_search: invalid basedn '(null)'", no_matched_dn: true }
+    unknown_form: { code: 34, message: "00002032: ldb_search: invalid basedn ''", no_matched_dn: true }
+    no_container: { code: 32, message: "00002030: No such Base DN: {other}", no_matched_dn: true }
+  # search-size*: the client's size limit and typesOnly are not applied.
+  ignore_client_size_limit: true
+  ignore_types_only: true
+  refuse_approx: true
+  # order-*: results of an indexed filter and of one-level searches come in objectGUID
+  # order, the rest in the database's order.
+  entry_order: { order: index, key: objectGUID, one_level: true }
+  # search-range: not observed beyond member;range.
+  # search-range-beyond: a range past the last value returns the attribute without values.
+  range: { max_values: 1500, automatic: true, beyond_empty: true }
+cldap:
+  # A real DC answers a rootDSE search over UDP with about 3 KB to a request of about 60
+  # bytes, so it amplifies; these limits bound the decoy's share of that.
+  max_request_bytes: 4096
+  max_response_bytes: 4096
+  max_amplification: 64
+  rate: { burst: 4, per_second: 1, max_peers: 4096 }
+  reply_bytes_per_second: 32768
+  filter_as_parameters: true
+  single_datagram: true
+  answer_bad_base: true
+  # rootdse: no supportedSASLMechanisms over UDP.
+  omit_attributes: [supportedSASLMechanisms]
+  netlogon:
+    attribute: netlogon
+    # ntver-*: the values of the reference's netlogon answers.
+    domain_guid: 3d955d3f26318a47a1a0eddfb8b0aa57
+    forest: northwind-trading.example
+    domain: northwind-trading.example
+    host: nwt-dc01.northwind-trading.example
+    netbios_domain: NORTHWIND
+    netbios_computer: NWT-DC01
+    server_site: Default-First-Site-Name
+    client_site: Default-First-Site-Name
+    flags: 0x13fd
+    address: 10.231.28.10
+    user_attribute: sAMAccountName
+    control_attribute: userAccountControl
+    disabled_bit: 2
+    # cldap3 user-aac-*: ACB_NORMAL, ACB_WSTRUST, ACB_SVRTRUST to userAccountControl.
+    account_control: [[16, 512], [128, 4096], [256, 8192]]
+    # cldap2/cldap3 *-aac-ffffffff: all bits set knows nobody.
+    unknown_aac: [0xffffffff]
+    unreadable_version: 2
+    # cldap4: a ping is a conjunction; one naming no domain is about this one; one without
+    # NtVer is answered as version 2.
+    and_only: true
+    answers_unnamed: true
+    absent_version: 2

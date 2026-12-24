@@ -11,14 +11,17 @@
 //! cargo run --example lab_scenarios -- engine [--fixtures <dir>] [--scenarios <file.yaml>] \
 //!     [--out <file.json>] [--only <id>]... [--slow] [--reference <a.json>]
 //! cargo run --example lab_scenarios -- serve [--fixtures <dir>] --ldap 127.0.0.1:18190 \
-//!     --ldaps 127.0.0.1:18191 [--cert <pem> --key <pem>]
+//!     --ldaps 127.0.0.1:18191 [--cldap <addr>] [--cert <pem> --key <pem>]
 //! cargo run --example lab_scenarios -- check [--fixtures <dir>]
 //! ```
 //!
 //! `engine` replays the scenarios against the engine in memory with the captured persona and
 //! directory (default `tests/fixtures/captured-openldap-2.6.10/`), writes the transcripts and,
 //! with `--reference` (default: the fixture's `reference.json` when present), compares them.
-//! `serve` exposes the same engine on TCP for the lab's candidate slot. `check` loads and
+//! `serve` exposes the same engine on TCP for the lab's candidate slot, and CLDAP on UDP
+//! (`--cldap`, default the `--ldap` address) when the persona has it. A fixture directory with
+//! an `ntlm.yaml` (the Samba AD one) is served with that fixture's accounts and NTLM exchange.
+//! `check` loads and
 //! validates the fixtures and prints what they hold.
 //!
 //! With `--reps N` each scenario runs N times and the JSON holds the first run's transcript,
@@ -27,6 +30,9 @@
 
 #[path = "../tests/parity/engine.rs"]
 mod engine;
+#[path = "../tests/samba_ad/fixture.rs"]
+#[allow(dead_code)]
+mod samba_ad;
 #[path = "../tests/parity/scenario.rs"]
 mod scenario;
 #[path = "../tests/parity/tlsclient.rs"]
@@ -34,6 +40,8 @@ mod tlsclient;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+use rsh_proto_ldap::{CldapAction, CldapResponder};
 
 use scenario::{BoxStream, Scenario, Transcript, Transcripts};
 
@@ -246,9 +254,13 @@ async fn cmd_engine(args: &[String]) {
         .unwrap_or_else(|| dir.join("scenarios.yaml").to_string_lossy().into_owned());
     let only = args_all(args, "--only");
     let slow = args.iter().any(|a| a == "--slow");
-    let tls = Arc::new(engine::RustlsUpgrader::self_signed());
-    let h = engine::handler(&fx, tls.clone());
     let env: Arc<dyn rsh_base::Env> = Arc::new(rsh_base::SystemEnv::new());
+    let (h, tls) = if dir.join("ntlm.yaml").exists() {
+        samba_ad::handler(&fx, env.clone())
+    } else {
+        let tls = Arc::new(engine::RustlsUpgrader::self_signed());
+        (engine::handler(&fx, tls.clone()), tls)
+    };
     let mut result: Transcripts = BTreeMap::new();
     let scenarios = load_scenarios(&file);
     for sc in &scenarios {
@@ -296,18 +308,56 @@ async fn cmd_engine(args: &[String]) {
 
 /// Serves the engine with the captured persona on TCP (LDAP and LDAPS).
 async fn cmd_serve(args: &[String]) {
-    let fx = engine::load(&fixture_dir(args));
-    let tls = Arc::new(match (arg(args, "--cert"), arg(args, "--key")) {
+    let dir = fixture_dir(args);
+    let fx = engine::load(&dir);
+    let (tls, certificate) = match (arg(args, "--cert"), arg(args, "--key")) {
         (Some(c), Some(k)) => {
-            engine::RustlsUpgrader::from_pem(std::path::Path::new(&c), std::path::Path::new(&k))
+            use rustls::pki_types::pem::PemObject;
+            let cert = std::path::Path::new(&c);
+            let der = rustls::pki_types::CertificateDer::from_pem_file(cert)
+                .expect("certificate file")
+                .to_vec();
+            (
+                engine::RustlsUpgrader::from_pem(cert, std::path::Path::new(&k)),
+                der,
+            )
         }
-        _ => engine::RustlsUpgrader::self_signed(),
-    });
-    let h = engine::handler(&fx, tls.clone());
+        _ => engine::RustlsUpgrader::self_signed_with_certificate(),
+    };
+    let tls = Arc::new(tls);
     let env: Arc<dyn rsh_base::Env> = Arc::new(rsh_base::SystemEnv::new());
+    let h = if dir.join("ntlm.yaml").exists() {
+        samba_ad::handler_with(&fx, env.clone(), tls.clone(), &certificate, &dir)
+    } else {
+        engine::handler(&fx, tls.clone())
+    };
     let ldap = arg(args, "--ldap").unwrap_or_else(|| "127.0.0.1:18190".into());
     let ldaps = arg(args, "--ldaps").unwrap_or_else(|| "127.0.0.1:18191".into());
+    let cldap = arg(args, "--cldap").unwrap_or_else(|| ldap.clone());
     let mut tasks = Vec::new();
+    if fx.persona.cldap.is_some() {
+        let directory: Arc<dyn rsh_proto_ldap::DirectoryStore> = fx.directory.clone();
+        let mut responder = CldapResponder::new(fx.persona.clone(), directory).expect("cldap");
+        let socket = tokio::net::UdpSocket::bind(&cldap)
+            .await
+            .unwrap_or_else(|e| panic!("bind {cldap}/udp: {e}"));
+        eprintln!("listening on {cldap} (cldap)");
+        let env = env.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            loop {
+                let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
+                    continue;
+                };
+                let datagram = buf.get(..n).unwrap_or_default();
+                for action in responder.handle_datagram(env.now(), peer, datagram) {
+                    if let CldapAction::Reply { to, payload } = action {
+                        let _ = socket.send_to(&payload, to).await;
+                    }
+                }
+            }
+        }));
+    }
     for (addr, secure) in [(ldap, false), (ldaps, true)] {
         let listener = tokio::net::TcpListener::bind(&addr)
             .await

@@ -27,12 +27,18 @@ pub mod dn;
 pub mod eval;
 pub mod events;
 pub mod filter;
+mod idforms;
 pub mod ldif;
 pub mod msg;
+pub mod netlogon;
 pub mod octets;
 pub mod overlay;
 pub mod persona;
+mod phonetic;
+pub mod positional;
+mod rewrite;
 pub mod schema;
+mod sd;
 mod secrets;
 mod server;
 pub mod shapes;
@@ -42,7 +48,7 @@ mod yaml;
 
 pub use binding::ChannelBinding;
 pub use cldap::{CldapAction, CldapResponder};
-pub use eval::{MatchingPolicy, Tri};
+pub use eval::{AmbiguousName, MatchingPolicy, Tri};
 pub use events::{
     AnomalyKind, BasicHandler, BindEvent, EndReason, EventSink, IdentityClass, LdapEvent,
     LdapHandler, LdapSummary, SearchEvent, WriteEvent,

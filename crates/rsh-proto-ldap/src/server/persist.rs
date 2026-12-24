@@ -253,11 +253,8 @@ impl Conn {
         }
         let p = Arc::clone(&self.p);
         let hidden = self.hidden_keys();
-        let bound = self.bound_ndn.clone();
-        let self_only = self.self_only_keys();
-        let entry_rule = move |k: &str, e: &Entry| -> bool {
-            self_only.contains(k) && bound.as_deref() != Some(&*e.ndn)
-        };
+        let entry_rule = self.entry_rule();
+        let absent_rule = self.absent_rule();
         let view = self.overlay_view();
         let ev = Evaluator::new(
             store,
@@ -266,7 +263,8 @@ impl Conn {
             self.env.now(),
             p.limits.max_filter_steps,
         )
-        .with_entry_hidden(&entry_rule)
+        .with_entry_hidden(&*entry_rule)
+        .with_entry_absent(&*absent_rule)
         .with_overlay(view.as_ref());
         matches!(
             ev.eval(
@@ -285,7 +283,7 @@ impl Conn {
         if self.persist.is_empty() {
             return Ok(());
         }
-        let Some(principal) = self.identity.principal().map(str::to_owned) else {
+        let Some(key) = self.overlay_key() else {
             return Ok(());
         };
         let h = Arc::clone(&self.h);
@@ -296,7 +294,7 @@ impl Conn {
         let mut list = std::mem::take(&mut self.persist);
         let mut result = Ok(());
         for ps in &mut list {
-            let (changes, _) = overlay.changes_since(&principal, ps.seen);
+            let (changes, _) = overlay.changes_since(&key, ps.seen);
             for c in changes {
                 ps.seen = c.seq;
                 if !self.change_matches(store, ps, &c) {
@@ -441,12 +439,12 @@ impl Conn {
         Ok(true)
     }
 
-    /// The principal's latest change sequence number.
+    /// The latest change sequence number of the view this connection reads.
     pub(crate) fn overlay_seq(&self) -> u64 {
-        let Some(principal) = self.identity.principal() else {
+        let Some(key) = self.overlay_key() else {
             return 0;
         };
-        self.h.overlay().map_or(0, |o| o.seq(principal))
+        self.h.overlay().map_or(0, |o| o.seq(&key))
     }
 
     /// Sends the incremental refresh of a sync search whose cookie carries `since`: the
@@ -456,7 +454,7 @@ impl Conn {
         ps: &Persistent,
         since: u64,
     ) -> Result<u64, EndReason> {
-        let Some(principal) = self.identity.principal().map(str::to_owned) else {
+        let Some(key) = self.overlay_key() else {
             return Ok(0);
         };
         let h = Arc::clone(&self.h);
@@ -464,7 +462,7 @@ impl Conn {
             return Ok(0);
         };
         let store = h.directory();
-        let (changes, _) = overlay.changes_since(&principal, since);
+        let (changes, _) = overlay.changes_since(&key, since);
         // Only the latest change of each entry matters to the client.
         let mut last: Vec<&ChangeRecord> = Vec::new();
         for c in changes.iter().rev() {
@@ -484,18 +482,18 @@ impl Conn {
         Ok(sent)
     }
 
-    /// Whether the principal's change log still covers changes after `since`.
+    /// Whether the change log still covers changes after `since`.
     pub(crate) fn sync_cookie_usable(&self, since: u64) -> bool {
-        let Some(principal) = self.identity.principal() else {
+        let Some(key) = self.overlay_key() else {
             return since == 0;
         };
         let Some(o) = self.h.overlay() else {
             return since == 0;
         };
-        let seq = o.seq(principal);
+        let seq = o.seq(&key);
         if since > seq {
             return false;
         }
-        !o.changes_since(principal, since).1
+        !o.changes_since(&key, since).1
     }
 }

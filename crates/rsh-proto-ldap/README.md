@@ -13,9 +13,10 @@ Everything an attacker could fingerprint comes from data (rule R1): the root ent
 dynamic values, result codes and diagnostic texts for every outcome (bind failures by
 account state included), controls, extended operations, SASL mechanisms, limits, paging
 cookies, attribute order and name case, BER length forms, tolerated encoding deviations,
-reactions to malformed input, referrals and pacing. One captured profile ships with the
-crate: `tests/fixtures/captured-openldap-2.6.10/` (see below). The other fixtures are
-invented and marked `UNVERIFIED`.
+reactions to malformed input, referrals and pacing. Two captured profiles ship with the
+crate: `tests/fixtures/captured-openldap-2.6.10/` (OpenLDAP) and
+`tests/fixtures/captured-samba-ad-4.22.11/` (an Active Directory domain controller, Samba);
+see below. The other fixtures are invented and marked `UNVERIFIED`.
 
 ## Public API
 
@@ -94,7 +95,10 @@ tokens), `msg` (every LDAP operation, controls, unknown operations kept raw), `f
 evaluation with a step budget), `persona`, `events`, `overlay`, `shapes`, `cldap`, and the
 private `server` (`mod.rs` framing/dispatch/reactions, `bind.rs`, `layer.rs` SASL security
 layer, `search.rs`, `plan.rs` index use, `order.rs` entry order, `control.rs` request
-controls, `ops.rs`, `persist.rs`).
+controls, `ops.rs`, `persist.rs`), `netlogon` (the domain controller's CLDAP ping),
+`positional` (filters read as a position in one buffer, the way liblber does). Private:
+`idforms` (`<GUID=..>`, `<SID=..>`, `<WKGUID=..>` bases and extended DNs), `rewrite`
+(ambiguous name resolution and value aliases), `sd` (SD flags), `phonetic` (`~=`).
 
 Elements the codec cannot interpret are kept as received and re-encode byte for byte:
 `ProtocolOp::Unknown` and `LdapMessage::trailing` hold the raw element; `Filter::Unknown`
@@ -143,8 +147,10 @@ negotiate one, with `may_negotiate_layer` on the mechanism or on the vendor (Sic
   unwrap (altered, replayed), is reported with its bytes and handled per
   `sasl.on_wrapped_traffic`; the connection cannot continue.
 - The layer survives a rebind and a failed bind; a new successful bind replaces it.
-- `sasl.response_buffer_bytes` gathers the messages of one answer into one buffer (0: one
-  buffer per message). impacket sends a search again unless its whole answer is in one.
+- `sasl.response_buffer_bytes` gathers the messages of one answer into buffers of that many
+  octets before sealing, the last one shorter (0: one buffer per message). impacket waits
+  for ever unless a whole answer arrives in one buffer. `encoding.write_gather_bytes` does
+  the same for the writes of a cleartext or TLS connection.
 
 Without a context, a negotiated layer cannot be provided: wrapped traffic is detected and
 handled per `sasl.on_wrapped_traffic`.
@@ -261,25 +267,31 @@ it stays in `PasswordModify.new_password`.
   that a request behind garbage is recorded as itself.
 - A token that a token exchange answers with a challenge is not kept as a credential.
 - A connection that the caller cancels (drops the future) records nothing more.
-- A request whose declared length is wrong moves the cut between requests. A password that
-  stands on that cut is not recorded whole.
+- A request whose declared length is wrong moves the cut between requests. Where the
+  engine finds a request that goes on behind that cut (`server/record.rs`, `cut_apart`), it
+  reads it whole, so a password that stands on the cut is in one credential.
 
 ## Passwords written through the overlay
 
 A password written by a password modify, or by an add or modify of a `plain` or
-`utf16le_quoted` password attribute, is what its author signs in with next, by simple bind or
-SASL PLAIN and as the old password of a later change. After a replacement the password
-before it is refused; a value added to the attribute is accepted beside it. A deleted account
-takes no password, and a renamed one keeps it under its new name. This holds for the author
-only (`LdapHandler::author`, by default the source address; a caller that knows the actor
-behind several addresses should answer with that): everybody else still meets the directory
-and the policy as they were. The policy sees every attempt, so its records are unchanged, and
-the persona's account-state rules still apply. At most 1024 accounts are kept per overlay,
-the oldest dropped. Only a SHA-256 digest of each password is kept, so its length does not
-matter.
+`utf16le_quoted` password attribute, is what signs in next, by simple bind or SASL PLAIN and
+as the old password of a later change. After a replacement the password before it is
+refused; a value added to the attribute is accepted beside it. A deleted account takes no
+password; a renamed one, and the accounts below a renamed subtree, keep theirs under the new
+names. `writes.visibility` says who meets a write, and a written password with it:
 
-Not covered: binds judged by a token exchange (NTLM, GSSAPI, SPNEGO), a value written as a
-hash (`{SSHA}…`), and the accounts below a renamed subtree.
+- `principal` (default): each bound identity sees its own writes; a written password holds
+  for the author who wrote it (`LdapHandler::author`, by default the source address).
+- `actor`: every session of one author sees what that author wrote, anonymous ones too, and
+  persistent searches and content synchronisation follow those changes. Nobody else does.
+- `shared`: everybody, as on a real server. Attackers meet each other's leftovers.
+
+The policy sees every attempt, so its records are unchanged, and the persona's account-state
+rules still apply. At most 1024 accounts are kept per overlay, the oldest dropped. Only a
+SHA-256 digest of each password is kept, so its length does not matter.
+
+Not covered: binds judged by a token exchange (NTLM, GSSAPI, SPNEGO) and a value written as
+a hash (`{SSHA}...`).
 
 ## Persona reference (`LdapPersona`, YAML or JSON)
 
@@ -291,37 +303,38 @@ inside flow lists (`["cn=a,dc=x"]`). `validate()` runs on load and rejects incom
 | Section | What it controls |
 |---|---|
 | `root_dse` | Root-entry attributes in wire order; values are text or rules (`time` with a format, `ticks`, `counter`, `text`/`hex`/`base64` with optional `honeytoken`); `on_request_only`; `anonymous_readable`. |
-| `encoding` | Length form per role (`message`, `protocol_op`, `constructed`, `primitive`: `minimal`/`long1`/`long2`/`long4`); empty serverSaslCreds on SASL success; echo of unknown extended names; explicit FALSE criticality on paged response controls. |
-| `tolerance` | Which BER deviations decode (and are reported) instead of being rejected, `wrong_tag` included. |
+| `encoding` | Length form per role (`message`, `protocol_op`, `constructed`, `primitive`: `minimal`/`long1`/`long2`/`long4`); empty serverSaslCreds on SASL success; echo of unknown extended names; explicit FALSE criticality on paged response controls; `control_refusal_as_extended`; `write_gather_bytes`. |
+| `tolerance` | Which BER deviations decode (and are reported) instead of being rejected, `wrong_tag` included; `sequence_only` (a stream not starting with a sequence); `positional_search` (read a search filter as liblber does). |
 | `limits` | Decode caps (message size, octets of the outer length, depth, elements, filter items/depth, attributes, values, controls), entries examined and filter steps per search, raw bytes per event. |
 | `results` | One `ResultSpec` (code, message template, `matched_dn` rule, referral) for **every** `Outcome` (a few newer ones are optional and fall back to another); templates use `{dn} {user} {oid} {attribute} {mechanism} {op} {code} {principal} {index} {class} {change} {other}`. |
 | `diagnostics` | Optional: per `Situation` (finer than an outcome: which write check failed, a repeated control, a root DSE write...) a `code`, `message` and `no_matched_dn`. Where the engine refuses anyway, an entry only changes the answer; the other situations are checked **only** when the persona has an entry. |
-| `bind` | Versions, anonymous/unauthenticated binds, bind-name forms (`dn`, `upn`, `down_level`, `plain`), `name_checked_first` (the name before the version and the method), account-state table (filter → bind-failure outcome, optionally only with the right password). |
-| `sasl` | Mechanisms (`exchange` through the token-exchange factory, `plain`, `refuse`), vendor authentication choices by tag (`discovery`, `negotiate`, `response`), reaction to security-layer traffic, max legs, `response_buffer_bytes` (at most 1 MiB), `plain_until_first_buffer`. |
-| `controls` | Recognised OIDs, their behaviour, `operations`, `conflicts_with` and `faults`. Behaviours: paged results, server-side sort, ManageDsaIT, assertion, subentries, pre-read, post-read, persistent search, content sync (refreshOnly and refreshAndPersist), VLV, no-operation, matched values, proxied authorization, permissive modify, relax rules, search options, session tracking, `declared` vendor controls with a BER-template response, ignore. |
+| `bind` | Versions (`accept_any_version`), anonymous/unauthenticated binds, bind-name forms (`dn`, `upn`, `down_level`, `plain`, `at_domain`), `name_checked_first` (the name before the version and the method), `accept_requires_entry`, `failed_bind_keeps_identity`, account-state table (filter → bind-failure outcome, optionally only with the right password). |
+| `sasl` | Mechanisms (`exchange` through the token-exchange factory, `plain`, `refuse`), vendor authentication choices by tag (`discovery`, `negotiate`, `response`), reaction to security-layer traffic, max legs, `response_buffer_bytes` (at most 1 MiB), `plain_until_first_buffer`, `results` (texts of SASL bind results where they differ), `always_send_creds`, `token_only_on_success`, `anonymous_exchange`, `require_protection_on_cleartext`, `refuse_protection_over_tls`, `require_channel_binding_over_tls`, `exact_mechanism_names`, `account_attribute` (look an exchange's user up by it when the domain finds nobody). |
+| `controls` | Recognised OIDs, their behaviour, `operations`, `conflicts_with` and `faults`. Behaviours: paged results, server-side sort, ManageDsaIT, assertion, subentries, pre-read, post-read, persistent search, content sync (refreshOnly and refreshAndPersist), VLV, no-operation, matched values, proxied authorization, permissive modify, relax rules, search options (domain scope and phantom root flags), session tracking, SD flags, show-deleted, change notification, extended DN, `declared` vendor controls with a BER-template response, ignore. |
 | `extended` | StartTLS, who-am-I template, password modify (generated passwords included; `verify_old_password` does not refuse an old password a simple bind would accept), cancel, a static answer, refuse. |
-| `access` | Never-returned attributes; privileged principals or filter; per class (anonymous / authenticated / privileged): search, compare, denial outcome, hidden attributes, hidden entries, size and time limits. |
+| `access` | Never-returned attributes; privileged principals or filter; per class (anonymous / authenticated / privileged): search, compare, denial outcome, hidden attributes, hidden entries, size and time limits; `bare_entry_attribute` (entries that carry it are listed to the unprivileged with no attributes). |
 | `paging` | Max page size, concurrent paged searches, cookie format (`random`, `counter` or entry id), total reporting, size-limit bypass, strict cookies, `signed_entry_cookie`. |
-| `malformed` | Reaction (`close`, `notice`, `notice_twice`, `respond`, `ignore`) to oversized, undecodable, bad-operation, over-limit, unknown and response-type messages; `assertion_value`, `control_surplus` (bytes after a control value), per-part reactions; notice responseName. |
-| `security` | Transport × method rules (e.g. clear-text simple binds → confidentiality required). Credentials are captured anyway. |
+| `malformed` | Reaction (`close`, `notice`, `notice_twice`, `respond`, `ignore`, `stall`: close when the next message comes) to oversized, undecodable, bad-envelope, bad-operation, over-limit, unknown and response-type messages; `assertion_value`, `control_surplus` (bytes after a control value), per-part reactions; notice responseName. |
+| `security` | Transport × method rules (e.g. clear-text simple binds → confidentiality required); `without_password` covers a simple bind that names a user and gives no password. Credentials are captured anyway. |
 | `start_tls` | Bytes pipelined after the request: `discard`, `close` or `feed` to the handshake; StartTLS after bind; `resets_identity`. |
 | `connection` | Idle timeout and its reaction, lifetime, operations per connection, read-ahead while streaming, `cancels_waiting` (a queued search is dropped once an unbind or bind is behind it), `close_grace_ms` (default 2000, at most 60 000) and `close_grace_bytes` (default 256 KiB, at most 16 MiB): what is still read once a write fails, and the most read to record what was received when a connection ends; `auth_wait_ms` (default 30 000, 1 to 600 000): the longest the authentication policy is waited for. |
 | `referrals` | Bases outside the naming contexts (`no_such_object` or `referral` URLs); continuation references. |
 | `pacing` | Response delay ranges (bind success/failure, search, other). |
-| `writes` | `refuse` or `overlay`; outcome for anonymous writes; overlay bounds; `checks_before_refusal`, `schema_checks` (overlay writes checked against the schema), `rename_subtrees` (modify-DN of non-leaf entries), `access`, `rename_access_first`, `operational`, `canonical_forms`, `replaced_attribute_last`. |
+| `writes` | `refuse` or `overlay`; `visibility` (`principal`, `actor`, `shared`); outcome for anonymous writes; overlay bounds; `checks_before_refusal`, `schema_checks` (overlay writes checked against the schema), `rename_subtrees` (modify-DN of non-leaf entries), `require_delete_old_rdn`, `access`, `rename_access_first`, `operational`, `canonical_forms`, `replaced_attribute_last`. |
 | `aliases` | Optional: alias object class, target attribute, hop limit, per-search dereference bound (RFC 4512 §2.6), `problem_matched` (matched DN of a dangling or looping alias); absent: aliases are ordinary entries. |
-| `matching` | Evaluation of unknown attributes, unknown object classes, unsupported rules, approximate match; attribute options (merged or distinct, `known_options`); `empty_assertion_undefined`; implicit objectClass presence; hidden attributes as Undefined; in-chain bounds. |
-| `search` | Selector keywords (`*`, `+`, `1.1` or others, `object_class_prefix` as in `@person`), attribute name case and order, `entry_order`, `field_order` (which fields are checked before the controls), range retrieval policy, outcomes for exhausted work and bad scope. |
-| `cldap` | Request/response caps, amplification factor, per-source token bucket, filter-as-parameters, ping attributes built from parts (`hex`, `assertion`, `value`), single datagram; optional `directory` (anonymous searches beyond the root entry, bounded by `max_entries`). |
+| `matching` | Evaluation of unknown attributes, unknown object classes, unsupported rules, approximate match (equality, or `metaphone_words` as slapd); ambiguous name resolution; attribute options (merged or distinct, `known_options`); `empty_assertion_undefined`; `ignore_dn_attributes`; implicit objectClass presence; hidden attributes as Undefined; in-chain bounds. |
+| `search` | Selector keywords (`*`, `+`, `1.1` or others, `object_class_prefix` as in `@person`), attribute name case and order, `entry_order`, `field_order` (which fields are checked before the controls), range retrieval policy (`beyond_empty`), `refuse_approx`, `ignore_client_size_limit`, `ignore_types_only`, `object_identifiers` (angle-bracket bases and their texts), outcomes for exhausted work and bad scope. |
+| `cldap` | Request/response caps, amplification factor (at most 64), per-source token bucket, `reply_bytes_per_second`, filter-as-parameters, ping attributes built from parts (`hex`, `assertion`, `value`), `netlogon` (the domain controller's record; `and_only`, `answers_unnamed`, `absent_version` and `unknown_aac` say which pings are answered and how), `omit_attributes`, `answer_bad_base`, single datagram; optional `directory` (anonymous searches beyond the root entry, bounded by `max_entries`). |
 
 ## Directory descriptor (`DirectoryDescriptor`)
 
-`schema` (attribute types with syntax, `sup`, `operational`, `sensitive`, `password` encoding;
+`schema` (attribute types with syntax, `sup`, `operational`, `sensitive`, `password` encoding,
+value aliases and text forms;
 matching rules by OID/name with kind `equality`/`ordering`/`bit_and`/`bit_or`/`in_chain`,
 `binary_transfer`, `strict_dn_attribute_types`, `reject_hex_dn_values`, `open_classes`),
 `naming_contexts`, `indexes`, `constructed` rules (`back_link`, `transitive`, `value`, `dn`,
-`has_subordinates`), `entries` (wire-ordered attributes; entry- and value-level
-`honeytoken`), optional inline `ldif` (RFC 2849 content records; `x-rsh-honeytoken` and
+`has_subordinates`), `entries` (wire-ordered attributes, `name;option` ones included;
+entry- and value-level `honeytoken`), optional inline `ldif` (RFC 2849 content records; `x-rsh-honeytoken` and
 `x-rsh-honeytoken;<attr>` pseudo-attributes). Store order is load order.
 
 `descriptors/heuristic-enumeration-shapes.yaml` is a **heuristic, unverified** table of
@@ -336,46 +349,107 @@ cites the scenario of `scenarios.yaml` it was read from, in the reference transc
 
 The `lab_scenarios` example replays the scenarios against a live server (`run`), compares two
 recordings (`compare`, `stable`), replays them against the engine in memory (`engine`),
-serves the engine on TCP for the lab's candidate slot (`serve`), and loads and validates the
-fixture (`check`: 80 results, 18 controls, 6 extended operations, 11 entries, 667 scenarios).
+serves the engine on TCP for the lab's candidate slot (`serve`, with `--cldap` for a persona
+that has a `cldap` section), and loads and validates the fixture (`check`).
 
-`tests/openldap_parity.rs` replays the scenarios against one handler and compares every
+`tests/openldap_parity.rs` replays the main scenarios against one handler and compares every
 frame the client receives. It does not compare `search-then-abandon-pipelined`, which the
-reference does not answer the same way twice. **The other 666 are identical.**
+reference does not answer the same way twice; the other 666 are identical.
+`tests/openldap_replays.rs` adds recordings of what was open before, all identical: 778
+searches, compares and assertion controls that do not read (the texts slapd has for each),
+144 `~=` searches (matched by sound, word by word), 21 steps of one session's writes as others
+meet them, 39 reads of attribute options in DNs, 39 reads of an entry that holds attributes
+with options and 3 writes of them. One limit remains: slapd reads 1000 nested filter
+operators, the engine stops at the persona's depth (at most 256) with slapd's text for a
+filter that is too deep.
 
 Also compared by hand against the live reference (those scripts are not in the repository),
-with no difference in what the client shows:
+with no difference in what the client shows, before the changes above:
 
 - 162 command lines of Apple's OpenLDAP clients (`ldapsearch`, `ldapwhoami`, `ldapcompare`,
   `ldappasswd`, `ldapadd`, `ldapmodify`, `ldapmodrdn`, `ldapdelete`, `ldapexop`);
 - 13 steps of Python `ldap3` 2.9.1 sessions;
 - nmap 7.98: `-sV`, `ldap-rootdse`, `ldap-search` (anonymous and as a user), `ldap-brute`.
 
+Tool verdicts (2026-12-24): the OpenLDAP 2.6.10 client tools and nmap 7.95 (`ldap-rootdse`,
+`ldap-search`) were run in one container against the lab reference and against the engine
+serving this profile, 24 command lines (their script is not in the repository): anonymous, user and StartTLS/LDAPS searches, `~=`,
+wrong password, bad DN, who-am-I, an unknown extended operation, compare, paging, sorting,
+VLV, subentries, content sync, an anonymous modify, a password change with the old and new
+password tried afterwards, and 12,000 searches on one connection. 23 outputs were the same.
+The other, a user's tree with operational attributes, differed in the values the reference
+image makes when it is built (`entryUUID`, `entryCSN`, create and modify times, the salted
+`userPassword`). One difference found by these runs is closed: the profile closed a
+connection after 10,000 operations where slapd answers on; the bound is now 1,000,000.
+
 Known differences from the reference, and choices not captured:
 
-- `~=` is a phonetic match on slapd; the engine compares for equality.
-- Some malformed search filters and assertion values. slapd has its own texts for them
-  ("error decoding filter", "decoding attrs error", "Error decoding attribute value
-  assertion", "Missing value in matching rule assertion") and sends no reply to one substring
-  case. The engine answers a general decoding error: 15 of 34 probed cases differ.
-- Writes stay in the view of the principal who made them, and so does the entry order that
-  follows from them. On slapd everybody sees a write.
-- A password changed through the overlay is accepted and the old one refused for the source
-  that changed it, and nobody else (see "Passwords written through the overlay"). On slapd
-  the change is everybody's.
-- A DN with an option in an RDN (`cn;lang-fr=x,…`): slapd accepts it, the engine answers that
-  the DN is invalid.
+- The persona shares writes between the sessions of one author (`writes.visibility:
+  actor`), not between everybody as slapd does: attackers do not meet each other's writes.
 - On a TLS port, bytes that are not TLS are answered by the caller's TLS layer. slapd closes
   without a word or waits for more.
 - The persistent-search event is emitted when the search is registered.
 - Transactions are modelled as a refusal with strongerAuthRequired.
 - The size bound for authenticated messages was not observed.
 
+## Captured profile: Samba 4.22.11 AD domain controller
+
+`tests/fixtures/captured-samba-ad-4.22.11/` holds a domain controller of the fictional
+domain `northwind-trading.example` (2462 entries), read from the lab reference
+`samba-ad-4.22.11`; `PROVENANCE.md` there says what was taken how, and what is assumed. It
+answers the root DSE, anonymous and authenticated searches, simple, SASL NTLM and
+GSS-SPNEGO binds with Active Directory's diagnostics (`data 52e`, `533`, `701`, `773`,
+`530`, `531`, the channel-binding and "Sign or Seal" refusals), signed and sealed sessions,
+the AD controls, and CLDAP netlogon pings.
+
+| Replay | What is compared | Result |
+|---|---|---|
+| `tests/samba_ad_replays.rs` | 440 LDAP and LDAPS conversations, every byte | 433 identical after blanking times, the change counter and the NTLM challenge; 5 sorted results identical as a set; 2 differ (below) |
+| the same | 184 CLDAP datagrams, each to a fresh responder | all identical |
+| the same | 24 paged searches of collectors: those of BloodHound.py 1.9.0 for `-c DCOnly` (read from its source; without `lastLogon` and `lastLogonTimestamp`) and common enumeration queries | all identical |
+| `tests/samba_ad_ntlm.rs` | 58 SASL NTLM / SPNEGO bind sequences with a search after each | all identical (a reset and an orderly close count as the same) |
+
+Client tools were run against the reference and against the engine on the same network
+(`capture/run.sh tools`, verdicts in `PROVENANCE.md`), among them nmap's LDAP scripts,
+`ldapsearch`, `net ads`, five impacket tools and ldapdomaindump: of 23 outputs all were
+identical against a reference that had already served logons, and 22 against a freshly
+started one (the last logon of one account).
+BloodHound.py and ldapdomaindump over NTLM end with a terminated session against both, over
+LDAPS too (checked with `--use-ldaps`), so no collector run with them succeeds against this
+reference; hence the recorded searches above, sent after a simple bind. windapsearch was not
+available to run.
+
+Known differences:
+
+- Logon history (`lastLogon`, `lastLogonTimestamp`, `logonCount`, `badPwdCount`) is what
+  the directory held when it was dumped; binds do not move it.
+- Sorted results whose keys are equal or missing come in the order of the reference's C
+  library sort, which the engine does not reproduce (the 5 above).
+- `(&(objectClass=*)(!(objectClass=zz)))` on a container the user may only list matches in
+  the engine and not on the reference; `(!(objectClass=zz))` alone matches on both.
+- The extended-DN control with a format other than 0 or 1 closes the connection; the
+  reference does so without TLS `close_notify`.
+- Where the reference resets the TCP connection (a plain message after a sealed or signed
+  bind, for one) the engine closes it in order: the engine cannot ask its stream to reset.
+- CLDAP is rate limited by the persona (4 datagrams at once, then 1 per second per source,
+  and an amplification cap); the reference is not. Deliberate: a decoy must not amplify.
+- No Kerberos (GSSAPI) binds: there is no context to hand to a security layer. `GSSAPI` is
+  listed in the root DSE, as on the reference.
+- An anonymous NTLM bind that asked for signing or sealing on a cleartext connection
+  succeeds, and the next message ends the connection; sealed traffic with the anonymous key
+  is not served.
+- `<GUID=..>`, `<SID=..>` and `<WKGUID=..>` work as a search base, not yet in compare, modify
+  or bind names.
+- Over TLS the reference waits for the rest of an oversized message; the engine reacts to
+  its length.
+- Change notification beyond a request being accepted was not observed, and the other
+  items under "Assumed" in `PROVENANCE.md`.
+
 ## Verified and assumed
 
-Verified by the crate's own tests (164 of them passed on 2026-12-22 on macOS
-arm64, with the container tests run against their images; without Docker those skip, passing,
-as the two in `interop_openldap` do where no OpenLDAP client tools are installed): codec known-answer vectors and
+Verified by the crate's own tests (on 2026-12-24, Linux x86_64, `cargo test` passed 206
+tests, `tests/scale.rs` among them, with the container images built and the OpenLDAP client
+tools installed; without those the container tests and `interop_openldap` skip, passing): codec known-answer vectors and
 round trips of every operation in every length form; each BER deviation rejected or tolerated and
 reported; unknown and surplus elements re-encoded exactly as received; filter tables;
 byte-exact answers of two differing personas; every bind outcome; SASL multi-leg exchanges
@@ -391,9 +465,9 @@ pipelined requests (`tests/recording.rs`), where passwords go whatever the state
 of the connection (`tests/secret_table.rs`), clients that close early, over loopback sockets
 (`tests/early_close.rs`), the written password at the next bind; property tests on arbitrary and mutated input
 (no panic, bounded, every connection ends, whatever decodes re-encodes to bytes that decode
-to the same message). `PROPTEST_CASES=<n>` sets the number of cases of the property tests in
-`tests/proptests.rs`. `tests/scale.rs` (100 000 entries, timed) is a performance test: it is
-not part of the count and was not run for this state of the code.
+to the same message). `tests/samba_ad_hostile.rs` bends the recorded datagrams and requests and
+serves them with the AD persona. `PROPTEST_CASES=<n>` sets the number of cases of the property tests in
+`tests/proptests.rs`. `tests/scale.rs` (100 000 entries) is timed.
 
 Against real peers, in containers (each test skips, passing, without Docker or its image).
 On Linux the containers share the host network. On macOS they are bridged and reach the host
@@ -426,8 +500,8 @@ in the `illustrative-*` fixtures is invented. Behaviour that is assumed rather t
 - Server-side sort sorts by the smallest value of each key, up to `max_entries`.
 - Persistent search, declared controls and static operations have no reference here: the
   OpenLDAP clients only decode them.
-- Approximate match is equality when enabled; no phonetic algorithm.
-- Control behaviours are captured from slapd only. Active Directory may differ in all of them.
+- Approximate match is equality unless the persona selects the phonetic one, which is
+  modelled on slapd's Metaphone coding of words and covered by the 144 recorded searches.
 - Abandon is honoured while a search streams (read-ahead is bounded by `max_read_ahead`).
 - Results of abandoned searches get no response; unbind closes without a response.
 - Idle and lifetime timeouts and pacing sleeps use the tokio clock; values and randomness
@@ -438,18 +512,12 @@ in the `illustrative-*` fixtures is invented. Behaviour that is assumed rather t
 - A SASL security layer needs an exchange that hands out a security context; rsh-proto-ntlm
   does, and no Kerberos (GSSAPI) context exists. No layer over GSSAPI wrap tokens has been
   tried.
-- The differences from slapd listed under "Captured profile": phonetic matching, the texts of
-  some malformed filters and assertions, writes and passwords that other sessions don't see.
-- Written passwords are not judged in token exchanges or when stored as hashes, do not follow
-  a renamed subtree, and are lost with the overlay at restart.
-- A request with a wrong declared length can leave the password on the cut in no credential.
-- A directory descriptor cannot hold attributes with options (they are rejected on load): only
-  written values have them.
-- Content sync serves only the principal's own overlay changes; no other source of change
-  exists. Persistent search behaves the same way.
+- Written passwords are not judged in token exchanges or when stored as hashes, and are lost
+  with the overlay at restart.
+- The differences listed under the two captured profiles.
 - Vendor change-tracking controls (dirsync and similar) are only as faithful as their
   `declared` template; they do not keep real change state.
 - CLDAP sends one event per datagram, rate-limited datagrams included; callers should
   aggregate.
-- Only one product profile exists (OpenLDAP 2.6.10). Active Directory and other products
-  still have to be captured (plan R1).
+- Two product profiles exist (OpenLDAP 2.6.10, Samba AD DC 4.22.11). Windows Active Directory
+  and other products are not captured.

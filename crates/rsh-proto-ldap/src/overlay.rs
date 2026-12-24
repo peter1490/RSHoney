@@ -1,11 +1,13 @@
-//! Per-principal write overlay: what an accepted honey account added, changed or deleted.
+//! Write overlay: what accepted writes added, changed or deleted.
 //!
-//! The overlay is never applied to the shared directory. Each principal sees its own changes
-//! on later reads (also on later connections, since the caller keeps one overlay per decoy),
-//! and nobody else does. Every principal's overlay is bounded in entries and bytes, and the
-//! number of principals is bounded too.
+//! The overlay is never applied to the shared directory. It is kept in views, each under a key
+//! that the persona's `writes.visibility` chooses: the bound principal (the default), the
+//! author of the connection, or one key for everybody. Sessions that read a view see its
+//! changes on later reads (also on later connections, since the caller keeps one overlay per
+//! decoy), and nobody else does. Every view is bounded in entries and bytes, and the number
+//! of views is bounded too.
 //!
-//! Every accepted write is also recorded in a bounded per-principal change log, which
+//! Every accepted write is also recorded in a bounded change log of its view, which
 //! persistent searches and content synchronisation read; waiters are woken on each change.
 
 use sha2::{Digest, Sha256};
@@ -641,6 +643,18 @@ impl WriteOverlay {
             }
         }
         Ok(())
+    }
+
+    /// Where `limit` views exist and `key` has none, drops the oldest view and its log, so
+    /// that a new author can still write.
+    pub(crate) fn make_room(&self, key: &str, limit: u32) {
+        let mut views = self.inner.lock();
+        if views.contains_key(key) || views.len() < limit as usize {
+            return;
+        }
+        if let Some((oldest, _)) = views.shift_remove_index(0) {
+            self.logs.lock().shift_remove(&oldest);
+        }
     }
 
     /// Sequence number of `principal`'s latest change (0: none).

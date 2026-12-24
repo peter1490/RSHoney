@@ -589,3 +589,97 @@ proptest! {
         res?;
     }
 }
+
+/// The reading of a persona with `positional_search`.
+fn positional() -> Tolerance {
+    Tolerance {
+        positional_search: true,
+        ..Tolerance::lenient()
+    }
+}
+
+/// Whether a positional reading takes the whole of `f` as the grammar does: no substrings
+/// filter it would give up on, and no extensible match the grammar refuses.
+fn read_whole(f: &Filter) -> bool {
+    match f {
+        Filter::And(items) | Filter::Or(items) => items.iter().all(read_whole),
+        Filter::Not(inner) => read_whole(inner),
+        Filter::Substrings(s) => {
+            let n = s.parts.len();
+            n > 0
+                && s.parts.iter().enumerate().all(|(i, p)| match p {
+                    SubstringPart::Initial(v) => i == 0 && !v.0.is_empty(),
+                    SubstringPart::Any(v) => !v.0.is_empty(),
+                    SubstringPart::Final(v) => i + 1 == n && !v.0.is_empty(),
+                })
+                // An `any` after the final, or a second final, is where the reading stops.
+                && s.parts
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .all(|p| !matches!(p, SubstringPart::Final(_)))
+        }
+        _ => true,
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: cases(1024), failure_persistence: None, ..ProptestConfig::default() })]
+
+    /// Read positionally, what is well formed reads as the grammar reads it.
+    #[test]
+    fn a_positional_reading_agrees_on_well_formed_requests(f in filter()) {
+        prop_assume!(read_whole(&f));
+        let request = LdapMessage::new(7, rsh_proto_ldap::ProtocolOp::SearchRequest(SearchRequest {
+            base: Octets::from(BASE),
+            scope: 2,
+            deref: 0,
+            size_limit: 0,
+            time_limit: 0,
+            types_only: false,
+            filter: f,
+            attributes: vec![Octets::from("cn"), Octets::from("+")],
+        }));
+        let wire = encode_minimal(&request);
+        let lim = DecodeLimits { max_filter_items: 4096, ..DecodeLimits::default() };
+        let tree = decode_message(&wire, lim, Tolerance::lenient()).expect("tree");
+        let read = decode_message(&wire, lim, positional()).expect("positional");
+        prop_assert_eq!(read.fault, None);
+        prop_assert_eq!(read.message, tree.message);
+        prop_assert_eq!(read.filter_raw, tree.filter_raw);
+    }
+
+    /// Whatever follows the fixed fields of a search, a positional reading ends, stays inside
+    /// the message and never panics.
+    #[test]
+    fn a_positional_reading_survives_any_bytes(
+        tail in proptest::collection::vec(prop_oneof![
+            Just(0x04u8), Just(0x30), Just(0xa0), Just(0xa3), Just(0xa4), Just(0xa9),
+            Just(0x87), Just(0x81), Just(0x00), Just(0x80), Just(0x7f), any::<u8>(),
+        ], 0..400),
+        op in prop_oneof![Just(0x63u8), Just(0x6e)],
+    ) {
+        let mut body = Vec::new();
+        if op == 0x63 {
+            body.extend_from_slice(&[4, 0, 0x0a, 1, 2, 0x0a, 1, 0, 2, 1, 0, 2, 1, 0, 1, 1, 0]);
+        } else {
+            body.extend_from_slice(&[4, 0]);
+        }
+        body.extend_from_slice(&tail);
+        let mut inner = vec![2, 1, 9];
+        inner.extend_from_slice(&ber::tlv(
+            ber::Tag::app(u32::from(op & 0x1f), true),
+            &body,
+            ber::LengthForm::Minimal,
+        ));
+        let wire = ber::tlv(ber::Tag::SEQUENCE, &inner, ber::LengthForm::Minimal);
+        let lim = DecodeLimits {
+            max_filter_depth: 8,
+            max_filter_items: 64,
+            ..DecodeLimits::default()
+        };
+        if let Ok(d) = decode_message(&wire, lim, positional()) {
+            prop_assert!(d.filter_raw.is_none_or(|raw| raw.len() <= wire.len()));
+        }
+    }
+}

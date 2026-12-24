@@ -25,14 +25,17 @@ use crate::dn;
 use crate::eval::{AttributeOptions, EntryView, Evaluator, Tri};
 use crate::events::{AnomalyKind, EndReason, IdentityClass, LdapEvent, SearchEvent};
 use crate::filter::{Filter, encode_filter};
+use crate::idforms::{self, BaseForm};
 use crate::msg::{Control, PartialAttribute, ProtocolOp, SearchRequest, SearchResultEntry};
 use crate::octets::Octets;
 use crate::overlay::{OverlayEntry, PrincipalView};
 use crate::persona::{
     AliasMatched, AliasPolicy, AttributeOrder, ControlKind, ControlOp, CookieFormat,
-    DeclaredResponse, NameCase, Outcome, OutsideMode, SearchField, Situation, TemplateInput,
+    DeclaredResponse, NameCase, ObjectIdentifiers, Outcome, OutsideMode, SearchField, Situation,
+    TemplateInput, Visibility,
 };
-use crate::schema::{self, DescriptionKind, RuleKind, Schema};
+use crate::positional::{ParseFault, ReadFailure};
+use crate::schema::{self, DescriptionKind, RuleKind, Schema, Syntax};
 use crate::store::{Attribute, DirectoryStore, Entry, EntryId};
 
 /// A candidate entry: in the store, or added to the principal's overlay.
@@ -60,6 +63,18 @@ pub(super) struct Selection {
     all_op: bool,
     /// By key, in request order; the first description of a key counts.
     explicit: IndexMap<String, Requested>,
+    /// What the SD flags control asked for; without it the descriptor attribute is not sent.
+    sd: Option<SdRequest>,
+    /// The extended DN control was sent: DNs carry identifiers, as text when `true`.
+    extended_dn: Option<bool>,
+}
+
+/// The SD flags control of one search.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SdRequest {
+    flags: u32,
+    /// Whether the SACL may be read.
+    privileged: bool,
 }
 
 impl Selection {
@@ -122,6 +137,42 @@ fn parse_paged(v: &[u8], ctx: &DecodeCtx) -> Option<(i64, Vec<u8>)> {
     }
     let cookie = c.octets(&cookie_t).ok()?;
     Some((size, cookie))
+}
+
+/// The flags of an SD flags control: SEQUENCE { Flags INTEGER } (MS-ADTS 3.1.1.3.4.1.11).
+fn parse_sd_flags(v: &[u8], ctx: &DecodeCtx) -> Option<u32> {
+    let mut r = Reader::new(v, ctx);
+    let seq = r.expect(Tag::SEQUENCE, "sd flags").ok()?;
+    let mut c = r.child(&seq).ok()?;
+    let flags = c.expect(Tag::INTEGER, "flags").ok()?;
+    let flags = c.integer(&flags).ok()?;
+    // A 32-bit value: clients send the high bit as a negative or a large integer.
+    u32::try_from(flags)
+        .ok()
+        .or_else(|| i32::try_from(flags).ok().map(|f| f as u32))
+}
+
+/// The format of an extended DN control value: `SEQUENCE { INTEGER }`.
+fn parse_extended_dn(v: &[u8], ctx: &DecodeCtx) -> Option<i64> {
+    let mut r = Reader::new(v, ctx);
+    let seq = r.expect(Tag::SEQUENCE, "extended dn").ok()?;
+    let mut c = r.child(&seq).ok()?;
+    let format = c.expect(Tag::INTEGER, "format").ok()?;
+    c.integer(&format).ok()
+}
+
+/// Whether `filter` has an approximate match anywhere.
+fn has_approx(filter: &Filter) -> bool {
+    let mut left = vec![filter];
+    while let Some(f) = left.pop() {
+        match f {
+            Filter::Approx(_) => return true,
+            Filter::And(items) | Filter::Or(items) => left.extend(items),
+            Filter::Not(inner) => left.push(inner),
+            _ => {}
+        }
+    }
+    false
 }
 
 fn encode_paged(size: i64, cookie: &[u8]) -> Vec<u8> {
@@ -275,6 +326,8 @@ pub(super) enum AssertionFault {
     /// No value, or an empty one.
     Missing(Situation),
     Undecodable,
+    /// Read positionally, it stops the server.
+    Read(ParseFault),
 }
 
 /// The filter carried by an assertion control value. Bytes after it are accepted where
@@ -286,6 +339,12 @@ pub(super) fn parse_assertion(
     let v = value.ok_or(AssertionFault::Missing(Situation::AssertionValueAbsent))?;
     if v.is_empty() {
         return Err(AssertionFault::Missing(Situation::AssertionValueEmpty));
+    }
+    if ctx.tolerance.positional_search {
+        return crate::positional::filter_of_value(v, ctx).map_err(|e| match e {
+            ReadFailure::Fault(f) => AssertionFault::Read(f),
+            ReadFailure::Limit(_) => AssertionFault::Undecodable,
+        });
     }
     let mut r = Reader::new(v, ctx);
     let t = r.read().map_err(|_| AssertionFault::Undecodable)?;
@@ -373,6 +432,88 @@ fn description_fault(f: &Filter) -> Option<Situation> {
     }
 }
 
+/// The text a server that reads a filter once, left to right, is left holding: every part of
+/// the filter may write or clear one message, and the last one to do so wins. Bounded by the
+/// decoding limits like [`description_fault`].
+fn hold_description_fault(f: &Filter, schema: &Schema, held: &mut Option<Situation>) {
+    fn text(d: &[u8]) -> Option<Situation> {
+        if d.is_empty() {
+            Some(Situation::FilterAttributeEmpty)
+        } else if !d.first().is_some_and(u8::is_ascii_alphanumeric)
+            || d.iter()
+                .any(|b| !b.is_ascii_alphanumeric() && !b"-;.".contains(b))
+        {
+            Some(Situation::FilterAttributeInvalid)
+        } else {
+            None
+        }
+    }
+    fn known<'a>(schema: &Schema, d: &'a [u8]) -> Option<&'a str> {
+        std::str::from_utf8(d).ok().filter(|d| schema.is_known(d))
+    }
+    // Pre-order, which is the order the parts were read in.
+    let mut next = vec![f];
+    while let Some(f) = next.pop() {
+        match f {
+            Filter::And(items) | Filter::Or(items) => next.extend(items.iter().rev()),
+            Filter::Not(inner) => next.push(inner),
+            Filter::Equality(a)
+            | Filter::GreaterOrEqual(a)
+            | Filter::LessOrEqual(a)
+            | Filter::Approx(a) => {
+                let invalid = text(&a.attribute);
+                match known(schema, &a.attribute) {
+                    // A value the attribute cannot hold clears what was held.
+                    Some(d) if invalid.is_none() => {
+                        if schema
+                            .normalize_value_of(&schema.canonical(d), schema.syntax(d), &a.value)
+                            .is_none()
+                            || (schema.canonical(d) == schema::OBJECT_CLASS_KEY
+                                && schema.class_key(&a.value).is_none())
+                        {
+                            *held = None;
+                        }
+                    }
+                    _ => *held = invalid,
+                }
+            }
+            Filter::Present(d) => {
+                if known(schema, d).is_none() {
+                    *held = None;
+                }
+            }
+            Filter::Substrings(_) => *held = None,
+            // A rule or a type the server does not have, or a rule of another syntax than
+            // the attribute's, is an error that clears what was held.
+            Filter::Extensible(e) => {
+                let rule = e
+                    .rule
+                    .as_ref()
+                    .map(|r| std::str::from_utf8(r).ok().and_then(|r| schema.rule(r)));
+                let attribute = e.attribute.as_deref().map(|a| known(schema, a));
+                let text = |s: schema::Syntax| {
+                    matches!(s, schema::Syntax::CaseIgnore | schema::Syntax::CaseExact)
+                };
+                let cleared = matches!(rule, Some(None))
+                    || matches!(attribute, Some(None))
+                    || matches!(
+                        (rule, attribute),
+                        (Some(Some(RuleKind::Equality(want))), Some(Some(a)))
+                            if want != schema.syntax(a) && !(text(want) && text(schema.syntax(a)))
+                    );
+                if cleared {
+                    *held = None;
+                }
+            }
+            Filter::Unknown { .. } => {
+                if crate::positional::is_abandoned_substrings(f) {
+                    *held = None;
+                }
+            }
+        }
+    }
+}
+
 /// The position number of a candidate: 1-based load order for stored entries, then the
 /// principal's added entries in write order.
 fn cand_number(c: &Cand, view: Option<&PrincipalView>, store_len: u64) -> u64 {
@@ -433,10 +574,28 @@ pub(super) struct Revealed {
 }
 
 impl Conn {
+    /// Under which key of the write overlay this connection reads and writes, if it reads
+    /// one at all.
+    pub(crate) fn overlay_key(&self) -> Option<String> {
+        match self.p.writes.visibility {
+            Visibility::Principal => self.identity.principal().map(str::to_owned),
+            Visibility::Actor => Some(self.h.author(&self.conn)),
+            Visibility::Shared => Some(String::new()),
+        }
+    }
+
+    /// Under which key the passwords written through the overlay are kept and looked up.
+    pub(crate) fn password_key(&self) -> String {
+        match self.p.writes.visibility {
+            Visibility::Shared => String::new(),
+            Visibility::Principal | Visibility::Actor => self.h.author(&self.conn),
+        }
+    }
+
     pub(crate) fn overlay_view(&self) -> Option<PrincipalView> {
-        let principal = self.identity.principal()?;
+        let key = self.overlay_key()?;
         let h = Arc::clone(&self.h);
-        let view = h.overlay()?.view(principal);
+        let view = h.overlay()?.view(&key);
         (!view.entries.is_empty()).then_some(view)
     }
 
@@ -489,6 +648,52 @@ impl Conn {
         }
     }
 
+    /// The normalised DNs of the partitions of a phantom root search.
+    fn partitions(&self) -> Vec<String> {
+        let schema = self.h.directory().schema();
+        self.operation
+            .phantom
+            .iter()
+            .flatten()
+            .filter_map(|p| schema.normalize_dn(p.as_bytes()).ok())
+            .collect()
+    }
+
+    /// The partitions strictly below `base` of a phantom root search.
+    fn phantom_roots(&self, base: &str) -> Vec<String> {
+        self.partitions()
+            .into_iter()
+            .filter(|p| p != base && dn::is_under(p, base))
+            .collect()
+    }
+
+    /// Puts `cands` of a phantom root search partition by partition, each in the order it
+    /// already has.
+    fn by_partition(&self, cands: &mut [Cand], store: &dyn DirectoryStore) {
+        let partitions = self.partitions();
+        if partitions.is_empty() {
+            return;
+        }
+        cands.sort_by_cached_key(|c| {
+            let ndn = match c {
+                Cand::Store(i) => store.entry(*i).map(|e| &*e.ndn),
+                Cand::Added(k) => Some(k.as_str()),
+            };
+            // The innermost partition holding the entry.
+            partitions
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| ndn.is_some_and(|n| dn::is_under(n, p)))
+                .max_by_key(|(_, p)| p.len())
+                .map_or(partitions.len(), |(i, _)| i)
+        });
+    }
+
+    /// The identifiers to write into DNs, and whether as text.
+    fn extended_dn(&self, sel: &Selection) -> Option<(&ObjectIdentifiers, bool)> {
+        Some((self.p.search.object_identifiers.as_ref()?, sel.extended_dn?))
+    }
+
     pub(super) fn selection(&self, attrs: &[Octets], schema: &Schema) -> Selection {
         let sel = &self.p.search.selectors;
         let mut s = Selection::default();
@@ -537,9 +742,12 @@ impl Conn {
                 } else {
                     schema.canonical(&base_raw)
                 };
-                s.explicit
-                    .entry(key)
-                    .or_insert(Requested { base_raw, range });
+                let asked = s.explicit.entry(key).or_insert(Requested {
+                    base_raw,
+                    range: None,
+                });
+                // `member` and `member;range=0-0` together are answered with the range.
+                asked.range = asked.range.or(range);
             }
         }
         let _ = only_none;
@@ -678,8 +886,16 @@ impl Conn {
     ) -> (SearchResultEntry, Revealed) {
         let mut rev = Revealed::default();
         let schema = store.schema();
+        let descriptor = self.p.controls.iter().find_map(|c| match &c.kind {
+            ControlKind::SdFlags { attribute } => Some(schema.canonical(attribute)),
+            _ => None,
+        });
+        let bare = source.is_some_and(|(e, _)| self.is_bare(e));
         let selected = |r: &AttrRef<'_>| -> bool {
-            if self.hidden_attr_on(&r.key, ndn) {
+            if bare || self.hidden_attr_on(&r.key, ndn) {
+                return false;
+            }
+            if sel.sd.is_none() && descriptor.as_deref() == Some(&*r.key) {
                 return false;
             }
             if sel.names(schema, &r.key) {
@@ -723,9 +939,28 @@ impl Conn {
                 },
                 Src::Root(i) => root_values.get(*i).cloned().unwrap_or_default(),
             };
+            let values = match sel.sd {
+                Some(sd) if descriptor.as_deref() == Some(&*r.key) => values
+                    .into_iter()
+                    .filter_map(|(v, t)| {
+                        crate::sd::select(&v, sd.flags, sd.privileged).map(|v| (v, t))
+                    })
+                    .collect(),
+                _ => values,
+            };
             if values.is_empty() {
                 continue;
             }
+            // The root entry's DNs are not typed by the schema: any value naming an entry.
+            let values = match self.extended_dn(sel) {
+                Some((ids, text)) if source.is_none() || schema.syntax(&r.key) == Syntax::Dn => {
+                    values
+                        .into_iter()
+                        .map(|(v, t)| (idforms::extended_dn(store, ids, &v, text).unwrap_or(v), t))
+                        .collect()
+                }
+                _ => values,
+            };
             let req = sel.find(&r.key);
             let base_name = match (self.p.search.attribute_names, req) {
                 (NameCase::AsRequested, Some(q)) if !r.key.contains(';') => q.base_raw.clone(),
@@ -751,6 +986,12 @@ impl Conn {
             let (lo, hi, ranged) = match (req.and_then(|q| q.range), range_policy) {
                 (Some((lo, hi)), rp) => {
                     if lo >= n {
+                        if rp.is_some_and(|rp| rp.beyond_empty) {
+                            attrs.push(PartialAttribute {
+                                name: Octets::from(format!("{base_name};range={lo}-*")),
+                                values: Vec::new(),
+                            });
+                        }
                         continue;
                     }
                     let mut h = hi.unwrap_or(n - 1).min(n - 1);
@@ -791,9 +1032,13 @@ impl Conn {
                 values: out_vals,
             });
         }
+        let dn = self
+            .extended_dn(sel)
+            .and_then(|(ids, text)| idforms::extended_dn(store, ids, dn_text.as_bytes(), text))
+            .map_or_else(|| Octets::from(dn_text), Octets);
         (
             SearchResultEntry {
-                dn: Octets::from(dn_text),
+                dn,
                 attributes: attrs,
             },
             rev,
@@ -829,6 +1074,13 @@ impl Conn {
 
     fn new_cookie(&mut self) -> Vec<u8> {
         match self.p.paging.as_ref().map(|p| p.cookie) {
+            Some(CookieFormat::Handle { start }) => {
+                let n = start.wrapping_add(self.cookie_counter);
+                self.cookie_counter = self.cookie_counter.wrapping_add(1);
+                let mut v = n.to_string().into_bytes();
+                v.push(0);
+                v
+            }
             Some(CookieFormat::Random { length }) => {
                 let mut v = vec![0u8; usize::from(length)];
                 self.env.fill_random(&mut v);
@@ -1156,6 +1408,29 @@ impl Conn {
         Ok(out)
     }
 
+    /// What is wrong with the request's scalar fields and base DN, in the persona's order.
+    pub(super) fn search_field_fault(&self, req: &SearchRequest) -> Option<Outcome> {
+        let p = &self.p;
+        let store = self.h.directory();
+        let scope_ok = (0..=2).contains(&req.scope) || (req.scope == 3 && p.search.children_scope);
+        p.search.field_order.iter().find_map(|field| match field {
+            SearchField::Scope => (!scope_ok).then_some(p.search.bad_scope),
+            SearchField::Deref => {
+                (!(0..=3).contains(&req.deref)).then(|| self.or_bad_scope(Outcome::SearchBadDeref))
+            }
+            SearchField::SizeLimit => {
+                (req.size_limit < 0).then(|| self.or_bad_scope(Outcome::SearchBadSizeLimit))
+            }
+            SearchField::TimeLimit => {
+                (req.time_limit < 0).then(|| self.or_bad_scope(Outcome::SearchBadTimeLimit))
+            }
+            SearchField::BaseDn => (!req.base.is_empty()
+                && !(p.search.object_identifiers.is_some() && idforms::is_angle_form(&req.base))
+                && store.schema().normalize_dn(&req.base).is_err())
+            .then_some(Outcome::InvalidDnSyntax),
+        })
+    }
+
     pub(crate) async fn search(
         &mut self,
         id: i64,
@@ -1175,24 +1450,22 @@ impl Conn {
             ..Tpl::default()
         };
         // Request fields.
-        let scope_ok = (0..=2).contains(&req.scope) || (req.scope == 3 && p.search.children_scope);
-        let bad = p.search.field_order.iter().find_map(|field| match field {
-            SearchField::Scope => (!scope_ok).then_some(p.search.bad_scope),
-            SearchField::Deref => {
-                (!(0..=3).contains(&req.deref)).then(|| self.or_bad_scope(Outcome::SearchBadDeref))
-            }
-            SearchField::SizeLimit => {
-                (req.size_limit < 0).then(|| self.or_bad_scope(Outcome::SearchBadSizeLimit))
-            }
-            SearchField::TimeLimit => {
-                (req.time_limit < 0).then(|| self.or_bad_scope(Outcome::SearchBadTimeLimit))
-            }
-            SearchField::BaseDn => (!req.base.is_empty()
-                && schema.normalize_dn(&req.base).is_err())
-            .then_some(Outcome::InvalidDnSyntax),
-        });
-        if let Some(o) = bad {
+        if let Some(o) = self.search_field_fault(&req) {
             return self.search_done(id, o, &tpl, ev, None, t0, None).await;
+        }
+        let mut req = req;
+        if p.search.ignore_client_size_limit {
+            req.size_limit = 0;
+        }
+        if p.search.ignore_types_only {
+            req.types_only = false;
+        }
+        // Values in text forms and ambiguous names (the record keeps what was sent).
+        let approx = p.search.refuse_approx && has_approx(&req.filter);
+        if let Some(f) =
+            crate::rewrite::rewrite(&req.filter, schema, p.matching.ambiguous_name.as_ref())
+        {
+            req.filter = f;
         }
         // Controls.
         let ctx = DecodeCtx::new(p.limits.decode, p.tolerance);
@@ -1205,6 +1478,9 @@ impl Conn {
         let mut vlv: Option<(VlvRequest, VlvSpec)> = None;
         let mut declared: Vec<Control> = Vec::new();
         let mut subentries: Option<(String, bool)> = None;
+        let mut sd_flags: Option<u32> = None;
+        let mut show_deleted = false;
+        let mut extended_dn: Option<bool> = None;
         for (i, c) in controls.iter().enumerate() {
             let oid = lossy(&c.oid);
             let value = c.value.as_ref().map(|v| v.0.as_slice());
@@ -1250,6 +1526,12 @@ impl Conn {
                         }
                     }
                 }
+                ControlKind::SdFlags { .. } => {
+                    match value.and_then(|v| parse_sd_flags(v, &ctx)) {
+                        Some(flags) => sd_flags = Some(flags),
+                        None => fail = Some(Outcome::UnavailableCriticalExtension),
+                    }
+                }
                 ControlKind::ManageDsaIt => match self.manage_dsa_it_fault(c, manage) {
                     Some(situation) => {
                         tpl.situation = Some(situation);
@@ -1257,6 +1539,30 @@ impl Conn {
                     }
                     None => manage = true,
                 },
+                ControlKind::ShowDeleted { .. } => show_deleted = true,
+                ControlKind::ExtendedDn { other_format } => {
+                    match value.map(|v| parse_extended_dn(v, &ctx)) {
+                        None => extended_dn = Some(false),
+                        Some(Some(0)) => extended_dn = Some(false),
+                        Some(Some(1)) => extended_dn = Some(true),
+                        Some(Some(_)) => {
+                            return self
+                                .react(other_format, Some(id), None, &tpl, EndReason::Malformed)
+                                .await;
+                        }
+                        Some(None) => fail = Some(Outcome::UnavailableCriticalExtension),
+                    }
+                }
+                ControlKind::Notification { max_per_connection } => {
+                    // Every change under the base, and nothing that is there already.
+                    psearch = Some(PsearchReq {
+                        types: 15,
+                        changes_only: true,
+                        return_ecs: false,
+                        ecn_oid: None,
+                        max: max_per_connection,
+                    })
+                }
                 ControlKind::Subentries { object_class } => {
                     match value.and_then(|v| parse_boolean(v, &ctx)) {
                         Some(b) => subentries = Some((object_class, b)),
@@ -1275,6 +1581,15 @@ impl Conn {
                     }
                     Err(AssertionFault::Missing(situation)) => {
                         tpl.situation = Some(situation);
+                        fail = Some(Outcome::ProtocolError);
+                    }
+                    Err(AssertionFault::Read(fault)) => {
+                        tpl.situation = Situation::of_fault(fault);
+                        if let Some(r) = p.malformed.assertion_value {
+                            return self
+                                .react(r, Some(id), None, &tpl, EndReason::Malformed)
+                                .await;
+                        }
                         fail = Some(Outcome::ProtocolError);
                     }
                 },
@@ -1406,13 +1721,29 @@ impl Conn {
                 _ => None,
             });
         }
-        let sel = self.selection(&req.attributes, schema);
+        let mut sel = self.selection(&req.attributes, schema);
+        sel.sd = sd_flags.map(|flags| SdRequest {
+            flags,
+            privileged: self.identity.class() == IdentityClass::Privileged,
+        });
+        sel.extended_dn = extended_dn;
+        // A phantom root may search from the empty base.
+        if req.base.is_empty()
+            && req.scope == 2
+            && let Some(last) = self.operation.phantom.as_ref().and_then(|o| o.last())
+        {
+            req.base = Octets::from(last.clone());
+        }
         // Root entry.
         if req.base.is_empty() {
             if req.scope != 0 {
-                return self
-                    .search_done(id, Outcome::RootDseNonBase, &tpl, ev, None, t0, None)
-                    .await;
+                let policy = self.class_policy();
+                let o = if p.root_dse.access_checked_first && !policy.search {
+                    policy.denied
+                } else {
+                    Outcome::RootDseNonBase
+                };
+                return self.search_done(id, o, &tpl, ev, None, t0, None).await;
             }
             return self.root_dse(id, &req, &sel, &tpl, ev, t0).await;
         }
@@ -1422,11 +1753,47 @@ impl Conn {
                 .search_done(id, policy.denied, &tpl, ev, None, t0, None)
                 .await;
         }
-        let Ok(base_ndn) = schema.normalize_dn(&req.base) else {
+        let named = p
+            .search
+            .object_identifiers
+            .as_ref()
+            .filter(|_| idforms::is_angle_form(&req.base))
+            .map(|ids| (ids, idforms::resolve_base(store, ids, &req.base)));
+        let base_ndn = match named {
+            Some((_, BaseForm::Entry(ndn))) => ndn,
+            Some((ids, form)) => {
+                let (outcome, diagnostic) = match form {
+                    BaseForm::Malformed => (Outcome::InvalidDnSyntax, &ids.malformed),
+                    BaseForm::UnknownForm => (Outcome::InvalidDnSyntax, &ids.unknown_form),
+                    BaseForm::NoContainer(container) => {
+                        tpl.other = container;
+                        (Outcome::NoSuchObject, &ids.no_container)
+                    }
+                    _ => (Outcome::NoSuchObject, &ids.unknown),
+                };
+                tpl.fault = Some(Box::new(diagnostic.clone()));
+                return self
+                    .search_done(id, outcome, &tpl, ev, None, t0, None)
+                    .await;
+            }
+            None => match schema.normalize_dn(&req.base) {
+                Ok(ndn) => ndn,
+                Err(_) => {
+                    return self
+                        .search_done(id, Outcome::InvalidDnSyntax, &tpl, ev, None, t0, None)
+                        .await;
+                }
+            },
+        };
+        if self.enforces(Situation::SearchBaseEmptyValue)
+            && dn::Dn::parse(&req.base)
+                .is_ok_and(|d| d.rdns.iter().flatten().any(|a| a.value.is_empty()))
+        {
+            tpl.situation = Some(Situation::SearchBaseEmptyValue);
             return self
                 .search_done(id, Outcome::InvalidDnSyntax, &tpl, ev, None, t0, None)
                 .await;
-        };
+        }
         if !store
             .naming_contexts()
             .iter()
@@ -1501,13 +1868,15 @@ impl Conn {
             || view
                 .as_ref()
                 .is_some_and(|v| v.get(&base_ndn).is_some() && store.lookup(&base_ndn).is_none());
+        if approx {
+            return self
+                .search_done(id, Outcome::ApproxRefused, &tpl, ev, None, t0, None)
+                .await;
+        }
         // Access-aware evaluator.
         let hidden_fn = self.hidden_keys();
-        let self_only = self.self_only_keys();
-        let bound = self.bound_ndn.clone();
-        let entry_rule = move |k: &str, e: &Entry| -> bool {
-            self_only.contains(k) && bound.as_deref() != Some(&*e.ndn)
-        };
+        let entry_rule = self.entry_rule();
+        let absent_rule = self.absent_rule();
         let evaluator = Evaluator::new(
             store,
             &p.matching,
@@ -1515,8 +1884,18 @@ impl Conn {
             self.env.now(),
             p.limits.max_filter_steps,
         )
-        .with_entry_hidden(&entry_rule)
+        .with_entry_hidden(&*entry_rule)
+        .with_entry_absent(&*absent_rule)
         .with_overlay(view.as_ref());
+        // What a server that reads the request once holds as its diagnostic text: the search
+        // filter is read first, then the assertion control's.
+        let held = p.tolerance.positional_search.then(|| {
+            let mut held = None;
+            for f in std::iter::once(&req.filter).chain(assertion.as_ref()) {
+                hold_description_fault(f, schema, &mut held);
+            }
+            held
+        });
         if let Some(f) = &assertion
             && !matches!(
                 evaluator.eval(
@@ -1529,6 +1908,7 @@ impl Conn {
                 Ok(Tri::True)
             )
         {
+            tpl.situation = held.flatten().filter(|s| self.enforces(*s));
             return self
                 .search_done(id, Outcome::AssertionFailed, &tpl, ev, None, t0, None)
                 .await;
@@ -1603,6 +1983,8 @@ impl Conn {
         let mut offset = 0usize;
         let mut resume_after: Option<u64> = None;
         let mut page_size: Option<usize> = None;
+        // The cookie of the page resumed, which a handle keeps.
+        let mut resumed: Option<Vec<u8>> = None;
         let entry_id_cookie = match p.paging.as_ref().map(|pp| pp.cookie) {
             Some(CookieFormat::EntryId {
                 length,
@@ -1675,12 +2057,18 @@ impl Conn {
                     }
                     Some(i) => {
                         let st = self.pages.remove(i);
+                        if matches!(
+                            paging.as_ref().map(|pp| pp.cookie),
+                            Some(CookieFormat::Handle { .. })
+                        ) {
+                            resumed = Some(st.cookie.clone());
+                        }
                         if paging.as_ref().is_some_and(|pp| pp.strict_cookie) && st.signature != sig
                         {
                             return self
                                 .search_done(
                                     id,
-                                    Outcome::PagingInvalidCookie,
+                                    Outcome::PagingCookieMismatch,
                                     &tpl,
                                     ev,
                                     None,
@@ -1733,6 +2121,12 @@ impl Conn {
                 if let Some(b) = base_id.filter(|_| !base_added) {
                     cands.extend(store.children(b).into_iter().map(Cand::Store));
                 }
+                // A phantom root takes each partition below the base from its own root.
+                for root in self.phantom_roots(&base_ndn) {
+                    if let Some(id) = store.lookup(&root) {
+                        cands.extend(store.children(id).into_iter().map(Cand::Store));
+                    }
+                }
             }
             _ => {
                 let planned = if deref_searching {
@@ -1761,6 +2155,12 @@ impl Conn {
                         if let Some(b) = base_id.filter(|_| !base_added) {
                             let mut ids = Vec::new();
                             store.subtree(b, &mut ids);
+                            // The partitions below the base have trees of their own.
+                            for root in self.phantom_roots(&base_ndn) {
+                                if let Some(id) = store.lookup(&root) {
+                                    store.subtree(id, &mut ids);
+                                }
+                            }
                             cands.extend(
                                 ids.into_iter()
                                     .filter(|&i| req.scope != 3 || i != b)
@@ -1781,6 +2181,49 @@ impl Conn {
                 {
                     cands.push(Cand::Added(k.clone()));
                 }
+            }
+        }
+        // What is below a continuation point under the base is in another partition: it is
+        // referred to, not returned.
+        if req.scope != 0
+            && !p.referrals.continuations.is_empty()
+            && self.operation.phantom.is_none()
+        {
+            let behind: Vec<String> = p
+                .referrals
+                .continuations
+                .iter()
+                .filter_map(|c| schema.normalize_dn(c.at.as_bytes()).ok())
+                .filter(|at| *at != base_ndn && dn::is_under(at, &base_ndn))
+                .collect();
+            if !behind.is_empty() {
+                cands.retain(|c| {
+                    let ndn = match c {
+                        Cand::Store(i) => store.entry(*i).map(|e| &*e.ndn),
+                        Cand::Added(k) => Some(k.as_str()),
+                    };
+                    ndn.is_none_or(|n| !behind.iter().any(|at| dn::is_under(n, at)))
+                });
+            }
+        }
+        // Deleted entries are returned only with the control that asks for them.
+        if !show_deleted {
+            for s in &p.controls {
+                let ControlKind::ShowDeleted { attribute } = &s.kind else {
+                    continue;
+                };
+                let key = schema.canonical(attribute);
+                cands.retain(|c| {
+                    let entry = match c {
+                        Cand::Store(i) => store.entry(*i),
+                        Cand::Added(_) => None,
+                    };
+                    !entry.and_then(|e| e.get(&key)).is_some_and(|a| {
+                        a.values
+                            .iter()
+                            .any(|v| v.bytes.eq_ignore_ascii_case(b"TRUE"))
+                    })
+                });
             }
         }
         // Entry order (persona `search.entry_order`).
@@ -1817,6 +2260,15 @@ impl Conn {
                 &p.search.entry_order,
                 &estimates,
             );
+            super::order::by_index(
+                &mut cands,
+                store,
+                view.as_ref(),
+                &req.filter,
+                req.scope,
+                &p.search.entry_order,
+            );
+            self.by_partition(&mut cands, store);
         }
         if deref_searching
             && req.scope != 0
@@ -1896,6 +2348,7 @@ impl Conn {
                 max_entries,
                 too_many_result,
                 bad_key_result,
+                omit_response,
             },
             _oid,
             critical,
@@ -2034,7 +2487,7 @@ impl Conn {
                 cands = keyed.into_iter().map(|(_, c)| c).collect();
                 pre_evaluated = true;
             }
-            sort_ctl = Some(Control {
+            sort_ctl = (!*omit_response).then(|| Control {
                 oid: Octets::from(response_oid.as_str()),
                 criticality: None,
                 value: Some(Octets(encode_sort_result(code, bad_attr.as_deref()))),
@@ -2326,18 +2779,52 @@ impl Conn {
             return Ok(());
         }
         // Continuation references.
-        if outcome == Outcome::Success && next_offset.is_none() && !manage && req.scope != 0 {
-            for c in &p.referrals.continuations {
-                let Ok(at) = schema.normalize_dn(c.at.as_bytes()) else {
+        let due = if p.referrals.with_first_page {
+            offset == 0
+        } else {
+            next_offset.is_none()
+        };
+        if outcome == Outcome::Success
+            && due
+            && !manage
+            && !self.operation.no_references
+            && req.scope != 0
+        {
+            let ats: Vec<Option<String>> = p
+                .referrals
+                .continuations
+                .iter()
+                .map(|c| schema.normalize_dn(c.at.as_bytes()).ok())
+                .collect();
+            let scheme = if self.implicit_tls { "ldaps" } else { "ldap" };
+            for (c, at) in p.referrals.continuations.iter().zip(&ats) {
+                let Some(at) = at else {
                     continue;
                 };
-                let (_, parent) = dn::split_first(&at);
+                let (_, parent) = dn::split_first(at);
                 let include = match req.scope {
                     1 => parent == base_ndn,
                     _ => dn::is_under(parent, &base_ndn),
                 };
-                if include {
-                    let uris = c.urls.iter().map(|u| Octets::from(u.as_str())).collect();
+                // What is below another reference of the scope is behind it.
+                let behind = || {
+                    ats.iter().flatten().any(|d| {
+                        d != at
+                            && d != &base_ndn
+                            && dn::is_under(at, d)
+                            && dn::is_under(d, &base_ndn)
+                    })
+                };
+                if include && !behind() {
+                    let suffix = match req.scope {
+                        1 => p.referrals.one_level_suffix.as_str(),
+                        _ => "",
+                    };
+                    let uris = c
+                        .urls
+                        .iter()
+                        .map(|u| Octets::from(format!("{}{suffix}", u.replace("{scheme}", scheme))))
+                        .collect();
                     self.send_msg(id, ProtocolOp::SearchResultReference(uris), None)
                         .await?;
                     ev.references += 1;
@@ -2353,8 +2840,9 @@ impl Conn {
         {
             let cookie = match next_offset {
                 Some(off) => {
-                    let cookie = match (entry_id_cookie, last_number) {
-                        (Some((len, le)), Some(n)) => encode_number_cookie(n, len, le),
+                    let cookie = match (entry_id_cookie, last_number, resumed.take()) {
+                        (Some((len, le)), Some(n), _) => encode_number_cookie(n, len, le),
+                        (_, _, Some(handle)) => handle,
                         _ => self.new_cookie(),
                     };
                     self.pages.push(PageState {
@@ -2372,7 +2860,10 @@ impl Conn {
                 }
                 None => Vec::new(),
             };
-            let total = if p.paging.as_ref().is_some_and(|pp| pp.report_total) {
+            let report = p.paging.as_ref().is_some_and(|pp| {
+                pp.report_total && !(pp.total_zero_on_last_page && next_offset.is_none())
+            });
+            let total = if report {
                 let mut n = start as u64 + matched_total;
                 if next_offset.is_some() {
                     n = if pre_evaluated {
@@ -2437,7 +2928,11 @@ impl Conn {
         let resp = (!resp.is_empty()).then_some(resp);
         // A description no attribute can have matches nothing, which some servers say.
         if outcome == Outcome::Success {
-            tpl.situation = description_fault(&req.filter).filter(|s| self.enforces(*s));
+            let described = match held {
+                Some(held) => held,
+                None => description_fault(&req.filter),
+            };
+            tpl.situation = described.filter(|s| self.enforces(*s));
         }
         self.search_done(id, outcome, &tpl, ev, resp, t0, None)
             .await
@@ -2547,16 +3042,17 @@ impl Conn {
         };
         let none = |_: &str| false;
         let evaluator = Evaluator::new(store, &p.matching, &none, now, p.limits.max_filter_steps);
-        let matched = matches!(
-            evaluator.eval(
-                &req.filter,
-                EntryView {
-                    entry: &entry,
-                    id: None
-                }
-            ),
-            Ok(Tri::True)
-        );
+        let matched = p.root_dse.ignore_filter
+            || matches!(
+                evaluator.eval(
+                    &req.filter,
+                    EntryView {
+                        entry: &entry,
+                        id: None
+                    }
+                ),
+                Ok(Tri::True)
+            );
         if matched {
             let refs: Vec<AttrRef<'_>> = p
                 .root_dse
@@ -2578,7 +3074,7 @@ impl Conn {
                 None,
                 None,
                 sel,
-                req.types_only,
+                req.types_only && !p.search.ignore_types_only,
                 &values,
             );
             for (tok, attr) in rev.tokens {

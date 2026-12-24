@@ -220,6 +220,7 @@ fn extend(p: &mut LdapPersona) {
             max_entries: 1000,
             too_many_result: 11,
             bad_key_result: 16,
+            omit_response: false,
         },
     );
     control(

@@ -1,0 +1,68 @@
+# NTLMSSP / SPNEGO persona (rsh-proto-ntlm schema) of the lab reference `samba-ad-4.22.11`:
+# Samba 4.22.11 AD domain controller NWT-DC01 of the domain NORTHWIND. Read from the
+# CHALLENGE messages and SPNEGO answers in the reference's SASL bind captures (PROVENANCE.md).
+# The flag rules are those of the standalone smbd of rsh-proto-ntlm's captured-samba-4.22.11
+# fixture, with the domain target type; they were not observed one flag at a time here.
+
+identity:
+  nb_computer_name: NWT-DC01
+  nb_domain_name: NORTHWIND
+  dns_computer_name: nwt-dc01.northwind-trading.example
+  dns_domain_name: northwind-trading.example
+  os_version: { major: 6, minor: 1, build: 0, revision: 15 }
+flags:
+  echo:
+    - NEGOTIATE_56
+    - NEGOTIATE_KEY_EXCH
+    - NEGOTIATE_128
+    - NEGOTIATE_EXTENDED_SESSIONSECURITY
+    - NEGOTIATE_ALWAYS_SIGN
+    - NEGOTIATE_SEAL
+    - NEGOTIATE_SIGN
+    - REQUEST_TARGET
+    - NEGOTIATE_OEM
+    - NEGOTIATE_UNICODE
+  always: "NEGOTIATE_NTLM|NEGOTIATE_VERSION"
+  rules:
+    - client_has: [REQUEST_TARGET]
+      set: [NEGOTIATE_TARGET_INFO, TARGET_TYPE_DOMAIN]
+    - client_has: [NEGOTIATE_UNICODE]
+      clear: [NEGOTIATE_OEM]
+target_name:
+  source: { kind: nb_domain_name }
+  when: if_requested
+  target_type: domain
+target_info:
+  - kind: nb_domain_name
+  - kind: nb_computer_name
+  - kind: dns_domain_name
+  - kind: dns_computer_name
+  - kind: timestamp
+  - kind: eol
+layout:
+  version_field: always
+  payload_order: [target_name, target_info]
+  alignment: 1
+  empty_field_offset: position
+  reserved: "0000000000000000"
+  trailing_padding: 0
+spnego:
+  hint_mechs:
+    - "1.2.840.48018.1.2.2"
+    - "1.2.840.113554.1.2.2"
+    - "1.3.6.1.4.1.311.2.2.10"
+  hint_name: "not_defined_in_RFC4178@please_ignore"
+  supported_mech_in_first_response: true
+  non_preferred_state: request_mic
+  preferred_without_token_state: accept_incomplete
+  repeat_supported_mech: true
+  mech_list_mic: if_client_sent
+  reject_token: false
+  raw_ntlm_passthrough: true
+checks:
+  channel_bindings: { enforcement: none }
+limits:
+  max_token_len: 65536
+  max_av_pairs: 16
+  max_legs: 4
+  max_mech_types: 8

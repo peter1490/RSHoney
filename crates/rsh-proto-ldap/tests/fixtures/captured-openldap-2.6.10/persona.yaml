@@ -74,6 +74,10 @@ tolerance:
   # flt-sub-empty*: a substrings filter with an empty list is accepted.
   empty_substrings: true
   # mal-indefinite-length closes; mal-constructed-string is not reassembled (see wrong_tag).
+  # flt-*, mf-*, fz-*: the filter, the attribute list and the filter of an assertion control
+  # are read positionally, as slapd's liblber reads them (an element is bounded by the
+  # message alone; what one reader leaves the next one reads).
+  positional_search: true
   indefinite_length: false
   high_tag_form: false
   constructed_string: false
@@ -87,7 +91,7 @@ limits:
     max_depth: 200
     max_elements: 100000
     max_filter_items: 8192
-    max_filter_depth: 128
+    max_filter_depth: 256
     max_attributes: 256
     max_values: 10000
     max_controls: 16
@@ -461,6 +465,8 @@ malformed:
     - { part: controls, reaction: { action: notice, outcome: notice_bad_controls } }
     # mal-search-missing-filter.
     - { part: search_attributes, reaction: { action: notice, outcome: notice_bad_attributes } }
+    # mf-*: a filter that stops the positional reading; the diagnostic is the situation's.
+    - { part: search_filter, reaction: { action: notice, outcome: notice_bad_filter } }
     # mal-abandon-not-integer, mal-abandon-not-integer-then-search.
     - { part: abandon, reaction: { action: ignore } }
     # mal-missing-op.
@@ -481,15 +487,20 @@ connection:
   idle_timeout_secs: 900
   idle_reaction: { action: close }
   max_connection_secs: 3600
-  max_operations: 10000
+  # An engine bound too. slapd sets none that a client meets: it answered 12,000 searches on
+  # one connection (ldapsearch -f, tool verdicts in the crate README).
+  max_operations: 1000000
   over_operations: { action: close }
   max_read_ahead: 128
 referrals:
   outside: { mode: no_such_object }
 writes:
-  # add-*, delete-*, modify-*, moddn-*, w-*: kept in the principal's private overlay; the
-  # DN, the naming context (add), the bind and the entry are checked in slapd's order.
+  # add-*, delete-*, modify-*, moddn-*, w-*: kept in an overlay; the DN, the naming context
+  # (add), the bind and the entry are checked in slapd's order.
   mode: overlay
+  # vis-*: what one session wrote, every other session of the same actor meets, as it would
+  # on slapd. Actors do not see each other's writes (`shared` would, as slapd does).
+  visibility: actor
   anonymous: stronger_auth_required
   checks_before_refusal: true
   schema_checks: true
@@ -532,6 +543,14 @@ diagnostics:
   # tr-ctl-order.
   manage_dsa_it_value: { code: 2, message: "manageDSAit control value not absent" }
   # as-absent, as-empty.
+  # mf-*: what a filter that stops the reading is answered with.
+  # tg-depth-*: slapd refuses the 1001st nested operator; the engine stops at 256 (its cap).
+  filter_too_deep: { code: 2, message: "filter nested too deeply" }
+  filter_undecodable: { code: 2, message: "error decoding filter" }
+  filter_assertion_undecodable: { code: 2, message: "Error decoding attribute value assertion" }
+  filter_matching_rule_undecodable: { code: 2, message: "Error parsing matching rule assertion" }
+  filter_matching_value_missing: { code: 2, message: "Missing value in matching rule assertion" }
+  filter_dn_attributes_undecodable: { code: 2, message: "Error decoding dnattrs matching rule assertion" }
   assertion_value_absent: { code: 2, message: "assert control value is absent" }
   assertion_value_empty: { code: 2, message: "assert control value is empty" }
   # opt-compare-2.
@@ -629,9 +648,12 @@ aliases:
 matching:
   # filter-unknown-attribute, filter-not-unknown-attribute: no results either way.
   unknown_attribute: undefined
+  # ng-*: (!(nosuch=*)) matches nothing.
+  unknown_present: undefined
   unsupported_rule: undefined
-  # filter-approx.
+  # filter-approx, ap-*: `~=` on text compares by sound (metaphone, word by word).
   approx: evaluate
+  approx_algorithm: metaphone_words
   objectclass_always_present: true
   # filter-userpassword-present-anon.
   hidden_is_undefined: true

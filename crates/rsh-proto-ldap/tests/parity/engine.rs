@@ -129,12 +129,18 @@ pub struct RustlsUpgrader {
 
 impl RustlsUpgrader {
     pub fn self_signed() -> Self {
+        Self::self_signed_with_certificate().0
+    }
+
+    /// A throw-away self-signed certificate, and its DER bytes.
+    pub fn self_signed_with_certificate() -> (Self, Vec<u8>) {
         let ck = rcgen::generate_simple_self_signed(vec!["ldap.northwind-trading.example".into()])
             .expect("cert");
         let cert = ck.cert.der().clone();
+        let der = cert.to_vec();
         let key = rustls::pki_types::PrivateKeyDer::try_from(ck.signing_key.serialize_der())
             .expect("key");
-        Self::with(vec![cert], key)
+        (Self::with(vec![cert], key), der)
     }
 
     pub fn from_pem(cert: &Path, key: &Path) -> Self {
