@@ -10,16 +10,16 @@ use std::time::Duration;
 use common::*;
 use rsh_base::{Env, TestEnv};
 use rsh_proto_kerberos::crypto::{self, Etype, Key};
-use rsh_proto_kerberos::der::{DecodeLimits, Decoder, Tolerances};
-use rsh_proto_kerberos::events::{AnomalyKind, KdcEventKind};
+use rsh_proto_kerberos::der::{self, DecodeLimits, Decoder, Tag, Tolerances};
+use rsh_proto_kerberos::events::{AnomalyKind, CredentialVerdict, KdcEventKind};
 use rsh_proto_kerberos::msg::error::decode_method_data;
 use rsh_proto_kerberos::msg::fast::{
-    FastArmor, FastArmoredReq, FastReq, FastResponse, decode_fast_reply,
+    FastArmor, FastArmoredReq, FastReq, FastResponse, MAX_CERTIFICATES, decode_fast_reply,
 };
 use rsh_proto_kerberos::msg::kpasswd;
 use rsh_proto_kerberos::msg::{
     ApReq, Authenticator, Checksum, EncKrbPrivPart, EncryptedData, EncryptionKey, KString,
-    KerberosFlags, KrbPriv, PaData, app, flags, padata,
+    KerberosFlags, KrbPriv, PaData, PrincipalName, app, flags, padata,
 };
 use rsh_proto_kerberos::pac::{
     PacError, PacSubject, buffer_type, build_pac, find_pac, parse_pac, verify_pac,
@@ -439,6 +439,93 @@ async fn many_types_times_many_challenges_are_answered_in_linear_time() {
     let rep = reply.rep();
     let response = armor.open(&rep.padata.as_deref().unwrap_or_default()[0].value);
     assert!(response.finished.is_some(), "the right challenge verified");
+}
+
+/// A PA-PK-AS-REQ whose SignedData repeats its `[0]` certificates element `elements` times,
+/// with `per` minimal certificates in each.
+fn pkinit_with_certificates(elements: usize, per: usize) -> PaData {
+    let seq = |parts: &[Vec<u8>]| der::sequence_of(parts.iter().cloned());
+    let explicit = |inner: &[u8]| der::tlv(Tag::context(0), inner);
+    let oid = |v: &[u8]| der::tlv(Tag::universal(6, false), v);
+    let set = |v: &[u8]| der::tlv(Tag::universal(17, true), v);
+    // Serial number, signature, issuer, validity, subject, public key: as small as they get.
+    let tbs = seq(&[
+        der::integer(1),
+        seq(&[]),
+        seq(&[]),
+        seq(&[]),
+        seq(&[]),
+        seq(&[]),
+    ]);
+    let certificates = explicit(&seq(&[tbs]).repeat(per));
+    let mut signed_data = vec![der::integer(3), set(&[]), seq(&[oid(&[0x2a])])];
+    signed_data.extend(std::iter::repeat_n(certificates, elements));
+    signed_data.push(set(&[]));
+    let content_info = seq(&[oid(&[0x2a]), explicit(&seq(&signed_data))]);
+    let implicit = Tag {
+        class: 2,
+        constructed: false,
+        number: 0,
+    };
+    PaData::new(
+        padata::PA_PK_AS_REQ,
+        seq(&[der::tlv(implicit, &content_info)]),
+    )
+}
+
+/// The sender chooses the number of certificate elements and the length of the client name:
+/// what one request puts into events must not grow with their product. The limit on
+/// certificates is one for the request, and a name repeated in events is cut.
+#[tokio::test]
+async fn many_certificates_times_a_long_name_make_events_of_the_size_of_the_request() {
+    let mut persona = persona_a();
+    persona.transport.datagram.max_request_bytes = 65_507;
+    persona.decoding.limits.max_elements = 65_536;
+    let d = Decoy::new(persona);
+    let mut req = Req::as_req("x", &[18], d.now());
+    let part = KString::general("n".repeat(100));
+    req.cname = Some(PrincipalName {
+        name_type: 1,
+        components: vec![part; 200],
+        extra: Vec::new(),
+    });
+    req.padata.push(pkinit_with_certificates(40, 8));
+    let request = req.encode();
+    assert!(request.len() < 65_507, "{} octets", request.len());
+    d.udp(&request).await;
+
+    let events = d.events();
+    let size: usize = events
+        .iter()
+        .map(|e| serde_json::to_vec(e).map_or(usize::MAX, |v| v.len()))
+        .sum();
+    assert!(
+        size < 16 * request.len(),
+        "{size} octets of events for a request of {}",
+        request.len()
+    );
+    let mut certificates = 0;
+    let mut named = 0;
+    for e in &events {
+        match &e.kind {
+            KdcEventKind::Credential(c) => {
+                let user = c.credential.username.as_deref().unwrap_or_default();
+                assert!(user.starts_with("nnn"), "{user}");
+                assert!(user.len() <= 2_100, "{} octets of name", user.len());
+                if c.verdict == CredentialVerdict::CertificateOffered {
+                    certificates += 1;
+                }
+            }
+            KdcEventKind::Extension(x) if x.kind == "pkinit" => named += 1,
+            // The request itself keeps every component.
+            KdcEventKind::Request(r) => {
+                assert_eq!(r.client.as_ref().map(|c| c.components.len()), Some(200));
+                assert_eq!(r.raw, request);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((certificates, named), (MAX_CERTIFICATES, MAX_CERTIFICATES));
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -26,6 +26,9 @@ impl Serialize for KString {
     }
 }
 
+/// Octets of text after which the printable form of a string or a name is cut.
+const DISPLAY_LIMIT: usize = 1024;
+
 /// Printable form of attacker-supplied bytes: valid UTF-8 with control characters escaped,
 /// otherwise every non-printable byte as `\xNN`. Bounded to 1 KiB of output.
 pub fn escape(bytes: &[u8]) -> String {
@@ -33,7 +36,7 @@ pub fn escape(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(s) => {
             for c in s.chars() {
-                if out.len() >= 1024 {
+                if out.len() >= DISPLAY_LIMIT {
                     out.push('…');
                     break;
                 }
@@ -48,7 +51,7 @@ pub fn escape(bytes: &[u8]) -> String {
         }
         Err(_) => {
             for &b in bytes {
-                if out.len() >= 1024 {
+                if out.len() >= DISPLAY_LIMIT {
                     out.push('…');
                     break;
                 }
@@ -128,13 +131,23 @@ impl PrincipalName {
         }
     }
 
-    /// Components joined by `/`, escaped.
+    /// Components joined by `/`, escaped, and cut (with `…`) once it passes 1 KiB.
+    ///
+    /// The sender chooses the number of components, and this text is copied into every event
+    /// that names the principal. The request record keeps every component.
     pub fn display(&self) -> String {
-        self.components
-            .iter()
-            .map(KString::display)
-            .collect::<Vec<_>>()
-            .join("/")
+        let mut out = String::new();
+        for (i, c) in self.components.iter().enumerate() {
+            if out.len() >= DISPLAY_LIMIT {
+                out.push('…');
+                break;
+            }
+            if i > 0 {
+                out.push('/');
+            }
+            out.push_str(&c.display());
+        }
+        out
     }
 
     /// The component bytes.

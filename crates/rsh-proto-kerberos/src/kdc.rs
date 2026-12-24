@@ -2840,11 +2840,18 @@ fn issue_as(
     }
     let echo_tgs_name = p.names.tgt_sname_as_requested
         && !(canonicalize && p.names.tgt_sname_canonical_if_requested);
-    let sname = if is_tgt && !echo_tgs_name {
+    let mut sname = if is_tgt && !echo_tgs_name {
         ctx.krbtgt()
     } else {
         body.sname.clone().unwrap_or_else(|| ctx.krbtgt())
     };
+    // The ticket-granting service of a trusted realm is renamed the same way.
+    if canonicalize
+        && p.names.tgt_sname_canonical_if_requested
+        && is_krbtgt_for_us(p, &sname) == Some(false)
+    {
+        sname.name_type = p.names.krbtgt_name_type;
+    }
     let session = Key::random(session_etype, ctx.env);
     let subject = HintSubject::of(pr);
     let mut encrypted_pa_data = p
@@ -2977,6 +2984,33 @@ fn reject_ticket(ctx: &Ctx<'_>, mut rec: PresentedRecord, why: TicketRejection) 
     ctx.emit(KdcEventKind::TicketPresented(rec));
 }
 
+/// The record of a presented ticket, emitted once: when [`send`](Self::send) is called, or
+/// when the exchange ends without it.
+struct TicketReport<'c, 'a> {
+    ctx: &'c Ctx<'a>,
+    rec: Option<PresentedRecord>,
+    /// The ticket does not serve this request.
+    refused: bool,
+}
+
+impl TicketReport<'_, '_> {
+    fn send(&mut self) {
+        if let Some(rec) = self.rec.take() {
+            if self.refused {
+                reject_ticket(self.ctx, rec, TicketRejection::NotTgt);
+            } else {
+                self.ctx.emit(KdcEventKind::TicketPresented(rec));
+            }
+        }
+    }
+}
+
+impl Drop for TicketReport<'_, '_> {
+    fn drop(&mut self) {
+        self.send();
+    }
+}
+
 async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer {
     let p = ctx.persona;
     let outer = req;
@@ -3035,7 +3069,14 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
             || ((o.has(flags::FORWARDED) || o.has(flags::PROXY))
                 && p.tgs_exchange.forward_service_tickets)
     };
-    let served_with_service_key = with_service_key(&body.kdc_options);
+    // Under FAST the options that count are the armored ones, which are not open yet.
+    let armor = p
+        .fast
+        .as_ref()
+        .filter(|cfg| cfg.tgs && outer.padata_of(pa::PA_FX_FAST).is_some());
+    let served_with_service_key = with_service_key(&body.kdc_options)
+        || armor.is_some()
+            && (p.tgs_exchange.renew_service_tickets || p.tgs_exchange.forward_service_tickets);
     let check_before_refusing = p.tgs_exchange.name_client_of_service_tickets
         || (other_realm_tgs && answers(ctx, ErrorCase::TgsServerInstance));
     if !is_tgs {
@@ -3109,13 +3150,8 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
     ectx.crealm = Some(etp.crealm.bytes.clone());
     let (now, _) = ctx.now();
     let skew = i64::from(p.clock_skew_secs);
-    let renew = body.kdc_options.has(flags::RENEW);
-    let limit = if renew {
-        etp.renew_till.as_ref().map_or(etp.endtime.unix, |r| r.unix)
-    } else {
-        etp.endtime.unix
-    };
-    if limit < now.saturating_sub(skew) {
+    // Whatever is asked, a renewal included: renew-till does not extend the ticket's life.
+    if etp.endtime.unix < now.saturating_sub(skew) {
         reject_ticket(ctx, rec, TicketRejection::Expired);
         return error(ctx, ectx, Outcome::TicketExpired);
     }
@@ -3133,11 +3169,15 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
                     .as_ref()
                     .is_none_or(|n| same_name(p, &n.parts(), &t.sname.parts())))
     };
-    let refused_as_tgt = not_for_own_server(body);
-    if refused_as_tgt {
-        reject_ticket(ctx, rec, TicketRejection::NotTgt);
-    } else {
-        ctx.emit(KdcEventKind::TicketPresented(rec));
+    // The ticket is reported once: now, or for an armored request when the body that decides
+    // is open (or when the request is refused before that).
+    let mut report = TicketReport {
+        ctx,
+        rec: Some(rec),
+        refused: not_for_own_server(body),
+    };
+    if armor.is_none() {
+        report.send();
     }
 
     // Authenticator.
@@ -3233,8 +3273,8 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
     };
 
     // An armored request: from here on the body and padata are the ones inside the armor.
-    let armored = match p.fast.as_ref() {
-        Some(cfg) if cfg.tgs && outer.padata_of(pa::PA_FX_FAST).is_some() => {
+    let armored = match armor {
+        Some(cfg) => {
             match crate::fast::open_tgs(ctx, cfg, outer, &pa_tgs.value, &skey, subkey.as_ref()) {
                 Ok((inner, state)) => {
                     armored_event(ctx, &inner, true);
@@ -3250,13 +3290,15 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
                 }
             }
         }
-        _ => None,
+        None => None,
     };
     let req = armored.as_ref().unwrap_or(outer);
     let body = &req.body;
     // Inside FAST it is the armored options that count.
     let renew = body.kdc_options.has(flags::RENEW);
-    let refused_as_tgt = refused_as_tgt || not_for_own_server(body);
+    let refused_as_tgt = not_for_own_server(body);
+    report.refused = refused_as_tgt;
+    report.send();
 
     // Extensions: recorded, answered per persona, never implemented.
     let ext = |kind: &'static str, detail: String, honoured: bool| {
@@ -3267,91 +3309,109 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
         }));
     };
     let opts = &body.kdc_options;
-    if opts.has(flags::POSTDATED) {
+    // What is asked beyond a ticket is recorded first, whatever then answers the request.
+    let postdate = opts.has(flags::POSTDATED)
+        // may-postdate is the ticket flag of the same number.
+        || (opts.has(flags::ALLOW_POSTDATE)
+            && !etp.flags.has(flags::ALLOW_POSTDATE)
+            && answers(ctx, ErrorCase::TgsAllowPostdate));
+    if postdate {
         ext("postdate", hex::encode(&opts.bits), false);
-        return error(ctx, ectx, Outcome::BadOption);
-    }
-    // may-postdate is the ticket flag of the same number.
-    if opts.has(flags::ALLOW_POSTDATE)
-        && !etp.flags.has(flags::ALLOW_POSTDATE)
-        && answers(ctx, ErrorCase::TgsAllowPostdate)
-    {
-        ext("postdate", hex::encode(&opts.bits), false);
-        return error_case(ctx, ectx, Outcome::BadOption, ErrorCase::TgsAllowPostdate);
     }
     if opts.has(flags::VALIDATE) {
         ext("validate", hex::encode(&opts.bits), false);
-        return error(ctx, ectx, Outcome::ValidateRefused);
     }
     // An empty list of additional tickets is a list without the ticket.
     let tickets = body.additional_tickets.as_deref().unwrap_or_default();
     let no_second_ticket = tickets.is_empty() && answers(ctx, ErrorCase::TgsNoSecondTicket);
-    if opts.has(flags::ENC_TKT_IN_SKEY) {
+    let second_ticket_missing = (Outcome::BadOption, Some(ErrorCase::TgsNoSecondTicket));
+    let mut deferred = None;
+    // The refusal of an extension, answered after the faults of the ordinary options.
+    let extension = if opts.has(flags::ENC_TKT_IN_SKEY) {
         ext("user_to_user", hex::encode(&opts.bits), false);
         ctx.signal(SignalKind::Delegation, "user_to_user");
-        if no_second_ticket {
-            return error_case(ctx, ectx, Outcome::BadOption, ErrorCase::TgsNoSecondTicket);
-        }
-        return error(ctx, ectx, Outcome::UserToUserRefused);
-    }
-    // S4U padata that does not decode, and cname-in-addl-tkt without its ticket, are faults
-    // a server finds only after it has looked up the server asked for.
-    let deferred = s4u_fault(ctx, req).or_else(|| {
-        (opts.has(flags::CNAME_IN_ADDL_TKT)
-            && tickets.is_empty()
-            && answers(ctx, ErrorCase::TgsCnameNoTicket))
-        .then_some((Outcome::DelegationRefused, ErrorCase::TgsCnameNoTicket))
-    });
-    if deferred.is_some() {
-        ext("delegation", hex::encode(&opts.bits), false);
-        ctx.signal(SignalKind::Delegation, "s4u");
-    }
-    if deferred.is_none()
-        && let Some(fu) = req
-            .padata_of(pa::PA_FOR_USER)
-            .or_else(|| req.padata_of(pa::PA_FOR_X509_USER))
-    {
-        let mut d4 = ctx.decoder();
-        let detail = match PaForUser::decode(&mut d4, &fu.value) {
-            Ok(f) => format!("{}@{}", f.user_name.display(), f.user_realm.display()),
-            Err(_) => format!("padata {}", fu.padata_type),
-        };
-        ext("s4u2self", detail, false);
-        ctx.signal(SignalKind::Delegation, "s4u2self");
-        return error(ctx, ectx, Outcome::S4uRefused);
-    }
-    let unasked = !opts.has(flags::CNAME_IN_ADDL_TKT) && p.tgs_exchange.ignore_unasked_tickets;
-    if deferred.is_none()
-        && (opts.has(flags::CNAME_IN_ADDL_TKT) || (!tickets.is_empty() && !unasked))
-    {
-        let detail = tickets.first().map_or_else(String::new, |t| {
-            format!("{}@{}", t.sname.display(), t.realm.display())
+        Some(if no_second_ticket {
+            second_ticket_missing
+        } else {
+            (Outcome::UserToUserRefused, None)
+        })
+    } else {
+        // S4U padata that does not decode, and cname-in-addl-tkt without its ticket, are
+        // faults a server finds only after it has looked up the server asked for.
+        deferred = s4u_fault(ctx, req).or_else(|| {
+            (opts.has(flags::CNAME_IN_ADDL_TKT)
+                && tickets.is_empty()
+                && answers(ctx, ErrorCase::TgsCnameNoTicket))
+            .then_some((Outcome::DelegationRefused, ErrorCase::TgsCnameNoTicket))
         });
-        ext("s4u2proxy", detail, false);
-        ctx.signal(SignalKind::Delegation, "s4u2proxy");
-        if no_second_ticket {
-            return error_case(ctx, ectx, Outcome::BadOption, ErrorCase::TgsNoSecondTicket);
+        let for_user = req
+            .padata_of(pa::PA_FOR_USER)
+            .or_else(|| req.padata_of(pa::PA_FOR_X509_USER));
+        let unasked = !opts.has(flags::CNAME_IN_ADDL_TKT) && p.tgs_exchange.ignore_unasked_tickets;
+        if deferred.is_some() {
+            ext("delegation", hex::encode(&opts.bits), false);
+            ctx.signal(SignalKind::Delegation, "s4u");
+            None
+        } else if let Some(fu) = for_user {
+            let mut d4 = ctx.decoder();
+            let detail = match PaForUser::decode(&mut d4, &fu.value) {
+                Ok(f) => format!("{}@{}", f.user_name.display(), f.user_realm.display()),
+                Err(_) => format!("padata {}", fu.padata_type),
+            };
+            ext("s4u2self", detail, false);
+            ctx.signal(SignalKind::Delegation, "s4u2self");
+            Some((Outcome::S4uRefused, None))
+        } else if opts.has(flags::CNAME_IN_ADDL_TKT) || (!tickets.is_empty() && !unasked) {
+            let detail = tickets.first().map_or_else(String::new, |t| {
+                format!("{}@{}", t.sname.display(), t.realm.display())
+            });
+            ext("s4u2proxy", detail, false);
+            ctx.signal(SignalKind::Delegation, "s4u2proxy");
+            Some(if no_second_ticket {
+                second_ticket_missing
+            } else {
+                (Outcome::DelegationRefused, None)
+            })
+        } else {
+            None
         }
-        return error(ctx, ectx, Outcome::DelegationRefused);
-    }
+    };
     let forwarded = opts.has(flags::FORWARDED);
     let proxy = opts.has(flags::PROXY);
     let rules = p.tgs_exchange.option_server_rules;
-    // A server with these rules has looked up the server asked for, and found the S4U faults,
-    // before it judges an option.
-    if rules
-        && (forwarded || proxy || renew)
-        && p.realm_matches(&body.realm.bytes)
-        && let Some(sname) = &body.sname
-    {
-        match resolve_target(ctx, sname, false) {
-            Ok(_) => {}
-            Err(Outcome::ServerUnknown | Outcome::CrossRealmRefused)
-                if referral_for(ctx, sname, opts.has(flags::CANONICALIZE)).is_some() => {}
-            Err(o) => return error(ctx, ectx, o),
+    // These options are about a ticket already issued: no referral answers for its server.
+    let about_issued = forwarded
+        || proxy
+        || renew
+        || opts.has(flags::VALIDATE)
+        || opts.has(flags::ENC_TKT_IN_SKEY);
+    // A server with these rules has read the realm, and has looked up the server asked for and
+    // found the S4U faults, before it judges an option.
+    if rules {
+        if !p.realm_matches(&body.realm.bytes) {
+            return error_case(
+                ctx,
+                ectx,
+                Outcome::CrossRealmRefused,
+                ErrorCase::TgsWrongRealm,
+            );
         }
-        if let Some((outcome, case)) = deferred {
-            return error_case(ctx, ectx, outcome, case);
+        if (about_issued || postdate || opts.has(flags::ALLOW_POSTDATE))
+            && let Some(sname) = &body.sname
+        {
+            match resolve_target(ctx, sname, false) {
+                Ok(_) => {}
+                Err(Outcome::ServerUnknown | Outcome::CrossRealmRefused)
+                    if !about_issued
+                        && referral_for(ctx, sname, opts.has(flags::CANONICALIZE)).is_some() => {}
+                Err(Outcome::CrossRealmRefused) if about_issued => {
+                    return error(ctx, ectx, Outcome::ServerUnknown);
+                }
+                Err(o) => return error(ctx, ectx, o),
+            }
+            if let Some((outcome, case)) = deferred {
+                return error_case(ctx, ectx, outcome, case);
+            }
         }
     }
     let proxied_tgt = rules
@@ -3378,6 +3438,16 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
             };
         }
     }
+    if postdate {
+        return if opts.has(flags::POSTDATED) {
+            error(ctx, ectx, Outcome::BadOption)
+        } else {
+            error_case(ctx, ectx, Outcome::BadOption, ErrorCase::TgsAllowPostdate)
+        };
+    }
+    if opts.has(flags::VALIDATE) {
+        return error(ctx, ectx, Outcome::ValidateRefused);
+    }
     if renew {
         let honoured = p.tgs_exchange.renew == crate::persona::Allow::Allow
             && etp.flags.has(flags::RENEWABLE)
@@ -3399,6 +3469,12 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
     }
     if proxied_tgt {
         return error_case(ctx, ectx, Outcome::ForwardRefused, ErrorCase::TgsProxyTgt);
+    }
+    if let Some((outcome, case)) = extension {
+        return match case {
+            Some(c) => error_case(ctx, ectx, outcome, c),
+            None => error(ctx, ectx, outcome),
+        };
     }
 
     if !p.realm_matches(&body.realm.bytes) {
@@ -3537,7 +3613,10 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
         let end = till.min(now.saturating_add(lifetime)).min(etp.endtime.unix);
         (end, asked_renew_till(end))
     };
-    if endtime <= now && !(p.tickets.past_endtime && !renew && till <= now) {
+    // A ticket that has ended, within the clock skew, still buys tickets that end with it.
+    let from_ended =
+        p.tgs_exchange.issue_from_ended_ticket && !renew && endtime == etp.endtime.unix;
+    if endtime <= now && !from_ended && !(p.tickets.past_endtime && !renew && till <= now) {
         return error(ctx, ectx, Outcome::NeverValid);
     }
     if opts.has(flags::DISABLE_TRANSITED_CHECK) && answers(ctx, ErrorCase::TgsTransitCheckDisabled)

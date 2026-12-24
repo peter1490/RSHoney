@@ -873,6 +873,10 @@ pub struct TgsConfig {
     /// presented ticket's addresses either way.
     #[serde(default)]
     pub reply_addresses_only_when_changed: bool,
+    /// A ticket whose end time has passed, but by less than the clock skew, is still answered
+    /// with tickets that end when it does. Without this such a request is `NEVER_VALID`.
+    #[serde(default)]
+    pub issue_from_ended_ticket: bool,
     /// Copy the request's enc-authorization-data and the presented ticket's authorization data
     /// into the new ticket. Absent: request authorization data is ignored.
     #[serde(default)]

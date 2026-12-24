@@ -25,8 +25,8 @@ use rsh_proto_kerberos::pac::resign_pac;
 use rsh_proto_kerberos::persona::ServiceReferral;
 use rsh_proto_kerberos::state::{SealedSecrets, TicketStore};
 use rsh_proto_kerberos::{
-    DatagramAction, DecoyState, HeuristicTable, KdcDatagram, KdcHandler, KdcPersona, KdcServices,
-    MemoryPrincipalStore, serve_connection, serve_kpasswd_connection,
+    DatagramAction, DecoyState, EventLog, HeuristicTable, KdcDatagram, KdcEventKind, KdcHandler,
+    KdcPersona, KdcServices, MemoryPrincipalStore, serve_connection, serve_kpasswd_connection,
 };
 use serde_json::Value;
 use sha2::Sha256;
@@ -230,6 +230,7 @@ struct Engine {
     handler: Arc<dyn KdcHandler>,
     udp: KdcDatagram,
     kpasswd: KdcDatagram,
+    log: EventLog,
     /// Milliseconds since the epoch the engine's clock stands at.
     now_ms: u64,
 }
@@ -251,7 +252,9 @@ impl Engine {
             ReferenceTgtKeys::new(keys),
             "dcy_captured",
         ));
-        let handler: Arc<dyn KdcHandler> = Arc::new(KdcServices::new(directory(), state));
+        let log = EventLog::new(10_000);
+        let services = KdcServices::new(directory(), state).with_observer(Arc::new(log.clone()));
+        let handler: Arc<dyn KdcHandler> = Arc::new(services);
         let dyn_env: Arc<dyn Env> = env.clone();
         let udp = KdcDatagram::new(persona.clone(), handler.clone(), dyn_env.clone(), "dcy")
             .unwrap_or_else(|e| panic!("{e}"));
@@ -263,6 +266,7 @@ impl Engine {
             handler,
             udp,
             kpasswd,
+            log,
             now_ms: at_ms,
         }
     }
@@ -1150,6 +1154,7 @@ async fn captured_requests_get_the_reference_s_answers() {
             } else {
                 Engine::local(port)
             };
+            e.log.clear();
             let (want, got) = if transport == "tcp" {
                 let half = id.contains("half-close");
                 let (got, closed) = e.stream(port, local, &sent, half).await;
@@ -1167,6 +1172,27 @@ async fn captured_requests_get_the_reference_s_answers() {
                 (want, got.unwrap_or_default())
             };
             replies.insert(id.clone(), (want.clone(), got.clone()));
+            // A presented ticket is reported once, and as refused only when the request was.
+            let presented: Vec<bool> = e
+                .log
+                .events()
+                .iter()
+                .filter_map(|v| match &v.kind {
+                    KdcEventKind::TicketPresented(t) => Some(t.rejection.is_some()),
+                    _ => None,
+                })
+                .collect();
+            assert!(presented.len() <= 1, "{id}: {presented:?}");
+            if group == "fastopt" {
+                let served = error_code(&got).is_none();
+                let not_for_its_server = error_code(&got) == Some(35);
+                assert_eq!(presented.len(), 1, "{id}");
+                assert!(!served || presented == [false], "{id}: {presented:?}");
+                assert!(
+                    !not_for_its_server || presented == [true],
+                    "{id}: {presented:?}"
+                );
+            }
             if group == "susec" && !got.is_empty() {
                 stamps.push((error_stamp(&want), error_stamp(&got)));
             }
@@ -1244,7 +1270,7 @@ async fn captured_requests_get_the_reference_s_answers() {
         "{compared} exchanges as the reference, {} known divergences",
         diverged.len()
     );
-    assert!(compared >= 926, "only {compared} exchanges compared");
+    assert!(compared >= 1072, "only {compared} exchanges compared");
 }
 
 /// The ticket of a password-change request (without its record mark) that is for

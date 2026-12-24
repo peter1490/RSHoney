@@ -149,6 +149,7 @@ tgs_exchange:
   lone_netbios_unbound: true
   renewable_only_on_request: true
   reply_addresses_only_when_changed: true
+  issue_from_ended_ticket: true
   # Not taken over: kdc-issued (4), cammac (96), auth indicator (97), PAC (128), signticket
   # (512). Refused: mandatory-for-kdc (8). Captured: 4, 8 and 128; the rest is assumed.
   authorization_data: { drop_types: [4, 96, 97, 128, 512], refuse_types: [8] }

@@ -1104,13 +1104,16 @@ def fast_as(cred, user="jsmith", inner_challenge=True, wrong=False, armor_ap_kw=
 
 
 def fast_tgs(cred, sname=SVC_HTTP, subkey=True, armor=None, armor_sub=None, fast_kw=None,
-             options=FORWARDABLE | RENEWABLE_OK | CANONICALIZE, outer_options=None):
+             options=FORWARDABLE | RENEWABLE_OK | CANONICALIZE, outer_options=None,
+             outer_sname=None):
     """A TGS-REQ armored implicitly (its own subkey), or with an explicit `armor` field.
-    `outer_options` gives the body outside the armor its own KDC options."""
+    `outer_options` and `outer_sname` give the body outside the armor its own KDC options and
+    server name."""
     sub = kdc.random_key() if subkey else None
     inner_body = kdc.req_body(sname=kdc.names(sname), options=options)
-    outer_body = inner_body if outer_options is None else kdc.req_body(
-        sname=kdc.names(sname), options=outer_options)
+    outer_body = inner_body if outer_options is None and outer_sname is None else kdc.req_body(
+        sname=kdc.names(outer_sname or sname),
+        options=options if outer_options is None else outer_options)
     auth = kdc.authenticator(cred, outer_body, subkey=sub)
     ap = kdc.ap_req(cred, auth)
     if sub is None and armor_sub is not None:
@@ -1324,6 +1327,136 @@ def optorder_cases():
     t("proxy-tgt-other-server", me, SVC_HTTP, proxy)
 
 
+def ended_cases():
+    """Tickets past their end time on the instance with a 10 s clock skew: still within the
+    skew, and beyond it. Their renewal, and what else they buy."""
+    g, host = "ended", "kdc-shortskew"
+    krbtgt = "krbtgt/" + REALM
+    end = int(time.time()) + 6
+    later = int(time.time()) + 86400
+    renewable = FORWARDABLE | RENEWABLE
+    tgt = kdc.login(host, "jsmith", options=renewable, till=end, rtime=later)
+    http = kdc.login(host, "jsmith", options=renewable, till=end, rtime=later,
+                     sname=kdc.names(SVC_HTTP))
+
+    def ask(label):
+        def t(rid, cred, sname, **kw):
+            tgs(f"ended-{label}-{rid}", cred, sname, host=host, group=g, **kw)
+
+        t("renew-tgt", tgt, krbtgt, options=RENEW, sname_type=2)
+        t("renew-service", http, SVC_HTTP, options=RENEW)
+        t("service", tgt, SVC_HTTP)
+        t("service-renewable", tgt, SVC_HTTP, options=renewable, rtime=later)
+        t("forward", tgt, krbtgt, options=FORWARDABLE | FORWARDED, sname_type=2)
+        t("forward-service", http, SVC_HTTP, options=FORWARDABLE | FORWARDED)
+        t("tgt", tgt, krbtgt, options=FORWARDABLE, sname_type=2)
+
+    ask("valid")
+    time.sleep(max(0, end + 3 - time.time()))
+    ask("within")
+    time.sleep(max(0, end + 13 - time.time()))
+    ask("past")
+
+
+def optfault_cases():
+    """Which fault answers a TGS request that asks for something never served here, or that has
+    several faults."""
+    g = "optfault"
+    krbtgt = "krbtgt/" + REALM
+    nothing = "HTTP/nothing.northwind-trading.example"
+    other_tgs = "krbtgt/OTHER.EXAMPLE"
+    later = int(time.time()) + 86400
+    me = kdc.login("kdc", "jsmith", options=FORWARDABLE | RENEWABLE | PROXIABLE, rtime=later)
+    bare = kdc.login("kdc", "jsmith", options=0)
+
+    def t(rid, cred, sname, options, **kw):
+        tgs(f"optfault-{rid}", cred, sname, options=options, group=g, **kw)
+
+    rare = {"validate": VALIDATE, "postdated": POSTDATED, "allow-postdate": ALLOW_POSTDATE,
+            "u2u": ENC_TKT_IN_SKEY, "validate-renew": VALIDATE | RENEW,
+            "postdated-forwarded": POSTDATED | FORWARDED,
+            "allow-postdate-forwarded": ALLOW_POSTDATE | FORWARDED,
+            "allow-postdate-renew": ALLOW_POSTDATE | RENEW,
+            "u2u-forwarded": ENC_TKT_IN_SKEY | FORWARDED}
+    for label, options in rare.items():
+        t(f"{label}-unknown-server", me, nothing, options)
+        t(f"{label}-other-server", me, SVC_HTTP, options)
+        t(f"{label}-krbtgt", me, krbtgt, options, sname_type=2)
+        t(f"{label}-bare-krbtgt", bare, krbtgt, options, sname_type=2)
+    for label, options in (("u2u", ENC_TKT_IN_SKEY), ("u2u-forwarded", ENC_TKT_IN_SKEY | FORWARDED)):
+        t(f"{label}-ticket-unknown-server", me, nothing, options, additional=[me["ticket"]])
+        t(f"{label}-ticket-other-server", me, SVC_HTTP, options, additional=[me["ticket"]])
+    served = {"plain": FORWARDABLE, "forward": FORWARDABLE | FORWARDED, "proxy": PROXY,
+              "renew": RENEW}
+    for label, options in {**served, "validate": VALIDATE}.items():
+        t(f"{label}-other-tgs", me, other_tgs, options, sname_type=2)
+        t(f"{label}-bare-other-tgs", bare, other_tgs, options, sname_type=2)
+    for label, options in {**served, "validate": VALIDATE, "postdated": POSTDATED,
+                           "u2u": ENC_TKT_IN_SKEY}.items():
+        t(f"{label}-other-realm", me, krbtgt, options, sname_type=2, realm="OTHER.EXAMPLE")
+        t(f"{label}-bare-other-realm", bare, krbtgt, options, sname_type=2, realm="OTHER.EXAMPLE")
+    for label, options in served.items():
+        t(f"{label}-for-user", me, krbtgt, options, sname_type=2,
+          extra_pa=[kdc.pa_for_user(me, ["mlopez"])])
+        t(f"{label}-bare-for-user", bare, krbtgt, options, sname_type=2,
+          extra_pa=[kdc.pa_for_user(bare, ["mlopez"])])
+    for label in ("u2u", "postdated", "allow-postdate"):
+        t(f"{label}-other-tgs", me, other_tgs, rare[label], sname_type=2)
+    # A host of the trusted realm's domain, which a plain request is referred for.
+    ref = "kdc-referral"
+    far = kdc.login(ref, "jsmith", options=FORWARDABLE | RENEWABLE | PROXIABLE, rtime=later)
+    for label, options in {**served, **rare}.items():
+        tgs(f"optfault-{label}-referral", far, "host/web.kestrel.test", sname_type=NT_SRV_HST,
+            options=options | CANONICALIZE, host=ref, group=g)
+
+
+def fastopt_cases():
+    """Under FAST: whose options and server name decide what a ticket may be used for, and
+    whose RENEW counts for an ended ticket."""
+    g = "fastopt"
+    later = int(time.time()) + 86400
+    options = FORWARDABLE | RENEWABLE | PROXIABLE
+    http = kdc.login("kdc", "jsmith", options=options, rtime=later, sname=kdc.names(SVC_HTTP))
+    me = kdc.login("kdc", "jsmith", options=options, rtime=later)
+    plain = FORWARDABLE
+    krbtgt = "krbtgt/" + REALM
+
+    def t(rid, cred, **kw):
+        msg, sub = fast_tgs(cred, **kw)
+        send(f"fastopt-{rid}", g, msg, transport="tcp", cred=cred,
+             subkey={"etype": sub.enctype, "key": sub.contents.hex()})
+
+    t("none-service", http, options=plain)
+    for label, asked in (("renew", RENEW), ("forward", FORWARDABLE | FORWARDED), ("proxy", PROXY)):
+        t(f"{label}-service-inner", http, options=asked, outer_options=plain)
+        t(f"{label}-service-outer", http, options=plain, outer_options=asked)
+        t(f"{label}-service-both", http, options=asked)
+        t(f"{label}-service-inner-other", http, sname=SVC_SQL, options=asked, outer_sname=SVC_HTTP)
+        t(f"{label}-service-outer-other", http, options=asked, outer_sname=SVC_SQL)
+        t(f"{label}-tgt-inner", me, sname=krbtgt, options=asked, outer_options=plain)
+        t(f"{label}-tgt-outer", me, sname=krbtgt, options=plain, outer_options=asked)
+    old = kdc.login("kdc", "jsmith", options=options, till=int(time.time()) - 4000, rtime=later)
+    for label, (inner, outer) in {"inner": (RENEW, plain), "outer": (plain, RENEW),
+                                  "both": (RENEW, RENEW)}.items():
+        t(f"ended-renew-{label}", old, sname=krbtgt, options=inner, outer_options=outer)
+
+
+def canontrust_cases():
+    """The name types a reply writes for the ticket-granting service of a trusted realm."""
+    g = "canontrust"
+    partner = "krbtgt/PARTNER.KESTREL.TEST"
+    for flag, options in (("plain", FORWARDABLE), ("canon", FORWARDABLE | CANONICALIZE)):
+        for kind in (0, 1, 2, 3):
+            send(f"canontrust-as{kind}-{flag}", g,
+                 preauthed("jsmith", options=options, sname=kdc.names(partner), sname_type=kind),
+                 transport="tcp")
+    me = kdc.login("kdc", "jsmith")
+    for flag, extra in (("plain", 0), ("canon", CANONICALIZE)):
+        for kind in (1, 2):
+            tgs(f"canontrust-tgs{kind}-{flag}", me, partner, options=FORWARDABLE | extra,
+                sname_type=kind, group=g)
+
+
 # -- real client tools ------------------------------------------------------------------------
 
 KRB5_CONF = """[libdefaults]
@@ -1488,7 +1621,7 @@ def main():
     ap.add_argument("--only", help="comma separated groups (as,tgs,options,order,names,sesskey,decode,"
                     "tgsx,nopreauth,malformed,tcp,variant,expired,lookaside,kpasswd,kpwchange,"
                     "addr,susec,time32,attempts,tgsflags,rc4sub,kpwerr,fast,aspac,fastreq,canon,"
-                    "emptyaddl,optorder,tool)")
+                    "emptyaddl,optorder,ended,optfault,fastopt,canontrust,tool)")
     args = ap.parse_args()
     work = tempfile.mkdtemp(prefix="krbcap")
     groups = args.only.split(",") if args.only else None
@@ -1558,6 +1691,14 @@ def main():
             emptyaddl_cases()
         if wanted("optorder"):
             optorder_cases()
+        if wanted("ended"):
+            ended_cases()
+        if wanted("optfault"):
+            optfault_cases()
+        if wanted("fastopt"):
+            fastopt_cases()
+        if wanted("canontrust"):
+            canontrust_cases()
         if wanted("tool"):
             relay = net.Relay()
             tool_cases(Tools("127.0.0.1", 88, 464, relay, work), "127.0.0.1")
