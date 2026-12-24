@@ -76,6 +76,7 @@
       "after_version": {
         "bytes": " "
       },
+      "allow_missing_target": false,
       "cr_requires_lf": true
     }
   },

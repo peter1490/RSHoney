@@ -112,7 +112,8 @@ def partial_cases(product):
                  ("line-http-1-000001", "GET / HTTP/1.000001\r\n"), ("line-lower-method", "get / HTTP/1.1\r\n"), ("line-bang-method", "G!T / HTTP/1.1\r\n"),
                  ("line-digit-method", "G1T / HTTP/1.1\r\n"), ("line-underscore-method", "G_T / HTTP/1.1\r\n"), ("line-dash-method", "G-T / HTTP/1.1\r\n"),
                  ("line-double-space", "GET  / HTTP/1.1\r\n"), ("line-tab-after-method", "GET\t/ HTTP/1.1\r\n"), ("line-trailing-tab", "GET / HTTP/1.1\t\r\n"),
-                 ("line-lf-http-3", "GET / HTTP/3\n"), ("line-bare-lf", "GET / HTTP/1.1\n"), ("line-bare-lf-first", "\nGET / HTTP/1.1\r\n"), ("head-open-http-3-0", "GET / HTTP/3.0\r\n" + H), ("head-open-http-2", "GET / HTTP/2\r\n" + H)]:
+                 ("line-lf-http-3", "GET / HTTP/3\n"), ("line-bare-lf", "GET / HTTP/1.1\n"), ("line-bare-lf-first", "\nGET / HTTP/1.1\r\n"), ("head-open-http-3-0", "GET / HTTP/3.0\r\n" + H), ("head-open-http-2", "GET / HTTP/2\r\n" + H),
+                 ("line-method-only", "GET\r\n"), ("line-method-space", "GET \r\n")]:
         add(i, t)
     return c
 

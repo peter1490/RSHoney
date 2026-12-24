@@ -11,7 +11,7 @@ conversation against the engine under `policy.json`.
 | Image | `nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce` (`nginx/1.30.9`) |
 | Configuration | the lab's (`nginx -T`: `keepalive_timeout 65`) |
 | Host of the lab | Linux x86_64, Docker |
-| Captured (UTC) | 2026-12-23, 19:22 to 19:28; `partial.json` 2026-12-24, 04:27 |
+| Captured (UTC) | 2026-12-23, 19:22 to 19:28; `partial.json` 2026-12-24, 04:27, its cases `line-method-only` and `line-method-space` 12:22 (a new container of the same image and configuration; the same two cases of `partial_cases`, appended) |
 
 ## Commands
 
@@ -44,7 +44,7 @@ Not captured: written from the conversations here, and checked by replaying them
 | `timeouts.header_start` | accept | `head-first-byte-at-30s` (closed at 60.0 s) |
 | `timeouts.initial_idle` | 60000 ms | `silent-connection` |
 | `timeouts.keepalive_idle` | 65000 ms | `keep-alive-idle` |
-| `non_http.request_line_rules` | method `A`-`Z`, `_`, `-`; only SP separates (repeated and trailing SP read); target starts with a letter or `/`; version `HTTP/`, a major number from 1 to 9 first, a minor number up to 999; CR must be followed by LF | `requestline.json`, `partial.json`; refused at the offending byte (`open-*` answered without a line end) |
+| `non_http.request_line_rules` | method `A`-`Z`, `_`, `-`; only SP separates (repeated and trailing SP read); target starts with a letter or `/`; version `HTTP/`, a major number from 1 to 9 first, a minor number up to 999; CR must be followed by LF; a line ending after the method is refused | `requestline.json`, `partial.json` (`line-method-only`, `line-method-space` for the last); refused at the offending byte (`open-*` answered without a line end) |
 | `parse.version` | up to 3 digits, no leading zeros in the major number, leading zeros and values to 999 in the minor one | `partial.json` (`line-http-1-01`, `-000001`, `-999`, `-1000`), `requestline.json` |
 | … `major_decides_above` 1, `answer_on_deciding_byte` | 505 at the digit that takes the major number above 1 | `requestline.json` (`HTTP/2.0x`, `HTTP/3x`, `HTTP/9.9`), `partial.json` (`open-http-3`, `-2`, `-10`) |
 | `interim` | `100 Continue` to HTTP/1.1 requests whose body nginx goes on to read | `expect.json` |

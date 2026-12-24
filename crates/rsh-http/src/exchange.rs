@@ -141,6 +141,17 @@ pub(crate) enum HeadStep {
     Cutoff,
 }
 
+/// Whether the request is delivered as soon as the byte that decides its version arrives. A
+/// grammar that judges the line at its end has to see that end first.
+fn answers_at_the_byte(policy: &ConnPolicy) -> bool {
+    let waits_for_the_line = policy
+        .non_http
+        .request_line_rules
+        .as_ref()
+        .is_some_and(|r| r.reject_at_line_end);
+    policy.parse.version.answer_on_deciding_byte && !waits_for_the_line
+}
+
 /// Head-phase state: signature sniffing, early cutoff and the end-of-head scanner.
 #[derive(Debug, Default)]
 pub(crate) struct HeadState {
@@ -151,7 +162,7 @@ pub(crate) struct HeadState {
     line: LineChecker,
     line_done: bool,
     header: HeaderChecker,
-    /// The search for the byte that decides the version, and where it is.
+    /// The search for the byte that decides the version by its major number, and where it is.
     version: VersionWatch,
     decided: Option<usize>,
     /// Where the empty lines counted so far end, and how many there are.
@@ -225,26 +236,23 @@ impl HeadState {
             Scan::Complete { end, .. } => *end,
             Scan::Limit(_) => self.scanner.limit_at(),
         };
-        let waits_for_the_line = policy
-            .non_http
-            .request_line_rules
-            .as_ref()
-            .is_some_and(|r| r.reject_at_line_end);
-        if self.decided.is_none()
-            && policy.parse.version.answer_on_deciding_byte
-            && !waits_for_the_line
-        {
+        // Nothing after the byte that decides the version is judged, whenever the request is
+        // answered.
+        if self.decided.is_none() {
             self.decided = self
                 .version
                 .step(buf.get(..seen).unwrap_or(buf), &policy.parse.version);
+            if let Some(at) = self.decided {
+                self.line.judge_up_to(at);
+            }
         }
-        // Nothing after the deciding byte is judged.
-        let judged = self.decided.map_or(seen, |d| seen.min(d.saturating_add(1)));
+        let answered = self.decided.filter(|_| answers_at_the_byte(policy));
+        let judged = answered.map_or(seen, |d| seen.min(d.saturating_add(1)));
         if self.rejected(buf.get(..judged).unwrap_or(buf), policy) {
             return HeadStep::Cutoff;
         }
         match scan {
-            _ if self.decided.is_some() => HeadStep::Decided { end: seen },
+            _ if answered.is_some() => HeadStep::Decided { end: seen },
             Scan::NeedMore => HeadStep::NeedMore,
             Scan::Complete { end, http09 } => HeadStep::Complete { end, http09 },
             Scan::Limit(a) => HeadStep::Limit(a),
@@ -296,7 +304,7 @@ impl HeadState {
             self.early.push(Anomaly::InvalidMethodByte { offset, byte });
             return true;
         }
-        if self.decided.is_none()
+        if (self.decided.is_none() || !answers_at_the_byte(policy))
             && let Some(rules) = &policy.non_http.header_line_rules
             && let Some(from) = self.scanner.headers_from()
             && let HeaderCheck::Reject {

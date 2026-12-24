@@ -334,6 +334,7 @@ pub struct VersionSyntax {
     /// A major number above this makes the token a version whatever follows it (`HTTP/2`,
     /// `HTTP/3x`, `HTTP/3 junk`), with minor 0: some products judge such a request on the
     /// major number alone. The digits may not start with `0`; numbers above 255 read as 255.
+    /// `request_line_rules` judge nothing after the deciding digit.
     /// `None`: every token needs a minor number.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub major_decides_above: Option<u8>,

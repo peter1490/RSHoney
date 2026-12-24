@@ -11,7 +11,7 @@ conversation against the engine under `policy.json`.
 | Image | `httpd:2.4.72-alpine@sha256:d56f7c9ec6781bb0b96170115dab2dc88bebfa6e24122594622af19877fc3175` (`Server version: Apache/2.4.72 (Unix)`) |
 | Configuration | the lab's: `mod_reqtimeout` loaded, no `RequestReadTimeout` and no `Timeout` directive |
 | Host of the lab | Linux x86_64, Docker |
-| Captured (UTC) | 2026-12-23, 19:22 to 19:28; `partial.json` 2026-12-24, 04:27 |
+| Captured (UTC) | 2026-12-23, 19:22 to 19:28; `partial.json` 2026-12-24, 04:27, its cases `line-method-only` and `line-method-space` 12:22 (a new container of the same image and configuration; the same two cases of `partial_cases`, appended) |
 
 ## Commands
 
@@ -52,7 +52,7 @@ Not captured: written from the conversations here, and checked by replaying them
 | `timeouts.body_min_rate` | 500 B/s, read wait 1000 to 60000 ms, no total limit | `body-750-at-1s`, `body-with-head-5000`, `body-complete-at-20400`, `body-50000-at-1s-then-silence` (61.1 s: 60 s after the last byte, which a total limit of 61 s would also explain) |
 | `timeouts.initial_idle` | 51400 ms | `silent-connection` (51.4 s) |
 | `timeouts.keepalive_idle` | 5000 ms | not in these files: the lab corpus capture (`http-core/keepalive-timeout`) |
-| `non_http.request_line_rules` | method `tchar`, one SP, no control byte in target, nothing after the version, version exactly `HTTP/`[1-9]`.`[0-9] | `requestline.json`, `partial.json` (`line-*`) |
+| `non_http.request_line_rules` | method `tchar`, one SP, no control byte in target, nothing after the version, version exactly `HTTP/`[1-9]`.`[0-9], a line ending after the method is refused | `requestline.json`, `partial.json` (`line-*`, `line-method-only` for the last) |
 | … `reject_at_line_end` | true | no unfinished line is answered (`partial.json` `open-*`) |
 | … `bare_lf` | false | `line-bare-lf`, `line-bare-lf-first` (400) |
 | `interim` | `100 Continue` to HTTP/1.1 requests declaring a body | `expect.json` |

@@ -386,8 +386,16 @@ proptest! {
     /// Byte by byte or all at once: the same refusal, or the same request line; only how much
     /// of the head came with the deciding byte may differ.
     #[test]
-    fn a_version_decides_the_same_however_it_arrives(input in versionish()) {
-        let p = deciding_policy();
+    fn a_version_decides_the_same_however_it_arrives(
+        input in versionish(),
+        (at_byte, at_line_end, nothing_after) in any::<(bool, bool, bool)>(),
+    ) {
+        let mut p = deciding_policy();
+        p.parse.version.answer_on_deciding_byte = at_byte;
+        if let Some(rules) = p.non_http.request_line_rules.as_mut() {
+            rules.reject_at_line_end = at_line_end;
+            rules.after_version = nothing_after.then(ByteSet::default);
+        }
         check_parsed_prefix(&input, &p);
         let slow = (1..=input.len())
             .map(|n| parse_request(&input[..n], &p))

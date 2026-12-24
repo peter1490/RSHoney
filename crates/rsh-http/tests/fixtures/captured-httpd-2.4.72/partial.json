@@ -751,6 +751,36 @@
    "end_ms": 0,
    "first_rx_ms": 0,
    "rx": "HTTP/1.1 400 Bad Request\r\nDate: Thu, 24 Dec 2026 04:27:15 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "line-method-only",
+   "send": [
+    [
+     0,
+     [
+      "GET\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 1,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Thu, 24 Dec 2026 12:22:54 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "line-method-space",
+   "send": [
+    [
+     0,
+     [
+      "GET \r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Thu, 24 Dec 2026 12:22:54 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
   }
  ]
 }

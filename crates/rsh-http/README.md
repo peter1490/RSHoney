@@ -124,7 +124,7 @@ strings when UTF-8 and as `{"base64": ...}` otherwise; `{"hex": ...}` is accepte
 | … `min_read_wait_ms`, `max_read_wait_ms` | A read waits at least / at most this long (0, absent: the deadline alone). With a minimum, a read may bring bytes after the deadline: a head completed then is too late, a body completed then is taken |
 | … `hold_back_unterminated_line` | Header rate only: the bytes of an unfinished line count once more has arrived |
 | `timeouts.header_before_request_line` | What the header timer does while the request line is incomplete, instead of `header.on_fire` (absent: the same) |
-| `parse.version` | `{ case_insensitive_name, max_digits, leading_zeros, major_decides_above? }`: which version tokens parse; with `major_decides_above`, a major number above it parses as `major.0` whatever follows it on the line |
+| `parse.version` | `{ case_insensitive_name, max_digits, leading_zeros, major_decides_above? }`: which version tokens parse; with `major_decides_above`, a major number above it parses as `major.0` whatever follows it on the line, and `request_line_rules` judge nothing after the deciding digit |
 | … `minor_leading_zeros`, `minor_max` | Leading zeros of the minor number (absent: as `leading_zeros`); a minor number of any length up to this value instead of up to `max_digits` |
 | … `answer_on_deciding_byte` | With `major_decides_above`: the request is delivered as soon as the byte that takes the major number above it arrives; nothing further is read or waited for (the grammar must judge at the byte) |
 | `non_http.request_line_rules` | Request-line grammar checked byte by byte; the first rejected byte ends the exchange (`invalid_method_byte` cause): byte sets per part (`method`, `target`, `target_first`, `version`, `after_version`, separators), version prefix, `version_pattern` (counted repetitions `[{ set, min, max?, max_value? }]` after the prefix; `max_value` bounds the number the element's digits make), `max_method`, `max_version`, `max_target`, `max_separators`, bare LF/CR, missing parts, leading empty lines; with `reject_at_line_end` the line is judged when its LF arrives (size limits still apply while it arrives) |
@@ -198,7 +198,7 @@ included: `header_min_rate`, `body_min_rate` with their read waits and held-back
 silent and the 408 closes, nginx's keep-alive idle close; accepts and refuses the same
 request lines (tab and space separators, version tokens up to `HTTP/300.0`, the versions
 nginx answers 505, bare LF) at the same moment, the offending byte for nginx and the end of
-the line for Apache (`partial.json`: 50 sends each, ended lines and unfinished ones, captured
+the line for Apache (`partial.json`: 52 sends each, ended lines and unfinished ones, captured
 directly from the reference containers); and sends `100 Continue` to the same requests. Neither server leaves
 `100 Continue` out when the body came with the head; the two `skip` values of
 `continue_when_body_arrived` are tested with made-up policies only and no captured server
@@ -232,12 +232,25 @@ signatures are protocol record layouts, not product behaviour.
   its body timer, were not captured: the lab's nginx serves static files.
 * Half close is only seen when `half_close.detect_ms` gives it time to arrive after a
   complete request (or when a read already returned end of stream).
-* The compiler (`rsh-lab`) derives the separator and method rules, the moment of refusal,
-  `minor_leading_zeros` and `answer_on_deciding_byte`; not the version grammar
-  (`version_prefix`, `version_pattern`), `bare_lf` or `minor_max`. Those of the captured
-  policies here were written by hand from the captures. No probe of the lab corpus is
-  answered before its request line has ended, so a bundle compiled from it judges every
-  refusal at the end of the line.
+* The compiler (`rsh-lab`) derives the separator and method rules, `bare_lf`, the moment of
+  refusal, `minor_leading_zeros` and `answer_on_deciding_byte`; not the version grammar
+  (`version_prefix`, `version_pattern`) or `minor_max`. Those of the captured policies here
+  were written by hand from the captures. Where the captures show that only SP separates the
+  tokens, it also keeps control bytes out of every token, so that a tab the server does not
+  read as a separator is not read as one by the engine's parser; the compile report names
+  the rules no captured answer depends on.
+  Apache: no probe of the lab corpus is answered before its request line has ended, so a
+  bundle compiled from it judges every refusal at the end of the line. nginx: several are, so
+  its bundle judges at the byte; but no probe sends an unfinished line with a version above 1,
+  so `answer_on_deciding_byte` is not derived and such a line waits for the header timer.
+* In a compiled bundle, a request line the grammar refuses, and a version token, that no
+  captured route covers get the bundle's answer for a miss (a 404), not the server's 400 or
+  505.
+* A compiled bundle answers a stalled `HEAD` with the body of the captured 408; Apache sends
+  none. No `HEAD` stall is in the lab corpus.
+* nginx closes a connection after 1,000 requests. A compiled bundle has that limit only when
+  a capture reaches it, and no probe of the lab corpus does; with one, the last answer still
+  says `Connection: keep-alive`.
 * The grammars check bytes one at a time, without backtracking: in `version_pattern` each
   element takes as many bytes as its set and `max` allow. Chunk-size lines and trailers have
   no grammar.

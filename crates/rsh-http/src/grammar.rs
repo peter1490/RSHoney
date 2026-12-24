@@ -266,9 +266,17 @@ pub(crate) struct LineChecker {
     value: u64,
     /// A rejection waiting for the end of the line (`reject_at_line_end`).
     held: Option<LineCheck>,
+    /// The last byte judged; what follows it on the line is read for its end only.
+    judged_to: Option<usize>,
 }
 
 impl LineChecker {
+    /// Judges nothing after the byte at `offset`: it decided the version by its major number
+    /// (`parse.version.major_decides_above`), so what follows it on the line has no meaning.
+    pub(crate) fn judge_up_to(&mut self, offset: usize) {
+        self.judged_to = Some(offset);
+    }
+
     /// The byte whose arrival produced the rejection `step` returned for the byte at
     /// `offset`: that byte, or the LF of its line when the rejection waited for it.
     pub(crate) fn reported_at(&self, offset: usize) -> usize {
@@ -291,6 +299,14 @@ impl LineChecker {
                     return refusal;
                 }
                 self.pos = at.saturating_add(1);
+                continue;
+            }
+            if self.judged_to.is_some_and(|last| at > last) {
+                if b == b'\n' {
+                    self.st = St::Done;
+                } else {
+                    self.pos = at.saturating_add(1);
+                }
                 continue;
             }
             // Line ends: CRLF, or LF when bare LF is allowed.

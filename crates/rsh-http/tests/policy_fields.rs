@@ -434,6 +434,53 @@ async fn a_request_answered_on_its_version_reads_nothing_more() {
     assert!(!r.body.complete && r.body.raw.is_empty());
 }
 
+/// A version its major number decides ends what the grammar judges, also when the answer
+/// waits for the end of the head; what comes before the digit is judged as ever.
+#[test]
+fn nothing_after_a_deciding_digit_is_judged() {
+    let visible = ByteSet::classes(&[ByteClass::Vchar, ByteClass::ObsText]);
+    let grammar = |reject_at_line_end| RequestLineRules {
+        separator: Some(ByteSet::of(" ")),
+        target: Some(visible.clone()),
+        version: Some(visible.clone()),
+        after_version: Some(ByteSet::default()),
+        reject_at_line_end,
+        ..RequestLineRules::default()
+    };
+    for at_line_end in [false, true] {
+        let mut policy = ConnPolicy::default();
+        policy.parse.version.major_decides_above = Some(1);
+        policy.non_http.request_line_rules = Some(grammar(at_line_end));
+        let read =
+            |line: &str| parse_request(format!("{line}\r\nHost: a\r\n\r\n").as_bytes(), &policy);
+        for line in [
+            "GET / HTTP/2.0\t",
+            "GET / HTTP/3\t",
+            "GET / HTTP/3 \x01junk",
+            "GET / HTTP/9.9  ",
+        ] {
+            let Parsed::Request { request, .. } = read(line) else {
+                panic!("{line:?} at_line_end={at_line_end}: {:?}", read(line));
+            };
+            assert!(
+                request.head.parsed_version.is_some_and(|v| v.major > 1),
+                "{line:?}"
+            );
+        }
+        // A version that does not decide is judged whole.
+        assert!(matches!(read("GET / HTTP/1.1\t"), Parsed::Unparseable(_)));
+        // So is a byte before the one that decides: reported at the end of the line when
+        // the grammar waits for it.
+        assert!(matches!(read("GET /\x01 HTTP/3"), Parsed::Unparseable(_)));
+        assert!(matches!(read("GET / HTTP/\x013"), Parsed::Unparseable(_)));
+        // The head is still waited for.
+        assert_eq!(
+            parse_request(b"GET / HTTP/3\t", &policy),
+            Parsed::Incomplete
+        );
+    }
+}
+
 /// The minor number may be written and bounded apart from the major one.
 #[test]
 fn leading_zeros_and_the_bound_of_the_minor_number_are_their_own() {

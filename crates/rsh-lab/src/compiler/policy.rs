@@ -631,6 +631,8 @@ enum Rule {
     /// The target and the version hold no control byte (HTAB included).
     NoCtlInTokens,
     CrRequiresLf,
+    /// The request line ends with CRLF: LF alone is refused.
+    NoBareLf,
     NoMissingTarget,
     NoMissingVersion,
     NoLeadingEmptyLines,
@@ -666,6 +668,7 @@ impl Rule {
                 r.version = Some(visible);
             }
             Rule::CrRequiresLf => r.cr_requires_lf = true,
+            Rule::NoBareLf => r.bare_lf = false,
             Rule::NoMissingTarget => r.allow_missing_target = false,
             Rule::NoMissingVersion => r.allow_missing_version = false,
             Rule::NoLeadingEmptyLines => r.leading_empty_lines = false,
@@ -682,6 +685,7 @@ impl Rule {
             Rule::NoTrailingSeparator => "no separator after the version",
             Rule::NoCtlInTokens => "no control byte in the target or the version",
             Rule::CrRequiresLf => "a CR must be followed by LF",
+            Rule::NoBareLf => "the request line ends with CRLF, not LF alone",
             Rule::NoMissingTarget => "a line ending after the method is refused",
             Rule::NoMissingVersion => "a line ending after the target is refused",
             Rule::NoLeadingEmptyLines => "no empty line before the request line",
@@ -750,12 +754,59 @@ fn eval_rules(
     (explained, broken)
 }
 
+/// The method byte sets, broadest first.
+const METHOD_SETS: [Rule; 3] = [Rule::MethodNoCtl, Rule::MethodTchar, Rule::MethodTcharUpper];
+
 /// The components chosen for one moment of refusal, the early answers they explain and the
 /// refusals only they tell from accepted requests.
 struct Selection {
     chosen: Vec<Rule>,
     explained: Vec<usize>,
     by_refusal: Vec<String>,
+}
+
+/// What one trial of a component set shows.
+struct Trial {
+    explained: Vec<usize>,
+    /// The refused requests (`refusals`) it rejects.
+    hit: Vec<String>,
+}
+
+/// What a component set is tried against.
+struct Evidence<'r, 'a> {
+    runs: &'r [RunFacts<'a>],
+    early: &'r [(usize, usize)],
+    base: &'r ConnPolicy,
+    at_line_end: bool,
+    /// Requests the engine reads as requests but the reference refused (a closing 400).
+    refused: Vec<(usize, usize)>,
+    /// Requests the reference neither answered nor gave up on: a grammar must not reject
+    /// them.
+    waiting: Vec<(usize, usize)>,
+}
+
+impl Evidence<'_, '_> {
+    /// `rules` tried: `None` when they refuse a request the reference accepted, explain fewer
+    /// early answers than `explained`, or (with `cuts`: the components already chosen) cut a
+    /// request the reference went on waiting for.
+    fn trial(&self, rules: &[Rule], explained: usize, cuts: Option<&[Rule]>) -> Option<Trial> {
+        let (ex, broken) = eval_rules(self.runs, self.early, self.base, rules, self.at_line_end);
+        if !broken.is_empty() || ex.len() < explained {
+            return None;
+        }
+        let rejected = |refused: &[(usize, usize)], rules: &[Rule]| {
+            refusals_rejected(self.runs, refused, self.base, rules, self.at_line_end)
+        };
+        if cuts.is_some_and(|before| {
+            rejected(&self.waiting, rules).len() > rejected(&self.waiting, before).len()
+        }) {
+            return None;
+        }
+        Some(Trial {
+            explained: ex,
+            hit: rejected(&self.refused, rules),
+        })
+    }
 }
 
 /// The smallest set of components that explains the early answers without refusing a request
@@ -806,8 +857,7 @@ fn select_rules(
     }
     // Requests the engine reads as requests but the reference refused (a closing 400), told
     // from the requests it accepted by a grammar component that no early answer shows.
-    let refused = refusals(runs);
-    // Requests the reference neither answered nor gave up on: a grammar must not reject them.
+    // `waiting`: the requests the reference went on waiting for.
     let waiting: Vec<(usize, usize)> = runs
         .iter()
         .enumerate()
@@ -825,37 +875,82 @@ fn select_rules(
         })
         .map(|(i, _)| (i, 0))
         .collect();
+    let evidence = Evidence {
+        runs,
+        early,
+        base,
+        at_line_end,
+        refused: refusals(runs),
+        waiting,
+    };
     let mut by_refusal: Vec<String> = Vec::new();
     for c in [
         Rule::SeparatorSp,
         Rule::NoCtlInTokens,
         Rule::SingleSeparator,
         Rule::NoTrailingSeparator,
+        Rule::NoBareLf,
     ] {
-        if refused.is_empty() || chosen.contains(&c) {
+        if evidence.refused.is_empty() || chosen.contains(&c) {
             continue;
         }
         let mut trial = chosen.clone();
         trial.push(c);
-        let (ex, broken) = eval_rules(runs, early, base, &trial, at_line_end);
-        if !broken.is_empty() || ex.len() < explained.len() {
-            continue;
-        }
-        let hit = refusals_rejected(runs, &refused, base, &trial, at_line_end);
-        if hit.is_empty() {
-            continue;
-        }
         // A rule that would cut a request the reference went on waiting for is not its
         // grammar. (Refusing at the byte, the separator byte is judged as before.)
-        if c != Rule::SeparatorSp
-            && refusals_rejected(runs, &waiting, base, &trial, at_line_end).len()
-                > refusals_rejected(runs, &waiting, base, &chosen, at_line_end).len()
-        {
+        let cuts = (c != Rule::SeparatorSp).then_some(chosen.as_slice());
+        let Some(mut found) = evidence.trial(&trial, explained.len(), cuts) else {
+            continue;
+        };
+        if c == Rule::SeparatorSp {
+            // A tab that does not separate is a byte of the token it is in, where the
+            // engine's parser would still split the line: no token holds a control byte,
+            // unless a captured request says otherwise.
+            let bounds = [
+                (!trial.iter().any(|x| x.is_method())).then_some(Rule::MethodNoCtl),
+                (!trial.contains(&Rule::NoCtlInTokens)).then_some(Rule::NoCtlInTokens),
+            ];
+            for b in bounds.into_iter().flatten() {
+                let mut more = trial.clone();
+                more.push(b);
+                if let Some(t) = evidence.trial(&more, explained.len(), Some(&trial)) {
+                    (trial, found) = (more, t);
+                }
+            }
+        }
+        if found.hit.is_empty() {
             continue;
         }
-        chosen.push(c);
-        explained = ex;
-        by_refusal.extend(hit);
+        chosen = trial;
+        explained = found.explained;
+        by_refusal.extend(found.hit);
+    }
+    // The method bytes: a set narrower than the one chosen that rejects more of the refused
+    // requests, the broadest of equals.
+    let narrowest = chosen.iter().filter_map(|c| method_rank(*c)).max();
+    let others: Vec<Rule> = chosen.iter().copied().filter(|c| !c.is_method()).collect();
+    let mut hits = if evidence.refused.is_empty() {
+        usize::MAX
+    } else {
+        refusals_rejected(runs, &evidence.refused, base, &chosen, at_line_end).len()
+    };
+    let mut narrower: Option<(Vec<Rule>, Trial)> = None;
+    for (rank, &c) in METHOD_SETS.iter().enumerate() {
+        if narrowest.is_some_and(|n| rank <= n) || hits == usize::MAX {
+            continue;
+        }
+        let mut trial = others.clone();
+        trial.push(c);
+        let found = evidence.trial(&trial, explained.len(), Some(&chosen));
+        if let Some(found) = found.filter(|t| t.hit.len() > hits) {
+            hits = found.hit.len();
+            narrower = Some((trial, found));
+        }
+    }
+    if let Some((rules, found)) = narrower {
+        chosen = rules;
+        explained = found.explained;
+        by_refusal.extend(found.hit);
     }
     by_refusal.sort();
     by_refusal.dedup();
@@ -864,6 +959,38 @@ fn select_rules(
         explained,
         by_refusal,
     }
+}
+
+/// Where a method set stands in `METHOD_SETS` (a higher rank is narrower).
+fn method_rank(r: Rule) -> Option<usize> {
+    METHOD_SETS.iter().position(|&m| m == r)
+}
+
+/// The components of `chosen` that no captured answer shows: without one, the grammar
+/// explains the same early answers and rejects the same refused requests.
+fn not_shown(
+    runs: &[RunFacts<'_>],
+    early: &[(usize, usize)],
+    base: &ConnPolicy,
+    chosen: &[Rule],
+    at_line_end: bool,
+) -> Vec<&'static str> {
+    let refused = refusals(runs);
+    let shows = |rules: &[Rule]| {
+        (
+            eval_rules(runs, early, base, rules, at_line_end).0.len(),
+            refusals_rejected(runs, &refused, base, rules, at_line_end).len(),
+        )
+    };
+    let whole = shows(chosen);
+    chosen
+        .iter()
+        .filter(|&&c| {
+            let rest: Vec<Rule> = chosen.iter().copied().filter(|&x| x != c).collect();
+            shows(&rest) == whole
+        })
+        .map(|c| c.text())
+        .collect()
 }
 
 /// The request-line grammar, and the moment at which it refuses: at the byte only if the
@@ -934,6 +1061,15 @@ fn derive_rules(
             names(&by_refusal)
         )
     };
+    let implied = not_shown(runs, &early, base, &chosen, at_line_end);
+    let implied_note = if implied.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; assumed, no captured answer depends on: {}",
+            implied.join("; ")
+        )
+    };
     let moment = if at_line_end {
         "judged when the request line ends: no refusal was captured before that".to_owned()
     } else {
@@ -952,7 +1088,7 @@ fn derive_rules(
     out.push(report(
         DERIVED,
         format!(
-            "non_http.request_line_rules: {} ({moment}; the reference answers before the head ends: {}{refusal_note}; no request it accepted breaks them)",
+            "non_http.request_line_rules: {} ({moment}; the reference answers before the head ends: {}{refusal_note}; no request it accepted breaks them{implied_note})",
             chosen.iter().map(|r| r.text()).collect::<Vec<_>>().join("; "),
             names(&by)
         ),
@@ -3136,6 +3272,123 @@ mod tests {
         assert!(rules.method.is_some() && !rules.reject_at_line_end);
         assert!(rules.repeated_separators);
         assert_eq!(reads(&rules, b"GET  /"), Parsed::Incomplete);
+    }
+
+    /// The grammar derived from requests the reference answered 200 (`accepted`) and 400
+    /// with a close (`refused`), and what the engine makes of a line under it.
+    fn grammar_of(accepted: &[&[u8]], refused: &[&[u8]]) -> (RequestLineRules, String) {
+        let no: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+        let case = |line: &[u8], answer: &'static [u8], closed: Option<u64>| {
+            let sent = [line, b"\r\nHost: h\r\n\r\n"].concat();
+            view(&[(1_000, Dir::Tx, &sent), (2_000, Dir::Rx, answer)], closed)
+        };
+        let runs: Vec<RunView> = accepted
+            .iter()
+            .map(|l| case(l, OK, None))
+            .chain(refused.iter().map(|l| case(l, no, Some(3_000))))
+            .collect();
+        let policy = ConnPolicy::default();
+        let mut out = Vec::new();
+        let rules = derive_rules(&facts_of(&runs, &policy), &policy, &mut out).expect("rules");
+        let report = out.iter().map(|r| r.detail.clone()).collect::<Vec<_>>();
+        (rules, report.join("\n"))
+    }
+
+    fn refuses(rules: &RequestLineRules, line: &[u8]) -> bool {
+        let mut p = ConnPolicy::default();
+        p.non_http.request_line_rules = Some(rules.clone());
+        let sent = [line, b"\r\nHost: h\r\n\r\n"].concat();
+        match parse_request(&sent, &p) {
+            Parsed::Unparseable(_) => true,
+            Parsed::Request { .. } => false,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_tab_that_does_not_separate_is_not_read_as_a_separator_anywhere() {
+        // Refused: tabs between all tokens. Not captured: a tab after the method alone.
+        let (rules, report) = grammar_of(
+            &[b"GET / HTTP/1.1"],
+            &[b"GET\t/\tHTTP/1.1", b"GET  /  HTTP/1.1"],
+        );
+        for line in [
+            &b"GET\t/ HTTP/1.1"[..],
+            b"GET\t\t/ HTTP/1.1",
+            b"GET\t / HTTP/1.1",
+            b"GET \t/ HTTP/1.1",
+            b"GET /\tHTTP/1.1",
+            b"POST\t/ HTTP/1.1",
+            b"G\x01T / HTTP/1.1",
+        ] {
+            assert!(refuses(&rules, line), "{line:?} {rules:?}");
+        }
+        assert!(!refuses(&rules, b"GET / HTTP/1.1"));
+        assert!(report.contains("method bytes"), "{report}");
+    }
+
+    #[test]
+    fn a_tab_after_the_method_alone_shows_that_only_sp_separates() {
+        let (rules, _) = grammar_of(&[b"GET / HTTP/1.1"], &[b"GET\t/ HTTP/1.1"]);
+        assert_eq!(rules.separator, Some(ByteSet::of(&b" "[..])), "{rules:?}");
+        assert!(refuses(&rules, b"GET\t/ HTTP/1.1"));
+        assert!(refuses(&rules, b"GET\t/robots.txt HTTP/1.1"));
+        // A reference seen to read a tab between tokens keeps both separators.
+        let (rules, _) = grammar_of(
+            &[b"GET / HTTP/1.1", b"GET\t/ HTTP/1.1"],
+            &[b"GET  / HTTP/1.1"],
+        );
+        assert_eq!(rules.separator, None, "{rules:?}");
+        assert_eq!(rules.method, None, "{rules:?}");
+    }
+
+    #[test]
+    fn method_bytes_are_learnt_from_refusals_of_whole_heads() {
+        // A slash and a NUL are refused, a lower-case method is read: `tchar`.
+        let (rules, report) = grammar_of(
+            &[b"GET / HTTP/1.1", b"get / HTTP/1.1"],
+            &[b"GE/T / HTTP/1.1", b"G\x00ET / HTTP/1.1"],
+        );
+        assert_eq!(
+            rules.method,
+            Some(ByteSet::classes(&[ByteClass::Tchar])),
+            "{report}"
+        );
+        assert!(rules.reject_at_line_end);
+        assert!(refuses(&rules, b"G@T / HTTP/1.1"));
+        assert!(!refuses(&rules, b"get / HTTP/1.1"));
+        assert!(!refuses(&rules, b"G.T / HTTP/1.1"));
+        // A NUL alone says no more than that a control is not a method byte.
+        let (rules, _) = grammar_of(&[b"GET / HTTP/1.1"], &[b"G\x00ET / HTTP/1.1"]);
+        assert_eq!(
+            rules.method,
+            Some(ByteSet::classes(&[ByteClass::Vchar, ByteClass::ObsText])),
+        );
+    }
+
+    #[test]
+    fn a_line_ended_by_lf_alone_is_refused_when_one_was() {
+        let no: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+        let runs = [
+            view(
+                &[
+                    (1_000, Dir::Tx, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n"),
+                    (2_000, Dir::Rx, OK),
+                ],
+                None,
+            ),
+            view(
+                &[
+                    (1_000, Dir::Tx, b"GET / HTTP/1.1\nHost: h\n\n"),
+                    (2_000, Dir::Rx, no),
+                ],
+                Some(3_000),
+            ),
+        ];
+        let policy = ConnPolicy::default();
+        let mut out = Vec::new();
+        let rules = derive_rules(&facts_of(&runs, &policy), &policy, &mut out).expect("rules");
+        assert!(!rules.bare_lf, "{rules:?}");
     }
 
     #[test]
