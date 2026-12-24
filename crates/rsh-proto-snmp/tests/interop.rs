@@ -733,6 +733,7 @@ async fn container_net_snmp_creates_rows_and_walks_over_tcp() {
                 read_only: false,
                 from_index: None,
                 error: None,
+                cases: Vec::new(),
             }],
             max_index_arcs: 1,
             inconsistent_value: VersionedError { v1: 3, v2: 12 },
@@ -742,6 +743,12 @@ async fn container_net_snmp_creates_rows_and_walks_over_tcp() {
             incomplete_create_and_go: false,
             repeated_status: false,
             clone: None,
+            first_status_counts: false,
+            wait_status: None,
+            stays_not_ready: false,
+            active_not_in_service: None,
+            destroy_missing: None,
+            index: None,
         }];
     })
     .await;

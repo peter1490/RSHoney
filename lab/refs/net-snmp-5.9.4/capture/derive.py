@@ -74,7 +74,8 @@ def integer_rule(points):
 
 
 def octet_rule(r, own_length, own_status):
-    """From samples of printable octets (s), binary octets (bin) and number texts (n)."""
+    """From samples of printable octets (s), binary octets (bin, raw3), number texts (n) and
+    texts holding a possible tag separator (t)."""
     text = {int(k[1:]): status(v) for k, v in r.items() if k[:1] == "s" and k[1:].isdigit()}
     text.setdefault(own_length, own_status)
     if "wv" in r:
@@ -83,7 +84,9 @@ def octet_rule(r, own_length, own_status):
     numbers = {survey.NUMBERS[int(k[1:])]: status(v) for k, v in r.items()
                if k[:1] == "n" and k[1:].isdigit()}
     check, fails = {}, []
-    if len(text) > 4 or binary:
+    tags = {survey.TAGS[int(k[1:])]: status(v) for k, v in r.items()
+            if k[:1] == "t" and k[1:].isdigit()}
+    if len(text) > 4 or binary or numbers:
         inside = [n for n, v in text.items() if v != WRONG_LENGTH]
         if not inside:
             return check, [{"error": err(WRONG_LENGTH)}]
@@ -95,8 +98,10 @@ def octet_rule(r, own_length, own_status):
         plain = {text[n] for n in inside if n}
         dirty = {v for n, v in binary.items() if n in inside or "length" not in check}
         if WRONG_VALUE in dirty and WRONG_VALUE not in plain:
-            check["printable"] = True
-        elif WRONG_VALUE in plain and numbers and binary.get(1) == 0:
+            # The binary samples hold a NUL: raw3 says whether that is all that is refused.
+            raw = r.get("raw3")
+            check["printable" if raw is not None and status(raw) == WRONG_VALUE else "no_nul"] = True
+        elif WRONG_VALUE in plain and numbers and binary.get(1, 0) == 0:
             # Text is refused, a number is not (laConfig): the bounds of the number samples.
             if numbers.get("65536") != 0 or numbers.get("65537") != WRONG_VALUE:
                 raise SystemExit(f"survey: unexplained number samples {numbers}")
@@ -105,6 +110,17 @@ def octet_rule(r, own_length, own_status):
         if numbers.get(" 1") == WRONG_VALUE and numbers.get("1") == 0:
             # A tag or tag list: no leading blank.
             check["no_leading_space"] = True
+        if tags and text.get(1) == 0:
+            separators = [c for c in survey.SEPARATORS if tags.get(f"a{c}") == WRONG_VALUE]
+            if separators:
+                listed = tags.get(f"a{separators[0]}b") == 0
+                expect = {f"a{c}b": 0 if listed else WRONG_VALUE for c in separators}
+                expect.update({" a": WRONG_VALUE} if " " in separators else {})
+                expect.update({"a  b": WRONG_VALUE} if " " in separators else {})
+                if any(tags.get(k) != v for k, v in expect.items()):
+                    raise SystemExit(f"survey: unexplained tag samples {tags}")
+                check["tags"] = {"separators": [ord(c) for c in separators], "list": listed}
+                check.pop("no_leading_space", None)
         if text.get(0) == WRONG_VALUE and 0 in plain:
             check["non_empty"] = True
         errors = sorted({v for v in plain if v not in (0, WRONG_VALUE)})
@@ -208,8 +224,12 @@ def instance_rules(data):
             # Type and length are judged before the refusal (sysContact set in snmpd.conf).
             check, _ = value_rule(own_tag, own, dict(source, own=0, wv=status(r.get("wv", 0))))  \
                 if own_tag == s.OCTETS else ({}, [])
-            if own_tag == s.OCTETS:
-                check = {"length": [0, 255], "printable": True} if status(r.get("wv", 0)) == WRONG_LENGTH else check
+            if own_tag == s.OCTETS and status(r.get("wv", 0)) == WRONG_LENGTH:
+                check = {"length": [0, 255]}
+                if status(r.get("raw3", 0)) == WRONG_VALUE:
+                    check["printable"] = True
+                elif any(status(v) == WRONG_VALUE for k, v in r.items() if k.startswith("bin")):
+                    check["no_nul"] = True
             out[oid] = (check, [{"error": err(NOT_WRITABLE)}])
             continue
         out[oid] = value_rule(own_tag, own, source)
@@ -311,8 +331,8 @@ def column_rule(sweep, column, kind, default_element):
     if len(values) == 1:
         v = values.pop()
         return [], (v or None)
-    if kind == s.INTEGER:
-        points = {int(k[1:]): v for k, v in r.items() if k[:1] == "i"}
+    if kind in (s.INTEGER, GAUGE):
+        points = {int(k[1:]): v for k, v in r.items() if k[:1] == ("i" if kind == s.INTEGER else "u")}
         check, fails = integer_rule(points)
         checks = [check] if check else []
         if len(fails) == 1 and "values" not in fails[0]:
@@ -331,13 +351,164 @@ def column_rule(sweep, column, kind, default_element):
     return ([check] if check else []), (fails[0]["error"]["v2"] if fails else None)
 
 
-TYPE_NAMES = {s.INTEGER: "integer", s.OCTETS: "octet-string", s.OID: "oid"}
+GAUGE = 0x42
+TYPE_NAMES = {s.INTEGER: "integer", s.OCTETS: "octet-string", s.OID: "oid", GAUGE: "gauge32",
+              0x41: "counter32", 0x43: "timeticks"}
+
+
+def active_cases(a, sweep, entry, status_column, column):
+    """What an active row answers otherwise than a row that is not yet active."""
+    row = column_values(a.get("wait_active_row", (0, {}))[1], entry)
+    name = f"active_cell_{column}"
+    if row.get(status_column) != s.integer(1) or name not in a:
+        return []
+    active = a[name][0]
+    if not active:
+        return []
+    if a.get("wait_activate_early", (1,))[0] == 0:
+        # The row of the conversation was active from the start: a row that is not is the
+        # one the value sweep set.
+        taken = any(v[0] == 0 for k, v in sweep.items() if k.startswith(f"{column}_"))
+        before = 0 if taken else active
+    else:
+        before = a[f"wait_cell_{column}"][0]
+    if active == before:
+        return []
+    if before:
+        raise SystemExit(f"survey: column {column} of {entry}: {before} before, {active} active")
+    return [{"status": [1], "error": err(active)}]
+
+
+def kept_cases(entries, table, entry, column):
+    """Numbers that are accepted and not read back: accepted and forgotten."""
+    back = answers(entries, f"readback_{table}")
+    lost = []
+    for n in (1, 2, 3, 4, 5):
+        if f"{column}_{n}_set" not in back or back[f"{column}_{n}_set"][0]:
+            continue
+        if back[f"{column}_{n}_new"][0]:
+            raise SystemExit(f"survey: {table}: no row for the read back of column {column}")
+        got = column_values(back[f"{column}_{n}_get"][1], entry).get(column)
+        if got != s.integer(n):
+            lost.append(n)
+    return [{"values": ranges((1, 2, 3, 4, 5), set(lost))}] if lost else []
+
+
+def sets(entries, group):
+    """name -> (error-status, value element) of the single-varbind sets of a conversation."""
+    out = {}
+    for e in entries:
+        if e["group"] != group or not e.get("resp"):
+            continue
+        request = s.decode(bytes.fromhex(e["req"]))["pdu"]
+        if request["type"] != "set":
+            continue
+        answer = s.decode(bytes.fromhex(e["resp"][0]))["pdu"]["error_status"]
+        out[e["name"]] = (answer, bytes(request["varbinds"][0][2]))
+    return out
+
+
+def key_cases(entries):
+    """column -> the cases of the key and protocol columns of usmUserTable, from the rows
+    cloned from a user of every protocol (survey.key_rows)."""
+    entry = survey.USM
+    keyed, protocols = {}, {5: {}, 8: {}}
+    for number in range(len(survey.KEY_SOURCES)):
+        a, done = answers(entries, f"keys_{number}"), sets(entries, f"keys_{number}")
+        cloned = column_values(a["cloned_row"][1], entry)
+        # The protocols the row holds, by column.
+        held = {c: s.oid_text(element(cloned[c].hex())[1]) for c in (5, 8)}
+        bare = column_values(a["bare_row"][1], entry)
+        for column, by in ((6, 5), (7, 5), (9, 8), (10, 8)):
+            prefix = f"cloned_{column}_"
+            seen = {int(k[len(prefix):]): v[0] for k, v in done.items() if k.startswith(prefix)}
+            if seen[0] != WRONG_LENGTH:
+                raise SystemExit(f"survey: empty key change answered {seen[0]}")
+            points = sorted(n for n in seen if n)
+            refused = {seen[n] for n in points if seen[n]}
+            if len(refused) > 1:
+                raise SystemExit(f"survey: column {column}, {held[by]}: {seen}")
+            accepted = {n for n in points if not seen[n]}
+            base = {"cloned": True, "holds": [{"column": by, "oid": held[by]}]}
+            if refused:
+                cases = [dict(base, length=run) for run in ranges(points, accepted)]
+                cases.append(dict(base, length=[1, 65535], error=err(refused.pop())))
+            else:
+                cases = [dict(base, length=[1, 65535])]
+            if keyed.setdefault((column, held[by]), cases) != cases:
+                raise SystemExit(f"survey: column {column}: two answers for {held[by]}")
+        # Protocols: the value held, noProtocol, and every other one.
+        for column, none in ((5, "1.3.6.1.6.3.10.1.1.1"), (8, "1.3.6.1.6.3.10.1.2.1")):
+            for stage, row in (("cloned", cloned), ("nopriv", column_values(a["protocols_row"][1], entry)),
+                               ("bare", bare)):
+                current = None if column not in row or element(row[column].hex())[0] != s.OID \
+                    else s.oid_text(element(row[column].hex())[1])
+                prefix = f"{stage}_{column}_"
+                for name, (status_, value) in done.items():
+                    if not name.startswith(prefix):
+                        continue
+                    chosen = s.oid_text(element(value.hex())[1])
+                    kind = "same" if chosen == current else "none" if chosen == none else "other"
+                    if stage != "bare":
+                        protocols[column].setdefault((stage, kind), set()).add(status_)
+    out = {c: [] for c in (5, 6, 7, 8, 9, 10)}
+    for (column, _), cases in sorted(keyed.items()):
+        out[column] += cases
+    # Once noPrivProtocol is set, noAuthProtocol is taken; the value held is a no-op; anything
+    # else is one error.
+    refused = set()
+    for column in (5, 8):
+        seen = protocols[column]
+        for (stage, kind), answers_ in seen.items():
+            if len(answers_) != 1:
+                raise SystemExit(f"survey: column {column} {stage} {kind}: {answers_}")
+        if seen[("cloned", "same")] != {0} or seen[("nopriv", "same")] != {0}:
+            raise SystemExit(f"survey: column {column}: its own value refused")
+        refused |= seen[("cloned", "other")] | seen[("nopriv", "other")]
+    if len(refused) != 1:
+        raise SystemExit(f"survey: protocols refused with {refused}")
+    refusal = err(refused.pop())
+    if protocols[8][("cloned", "none")] != {0} or protocols[5][("nopriv", "none")] != {0} \
+            or protocols[5][("cloned", "none")] != {refusal["v2"]}:
+        raise SystemExit(f"survey: noProtocol: {protocols}")
+    out[5] = [{"same": True},
+              {"holds": [{"column": 8, "oid": "1.3.6.1.6.3.10.1.2.1"}],
+               "oids": ["1.3.6.1.6.3.10.1.1.1"], "store": True},
+              {"error": refusal}] + out[5]
+    out[8] = [{"same": True}, {"oids": ["1.3.6.1.6.3.10.1.2.1"], "store": True},
+              {"error": refusal}] + out[8]
+    return out
+
+
+# Tables the reference takes rows in whose behaviour the persona cannot express; the decoy
+# refuses rows there (PROVENANCE.md).
+UNREPRODUCED = {"logging"}
+
+
+def missing_key_changes(entries):
+    """column -> (the answer to a key change for a row that is not there, the answer to an
+    empty one) of usmUserTable."""
+    seen = {}
+    for number in range(len(survey.KEY_SOURCES)):
+        for name, (status_, _) in sets(entries, f"keys_{number}").items():
+            if name.startswith("missing_"):
+                column, length = (int(x) for x in name.split("_")[1:])
+                seen.setdefault((column, length > 0), set()).add(status_)
+    out = {}
+    for column in (6, 7, 9, 10):
+        filled, empty = seen[column, True], seen[column, False]
+        if len(filled) != 1 or len(empty) != 1:
+            raise SystemExit(f"survey: column {column} of a missing row: {filled}, empty {empty}")
+        out[column] = (filled.pop(), empty.pop())
+    return out
 
 
 def rows(entries, engine_id):
     """writes.rows from the row conversations."""
     out = []
     for table, (entry, status_column, columns, readonly, index) in survey.row_tables(engine_id).items():
+        if table in UNREPRODUCED:
+            continue
         a = answers(entries, f"rows_{table}")
         sweep = answers(entries, f"values_{table}")
         wait_row = column_values(a["wait_row"][1], entry)
@@ -357,6 +528,20 @@ def rows(entries, engine_id):
             and column_values(a["go_bare_row"][1], entry)[status_column] == s.integer(3),
             "repeated_status": st("two_statuses") == 0,
         }
+        status_of = lambda name: int.from_bytes(element(column_values(a[name][1], entry)
+                                                        [status_column].hex())[1], "big")
+        # createAndWait and destroy in one set: the row is there if the first one counted.
+        kept = column_values(a.get("two_statuses_row", (0, {}))[1], entry).get(status_column)
+        if spec["repeated_status"] and kept is not None and kept[0] == s.INTEGER:
+            spec["first_status_counts"] = True
+        waited = status_of("wait_row")
+        if st("missing_destroy"):
+            spec["destroy_missing"] = err(st("missing_destroy"))
+        if st("go_bare") == 0 and status_of("go_bare_row") == 1:
+            if st("not_in_service"):
+                spec["active_not_in_service"] = err(st("not_in_service"))
+            elif status_of("after_changes") == 1:
+                spec["active_not_in_service"] = err(0)
         clone_row = None
         if "clone_go_row" in a and st("clone_go") == 0:
             clone_row = column_values(a["clone_go_row"][1], entry)
@@ -365,6 +550,8 @@ def rows(entries, engine_id):
             if default is not None and default[0] in (s.NOSUCHOBJECT, s.NOSUCHINSTANCE):
                 default = None
             if c in readonly:
+                if default is None:
+                    continue
                 col = {"column": c, "type": TYPE_NAMES[default[0]], "read_only": True}
                 # The one read-only column here is a name taken from the index.
                 if element(default.hex())[1] == b"w":
@@ -377,7 +564,9 @@ def rows(entries, engine_id):
             col = {"column": c, "type": TYPE_NAMES[kind]}
             if default is not None:
                 col["default"] = default.hex()
-            if c in accepted and st(f"need_{c}_wait") == 0 and st(f"need_{c}_activate") == INCONSISTENT:
+            # A row that stays in createAndWait never activates, whatever it holds.
+            if waited != 5 and c in accepted and st(f"need_{c}_wait") == 0 \
+                    and st(f"need_{c}_activate") == INCONSISTENT:
                 col["required"] = True
             checks, error = column_rule(sweep, c, kind, default)
             plausible = columns[c]
@@ -393,7 +582,20 @@ def rows(entries, engine_id):
             missing = st(f"missing_cell_{c}")
             if missing != no_creation:
                 col["missing_row"] = err(missing)
+            # What the protocol columns of a user row take depends on what the row holds, not
+            # on its status: key_cases says it.
+            changes = [] if entry == survey.USM and c in (5, 8) \
+                else active_cases(a, sweep, entry, status_column, c)
+            cases = changes + kept_cases(entries, table, entry, c)
+            if cases:
+                col["cases"] = cases
             spec["columns"].append(col)
+        required = [c for c in spec["columns"] if c.get("required")]
+        if waited != (3 if required else 2):
+            spec["wait_status"] = waited
+        after = [status_of(f"wait_after_{c}") for c in sorted(columns) if f"wait_after_{c}" in a]
+        if required and waited == 3 and set(after) == {3} and st("wait_activate") == 0:
+            spec["stays_not_ready"] = True
         if clone_row is not None:
             copied = [c for c in sorted(columns)
                       if c != 4 and clone_row.get(c) is not None and clone_row.get(c) != wait_row.get(c)]

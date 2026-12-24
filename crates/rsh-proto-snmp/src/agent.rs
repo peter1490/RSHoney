@@ -34,13 +34,14 @@ use crate::message::{
 use crate::oid::Oid;
 use crate::persona::{
     Access, AccessDenied, BulkInV1, BulkOverflow, Cidr, ConstraintDesc, DelayDesc, Echo,
-    EngineIdDesc, InformHandling, KeyDesc, NegativeBulk, OverBudget, Overflow, PersonaError,
-    Refusal, ReportChoice, ReportRequestId, RowCloneDesc, RowCreationDesc, SecurityLevel, SendKind,
-    SnmpPersona, TooBigVarbinds, UnknownCommunity, V1Counter64, V1ErrorIndex, VersionedError,
-    WriteMode, WritesDesc, ZeroRequestId, parse_hex,
+    EngineIdDesc, IndexPart, InformHandling, KeyDesc, NegativeBulk, OverBudget, Overflow,
+    PersonaError, Refusal, ReportChoice, ReportRequestId, RowCaseDesc, RowCloneDesc, RowColumnDesc,
+    RowCreationDesc, SecurityLevel, SendKind, SnmpPersona, TagDesc, TooBigVarbinds,
+    UnknownCommunity, V1Counter64, V1ErrorIndex, VersionedError, WriteMode, WritesDesc,
+    ZeroRequestId, parse_hex,
 };
 use crate::stats::{DropCounters, DropReason, StatCounter, Stats};
-use crate::store::ObjectStore;
+use crate::store::{ObjectStore, rename_engine_index};
 use crate::usm::{self, AuthProtocol, PrivProtocol};
 use crate::value::{Value, ValueType};
 use crate::view::{Next, View};
@@ -194,6 +195,48 @@ enum SetCell {
         value: i64,
         vb: usize,
     },
+}
+
+/// What a set has staged, searchable by name: one request names thousands of cells, so
+/// nothing may look through all of them for each.
+#[derive(Default)]
+struct StagedCells {
+    /// Position in the staged list of the last cell of each name.
+    at: HashMap<Oid, usize>,
+    /// Entries of the list already indexed.
+    indexed: usize,
+}
+
+impl StagedCells {
+    fn catch_up(&mut self, staged: &[SetCell]) {
+        for (n, s) in staged.iter().enumerate().skip(self.indexed) {
+            if let SetCell::Row { oid, .. } = s {
+                self.at.insert(oid.clone(), n);
+            }
+        }
+        self.indexed = staged.len();
+    }
+
+    /// The value element the set has given cell `oid`.
+    fn get<'a>(&self, staged: &'a [SetCell], oid: &Oid) -> Option<&'a [u8]> {
+        match staged.get(*self.at.get(oid)?)? {
+            SetCell::Row { enc, .. } => Some(enc),
+            _ => None,
+        }
+    }
+}
+
+/// A created row, as a set of one of its columns finds it.
+struct HeldRow<'a> {
+    spec: &'a RowCreationDesc,
+    table: usize,
+    index: &'a [u32],
+    /// Its RowStatus, if the row exists already.
+    status: Option<i64>,
+    /// The cells this set has staged so far.
+    staged: &'a [SetCell],
+    cells: &'a StagedCells,
+    src: IpAddr,
 }
 
 /// What a set does to one created row.
@@ -354,12 +397,57 @@ fn reads_as_number(s: &[u8], (lo, hi): (i64, i64)) -> bool {
         .is_ok_and(|v| !(v < lo as f64 || v > hi as f64))
 }
 
+/// Whether `index` has the shape `parts` give it: every part there, no arc beyond an octet
+/// in a string, nothing left over.
+fn index_fits(parts: &[IndexPart], index: &[u32]) -> bool {
+    let octets = |arcs: &[u32]| arcs.iter().all(|&a| a <= 255);
+    let mut rest = index;
+    for part in parts {
+        let taken = match part {
+            IndexPart::Integer => 1,
+            IndexPart::String => match rest.first() {
+                Some(&n) => usize::try_from(n).map_or(usize::MAX, |n| n.saturating_add(1)),
+                None => return false,
+            },
+            IndexPart::Implied => rest.len(),
+        };
+        let Some((head, tail)) = rest.split_at_checked(taken) else {
+            return false;
+        };
+        if taken == 0 || (*part != IndexPart::Integer && !octets(head)) {
+            return false;
+        }
+        rest = tail;
+    }
+    rest.is_empty()
+}
+
+/// The number an integer or unsigned value holds.
+fn number_of(value: &Value) -> Option<i64> {
+    match value {
+        Value::Integer(v) => Some(*v),
+        Value::Counter32(v) | Value::Gauge32(v) | Value::TimeTicks(v) => Some(i64::from(*v)),
+        _ => None,
+    }
+}
+
+/// Whether `s` is a tag, or a list of tags, as `rule` has it. An empty string is both.
+fn tags_hold(rule: &TagDesc, s: &[u8]) -> bool {
+    let separator = |b: &u8| rule.separators.contains(b);
+    if !rule.list {
+        return !s.iter().any(separator);
+    }
+    s.is_empty() || s.split(separator).all(|tag| !tag.is_empty())
+}
+
 /// What one constraint says about a value.
 fn check_value(c: &ConstraintDesc, value: &Value) -> Option<ValueRefusal> {
     let refused = match value {
-        Value::Integer(v) => {
-            c.integer.is_some_and(|(lo, hi)| *v < lo || *v > hi)
-                || (!c.values.is_empty() && !in_ranges(&c.values, *v))
+        Value::Integer(_) | Value::Counter32(_) | Value::Gauge32(_) | Value::TimeTicks(_) => {
+            number_of(value).is_some_and(|v| {
+                c.integer.is_some_and(|(lo, hi)| v < lo || v > hi)
+                    || (!c.values.is_empty() && !in_ranges(&c.values, v))
+            })
         }
         Value::ObjectId(o) => {
             if c.length
@@ -376,6 +464,8 @@ fn check_value(c: &ConstraintDesc, value: &Value) -> Option<ValueRefusal> {
                 return Some(ValueRefusal::Length);
             }
             (c.printable && !s.iter().all(|b| (0x20..=0x7E).contains(b)))
+                || (c.no_nul && s.contains(&0))
+                || c.tags.as_ref().is_some_and(|t| !tags_hold(t, s))
                 || (c.non_empty && s.is_empty())
                 || (c.no_leading_space && s.first() == Some(&b' '))
                 || c.number.is_some_and(|range| !reads_as_number(s, range))
@@ -383,6 +473,30 @@ fn check_value(c: &ConstraintDesc, value: &Value) -> Option<ValueRefusal> {
         _ => false,
     };
     refused.then_some(ValueRefusal::Value(c.error))
+}
+
+/// Every identifier of `w` that carries the engine id `from` as an index, carrying `to`.
+fn rename_writes(w: &mut WritesDesc, from: &[u8], to: &[u8]) {
+    let rename = |oid: &mut Oid| {
+        if let Some(arcs) = rename_engine_index(oid.arcs(), from, to) {
+            *oid = Oid::from(arcs);
+        }
+    };
+    w.writable.iter_mut().for_each(rename);
+    w.no_such_in.iter_mut().for_each(rename);
+    w.fail.iter_mut().for_each(|f| rename(&mut f.oid));
+    w.spin_locks.iter_mut().for_each(|l| rename(&mut l.oid));
+    let checks = w
+        .constraints
+        .iter_mut()
+        .chain(w.rows.iter_mut().flat_map(|r| {
+            rename(&mut r.entry);
+            r.columns.iter_mut().flat_map(|c| &mut c.checks)
+        }));
+    for c in checks {
+        rename(&mut c.oid);
+        c.oids.iter_mut().for_each(rename);
+    }
 }
 
 /// The error a refusal is answered with.
@@ -507,6 +621,8 @@ fn hashcat_type(p: Option<AuthProtocol>, mac_len: usize) -> u8 {
 /// The SNMP agent emulator.
 pub struct SnmpAgent {
     persona: Arc<SnmpPersona>,
+    /// The persona's `writes`, with the identifiers it indexes by an engine id under ours.
+    writes: Arc<WritesDesc>,
     store: Arc<ObjectStore>,
     env: Arc<dyn Env>,
     observer: Arc<dyn SnmpObserver>,
@@ -884,7 +1000,12 @@ impl SnmpAgent {
             v3_notify.push(notify);
             receivers.push(receiver);
         }
-        // Instances indexed by the engine id the tree was recorded with show this one.
+        // Instances indexed by the engine id the tree was recorded with show this one, and
+        // the rules that name them follow.
+        let mut writes = persona.writes.clone();
+        if let Some(v) = &v3 {
+            rename_writes(&mut writes, store.recorded_engine_id(), &v.engine_id);
+        }
         let store = v3
             .as_ref()
             .and_then(|v| store.reindexed(&v.engine_id))
@@ -897,6 +1018,7 @@ impl SnmpAgent {
             overlays: LruMap::new(s.overlay.max_sources),
             global: TokenBucket::new(s.rate.global.burst, s.rate.global.per_sec, now),
             persona: persona.clone(),
+            writes: Arc::new(writes),
             store,
             env,
             observer,
@@ -2461,7 +2583,7 @@ impl SnmpAgent {
 
     /// The creatable table, column and index of `arcs`, if it names a cell of one.
     fn row_of<'a>(&self, arcs: &'a [u32]) -> Option<(usize, u32, &'a [u32])> {
-        for (t, r) in self.persona.writes.rows.iter().enumerate() {
+        for (t, r) in self.writes.rows.iter().enumerate() {
             let e = r.entry.arcs();
             if !arcs.starts_with(e) {
                 continue;
@@ -2513,9 +2635,54 @@ impl SnmpAgent {
         Some(cells)
     }
 
+    /// The first case of `column` that setting `name` to `value` meets.
+    fn row_case<'a>(
+        &self,
+        row: &HeldRow<'_>,
+        column: &'a RowColumnDesc,
+        name: &Oid,
+        value: &Value,
+    ) -> Option<&'a RowCaseDesc> {
+        let venc = self.persona.encoding.values;
+        let overlay = self.overlays.get(&row.src);
+        // The value element a cell holds: what this set has given it, else the source's.
+        let held = |oid: &Oid| {
+            row.cells
+                .get(row.staged, oid)
+                .or_else(|| overlay?.created.get(oid).map(Vec::as_slice))
+        };
+        let cloned = || {
+            let Some(clone) = row.spec.clone.as_ref() else {
+                return false;
+            };
+            let Some(oid) = self.cell_oid(row.table, clone.column, row.index) else {
+                return false;
+            };
+            overlay.is_some_and(|o| o.created.contains_key(&oid) && !o.defaulted.contains(&oid))
+                || row.cells.get(row.staged, &oid).is_some()
+        };
+        column.cases.iter().find(|case| {
+            (case.status.is_empty() || row.status.is_some_and(|s| case.status.contains(&s)))
+                && case.cloned.is_none_or(|want| want == cloned())
+                && case.holds.iter().all(|h| {
+                    self.cell_oid(row.table, h.column, row.index)
+                        .and_then(|oid| held(&oid))
+                        .is_some_and(|enc| enc == Value::ObjectId(h.oid.clone()).encode(&venc))
+                })
+                && (!case.same || held(name).is_some_and(|enc| enc == value.encode(&venc)))
+                && (case.values.is_empty()
+                    || number_of(value).is_some_and(|v| in_ranges(&case.values, v)))
+                && (case.oids.is_empty()
+                    || matches!(value, Value::ObjectId(o) if case.oids.contains(o)))
+                && case.length.is_none_or(|(lo, hi)| {
+                    matches!(value, Value::OctetString(s) if (lo..=hi).contains(&s.len()))
+                })
+        })
+    }
+
     /// Name of cell `column` of row `index` in table `table`.
     fn cell_oid(&self, table: usize, column: u32, index: &[u32]) -> Option<Oid> {
-        let r = self.persona.writes.rows.get(table)?;
+        let r = self.writes.rows.get(table)?;
         let mut v = r.entry.arcs().to_vec();
         v.push(column);
         v.extend_from_slice(index);
@@ -2562,8 +2729,8 @@ impl SnmpAgent {
     /// set. Returns the result and whether it was accepted into the overlay.
     fn op_set(&mut self, p: &Pdu, version: Version, grant: Grant, ctx: &Ctx) -> (OpResult, bool) {
         let src = ctx.peer.ip();
-        let persona = Arc::clone(&self.persona);
-        let w = &persona.writes;
+        let writes = Arc::clone(&self.writes);
+        let w = &*writes;
         let err = |e: VersionedError| if version == Version::V1 { e.v1 } else { e.v2 };
         let echo = self.echo_varbinds(&p.varbinds);
         let fail = |status: i32, index: usize| OpResult {
@@ -2592,6 +2759,8 @@ impl SnmpAgent {
         let limits = self.persona.safety.overlay.clone();
         let venc = self.persona.encoding.values;
         let mut staged: Vec<SetCell> = Vec::new();
+        let mut staged_cells = StagedCells::default();
+        let mut named: Option<BTreeSet<&Oid>> = None;
         for (k, vb) in p.varbinds.iter().enumerate() {
             let idx = k + 1;
             let arcs = vb.name.arcs();
@@ -2642,6 +2811,13 @@ impl SnmpAgent {
                 .row_of(arcs)
                 .map(|(t, c, i)| (t, c, i.to_vec()))
                 .and_then(|(t, c, i)| Some((w.rows.get(t)?, t, c, i)));
+            if let Some((spec, _, _, index)) = &row
+                && let Some(shape) = &spec.index
+                && self.store.find(arcs).is_none()
+                && !index_fits(&shape.parts, index)
+            {
+                return (fail(err(shape.error), idx), false);
+            }
             if let Some(i) = self.store.find(arcs) {
                 if !w.writable.iter().any(|s| vb.name.starts_with(s)) {
                     return (fail(err(w.refused), idx), false);
@@ -2744,16 +2920,38 @@ impl SnmpAgent {
             }
             // A row that is neither there nor made by this set is answered as missing,
             // whatever the value: that comes first.
-            if let Some(e) = c.error {
-                let status_oid = self.cell_oid(table, spec.status_column, &index);
-                let there = status_oid.as_ref().is_some_and(|s| {
-                    p.varbinds.iter().any(|v| v.name == *s)
-                        || self
-                            .overlays
-                            .get(&src)
-                            .is_some_and(|o| o.rows.contains_key(s))
-                });
-                if there {
+            let status_oid = self.cell_oid(table, spec.status_column, &index);
+            let there = status_oid.as_ref().is_some_and(|s| {
+                named
+                    .get_or_insert_with(|| p.varbinds.iter().map(|v| &v.name).collect())
+                    .contains(s)
+                    || self
+                        .overlays
+                        .get(&src)
+                        .is_some_and(|o| o.rows.contains_key(s))
+            });
+            if there {
+                let status = status_oid
+                    .as_ref()
+                    .and_then(|s| self.overlays.get(&src)?.rows.get(s).copied());
+                staged_cells.catch_up(&staged);
+                let row = HeldRow {
+                    spec,
+                    table,
+                    index: &index,
+                    status,
+                    staged: &staged,
+                    cells: &staged_cells,
+                    src,
+                };
+                let case = self.row_case(&row, c, &vb.name, &vb.value);
+                if let Some(case) = case.map(|k| (k.error, k.store)) {
+                    match case {
+                        (Some(e), _) if err(e) != 0 => return (fail(err(e), idx), false),
+                        (None, true) => {}
+                        _ => continue,
+                    }
+                } else if let Some(e) = c.error {
                     if err(e) == 0 {
                         continue;
                     }
@@ -2806,6 +3004,7 @@ impl SnmpAgent {
         // Rows: the requested status (if any) and cells of each row the set touches.
         type Cells = Vec<(Oid, Vec<u8>)>;
         type Plan = (Option<(i64, usize)>, Cells, usize);
+        let mut repeated: BTreeSet<(usize, Vec<u32>)> = BTreeSet::new();
         let mut plans: BTreeMap<(usize, Vec<u32>), Plan> = BTreeMap::new();
         let mut store_writes: Vec<(Oid, Vec<u8>)> = Vec::new();
         for c in staged {
@@ -2829,13 +3028,20 @@ impl SnmpAgent {
                     value,
                     vb,
                 } => {
+                    let spec = w.rows.get(table);
                     let e = plans
-                        .entry((table, index))
+                        .entry((table, index.clone()))
                         .or_insert_with(|| (None, Vec::new(), vb));
-                    if e.0.is_some() && !w.rows.get(table).is_some_and(|r| r.repeated_status) {
+                    if e.0.is_some() {
                         // Two status cells for one row in one PDU.
-                        let spec = w.rows.get(table).map(|r| r.inconsistent_value);
-                        return (fail(spec.map_or(err(w.no_such), err), vb), false);
+                        if !spec.is_some_and(|r| r.repeated_status) {
+                            let code = spec.map(|r| r.inconsistent_value);
+                            return (fail(code.map_or(err(w.no_such), err), vb), false);
+                        }
+                        repeated.insert((table, index));
+                        if spec.is_some_and(|r| r.first_status_counts) {
+                            continue;
+                        }
                     }
                     e.0 = Some((value, vb));
                 }
@@ -2869,6 +3075,8 @@ impl SnmpAgent {
                 .filter(|c| c.required)
                 .all(|c| present.contains(&c.column));
             let inconsistent = |i: usize| fail(err(spec.inconsistent_value), i);
+            // A destroy that follows another status of the same set has a row to act on.
+            let alone = !repeated.contains(&(table, index.clone()));
             let next = match (current, status) {
                 (None, None) => {
                     // Cells of a row that does not exist and is not being created.
@@ -2895,16 +3103,30 @@ impl SnmpAgent {
                         return (inconsistent(i), false);
                     }
                 }
-                (None, Some((row_status::CREATE_AND_WAIT, _))) => Some(if complete {
-                    row_status::NOT_IN_SERVICE
-                } else {
-                    row_status::NOT_READY
-                }),
-                (_, Some((row_status::DESTROY, _))) => None,
+                (None, Some((row_status::CREATE_AND_WAIT, _))) => {
+                    Some(spec.wait_status.unwrap_or(if complete {
+                        row_status::NOT_IN_SERVICE
+                    } else {
+                        row_status::NOT_READY
+                    }))
+                }
+                (_, Some((row_status::DESTROY, i))) => {
+                    if let (None, Some(e)) = (current, spec.destroy_missing)
+                        && alone
+                        && err(e) != 0
+                    {
+                        return (fail(err(e), i), false);
+                    }
+                    None
+                }
                 (None, Some((row_status::ACTIVE | row_status::NOT_IN_SERVICE, i))) => {
                     return (inconsistent(i), false);
                 }
                 (Some(_), Some((row_status::CREATE_AND_GO | row_status::CREATE_AND_WAIT, i))) => {
+                    return (inconsistent(i), false);
+                }
+                (Some(row_status::CREATE_AND_WAIT), Some((row_status::ACTIVE, i)))
+                | (Some(row_status::CREATE_AND_WAIT), Some((row_status::NOT_IN_SERVICE, i))) => {
                     return (inconsistent(i), false);
                 }
                 (Some(_), Some((row_status::ACTIVE, i))) => {
@@ -2913,18 +3135,28 @@ impl SnmpAgent {
                     }
                     Some(row_status::ACTIVE)
                 }
-                (Some(_), Some((row_status::NOT_IN_SERVICE, i))) => {
+                (Some(cur), Some((row_status::NOT_IN_SERVICE, i))) => {
                     if !complete {
                         return (inconsistent(i), false);
                     }
-                    Some(row_status::NOT_IN_SERVICE)
+                    match spec.active_not_in_service {
+                        Some(e) if cur == row_status::ACTIVE => {
+                            if err(e) != 0 {
+                                return (fail(err(e), i), false);
+                            }
+                            Some(cur)
+                        }
+                        _ => Some(row_status::NOT_IN_SERVICE),
+                    }
                 }
                 (_, Some((_, i))) => return (fail(err(spec.wrong_value), i), false),
-                (Some(cur), None) => Some(if cur == row_status::NOT_READY && complete {
-                    row_status::NOT_IN_SERVICE
-                } else {
-                    cur
-                }),
+                (Some(cur), None) => Some(
+                    if cur == row_status::NOT_READY && complete && !spec.stays_not_ready {
+                        row_status::NOT_IN_SERVICE
+                    } else {
+                        cur
+                    },
+                ),
             };
             let mut filled = Vec::new();
             if current.is_none() && next.is_some() {
@@ -3413,6 +3645,10 @@ impl SnmpAgent {
             if as_sent {
                 self.stats.inc(StatCounter::SnmpOutPkts);
                 self.stats.inc(StatCounter::SnmpOutGetResponses);
+                if self.persona.counting.request_vars_when_answered {
+                    let n = u32::try_from(pdu.varbinds.len()).unwrap_or(u32::MAX);
+                    self.stats.add(StatCounter::SnmpInTotalReqVars, n);
+                }
             } else {
                 self.stats.inc(StatCounter::SnmpSilentDrops);
             }
@@ -3798,7 +4034,7 @@ impl SnmpAgent {
             }
             PduType::Set => {
                 self.count_set_request(grant.access, p.varbinds.len());
-                if grant.access == Access::ReadOnly && self.persona.writes.count_bad_community_use {
+                if grant.access == Access::ReadOnly && self.writes.count_bad_community_use {
                     self.stats.inc(StatCounter::SnmpInBadCommunityUses);
                 }
                 let (r, accepted) = self.op_set(&p, version, grant, ctx);
@@ -4138,10 +4374,22 @@ impl SnmpAgent {
         };
         let reports = v3desc.reports.clone();
         // RFC 3412 §7.2: never report on Response, Report or Trap class PDUs.
+        // Of a damaged one, a PDU identifier that was read and names no request counts too.
         let confirmed = !matches!(
             plain_pdu.as_ref().map(AnyPdu::pdu_type),
             Some(PduType::Response | PduType::Report | PduType::TrapV1 | PduType::TrapV2)
-        );
+        ) && msg.unreadable.pdu_tag.is_none_or(|tag| {
+            matches!(
+                PduType::from_tag(tag),
+                Some(
+                    PduType::Get
+                        | PduType::GetNext
+                        | PduType::Set
+                        | PduType::GetBulk
+                        | PduType::Inform
+                )
+            )
+        });
         // With the privacy flag set the data is an encryptedPDU: nothing in it is read
         // before decryption, even if it happens to be in clear.
         let readable = plain_pdu
@@ -4152,7 +4400,12 @@ impl SnmpAgent {
                 || (reports.ignore_reportable_flag && readable.is_some()));
         let plain_rid = match readable {
             Some(AnyPdu::Standard(p)) => Some((p.request_id, p.request_id_raw.clone())),
-            _ => None,
+            // Of a damaged scopedPDU, whatever was read before the damage.
+            _ => msg
+                .unreadable
+                .request_id
+                .clone()
+                .filter(|_| level != SecurityLevel::AuthPriv),
         };
         // A trap is recorded here, whatever the security checks then make of it: its
         // sender, not this engine, is authoritative for it.
@@ -4514,11 +4767,16 @@ impl SnmpAgent {
             event2(self, ctx, o);
             return;
         }
-        let known_context = self.v3.as_ref().is_some_and(|v| {
-            v.contexts
-                .iter()
-                .any(|c| c.as_slice() == scoped.context_name.as_ref())
-        });
+        let named = scoped.context_name.as_ref();
+        let named = if v3desc.context_name_ends_at_nul {
+            named.split(|&b| b == 0).next().unwrap_or_default()
+        } else {
+            named
+        };
+        let known_context = self
+            .v3
+            .as_ref()
+            .is_some_and(|v| v.contexts.iter().any(|c| c.as_slice() == named));
         if !known_context {
             self.stats.inc(StatCounter::SnmpUnknownContexts);
             let o = if reports.unknown_context == ReportChoice::Report && reportable {

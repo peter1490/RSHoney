@@ -98,6 +98,10 @@ pub struct DecodeOptions {
     /// Further elements inside a variable binding. `None`: as `inner_trailing_bytes`.
     #[serde(default)]
     pub varbind_trailing_bytes: Option<Tolerance>,
+    /// The declared length of a variable binding only bounds it: the next one begins where
+    /// its value ends, whatever the length says (net-snmp).
+    #[serde(default)]
+    pub varbind_ends_with_value: bool,
     /// A value of a type SNMP does not define (kept as it came when accepted).
     #[serde(default = "accepted")]
     pub unknown_value_type: Tolerance,
@@ -197,6 +201,7 @@ impl DecodeOptions {
             max_oid_arcs: crate::oid::SNMP_MAX_ARCS,
             max_integer_octets: None,
             varbind_trailing_bytes: None,
+            varbind_ends_with_value: false,
             unknown_value_type: Tolerance::Accept,
             other_value_types: None,
             ip_address_length: None,
@@ -224,6 +229,7 @@ impl DecodeOptions {
             max_oid_arcs: crate::oid::SNMP_MAX_ARCS,
             max_integer_octets: None,
             varbind_trailing_bytes: None,
+            varbind_ends_with_value: false,
             unknown_value_type: Tolerance::Accept,
             other_value_types: None,
             ip_address_length: None,
@@ -545,6 +551,11 @@ impl<'a> Cursor<'a> {
             });
         }
         Ok(tlv)
+    }
+
+    /// Continues from `pos`, which lies in the element just read (`Tlv::end` or earlier).
+    pub(crate) fn resume_at(&mut self, pos: usize) {
+        self.pos = pos.min(self.end);
     }
 
     /// Like [`Cursor::finish`] for the inside of a variable binding.

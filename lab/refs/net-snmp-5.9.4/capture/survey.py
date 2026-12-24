@@ -3,11 +3,14 @@ a manager can create.
 
     capture.py --target 10.231.23.10 --out /out --phase s     the set survey (survey.json)
     capture.py --target 10.231.23.10 --out /out --phase r     row tables (transcripts_r.json)
+    capture.py --target 10.231.23.11 --out /out --phase k     key changes on cloned users
+                                                             (transcripts_k.json)
 
 The set survey sends each instance of the tree its own value, a value of another type and an
-implausible value, then sweeps the instances that did not simply refuse. A set after which the
-survey could not go on is left out by skipped() and ours() below and is never sent; run.sh
-restarts the reference before and after the survey.
+implausible value, then sweeps the instances that did not simply refuse. skipped() and ours()
+below name the sets that are not sent: the objects of LEFT_OUT get only a few plain values, and
+the survey never changes its own access. run.sh restarts the reference before and after the
+survey.
 """
 
 import json
@@ -25,6 +28,9 @@ UNSIGNED = [0, 1, 2, 3, 4, 5, 6, 7, 8, 64, 255, 256, 65535, 65536, 2147483647, 4
 LENGTHS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 20, 21, 31, 32, 33, 40, 41, 63,
            64, 65, 127, 128, 254, 255, 256, 300, 1024]
 NUMBERS = ["1", "0.5", " 1", "65536", "65537", "-1", "1x"]
+# Texts that hold the octets a tag or tag list may take for separators.
+SEPARATORS = (" ", "\t", "\n", "\r", "\x0b")
+TAGS = [f"a{c}b" for c in SEPARATORS] + [f"a{c}" for c in SEPARATORS] + ["a  b", " a"]
 # The TestAndIncr objects of the MIBs the tree holds (and snmpSetSerialNo).
 SPIN = ("1.3.6.1.2.1.4.33.0", "1.3.6.1.6.3.12.1.1.0", "1.3.6.1.6.3.15.1.2.1.0",
         "1.3.6.1.6.3.16.1.5.1.0", "1.3.6.1.6.3.1.1.6.1.0")
@@ -35,27 +41,21 @@ def arcs(text):
     return ".".join(str(b) for b in text.encode())
 
 
+# Objects of which only a few plain values are sent.
+LEFT_OUT = ("1.3.6.1.2.1.4.24.7.1.17.", "1.3.6.1.2.1.4.34.1.10.", "1.3.6.1.4.1.2021.10.1.4.",
+            "1.3.6.1.4.1.8072.1.5.3.1.3.")
+PLAIN = ("own", "wt_int", "wt_str", "i0", "i1", "i2", "s0", "s1") + tuple(f"n{i}" for i in range(7))
+
+
 def skipped(oid, name):
     """Probes the survey does not send."""
-    number = int(name[1:]) if name[:1] in "iu" and name[1:].lstrip("-").isdigit() else None
-    # laConfig: own value and short texts only.
-    if oid.startswith("1.3.6.1.4.1.2021.10.1.4."):
-        if name == "own":
-            return False
-        if name == "wv" or (name[:1] == "s" and int(name[1:]) >= 8):
-            return True
-        return name == "bin32"
-    # RowStatus of the kernel's routes and addresses: the rows stay.
-    if oid.startswith(("1.3.6.1.2.1.4.24.7.1.17.", "1.3.6.1.2.1.4.34.1.10.")):
-        return number == 6
+    if oid.startswith(LEFT_OUT):
+        return name not in PLAIN
     # UCD versionClearCache ... versionSavePersistentData are actions: a value of 1 makes the
     # agent reload or restart. Own and implausible values are sent, the sweep is not.
     if oid.startswith(("1.3.6.1.4.1.2021.100.10.", "1.3.6.1.4.1.2021.100.11.",
                        "1.3.6.1.4.1.2021.100.12.", "1.3.6.1.4.1.2021.100.13.")):
         return name[:1] == "i"
-    # nsCacheStatus: the caches stay filled.
-    if oid.startswith("1.3.6.1.4.1.8072.1.5.3.1.3."):
-        return number == 3
     return False
 
 
@@ -75,7 +75,10 @@ def probes_for(tag):
     if tag == s.OCTETS:
         return ([(f"s{n}", s.octets("a" * n)) for n in LENGTHS]
                 + [(f"bin{n}", s.octets(bytes([0, 255, 128, 10] * n)[:n])) for n in (1, 2, 8, 32)]
-                + [(f"n{i}", s.octets(v)) for i, v in enumerate(NUMBERS)])
+                + [(f"n{i}", s.octets(v)) for i, v in enumerate(NUMBERS)]
+                # No NUL: tells a rule against NUL from one against whatever is not text.
+                + [("raw3", s.octets(bytes([1, 200, 127])))]
+                + [(f"t{i}", s.octets(v)) for i, v in enumerate(TAGS)])
     if tag == s.OID:
         return ([("o0", s.oid("0.0")), ("o1", s.oid("1.3")), ("o2", s.oid("1.3.6.1.4.1.99999")),
                  ("oe", s.tlv(s.OID, b""))]
@@ -316,7 +319,10 @@ ENTRIES = (
     "1.3.6.1.2.1.88.1.4.2.1", "1.3.6.1.2.1.88.1.4.3.1", "1.3.6.1.4.1.2021.10.1",
     "1.3.6.1.4.1.8072.1.2.1.1", "1.3.6.1.4.1.8072.1.5.3.1", "1.3.6.1.4.1.8072.1.7.2.1.1",
     "1.3.6.1.4.1.8072.1.9.1.1", "1.3.6.1.6.3.15.1.2.2.1", "1.3.6.1.6.3.16.1.2.1",
-    "1.3.6.1.6.3.16.1.4.1", "1.3.6.1.6.3.16.1.5.2.1",
+    "1.3.6.1.6.3.16.1.4.1", "1.3.6.1.6.3.16.1.5.2.1", "1.3.6.1.2.1.63.1.2.1",
+    "1.3.6.1.2.1.88.1.2.2.1", "1.3.6.1.4.1.8072.1.7.1.4.1", "1.3.6.1.6.3.12.1.2.1",
+    "1.3.6.1.6.3.12.1.3.1", "1.3.6.1.6.3.13.1.1.1", "1.3.6.1.6.3.13.1.2.1",
+    "1.3.6.1.6.3.13.1.3.1",
 )
 
 
@@ -337,10 +343,19 @@ def idx(label):
     return f"{len(label)}." + arcs(label)
 
 
+# The shape of the index of the tables that refuse another one before they look at the value
+# (the answers for the one-arc index of the survey's missing instances show which do).
+INDEX_SHAPES = {"1.3.6.1.2.1.88.1.3.1.1": ["string", "string", "integer"],
+                "1.3.6.1.2.1.88.1.4.2.1": ["string", "implied"]}
+
+
 def row_tables(engine_id):
     """entry, status column, settable columns with a plausible value, index of a label."""
     eid = f"{len(engine_id)}." + ".".join(str(b) for b in engine_id)
     I, O, D = s.integer, s.octets, s.oid
+
+    def U(v):
+        return s.unsigned(0x42, v)
     return {
         "usm": (USM, 13, {4: D(f"{USM}.3.{eid}.{idx('shauser')}"), 5: D("1.3.6.1.6.3.10.1.1.1"),
                           6: O(""), 7: O(""), 8: D("1.3.6.1.6.3.10.1.2.1"), 9: O(""), 10: O(""),
@@ -355,6 +370,28 @@ def row_tables(engine_id):
         "target_params": ("1.3.6.1.6.3.12.1.3.1", 7,
                           {2: I(1), 3: I(2), 4: O("monitor"), 5: I(1), 6: I(3)}, [], arcs),
         "notify": ("1.3.6.1.6.3.13.1.1.1", 5, {2: O("tag1"), 3: I(1), 4: I(3)}, [], arcs),
+        "filter_profile": ("1.3.6.1.6.3.13.1.2.1", 3, {1: O("filter1"), 2: I(3)}, [], arcs),
+        "filter": ("1.3.6.1.6.3.13.1.3.1", 5, {2: O(""), 3: I(1), 4: I(3)}, [],
+                   lambda n: f"{idx(n)}.1.3.6"),
+        # The index of a schedule and of an object list is an owner and a name, both with
+        # their length.
+        "sched": ("1.3.6.1.2.1.63.1.2.1", 20,
+                  {3: O("job"), 4: U(60), 5: O(bytes(1)), 6: O(bytes(2)), 7: O(bytes(8)),
+                   8: O(bytes(3)), 9: O(bytes(8)), 10: O(""), 11: D("1.3.6.1.2.1.1.7.0"),
+                   12: I(0), 13: I(1), 14: I(2), 19: I(3)}, [15, 16, 17, 18],
+                  lambda n: f"{idx('o')}.{idx(n)}"),
+        "trigger": ("1.3.6.1.2.1.88.1.2.2.1", 15,
+                    {3: O("c"), 4: O(bytes([0x80])), 5: I(1), 6: D("1.3.6.1.2.1.1.3.0"), 7: I(2),
+                     8: O(""), 9: O(""), 10: I(2), 11: U(600), 12: O(""), 13: O(""), 14: I(2)},
+                    [], lambda n: f"{idx('o')}.{arcs(n)}"),
+        "objects": ("1.3.6.1.2.1.88.1.3.1.1", 5, {3: D("1.3.6.1.2.1.1.3.0"), 4: I(2)}, [],
+                    lambda n: f"{idx('o')}.{idx(n)}.1"),
+        "event": ("1.3.6.1.2.1.88.1.4.2.1", 5, {2: O("c"), 3: O(bytes([0x80])), 4: I(2)}, [],
+                  lambda n: f"{idx('o')}.{arcs(n)}"),
+        # nsLoggingTable is indexed by a level and a token.
+        "logging": ("1.3.6.1.4.1.8072.1.7.2.1.1", 5, {3: I(1), 4: I(0)}, [],
+                    lambda n: f"7.{arcs(n)}"),
+        "debug_token": ("1.3.6.1.4.1.8072.1.7.1.4.1", 4, {}, [], arcs),
     }
 
 
@@ -367,12 +404,12 @@ def row_admin(client, engine_id, set_pdu, rid):
             return f"{entry}.{c}.{index(label)}"
 
         def q(name, pairs, community=RW, version=1):
-            got = client.send(group, name, s.community(version, community, set_pdu(pairs)), wait=2)
+            got = client.send(group, name, s.community(version, community, set_pdu(pairs)), wait=2, quiet=0.03)
             return None if got is None else s.decode(got)["pdu"]["error_status"]
 
         def see(name, label):
             oids = [col(c, label) for c in sorted(set(columns) | {status} | set(readonly))]
-            client.send(group, name, s.get(1, RO, rid(), oids), wait=2)
+            client.send(group, name, s.get(1, RO, rid(), oids), wait=2, quiet=0.03)
 
         def st(v, label):
             return (col(status, label), s.integer(v))
@@ -409,6 +446,10 @@ def row_admin(client, engine_id, set_pdu, rid):
             see(f"wait_after_{c}", "w")
         q("wait_activate", [st(1, "w")])
         see("wait_active_row", "w")
+        # What an active row takes.
+        for c, v in sorted(columns.items()):
+            q(f"active_cell_{c}", [(col(c, "w"), v)])
+        see("active_after_cells", "w")
         # createAndWait of a row that is certainly there (go_bare does not make one in every
         # table, so wait_on_existing does not say): inconsistentValue everywhere.
         q("wait_again", [st(5, "w")])
@@ -459,12 +500,108 @@ def row_admin(client, engine_id, set_pdu, rid):
 
         # Every value of every column of a new row.
         label = "v"
-        client.send(group, "values_wait", s.community(1, RW, set_pdu([st(5, label)])), wait=2)
+        client.send(group, "values_wait", s.community(1, RW, set_pdu([st(5, label)])), wait=2, quiet=0.03)
         sweep = f"values_{table}"
         for c, v in sorted(columns.items()):
             for name, value in probes_for(v[0]):
                 if not (c == 4 and table == "usm"):
                     client.send(sweep, f"{c}_{name}", s.community(1, RW, set_pdu([(col(c, label), value)])),
-                                wait=2)
+                                wait=2, quiet=0.03)
         q("values_destroy", [st(6, label)])
-    client.send("rows_end", "alive", s.get(1, RO, rid(), ["1.3.6.1.2.1.1.5.0"]), wait=3)
+
+        # What is kept of an accepted number: a value may be taken and another one read back.
+        back = f"readback_{table}"
+        for c, v in sorted(columns.items()):
+            if v[0] != s.INTEGER:
+                continue
+            for n in (1, 2, 3, 4, 5):
+                label = f"k{c}x{n}"
+                for name, pairs in (("new", [st(5, label)]), ("set", [(col(c, label), s.integer(n))])):
+                    client.send(back, f"{c}_{n}_{name}", s.community(1, RW, set_pdu(pairs)), wait=2, quiet=0.03)
+                client.send(back, f"{c}_{n}_get", s.get(1, RO, rid(), [col(c, label)]), wait=2, quiet=0.03)
+                client.send(back, f"{c}_{n}_end", s.community(1, RW, set_pdu([st(6, label)])), wait=2, quiet=0.03)
+
+        # Which columns of a row that does not exist are objects (noSuchInstance).
+        for c in range(26):
+            client.send(f"classes_{table}", f"{c}",
+                        s.get(1, RO, rid(), [f"{entry}.{c}.{index('m')}"]), wait=2, quiet=0.03)
+    client.send("rows_end", "alive", s.get(1, RO, rid(), ["1.3.6.1.2.1.1.5.0"]), wait=3, quiet=0.03)
+
+
+# --- keys of cloned users ---------------------------------------------------------------
+
+# One user of every protocol the reference has (the last four: variant-users.conf).
+KEY_SOURCES = ("noauthuser", "shauser", "sha256user", "md5user", "sha224user", "sha384user",
+               "sha512user")
+AUTH = [f"1.3.6.1.6.3.10.1.1.{i}" for i in range(1, 8)]
+PRIV = ["1.3.6.1.6.3.10.1.2.1", "1.3.6.1.6.3.10.1.2.2", "1.3.6.1.6.3.10.1.2.4",
+        "1.3.6.1.4.1.14832.1.3", "1.3.6.1.4.1.14832.1.4"]
+KEY_LENGTHS = [0, 1, 8, 16, 31, 32, 33, 39, 40, 41, 48, 55, 56, 57, 63, 64, 65, 95, 96, 97,
+               127, 128, 129]
+
+
+def key_rows(client, engine_id, set_pdu, rid):
+    """What the columns of a user row created by a manager take, before and after it is cloned
+    from a user of each protocol: the key changes and the protocols. Recorded for replay."""
+    entry, status, _, _, index = row_tables(engine_id)["usm"]
+
+    def col(c, label):
+        return f"{entry}.{c}.{index(label)}"
+
+    # The source rows, so that a replay can hold them.
+    cur = entry
+    while True:
+        got = client.send("keys_walk", "next", s.bulk(RO, rid(), [cur], 0, 20), wait=2, quiet=0.03)
+        names = [n for n, _, _ in s.decode(got)["pdu"]["varbinds"]]
+        if not names or not names[-1].startswith(entry + "."):
+            break
+        cur = names[-1]
+
+    for number, source in enumerate(KEY_SOURCES):
+        label = f"k{number}"
+        group = f"keys_{number}"
+
+        def q(name, pairs):
+            client.send(group, name, s.community(1, RW, set_pdu(pairs)), wait=2, quiet=0.03)
+
+        def see(name):
+            client.send(group, name, s.get(1, RO, rid(), [col(c, label) for c in range(3, 14)]), wait=2, quiet=0.03)
+
+        def lengths(prefix, columns, sample):
+            for c in columns:
+                for n in sample:
+                    q(f"{prefix}_{c}_{n}", [(col(c, label), s.octets(bytes((i * 7 + 3) % 256 for i in range(n))))])
+
+        def protocols(prefix, column, values):
+            for i, value in enumerate(values):
+                q(f"{prefix}_{column}_{i}", [(col(column, label), s.oid(value))])
+
+        q("new", [(col(status, label), s.integer(5))])
+        see("new_row")
+        # Before the row is cloned.
+        lengths("bare", (6, 9), (1, 16, 32, 40, 64))
+        protocols("bare", 5, AUTH[1:3] + AUTH[:1])
+        protocols("bare", 8, PRIV[1:3] + PRIV[:1])
+        see("bare_row")
+        q("clone", [(col(4, label), s.oid(f"{USM}.3.{index(source)}"))])
+        see("cloned_row")
+        lengths("cloned", (6, 7), KEY_LENGTHS)
+        lengths("cloned", (9, 10), KEY_LENGTHS)
+        # Other protocols first (refused ones change nothing), noPrivProtocol last of all.
+        protocols("cloned", 5, AUTH[1:] + ["0.0", "1.3.6.1.6.3.10.1.1.99"] + AUTH[:1])
+        protocols("cloned", 8, PRIV[1:] + ["0.0", "1.3.6.1.6.3.10.1.2.99"] + PRIV[:1])
+        see("protocols_row")
+        protocols("nopriv", 5, AUTH[1:] + AUTH[:1])
+        protocols("nopriv", 8, PRIV[1:] + PRIV[:1])
+        see("noauth_row")
+        lengths("noauth", (6, 9), (0, 1, 32, 40, 64, 128))
+        for name, value in (("activate", 1), ("not_in_service", 2), ("activate_again", 1)):
+            q(name, [(col(status, label), s.integer(value))])
+        see("active_row")
+        lengths("active", (6, 9), (1, 32, 40, 64))
+        q("destroy", [(col(status, label), s.integer(6))])
+        see("destroyed")
+        # Key changes for a row that is not there.
+        lengths("missing", (6, 7, 9, 10), (0, 1, 16, 32, 40, 64))
+    client.send("keys_end", "alive", s.get(1, RO, rid(), ["1.3.6.1.2.1.1.5.0"]), wait=3, quiet=0.03)
+

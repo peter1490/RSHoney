@@ -107,14 +107,14 @@ range and returns warnings.
 | `unknown_community` | `silence` or `respond {error_status, error_index}`. |
 | `views` | Named views: list of `{subtree, mask (hex or null), included}`. |
 | `encoding` | `lengths` per element (message, pdu, varbind_list, varbind, field, v3 parts): `minimal`, `{at_least: n}` (long form for ≥128), `{always: n}`. `integers` per field: `minimal` or `{min_octets: n}`. `values`: length, integer, unsigned (`leading_zero`, `min_octets`), oid (`empty: zero_length/zero_dot_zero`, `single_arc`). `echo`: `raw` or `reencode` for request id, names, values, msg id. |
-| `decoding` | Tolerance per deviation (`accept`/`reject`): non-minimal length/integer/sub-identifier, zero-length integer/OID, integer overflow, negative unsigned, sub-identifier overflow, NULL with content, trailing and inner trailing bytes, `varbind_trailing_bytes` (a third element in a varbind), `unknown_value_type`; `max_length_octets`, `max_integer_octets`, `max_oid_arcs`. Optional: `other_value_types` (value tags of other types that are taken, each with `min_octets`, `max_octets`, `unsigned`; when given it replaces `unknown_value_type`), `ip_address_length`, `max_unsigned_octets`, `zero_length_counter64`, and `v3` (bounds and order of the SNMPv3 header and USM checks: `exact_msg_flags`, `closed_header`, `max_engine_id`, `max_user_name`, `max_auth_params`, `max_priv_params`, `max_context_engine_id`, `max_context_name`, `unsigned31_boots_and_time`, `context_string_tags`, `bad_priv_params_are_decryption_errors`, `scoped_after_security`). |
+| `decoding` | Tolerance per deviation (`accept`/`reject`): non-minimal length/integer/sub-identifier, zero-length integer/OID, integer overflow, negative unsigned, sub-identifier overflow, NULL with content, trailing and inner trailing bytes, `varbind_trailing_bytes` (a third element in a varbind), `unknown_value_type`; `max_length_octets`, `max_integer_octets`, `max_oid_arcs`, `varbind_ends_with_value` (the next binding starts where the value ends, whatever the declared length says). Optional: `other_value_types` (value tags of other types that are taken, each with `min_octets`, `max_octets`, `unsigned`; when given it replaces `unknown_value_type`), `ip_address_length`, `max_unsigned_octets`, `zero_length_counter64`, and `v3` (bounds and order of the SNMPv3 header and USM checks: `exact_msg_flags`, `closed_header`, `max_engine_id`, `max_user_name`, `max_auth_params`, `max_priv_params`, `max_context_engine_id`, `max_context_name`, `unsigned31_boots_and_time`, `context_string_tags`, `bad_priv_params_are_decryption_errors`, `scoped_after_security`). |
 | `limits` | `max_message_size` (answers), `max_request_size` (larger requests dropped unread), `max_varbinds`, `max_stream_message_size` (answers over TCP). |
 | `errors` | `too_big` (which varbinds a tooBig carries, v1/v2; `community_overflow: too_big/silence` for a v1/v2c answer that does not fit a datagram), `v1_counter64` (`skip`/`send`), `malformed` (`silence`/`gen_err`), `bulk_in_v1` (`silence`/`gen_err`/`process`), `bulk` (`max_repetitions_cap`, `max_varbinds`, `stop_when_all_end`, `stop_ignores_last_repeater`, `truncate: varbind/repetition`, `negative: clamp/gen_err/silence`, `max_repeater_varbinds` shared by the repeaters, `over_msg_max_size: truncate/gen_err`), `missing.infer_from_instances` (noSuchObject vs noSuchInstance), `zero_request_id`, `null_set_value`, `v1_error_index` (`first`/`last` failing name). |
-| `writes` | `mode: refuse/overlay`, `writable` subtrees, error codes `{v1, v2}` for `denied`, `refused`, `no_such`, `wrong_type`, `wrong_length`, `wrong_value`, `overlay_full`; `no_such_in` subtrees where a missing instance is `no_such`, `no_such_elsewhere` otherwise; `constraints` (`integer` range, `printable` text); `fail` (names a set fails on with a given error, `missing: true` also without an instance, `any_type: true` before the type is looked at, `values` only for those integers; error-status 0 accepts and forgets); `constraints` also take `values` (integer ranges), `length` (octets of a string, arcs of an identifier), `number` (text that reads as a number), `no_leading_space`, `non_empty`, `oids` (accepted identifiers) and their own `error`; `spin_locks` (TestAndIncr objects: `{oid, wrong_value, wrong_type, any_instance}`); `empty_set_succeeds`; `count_bad_community_use`. Overlays are per source IP and never touch the shared tree. `rows` (default empty): creatable tables `{entry, status_column, columns: [{column, type, required, default, checks, error, missing_row, read_only, from_index}], max_index_arcs (1..=128), inconsistent_value, wrong_value, no_creation, unknown_column, incomplete_create_and_go, repeated_status, clone: {column, copy, no_source}}`. A required column is given only by a set, not by its default; a row is cloned once. RowStatus createAndGo, createAndWait, active, notInService and destroy act on the source's overlay; created rows show in gets and walks of that source only. |
+| `writes` | `mode: refuse/overlay`, `writable` subtrees, error codes `{v1, v2}` for `denied`, `refused`, `no_such`, `wrong_type`, `wrong_length`, `wrong_value`, `overlay_full`; `no_such_in` subtrees where a missing instance is `no_such`, `no_such_elsewhere` otherwise; `constraints` (`integer` range, `printable` text); `fail` (names a set fails on with a given error, `missing: true` also without an instance, `any_type: true` before the type is looked at, `values` only for those integers; error-status 0 accepts and forgets); `constraints` also take `values` (integer and unsigned ranges), `length` (octets of a string, arcs of an identifier), `number` (text that reads as a number), `no_leading_space`, `non_empty`, `no_nul`, `tags` (`{separators, list}`: SnmpTagValue or SnmpTagList), `oids` (accepted identifiers) and their own `error`; `spin_locks` (TestAndIncr objects: `{oid, wrong_value, wrong_type, any_instance}`); `empty_set_succeeds`; `count_bad_community_use`. Overlays are per source IP and never touch the shared tree. `rows` (default empty): creatable tables `{entry, status_column, columns: [{column, type, required, default, checks, error, missing_row, read_only, from_index, cases}], max_index_arcs (1..=128), inconsistent_value, wrong_value, no_creation, unknown_column, incomplete_create_and_go, repeated_status, first_status_counts, clone: {column, copy, no_source}, wait_status, stays_not_ready, active_not_in_service, destroy_missing, index: {parts: [integer/string/implied], error}}`. A column's `cases` (first match decides, before `error`) depend on the row: `{status, cloned, holds: [{column, oid}], same, values, oids, length, error, store}`. A required column is given only by a set, not by its default; a row is cloned once. RowStatus createAndGo, createAndWait, active, notInService and destroy act on the source's overlay; created rows show in gets and walks of that source only. |
 | `timing` | `response`, `report`, `set` delay distributions (`fixed {us}`, `uniform {min_us,max_us}`, `empirical {samples_us}`), `per_varbind_us`. |
 | `counting` | How the statistics counters advance where agents differ: `request_vars_when_answered`, `set_vars_never`, `set_requests_need_write_access`, `bulk_is_not_get_next`, `error_status_counters`, `unexpected_pdus_are_unknown_handlers`, `reports_not_counted_out`, `unknown_pdu_parse_errors`, `header_range_is_parse_error`, `access_denied_not_get_response`, `unsendable_responses_count_as_sent`. All default to off. |
 | `notifications` | `inform: acknowledge/silence`. Traps are recorded, never answered. `send` (default empty): scheduled notifications `{to, version: v1/v2c/v3, community (v1/v2c), v3: {user, level, context, receiver_engine_id} (v3), kind: trap / {inform: {timeout_ms, retries}}, after_secs, every_secs, count, trap_oid, v1: {enterprise, agent_addr, generic, specific}, varbinds: [{oid, raw}], uptime_instance, trap_oid_instance}`. Varbinds without `raw` take their value from the tree, and are left out when the tree has none. `max_outstanding_informs` defaults to 16. A v3 message takes the protocols and keys of the named `v3.users` entry. A trap is secured for this engine. An inform is secured for the receiver: unless `receiver_engine_id` is set, its engine id is discovered and its clock taken from its reports (RFC 3414 §4), at most 3 extra sendings per inform; each resending has a new msgID. Informs need a pass phrase or a master key (a localized key is bound to one engine). |
-| `v3` | `engine_id` (`{literal: {hex}}` or `{derived: {prefix_hex, octets, seed_fact}}` = prefix ‖ SHA-256("rsh-proto-snmp/engine-id" ‖ fact)[..octets]), `engine_boots`, `engine_time_clock`, `max_message_size`, `stream_max_message_size` (msgMaxSize over TCP; absent: the same), `time_window_secs`, offered `auth_protocols`/`priv_protocols`, `users` (name, auth/privacy `{protocol, key}` with key `{password}`, `{master: {hex}}`, `{localized: {hex}}` or `from_policy`; `min_level`; views), `contexts`, `accept_empty_context_engine_id`, `accept_any_context_engine_id`, `echo_context_engine_id`, `enforce_header_ranges`, `count_unreportable_classes`, `reports` (report/silence per case; `garbled_plaintext`; `ignore_reportable_flag`; level of notInTimeWindow reports; request id when unreadable, `priv_params_length_first`), `access_denied` (`keep_error_index`). |
+| `v3` | `engine_id` (`{literal: {hex}}` or `{derived: {prefix_hex, octets, seed_fact}}` = prefix ‖ SHA-256("rsh-proto-snmp/engine-id" ‖ fact)[..octets]), `engine_boots`, `engine_time_clock`, `max_message_size`, `stream_max_message_size` (msgMaxSize over TCP; absent: the same), `time_window_secs`, offered `auth_protocols`/`priv_protocols`, `users` (name, auth/privacy `{protocol, key}` with key `{password}`, `{master: {hex}}`, `{localized: {hex}}` or `from_policy`; `min_level`; views), `contexts`, `context_name_ends_at_nul`, `accept_empty_context_engine_id`, `accept_any_context_engine_id`, `echo_context_engine_id`, `enforce_header_ranges`, `count_unreportable_classes`, `reports` (report/silence per case; `garbled_plaintext`; `ignore_reportable_flag`; level of notInTimeWindow reports; request id when unreadable, `priv_params_length_first`), `access_denied` (`keep_error_index`). |
 | `stats_initial` | Starting values of statistics counters (snake_case names). |
 | `safety` | `amplification {max_factor, allowance_bytes, allow_exceed}`, `rate {per_source, global, over_budget: silence/{delay: {max_delay_ms}}}`, `max_sources`, `source_idle_secs`, `max_pending`, `overlay {max_sources, max_entries_per_source, max_value_len, ttl_secs}`, `max_walk_samples`, `max_scan_per_request`, `max_event_oids`, `stream {idle_secs, max_connection_secs, max_messages, max_delay_ms}` (SNMP over TCP; also `max_request_size`, `wait_on_unfinished_header` and `max_length_octets`, 1..=8, the length octets a frame may use). |
 
@@ -198,18 +198,26 @@ Credentials are `rsh_base::CapturedCredential`:
     lengths in a set, the statistics counters around each kind of request, SNMP over TCP
     (v1, v2c and v3, split and joined segments, length headers of 5 to 127 octets), the
     net-snmp tools' own bytes and a whole walk;
-  * 1653 exchanges with the seven tables whose rows a manager can create (every column of
-    every table with a sweep of values, each RowStatus transition, cloning a USM user);
-  * 23703 sets of every instance of the tree (its own value, another type, an implausible
-    value, value sweeps), of which five differ (row index shape, see Known gaps);
-  * 31062 probed names get the same noSuchObject / noSuchInstance / value answer.
+  * 4867 exchanges with the tables a manager can create rows in (`usmUserTable`,
+    `vacmSecurityToGroupTable`, `vacmAccessTable`, `vacmViewTreeFamilyTable`,
+    `snmpTargetAddrTable`, `snmpTargetParamsTable`, `snmpNotifyTable`,
+    `snmpNotifyFilterProfileTable`, `snmpNotifyFilterTable`, `schedTable`, `mteTriggerTable`,
+    `mteObjectsTable`, `mteEventTable`, `nsDebugTokenTable`): every column with a sweep of
+    values, each RowStatus transition, sets on active rows, cloning a USM user;
+  * 1351 exchanges changing the keys and protocols of rows cloned from users of each
+    authentication and privacy protocol (a second reference holds the extra users);
+  * 59 messages damaged inside the scoped PDU, with NUL in the context name or with a
+    wrong length in a variable binding;
+  * 24148 sets of every instance of the tree (its own value, another type, an implausible
+    value, value sweeps), of which four differ (row index shape, see Known gaps);
+  * 31426 probed names get the same noSuchObject / noSuchInstance / value answer.
   A further test changes one behaviour of the persona at a time and the replay must notice.
 * **The same real clients against the reference and the decoy**
-  (`lab/refs/net-snmp-5.9.4/capture/compare.sh`): 55 of 56 cases agree (net-snmp tools
-  including `snmpusm` and `snmpvacm`, nmap's SNMP scripts, `onesixtyone`, five walks); the
-  one that differs is a get as a user `snmpusm` created. The set survey run live against
-  both gives the same error-status for all of 23559 common probes but five. The
-  normalisations are in `PROVENANCE.md`.
+  (`lab/refs/net-snmp-5.9.4/capture/compare.sh`): 61 of 62 cases agree (net-snmp tools
+  including `snmpusm` create, passwd, activate and deactivate and `snmpvacm`, nmap's SNMP
+  scripts, `onesixtyone`, five walks); the one that differs is a get as a user `snmpusm`
+  created. The set survey run live against both gives the same error-status for all of
+  24004 common probes but four. The normalisations are in `PROVENANCE.md`.
 * **net-snmp 5.9.4 as a notification originator** (`capture/notify.py`): a v2c inform is
   acknowledged by a Response with its request id whatever its community or error status, a
   v3 inform only at its own security level and msgID, and the contextEngineID of traps and
@@ -250,12 +258,13 @@ Credentials are `rsh_base::CapturedCredential`:
 * The second field of the hashcat line is the msgID (the field is taken to be ignored by
   the crackers; none was run).
 * In the captured persona: the bound of 8 integer octets is read from net-snmp's `asn1.c`,
-  and the 1 MiB bound on TCP answers is the platform's. Only SHA, SHA-256, AES-128 and
-  AES-256 users were put to the reference.
+  and the 1 MiB bound on TCP answers is the platform's. Authentication and privacy were
+  exercised with SHA, SHA-256, AES-128 and AES-256 users; users with MD5, SHA-224, SHA-384,
+  SHA-512 and DES were only cloned from.
 * The `writes` section is generalised from samples (`PROVENANCE.md`, "How `writes` is
   derived"): range and length bounds lie between sampled values, and combinations of several
   wrong columns in one set were not sampled.
-* RowStatus of tables other than the seven captured ones (an imported or hand-written
+* RowStatus of tables other than the captured ones (an imported or hand-written
   descriptor) follows RFC 2579 as read, with the persona's error codes.
 * noSuchObject vs noSuchInstance for an imported tree without registration points is
   inferred from its instances (`missing.infer_from_instances`); the captured tree has the
@@ -275,10 +284,26 @@ Credentials are `rsh_base::CapturedCredential`:
 * The captured tree is a snapshot of a container: memory, storage and load figures are
   static, and addresses, sockets, processes and packages are those of the lab until edited.
 * Sets are remembered per source and act on nothing else. A user created in `usmUserTable`
-  cannot authenticate, a password change (`snmpusm passwd`) has no effect, created VACM rows
-  change no access and created notification targets send nothing.
-* The shape of a row index is not checked: for an index that cannot be, net-snmp answers
-  inconsistentName or noCreation and the decoy wrongValue (five probes of the set survey).
+  cannot authenticate; a key change (`snmpusm passwd`) is answered as net-snmp answers it
+  and changes no key; created VACM rows change no access and created notification targets
+  send nothing. One address keeps at most
+  `overlay.max_entries_per_source` values (64 in the captured persona: about five new rows),
+  then sets answer `overlay_full`; net-snmp has no such limit.
+* `usmUserTable` was captured on a first start of `snmpd`, with its users from `createUser`
+  lines. After a restart net-snmp reloads them from its persistent file and then takes
+  `usmUserStatus` `active` and `usmUserCloneFrom` `0.0` for them, and `snmpusm passwd` on an
+  existing user succeeds; the decoy keeps the first-start answers (inconsistentValue,
+  inconsistentName).
+* The shape of a row index is checked only where the persona gives it (`mteObjectsTable`
+  and `mteEventTable`). Elsewhere, for an index that cannot be, net-snmp answers
+  inconsistentName or noCreation and the decoy wrongValue (four probes of the set survey).
+* Sets the reference takes and the decoy refuses: rows of `nsLoggingTable`
+  (`1.3.6.1.4.1.8072.1.7.2.1`; its RowStatus behaves like no other table's and the persona
+  cannot express it), `dlmodTable` (`1.3.6.1.4.1.2021.13.14.2`), `nsVacmAccessTable`, and
+  `ifLinkUpDownTrapEnable.2` (the reference creates it). Other error statuses: sets of
+  `1.3.6.1.2.1.4.25.0` (noCreation) and `4.26.0` (genErr), and of missing rows of
+  `ipAddressTable` and `ipNetToPhysicalTable` (inconsistentName and others); the decoy
+  answers notWritable or noCreation.
 * Three net-snmp objects answer according to what was set before (`ipAddressRowStatus`,
   `nsVacmAccessStatus`, `nsLoggingMaskStatus`); the decoy answers as for a row nothing has
   touched. A few sets were left out of the survey; the decoy's answers to them are assumed.

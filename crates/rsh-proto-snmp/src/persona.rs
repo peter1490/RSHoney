@@ -643,12 +643,30 @@ pub struct ConstraintDesc {
     /// Octet strings must not be empty (answered as a refused value, not a refused length).
     #[serde(default)]
     pub non_empty: bool,
+    /// Octet strings must not hold a NUL octet.
+    #[serde(default)]
+    pub no_nul: bool,
+    /// Octet strings are a tag or a list of tags, and these octets separate them.
+    #[serde(default)]
+    pub tags: Option<TagDesc>,
     /// The object identifiers accepted. Empty: any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub oids: Vec<Oid>,
     /// Error for a refused value (not for a refused length). `None`: `writes.wrong_value`.
     #[serde(default)]
     pub error: Option<VersionedError>,
+}
+
+/// How an octet string holding SnmpTagValue or SnmpTagList (RFC 3413) is judged.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TagDesc {
+    /// The separator octets.
+    pub separators: Vec<u8>,
+    /// A list: tags with one separator between two, none before the first or after the last.
+    /// Otherwise a single tag, without any.
+    #[serde(default)]
+    pub list: bool,
 }
 
 fn no_oid() -> Oid {
@@ -709,9 +727,53 @@ pub struct RowCreationDesc {
     /// Two status cells for one row in one request: the last one counts.
     #[serde(default)]
     pub repeated_status: bool,
+    /// With `repeated_status`, the first of them counts instead.
+    #[serde(default)]
+    pub first_status_counts: bool,
     /// A column whose value names another row, parts of which the new row takes.
     #[serde(default)]
     pub clone: Option<RowCloneDesc>,
+    /// The status of a row made with createAndWait, when it is not notInService for a row
+    /// with every required column and notReady otherwise. A row left in createAndWait (5)
+    /// cannot be activated or taken out of service, only destroyed.
+    #[serde(default)]
+    pub wait_status: Option<i64>,
+    /// A notReady row stays notReady when its columns are set, until it is activated.
+    #[serde(default)]
+    pub stays_not_ready: bool,
+    /// The answer to notInService for an active row when it does not take the row out of
+    /// service: error-status 0 accepts and ignores it. `None`: the row becomes notInService.
+    #[serde(default)]
+    pub active_not_in_service: Option<VersionedError>,
+    /// The answer to destroy for a row that does not exist. `None`: accepted.
+    #[serde(default)]
+    pub destroy_missing: Option<VersionedError>,
+    /// The shape of the index. A set under an index of another shape is refused before its
+    /// value is looked at. `None`: every index is taken.
+    #[serde(default)]
+    pub index: Option<RowIndexDesc>,
+}
+
+/// What the index of a row must look like.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RowIndexDesc {
+    /// The parts of the index, in order.
+    pub parts: Vec<IndexPart>,
+    /// The error for an index of another shape.
+    pub error: VersionedError,
+}
+
+/// One part of a row index (RFC 2578 §7.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IndexPart {
+    /// One sub-identifier.
+    Integer,
+    /// A length and that many octets.
+    String,
+    /// Octets to the end of the index (IMPLIED); only as the last part.
+    Implied,
 }
 
 /// Copying a row (usmUserCloneFrom).
@@ -759,6 +821,52 @@ pub struct RowColumnDesc {
     /// accepts and forgets it. `None`: the value is stored.
     #[serde(default)]
     pub error: Option<VersionedError>,
+    /// Answers that depend on the value and on what the row holds. For a row that exists or
+    /// is being made, the first case that matches a value `checks` passes decides instead of
+    /// `error`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cases: Vec<RowCaseDesc>,
+}
+
+/// One answer of a column of a created row. Every condition that is given must hold.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RowCaseDesc {
+    /// The row's RowStatus is one of these. Empty: any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub status: Vec<i64>,
+    /// The row has (`true`) or has not (`false`) been cloned ([`RowCreationDesc::clone`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloned: Option<bool>,
+    /// Object identifiers that columns of the row hold.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub holds: Vec<HeldDesc>,
+    /// The value is the one the column holds.
+    pub same: bool,
+    /// An integer within these inclusive ranges. Empty: any value.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<(i64, i64)>,
+    /// One of these object identifiers. Empty: any value.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub oids: Vec<Oid>,
+    /// An octet string of this many octets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub length: Option<(usize, usize)>,
+    /// The error the set is refused with; `None`: it is accepted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<VersionedError>,
+    /// An accepted value is kept in the row (otherwise it is forgotten).
+    pub store: bool,
+}
+
+/// An object identifier a column of a row holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeldDesc {
+    /// Column sub-identifier.
+    pub column: u32,
+    /// The identifier.
+    pub oid: Oid,
 }
 
 /// A delay distribution in microseconds.
@@ -1144,6 +1252,10 @@ pub struct V3Desc {
     pub users: Vec<UserDesc>,
     /// Context names served (the default context is the empty string).
     pub contexts: Vec<Octets>,
+    /// A context name is compared up to its first NUL octet (net-snmp takes it for a C
+    /// string).
+    #[serde(default)]
+    pub context_name_ends_at_nul: bool,
     /// Accept an empty contextEngineID as meaning this engine.
     pub accept_empty_context_engine_id: bool,
     /// Serve a request whatever contextEngineID it names.

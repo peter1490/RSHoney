@@ -65,6 +65,7 @@ fn row_persona() -> SnmpPersona {
                 read_only: false,
                 from_index: None,
                 error: None,
+                cases: Vec::new(),
             },
             RowColumnDesc {
                 column: LIMIT,
@@ -76,6 +77,7 @@ fn row_persona() -> SnmpPersona {
                 read_only: false,
                 from_index: None,
                 error: None,
+                cases: Vec::new(),
             },
         ],
         max_index_arcs: 2,
@@ -86,6 +88,12 @@ fn row_persona() -> SnmpPersona {
         incomplete_create_and_go: false,
         repeated_status: false,
         clone: None,
+        first_status_counts: false,
+        wait_status: None,
+        stays_not_ready: false,
+        active_not_in_service: None,
+        destroy_missing: None,
+        index: None,
     }];
     p
 }

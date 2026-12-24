@@ -36,6 +36,9 @@ EPHEMERAL = [
 # a value the decoy's tree declares static fails the case.
 HOST_STATE = {
     "1.3.6.1.2.1.1.1": "kernel release (replaced in the fixture)",
+    # 0 or 1 hundredth of a second, as the start of the reference went.
+    "1.3.6.1.2.1.1.8": "sysORLastChange: when the modules registered",
+    "1.3.6.1.2.1.1.9.1.4": "sysORUpTime: when each module registered",
     "1.3.6.1.2.1.2.2.1.6": "MAC address of the container",
     # The loopback interface counts what the health check and the container itself send.
     "1.3.6.1.2.1.2.2.1.10.1": "loopback octets in",
@@ -54,6 +57,8 @@ HOST_STATE = {
     "1.3.6.1.4.1.2021.4": "memory usage",
     "1.3.6.1.4.1.2021.10": "load averages and their alarms",
     "1.3.6.1.4.1.2021.13.15": "disk I/O",
+    # Seen as 5 on one start of the reference and 4 on another; the replay compares its type only.
+    "1.3.6.1.4.1.8072.1.5.3.1.3": "nsCacheStatus: whether a table's cache is loaded at that moment",
     "1.3.6.1.6.3.1.1.6": "snmpSetSerialNo, random at each start",
 }
 # Appear only after the reference has sampled the CPU for a while.
@@ -124,6 +129,15 @@ def cases():
                                     "-a", "SHA", "-A", "Northwind-auth-2026", "-x", "AES",
                                     "-X", "Northwind-priv-2026", "{t}", NAME])
     add("snmpusm_create_again", [*usm, "create", "backdoor", "shauser"])
+    # The new user's keys changed, and the user taken out of service and put back.
+    change = lambda option, old, new: ["snmpusm", *BASE, *RW, *option, "{t}", "passwd", old, new, "backdoor"]
+    add("snmpusm_passwd_auth", change(["-Ca"], "Northwind-auth-2026", "Changed-auth-2026"))
+    add("snmpusm_passwd_privacy", change(["-Cx"], "Northwind-priv-2026", "Changed-priv-2026"))
+    add("snmpusm_passwd_both", change([], "Northwind-auth-2026", "Changed-both-2026"))
+    add("snmpusm_passwd_missing_user", ["snmpusm", *BASE, *RW, "{t}", "passwd", "Northwind-auth-2026",
+                                        "Changed-auth-2026", "nobody-here"])
+    add("snmpusm_deactivate", [*usm, "deactivate", "backdoor"])
+    add("snmpusm_activate", [*usm, "activate", "backdoor"])
     add("snmpusm_delete", [*usm, "delete", "backdoor"])
     add("snmpusm_delete_missing", [*usm, "delete", "backdoor"])
     add("snmpvacm_createSec2Group", [*vacm, "createSec2Group", "2", "intruder", "intruders"])
@@ -172,6 +186,9 @@ def normalise(text, target, reference):
     text = text.replace(reference, "TARGET")
     # Loopback sockets of the reference's own container (the healthcheck, Docker's DNS).
     text = re.sub(r"(127\.0\.0\.(?:1|11)):\d{2,}(?<!:161)\b", r"\1:P", text)
+    # The health check's connection stays in TIME_WAIT for a minute after the reference starts,
+    # so netstat lists it or not by the clock (the walks leave such tables out, EPHEMERAL).
+    text = re.sub(r"\n\|   TCP  127\.0\.0\.1:P +127\.0\.0\.1:161(?=\n)", "", text)
     # A net-snmp without a configured engine id makes a new one at each first start.
     text = re.sub(r"engineIDData: ([0-9a-f]+)", lambda m: f"engineIDData: {len(m.group(1))} hex digits", text)
     text = re.sub(r"Timeticks: \(\d+\) [^\n]*", "Timeticks: T", text)
@@ -213,10 +230,10 @@ def under(oid, prefixes):
     return any(oid == p or oid.startswith(p + ".") for p in prefixes)
 
 
-# The decoy does not check the shape of a row index: for an index that cannot be, the
-# reference answers inconsistentName or noCreation and the decoy wrongValue.
+# The decoy does not check the shape of a row index in these tables: for an index that cannot
+# be, the reference answers inconsistentName or noCreation and the decoy wrongValue.
 BAD_INDEX = {(oid + ".250", "own") for oid in (
-    "1.3.6.1.6.3.15.1.2.2.1.8", "1.3.6.1.6.3.15.1.2.2.1.13", "1.3.6.1.6.3.16.1.2.1.5",
+    "1.3.6.1.6.3.15.1.2.2.1.13", "1.3.6.1.6.3.16.1.2.1.5",
     "1.3.6.1.6.3.16.1.4.1.9", "1.3.6.1.6.3.16.1.5.2.1.6")}
 
 

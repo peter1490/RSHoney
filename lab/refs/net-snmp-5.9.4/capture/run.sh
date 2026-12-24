@@ -5,9 +5,11 @@
 #
 # Builds the client image, starts the stack fresh, records phase a, restarts snmpd (engine
 # boots go up), records phase b, records what net-snmp sends as a notification originator;
-# then, each on a fresh stack because sets leave their marks, the set survey (phase s) and
-# the row tables (phase r). Takes the stack down again. Needs an image of the reference (lab/up.sh net-snmp-5.9.4
-# builds it). The client container keeps NET_RAW (nmap's UDP scan); the reference never has it.
+# then, each on a fresh stack because sets leave their marks, the set survey (phase s), the
+# row tables (phase r) and the keys of cloned users (phase k, against a second instance of the
+# reference that has a user of every protocol). Takes the stack down again. Needs an image of
+# the reference (lab/up.sh net-snmp-5.9.4 builds it). The client container keeps NET_RAW
+# (nmap's UDP scan); the reference never has it.
 set -euo pipefail
 REF=net-snmp-5.9.4
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,7 +23,8 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build -t "$IMAGE" "$HERE
 
 "$LAB_DIR/down.sh" "$REF" >/dev/null 2>&1 || true
 "$LAB_DIR/up.sh" "$REF" --no-build >&2
-trap '"$LAB_DIR/down.sh" "$REF" >/dev/null 2>&1 || true' EXIT
+VARIANT=rsh-proto-snmp-variant
+trap 'docker rm -f "$VARIANT" >/dev/null 2>&1 || true; "$LAB_DIR/down.sh" "$REF" >/dev/null 2>&1 || true' EXIT
 project="$(lab_project "$REF")"
 
 client() {
@@ -44,6 +47,15 @@ for phase in s r; do
   "$LAB_DIR/up.sh" "$REF" --no-build >&2
   client python3 -I -B /capture/capture.py --out /out --phase "$phase"
 done
+docker run -d --name "$VARIANT" --network "${project}_lab" --ip 10.231.23.11 --cap-drop NET_RAW --hostname nwt-mon01 \
+  -v "$HERE/../variant-users.conf:/etc/snmp/snmpd.conf.d/variant.conf:ro" \
+  rshlab/net-snmp:5.9.4-dfsg-2-deb13u1 >/dev/null
+for _ in $(seq 60); do
+  docker exec "$VARIANT" bash -c 'exec 3<>/dev/tcp/127.0.0.1/161' 2>/dev/null && break
+  sleep 0.5
+done
+client python3 -I -B /capture/capture.py --target 10.231.23.11 --out /out --phase k
+docker rm -f "$VARIANT" >/dev/null
 
 {
   docker exec "$project-snmpd-1" dpkg-query -W -f '${Package} ${Version}\n' snmpd libsnmp40t64 libsnmp-base

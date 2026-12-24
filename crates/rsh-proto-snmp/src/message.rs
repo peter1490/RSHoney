@@ -303,6 +303,17 @@ pub struct V3Message {
     pub bad_priv_params: bool,
     /// Wire features.
     pub features: WireFeatures,
+    /// What was read of a scopedPDU that did not decode ([`ScopedData::Unreadable`]).
+    pub unreadable: UnreadScoped,
+}
+
+/// The parts of a damaged scopedPDU that were read before the damage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnreadScoped {
+    /// PDU identifier octet.
+    pub pdu_tag: Option<u8>,
+    /// request-id and its element as received.
+    pub request_id: Option<(i32, Bytes)>,
 }
 
 /// A decoded message.
@@ -392,7 +403,18 @@ fn decode_varbinds(
         let name = ber::decode_oid(name_t.content(data), name_t.content_start, ctx)?;
         let value_t = inner.read_tlv(ctx)?;
         let value = Value::decode(&value_t, data, ctx)?;
-        inner.finish_varbind(ctx)?;
+        if ctx.opts.varbind_ends_with_value {
+            if value_t.end < vb.end {
+                ctx.note(
+                    AnomalyKind::InnerTrailingBytes,
+                    value_t.end,
+                    ber::Tolerance::Accept,
+                )?;
+                cur.resume_at(value_t.end);
+            }
+        } else {
+            inner.finish_varbind(ctx)?;
+        }
         out.push(VarBind {
             name,
             value,
@@ -646,6 +668,14 @@ fn decode_inner(
                 ScopedData::Encrypted(_) | ScopedData::Unreadable => None,
             };
             let features = features_of(&msg_t, None, pdu, data);
+            let unreadable = if matches!(scoped, ScopedData::Unreadable) {
+                UnreadScoped {
+                    pdu_tag: partial.pdu_tag,
+                    request_id: partial.request_id.zip(partial.request_id_raw.clone()),
+                }
+            } else {
+                UnreadScoped::default()
+            };
             Ok(Message::V3(Box::new(V3Message {
                 msg_id,
                 msg_id_raw: slice(data, mid_t.start..mid_t.end),
@@ -657,6 +687,7 @@ fn decode_inner(
                 security_params_raw: slice(data, sp_t.content_start..sp_t.end),
                 data: scoped,
                 features,
+                unreadable,
             })))
         }
         other => Err(Inner::Version(other)),

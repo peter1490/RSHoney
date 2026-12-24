@@ -386,25 +386,13 @@ impl ObjectStore {
         if self.engine_id.is_empty() || self.engine_id == engine_id {
             return None;
         }
-        let index = |id: &[u8]| -> Vec<u32> {
-            std::iter::once(u32::try_from(id.len()).unwrap_or(u32::MAX))
-                .chain(id.iter().map(|&b| u32::from(b)))
-                .collect()
-        };
-        let (from, to) = (index(&self.engine_id), index(engine_id));
         let mut changed = false;
         let mut named: Vec<(Vec<u32>, Entry)> = Vec::with_capacity(self.entries.len());
         for e in &self.entries {
             let mut name = self.key(e).to_vec();
-            if let Some(at) = name.windows(from.len()).position(|w| w == from) {
-                let mut renamed = name.get(..at)?.to_vec();
-                renamed.extend_from_slice(&to);
-                renamed.extend_from_slice(name.get(at + from.len()..)?);
-                // An identifier that would not fit keeps its recorded form.
-                if u8::try_from(renamed.len()).is_ok() {
-                    name = renamed;
-                    changed = true;
-                }
+            if let Some(renamed) = rename_engine_index(&name, &self.engine_id, engine_id) {
+                name = renamed;
+                changed = true;
             }
             named.push((name, *e));
         }
@@ -428,6 +416,11 @@ impl ObjectStore {
             out.entries.push(e);
         }
         Some(out)
+    }
+
+    /// The engine id the identifiers indexed by one were recorded with (empty: none).
+    pub(crate) fn recorded_engine_id(&self) -> &[u8] {
+        &self.engine_id
     }
 
     /// Number of instances.
@@ -549,6 +542,25 @@ impl ObjectStore {
         }
         false
     }
+}
+
+/// `name` with its length-prefixed index of the engine id `from` replaced by that of `to`.
+/// `None` when it carries no such index, or would not fit 255 arcs.
+pub(crate) fn rename_engine_index(name: &[u32], from: &[u8], to: &[u8]) -> Option<Vec<u32>> {
+    let index = |id: &[u8]| -> Vec<u32> {
+        std::iter::once(u32::try_from(id.len()).unwrap_or(u32::MAX))
+            .chain(id.iter().map(|&b| u32::from(b)))
+            .collect()
+    };
+    if from.is_empty() || from == to {
+        return None;
+    }
+    let (from, to) = (index(from), index(to));
+    let at = name.windows(from.len()).position(|w| w == from)?;
+    let mut renamed = name.get(..at)?.to_vec();
+    renamed.extend_from_slice(&to);
+    renamed.extend_from_slice(name.get(at + from.len()..)?);
+    u8::try_from(renamed.len()).is_ok().then_some(renamed)
 }
 
 #[cfg(test)]

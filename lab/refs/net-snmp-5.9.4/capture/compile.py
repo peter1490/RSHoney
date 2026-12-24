@@ -249,11 +249,12 @@ def exchanges(entries, start, groups=REPLAY_GROUPS):
     return out
 
 
-def classification(entries):
-    """name -> O (noSuchObject), I (noSuchInstance) or V (a value), from the discovery probes."""
+def classification(entries, wanted="discover"):
+    """name -> O (noSuchObject), I (noSuchInstance) or V (a value), from the probes of the groups
+    that begin with `wanted`."""
     names = {}
     for e in entries:
-        if e["group"] != "discover" or not e.get("resp"):
+        if not e["group"].startswith(wanted) or not e.get("resp"):
             continue
         d = s.decode(bytes.fromhex(e["resp"][0]))
         for name, tag, _ in d["pdu"]["varbinds"]:
@@ -376,6 +377,9 @@ def flow(value):
     return json.dumps(value, separators=(", ", ": "))
 
 
+NO_CREATION = 11
+# What the row tables answer for a cell of a row that is not there (derive.rows).
+NO_CREATION_ROW = 18
 # The view tree family table and nsExtend, as the conversation's set and row probes showed.
 VTF = "1.3.6.1.6.3.16.1.5.2.1"
 VTF_ROWS = {"entry": VTF, "status_column": 6,
@@ -390,9 +394,41 @@ NSEXTEND_FAIL = [{"oid": f"1.3.6.1.4.1.8072.1.3.2.2.1.{c}", "error": {"v1": 5, "
                   "missing": True} for c in (2, 3, 4, 5, 6, 7, 20, 21)]
 
 
-def write_rules(survey_data, row_entries_log, walked, engine_id):
+def write_rules(survey_data, row_entries_log, key_log, walked, engine_id):
     """The derived part of the persona's `writes`, as YAML."""
     tables = derive.rows(row_entries_log, bytes.fromhex(engine_id)) + [VTF_ROWS]
+    for table in tables:
+        shape = survey.INDEX_SHAPES.get(table["entry"])
+        if shape is None:
+            continue
+        probes = [inst["r"] for oid, inst in survey_data["missing"].items()
+                  if oid.startswith(table["entry"] + ".") and oid.endswith(".250")]
+        first = {v for r in probes for k, v in r.items() if k.startswith("wt_")}
+        if first != {NO_CREATION}:
+            raise SystemExit(f"survey: {table['entry']}: a bad index is not checked first: {first}")
+        table["index"] = {"parts": shape, "error": derive.err(NO_CREATION)}
+    keys = derive.key_cases(key_log)
+    missing = derive.missing_key_changes(key_log)
+    for table in tables:
+        if table["entry"] == survey.USM:
+            for column in table["columns"]:
+                if column["column"] in missing:
+                    # An empty key change is refused for its length, whether the row is there
+                    # or not; any other one is answered by what the row holds.
+                    answer, empty = missing[column["column"]]
+                    if empty != derive.WRONG_LENGTH:
+                        raise SystemExit(f"survey: an empty key change is answered {empty}")
+                    column["checks"] = [{"length": [1, 65535]}]
+                    column.pop("missing_row", None)
+                    if answer != NO_CREATION_ROW:
+                        column["missing_row"] = derive.err(answer)
+                if keys.get(column["column"]):
+                    column.setdefault("cases", []).extend(keys[column["column"]])
+                    if column["column"] in (5, 8):
+                        # The cases say what every row takes: what the sweep of new rows
+                        # refused is their last one.
+                        column.pop("error", None)
+                        column["checks"] = [c for c in column.get("checks", []) if "oids" not in c]
     writable, constraints, fails, spin_locks = derive.writes(survey_data, walked)
     entries = [t["entry"] for t in tables]
     under = lambda name: any(name == e or name.startswith(e + ".") for e in entries)
@@ -473,6 +509,19 @@ def set_survey(survey_data, walked):
             + ',\n"groups":[\n' + ",\n".join(lines) + "\n]}\n")
 
 
+def user_rows(entries, known):
+    """The usmUserTable instances of the walk of the key phase that the tree does not hold."""
+    found = {}
+    for e in entries:
+        if e["group"] != "keys_walk" or not e.get("resp"):
+            continue
+        for name, tag, value in s.decode(bytes.fromhex(e["resp"][0]))["pdu"]["varbinds"]:
+            if name.startswith(survey.USM + ".") and name not in known:
+                found[name] = (tag, value)
+    return [{"oid": n, "type": TYPES[tag], "raw": value.hex()}
+            for n, (tag, value) in sorted(found.items(), key=lambda item: key(item[0]))]
+
+
 def persona(engine_id, series, host_up, delays, writes):
     lines = []
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "persona.template.yaml")) as f:
@@ -496,10 +545,12 @@ def main():
             return json.load(f)
 
     a, b = load("transcripts_a.json"), load("transcripts_b.json")
+    r, k = load("transcripts_r.json"), load("transcripts_k.json")
     walks = load("walks_a.json")
     host_strings(walks["monitor"])
     start_a, start_b = start_estimate(a), start_estimate(b)
-    names = classification(a)
+    # The columns of the tables rows can be made in were asked about one by one.
+    names = {**classification(a), **classification(r, "classes_")}
     instances, objects, exact, series, host_up = tree(walks, a, names, start_a)
 
     engine_id = next(s.decode(bytes.fromhex(e["resp"][0]))["engine_id"].hex()
@@ -509,11 +560,11 @@ def main():
     delays = [rtts[i * (len(rtts) - 1) // 10] for i in range(10)]
 
     os.makedirs(out_dir, exist_ok=True)
-    survey_data, r = load("survey.json"), load("transcripts_r.json")
+    survey_data = load("survey.json")
     freshen(survey_data, r)
     row_engine = next(s.decode(bytes.fromhex(e["resp"][0]))["engine_id"].hex()
                       for e in r if e["group"] == "v3")
-    writes = write_rules(survey_data, r, [i["oid"] for i in instances], row_engine)
+    writes = write_rules(survey_data, r, k, [i["oid"] for i in instances], row_engine)
     with open(os.path.join(out_dir, "persona.yaml"), "w") as f:
         f.write(persona(engine_id, series, host_up, delays, writes))
     with open(os.path.join(out_dir, "set_survey.json"), "w") as f:
@@ -536,9 +587,21 @@ def main():
     restarted.sort(key=lambda x: x["t"])
     # The row table conversations: one conversation on a fresh agent.
     groups = [g for g in dict.fromkeys(e["group"] for e in r)
-              if g.startswith(("fresh_rows", "rows_", "values_"))]
+              if g.startswith(("fresh_rows", "rows_", "values_", "readback_", "classes_"))
+              and g.split("_", 1)[1] not in derive.UNREPRODUCED]
     start_r = start_estimate(r) if any(e["group"] == "v3" for e in r) else start_a
     tables = [x for x in exchanges(r, start_r, groups)]
+    # The key changes on cloned users, against a reference with a user of every protocol: the
+    # rows of the users it has besides the captured ones come with them.
+    groups = [g for g in dict.fromkeys(e["group"] for e in k)
+              if g.startswith("keys_") and g not in ("keys_walk", "keys_end")]
+    start_k = start_estimate(k) if any(e["group"] == "v3" for e in k) else start_a
+    keys = exchanges(k, start_k, groups)
+    key_instances = user_rows(k, {i["oid"] for i in instances})
+    damaged = exchanges(k, start_k, ["damaged"])
+    # The discovery the key phase begins with goes first: it advances a counter the damaged
+    # messages are then counted against.
+    damaged = exchanges(k, start_k, ["v3"])[:1] + damaged
     with open(os.path.join(out_dir, "exchanges.json"), "w") as f:
         f.write('{\n"start": %s,\n"restart": %s,\n"first": [\n' % (start_a, start_b))
         f.write(",\n".join(json.dumps(x, separators=(",", ":")) for x in replayed))
@@ -546,6 +609,12 @@ def main():
         f.write(",\n".join(json.dumps(x, separators=(",", ":")) for x in restarted))
         f.write('\n],\n"tables": [\n')
         f.write(",\n".join(json.dumps(x, separators=(",", ":")) for x in tables))
+        f.write('\n],\n"damaged": [\n')
+        f.write(",\n".join(json.dumps(x, separators=(",", ":")) for x in damaged))
+        f.write('\n],\n"keys": [\n')
+        f.write(",\n".join(json.dumps(x, separators=(",", ":")) for x in keys))
+        f.write('\n],\n"key_instances": [\n')
+        f.write(",\n".join(json.dumps(x, separators=(",", ":")) for x in key_instances))
         f.write("\n]\n}\n")
     with open(os.path.join(out_dir, "classify.json"), "w") as f:
         json.dump(pack_classification(names), f, indent=0, separators=(",", ":"))

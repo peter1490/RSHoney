@@ -10,7 +10,7 @@ changed, and what was not observed.
 | | |
 |---|---|
 | Lab reference | `net-snmp-5.9.4`, variant A (`lab/refs/net-snmp-5.9.4/`) |
-| Captured | 2026-12-24, run finished 08:18 UTC |
+| Captured | 2026-12-24, one run of `capture/run.sh`, finished 15:44 UTC |
 | Product | Debian 13 packages `snmpd`, `libsnmp40t64`, `libsnmp-base` 5.9.4+dfsg-2+deb13u1 (`snmpd --version` says `5.9.4.pre2`) |
 | Image | built from `debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0`, packages from `snapshot.debian.org` at 20261123T000000Z, amd64 |
 | Configuration | the package's `snmpd.conf` with `agentaddress udp:161,tcp:161`, plus `rshlab.conf` (communities `monitor` ro and `private` rw, four v3 users, a fixed `exactEngineID` so that every run of one capture has the same engine id) |
@@ -35,9 +35,11 @@ lab/refs/net-snmp-5.9.4/capture/compare.sh                # the same clients aga
 
 `run.sh` records phase a (conversation and walk), restarts `snmpd`, records phase b
 (restart effects and a second walk), then what net-snmp sends and accepts as a notification
-originator. Two more phases each start a fresh reference, because sets leave marks: the set
-survey (s) and the creatable tables (r). Every datagram and TCP segment of the conversations
-is kept, both ways, with its time.
+originator. Three more phases each start a fresh reference, because sets leave marks: the set
+survey (s), the creatable tables (r) and, on a second reference that also has the users of
+`lab/refs/net-snmp-5.9.4/variant-users.conf` (MD5/DES, SHA-224, SHA-384 and SHA-512), damaged
+messages and key changes (k). Every datagram and TCP segment of the conversations is kept,
+both ways, with its time.
 
 ## What is in the fixtures
 
@@ -45,9 +47,9 @@ is kept, both ways, with its time.
 |---|---|
 | `persona.yaml` | from `capture/persona.template.yaml`; `compile.py` fills in the engine id, host uptime, counter rates, response-time deciles and the whole `writes` section (derived by `capture/derive.py`) |
 | `tree.yaml` | the walk of the whole tree with community `monitor` (3133 instances), the registration points found by probing (noSuchObject or noSuchInstance), `dynamic` rules for uptimes, dates, engine id, boots and time, the statistics counters and the Counter32/Counter64 objects that rose between the two walks |
-| `exchanges.json` | 1095 request/answer exchanges of phase a, 6 after the restart, 1653 with the creatable tables, with their times |
-| `classify.json` | 31062 names the discovery probes asked for and the kind of answer each got |
-| `set_survey.json` | the set survey: for 23703 sets (each instance of the tree with its own value, a value of another type, an implausible value and sweeps of values), the error-status the reference answered |
+| `exchanges.json` | 1095 request/answer exchanges of phase a, 6 after the restart, 4867 with the creatable tables, 59 damaged messages, 1351 key and protocol changes, with their times; `key_instances` are the `usmUserTable` rows of the second reference's extra users |
+| `classify.json` | 31426 names the discovery probes and the table columns asked for, and the kind of answer each got |
+| `set_survey.json` | the set survey: for 24148 sets (each instance of the tree with its own value, a value of another type, an implausible value and sweeps of values), the error-status the reference answered |
 
 The behaviour blocks of the template (`encoding`, `decoding`, `errors`, `v3`, `counting`)
 are what the probes of `capture/capture.py` showed. `tests/captured_netsnmp.rs` replays the
@@ -60,9 +62,14 @@ replay to notice.
 `capture/derive.py` turns the answers into rules: which subtrees take a set at all, the
 error of a missing instance, per object the accepted type, lengths, integer ranges and
 values, the `TestAndIncr` locks, and for each creatable table (`usmUserTable`,
-`vacmSecurityToGroupTable`, `vacmAccessTable`, `snmpTargetAddrTable`,
-`snmpTargetParamsTable`, `snmpNotifyTable`, `vacmViewTreeFamilyTable`) the columns,
-defaults, required columns and what each RowStatus transition answers.
+`vacmSecurityToGroupTable`, `vacmAccessTable`, `vacmViewTreeFamilyTable`,
+`snmpTargetAddrTable`, `snmpTargetParamsTable`, `snmpNotifyTable`,
+`snmpNotifyFilterProfileTable`, `snmpNotifyFilterTable`, `schedTable`, `mteTriggerTable`,
+`mteObjectsTable`, `mteEventTable`, `nsDebugTokenTable`) the columns, defaults, required
+columns and what each RowStatus transition answers, on new and on active rows. For
+`usmUserTable` the answers of the key and protocol columns depend on the protocols the row
+was cloned with (phase k); the two index shapes checked (`mteObjectsTable`, `mteEventTable`)
+are the MIB's, applied where the survey's one-arc index was refused before the value.
 
 These are generalisations from samples. A range or a length bound lies between two sampled
 points (the samples are `INTS`, `UNSIGNED`, `LENGTHS`, `NUMBERS` in `capture/survey.py`);
@@ -99,40 +106,56 @@ Nothing else in the answers was edited.
 * `limits.max_stream_message_size` 1048576 is the decoy's bound; 94837 octets were observed.
 * `safety` is otherwise the platform's policy. The reference has none of these limits.
 * `v3.priv_protocols` and `auth_protocols` list what Debian builds in; only HMAC-SHA,
-  HMAC-SHA-256, AES-128 and AES-256 were exercised here.
+  HMAC-SHA-256, AES-128 and AES-256 were exercised here (the others only as the protocols of
+  users rows are cloned from).
 * Users' pass phrases and communities are the lab's configuration, not defaults of net-snmp.
 
 ## Deliberate differences from the reference
 
-* **Requests left out.** The set survey does not send every value to every object
-  (`skipped()` in `capture/survey.py`). The decoy answers such requests; what the reference
-  does with them is not recorded here.
+* **Requests left out.** A few objects get only a few plain values in the set survey
+  (`LEFT_OUT` in `capture/survey.py`). The decoy answers other sets of them; what the
+  reference does with them is not recorded here.
 * **Reflection cap and rate limits.** The reference sends a get-bulk answer of up to 64 KiB
   to any source address. The decoy trims an answer to the larger of 4096 octets and ten
   times the request (`safety.amplification`), so a large `max-repetitions` returns fewer
   varbinds than the real daemon would. The replay test lifts this and the rate limits.
 * **Sets stay with their source.** What one address sets or creates, only that address sees.
-  Users created in `usmUserTable` cannot authenticate, a password change of an existing user
-  has no effect, VACM rows change no access, and notification targets send nothing.
+  Users created in `usmUserTable` cannot authenticate, a key change is answered as the
+  reference answers it and changes no key, VACM rows change no access, and notification
+  targets send nothing. One source keeps at most `safety.overlay.max_entries_per_source`
+  values.
 
 ## Known differences that remain
 
-* The shape of a row index is not checked: for five sets naming an impossible index the
-  reference answers inconsistentName or noCreation and the decoy wrongValue
-  (`SURVEY_DIVERGENCES` in the test).
+* The shape of a row index is checked only in `mteObjectsTable` and `mteEventTable`: for four
+  sets of the survey naming an impossible index elsewhere the reference answers
+  inconsistentName or noCreation and the decoy wrongValue (`SURVEY_DIVERGENCES` in the
+  test).
 * The three objects above answer the same way however often they are set.
+* The capture was made on a first start of `snmpd`. After a restart net-snmp reloads the
+  `createUser` users from its persistent file and then accepts `usmUserStatus` `active`,
+  `usmUserCloneFrom` `0.0` and `snmpusm passwd` for them (seen by hand on the lab reference,
+  not captured); the decoy answers as on the first start.
+* Sets the reference takes and the decoy refuses (seen by hand on the lab reference): rows of
+  `nsLoggingTable` (captured in phase r; its RowStatus behaves like no other table's and the
+  persona cannot express it), `dlmodTable`, `nsVacmAccessTable` and
+  `ifLinkUpDownTrapEnable.2`. Sets of `1.3.6.1.2.1.4.25.0` and `4.26.0` and of missing rows
+  of `ipAddressTable` and `ipNetToPhysicalTable` answer another error status.
 
 ## Comparison with real clients
 
-`capture/compare.sh` (2026-12-24) ran 56 cases against the reference and against the crate's
+`capture/compare.sh` (2026-12-24) ran 62 cases against the reference and against the crate's
 example agent with these files: `snmpget`/`snmpset`/`snmpbulkget`/`snmpwalk` over v1, v2c,
 four v3 user and level combinations and TCP, wrong credentials and contexts, RowStatus,
-`snmpusm` and `snmpvacm` creating and deleting users and access rows, nmap's `snmp-info`,
+`snmpusm` (create, passwd, activate, deactivate, delete) and `snmpvacm` creating and
+deleting access rows, nmap's `snmp-info`,
 `snmp-sysdescr`, `snmp-interfaces`, `snmp-processes`, `snmp-netstat`, `snmp-win32-software`
-and `snmp-brute`, `onesixtyone`, and five whole walks. 55 matched after these normalisations:
+and `snmp-brute`, `onesixtyone`, and five whole walks. 61 matched after these normalisations:
 target address; uptimes and times; MAC addresses and traffic counts; kernel release; the
 engine id nmap prints (length kept) and that inside `usmUserTable` identifiers; ephemeral
-ports of the containers' loopback sockets. One differs as expected: a user made with
+ports of the containers' loopback sockets, and in nmap's `snmp-netstat` the line of the health
+check's own connection (in TIME_WAIT for a minute after a start of the reference; the decoy,
+whose tree is static, lists it always). One differs as expected: a user made with
 `snmpusm create` cannot authenticate on the decoy.
 
 The walks (2990 instances each over v2c and v3, 2899 over v1) had the same identifiers and
@@ -141,11 +164,12 @@ the containers' own entries) and the processor load samples. Values the decoy ho
 that differed were all machine state (the list is `HOST_STATE` in `capture/compare.py`:
 memory, disk, load and disk I/O figures, process CPU and memory, ICMP and loopback counters,
 MAC addresses, the two replaced kernel strings, `snmpSetSerialNo` and `ipAddressSpinLock`,
-which net-snmp draws at random at each start).
+which net-snmp draws at random at each start, `sysORLastChange` and `sysORUpTime`, which are 0
+or 1 hundredth of a second, and `nsCacheStatus`, whether a table's cache is loaded).
 
 The set survey was then run against a fresh reference and a fresh decoy (whose cap on
-overlay entries per source was raised for it): 23559 probes in common, the same error-status
-for all but the five row-index probes listed above.
+overlay entries per source was raised for it): 24004 probes in common, the same error-status
+for all but the four row-index probes listed above.
 
 ## What deploying this persona shows about the lab
 

@@ -4,6 +4,7 @@
 Runs in a container on the reference's lab network (capture/run.sh):
 
     capture.py --target 10.231.23.10 --out /out --phase a|b
+    capture.py ... --phase s|r|k     see survey.py
 
 Phase a is the whole conversation; phase b, after a restart of snmpd, records what the
 restart changed (engine boots and time, uptimes) and walks the tree a second time.
@@ -581,6 +582,67 @@ def v3_malformed(c):
     authed("priv_usm_seventh_element", "shauser", 7, extra=s.null())
 
 
+def damaged(c):
+    """Scoped data that is wrong somewhere inside the PDU, context names holding NUL octets and
+    variable bindings whose length is off: the key phase starts with these."""
+    v = V3(c)
+    g = "damaged"
+    eid = v.engine_id
+    name = s.varbind(OID_NAME)
+    number = s.integer(4321)
+    zero = s.integer(0)
+
+    def body(rid_=number, es=zero, ei=zero, vbl=None):
+        return rid_ + es + ei + (s.seq(name) if vbl is None else vbl)
+
+    def scoped(context=b"", cei=None, pdu=None, name_tag=s.OCTETS):
+        return s.seq(s.octets(eid if cei is None else cei), s.octets(context, name_tag),
+                     s.tlv(s.GET, body()) if pdu is None else pdu)
+
+    pdus = {
+        "good": s.tlv(s.GET, body()),
+        "status_type": s.tlv(s.GET, body(es=s.octets(b"x"))),
+        "index_type": s.tlv(s.GET, body(ei=s.octets(b"x"))),
+        "list_type": s.tlv(s.GET, body(vbl=s.integer(1))),
+        "name_type": s.tlv(s.GET, body(vbl=s.seq(s.seq(s.integer(1), s.null())))),
+        "id_type": s.tlv(s.GET, body(rid_=s.octets(b"x"))),
+        "no_fields": s.tlv(s.GET, b""),
+        "cut": s.tlv(s.GET, body())[:-3],
+        "none": b"",
+        "tag_octets": s.octets(b"x"),
+        "tag_sequence": s.tlv(0x30, body()),
+        "tag_a9": s.tlv(0xA9, body()),
+        "tag_response": s.tlv(s.RESPONSE, body()),
+        "tag_response_status_type": s.tlv(s.RESPONSE, body(es=s.octets(b"x"))),
+    }
+    who = {"engine": dict(user=b"", engine=b"\x80\x00\x00\x01"),
+           "user": dict(user=b"nobody", engine=eid), "known": dict(user=b"noauthuser", engine=eid)}
+
+    def send(label, user, engine, data, flags=b"\x04"):
+        usm = s.octets(s.seq(s.octets(engine), s.integer(v.boots), s.integer(v.time()),
+                             s.octets(user), s.octets(b""), s.octets(b"")))
+        header = s.seq(s.integer(77), s.integer(65507), s.octets(flags), s.integer(3))
+        c.send(g, label, s.seq(s.integer(3), header, usm, data), wait=0.6)
+
+    for key, party in who.items():
+        for label, pdu in pdus.items():
+            send(f"{key}_{label}", party["user"], party["engine"], scoped(pdu=pdu))
+        send(f"{key}_context_name_type", party["user"], party["engine"], scoped(name_tag=s.INTEGER))
+        send(f"{key}_context_engine_type", party["user"], party["engine"],
+             s.seq(s.integer(1), s.octets(b""), pdus["good"]))
+    for label, context in (("nul", b"\x00"), ("nul_a", b"\x00a"), ("two_nuls", b"\x00\x00"), ("a_nul", b"a\x00")):
+        send(f"context_{label}", b"noauthuser", eid, scoped(context=context))
+
+    # Community requests whose first binding claims another length than its content has.
+    for label, delta in (("longer", 1), ("much_longer", 2), ("shorter", -1)):
+        for count in (1, 2):
+            binding = bytearray(s.varbind(OID_NAME))
+            binding[1] += delta
+            pdu = s.tlv(s.GET, s.integer(rid()) + zero + zero
+                        + s.seq(bytes(binding), *[s.varbind(OID_NAME)] * (count - 1)))
+            c.send(g, f"binding_{label}_{count}", s.community(1, RO, pdu), wait=0.6)
+
+
 def value_types(c):
     """A get whose (ignored) value is of each type and length the decoder has to judge."""
     g = "value_types"
@@ -1123,7 +1185,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", default="10.231.23.10")
     ap.add_argument("--out", default="/out")
-    ap.add_argument("--phase", choices=["a", "b", "r", "s"], default="a")
+    ap.add_argument("--phase", choices=["a", "b", "k", "r", "s"], default="a")
     args = ap.parse_args()
     if args.phase == "s":
         survey.set_survey(args.target, args.out)
@@ -1157,9 +1219,13 @@ def main():
         engine_id = V3(c).engine_id
         survey.fresh_rows(c, set_pdu, rid)
         survey.row_admin(c, engine_id, set_pdu, rid)
+    elif args.phase == "k":
+        damaged(c)
+        survey.key_rows(c, V3(c).engine_id, set_pdu, rid)
     else:
         restart_time(c, "restarted")
         walks["monitor"] = walk(c, "walk_b", RO, 1, "", 20, s.GETBULK)
+        V3(c)  # discovery once more: the engine time of the new boot has moved on
     with open(os.path.join(args.out, f"transcripts_{args.phase}.json"), "w") as f:
         json.dump(OUT, f, indent=0)
     with open(os.path.join(args.out, f"walks_{args.phase}.json"), "w") as f:

@@ -22,13 +22,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{Harness, community_msg, local, oid, pdu, peer};
+use common::{Harness, community_msg, get, local, oid, pdu, peer};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use rsh_base::{ConnInfo, Env, TestEnv};
 use rsh_proto_snmp::persona::{
     ClockDesc, DelayDesc, EngineIdDesc, Overflow, SnmpPersona, V1ErrorIndex, from_yaml,
 };
+use rsh_proto_snmp::store::InstanceDesc;
 use rsh_proto_snmp::stream::serve_connection;
 use rsh_proto_snmp::usm::{self, AuthProtocol, PrivProtocol};
 use rsh_proto_snmp::{ObjectStore, Oid, TreeDescriptor, Value};
@@ -44,7 +45,6 @@ const DIR: &str = concat!(
 const DIVERGENCES: &[(&str, &str, &str)] = &[];
 /// Probes of the set survey the decoy answers otherwise, with why.
 const SURVEY_DIVERGENCES: &[(&str, &str, &str)] = &[
-    ("1.3.6.1.6.3.15.1.2.2.1.8.250", "own", BAD_INDEX),
     ("1.3.6.1.6.3.15.1.2.2.1.13.250", "own", BAD_INDEX),
     ("1.3.6.1.6.3.16.1.2.1.5.250", "own", BAD_INDEX),
     ("1.3.6.1.6.3.16.1.4.1.9.250", "own", BAD_INDEX),
@@ -68,6 +68,11 @@ struct Fixture {
     first: Vec<Exchange>,
     restarted: Vec<Exchange>,
     tables: Vec<Exchange>,
+    /// Messages damaged inside the scoped PDU or a variable binding, on the second reference.
+    damaged: Vec<Exchange>,
+    /// Key changes on cloned users, and the users of a second reference they are cloned from.
+    keys: Vec<Exchange>,
+    key_instances: Vec<InstanceDesc>,
 }
 
 #[derive(Deserialize)]
@@ -699,7 +704,15 @@ fn replay(
     start: f64,
     exchanges: &[Exchange],
 ) -> (Vec<(String, String, String)>, usize) {
-    let tree = tree();
+    replay_on(persona, tree(), start, exchanges)
+}
+
+fn replay_on(
+    persona: SnmpPersona,
+    tree: TreeDescriptor,
+    start: f64,
+    exchanges: &[Exchange],
+) -> (Vec<(String, String, String)>, usize) {
     let rules = Rules::new(&persona, &tree);
     let env = Arc::new(TestEnv::new(start as u64, 7));
     let mut harness = Harness::with_env(persona.clone(), &tree, env);
@@ -785,7 +798,7 @@ fn the_creatable_tables_are_answered_as_the_reference_answered() {
     check(bad, TABLE_DIVERGENCES);
 
     // The replay must notice a row table that behaves differently.
-    let changes: [Change; 4] = [
+    let changes: [Change; 10] = [
         ("two statuses in one set", |p| {
             p.writes
                 .rows
@@ -808,6 +821,40 @@ fn the_creatable_tables_are_answered_as_the_reference_answered() {
                 .flat_map(|r| &mut r.columns)
                 .for_each(|c| c.missing_row = None);
         }),
+        ("status of createAndWait", |p| {
+            p.writes.rows.iter_mut().for_each(|r| r.wait_status = None);
+        }),
+        ("notReady after the columns are set", |p| {
+            p.writes
+                .rows
+                .iter_mut()
+                .for_each(|r| r.stays_not_ready = false);
+        }),
+        ("notInService of an active row", |p| {
+            p.writes
+                .rows
+                .iter_mut()
+                .for_each(|r| r.active_not_in_service = None);
+        }),
+        ("destroy of a missing row", |p| {
+            p.writes
+                .rows
+                .iter_mut()
+                .for_each(|r| r.destroy_missing = None);
+        }),
+        ("which of two statuses counts", |p| {
+            p.writes
+                .rows
+                .iter_mut()
+                .for_each(|r| r.first_status_counts = false);
+        }),
+        ("cells of an active row", |p| {
+            p.writes
+                .rows
+                .iter_mut()
+                .flat_map(|r| &mut r.columns)
+                .for_each(|c| c.cases.clear());
+        }),
     ];
     for (what, change) in changes {
         let mut p = replay_persona();
@@ -815,6 +862,106 @@ fn the_creatable_tables_are_answered_as_the_reference_answered() {
         let (bad, _) = replay(p, f.start, &f.tables);
         assert!(!bad.is_empty(), "changing the {what} went unnoticed");
     }
+}
+
+#[test]
+fn key_changes_on_cloned_users_are_answered_as_the_reference_answered() {
+    let f = fixture();
+    assert!(f.keys.len() > 1000, "fixture is incomplete");
+    assert!(
+        !f.key_instances.is_empty(),
+        "no users of the second reference"
+    );
+    let with_users = || {
+        let mut tree = tree();
+        tree.instances.extend(f.key_instances.iter().cloned());
+        tree
+    };
+    let (bad, compared) = replay_on(replay_persona(), with_users(), f.start, &f.keys);
+    println!("compared {compared} exchanges, {} differ", bad.len());
+    check(bad, TABLE_DIVERGENCES);
+
+    // The replay must notice a user table that takes keys or protocols differently.
+    let changes: [Change; 2] = [
+        ("answers that depend on what the row holds", |p| {
+            p.writes
+                .rows
+                .iter_mut()
+                .flat_map(|r| &mut r.columns)
+                .for_each(|c| c.cases.clear());
+        }),
+        ("columns cloned from the source", |p| {
+            p.writes.rows.iter_mut().for_each(|r| {
+                if let Some(c) = r.clone.as_mut() {
+                    c.copy.clear();
+                }
+            });
+        }),
+    ];
+    for (what, change) in changes {
+        let mut p = replay_persona();
+        change(&mut p);
+        let (bad, _) = replay_on(p, with_users(), f.start, &f.keys);
+        assert!(!bad.is_empty(), "changing the {what} went unnoticed");
+    }
+}
+
+#[test]
+fn damaged_messages_are_answered_as_the_reference_answered() {
+    let f = fixture();
+    assert!(f.damaged.len() > 50, "fixture is incomplete");
+    let (bad, compared) = replay(replay_persona(), f.start, &f.damaged);
+    println!("compared {compared} exchanges, {} differ", bad.len());
+    check(bad, DIVERGENCES);
+
+    // The replay must notice each rule it rests on.
+    let changes: [Change; 2] = [
+        ("length of a variable binding", |p| {
+            p.decoding.varbind_ends_with_value = false;
+        }),
+        ("context name holding a NUL", |p| {
+            if let Some(v) = p.v3.as_mut() {
+                v.context_name_ends_at_nul = false;
+            }
+        }),
+    ];
+    for (what, change) in changes {
+        let mut p = replay_persona();
+        change(&mut p);
+        let (bad, _) = replay(p, f.start, &f.damaged);
+        assert!(!bad.is_empty(), "changing the {what} went unnoticed");
+    }
+}
+
+/// The variables of a request count although the answer to it cannot be sent: 1200 of them
+/// make a response no datagram holds (net-snmp counted them, PROVENANCE.md).
+#[test]
+fn variables_of_an_unsendable_answer_are_counted() {
+    let persona = replay_persona();
+    let tree = tree();
+    let mut h = Harness::with(persona, &tree);
+    let total = "1.3.6.1.2.1.11.13.0";
+    let read = |h: &mut Harness| {
+        let answer = h.agent.handle_datagram(
+            Duration::ZERO,
+            peer(),
+            local(),
+            &get(1, "monitor", 1, &[total]),
+        );
+        let node = whole(&answer[0].payload).expect("answer");
+        uint(&node.kids[2].kids[3].kids[0].kids[1].content)
+    };
+    let before = read(&mut h);
+    let names = vec!["1.3.6.1.2.1.1.1.0"; 1200];
+    let out = h.agent.handle_datagram(
+        Duration::ZERO,
+        peer(),
+        local(),
+        &get(1, "monitor", 2, &names),
+    );
+    assert!(out.is_empty(), "the response does not fit a datagram");
+    // The second read counts its own variable.
+    assert_eq!(read(&mut h) - before, 1201);
 }
 
 #[derive(Deserialize)]
@@ -1234,6 +1381,63 @@ fn the_user_table_follows_the_engine_id() {
     assert!(
         names.starts_with("1.3.6.1.6.3.15.1.2.2.1.3.12.128.0.31.136.128.1.2.3.4.5.6.7."),
         "{names}"
+    );
+}
+
+/// The engine id of a deployed decoy is not the captured one. The rules of `writes` that name
+/// instances of usmUserTable must follow it, as the tree does: a set of a user under the new id
+/// is answered as the reference answered the same set under its own.
+#[test]
+fn sets_of_the_user_table_follow_the_engine_id() {
+    const USM: &str = "1.3.6.1.6.3.15.1.2.2.1.";
+    let captured = tree().engine_id.expect("recorded engine id");
+    let new = "80001f888001020304050607";
+    let index = |id: &str| {
+        let id = hex::decode(id).expect("hex");
+        std::iter::once(id.len() as u32)
+            .chain(id.iter().map(|&b| u32::from(b)))
+            .collect::<Vec<_>>()
+    };
+    let (from, to) = (dotted(&index(&captured)), dotted(&index(new)));
+    let mut survey: Survey = serde_json::from_str(&read("set_survey.json")).expect("survey");
+    survey.spin.clear();
+    let mut renamed = 0;
+    for group in &mut survey.groups {
+        group.instances.retain(|(name, _)| name.starts_with(USM));
+        for (name, _) in &mut group.instances {
+            if name.contains(&format!(".{from}.")) {
+                *name = name.replace(&format!(".{from}."), &format!(".{to}."));
+                renamed += 1;
+            }
+        }
+    }
+    assert!(
+        renamed >= 40,
+        "only {renamed} instances of the captured users"
+    );
+    let mut persona = replay_persona();
+    persona.v3.as_mut().expect("v3").engine_id = EngineIdDesc::Literal {
+        hex: new.to_owned(),
+    };
+    let (wrong, sent) = replay_survey(persona, &survey);
+    println!(
+        "{sent} sets of usmUserTable, {} answered otherwise",
+        wrong.len()
+    );
+    assert!(sent > 500, "fixture is incomplete");
+    let unexpected: Vec<&String> = wrong
+        .iter()
+        .filter(|w| {
+            !SURVEY_DIVERGENCES
+                .iter()
+                .any(|(o, p, _)| w.starts_with(&format!("{o} {p}:")))
+        })
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "{} of {sent} sets differ: {:#?}",
+        unexpected.len(),
+        unexpected.get(..unexpected.len().min(12))
     );
 }
 

@@ -67,6 +67,7 @@ decoding:
   trailing_bytes: accept
   inner_trailing_bytes: accept
   varbind_trailing_bytes: reject
+  varbind_ends_with_value: true
   unknown_value_type: reject
   # Values of types RFC 3416 does not have, and the lengths they took (the value type probes):
   # BIT STRING, NsapAddress, UInteger32, opaque float and double.
@@ -181,6 +182,7 @@ v3:
       read_view: all
       write_view: all
   contexts: [""]
+  context_name_ends_at_nul: true
   accept_empty_context_engine_id: true
   accept_any_context_engine_id: true
   echo_context_engine_id: true
