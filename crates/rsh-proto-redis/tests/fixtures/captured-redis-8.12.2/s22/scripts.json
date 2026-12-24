@@ -1,0 +1,6292 @@
+{
+"compile": [
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return 1 +"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return )"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near ')'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"x =="
+],
+"-ERR Error compiling script (new function): user_script:1: '=' expected near '=='\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"local = 1"
+],
+"-ERR Error compiling script (new function): user_script:1: '<name>' expected near '='\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"local a a"
+],
+"-ERR Error compiling script (new function): user_script:1: '=' expected near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"if true then"
+],
+"-ERR Error compiling script (new function): user_script:1: 'end' expected near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"if true return 1 end"
+],
+"-ERR Error compiling script (new function): user_script:1: 'then' expected near 'return'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"for i=1 do end"
+],
+"-ERR Error compiling script (new function): user_script:1: ',' expected near 'do'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"for i do end"
+],
+"-ERR Error compiling script (new function): user_script:1: '=' or 'in' expected near 'do'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"while true end"
+],
+"-ERR Error compiling script (new function): user_script:1: 'do' expected near 'end'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return 1 return 2"
+],
+"-ERR Error compiling script (new function): user_script:1: '<eof>' expected near 'return'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return 1; x=1"
+],
+"-ERR Error compiling script (new function): user_script:1: '<eof>' expected near 'x'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"\"abc\""
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '\"abc\"'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return \"abc"
+],
+"-ERR Error compiling script (new function): user_script:1: unfinished string near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return [[abc"
+],
+"-ERR Error compiling script (new function): user_script:1: unfinished long string near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"--[[ abc"
+],
+"-ERR Error compiling script (new function): user_script:1: unfinished long comment near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return 1.."
+],
+"-ERR Error compiling script (new function): user_script:1: malformed number near '1..'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return 3abc"
+],
+"-ERR Error compiling script (new function): user_script:1: malformed number near '3abc'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return 0x"
+],
+"-ERR Error compiling script (new function): user_script:1: malformed number near '0x'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return @"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '@'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return $"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '$'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"a.b.c"
+],
+"-ERR Error compiling script (new function): user_script:1: '=' expected near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"a:b"
+],
+"-ERR Error compiling script (new function): user_script:1: function arguments expected near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"f() = 1"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '='\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"(a) = 1"
+],
+"-ERR Error compiling script (new function): user_script:1: syntax error near '='\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"x.y z"
+],
+"-ERR Error compiling script (new function): user_script:1: '=' expected near 'z'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"local function() end"
+],
+"-ERR Error compiling script (new function): user_script:1: '<name>' expected near '('\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"function f( end"
+],
+"-ERR Error compiling script (new function): user_script:1: <name> or '...' expected near 'end'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"t = {"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"t = {1,2"
+],
+"-ERR Error compiling script (new function): user_script:1: '}' expected near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"t = {[1] 2}"
+],
+"-ERR Error compiling script (new function): user_script:1: '=' expected near '2'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"break"
+],
+"-ERR Error compiling script (new function): user_script:1: no loop to break near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"goto x"
+],
+"-ERR Error compiling script (new function): user_script:1: '=' expected near 'x'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"local ... = 1"
+],
+"-ERR Error compiling script (new function): user_script:1: '<name>' expected near '...'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return \"\\300\""
+],
+"-ERR Error compiling script (new function): user_script:1: escape sequence too large near '\"'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"x = = 1"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '='\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"end"
+],
+"-ERR Error compiling script (new function): user_script:1: '<eof>' expected near 'end'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"else"
+],
+"-ERR Error compiling script (new function): user_script:1: '<eof>' expected near 'else'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"do end end"
+],
+"-ERR Error compiling script (new function): user_script:1: '<eof>' expected near 'end'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"repeat x()"
+],
+"-ERR Error compiling script (new function): user_script:1: 'until' expected near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"f\n(1)"
+],
+"-ERR Error compiling script (new function): user_script:2: ambiguous syntax (function call x new statement) near '('\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"local a <const> = 1"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '<'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return 1 // 2"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '/'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return a ~= b,"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return not"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return {[}"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '}'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return function(a,) end"
+],
+"-ERR Error compiling script (new function): user_script:1: <name> or '...' expected near ')'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"\u0001"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near 'char(1)'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"x=1 y=2 z="
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"local x = 5 return x++"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '+'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return x != 1"
+],
+"-ERR Error compiling script (new function): user_script:1: '<eof>' expected near '!'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return }"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '}'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return a..b.."
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return \"a\" \"b\""
+],
+"-ERR Error compiling script (new function): user_script:1: '<eof>' expected near '\"b\"'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"print(1)x"
+],
+"-ERR Error compiling script (new function): user_script:1: '=' expected near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"local 1"
+],
+"-ERR Error compiling script (new function): user_script:1: '<name>' expected near '1'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"function 1() end"
+],
+"-ERR Error compiling script (new function): user_script:1: '<name>' expected near '1'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"for 1 do end"
+],
+"-ERR Error compiling script (new function): user_script:1: '<name>' expected near '1'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return ;;"
+],
+"-ERR Error compiling script (new function): user_script:1: '<eof>' expected near ';'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+";"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near ';'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return 1;;"
+],
+"-ERR Error compiling script (new function): user_script:1: '<eof>' expected near ';'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return 1\u0000garbage(("
+],
+"-ERR Error compiling script (new function): user_script:1: '<eof>' expected near '('\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return [=x"
+],
+"-ERR Error compiling script (new function): user_script:1: invalid long string delimiter near '[='\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return [==[a]=] ]==] + "
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return 1e"
+],
+"-ERR Error compiling script (new function): user_script:1: malformed number near '1e'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return 1e+"
+],
+"-ERR Error compiling script (new function): user_script:1: malformed number near '1e+'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return 1.2.3"
+],
+"-ERR Error compiling script (new function): user_script:1: malformed number near '1.2.3'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return \"abc\ndef\""
+],
+"-ERR Error compiling script (new function): user_script:1: unfinished string near '\"abc'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return \"abc\\"
+],
+"-ERR Error compiling script (new function): user_script:1: unfinished string near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return 3_"
+],
+"-ERR Error compiling script (new function): user_script:1: malformed number near '3_'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return 5..5"
+],
+"-ERR Error compiling script (new function): user_script:1: malformed number near '5..5'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"--[==[ x ]=]\n+"
+],
+"-ERR Error compiling script (new function): user_script:2: unfinished long comment near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"\n\nreturn +"
+],
+"-ERR Error compiling script (new function): user_script:3: unexpected symbol near '+'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"\r\n\r\nreturn +"
+],
+"-ERR Error compiling script (new function): user_script:3: unexpected symbol near '+'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"\n\rreturn +"
+],
+"-ERR Error compiling script (new function): user_script:2: unexpected symbol near '+'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"if 1 then\n\nreturn 2\n"
+],
+"-ERR Error compiling script (new function): user_script:4: 'end' expected (to close 'if' at line 1) near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"while 1 do\nif 2 then end\n"
+],
+"-ERR Error compiling script (new function): user_script:3: 'end' expected (to close 'while' at line 1) near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"function f()\n  local x = 1\n"
+],
+"-ERR Error compiling script (new function): user_script:3: 'end' expected (to close 'function' at line 1) near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"t = {\n1,\n2\n"
+],
+"-ERR Error compiling script (new function): user_script:4: '}' expected (to close '{' at line 1) near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"f(\n1,\n"
+],
+"-ERR Error compiling script (new function): user_script:3: unexpected symbol near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"a = (\n1\n"
+],
+"-ERR Error compiling script (new function): user_script:3: ')' expected (to close '(' at line 1) near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"for i = 1, 2 do\n\n"
+],
+"-ERR Error compiling script (new function): user_script:3: 'end' expected (to close 'for' at line 1) near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"repeat\n\n"
+],
+"-ERR Error compiling script (new function): user_script:3: 'until' expected (to close 'repeat' at line 1) near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"local function f()\n"
+],
+"-ERR Error compiling script (new function): user_script:2: 'end' expected (to close 'function' at line 1) near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"do\n"
+],
+"-ERR Error compiling script (new function): user_script:2: 'end' expected (to close 'do' at line 1) near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return function()\n"
+],
+"-ERR Error compiling script (new function): user_script:2: 'end' expected (to close 'function' at line 1) near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"x = y z"
+],
+"-ERR Error compiling script (new function): user_script:1: '=' expected near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"break x"
+],
+"-ERR Error compiling script (new function): user_script:1: no loop to break near 'x'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"for i=1,2 do break x end"
+],
+"-ERR Error compiling script (new function): user_script:1: 'end' expected near 'x'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"function f() return ... end"
+],
+"-ERR Error compiling script (new function): user_script:1: cannot use '...' outside a vararg function near '...'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return 1 <=> 2"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return a.2"
+],
+"-ERR Error compiling script (new function): user_script:1: '<eof>' expected near '.2'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return a:1()"
+],
+"-ERR Error compiling script (new function): user_script:1: '<name>' expected near '1'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"local a, b, = 1"
+],
+"-ERR Error compiling script (new function): user_script:1: '<name>' expected near '='\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"x, 1 = 2"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '1'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"x, f() = 2"
+],
+"-ERR Error compiling script (new function): user_script:1: syntax error near '='\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"a b c"
+],
+"-ERR Error compiling script (new function): user_script:1: '=' expected near 'b'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"local a = 1;;"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near ';'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"::label::"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near ':'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return 1 ~ 2"
+],
+"-ERR Error compiling script (new function): user_script:1: '<eof>' expected near '~'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return a & b"
+],
+"-ERR Error compiling script (new function): user_script:1: '<eof>' expected near '&'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return [[a[[b]]"
+],
+"$40\\r\\n3ebb098e05a874e3300eef2ea78bb7dc7fabde47\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"a = {} a[ = 1"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '='\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"#!lua\nreturn 1 +"
+],
+"-ERR Error compiling script (new function): user_script:2: unexpected symbol near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"/* c */"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '/'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"local t = {} t.1 = 2"
+],
+"-ERR Error compiling script (new function): user_script:1: '=' expected near '.1'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return #!"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '!'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return"
+],
+"$40\\r\\n63143b6f8007b98c53ca2149822777b3566f9241\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return 0x1p3"
+],
+"$40\\r\\n091068d256b8f81c0f49ca5ceea08da0465b2291\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return .5 .. 5."
+],
+"$40\\r\\n4bc1a9d6143c1281e4ed58f951f4bf62641c603d\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return \"abc\\\ndef\""
+],
+"$40\\r\\n18f7769ca29080a80a17f3dc66355c26969e2adc\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return ..."
+],
+"$40\\r\\nbbdc63ead1202bae97c64f250748760d39cfde23\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return \"\\q\""
+],
+"$40\\r\\n9047b25024e73f582cccab290b2b3f8db75e49ff\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return \"\\1234\""
+],
+"$40\\r\\n1533358f5b2845744a3c0d3051619d7c83ed96d7\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return \"\\x41\""
+],
+"$40\\r\\n9fba198708bbc7eaaf465108fa4c826f556b69a7\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return f{1}{2}\"x\"[3].y:z()"
+],
+"$40\\r\\naee415ef79a008ebbb673d3ca882401f3e3470bf\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return (\"x\"):len()"
+],
+"$40\\r\\n27e351a25a85c561bf40136a63c65bfbce33c539\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"local t = {a=1, [2]=3; 4,}"
+],
+"$40\\r\\na202dff6fe7a26ece5a27a6a779b88f9b53ed75f\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return -not#-x"
+],
+"$40\\r\\n99549db1102bad6ef7f40a56688171835483551f\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return 2^-2"
+],
+"$40\\r\\ndfb47d543946caed073732d001023d98e1937eca\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"a.b(\n)"
+],
+"$40\\r\\nde3303b3426d154c0e3c10fbc08bdcde30386c0e\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return;"
+],
+"$40\\r\\n8ed85277ffd4dbe94454c22b369277df3d50ba94\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"a = function(a, ...) return ... end"
+],
+"$40\\r\\n92d6a3fe3bd14ca98eb54a42c87ef56e866e3d90\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((1))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))"
+],
+"$40\\r\\n259685fde9df7a26e8234dc603cc98afeb036df1\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return (((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((1)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))"
+],
+"-ERR Error compiling script (new function): user_script:1: chunk has too many syntax levels\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return {{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}"
+],
+"$40\\r\\nc3f6300c09654cf50d470785eb5ed578e3697f61\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end "
+],
+"$40\\r\\n72c223b256faef4ce68275cf8ff84edd53ea39d4\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"return {{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}"
+],
+"-ERR Error compiling script (new function): user_script:1: chunk has too many syntax levels\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then if 1 then end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end end "
+],
+"-ERR Error compiling script (new function): user_script:1: chunk has too many syntax levels\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"local a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23,a24,a25,a26,a27,a28,a29,a30,a31,a32,a33,a34,a35,a36,a37,a38,a39,a40,a41,a42,a43,a44,a45,a46,a47,a48,a49,a50,a51,a52,a53,a54,a55,a56,a57,a58,a59,a60,a61,a62,a63,a64,a65,a66,a67,a68,a69,a70,a71,a72,a73,a74,a75,a76,a77,a78,a79,a80,a81,a82,a83,a84,a85,a86,a87,a88,a89,a90,a91,a92,a93,a94,a95,a96,a97,a98,a99,a100,a101,a102,a103,a104,a105,a106,a107,a108,a109,a110,a111,a112,a113,a114,a115,a116,a117,a118,a119,a120,a121,a122,a123,a124,a125,a126,a127,a128,a129,a130,a131,a132,a133,a134,a135,a136,a137,a138,a139,a140,a141,a142,a143,a144,a145,a146,a147,a148,a149,a150,a151,a152,a153,a154,a155,a156,a157,a158,a159,a160,a161,a162,a163,a164,a165,a166,a167,a168,a169,a170,a171,a172,a173,a174,a175,a176,a177,a178,a179,a180,a181,a182,a183,a184,a185,a186,a187,a188,a189,a190,a191,a192,a193,a194,a195,a196,a197,a198,a199"
+],
+"$40\\r\\ndcf20d52d66cd59b3ef2fe4a02d52c8f8c7acff1\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"local a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23,a24,a25,a26,a27,a28,a29,a30,a31,a32,a33,a34,a35,a36,a37,a38,a39,a40,a41,a42,a43,a44,a45,a46,a47,a48,a49,a50,a51,a52,a53,a54,a55,a56,a57,a58,a59,a60,a61,a62,a63,a64,a65,a66,a67,a68,a69,a70,a71,a72,a73,a74,a75,a76,a77,a78,a79,a80,a81,a82,a83,a84,a85,a86,a87,a88,a89,a90,a91,a92,a93,a94,a95,a96,a97,a98,a99,a100,a101,a102,a103,a104,a105,a106,a107,a108,a109,a110,a111,a112,a113,a114,a115,a116,a117,a118,a119,a120,a121,a122,a123,a124,a125,a126,a127,a128,a129,a130,a131,a132,a133,a134,a135,a136,a137,a138,a139,a140,a141,a142,a143,a144,a145,a146,a147,a148,a149,a150,a151,a152,a153,a154,a155,a156,a157,a158,a159,a160,a161,a162,a163,a164,a165,a166,a167,a168,a169,a170,a171,a172,a173,a174,a175,a176,a177,a178,a179,a180,a181,a182,a183,a184,a185,a186,a187,a188,a189,a190,a191,a192,a193,a194,a195,a196,a197,a198,a199,a200"
+],
+"-ERR Error compiling script (new function): user_script:1: main function has more than 200 local variables\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return 1 +",
+"0"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return +",
+"5"
+],
+"-ERR Number of keys can't be greater than number of args\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return +",
+"-1"
+],
+"-ERR Number of keys can't be negative\\r\\n"
+],
+[
+"a",
+[
+"EVAL_RO",
+"return +",
+"0"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '+'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"EXISTS",
+"d4c8cf9c1b0a8a9e3d0c0e0a4c1a0b0f0e0d0c0b"
+],
+"*1\\r\\n:0\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return +",
+"0"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '+'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"EXISTS",
+"1fd5091818ea327c4e55ed84125fdc6179ae44cf"
+],
+"*1\\r\\n:0\\r\\n"
+],
+[
+"a",
+[
+"EVALSHA",
+"1fd5091818ea327c4e55ed84125fdc6179ae44cf",
+"0"
+],
+"-NOSCRIPT No matching script. Please use EVAL.\\r\\n"
+]
+],
+"values": [
+[
+"a",
+[
+"EVAL",
+"return 1+1",
+"0"
+],
+":2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return 10/3",
+"0"
+],
+":3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return 2^10",
+"0"
+],
+":1024\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return 7%3",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return -7%3",
+"0"
+],
+":2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return 5 % -3",
+"0"
+],
+":-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return -5 % -3",
+"0"
+],
+":-2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return \"a\"..1",
+"0"
+],
+"$2\\r\\na1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return 1 .. 2",
+"0"
+],
+"$2\\r\\n12\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return 1.5 .. \"\"",
+"0"
+],
+"$3\\r\\n1.5\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return 1e100 .. \"\"",
+"0"
+],
+"$6\\r\\n1e+100\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return \"10\" + 1",
+"0"
+],
+":11\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return \"0x10\" + 1",
+"0"
+],
+":17\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return \"1e2\" * 2",
+"0"
+],
+":200\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return \"  5 \" + 1",
+"0"
+],
+":6\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return #{1,2,3}",
+"0"
+],
+":3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {1,2,{3,\"a\"}}",
+"0"
+],
+"*3\\r\\n:1\\r\\n:2\\r\\n*2\\r\\n:3\\r\\n$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {ok=\"y\"}",
+"0"
+],
+"+y\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {err=\"bad thing\"}",
+"0"
+],
+"-bad thing\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {err=\"X y\"}",
+"0"
+],
+"-X y\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return true",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return false",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return nil",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return 3.9",
+"0"
+],
+":3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return -3.9",
+"0"
+],
+":-3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return \"3.9\"",
+"0"
+],
+"$3\\r\\n3.9\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {false, true}",
+"0"
+],
+"*2\\r\\n$-1\\r\\n:1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {nil, 1}",
+"0"
+],
+"*0\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {a=1}",
+"0"
+],
+"*0\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {err=\"a\\r\\nb\"}",
+"0"
+],
+"-a  b\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {ok=\"a\\nb\"}",
+"0"
+],
+"+a b\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {ok=1}",
+"0"
+],
+"*0\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {err=1}",
+"0"
+],
+"*0\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {double=1.5}",
+"0"
+],
+"$3\\r\\n1.5\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {map={a=1}}",
+"0"
+],
+"*2\\r\\n$1\\r\\na\\r\\n:1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {set={a=true}}",
+"0"
+],
+"*1\\r\\n$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return 12345678901234567",
+"0"
+],
+":12345678901234568\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return 1e15",
+"0"
+],
+":1000000000000000\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tostring(1e15)",
+"0"
+],
+"$5\\r\\n1e+15\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tostring(1e14)",
+"0"
+],
+"$5\\r\\n1e+14\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tostring(-0.0)",
+"0"
+],
+"$2\\r\\n-0\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tostring(100 * 1.1)",
+"0"
+],
+"$3\\r\\n110\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return 1/3 .. \"\"",
+"0"
+],
+"$16\\r\\n0.33333333333333\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tostring(true)",
+"0"
+],
+"$4\\r\\ntrue\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tostring(nil)",
+"0"
+],
+"$3\\r\\nnil\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tostring(1/0)",
+"0"
+],
+"$3\\r\\ninf\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tostring(-1/0)",
+"0"
+],
+"$4\\r\\n-inf\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tostring(10/2)",
+"0"
+],
+"$1\\r\\n5\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tostring(0.1+0.2)",
+"0"
+],
+"$3\\r\\n0.3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tostring(2^53)",
+"0"
+],
+"$18\\r\\n9.007199254741e+15\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tostring(100000000)",
+"0"
+],
+"$9\\r\\n100000000\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tostring(0.000001)",
+"0"
+],
+"$5\\r\\n1e-06\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tonumber(\"0x10\")",
+"0"
+],
+":16\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tonumber(\"  10  \")",
+"0"
+],
+":10\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tonumber(\"10e1\")",
+"0"
+],
+":100\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tonumber(\"abc\")",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tonumber(\"ff\",16)",
+"0"
+],
+":255\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tonumber(\"12abc\")",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tonumber(\"\")",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tonumber(\" 0x1A \")",
+"0"
+],
+":26\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return type(tonumber(\"inf\"))",
+"0"
+],
+"$6\\r\\nnumber\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tonumber(\"1.5\")",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return select(\"#\",1,nil,3)",
+"0"
+],
+":3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {select(2,\"a\",\"b\",\"c\")}",
+"0"
+],
+"*2\\r\\n$1\\r\\nb\\r\\n$1\\r\\nc\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return select(-1, 1, 2)",
+"0"
+],
+":2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {unpack({1,2,3})}",
+"0"
+],
+"*3\\r\\n:1\\r\\n:2\\r\\n:3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return unpack({1,2,3})",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {unpack({1,2,3},2)}",
+"0"
+],
+"*2\\r\\n:2\\r\\n:3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {unpack({},1,3)}",
+"0"
+],
+"*0\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {1, tostring, 2}",
+"0"
+],
+"*3\\r\\n:1\\r\\n$-1\\r\\n:2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tostring",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local a = {[1]=\"x\",[2]=\"y\", \"z\"} return a",
+"0"
+],
+"*2\\r\\n$1\\r\\nz\\r\\n$1\\r\\ny\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local a,b = 1 return {a,b}",
+"0"
+],
+"*1\\r\\n:1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local t = {} t[1.0] = 5 return t[1]",
+"0"
+],
+":5\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local t={1,2,nil,4} return #t",
+"0"
+],
+":4\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local t={} t[1]=1 t[3]=3 return #t",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return #\"h\\195\\169llo\"",
+"0"
+],
+":6\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return 2 > 1 and \"yes\" or \"no\"",
+"0"
+],
+"$3\\r\\nyes\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return nil or false",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return 1 ~= 1.0",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return \"abc\" < \"abd\"",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return -(-5)",
+"0"
+],
+":5\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return not 0",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return 7 / 0 > 1e308",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return _VERSION",
+"0"
+],
+"$7\\r\\nLua 5.1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.REDIS_VERSION",
+"0"
+],
+"$6\\r\\n8.12.2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.REDIS_VERSION_NUM",
+"0"
+],
+":527362\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.LOG_WARNING",
+"0"
+],
+":3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return math.pi > 3",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return type(redis)",
+"0"
+],
+"$5\\r\\ntable\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return type(print)",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'print' script: 296aa29e565df267b5e30e498f3872c9f9e8e8cc, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return type(redis.call)",
+"0"
+],
+"$8\\r\\nfunction\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return type(string)",
+"0"
+],
+"$5\\r\\ntable\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return type(coroutine)",
+"0"
+],
+"$5\\r\\ntable\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return type(redis.register_function)",
+"0"
+],
+"$3\\r\\nnil\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.nosuch",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.nosuch",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return math.nosuch",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return table.nosuch",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return cjson.nosuch",
+"0"
+],
+"$-1\\r\\n"
+]
+],
+"control": [
+[
+"a",
+[
+"EVAL",
+"local n=0 for k,v in pairs({x=1,y=2}) do n=n+v end return n",
+"0"
+],
+":3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local r={} for i,v in ipairs({1,2,nil,4}) do r[#r+1]=v end return r",
+"0"
+],
+"*2\\r\\n:1\\r\\n:2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local i=10 while i>0 do i=i-3 end return i",
+"0"
+],
+":-2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local i=0 repeat local j=i i=i+1 until j>3 return i",
+"0"
+],
+":5\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"for i=10,1,-3 do if i<5 then return i end end",
+"0"
+],
+":4\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"for i=1,3 do local x = i end return x",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'x' script: c5cdce62aa2b75499f5a9ffc92987d337c8f2dc3, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local n=0 for i=1,100 do if i%2==0 then n=n+i elseif i%3==0 then n=n-1 else n=n end end return n",
+"0"
+],
+":2533\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"for i=1,10 do if i>3 then break end end return 1",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local function f(a) if a<=1 then return 1 end return a*f(a-1) end return f(5)",
+"0"
+],
+":120\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local a = {n=1} function a.f(self) return self.n end return a:f()",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local a = {} function a:g(x) return x + 1 end return a:g(2)",
+"0"
+],
+":3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local function v(...) local a, b = ... return {a, b, select('#', ...)} end return v(1,2,3)",
+"0"
+],
+"*3\\r\\n:1\\r\\n:2\\r\\n:3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local function v(...) return {...} end return v('a', 'b')",
+"0"
+],
+"*2\\r\\n$1\\r\\na\\r\\n$1\\r\\nb\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local x = 0 local function inc() x = x + 1 end inc() inc() return x",
+"0"
+],
+":2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local t = {} for i=1,5 do table.insert(t, function() return i end) end return {t[1](), t[5]()}",
+"0"
+],
+"*2\\r\\n:1\\r\\n:5\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"do local x = 1 end return type(rawlen)",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'rawlen' script: af3812f72b06790af4b0f632f7be38079286d978, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local ok,e = pcall(function() error('x') end) return e",
+"0"
+],
+"$16\\r\\nuser_script:1: x\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local ok,e = pcall(function()\n\n local a; a() end) return e",
+"0"
+],
+"$54\\r\\nuser_script:3: attempt to call local 'a' (a nil value)\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local ok,e = pcall(error, {foo=1}) return type(e)",
+"0"
+],
+"$5\\r\\ntable\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local ok,e = pcall(error) return type(e)",
+"0"
+],
+"$3\\r\\nnil\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local ok,e = pcall(error, 5) return type(e) .. e",
+"0"
+],
+"$7\\r\\nstring5\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local ok,e = pcall(function() error({err='q'}) end) return e",
+"0"
+],
+"$1\\r\\nq\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local ok,a,b = pcall(function() return 1,2 end) return {ok,a,b}",
+"0"
+],
+"*3\\r\\n:1\\r\\n:1\\r\\n:2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {pcall(redis.call,'nosuch')}",
+"0"
+],
+"*2\\r\\n$-1\\r\\n$44\\r\\nERR Unknown Redis command called from script\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local ok, e = pcall(error, 'x') return e",
+"0"
+],
+"$1\\r\\nx\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local ok, e = pcall(error, {err='y'}) return e",
+"0"
+],
+"$1\\r\\ny\\r\\n"
+]
+],
+"errors": [
+[
+"a",
+[
+"EVAL",
+"error(\"boom\")",
+"0"
+],
+"-ERR user_script:1: boom script: 872b3fcb081448525c6141cdfa3df8374d30d162, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"error(\"boom\", 0)",
+"0"
+],
+"-ERR boom script: 6d36be2ba591adb012b104a8949eb75a3e7284b5, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"error({err=\"custom\"})",
+"0"
+],
+"-custom script: e83edb95cf13ef064db52ba3654bf2c24ac4fac2, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"error({1})",
+"0"
+],
+"-ERR unknown error script: 64a97640a7a8ee6b4c9548307b4652d5cc6622f1, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"error()",
+"0"
+],
+"-ERR nil script: aca90d914519fdb9825352bdc0befb59f7c8510f, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"error(5)",
+"0"
+],
+"-ERR user_script:1: 5 script: 007feaf5de074afe3398416376e34525ad911752, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"assert(false)",
+"0"
+],
+"-ERR user_script:1: assertion failed! script: 2878c2ae3cafd05c022d4f19e4b521d97df409a2, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"assert(false, \"msg\")",
+"0"
+],
+"-ERR user_script:1: msg script: e159f2ac5dd729d12f0ecdfaedc8d24728039a6f, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"assert(1==1, \"x\") return 1",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return foo",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'foo' script: 47e30a5d10d5694f99208f9adc4fe3bf2450edbd, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"foo = 1",
+"0"
+],
+"-ERR user_script:1: Attempt to modify a readonly table script: e1934c7d679df0a682fa283afb2bdeec6495d463, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local x; return x.y",
+"0"
+],
+"-ERR user_script:1: attempt to index local 'x' (a nil value) script: 3ccf6b40b23b16076c92d22a43bc458f73ca2453, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local x = 1; return x.y",
+"0"
+],
+"-ERR user_script:1: attempt to index local 'x' (a number value) script: 9200f316479420a345b78b71675423ca81d24cbf, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local t = {}; return t.a.b",
+"0"
+],
+"-ERR user_script:1: attempt to index field 'a' (a nil value) script: c796963a173c4f332de4a48b7aa9a292ceb0c0a0, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return ({}).x()",
+"0"
+],
+"-ERR user_script:1: attempt to call field 'x' (a nil value) script: dd52a15e3a79926bf7b6e640c89ad0ec3d52a14b, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local f; f()",
+"0"
+],
+"-ERR user_script:1: attempt to call local 'f' (a nil value) script: 4e3376342a0cf9e8740cd194dab6deef353a0e60, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return foo()",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'foo' script: 531b623853c0dd99aa70be1b4f3d80f5169a8530, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local t={}; t.x()",
+"0"
+],
+"-ERR user_script:1: attempt to call field 'x' (a nil value) script: d8abff44c4c23463396eae0933b98a9b9141d3dd, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return 1 + nil",
+"0"
+],
+"-ERR user_script:1: attempt to perform arithmetic on a nil value script: e8f647a6e338d050a115f7d097171925636246d4, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local a = {}; return a + 1",
+"0"
+],
+"-ERR user_script:1: attempt to perform arithmetic on local 'a' (a table value) script: bbd8b861d92103648b68e271f83668b4d7f3bc01, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return nil .. \"x\"",
+"0"
+],
+"-ERR user_script:1: attempt to concatenate a nil value script: cd6c370c06fd78f9a53ea7ea6f3ae7e77209d593, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {} < 1",
+"0"
+],
+"-ERR user_script:1: attempt to compare table with number script: 79f883afa2da46e8e2aac69b52bb324a334b480f, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return 1 < \"2\"",
+"0"
+],
+"-ERR user_script:1: attempt to compare number with string script: c07f2ea964a14b8e558c078664366d8367918564, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {} > 1",
+"0"
+],
+"-ERR user_script:1: attempt to compare number with table script: 0c040b5bec2094d61cd9b6633654d2ca33caf0f6, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return 1 <= nil",
+"0"
+],
+"-ERR user_script:1: attempt to compare number with nil script: 311a77bd1461330f809ecde1499f9cc827f84b9f, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {} == {}",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return #5",
+"0"
+],
+"-ERR user_script:1: attempt to get length of a number value script: ffe83ca6101f6ad505d8608927f3d3b8a836e154, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return -{}",
+"0"
+],
+"-ERR user_script:1: attempt to perform arithmetic on a table value script: 95c805f07fef0f190a24e3197cab48b4e80c185b, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return \"a\" + 1",
+"0"
+],
+"-ERR user_script:1: attempt to perform arithmetic on a string value script: 69e755cbd683439e324646ca443ba2960238ad85, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local x = 1\n\nlocal t = nil\nreturn t.x",
+"0"
+],
+"-ERR user_script:4: attempt to index local 't' (a nil value) script: 824ba0f76e91f0284ccc111f80ca5f5853561f36, on @user_script:4.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local function f(a)\n  return a.b\nend\nreturn f()",
+"0"
+],
+"-ERR user_script:2: attempt to index local 'a' (a nil value) script: b844a606c82a746666801abcd3cc5bbc0679c8e5, on @user_script:2.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local t = {}\nt.a.b = 1",
+"0"
+],
+"-ERR user_script:2: attempt to index field 'a' (a nil value) script: d446a5a2efe769ccd1ad9a8932ed29e866871d88, on @user_script:2.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"error(\"x\",1)",
+"0"
+],
+"-ERR user_script:1: x script: 4fa7a14ac38b02834557e03b6234836d009a4f3b, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"error(\"x\",2)",
+"0"
+],
+"-ERR x script: 5e058260241df3d25878a356e9eb47a42b519755, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local function f() error(\"deep\") end\nf()",
+"0"
+],
+"-ERR user_script:1: deep script: ab0a4919edc8bd03a2868f9bfcb1fa464a5770d9, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local function f() error(\"deep\",2) end\n\nf()",
+"0"
+],
+"-ERR user_script:3: deep script: 5fae7b4a52c3b8cd1b18cb543b28777426d9c6d9, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local x = nil x.y = 1",
+"0"
+],
+"-ERR user_script:1: attempt to index local 'x' (a nil value) script: a499e75fc207f9363cc60a0d6624e39bdc8386ea, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local y local function f() return y.z end return f()",
+"0"
+],
+"-ERR user_script:1: attempt to index upvalue 'y' (a nil value) script: cc436a8f166e33f40881da17aa40420aa22940a1, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local t = {} t.u.v.w = 1",
+"0"
+],
+"-ERR user_script:1: attempt to index field 'u' (a nil value) script: 775c2d80f58aab71b4b966e83e061c78d4b9e61d, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local t = {} return t[nil]",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local t = {} t[nil] = 1",
+"0"
+],
+"-ERR user_script:1: table index is nil script: 6778efcbd383f7feed64ad3e17d5bda69d1de3a4, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return ('x')()",
+"0"
+],
+"-ERR user_script:1: attempt to call a string value script: fa60faf27a57aff7250cdb60d007ea0d9bbe01b2, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local s = 'abc' s.x = 1",
+"0"
+],
+"-ERR user_script:1: attempt to index local 's' (a string value) script: 228c977e4c157174dd1dda04d3af824f7b78590b, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return true .. ''",
+"0"
+],
+"-ERR user_script:1: attempt to concatenate a boolean value script: 019af53675daa4efc122c2b4f24fa7410d61edec, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local n = 5 return n:len()",
+"0"
+],
+"-ERR user_script:1: attempt to index local 'n' (a number value) script: 9d50b12107dc72934f8982cf59da8681271a6197, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local t = {} t:m()",
+"0"
+],
+"-ERR user_script:1: attempt to call method 'm' (a nil value) script: 72673625ea017967f196a834c1323a60116f6728, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis()",
+"0"
+],
+"-ERR user_script:1: attempt to call global 'redis' (a table value) script: 42bee5ac4bdb76318ae28eca20bd6d87439ea1cd, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"redis.x = 1",
+"0"
+],
+"-ERR user_script:1: Attempt to modify a readonly table script: 0e3b052f72a1147275fd3ab2c8c15d4453b9010f, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"string.x = 1",
+"0"
+],
+"-ERR user_script:1: Attempt to modify a readonly table script: c3eb0a2a15b3d4790b323c4104029c1ae425a769, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"KEYS = 1",
+"0"
+],
+"-ERR user_script:1: Attempt to modify a readonly table script: 8726473c55e0c4527ed3b82564a764667277b20e, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"_G.y = 1",
+"0"
+],
+"-ERR user_script:1: Attempt to modify a readonly table script: 8d8f09ca58ce8adab5ce1801b53a3a95857d8e56, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return _G.nothing",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'nothing' script: b54c491bac3b99d156c98dbe574544fd80a877a5, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return unpack({}, 0, 1e8)",
+"0"
+],
+"-ERR user_script:1: too many results to unpack script: 527d9b316a8ce8b48c2cb176f1d55b12613c01f7, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return unpack({}, -2147483648, 2147483646)",
+"0"
+],
+"-ERR user_script:1: too many results to unpack script: f2406bcac0815511ae09d694e416181dbd5c6fc2, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.len(nil)",
+"0"
+],
+"-ERR user_script:1: bad argument #1 to 'len' (string expected, got nil) script: af7c55881a96b2faca5e42ba61fce32d18e407fc, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.len()",
+"0"
+],
+"-ERR user_script:1: bad argument #1 to 'len' (string expected, got no value) script: b5f8c1050f99d8350e545dcd384511cf8aeba80a, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.format(\"%s\", nil)",
+"0"
+],
+"-ERR user_script:1: bad argument #2 to 'format' (string expected, got nil) script: ab3ddf5d80c7046c5b873cc4db5e35a3b411d28d, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.format(\"%s\", {})",
+"0"
+],
+"-ERR user_script:1: bad argument #2 to 'format' (string expected, got table) script: 1502d2e630107d16e01538d5ae8e0077e28ca895, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.format(\"%d\", \"a\")",
+"0"
+],
+"-ERR user_script:1: bad argument #2 to 'format' (number expected, got string) script: b8f8b68d9d333427f1e0282320bcd28ea1e36464, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.char(256)",
+"0"
+],
+"-ERR user_script:1: bad argument #1 to 'char' (invalid value) script: 3d9288df94e38fc1669acdaeb8b94be37e5c7bf8, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return table.concat({1,{},3})",
+"0"
+],
+"-ERR user_script:1: invalid value (table) at index 2 in table for 'concat' script: eb0534684e031e702003122cf0f200157f632621, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"for i='a', 2 do end",
+"0"
+],
+"-ERR user_script:1: 'for' initial value must be a number script: e64d8e3df794daa7571b5f5cdebf3179a90310c2, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return os.execute('id')",
+"0"
+],
+"-ERR user_script:1: attempt to call field 'execute' (a nil value) script: 4b407f359772ac1a6d8c08af9b6f5a54ba99016b, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return os.getenv('PATH')",
+"0"
+],
+"-ERR user_script:1: attempt to call field 'getenv' (a nil value) script: 7cfacf8664d7a737bfa40679e28715159bca469e, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return os.time()",
+"0"
+],
+"-ERR user_script:1: attempt to call field 'time' (a nil value) script: 13dea82ee9da896aebcd10f5e36f4a1eeb839b48, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return io.open('/etc/passwd')",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'io' script: ff0ec78aec759b1d6c55ba7924645033bbb8f413, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return io.popen('id')",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'io' script: f342bf2bfde4a1ecf519d9be2d2c3dd748aa1fd2, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local io_l = package.loadlib('x','luaopen_io') return 1",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'package' script: c083031050e99ac978d6496039598115a7c39af6, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"dofile('/etc/passwd')",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'dofile' script: afdc51b5f9e34eced5fae459fc1d856af181aaf1, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return loadfile('/etc/passwd')",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'loadfile' script: 8181c73f82053dc8e1283bc3c394504159a4bcbb, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return require('os')",
+"0"
+],
+"-ERR user_script:1: Script attempted to access nonexistent global variable 'require' script: 8fe85786fe331195d8ab1970d6604d7c86966bc8, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.nosuch()",
+"0"
+],
+"-ERR user_script:1: attempt to call field 'nosuch' (a nil value) script: 064c0d38ec6d45fb37cd950fd37e609359986738, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.nosuch()",
+"0"
+],
+"-ERR user_script:1: attempt to call field 'nosuch' (a nil value) script: 09ae656737bc83d7f22230828020994274fcc76e, on @user_script:1.\\r\\n"
+]
+],
+"library": [
+[
+"a",
+[
+"EVAL",
+"local s='abc' return s:upper()",
+"0"
+],
+"$3\\r\\nABC\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return ('abc'):len()",
+"0"
+],
+":3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.sub('hello',2,-2)",
+"0"
+],
+"$3\\r\\nell\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.sub('hello',-3)",
+"0"
+],
+"$3\\r\\nllo\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.sub('hello', 10)",
+"0"
+],
+"$0\\r\\n\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.rep('ab',3)",
+"0"
+],
+"$6\\r\\nababab\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return ('x'):rep(3)",
+"0"
+],
+"$3\\r\\nxxx\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return ('AbC'):lower()",
+"0"
+],
+"$3\\r\\nabc\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.reverse('abc')",
+"0"
+],
+"$3\\r\\ncba\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.format('%d %s %5.2f|%x %X %q %i %%', 3.7, 'x', 3.14159, 255, 255, 'a\\n\"b', 7)",
+"0"
+],
+"$28\\r\\n3 x  3.14|ff FF \"a\\\\\\n\\\\\"b\" 7 %\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.format('%d', '5')",
+"0"
+],
+"$1\\r\\n5\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.format('%.3f', 1/3)",
+"0"
+],
+"$5\\r\\n0.333\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.format('%5s|%-5s|%05d', 'ab', 'cd', 42)",
+"0"
+],
+"$17\\r\\n   ab|cd   |00042\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.format('%.2s|%g|%c', 'abcdef', 0.5, 65)",
+"0"
+],
+"$8\\r\\nab|0.5|A\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {string.byte('ABC',1,-1)}",
+"0"
+],
+"*3\\r\\n:65\\r\\n:66\\r\\n:67\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.char(65,66)",
+"0"
+],
+"$2\\r\\nAB\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {string.find('hello world','o w')}",
+"0"
+],
+"*2\\r\\n:5\\r\\n:7\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {string.find('hello','l+')}",
+"0"
+],
+"*2\\r\\n:3\\r\\n:4\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {string.find('hello','(l)(l)')}",
+"0"
+],
+"*4\\r\\n:3\\r\\n:4\\r\\n$1\\r\\nl\\r\\n$1\\r\\nl\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {string.find('a.b', '.', 1, true)}",
+"0"
+],
+"*2\\r\\n:2\\r\\n:2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {string.find('abc', 'z')}",
+"0"
+],
+"*0\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {string.match('key:123','(%a+):(%d+)')}",
+"0"
+],
+"*2\\r\\n$3\\r\\nkey\\r\\n$3\\r\\n123\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.match('hello 42 world', '%d+')",
+"0"
+],
+"$2\\r\\n42\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return string.match('  x  ', '^%s*(.-)%s*$')",
+"0"
+],
+"$1\\r\\nx\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {string.match('abc', '()b()')}",
+"0"
+],
+"*2\\r\\n:2\\r\\n:3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {string.gsub('hello world','o','0')}",
+"0"
+],
+"*2\\r\\n$11\\r\\nhell0 w0rld\\r\\n:2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return (string.gsub('abc','%w','%0%0'))",
+"0"
+],
+"$6\\r\\naabbcc\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {string.gsub('abc', '', '-')}",
+"0"
+],
+"*2\\r\\n$7\\r\\n-a-b-c-\\r\\n:4\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {string.gsub('a1b2', '%d', {['1']='one'})}",
+"0"
+],
+"*2\\r\\n$6\\r\\naoneb2\\r\\n:2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {string.gsub('ab', '.', function(c) return c:upper() end)}",
+"0"
+],
+"*2\\r\\n$2\\r\\nAB\\r\\n:2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {string.gsub('f(a(b)c)d', '%b()', '')}",
+"0"
+],
+"*2\\r\\n$2\\r\\nfd\\r\\n:1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local r={} for k in string.gmatch('a,b,c','[^,]+') do r[#r+1]=k end return r",
+"0"
+],
+"*3\\r\\n$1\\r\\na\\r\\n$1\\r\\nb\\r\\n$1\\r\\nc\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local r={} for k,v in string.gmatch('a=1 b=2', '(%w+)=(%w+)') do r[#r+1]=k..v end return r",
+"0"
+],
+"*2\\r\\n$2\\r\\na1\\r\\n$2\\r\\nb2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return table.concat({1,2,3}, ',')",
+"0"
+],
+"$5\\r\\n1,2,3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return table.concat({}, ',')",
+"0"
+],
+"$0\\r\\n\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return table.concat({'a','b','c'}, '-', 2, 3)",
+"0"
+],
+"$3\\r\\nb-c\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local t={3,1,2} table.sort(t) return t",
+"0"
+],
+"*3\\r\\n:1\\r\\n:2\\r\\n:3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local t={3,1,2} table.sort(t, function(a,b) return a>b end) return t",
+"0"
+],
+"*3\\r\\n:3\\r\\n:2\\r\\n:1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local t={'b','c','a'} table.sort(t) return t",
+"0"
+],
+"*3\\r\\n$1\\r\\na\\r\\n$1\\r\\nb\\r\\n$1\\r\\nc\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local t={} table.insert(t,'a') table.insert(t,1,'b') return t",
+"0"
+],
+"*2\\r\\n$1\\r\\nb\\r\\n$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local t={1,2,3} return {table.remove(t), table.remove(t,1), t[1]}",
+"0"
+],
+"*3\\r\\n:3\\r\\n:1\\r\\n:2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return table.getn({1,2})",
+"0"
+],
+":2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {math.floor(-1.5), math.ceil(-1.5), math.abs(-3), math.max(1,9,3), math.min(4,2), math.fmod(-7,3)}",
+"0"
+],
+"*6\\r\\n:-2\\r\\n:-1\\r\\n:3\\r\\n:9\\r\\n:2\\r\\n:-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return math.floor(3.7) .. ''",
+"0"
+],
+"$1\\r\\n3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return math.huge > 1e300",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return math.sqrt(16)",
+"0"
+],
+":4\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return next({})",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return type(next)",
+"0"
+],
+"$8\\r\\nfunction\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.sha1hex('')",
+"0"
+],
+"$40\\r\\nda39a3ee5e6b4b0d3255bfef95601890afd80709\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.sha1hex(1)",
+"0"
+],
+"$40\\r\\n356a192b7913b04c54574d18c28d46e6395428ab\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.sha1hex()",
+"0"
+],
+"-ERR wrong number of arguments script: 3c7ce947ae74a835cc575b6ee87fb27503cb7ba4, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"redis.log(redis.LOG_WARNING, 'x') return 1",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"redis.log(99, 'x')",
+"0"
+],
+"-ERR Invalid log level. script: 565e201a96e8ec463b56090cf8419fce86ea26cf, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"redis.log(1)",
+"0"
+],
+"-ERR redis.log() requires two arguments or more. script: 3f3f405a68f1629d40734c03d5bbba6b55824cf9, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.error_reply('My error')",
+"0"
+],
+"-My error\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.error_reply('-CUSTOM thing')",
+"0"
+],
+"-CUSTOM thing\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.error_reply('single')",
+"0"
+],
+"-ERR single\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.error_reply('')",
+"0"
+],
+"-ERR \\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.error_reply('a\\r\\nb c')",
+"0"
+],
+"-a  b c\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.error_reply(1)",
+"0"
+],
+"-ERR wrong number or type of arguments\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.status_reply('good')",
+"0"
+],
+"+good\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.status_reply()",
+"0"
+],
+"-ERR wrong number or type of arguments\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.status_reply('a\\r\\nb')",
+"0"
+],
+"+a  b\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.setresp(3)",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.setresp(4)",
+"0"
+],
+"-ERR RESP version must be 2 or 3. script: 921c0a48021d97dfd5884aeea41875972c7804d9, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.replicate_commands()",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return bit.tohex(65535, -2147483648)",
+"0"
+],
+"$8\\r\\n0000FFFF\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return bit.tohex(1)",
+"0"
+],
+"$8\\r\\n00000001\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return bit.tohex(-1, 4)",
+"0"
+],
+"$4\\r\\nffff\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return bit.band(3,5)",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return bit.bor(1,2,4)",
+"0"
+],
+":7\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return bit.bxor(5,1)",
+"0"
+],
+":4\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return bit.lshift(1,31)",
+"0"
+],
+":-2147483648\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return bit.arshift(-8,1)",
+"0"
+],
+":-4\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return bit.bnot(0)",
+"0"
+],
+":-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return cjson.decode('[1,2,\"a\",true,null,{\"k\":1}]')",
+"0"
+],
+"*6\\r\\n:1\\r\\n:2\\r\\n$1\\r\\na\\r\\n:1\\r\\n$-1\\r\\n*0\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return cjson.encode({1,2,'a',true})",
+"0"
+],
+"$14\\r\\n[1,2,\"a\",true]\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return cjson.encode({})",
+"0"
+],
+"$2\\r\\n{}\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return cjson.encode({a=1})",
+"0"
+],
+"$7\\r\\n{\"a\":1}\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return cjson.encode('a/b\\n')",
+"0"
+],
+"$8\\r\\n\"a\\\\/b\\\\n\"\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return cjson.encode(1.5)",
+"0"
+],
+"$3\\r\\n1.5\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return cjson.encode(cjson.null)",
+"0"
+],
+"$4\\r\\nnull\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return type(cjson.decode('null'))",
+"0"
+],
+"$8\\r\\nuserdata\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return cjson.decode('\"\\\\u0041\"')",
+"0"
+],
+"$1\\r\\nA\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return cjson.decode('{\"user\":\"bob\",\"n\":3}').user",
+"0"
+],
+"$3\\r\\nbob\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return cjson.decode(ARGV[1]).n + 1",
+"0",
+"{\"n\":2}"
+],
+":3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local x = os.clock() return type(x)",
+"0"
+],
+"$6\\r\\nnumber\\r\\n"
+]
+],
+"commands": [
+[
+"a",
+[
+"EVAL",
+"redis.call()",
+"0"
+],
+"-ERR Please specify at least one argument for this redis lib call script: 23251039f40992dadef496cbfe3f3d23a6d314ce, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call(\"nosuch\")",
+"0"
+],
+"-ERR Unknown Redis command called from script script: 2218effcac8108416909801acfb39c080a85adfa, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.pcall(\"nosuch\")",
+"0"
+],
+"-ERR Unknown Redis command called from script\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call(\"get\")",
+"0"
+],
+"-ERR Wrong number of args calling Redis command from script script: ad9cf9305028be601cfd2abed4ce895eb41a4a6f, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.pcall(\"get\")",
+"0"
+],
+"-ERR Wrong number of args calling Redis command from script\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call({})",
+"0"
+],
+"-ERR Lua redis lib command arguments must be strings or integers script: 80747816df1f4411f7c442b928fce6a814214839, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call(\"get\", true)",
+"0"
+],
+"-ERR Lua redis lib command arguments must be strings or integers script: 96db5d43d5efa85911942284b5818d9a840b354f, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.pcall(\"get\", nil)",
+"0"
+],
+"-ERR Lua redis lib command arguments must be strings or integers\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call(\"set\",\"k\",\"v\")",
+"0"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call(\"incr\",\"k\")",
+"0"
+],
+"-ERR value is not an integer or out of range script: 08e20c5157304136876c4207401befe01cd3548d, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.pcall(\"incr\",\"k\")",
+"0"
+],
+"-ERR value is not an integer or out of range\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local r = redis.pcall(\"incr\",\"k\") return r.err",
+"0"
+],
+"$43\\r\\nERR value is not an integer or out of range\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.pcall(\"incr\",\"k\")[\"err\"]",
+"0"
+],
+"$43\\r\\nERR value is not an integer or out of range\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local ok, e = pcall(redis.call, \"incr\", \"k\") return {tostring(ok), e}",
+"0"
+],
+"*2\\r\\n$5\\r\\nfalse\\r\\n$43\\r\\nERR value is not an integer or out of range\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local ok, e = pcall(redis.call, \"incr\", \"k\") return type(e)",
+"0"
+],
+"$6\\r\\nstring\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call(\"lpush\",\"k\",\"x\")",
+"0"
+],
+"-WRONGTYPE Operation against a key holding the wrong kind of value script: ccba5e9a4a528294fe7e0f2a393e3af46b41fca0, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return type(redis.call(\"ping\"))",
+"0"
+],
+"$5\\r\\ntable\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call(\"ping\")",
+"0"
+],
+"+PONG\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call(\"ping\")[\"ok\"]",
+"0"
+],
+"$4\\r\\nPONG\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call(\"set\",\"a\",\"1\")",
+"0"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call(\"get\",\"missing\")",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return type(redis.call(\"get\",\"missing\"))",
+"0"
+],
+"$7\\r\\nboolean\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call(\"mget\",\"a\",\"missing\")",
+"0"
+],
+"*2\\r\\n$1\\r\\n1\\r\\n$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call(\"lrange\",\"nolist\",0,-1)",
+"0"
+],
+"*0\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tostring(redis.call('get','nokey'))",
+"0"
+],
+"$5\\r\\nfalse\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return \"v\" .. redis.call(\"incr\",\"counter\")",
+"0"
+],
+"$2\\r\\nv1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call(\"get\", 1.5)",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call(\"set\",\"n\",1.5) and redis.call(\"get\",\"n\")",
+"0"
+],
+"$3\\r\\n1.5\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"redis.call(\"set\",\"n\",10/2) return redis.call(\"get\",\"n\")",
+"0"
+],
+"$1\\r\\n5\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"redis.call(\"set\",\"n\",1e20) return redis.call(\"get\",\"n\")",
+"0"
+],
+"$5\\r\\n1e+20\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"redis.call(\"set\",\"n\",0.1) return redis.call(\"get\",\"n\")",
+"0"
+],
+"$3\\r\\n0.1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"redis.call(\"set\",\"n\",100000000) return redis.call(\"get\",\"n\")",
+"0"
+],
+"$9\\r\\n100000000\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"redis.call(\"set\",\"n\",0.0000001) return redis.call(\"get\",\"n\")",
+"0"
+],
+"$4\\r\\n1e-7\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"redis.call(\"set\",\"n\",100/3) return redis.call(\"get\",\"n\")",
+"0"
+],
+"$18\\r\\n33.333333333333336\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"redis.call(\"set\",\"n\",2^53) return redis.call(\"get\",\"n\")",
+"0"
+],
+"$16\\r\\n9007199254740992\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"redis.call(\"set\",\"n\",1234567.5) return redis.call(\"get\",\"n\")",
+"0"
+],
+"$9\\r\\n1234567.5\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"redis.call(\"flushall\") return redis.call(\"dbsize\")",
+"0"
+],
+":0\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"redis.call(\"select\",\"1\") redis.call(\"set\",\"in1\",\"v\") return 1",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local v = redis.call('config','get','dir') return v",
+"0"
+],
+"-ERR This Redis command is not allowed from script script: 577916e6af29876ecd79e93e8f462f744fc8333b, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call('eval','return 1','0')",
+"0"
+],
+"-ERR This Redis command is not allowed from script script: 1e5046f3a9119d3dc9cf5824428b6d9fedd305d2, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call('multi')",
+"0"
+],
+"-ERR This Redis command is not allowed from script script: c329a1a294be6bf95b44144f7502610661ae925a, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call('subscribe','x')",
+"0"
+],
+"-ERR This Redis command is not allowed from script script: 2f334966be3d5602175118691c9d198b0a695e53, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call('script','load','x')",
+"0"
+],
+"-ERR This Redis command is not allowed from script script: 0cfe87fb8778d763843526b43c030de98555dec5, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call('publish','x','y')",
+"0"
+],
+":0\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call('info','server'):match('redis_version:([%d%.]+)')",
+"0"
+],
+"$6\\r\\n8.12.2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"for i=1,3 do redis.call('set','k'..i,i) end return #redis.call('keys','k*')",
+"0"
+],
+":3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local n=0 for _,k in ipairs(redis.call('keys','k*')) do redis.call('del',k) n=n+1 end return n",
+"0"
+],
+":3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"redis.call('hset','h','f','v') return redis.call('hgetall','h')",
+"0"
+],
+"*2\\r\\n$1\\r\\nf\\r\\n$1\\r\\nv\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"redis.call('zadd','z',1,'a',2.5,'b') return redis.call('zrange','z',0,-1,'withscores')",
+"0"
+],
+"*4\\r\\n$1\\r\\na\\r\\n$1\\r\\n1\\r\\n$1\\r\\nb\\r\\n$3\\r\\n2.5\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"redis.call('xadd','st','1-1','f','v') return redis.call('xrange','st','-','+')",
+"0"
+],
+"*1\\r\\n*2\\r\\n$3\\r\\n1-1\\r\\n*2\\r\\n$1\\r\\nf\\r\\n$1\\r\\nv\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call('exists','nokey')",
+"0"
+],
+":0\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return redis.call('type','h')",
+"0"
+],
+"+hash\\r\\n"
+],
+[
+"a",
+[
+"GET",
+"in1"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"SELECT",
+"1"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"GET",
+"in1"
+],
+"$1\\r\\nv\\r\\n"
+],
+[
+"a",
+[
+"SELECT",
+"0"
+],
+"+OK\\r\\n"
+]
+],
+"tools": [
+[
+"a",
+[
+"EVAL",
+"if redis.call(\"get\",KEYS[1]) == ARGV[1] then return redis.call(\"del\",KEYS[1]) else return 0 end",
+"1",
+"lock",
+"owner"
+],
+":0\\r\\n"
+],
+[
+"a",
+[
+"SET",
+"lock",
+"owner"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"if redis.call(\"get\",KEYS[1]) == ARGV[1] then return redis.call(\"del\",KEYS[1]) else return 0 end",
+"1",
+"lock",
+"other"
+],
+":0\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"if redis.call(\"get\",KEYS[1]) == ARGV[1] then return redis.call(\"del\",KEYS[1]) else return 0 end",
+"1",
+"lock",
+"owner"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local c = redis.call(\"incr\", KEYS[1])\nif c == 1 then\n  redis.call(\"expire\", KEYS[1], ARGV[1])\nend\nreturn {c, redis.call(\"ttl\", KEYS[1])}",
+"1",
+"rl",
+"60"
+],
+"*2\\r\\n:1\\r\\n:60\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local c = redis.call(\"incr\", KEYS[1])\nif c == 1 then\n  redis.call(\"expire\", KEYS[1], ARGV[1])\nend\nreturn {c, redis.call(\"ttl\", KEYS[1])}",
+"1",
+"rl",
+"60"
+],
+"*2\\r\\n:2\\r\\n:60\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local key = KEYS[1]\nlocal now = tonumber(ARGV[1])\nlocal window = tonumber(ARGV[2])\nredis.call('zremrangebyscore', key, '-inf', now - window)\nlocal count = redis.call('zcard', key)\nif count < tonumber(ARGV[3]) then\n  redis.call('zadd', key, now, now)\n  redis.call('pexpire', key, window)\n  return {1, count + 1}\nend\nreturn {0, count}",
+"1",
+"sw",
+"1000",
+"100000",
+"3"
+],
+"*2\\r\\n:1\\r\\n:1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local key = KEYS[1]\nlocal now = tonumber(ARGV[1])\nlocal window = tonumber(ARGV[2])\nredis.call('zremrangebyscore', key, '-inf', now - window)\nlocal count = redis.call('zcard', key)\nif count < tonumber(ARGV[3]) then\n  redis.call('zadd', key, now, now)\n  redis.call('pexpire', key, window)\n  return {1, count + 1}\nend\nreturn {0, count}",
+"1",
+"sw",
+"1001",
+"100000",
+"3"
+],
+"*2\\r\\n:1\\r\\n:2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local key = KEYS[1]\nlocal now = tonumber(ARGV[1])\nlocal window = tonumber(ARGV[2])\nredis.call('zremrangebyscore', key, '-inf', now - window)\nlocal count = redis.call('zcard', key)\nif count < tonumber(ARGV[3]) then\n  redis.call('zadd', key, now, now)\n  redis.call('pexpire', key, window)\n  return {1, count + 1}\nend\nreturn {0, count}",
+"1",
+"sw",
+"1002",
+"100000",
+"3"
+],
+"*2\\r\\n:1\\r\\n:3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"local key = KEYS[1]\nlocal now = tonumber(ARGV[1])\nlocal window = tonumber(ARGV[2])\nredis.call('zremrangebyscore', key, '-inf', now - window)\nlocal count = redis.call('zcard', key)\nif count < tonumber(ARGV[3]) then\n  redis.call('zadd', key, now, now)\n  redis.call('pexpire', key, window)\n  return {1, count + 1}\nend\nreturn {0, count}",
+"1",
+"sw",
+"1003",
+"100000",
+"3"
+],
+"*2\\r\\n:0\\r\\n:3\\r\\n"
+],
+[
+"a",
+[
+"SET",
+"lock",
+"owner"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end",
+"1",
+"lock",
+"owner",
+"5000"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"for i=1,#KEYS do redis.call('set', KEYS[i], ARGV[i]) end return #KEYS",
+"2",
+"a",
+"b",
+"1",
+"2"
+],
+":2\\r\\n"
+],
+[
+"a",
+[
+"MGET",
+"a",
+"b"
+],
+"*2\\r\\n$1\\r\\n1\\r\\n$1\\r\\n2\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return {KEYS, ARGV}",
+"2",
+"k1",
+"k2",
+"v1"
+],
+"*2\\r\\n*2\\r\\n$2\\r\\nk1\\r\\n$2\\r\\nk2\\r\\n*1\\r\\n$2\\r\\nv1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return tonumber(ARGV[1]) + tonumber(ARGV[2])",
+"0",
+"1",
+"2"
+],
+":3\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"KEYS[1] = \"z\" return KEYS",
+"0"
+],
+"*1\\r\\n$1\\r\\nz\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"ARGV[#ARGV+1] = \"z\" return ARGV",
+"0",
+"1",
+"2"
+],
+"*3\\r\\n$1\\r\\n1\\r\\n$1\\r\\n2\\r\\n$1\\r\\nz\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"return ARGV[1] == \"1\"",
+"0",
+"1"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"if redis.call(\"get\",KEYS[1]) == ARGV[1] then return redis.call(\"del\",KEYS[1]) else return 0 end"
+],
+"$40\\r\\nb70c2384248f88e6b75b9f89241a180f856ad852\\r\\n"
+],
+[
+"a",
+[
+"SET",
+"lock",
+"owner"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"EVALSHA",
+"b70c2384248f88e6b75b9f89241a180f856ad852",
+"1",
+"lock",
+"owner"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"#!lua flags=no-writes\nreturn redis.call('get','a')",
+"0"
+],
+"$1\\r\\n1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"#!lua flags=no-writes\nreturn redis.call('set','a','1')",
+"0"
+],
+"-ERR Write commands are not allowed from read-only scripts. script: 71c6978aa8dbb43cfeb7536150d4b9326e6031a2, on @user_script:2.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"#!lua flags=no-writes\nreturn redis.pcall('set','a','1')",
+"0"
+],
+"-ERR Write commands are not allowed from read-only scripts.\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"#!lua\nreturn redis.call('set','a','1')",
+"0"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"#!lua\nreturn 1"
+],
+"$40\\r\\ncb70127618f0b0be70c53cf6bfcfa54a29d9b0c0\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"#!lua\nreturn 1",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"#!js\nreturn 1"
+],
+"-ERR Unexpected engine in script shebang: #!js\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"#!js\nreturn 1",
+"0"
+],
+"-ERR Unexpected engine in script shebang: #!js\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"#!lua flags=no-writes\nreturn 1"
+],
+"$40\\r\\n77f21361171213377cb083e2ffc2ae24ffdff8fb\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"#!lua flags=no-writes\nreturn 1",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"#!lua flags=bogus\nreturn 1"
+],
+"-ERR Unexpected flag in script shebang: bogus\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"#!lua flags=bogus\nreturn 1",
+"0"
+],
+"-ERR Unexpected flag in script shebang: bogus\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"#!lua foo=1\nreturn 1"
+],
+"-ERR Unknown lua shebang option: foo=1\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"#!lua foo=1\nreturn 1",
+"0"
+],
+"-ERR Unknown lua shebang option: foo=1\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"#!lua name=x\nreturn 1"
+],
+"-ERR Unknown lua shebang option: name=x\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"#!lua name=x\nreturn 1",
+"0"
+],
+"-ERR Unknown lua shebang option: name=x\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"#!lua"
+],
+"-ERR Invalid script shebang\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"#!lua",
+"0"
+],
+"-ERR Invalid script shebang\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"#!lua\n"
+],
+"$40\\r\\n64616d1afc6bd9a88e024da2594914a4f6cfbb40\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"#!lua\n",
+"0"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"#!\nreturn 1"
+],
+"-ERR Unexpected engine in script shebang: #!\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"#!\nreturn 1",
+"0"
+],
+"-ERR Unexpected engine in script shebang: #!\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"#! lua\nreturn 1"
+],
+"-ERR Unexpected engine in script shebang: #!\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"#! lua\nreturn 1",
+"0"
+],
+"-ERR Unexpected engine in script shebang: #!\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"# x\nreturn 1"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '#'\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"# x\nreturn 1",
+"0"
+],
+"-ERR Error compiling script (new function): user_script:1: unexpected symbol near '#'\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"#!LUA\nreturn 1"
+],
+"-ERR Unexpected engine in script shebang: #!LUA\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"#!LUA\nreturn 1",
+"0"
+],
+"-ERR Unexpected engine in script shebang: #!LUA\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"#!lua flags=\nreturn 1"
+],
+"$40\\r\\n60d9b08fd5c7b4a5db89a2459ae4fc54ee9c35d6\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"#!lua flags=\nreturn 1",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"#!lua flags=no-writes,allow-oom\nreturn 1"
+],
+"$40\\r\\n8ff198484298269706ef93ad907891dc856a7e2a\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"#!lua flags=no-writes,allow-oom\nreturn 1",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"SCRIPT",
+"LOAD",
+"#!lua flags=no-writes flags=allow-oom\nreturn 1"
+],
+"$40\\r\\nc88555f4a0e1777377909f5176aad2a124f4ebb8\\r\\n"
+],
+[
+"a",
+[
+"EVAL",
+"#!lua flags=no-writes flags=allow-oom\nreturn 1",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL_RO",
+"#!lua\nreturn 1",
+"0"
+],
+"-ERR Can not execute a script with write flag using *_ro command.\\r\\n"
+],
+[
+"a",
+[
+"EVAL_RO",
+"#!lua flags=no-writes\nreturn 1",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"EVAL_RO",
+"return redis.call('set','a','1')",
+"0"
+],
+"-ERR Write commands are not allowed from read-only scripts. script: 67ed14c1cb086d8c2fcf91ebe13410ba087fd0f8, on @user_script:1.\\r\\n"
+],
+[
+"a",
+[
+"EVAL_RO",
+"return redis.call('get','a')",
+"0"
+],
+"$1\\r\\n1\\r\\n"
+]
+],
+"resp3": [
+[
+"a3",
+[
+"HELLO",
+"3"
+],
+null
+],
+[
+"a3",
+[
+"EVAL",
+"return true",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a3",
+[
+"EVAL",
+"return false",
+"0"
+],
+"_\\r\\n"
+],
+[
+"a3",
+[
+"EVAL",
+"return nil",
+"0"
+],
+"_\\r\\n"
+],
+[
+"a3",
+[
+"EVAL",
+"return 1.5",
+"0"
+],
+":1\\r\\n"
+],
+[
+"a3",
+[
+"EVAL",
+"return {double=1.5}",
+"0"
+],
+",1.5\\r\\n"
+],
+[
+"a3",
+[
+"EVAL",
+"return {map={a=1}}",
+"0"
+],
+"%1\\r\\n$1\\r\\na\\r\\n:1\\r\\n"
+],
+[
+"a3",
+[
+"EVAL",
+"return {set={a=true}}",
+"0"
+],
+"~1\\r\\n$1\\r\\na\\r\\n"
+],
+[
+"a3",
+[
+"EVAL",
+"return {ok=\"y\"}",
+"0"
+],
+"+y\\r\\n"
+],
+[
+"a3",
+[
+"EVAL",
+"return {err=\"x y\"}",
+"0"
+],
+"-x y\\r\\n"
+],
+[
+"a3",
+[
+"EVAL",
+"return \"s\"",
+"0"
+],
+"$1\\r\\ns\\r\\n"
+],
+[
+"a3",
+[
+"EVAL",
+"return redis.call(\"get\",\"nokey\")",
+"0"
+],
+"_\\r\\n"
+],
+[
+"a3",
+[
+"EVAL",
+"return type(redis.call(\"hgetall\",\"nokey\"))",
+"0"
+],
+"$5\\r\\ntable\\r\\n"
+],
+[
+"a3",
+[
+"EVAL",
+"return redis.call(\"zscore\",\"nozset\",\"a\")",
+"0"
+],
+"_\\r\\n"
+],
+[
+"a3",
+[
+"EVAL",
+"return {1,{true,false}}",
+"0"
+],
+"*2\\r\\n:1\\r\\n*2\\r\\n:1\\r\\n_\\r\\n"
+],
+[
+"a3",
+[
+"EVAL",
+"return redis.call('mget','nokey')",
+"0"
+],
+"*1\\r\\n_\\r\\n"
+]
+],
+"functions": [
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nreturn 1 +"
+],
+"-ERR Error compiling function: user_function:2: unexpected symbol near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\n\n\nfoo("
+],
+"-ERR Error compiling function: user_function:4: unexpected symbol near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function(\"f\", function() return 1 end)\nx ="
+],
+"-ERR Error compiling function: user_function:3: unexpected symbol near '<eof>'\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nerror(\"x\")"
+],
+"-ERR Error registering functions: ERR user_function:2: Script attempted to access nonexistent global variable 'error'\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.call(\"get\",\"x\")"
+],
+"-ERR Error registering functions: ERR user_function:2: Script attempted to access nonexistent global variable 'call'\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nlocal x = 1"
+],
+"-ERR No functions registered\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nx = 1"
+],
+"-ERR Error registering functions: ERR user_function:2: Attempt to modify a readonly table\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function(\"f\", 1)"
+],
+"-ERR Error registering functions: ERR second argument to redis.register_function must be a function\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function(\"f\")"
+],
+"-ERR Error registering functions: ERR calling redis.register_function with a single argument is only applicable to Lua table (representing named arguments).\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function()"
+],
+"-ERR Error registering functions: ERR wrong number of arguments to redis.register_function\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function{function_name=\"f\"}"
+],
+"-ERR Error registering functions: ERR redis.register_function must get a callback argument\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function{callback=function() end}"
+],
+"-ERR Error registering functions: ERR redis.register_function must get a function name argument\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function{function_name=\"f\", callback=function() end, bogus=1}"
+],
+"-ERR Error registering functions: ERR unknown argument given to redis.register_function\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function(\"bad name\", function() end)"
+],
+"-ERR Error registering functions: ERR Library names can only contain letters, numbers, or underscores(_) and must be at least one character long\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nreturn redis.register_function"
+],
+"-ERR No functions registered\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nlocal y = KEYS"
+],
+"-ERR Error registering functions: ERR user_function:2: Script attempted to access nonexistent global variable 'KEYS'\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nwhile true do end"
+],
+"-ERR Error registering functions: ERR FUNCTION LOAD timeout\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nlocal x = string.len(\"a\") redis.register_function(\"f\", function() return x end)"
+],
+"-ERR Error registering functions: ERR user_function:2: Script attempted to access nonexistent global variable 'string'\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nlocal y = redis.sha1hex"
+],
+"-ERR Error registering functions: ERR user_function:2: Script attempted to access nonexistent global variable 'sha1hex'\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nlocal y = redis.status_reply"
+],
+"-ERR Error registering functions: ERR user_function:2: Script attempted to access nonexistent global variable 'status_reply'\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nlocal y = redis"
+],
+"-ERR No functions registered\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nlocal y = _G"
+],
+"-ERR Error registering functions: ERR user_function:2: Script attempted to access nonexistent global variable '_G'\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nlocal y = cjson"
+],
+"-ERR Error registering functions: ERR user_function:2: Script attempted to access nonexistent global variable 'cjson'\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function{function_name=\"f\", flags={\"bogus\"}, callback=function() end}"
+],
+"-ERR Error registering functions: ERR unknown flag given\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function{function_name=\"f\", flags=\"no-writes\", callback=function() end}"
+],
+"-ERR Error registering functions: ERR flags argument to redis.register_function must be a table representing function flags\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function{\"f\", function() end}"
+],
+"-ERR Error registering functions: ERR unknown argument given to redis.register_function\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nlocal n = #\"ab\" + 1 redis.register_function(\"f\", function() return n end)"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FCALL",
+"f",
+"1",
+"k1",
+"a1",
+"a2"
+],
+":3\\r\\n"
+],
+[
+"a",
+[
+"FCALL_RO",
+"f",
+"0"
+],
+"-ERR Can not execute a script with write flag using *_ro command.\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.log(redis.LOG_WARNING,\"x\") redis.register_function(\"f\", function() return 1 end)"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FCALL",
+"f",
+"1",
+"k1",
+"a1",
+"a2"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"FCALL_RO",
+"f",
+"0"
+],
+"-ERR Can not execute a script with write flag using *_ro command.\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nlocal v = redis.REDIS_VERSION redis.register_function(\"f\", function() return v end)"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FCALL",
+"f",
+"1",
+"k1",
+"a1",
+"a2"
+],
+"$6\\r\\n8.12.2\\r\\n"
+],
+[
+"a",
+[
+"FCALL_RO",
+"f",
+"0"
+],
+"-ERR Can not execute a script with write flag using *_ro command.\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nif 1 then redis.register_function(\"f\", function() return 1 end) end"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FCALL",
+"f",
+"1",
+"k1",
+"a1",
+"a2"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"FCALL_RO",
+"f",
+"0"
+],
+"-ERR Can not execute a script with write flag using *_ro command.\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nlocal function g() return 2 end redis.register_function(\"f\", g)"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FCALL",
+"f",
+"1",
+"k1",
+"a1",
+"a2"
+],
+":2\\r\\n"
+],
+[
+"a",
+[
+"FCALL_RO",
+"f",
+"0"
+],
+"-ERR Can not execute a script with write flag using *_ro command.\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function(\"f\", function() x = 1 end)"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FCALL",
+"f",
+"1",
+"k1",
+"a1",
+"a2"
+],
+"-ERR user_function:2: Attempt to modify a readonly table script: f, on @user_function:2.\\r\\n"
+],
+[
+"a",
+[
+"FCALL_RO",
+"f",
+"0"
+],
+"-ERR Can not execute a script with write flag using *_ro command.\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function(\"f\", function(keys, args) return {keys, args, #keys, #args} end)"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FCALL",
+"f",
+"1",
+"k1",
+"a1",
+"a2"
+],
+"*4\\r\\n*1\\r\\n$2\\r\\nk1\\r\\n*2\\r\\n$2\\r\\na1\\r\\n$2\\r\\na2\\r\\n:1\\r\\n:2\\r\\n"
+],
+[
+"a",
+[
+"FCALL_RO",
+"f",
+"0"
+],
+"-ERR Can not execute a script with write flag using *_ro command.\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function(\"f\", function() return redis.call(\"incr\",\"fc\") end)"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FCALL",
+"f",
+"1",
+"k1",
+"a1",
+"a2"
+],
+":1\\r\\n"
+],
+[
+"a",
+[
+"FCALL_RO",
+"f",
+"0"
+],
+"-ERR Can not execute a script with write flag using *_ro command.\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function(\"f\", function() local a = nil return a.b end)"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FCALL",
+"f",
+"1",
+"k1",
+"a1",
+"a2"
+],
+"-ERR user_function:2: attempt to index local 'a' (a nil value) script: f, on @user_function:2.\\r\\n"
+],
+[
+"a",
+[
+"FCALL_RO",
+"f",
+"0"
+],
+"-ERR Can not execute a script with write flag using *_ro command.\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function(\"f\", function() error(\"boom\") end)"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FCALL",
+"f",
+"1",
+"k1",
+"a1",
+"a2"
+],
+"-ERR user_function:2: boom script: f, on @user_function:2.\\r\\n"
+],
+[
+"a",
+[
+"FCALL_RO",
+"f",
+"0"
+],
+"-ERR Can not execute a script with write flag using *_ro command.\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function(\"f\", function() return redis.call(\"nosuch\") end)"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FCALL",
+"f",
+"1",
+"k1",
+"a1",
+"a2"
+],
+"-ERR Unknown Redis command called from script script: f, on @user_function:2.\\r\\n"
+],
+[
+"a",
+[
+"FCALL_RO",
+"f",
+"0"
+],
+"-ERR Can not execute a script with write flag using *_ro command.\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function(\"f\", function() return nothing end)"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FCALL",
+"f",
+"1",
+"k1",
+"a1",
+"a2"
+],
+"-ERR user_function:2: Script attempted to access nonexistent global variable 'nothing' script: f, on @user_function:2.\\r\\n"
+],
+[
+"a",
+[
+"FCALL_RO",
+"f",
+"0"
+],
+"-ERR Can not execute a script with write flag using *_ro command.\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function(\"f\", function() return KEYS end)"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FCALL",
+"f",
+"1",
+"k1",
+"a1",
+"a2"
+],
+"-ERR user_function:2: Script attempted to access nonexistent global variable 'KEYS' script: f, on @user_function:2.\\r\\n"
+],
+[
+"a",
+[
+"FCALL_RO",
+"f",
+"0"
+],
+"-ERR Can not execute a script with write flag using *_ro command.\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function(\"f\", function() return type(redis.register_function) end)"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FCALL",
+"f",
+"1",
+"k1",
+"a1",
+"a2"
+],
+"$3\\r\\nnil\\r\\n"
+],
+[
+"a",
+[
+"FCALL_RO",
+"f",
+"0"
+],
+"-ERR Can not execute a script with write flag using *_ro command.\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function(\"f\", function() return type(pairs)..type(cjson)..type(string) end)"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FCALL",
+"f",
+"1",
+"k1",
+"a1",
+"a2"
+],
+"$18\\r\\nfunctiontabletable\\r\\n"
+],
+[
+"a",
+[
+"FCALL_RO",
+"f",
+"0"
+],
+"-ERR Can not execute a script with write flag using *_ro command.\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function{function_name=\"f\", flags={\"no-writes\"}, callback=function() return redis.call(\"set\",\"a\",\"1\") end}"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FCALL",
+"f",
+"1",
+"k1",
+"a1",
+"a2"
+],
+"-ERR Write commands are not allowed from read-only scripts. script: f, on @user_function:2.\\r\\n"
+],
+[
+"a",
+[
+"FCALL_RO",
+"f",
+"0"
+],
+"-ERR Write commands are not allowed from read-only scripts. script: f, on @user_function:2.\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function{function_name=\"f\", description=1, callback=function() end}"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FCALL",
+"f",
+"1",
+"k1",
+"a1",
+"a2"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"FCALL_RO",
+"f",
+"0"
+],
+"-ERR Can not execute a script with write flag using *_ro command.\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function(\"f\", function(keys) return redis.call(\"get\", keys[1]) end)"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FCALL",
+"f",
+"1",
+"k1",
+"a1",
+"a2"
+],
+"$-1\\r\\n"
+],
+[
+"a",
+[
+"FCALL_RO",
+"f",
+"0"
+],
+"-ERR Can not execute a script with write flag using *_ro command.\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nredis.register_function(\"f\", function(k, a) redis.call(\"set\", k[1], a[1]) return redis.call(\"get\", k[1]) end)"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"#!lua name=a\nreturn +"
+],
+"-ERR Library 'a' already exists\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"REPLACE",
+"#!lua name=a\nredis.register_function(\"f\", function(k, a) redis.call(\"set\", k[1], a[1]) return redis.call(\"get\", k[1]) end)"
+],
+"$1\\r\\na\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LOAD",
+"REPLACE",
+"#!lua name=a\nreturn +"
+],
+"-ERR Error compiling function: user_function:2: unexpected symbol near '+'\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"LIST",
+"WITHCODE"
+],
+"*1\\r\\n*8\\r\\n$12\\r\\nlibrary_name\\r\\n$1\\r\\na\\r\\n$6\\r\\nengine\\r\\n$3\\r\\nLUA\\r\\n$9\\r\\nfunctions\\r\\n*1\\r\\n*6\\r\\n$4\\r\\nname\\r\\n$1\\r\\nf\\r\\n$11\\r\\ndescription\\r\\n$-1\\r\\n$5\\r\\nflags\\r\\n*0\\r\\n$12\\r\\nlibrary_code\\r\\n$122\\r\\n#!lua name=a\\nredis.register_function(\"f\", function(k, a) redis.call(\"set\", k[1], a[1]) return redis.call(\"get\", k[1]) end)\\r\\n"
+],
+[
+"a",
+[
+"FCALL",
+"f",
+"1",
+"k1",
+"a1",
+"a2"
+],
+"$2\\r\\na1\\r\\n"
+],
+[
+"a",
+[
+"FCALL_RO",
+"f",
+"0"
+],
+"-ERR Can not execute a script with write flag using *_ro command.\\r\\n"
+],
+[
+"a",
+[
+"FUNCTION",
+"FLUSH"
+],
+"+OK\\r\\n"
+]
+]
+}

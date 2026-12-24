@@ -8,7 +8,7 @@
 use bytes::Bytes;
 
 use super::{Done, Session, arg, bulk, count, int, null, parse_int, upper};
-use crate::data_types::ObjectSpec;
+use crate::data_types::{HashtableMemory, ObjectSpec};
 use crate::keyspace::{Slot, Stored};
 use crate::rdb::{CompactLimits, listpack, strict_i64};
 use crate::values::format_score;
@@ -29,11 +29,14 @@ enum Held {
     Raw,
     /// Listpack of the given bytes.
     Listpack(usize),
+    /// Listpack of the given bytes with a time beside each field.
+    ListpackEx(usize),
     /// Integer set: element width and count.
     Intset(u64, usize),
     Hashtable,
     /// One quicklist node of the given bytes, or several (`None`).
     Quicklist(Option<usize>),
+
     Sorted,
     Stream,
 }
@@ -46,6 +49,7 @@ impl Held {
             Held::Embstr => &n.embstr,
             Held::Raw => &n.raw,
             Held::Listpack(_) => &n.listpack,
+            Held::ListpackEx(_) => n.listpackex.as_deref().unwrap_or(&n.listpack),
             Held::Intset(..) => &n.intset,
             Held::Hashtable => &n.hashtable,
             Held::Quicklist(_) => &n.quicklist,
@@ -53,6 +57,14 @@ impl Held {
             Held::Stream => &n.stream,
         }
     }
+}
+
+/// A string as it was before a change in place.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StringBefore {
+    /// The longest it could become without a new allocation.
+    room: u64,
+    grown: Option<u64>,
 }
 
 /// The compact limits in force.
@@ -78,15 +90,23 @@ fn hold(spec: &ObjectSpec, l: &Limits, key: &[u8], data: &Stored, raw: bool) -> 
             }
         }
         Stored::Hash(kv) => {
-            let fits = kv.len() <= c.hash_max_entries
-                && kv
+            if !kv.fits(c.hash_max_entries, c.hash_max_value) {
+                Held::Hashtable
+            } else if kv.has_times() && spec.encodings.listpackex.is_some() {
+                // The time is 0 for a field without one.
+                let times: Vec<String> = kv
                     .iter()
-                    .all(|(f, v)| f.len() <= c.hash_max_value && v.len() <= c.hash_max_value);
-            if fits {
+                    .map(|(f, _)| kv.expiry(f).unwrap_or(0).to_string())
+                    .collect();
+                let lp = listpack(
+                    kv.iter()
+                        .zip(&times)
+                        .flat_map(|((f, v), t)| [&f[..], &v[..], t.as_bytes()]),
+                );
+                Held::ListpackEx(lp.len())
+            } else {
                 let lp = listpack(kv.iter().flat_map(|(f, v)| [&f[..], &v[..]]));
                 Held::Listpack(lp.len())
-            } else {
-                Held::Hashtable
             }
         }
         Stored::Set(m) => {
@@ -179,8 +199,180 @@ fn hll_allocation(spec: &ObjectSpec, len: usize) -> u64 {
     allocation
 }
 
-/// `MEMORY USAGE`; `None`: an encoding the model does not cover.
-fn usage(spec: &ObjectSpec, key: &[u8], slot: &Slot, held: &Held) -> Option<u64> {
+/// Bytes of a string of `len` with the header its length takes, short ones included.
+fn sds_size(len: u64) -> u64 {
+    let header: u64 = match len {
+        0..=31 => 1,
+        32..=255 => 3,
+        256..=65_535 => 5,
+        _ => 9,
+    };
+    header.saturating_add(len).saturating_add(1)
+}
+
+/// The same with a header that holds a free length, which a value and a grown string have.
+fn sds_wide_size(len: u64) -> u64 {
+    sds_size(len.max(32)).saturating_sub(32u64.saturating_sub(len))
+}
+
+fn size(x: usize) -> u64 {
+    u64::try_from(x).unwrap_or(u64::MAX)
+}
+
+/// A string allocated apart: a short one at its size, a longer one in its size class.
+fn apart(spec: &ObjectSpec, len: u64) -> u64 {
+    if len < 32 {
+        sds_size(len)
+    } else {
+        spec.class(sds_size(len))
+    }
+}
+
+/// A hash or set in a hash table of `count` entries holding `entries` bytes.
+fn table(h: &HashtableMemory, count: usize, entries: u64) -> u64 {
+    let buckets = size(count.checked_next_power_of_two().unwrap_or(count)).max(h.min_buckets);
+    h.overhead
+        .saturating_add(h.bucket.saturating_mul(buckets))
+        .saturating_add(entries)
+}
+
+/// The entries of a hash table: a value shares its field's allocation while both are short.
+fn hashtable_usage(spec: &ObjectSpec, data: &Stored) -> Option<u64> {
+    let h = spec.memory.hashtable.as_ref()?;
+    match data {
+        Stored::Hash(kv) if !kv.has_times() => {
+            let entries = kv.iter().fold(0u64, |total, (f, v)| {
+                let (f, v) = (size(f.len()), size(v.len()));
+                let together = sds_size(f).saturating_add(sds_wide_size(v));
+                let strings = if together <= h.embed_max {
+                    together
+                } else {
+                    let value = if v < 32 {
+                        sds_size(v)
+                    } else {
+                        spec.class(sds_size(v))
+                    };
+                    sds_wide_size(f)
+                        .saturating_add(h.pointer)
+                        .saturating_add(value)
+                };
+                total.saturating_add(h.entry).saturating_add(strings)
+            });
+            Some(table(h, kv.len(), entries))
+        }
+        Stored::Set(m) => {
+            let entries = m.iter().fold(0u64, |total, x| {
+                total
+                    .saturating_add(h.entry)
+                    .saturating_add(apart(spec, size(x.len())))
+            });
+            Some(table(h, m.len(), entries))
+        }
+        _ => None,
+    }
+}
+
+/// The nodes a list is held in, filled from the head.
+fn quicklist_usage(spec: &ObjectSpec, data: &Stored, fill: i64) -> Option<u64> {
+    let q = spec.memory.quicklist_nodes.as_ref()?;
+    let Stored::List(items) = data else {
+        return None;
+    };
+    // A negative fill is a size limit, a positive one a count limit.
+    let (limit, count_limit) = match usize::try_from(fill) {
+        Ok(n) if n > 0 => (8192usize, n),
+        _ => (
+            4096usize << (fill.saturating_neg().clamp(1, 5) - 1),
+            usize::MAX,
+        ),
+    };
+    // Bytes of an empty listpack.
+    const EMPTY: usize = 7;
+    let mut total = q.list;
+    let mut node: Option<(usize, usize)> = None;
+    let mut first = true;
+    let close = |total: &mut u64, node: &mut Option<(usize, usize)>| {
+        if let Some((bytes, _)) = node.take() {
+            *total = total.saturating_add(q.node).saturating_add(size(bytes));
+        }
+    };
+    for item in items {
+        if item.len() > limit {
+            // An element larger than a node is held by itself, as it is.
+            close(&mut total, &mut node);
+            total = total
+                .saturating_add(q.node)
+                .saturating_add(size(item.len()));
+            continue;
+        }
+        let one = listpack(std::iter::once(&item[..]))
+            .len()
+            .saturating_sub(EMPTY);
+        // The first node is the listpack the list was converted from, which took elements
+        // while its bytes and theirs fitted; later nodes also leave the server's margin.
+        let margin = if first { 0 } else { 8 };
+        match &mut node {
+            Some((bytes, count))
+                if bytes.saturating_add(item.len()).saturating_add(margin) <= limit
+                    && *count < count_limit =>
+            {
+                *bytes = bytes.saturating_add(one);
+                *count = count.saturating_add(1);
+            }
+            _ => {
+                first = node.is_none() && total == q.list;
+                close(&mut total, &mut node);
+                node = Some((EMPTY.saturating_add(one), 1));
+            }
+        }
+    }
+    close(&mut total, &mut node);
+    Some(total)
+}
+
+fn stream_usage(spec: &ObjectSpec, data: &Stored) -> Option<u64> {
+    let m = spec.memory.stream.as_ref()?;
+    let Stored::Stream(s) = data else {
+        return None;
+    };
+    let nodes = crate::dump::node_sizes(s);
+    let mut total = nodes.iter().fold(m.base, |t, &n| t.saturating_add(size(n)));
+    if nodes.len() > 1 {
+        total = total
+            .saturating_add(m.second_node)
+            .saturating_add(m.node.saturating_mul(size(nodes.len() - 2)));
+    }
+    // `len` and `extra` bytes of a tree node, padded to the next 8.
+    let padded = |len: usize, extra: u64| size(len).saturating_add(extra) / 8 * 8;
+    for (i, g) in s.groups.iter().enumerate() {
+        total = total
+            .saturating_add(if i == 0 { m.first_group } else { m.group })
+            .saturating_add(padded(g.name.len(), 1));
+        for (j, name) in g.consumers.keys().enumerate() {
+            total = total
+                .saturating_add(if j == 0 { m.first_consumer } else { m.consumer })
+                .saturating_add(size(name.len()))
+                .saturating_add(padded(name.len(), 4));
+        }
+        if !g.pending.is_empty() {
+            total = total
+                .saturating_add(m.first_pending)
+                .saturating_add(m.pending.saturating_mul(size(g.pending.len() - 1)));
+        }
+    }
+    Some(total)
+}
+
+/// `MEMORY USAGE`; `None`: an encoding the model does not cover. `grown`: the allocation of a
+/// string that was given room; `fill`: `list-max-listpack-size`.
+fn usage(
+    spec: &ObjectSpec,
+    key: &[u8],
+    slot: &Slot,
+    held: &Held,
+    grown: Option<u64>,
+    fill: i64,
+) -> Option<u64> {
     let m = &spec.memory;
     let n = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
     let long = m
@@ -205,6 +397,7 @@ fn usage(spec: &ObjectSpec, key: &[u8], slot: &Slot, held: &Held) -> Option<u64>
     };
     Some(match held {
         Held::Int => head,
+        Held::Raw if grown.is_some() => head.saturating_add(grown?),
         Held::Embstr => spec.class(
             m.embstr
                 .saturating_add(n(key.len()))
@@ -225,11 +418,17 @@ fn usage(spec: &ObjectSpec, key: &[u8], slot: &Slot, held: &Held) -> Option<u64>
             )
         }),
         Held::Listpack(lp) => head.saturating_add(n(*lp)),
+        Held::ListpackEx(lp) => head.saturating_add(n(*lp)).saturating_add(m.listpackex?),
         Held::Intset(width, count) => head
             .saturating_add(8)
             .saturating_add(width.saturating_mul(n(*count))),
-        Held::Quicklist(Some(lp)) => head.saturating_add(n(*lp)).saturating_add(m.quicklist),
-        Held::Quicklist(None) | Held::Hashtable | Held::Sorted | Held::Stream => return None,
+        Held::Quicklist(one) => match quicklist_usage(spec, &slot.data, fill) {
+            Some(nodes) => head.saturating_add(nodes),
+            None => head.saturating_add(n((*one)?)).saturating_add(m.quicklist),
+        },
+        Held::Hashtable => head.saturating_add(hashtable_usage(spec, &slot.data)?),
+        Held::Stream => head.saturating_add(stream_usage(spec, &slot.data)?),
+        Held::Sorted => return None,
     })
 }
 
@@ -265,31 +464,33 @@ impl Session {
             _ => None,
         };
         let found = self.view(|v| {
-            v.slot(db, &key)
-                .map(|s| (s, v.is_raw(db, &key), v.idle_ms(db, &key)))
+            v.slot(db, &key).map(|s| {
+                let counted = (v.idle_ms(db, &key), v.frequency(db, &key));
+                (s, v.is_raw(db, &key), v.grown(db, &key), counted)
+            })
         });
-        let Some((slot, raw, idle)) = found else {
+        let Some((slot, raw, grown, (idle, frequency))) = found else {
             return Some(Done::reply(null()));
         };
+        let lfu = self
+            .config_value("maxmemory-policy")
+            .is_some_and(|v| v.contains("lfu"));
         Some(match sub.as_str() {
             "REFCOUNT" => Done::reply(int(1)),
-            "IDLETIME" => Done::reply(int(i64::try_from(idle / 1000).unwrap_or(i64::MAX))),
-            "FREQ" => {
-                let lfu = self
-                    .config_value("maxmemory-policy")
-                    .is_some_and(|v| v.contains("lfu"));
-                if lfu {
-                    return None;
-                }
-                Done::reply(self.err(&spec.freq_unavailable, canon, args))
-            }
+            "IDLETIME" => match &spec.idle_unavailable {
+                Some(e) if lfu => Done::reply(self.err(e, canon, args)),
+                _ => Done::reply(int(i64::try_from(idle / 1000).unwrap_or(i64::MAX))),
+            },
+            "FREQ" if lfu => Done::reply(int(i64::from(frequency))),
+            "FREQ" => Done::reply(self.err(&spec.freq_unavailable, canon, args)),
             "ENCODING" => {
                 let held = hold(&spec, limits.as_ref()?, &key, &slot.data, raw);
                 Done::reply(bulk(Bytes::from(held.name(&spec).to_owned())))
             }
             _ => {
                 let held = hold(&spec, limits.as_ref()?, &key, &slot.data, raw);
-                let n = usage(&spec, &key, &slot, &held)?;
+                let fill = limits.as_ref()?.compact.list_max_listpack_size;
+                let n = usage(&spec, &key, &slot, &held, grown, fill)?;
                 Done::reply(count(usize::try_from(n).unwrap_or(usize::MAX)))
             }
         })
@@ -299,5 +500,60 @@ impl Session {
     pub(super) fn mark_raw(&mut self, key: &[u8]) {
         let db = self.db;
         self.view(|v| v.mark_raw(db, key));
+    }
+
+    /// What the server holds for the string at `key`, asked before it is changed in place;
+    /// `None` when there is no string or the persona does not say how one grows.
+    pub(super) fn string_before(&mut self, key: &[u8]) -> Option<StringBefore> {
+        let spec = self.p.data_types.object.as_ref()?;
+        spec.memory.string_preallocation_max?;
+        let db = self.db;
+        self.view(|v| {
+            let slot = v.slot(db, key)?;
+            let Stored::Str(s) = &slot.data else {
+                return None;
+            };
+            let len = size(s.len());
+            let grown = v.grown(db, key);
+            // A string has what its size class leaves; a short one records no free length.
+            let room = match grown {
+                Some(a) => a.saturating_sub(sds_wide_size(len).saturating_sub(len)),
+                None if len < 32 => len,
+                None => spec
+                    .class(sds_size(len))
+                    .saturating_sub(sds_size(len).saturating_sub(len)),
+            };
+            Some(StringBefore { room, grown })
+        })
+    }
+
+    /// Records the room of the string at `key` after a change in place.
+    pub(super) fn mark_grown(&mut self, key: &[u8], before: Option<StringBefore>) {
+        let (Some(before), Some(spec)) = (before, self.p.data_types.object.clone()) else {
+            return;
+        };
+        let Some(max) = spec.memory.string_preallocation_max else {
+            return;
+        };
+        let db = self.db;
+        self.view(|v| {
+            let Some(Stored::Str(s)) = v.slot(db, key).map(|s| s.data) else {
+                return;
+            };
+            let len = size(s.len());
+            let bytes = if len > before.room {
+                let want = if len < max {
+                    len.saturating_mul(2)
+                } else {
+                    len.saturating_add(max)
+                };
+                Some(spec.class(sds_wide_size(want)))
+            } else {
+                before.grown
+            };
+            if let Some(bytes) = bytes {
+                v.set_grown(db, key, bytes);
+            }
+        });
     }
 }

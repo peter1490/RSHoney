@@ -416,9 +416,8 @@ async fn a_miss_is_recorded_and_answered_as_the_persona_says() {
     let h = harness();
     let p = captured();
     let (mut a, _a) = join(&h, &p);
-    let geo = ["GEOADD", "g", "13.3", "38.1", "Palermo"];
     assert_eq!(
-        text(&mut a, &geo).await,
+        text(&mut a, &["VADD", "v", "VALUES", "1", "1.0", "a"]).await,
         "-OOM command not allowed when used memory > 'maxmemory'.\r\n"
     );
     assert_eq!(
@@ -426,7 +425,8 @@ async fn a_miss_is_recorded_and_answered_as_the_persona_says() {
         "-OOM command not allowed when used memory > 'maxmemory'.\r\n"
     );
     assert_eq!(
-        text(&mut a, &["LOLWUT", "VERSION", "x"]).await,
+        // A drawing of another size than the default one is not drawn.
+        text(&mut a, &["LOLWUT", "VERSION", "5", "10"]).await,
         "-ERR syntax error\r\n"
     );
     let missed: Vec<String> = kinds(&h)
@@ -436,7 +436,7 @@ async fn a_miss_is_recorded_and_answered_as_the_persona_says() {
             _ => None,
         })
         .collect();
-    assert_eq!(missed, ["GEOADD", "PFDEBUG", "LOLWUT"]);
+    assert_eq!(missed, ["VADD", "PFDEBUG", "LOLWUT"]);
 }
 
 /// A pipeline of short writes on a long string copies the string each time. Other tasks of the

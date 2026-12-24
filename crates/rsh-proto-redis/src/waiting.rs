@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use tokio::sync::oneshot;
 
-use crate::session::Reply;
+use crate::session::{GroupRead, Reply};
 use crate::values::StreamId;
 
 /// What a blocking command waits for.
@@ -41,16 +41,27 @@ pub(crate) enum BlockOp {
         streams: Vec<(Bytes, StreamId)>,
         limit: Option<usize>,
     },
+    /// `XREADGROUP BLOCK` with `>` on every stream.
+    XReadGroup {
+        keys: Vec<Bytes>,
+        read: Box<GroupRead>,
+    },
 }
 
 impl BlockOp {
+    /// Whether the command is answered (with a refusal) when its key goes.
+    pub(crate) fn wakes_without_key(&self) -> bool {
+        matches!(self, Self::XReadGroup { .. })
+    }
+
     /// The keys waited on, each once.
     pub(crate) fn keys(&self) -> Vec<Bytes> {
         let all: Vec<&Bytes> = match self {
             Self::Pop { keys, .. }
             | Self::ZPop { keys, .. }
             | Self::Mpop { keys, .. }
-            | Self::ZMpop { keys, .. } => keys.iter().collect(),
+            | Self::ZMpop { keys, .. }
+            | Self::XReadGroup { keys, .. } => keys.iter().collect(),
             Self::Move { src, .. } => vec![src],
             Self::XRead { streams, .. } => streams.iter().map(|(k, _)| k).collect(),
         };

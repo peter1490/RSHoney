@@ -158,6 +158,28 @@ pub struct ServerState {
     /// Replicas attached now; connections, so never saved.
     #[serde(default, skip)]
     pub(crate) replicas: Vec<Replica>,
+    /// The slow log, newest first; kept while the process runs, as a server's is.
+    #[serde(default, skip)]
+    pub(crate) slowlog: VecDeque<SlowEntry>,
+    /// Number of the next slow log entry.
+    #[serde(default, skip)]
+    pub(crate) slowlog_next: u64,
+}
+
+/// One entry of the slow log.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SlowEntry {
+    pub(crate) id: u64,
+    /// Unix seconds.
+    pub(crate) secs: u64,
+    /// How long the command took.
+    pub(crate) micros: u64,
+    /// The arguments, secrets hidden and long ones cut.
+    pub(crate) args: Vec<Bytes>,
+    pub(crate) addr: String,
+    pub(crate) name: Bytes,
+    /// Arguments the command had.
+    pub(crate) argc: u64,
 }
 
 /// An attached replica, as `INFO` and `ROLE` list it.

@@ -1,5 +1,5 @@
 //! Blocking commands (`data_types.blocking`): `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`,
-//! `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP` and `XREAD BLOCK`. A blocked command is queued
+//! `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`, `XREAD BLOCK` and `XREADGROUP BLOCK`. A blocked command is queued
 //! on each of its keys; the connection that writes a key serves those waiting on it, the one
 //! that has waited longest first. A blocked connection buffers what the client sends
 //! meanwhile and is not idle-timed out. Inside `EXEC` nothing waits.
@@ -330,6 +330,24 @@ impl Session {
                     }
                 }
             },
+            BlockOp::XReadGroup { keys, read } => {
+                let streams: Vec<_> = keys.iter().map(|k| (k.clone(), None)).collect();
+                match self.group_read(read, &streams) {
+                    Ok(v) => Ok(v.map(Reply::V)),
+                    Err(e) => {
+                        let p = Arc::clone(&self.p);
+                        match p
+                            .data_types
+                            .streams
+                            .as_ref()
+                            .and_then(|s| s.groups.as_deref())
+                        {
+                            Some(g) => Err(self.read_error(g, e, &read.group, canon, args)),
+                            None => Ok(None),
+                        }
+                    }
+                }
+            }
             BlockOp::XRead { streams, limit } => match self.xread_reply(streams, *limit) {
                 Ok(v) => Ok(v.map(Reply::V)),
                 Err(e) if !waiting => Err(Done::reply(self.kerr(e, canon, args))),
@@ -356,10 +374,10 @@ impl Session {
         let prop = std::mem::replace(&mut self.prop, Prop::AsSent);
         while let Some(key) = self.view(|v| v.waiting().next_ready()) {
             for id in self.view(|v| v.waiting().queued(&key)) {
-                if !self.view(|v| v.exists(key.0, &key.1)) {
-                    break;
-                }
-                if let Some(job) = self.view(|v| v.waiting().job(id)) {
+                let Some(job) = self.view(|v| v.waiting().job(id)) else {
+                    continue;
+                };
+                if job.op.wakes_without_key() || self.view(|v| v.exists(key.0, &key.1)) {
                     self.serve_one(id, &job);
                 }
             }

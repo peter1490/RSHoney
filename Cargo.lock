@@ -5898,6 +5898,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "twox-hash",
 ]
 
 [[package]]
@@ -6078,8 +6079,10 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "ed25519-dalek 3.0.0",
+ "flate2",
  "hex",
  "hmac 0.13.0",
+ "idna",
  "ipnet",
  "parking_lot 0.13.0",
  "proptest",
@@ -6276,6 +6279,7 @@ dependencies = [
  "hex",
  "ipnet",
  "jsonschema",
+ "miniz_oxide",
  "parking_lot 0.13.0",
  "proptest",
  "rcgen",

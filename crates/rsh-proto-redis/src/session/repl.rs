@@ -147,12 +147,11 @@ impl Session {
     fn replconf_refusal(&mut self, args: &[Bytes]) -> Option<Done> {
         let p = Arc::clone(&self.p);
         let c = p.data_types.core.as_deref()?;
-        const KNOWN: [&str; 9] = [
+        const KNOWN: [&str; 8] = [
             "listening-port",
             "ip-address",
             "capa",
             "ack",
-            "fack",
             "getack",
             "rdb-only",
             "rdb-filter-only",
@@ -163,6 +162,29 @@ impl Session {
             if !KNOWN.iter().any(|x| k.eq_ignore_ascii_case(x.as_bytes())) {
                 let vars = vec![("arg", lossy(k))];
                 let reply = self.err_with(&c.replconf_unknown, "replconf", args, vars);
+                return Some(Done::reply(reply));
+            }
+            let flag =
+                k.eq_ignore_ascii_case(b"rdb-only") || k.eq_ignore_ascii_case(b"rdb-channel");
+            if flag && let Some(range) = &c.replconf_flag_range {
+                match parse_int(v) {
+                    Some(0 | 1) => {}
+                    Some(_) => {
+                        return Some(Done::reply(self.err(range, "replconf", args)));
+                    }
+                    None => {
+                        let e = &p.errors.not_integer;
+                        return Some(Done::reply(self.err(e, "replconf", args)));
+                    }
+                }
+            }
+            if k.eq_ignore_ascii_case(b"rdb-filter-only")
+                && let Some(spec) = &c.replconf_filter
+                && !v.is_empty()
+                && !v.eq_ignore_ascii_case(b"functions")
+            {
+                let vars = vec![("arg", lossy(v))];
+                let reply = self.err_with(spec, "replconf", args, vars);
                 return Some(Done::reply(reply));
             }
             if k.eq_ignore_ascii_case(b"listening-port") && parse_int(v).is_none() {

@@ -6,6 +6,8 @@
 //! errors shared with other commands (syntax, wrong type, not an integer, no such key, arity)
 //! come from `errors`.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::persona::ReplySpec;
@@ -44,6 +46,322 @@ pub struct DataTypes {
     pub hash_commands: Option<HashCommandSpec>,
     /// The other core commands the engine computes: see [`CoreSpec`].
     pub core: Option<Box<CoreSpec>>,
+    /// `GEOADD`, `GEOPOS`, `GEODIST`, `GEOHASH`, `GEOSEARCH`, `GEOSEARCHSTORE` and the
+    /// `GEORADIUS` commands.
+    pub geo: Option<Box<GeoSpec>>,
+    /// Scripts that are compiled and run, and the refusals of those that are not: see
+    /// [`LuaSpec`]. Needs `core`. Without it only scripts of one statement are answered.
+    pub lua: Option<Box<LuaSpec>>,
+    /// The slow log. Optional: `SLOWLOG` answers its recorded replies.
+    #[serde(default)]
+    pub slowlog: Option<Box<SlowlogSpec>>,
+    /// The arguments of `LOLWUT`. Optional: only its recorded replies. Needs `core`.
+    #[serde(default)]
+    pub lolwut: Option<Box<LolwutSpec>>,
+}
+
+/// `LOLWUT [VERSION n [argument…]]`: what each version draws.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LolwutSpec {
+    /// A version or a size that is not an integer.
+    pub not_integer: ReplySpec,
+    /// A version that draws nothing.
+    pub other: ReplySpec,
+    /// The version run when none is named.
+    pub default_version: i64,
+    /// The versions that draw.
+    pub versions: Vec<LolwutVersion>,
+}
+
+/// One drawing version of `LOLWUT`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LolwutVersion {
+    /// The number after `VERSION`.
+    pub version: i64,
+    /// The arguments after it are sizes (integers), which the engine does not draw: with
+    /// any, the miss. Otherwise they are ignored. Optional, default false.
+    #[serde(default)]
+    pub sizes: bool,
+    /// Outputs the server was seen to give; each call answers one of them at random. The
+    /// server draws its own, so a client that collects enough of them sees them repeat.
+    pub outputs: Vec<String>,
+}
+
+/// The sandbox scripts run in, and every text it answers with. In the templates, `{name}`
+/// stands for the value of that name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaSpec {
+    /// `redis.REDIS_VERSION`.
+    pub version: String,
+    /// The globals of a script. A function has no `KEYS` and `ARGV`.
+    pub globals: Vec<String>,
+    /// The fields of the globals that are tables, by name.
+    pub libraries: std::collections::BTreeMap<String, Vec<String>>,
+    /// The fields of `redis`, the only global, while a library loads.
+    pub load_redis: Vec<String>,
+    /// The flags of a function and of a script's first line.
+    pub flags: Vec<String>,
+    /// The name of an `EVAL` script in positions.
+    pub script_chunk: String,
+    /// The name of a library in positions.
+    pub function_chunk: String,
+    /// A message with where it arose: `{chunk}`, `{line}`, `{message}`.
+    pub position: String,
+    /// The reply of an error nothing caught: `{error}`, `{name}` (the digest or the
+    /// function), `{chunk}`, `{line}`.
+    pub raised: String,
+    /// An error that is a value and not a table: `{message}`.
+    pub prefixed: String,
+    /// An error that is a table without a text.
+    pub unknown_error: String,
+    /// A script that does not compile: `{line}`, `{message}`.
+    pub compile_script: String,
+    /// A library that does not compile: `{line}`, `{message}`.
+    pub compile_function: String,
+    /// A library that fails while it loads: `{error}`.
+    pub load_error: String,
+    /// A library that runs too long while it loads.
+    pub load_timeout: String,
+    /// What a script's first line is refused with.
+    pub shebang: LuaShebangSpec,
+    /// Why a script does not compile.
+    pub compile: LuaCompileSpec,
+    /// The errors of a running script.
+    pub runtime: LuaRuntimeSpec,
+    /// The errors of the `redis` functions.
+    pub server: LuaServerSpec,
+    /// The errors of `redis.register_function`.
+    pub register: LuaRegisterSpec,
+}
+
+/// Refusals of the `#!` line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaShebangSpec {
+    /// No end of line.
+    pub invalid: String,
+    /// `{engine}`: the first word, when it is not `#!lua`.
+    pub engine: String,
+    /// `{flag}`.
+    pub flag: String,
+    /// `{option}`.
+    pub option: String,
+}
+
+/// The messages of the parser.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaCompileSpec {
+    /// A message about a token: `{message}`, `{token}`.
+    pub near: String,
+    /// `{token}`.
+    pub expected: String,
+    /// `{token}`, `{open}`, `{line}`.
+    pub expected_to_close: String,
+    /// A token that starts nothing.
+    pub unexpected_symbol: String,
+    /// An expression used as a statement or assigned to.
+    pub syntax: String,
+    /// A parameter list.
+    pub name_or_dots: String,
+    /// A call whose `(` starts a line.
+    pub ambiguous: String,
+    /// `a:b` not followed by arguments.
+    pub arguments: String,
+    /// `break` outside a loop.
+    pub no_loop: String,
+    /// `...` in a function without it.
+    pub vararg: String,
+    /// `for name` followed by neither.
+    pub equals_or_in: String,
+    /// Too deeply nested.
+    pub levels: String,
+    /// `{limit}`.
+    pub locals_main: String,
+    /// `{limit}`, `{line}`.
+    pub locals_function: String,
+    /// A quoted string without its end.
+    pub unfinished_string: String,
+    /// A long string without its end.
+    pub unfinished_long_string: String,
+    /// A long comment without its end.
+    pub unfinished_long_comment: String,
+    /// A number that does not read.
+    pub malformed_number: String,
+    /// `\ddd` above 255.
+    pub escape_too_large: String,
+    /// `[=` without the second `[`.
+    pub long_delimiter: String,
+}
+
+/// The messages of a running script.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaRuntimeSpec {
+    /// `{name}`.
+    pub nonexistent_global: String,
+    /// A write to a table of the sandbox.
+    pub readonly: String,
+    /// `{what}`: a `named_value` or a `value`.
+    pub index: String,
+    /// `{what}`.
+    pub call: String,
+    /// `{what}`.
+    pub arithmetic: String,
+    /// `{what}`.
+    pub concatenate: String,
+    /// `{what}`.
+    pub length: String,
+    /// `{kind}`, `{name}`, `{type}`.
+    pub named_value: String,
+    /// `{type}`.
+    pub value: String,
+    /// `{type}`.
+    pub compare_same: String,
+    /// `{type}`, `{other}`.
+    pub compare_mixed: String,
+    /// `t[nil] = v`.
+    pub nil_index: String,
+    /// `t[0/0] = v`.
+    pub nan_index: String,
+    /// A `for` start that is not a number.
+    pub for_initial: String,
+    /// A `for` end that is not a number.
+    pub for_limit: String,
+    /// A `for` step that is not a number.
+    pub for_step: String,
+    /// `unpack` of more values than the stack holds.
+    pub unpack_overflow: String,
+    /// `{index}`, `{function}`, `{detail}`.
+    pub bad_argument: String,
+    /// `{expected}`, `{got}`.
+    pub expected_got: String,
+    /// What is got when an argument is missing.
+    pub no_value: String,
+    /// An argument out of range.
+    pub invalid_value: String,
+    /// `table.concat` of a value that is neither text nor number: `{type}`, `{index}`,
+    /// `{function}`.
+    pub concat_value: String,
+    /// `assert` without a message.
+    pub assertion: String,
+}
+
+/// The errors of the `redis` functions, whole.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaServerSpec {
+    /// A command the server does not have.
+    pub unknown_command: String,
+    /// The wrong number of arguments.
+    pub wrong_arguments: String,
+    /// A command scripts may not run.
+    pub not_allowed: String,
+    /// A write from a read-only script.
+    pub write_read_only: String,
+    /// `redis.call()`.
+    pub no_arguments: String,
+    /// An argument that is neither text nor number.
+    pub bad_argument_type: String,
+    /// `redis.log` with a level out of range.
+    pub log_level: String,
+    /// `redis.log` with fewer than two arguments.
+    pub log_arguments: String,
+    /// `redis.sha1hex` with another number than one.
+    pub sha1_arguments: String,
+    /// `redis.error_reply` and `status_reply` of anything but one text.
+    pub reply_type: String,
+    /// `redis.setresp` of another version than 2 and 3.
+    pub resp_version: String,
+    /// `redis.acl_check_cmd` of a command the server does not have. Optional: the miss.
+    #[serde(default)]
+    pub acl_check_command: Option<String>,
+    /// `redis.acl_check_cmd` with the wrong number of arguments for the command. Optional:
+    /// the miss.
+    #[serde(default)]
+    pub acl_check_arguments: Option<String>,
+}
+
+/// The errors of `redis.register_function`, whole.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaRegisterSpec {
+    /// No or more than two arguments.
+    pub wrong_count: String,
+    /// One argument that is not a table.
+    pub single_not_table: String,
+    /// A second argument that is not a function.
+    pub second_not_function: String,
+    /// A table without `callback`.
+    pub no_callback: String,
+    /// A table without `function_name`.
+    pub no_name: String,
+    /// A key the table does not take.
+    pub unknown_argument: String,
+    /// A name with other characters than letters, digits and `_`.
+    pub bad_name: String,
+    /// A flag that does not exist.
+    pub unknown_flag: String,
+    /// `flags` that is not a table.
+    pub flags_not_table: String,
+}
+
+/// Geospatial errors.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeoSpec {
+    /// A position outside the accepted longitudes and latitudes (`{longitude}`,
+    /// `{latitude}`, six decimals).
+    pub invalid_position: ReplySpec,
+    /// A coordinate that is not a number.
+    pub not_float: ReplySpec,
+    /// A radius that is not a number.
+    pub radius_not_number: ReplySpec,
+    /// A box width that is not a number.
+    pub width_not_number: ReplySpec,
+    /// A box height that is not a number.
+    pub height_not_number: ReplySpec,
+    /// A negative radius.
+    pub negative_radius: ReplySpec,
+    /// A negative width or height.
+    pub negative_box: ReplySpec,
+    /// A unit that is not `m`, `km`, `ft` or `mi`.
+    pub unit: ReplySpec,
+    /// The member a search starts from is not in the set.
+    pub no_member: ReplySpec,
+    /// `COUNT` that is not positive.
+    pub count_zero: ReplySpec,
+    /// `ANY` without `COUNT`.
+    pub any_without_count: ReplySpec,
+    /// `GEOSEARCH` without exactly one of `FROMMEMBER` and `FROMLONLAT` (`{command}`, as
+    /// the client spelled it).
+    pub from_exactly_one: ReplySpec,
+    /// `GEOSEARCH` without exactly one of `BYRADIUS` and `BYBOX` (`{command}`, as the
+    /// client spelled it).
+    pub by_exactly_one: ReplySpec,
+    /// `WITHCOORD`, `WITHDIST` or `WITHHASH` with `STORE` in `GEORADIUS`.
+    pub store_with: ReplySpec,
+    /// The same in `GEOSEARCHSTORE`.
+    pub searchstore_with: ReplySpec,
+}
+
+/// What `DUMP` writes and how `RESTORE` refuses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DumpSpec {
+    /// RDB version of the payload's footer; `RESTORE` takes this one and older ones.
+    pub rdb_version: u16,
+    /// A payload that checks and does not load.
+    pub bad_data: ReplySpec,
+    /// A negative `IDLETIME`.
+    pub invalid_idletime: ReplySpec,
+    /// A `FREQ` outside 0 to 255.
+    pub invalid_freq: ReplySpec,
+    /// A time to live past the largest time (`{command}`).
+    pub invalid_expire: ReplySpec,
 }
 
 /// Replies of the core commands the engine computes: `WAIT`, `WAITAOF`, `SWAPDB`, `MSETNX`,
@@ -131,6 +449,19 @@ pub struct CoreSpec {
     pub client_invalid_id: ReplySpec,
     /// `CLIENT KILL MAXAGE` with no number.
     pub client_maxage: ReplySpec,
+    /// `CLIENT KILL MAXAGE` with a number that is not positive. Optional: `client_maxage`.
+    #[serde(default)]
+    pub client_maxage_positive: Option<ReplySpec>,
+    /// `REPLCONF rdb-only` or `rdb-channel` with a number other than 0 and 1. Optional.
+    #[serde(default)]
+    pub replconf_flag_range: Option<ReplySpec>,
+    /// `REPLCONF rdb-filter-only` with something else than `functions` (`{arg}`).
+    /// Optional.
+    #[serde(default)]
+    pub replconf_filter: Option<ReplySpec>,
+    /// `HINCRBY` of a field that is not an integer. Optional: the not-integer error.
+    #[serde(default)]
+    pub hash_not_integer: Option<ReplySpec>,
     /// `CLIENT SETINFO` with spaces or newlines (`{arg}`).
     pub client_info_chars: ReplySpec,
     /// `CLIENT PAUSE` with an unknown mode.
@@ -168,6 +499,10 @@ pub struct CoreSpec {
     pub dryrun_no_command: ReplySpec,
     /// `ACL DRYRUN` on a key the user may not access (`{arg}` user, `{arg2}` key).
     pub dryrun_no_key: ReplySpec,
+    /// `ACL DRYRUN` on a channel the user may not access (`{arg}` user, `{arg2}` channel).
+    /// Optional: the miss.
+    #[serde(default)]
+    pub dryrun_no_channel: Option<ReplySpec>,
     /// `COMMAND GETKEYS` of a command that does not exist.
     pub getkeys_command: ReplySpec,
     /// `COMMAND GETKEYS` with the wrong number of arguments.
@@ -197,6 +532,9 @@ pub struct CoreSpec {
     pub restore_ttl: ReplySpec,
     /// `RESTORE` onto an existing key.
     pub restore_busykey: ReplySpec,
+    /// `DUMP` payloads. Optional: without it no value is serialised or loaded.
+    #[serde(default)]
+    pub dump: Option<Box<DumpSpec>>,
     /// `FIELDS` with another number of fields.
     pub fields_mismatch: ReplySpec,
     /// `FIELDS` with no positive number.
@@ -297,6 +635,44 @@ pub struct HashCommandSpec {
     pub novalues: ReplySpec,
     /// `HRANDFIELD` with a count the server cannot negate.
     pub count_range: ReplySpec,
+    /// Expiry of hash fields. Optional: without it only the forms that set no time are
+    /// answered.
+    #[serde(default)]
+    pub expiry: Option<Box<HashExpirySpec>>,
+}
+
+/// The texts and the limit of `HEXPIRE` and its relatives, `HSETEX` and `HGETEX`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HashExpirySpec {
+    /// Latest time a field can expire, Unix milliseconds.
+    pub max_time_ms: u64,
+    /// A negative time.
+    pub negative_time: ReplySpec,
+    /// A time past `max_time_ms` (`{command}`).
+    pub invalid_time: ReplySpec,
+    /// `HEXPIRE` with no positive number of fields.
+    pub num_fields: ReplySpec,
+    /// `HSETEX` and `HGETEX` with no positive number of fields.
+    pub invalid_fields: ReplySpec,
+    /// Fewer arguments than the fields named.
+    pub field_count: ReplySpec,
+    /// `HEXPIRE` with nothing but the number after `FIELDS`.
+    pub requires_fields: ReplySpec,
+    /// `FIELDS` twice.
+    pub fields_twice: ReplySpec,
+    /// `HEXPIRE` without `FIELDS`.
+    pub fields_absent: ReplySpec,
+    /// An argument that is no option (`{arg}`).
+    pub unknown_argument: ReplySpec,
+    /// Two different `HEXPIRE` conditions that exclude each other.
+    pub conditions: ReplySpec,
+    /// Two expiry options of `HGETEX`.
+    pub getex_options: ReplySpec,
+    /// Two expiry options of `HSETEX`.
+    pub setex_options: ReplySpec,
+    /// Two `FNX` or `FXX` of `HSETEX`.
+    pub setex_conditions: ReplySpec,
 }
 
 /// Sorted-set errors.
@@ -347,6 +723,126 @@ pub struct StreamSpec {
     pub maxlen_negative: ReplySpec,
     /// `LIMIT` without `~`.
     pub limit_without_approx: ReplySpec,
+    /// Consumer groups and the commands around them. Optional; absent: streams keep no
+    /// groups and `XGROUP`, `XINFO`, `XREADGROUP` and the others are not answered on a
+    /// stream.
+    #[serde(default)]
+    pub groups: Option<Box<GroupSpec>>,
+}
+
+/// One field of an `XINFO` reply, in the order the persona lists them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum InfoField {
+    /// A value the engine computes, named as the reply names it.
+    Computed(String),
+    /// A value taken from the configuration parameter `config`.
+    Config {
+        /// The field name.
+        name: String,
+        /// The parameter.
+        config: String,
+    },
+    /// A constant.
+    Fixed {
+        /// The field name.
+        name: String,
+        /// The value.
+        value: ReplySpec,
+    },
+}
+
+/// The fields of the `XINFO` replies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InfoSpec {
+    /// `XINFO STREAM`.
+    pub stream: Vec<InfoField>,
+    /// `XINFO STREAM ... FULL`.
+    pub full: Vec<InfoField>,
+    /// `XINFO GROUPS`.
+    pub group: Vec<InfoField>,
+    /// A group of `FULL`.
+    pub full_group: Vec<InfoField>,
+    /// `XINFO CONSUMERS`.
+    pub consumer: Vec<InfoField>,
+    /// A consumer of `FULL`.
+    pub full_consumer: Vec<InfoField>,
+}
+
+/// Stream consumer groups: the texts of their commands and the shape of `XINFO`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupSpec {
+    /// The fields of `XINFO` replies.
+    pub info: InfoSpec,
+    /// `XGROUP HELP`.
+    pub xgroup_help: ReplySpec,
+    /// `XINFO HELP`.
+    pub xinfo_help: ReplySpec,
+    /// `XGROUP CREATE` of a group that exists.
+    pub busygroup: ReplySpec,
+    /// `XGROUP` on a key that does not exist.
+    pub needs_key: ReplySpec,
+    /// `XPENDING`, `XCLAIM` and `XAUTOCLAIM` without the group (`{arg}` key, `{arg2}` group).
+    pub nogroup: ReplySpec,
+    /// `XREADGROUP` without the key or group (`{arg}` key, `{arg2}` group).
+    pub nogroup_read: ReplySpec,
+    /// `XGROUP` and `XINFO CONSUMERS` without the group (`{arg}` group, `{arg2}` key).
+    pub nogroup_for_key: ReplySpec,
+    /// An option or argument count `XGROUP` or `XINFO` does not take (`{arg}` the subcommand
+    /// as sent).
+    pub subcommand_syntax: ReplySpec,
+    /// `ENTRIESREAD` below -1.
+    pub entries_read_value: ReplySpec,
+    /// `XREADGROUP` without `GROUP`.
+    pub missing_group: ReplySpec,
+    /// `XREADGROUP` with keys and IDs that do not pair up.
+    pub unbalanced: ReplySpec,
+    /// `XREADGROUP` with `$`.
+    pub dollar_meaningless: ReplySpec,
+    /// `XREADGROUP` with `+`.
+    pub plus_meaningless: ReplySpec,
+    /// `>` in `XREAD`.
+    pub gt_outside_group: ReplySpec,
+    /// `GROUP` in `XREAD`.
+    pub group_outside_xreadgroup: ReplySpec,
+    /// `NOACK` in `XREAD`.
+    pub noack_outside_xreadgroup: ReplySpec,
+    /// `CLAIM` in `XREAD`.
+    pub claim_outside_xreadgroup: ReplySpec,
+    /// `CLAIM` with a value that is no integer.
+    pub claim_not_integer: ReplySpec,
+    /// `CLAIM` with a negative value.
+    pub claim_negative: ReplySpec,
+    /// `XCLAIM` with a `min-idle-time` that is no integer.
+    pub xclaim_min_idle: ReplySpec,
+    /// An `XCLAIM` option that is not one (`{arg}`).
+    pub xclaim_option: ReplySpec,
+    /// `XCLAIM IDLE` with a value that is no integer.
+    pub xclaim_idle: ReplySpec,
+    /// `XCLAIM TIME` with a value that is no integer.
+    pub xclaim_time: ReplySpec,
+    /// `XCLAIM RETRYCOUNT` with a value that is no integer.
+    pub xclaim_retrycount: ReplySpec,
+    /// `XAUTOCLAIM` with a `min-idle-time` that is no integer.
+    pub xautoclaim_min_idle: ReplySpec,
+    /// `XAUTOCLAIM COUNT` out of range.
+    pub xautoclaim_count: ReplySpec,
+    /// `XSETID` below the last entry.
+    pub xsetid_below_top: ReplySpec,
+    /// `XSETID` below the `MAXDELETEDID` it gives.
+    pub xsetid_below_given: ReplySpec,
+    /// `XSETID` below the largest deleted identifier.
+    pub xsetid_below_deleted: ReplySpec,
+    /// `XSETID ENTRIESADDED` below the length.
+    pub xsetid_entries_length: ReplySpec,
+    /// `XSETID ENTRIESADDED` below zero.
+    pub xsetid_entries_negative: ReplySpec,
+    /// `XDELEX` and `XACKDEL`: `numids` other than the number of identifiers.
+    pub numids_mismatch: ReplySpec,
+    /// `XDELEX` and `XACKDEL`: `numids` that is no positive number.
+    pub numids_positive: ReplySpec,
 }
 
 /// Bitmap errors.
@@ -419,6 +915,9 @@ pub struct BlockingSpec {
 pub struct ObjectSpec {
     /// `OBJECT FREQ` without an LFU policy.
     pub freq_unavailable: ReplySpec,
+    /// `OBJECT IDLETIME` under an LFU policy. Optional: the idle time is answered.
+    #[serde(default)]
+    pub idle_unavailable: Option<ReplySpec>,
     /// Encoding names.
     pub encodings: EncodingNames,
     /// Longest value of an `embstr` string.
@@ -451,12 +950,15 @@ pub struct EncodingNames {
     pub sorted: String,
     /// Stream.
     pub stream: String,
+    /// Compact hash that keeps a time beside each field. Optional: `listpack`.
+    #[serde(default)]
+    pub listpackex: Option<String>,
 }
 
 /// `MEMORY USAGE` of a key: an overhead for the key, then the bytes of the value's encoding,
 /// rounded to the allocator's size classes where the value is its own allocation. Values of
-/// encodings the model does not cover (hash table, large list, large sorted set, stream) are
-/// answered from recordings or with the miss.
+/// encodings the model does not cover (large sorted set, and those whose optional part below
+/// is absent) are answered from recordings or with the miss.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryModel {
@@ -477,6 +979,102 @@ pub struct MemoryModel {
     /// Without it the string is counted as allocated to its length.
     #[serde(default)]
     pub sparse_hll_doubles: bool,
+    /// Bytes of a compact hash that keeps a time beside each field, besides the listpack.
+    /// Optional: its `MEMORY USAGE` is not answered without it.
+    #[serde(default)]
+    pub listpackex: Option<u64>,
+    /// Hashes and sets held in hash tables (hashes without field expiry).
+    #[serde(default)]
+    pub hashtable: Option<HashtableMemory>,
+    /// Lists of one or more nodes. Optional: `quicklist` covers a single packed node.
+    #[serde(default)]
+    pub quicklist_nodes: Option<QuicklistMemory>,
+    /// Streams.
+    #[serde(default)]
+    pub stream: Option<StreamMemory>,
+    /// A string changed in place keeps room to grow: twice what it needs, at most this much
+    /// more. Optional: it is counted as allocated to its length.
+    #[serde(default)]
+    pub string_preallocation_max: Option<u64>,
+}
+
+/// The parts of a hash table besides the fields and members themselves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HashtableMemory {
+    /// The table's own allocations.
+    pub overhead: u64,
+    /// Bytes of one bucket; there is a power of two of them, at least `min_buckets`.
+    pub bucket: u64,
+    /// Fewest buckets.
+    pub min_buckets: u64,
+    /// Bytes of an entry besides its strings.
+    pub entry: u64,
+    /// Bytes of the pointer to a value held apart from its field.
+    pub pointer: u64,
+    /// A field and value longer than this together hold the value apart.
+    pub embed_max: u64,
+}
+
+/// The parts of a list of nodes besides what the nodes hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuicklistMemory {
+    /// The list.
+    pub list: u64,
+    /// Each node.
+    pub node: u64,
+}
+
+/// The parts of a stream besides the listpacks of its nodes. Exact for a stream of one node
+/// without groups; the others depend on the shape of the server's radix trees and are
+/// typical values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamMemory {
+    /// The stream.
+    pub base: u64,
+    /// The second node.
+    pub second_node: u64,
+    /// Each node after the second.
+    pub node: u64,
+    /// The first consumer group, besides its name padded to 8 bytes.
+    pub first_group: u64,
+    /// Each further group, besides its name padded to 8 bytes.
+    pub group: u64,
+    /// The first consumer of a group, besides its name and its padded tree node.
+    pub first_consumer: u64,
+    /// Each further consumer, likewise.
+    pub consumer: u64,
+    /// The first pending entry of a group.
+    pub first_pending: u64,
+    /// Each further pending entry.
+    pub pending: u64,
+}
+
+/// The slow log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlowlogSpec {
+    /// Shortest and longest time a command takes, in microseconds; the decoy's commands are
+    /// not timed, each is given one of these.
+    pub duration_us: [u64; 2],
+    /// Other ranges for the commands named (lower case).
+    #[serde(default)]
+    pub command_duration_us: BTreeMap<String, [u64; 2]>,
+    /// Stands for the arguments left out (`{count}`).
+    pub more_args: String,
+    /// Follows a cut argument (`{count}` bytes left out).
+    pub more_bytes: String,
+    /// Stands for a secret argument.
+    pub redacted: String,
+    /// `CONFIG SET` parameters whose values are secret.
+    pub sensitive_config: Vec<String>,
+    /// `ACL` subcommands whose arguments are all secret.
+    pub sensitive_acl: Vec<String>,
+    /// Each entry ends with the number of arguments and the CPU time.
+    #[serde(default)]
+    pub extended: bool,
 }
 
 /// `WATCH`.

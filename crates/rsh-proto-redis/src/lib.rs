@@ -24,14 +24,19 @@
 #![forbid(unsafe_code)]
 
 mod data_types;
+mod dump;
 mod events;
+mod geohash;
 mod handler;
+mod hash_value;
 pub mod keyspace;
+mod lua;
 mod persona;
 pub mod rdb;
 pub mod resp;
 mod session;
 pub mod state;
+mod stream_data;
 mod template;
 mod values;
 mod waiting;
@@ -43,9 +48,11 @@ use rsh_base::{ConnInfo, Env, Io};
 use serde::{Deserialize, Serialize};
 
 pub use data_types::{
-    BitfieldSpec, BitmapSpec, BlockingSpec, DataTypes, EncodingNames, HashCommandSpec, HllSpec,
-    KeyCommandSpec, ListSpec, MemoryModel, ObjectSpec, ReadonlySpec, SetSpec, SortedSetSpec,
-    StreamSpec, WatchSpec,
+    BitfieldSpec, BitmapSpec, BlockingSpec, DataTypes, DumpSpec, EncodingNames, GeoSpec, GroupSpec,
+    HashCommandSpec, HashExpirySpec, HashtableMemory, HllSpec, InfoField, InfoSpec, KeyCommandSpec,
+    ListSpec, LolwutSpec, LolwutVersion, LuaCompileSpec, LuaRegisterSpec, LuaRuntimeSpec,
+    LuaServerSpec, LuaShebangSpec, LuaSpec, MemoryModel, ObjectSpec, QuicklistMemory, ReadonlySpec,
+    SetSpec, SlowlogSpec, SortedSetSpec, StreamMemory, StreamSpec, WatchSpec,
 };
 pub use events::{
     AnomalyKind, Arg, AuthForm, ClientInfoSource, EndReason, Outcome, REDACTED, RedisEvent,

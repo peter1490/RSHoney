@@ -84,11 +84,12 @@ The engine handles each connection in this order:
    5. Arity.
    6. Subcommand existence and arity.
    7. NOAUTH, by default.
-   8. The RESP2 subscriber restriction.
-   9. `maxmemory`: commands flagged `denyoom` get `errors.oom` while the used memory exceeds a non-zero `maxmemory` (with `persona.maxmemory`).
-   10. The `MULTI` queue.
-   11. Execution: commands the scope's state answers (`REPLCONF`, `PSYNC`, `SYNC` with `persona.replication`; `ACL` SETUSER, DELUSER, USERS, LIST, GETUSER, WHOAMI and LOG with `persona.acl`); then an exact-argument recorded reply; then the implemented command; then a recorded reply for any arguments; then the persona's `miss`. A successful command flagged `write` counts as a change since the last save and, with `replication.propagate`, reaches the scope's replicas.
-   12. After a `PSYNC`/`SYNC`, the rest of the input waits: the payload is sent (`$<len>` and the RDB, or `$EOF:<mark>`, the RDB and the mark for a replica that announced `REPLCONF capa eof`), then the connection becomes a replica link (periodic `ping`, propagated writes) unless it announced `REPLCONF rdb-only 1`.
+   8. ACL permissions of the connection's user (with `acl.denied`).
+   9. The RESP2 subscriber restriction.
+   10. `maxmemory`: commands flagged `denyoom` get `errors.oom` while the used memory exceeds a non-zero `maxmemory` (with `persona.maxmemory`).
+   11. The `MULTI` queue.
+   12. Execution: commands the scope's state answers (`REPLCONF`, `PSYNC`, `SYNC` with `persona.replication`; `ACL` SETUSER, DELUSER, USERS, LIST, GETUSER, WHOAMI and LOG with `persona.acl`); then an exact-argument recorded reply; then the implemented command; then a recorded reply for any arguments; then the persona's `miss`. A successful command flagged `write` counts as a change since the last save and, with `replication.propagate`, reaches the scope's replicas.
+   13. After a `PSYNC`/`SYNC`, the rest of the input waits: the payload is sent (`$<len>` and the RDB, or `$EOF:<mark>`, the RDB and the mark for a replica that announced `REPLCONF capa eof`), then the connection becomes a replica link (periodic `ping`, propagated writes) unless it announced `REPLCONF rdb-only 1`.
 5. Replies are `Value`s encoded for the session's protocol. RESP3 types are downgraded for RESP2, and RESP2 nulls become `_` in RESP3. `raw` replies are sent byte for byte.
 
 ### Implemented commands
@@ -103,7 +104,8 @@ The engine handles each connection in this order:
 | Lists | LPUSH, RPUSH, LPOP and RPOP (with count), LRANGE, LLEN, LINDEX |
 | Sets | SADD, SREM, SMEMBERS, SISMEMBER, SCARD |
 | With `data_types` (each block optional; without it the commands get recordings or the miss) | **strings and keys:** SETRANGE, GETRANGE, SUBSTR, COPY, TOUCH, EXPIRETIME, PEXPIRETIME, GETEX. **sets:** SPOP, SRANDMEMBER, SINTER, SUNION, SDIFF and STORE forms, SINTERCARD, SMISMEMBER, SMOVE. **hashes:** HSCAN, SSCAN, HRANDFIELD, HSTRLEN. **lists:** LINSERT, LPOS, LSET, LREM, LTRIM, LMOVE, RPOPLPUSH, LMPOP, LPUSHX, RPUSHX. **sorted sets:** ZADD (all flags), ZINCRBY, ZSCORE, ZMSCORE, ZCARD, ZRANK, ZREVRANK, ZRANGE and the older range commands, ZCOUNT, ZLEXCOUNT, ZREM, ZREMRANGEBY*, ZPOPMIN, ZPOPMAX, ZMPOP, ZSCAN. **streams:** XADD, XLEN, XRANGE, XREVRANGE, XREAD, XDEL, XTRIM. **bitmaps:** SETBIT, GETBIT, BITCOUNT, BITPOS, BITOP, BITFIELD, BITFIELD_RO. **HyperLogLog:** PFADD, PFCOUNT, PFMERGE (the server's sparse and dense bytes). **blocking:** BLPOP, BRPOP, BLMOVE, BRPOPLPUSH, BLMPOP, BZPOPMIN, BZPOPMAX, BZMPOP, XREAD BLOCK. **other:** OBJECT, MEMORY USAGE, WATCH aborting EXEC, READONLY while a replica, WAIT |
-| With `data_types.core` | WAIT, WAITAOF (they block for the timeout, at most `limits.max_wait_ms`), SWAPDB, MSETNX, MSETEX, INCRBYFLOAT, HINCRBYFLOAT, DELEX, SET with IFEQ/IFNE, LCS, SORT and SORT_RO (with BY and GET patterns), ZUNION, ZINTER, ZDIFF and STORE forms, ZINTERCARD, ZRANGESTORE, ZRANDMEMBER, PUBSUB, CLIENT PAUSE/UNPAUSE/UNBLOCK/NO-EVICT/NO-TOUCH/TRACKING/CACHING/TRACKINGINFO/GETREDIR, ACL GENPASS/CAT/DRYRUN, COMMAND GETKEYS/GETKEYSANDFLAGS, FUNCTION LOAD/LIST/DELETE/FLUSH/STATS/KILL/RESTORE (functions that return a constant), FCALL, EVAL and EVALSHA of one constant or one command, HSETEX/HGETEX/HGETDEL/HPERSIST/HTTL… without setting a time. MIGRATE, RESTORE, stream group commands on keys that hold no stream and geo reads of missing keys answer what the server answers, without doing anything. |
+| With the matching block or captured persona | **stream consumer groups:** XGROUP, XREADGROUP (COUNT, BLOCK, NOACK, CLAIM), XACK, XPENDING, XCLAIM, XAUTOCLAIM, XACKDEL, XDELEX, XSETID, XINFO. **hash field expiry:** HEXPIRE, HPEXPIRE, HEXPIREAT, HPEXPIREAT, HTTL, HPTTL, HEXPIRETIME, HPEXPIRETIME, HPERSIST, HSETEX, HGETEX, HGETDEL. **geo:** GEOADD, GEOPOS, GEODIST, GEOHASH, GEOSEARCH, GEOSEARCHSTORE, GEORADIUS, GEORADIUSBYMEMBER and their `_RO` forms. **payloads:** DUMP and RESTORE of every type with the reference's RDB bytes. **digests:** DIGEST, SET IFDEQ/IFDNE, DELEX. **other:** SLOWLOG (GET, LEN, RESET), MEMORY USAGE, OBJECT FREQ under an LFU policy, LOLWUT, CLUSTER on a server without cluster support, ACL enforcement |
+| With `data_types.core` | WAIT, WAITAOF (they block for the timeout, at most `limits.max_wait_ms`), SWAPDB, MSETNX, MSETEX, INCRBYFLOAT, HINCRBYFLOAT, DELEX, SET with IFEQ/IFNE, LCS, SORT and SORT_RO (with BY and GET patterns), ZUNION, ZINTER, ZDIFF and STORE forms, ZINTERCARD, ZRANGESTORE, ZRANDMEMBER, PUBSUB, CLIENT PAUSE/UNPAUSE/UNBLOCK/NO-EVICT/NO-TOUCH/TRACKING/CACHING/TRACKINGINFO/GETREDIR, ACL GENPASS/CAT/DRYRUN, COMMAND GETKEYS/GETKEYSANDFLAGS, FUNCTION LOAD/LIST/DELETE/FLUSH/STATS/KILL/RESTORE, FCALL, EVAL, EVALSHA and SCRIPT LOAD (see "Scripts" below; without `data_types.lua` only one constant or one command). MIGRATE answers what the server answers, without doing anything. |
 | Server | INFO (sections, `commandstats`, `errorstats`, `latencystats`, `keysizes`, module sections), COMMAND (no arguments, COUNT, INFO, DOCS, LIST from `command_table`), CONFIG (GET, SET with per-parameter kinds, RESETSTAT, REWRITE), CLIENT (ID, GETNAME, SETNAME, SETINFO, INFO, LIST, KILL with the old and filter forms), TIME, LASTSAVE, ROLE |
 | Replication | REPLCONF, PSYNC, SYNC (full resynchronisation, disk-based or diskless, then the stream) |
 | ACL | SETUSER (on, off, nopass, resetpass, `>`, `<`, `#`, `!`, `~`, `%R~`, `&`, `+`, `-`, allkeys, resetkeys, allchannels, resetchannels, allcommands, nocommands, reset, sanitize-payload), DELUSER, USERS, LIST, GETUSER, WHOAMI, LOG (count, RESET); users created there log in |
@@ -111,6 +113,31 @@ The engine handles each connection in this order:
 | Pub/sub | (P\|S)SUBSCRIBE, (P\|S)UNSUBSCRIBE, PUBLISH, SPUBLISH |
 | Transactions | MULTI, EXEC, DISCARD, WATCH, UNWATCH |
 | Recorded or miss only | Any other command in the table is answered from a recorded reply or with the miss. MIGRATE, SWAPDB, FAILOVER and CLUSTER (and SYNC, PSYNC, ACL without their persona sections) raise an `Admin` event. |
+
+### Scripts
+
+With `data_types.lua`, scripts run in a Lua 5.1 subset written for this crate (`src/lua/`): no
+C code, no host access. It has the reference's lexer and parser errors, locals, closures,
+every loop and `if`, the string, table and math functions, `cjson`, `bit` and `redis`
+(`call`, `pcall`, `error_reply`, `status_reply`, `sha1hex`, `log`, `setresp`,
+`register_function`, `acl_check_cmd`), and the replies and error texts of running scripts.
+A script's commands run on the attacker's view of the keyspace only.
+
+Bounds: 64 KiB of source, `limits.max_script_steps` (200 000) statements and expressions,
+`limits.max_script_memory` (1 MiB), 1 000 commands, and an 8 MiB thread of its own, so a deep
+script cannot exhaust the connection's stack. What goes over a bound, or what the engine does
+not reproduce (`loadstring`/`load`, blocking and admin commands, RESP3 replies after
+`setresp(3)`, NaN and infinity conversions, `pairs` over more than one hash key, deep recursion,
+a server over `maxmemory`), is a miss. Writes a script made before it was cut off stay.
+
+### ACL enforcement
+
+With `acl.denied`, a command is refused when the connection's user may not run it: command,
+category, subcommand and first-argument rules, key patterns with `%R~`/`%W~`, channel
+patterns and selectors, at dispatch, at `EXEC` (with its own texts), in scripts, and in
+`redis.acl_check_cmd`. Refusals are listed by `ACL LOG` (with `acl.log.denied`). A connection
+whose user is deleted, or whose channel permissions are revoked while it is subscribed, is
+closed when it next sends something.
 
 ### Abuse paths: never carried out
 
@@ -125,8 +152,8 @@ The engine records each of these in full and does none of them.
 - **`PSYNC`/`SYNC`, `redis-cli --rdb`.** The payload is the connection's own view of the keyspace (seed plus its overlay), bounded by `replication.max_payload_bytes`; a `ReplicaSync` anomaly carries its size, key count and SHA-256.
 - **`MODULE LOAD path`.** The engine records the path and arguments in a `ModuleLoad` event. Nothing is loaded.
 - **`EVAL`, `EVALSHA`, `FCALL` and `SCRIPT LOAD`.**
-  - The engine computes the script's SHA-1 and records keys and arguments in a `Script` event. There is no Lua interpreter.
-  - A `recorded` entry with `script_sha` answers the call. Otherwise, with `data_types.core`, a script that is one `return` of a constant, of `KEYS`/`ARGV` or of one `redis.call`/`pcall` is answered (the command runs on the attacker's view), and the sandbox refusals (`io`, `package`, `require`, `debug`, `dofile`, `os.*`) get the captured errors. Anything else is a miss.
+  - The engine computes the script's SHA-1 and records keys and arguments in a `Script` event.
+  - A `recorded` entry with `script_sha` answers the call. Otherwise, with `data_types.lua`, the script is compiled and run by the engine's own interpreter (see below); without it, only one `return` of a constant, of `KEYS`/`ARGV` or of one `redis.call`/`pcall` is answered and the sandbox refusals are reproduced. Anything else is a miss.
   - `EVALSHA` of an unknown digest gets `errors.noscript`.
 - **`MIGRATE`.** The target and any `AUTH`/`AUTH2` credentials are recorded. No connection is made: with an existing key the client gets the captured "cannot connect" text (or "cannot read" when it names the decoy itself) after the command's timeout, at most `limits.max_wait_ms`.
 - **`DEBUG`, `FLUSHALL`, `FLUSHDB`, `BGREWRITEAOF`, `CLIENT KILL`, `MIGRATE`, `SYNC` and `PSYNC`.** These raise an `Admin` event. Flushes affect only the principal's overlay.
@@ -167,15 +194,15 @@ Templates accept the placeholders in `template::KNOWN`, and `{{`/`}}` for litera
 | `client_model` | Optional: query-buffer size, memory terms of `tot-mem`, reply-buffer sizes and timings, `flag_letters`, `mem_subscribed` |
 | `keyspace_layout` | Optional: hash-table size, `max_load` and the known keys' buckets, for SCAN and KEYS order |
 | `replies` | `pong`, `pubsub_ping`, `ok`, `queued`, `reset`, `save`, `bgsave`, `bgrewriteaof`, `replicaof`, `replicaof_no_one`, `module_load`, `module_list`, `debug`, `debug_default`, `shutdown` (absent: close silently; error: stay open), `monitor`, `role`, `client_info`, `lastsave`; optional `monitor_feed`, `role_replica`, `bgsave_in_progress`, `bgrewriteaof_scheduled` |
-| `data_types` | Optional blocks of error texts and models: `sorted_sets`, `streams`, `bitmaps` (with `bitfield`), `hyperloglog`, `lists`, `blocking`, `object` (encoding names and limits, the memory model), `watch`, `readonly`, `sets`, `key_commands`, `hash_commands`, `core` (the texts of the core commands above; without it they get recordings or the miss) |
+| `data_types` | Optional blocks of error texts and models: `sorted_sets`, `streams` (with the consumer group texts), `bitmaps` (with `bitfield`), `hyperloglog`, `lists`, `blocking`, `object` (encoding names and limits, `idle_unavailable`, the memory model with `hashtable`, `quicklist_nodes`, `stream`, `string_preallocation_max`), `watch`, `readonly`, `sets`, `key_commands`, `hash_commands` (with `expiry`), `core` (the texts of the core commands above, and `dump`; without it they get recordings or the miss), `geo`, `lua` (globals, libraries and every script error text), `slowlog` (`duration_us` and `command_duration_us` ranges, truncation and redaction), `lolwut` (versions and the outputs to answer with) |
 | `recorded` | `[{command, args?, script_sha?, reply}]` |
 | `miss` | Reply to a known command with no answer |
 | `miss_denyoom` | Optional: the same for a command the table marks `denyoom` (the captured persona: the `maxmemory` refusal, which a real server can give to any such write) |
 | `persistence` | `rdb_version` (four digits), `aux`, `checksum`; optional: `existing_dirs`, `compact` (the configuration parameters holding the listpack, intset and quicklist thresholds: compact encodings), `compression` (the parameter whose `yes` LZF-compresses strings over 20 bytes), `bgsave` (how long a background save runs) |
 | `replication` | Optional: `replid`, `new_replid?`, `fullresync` (`{replid}`, `{offset}`), `fullresync_delay?`, `payload_delay?`, `diskless?: {delay, mark}`, `keepalive?: {hex, period_ms}`, `aux?` (default `persistence.aux`), `ping?: {command, first, period_ms}`, `replconf?: [{option, reply?}]` (no reply: silent), `propagate?: {select, rewrite?}` (`rewrite`: stream what changed, not the command as sent), `link_commands?`, `replica_line?`, `replica_role?`; `diskless` also `reply_after_delay?`, `stream_after_ack?`; `keepalive` also `immediately?`, `resync?`, `max_payload_bytes?` (64 MiB) |
-| `acl` | Optional: `users: [{name, rules}]`, `list_line` (`{name}`, `{acl_rules}`), `rule_order?`, `getuser_fields`, `new_user_rules?`, `bad_rule?`, `rule_errors?` (one reply per kind of refused rule; with it rules are validated and selectors are kept), `categories?`, `bad_username?`, `list_reset_channels?`, `delete_default?`, `delete_closes?`, `log?: {fields, auth_reason, auth_context, auth_object, group_ms?, default_count?}`, `max_users?` (64), `max_rules?` (64), `max_log?` (128) |
+| `acl` | Optional: `users: [{name, rules}]`, `list_line` (`{name}`, `{acl_rules}`), `rule_order?`, `getuser_fields`, `new_user_rules?`, `bad_rule?`, `rule_errors?` (one reply per kind of refused rule; with it rules are validated and selectors are kept), `denied?: {command, key, channel, exec_command?, exec_key?, exec_channel?, script}` (with it permissions are enforced), `categories?`, `bad_username?`, `list_reset_channels?`, `delete_default?`, `delete_closes?`, `log?: {fields, auth_reason, auth_context, auth_object, group_ms?, group_scan?, default_count?, denied?}`, `max_users?` (64), `max_rules?` (64), `max_log?` (128) |
 | `maxmemory` | Optional: `{used, param?}`: the used-memory template and the limit's parameter (`maxmemory`) |
-| `limits` | Bulk, multibulk and inline sizes; query buffer; output buffer; input bytes; commands; recorded-argument size and count; MULTI queue; subscriptions; persistence bytes; scripts; `max_pipeline` (optional, default 1024); `max_state_value` (optional, default 4096: longest value kept in server-wide state); `max_blocked_per_key` (optional, default 1024); `max_wait_ms` (optional, default 60000: longest `WAIT`, `WAITAOF` or `MIGRATE` blocks) |
+| `limits` | Bulk, multibulk and inline sizes; query buffer; output buffer; input bytes; commands; recorded-argument size and count; MULTI queue; subscriptions; persistence bytes; scripts; `max_pipeline` (optional, default 1024); `max_state_value` (optional, default 4096: longest value kept in server-wide state); `max_blocked_per_key` (optional, default 1024); `max_wait_ms` (optional, default 60000: longest `WAIT`, `WAITAOF` or `MIGRATE` blocks); `max_script_steps` (optional, default 200000), `max_script_memory` (optional, default 1 MiB) |
 | `timeouts` | `idle_secs` (0: none), `session_secs`, `write_secs` |
 | `pacing` | `command` and `miss` delay ranges (optional) |
 
@@ -205,7 +232,7 @@ Every `RedisEvent` has `seq`, `elapsed_ms` and a typed, serde-serialisable `kind
   - `argc`, `inline`, `pipelined`, `db`, `authenticated` and the outcome.
 - **Abuse:** `Persistence`, `ConfigSet`, `ReplicationRequest`, `ModuleLoad`, `Script`, `Admin`, `Monitor`, `Subscribe`, `Publish`.
 - **Misses and errors:** `Miss`, `ProtocolError` (with the first 64 bytes of the offending input), `Anomaly` (`ReplicaSync`, `PayloadLimit`, `ReplicaLagged`, `StateFull` among the kinds).
-- **End reasons** include `UserDeleted` (`ACL DELUSER` of the logged-in user, with `acl.delete_closes`).
+- **End reasons** include `UserDeleted` (`ACL DELUSER` of the logged-in user, with `acl.delete_closes`) and `PermissionsRevoked` (`ACL SETUSER` took away a subscribed channel, with `acl.denied`).
 
 `RedisSummary` counts commands, inline and pipelined commands, misses, errors, abuse events, bytes and the peak buffered input.
 
@@ -230,6 +257,12 @@ Every `RedisEvent` has `seq`, `elapsed_ms` and a typed, serde-serialisable `kind
   the order of randomly chosen members excepted). The differences are listed in `known()` with
   their cause; a listed one that starts to match fails the test. A property test throws random
   arguments at every one of these commands.
+- **S16 to S25** (no Docker; `PROVENANCE.md`): `captured_groups.rs`, `captured_hashes.rs`,
+  `captured_dump.rs`, `captured_geo.rs`, `captured_digest.rs`, `captured_arguments.rs`,
+  `captured_scripts.rs`, `captured_usage.rs`, `captured_acl.rs` and `captured_cluster.rs`
+  replay the sessions recorded on an x86_64 server and compare every reply byte for byte, after
+  the normalisations each file states (times, client lines, random outputs); the replies that
+  differ are listed in the file with their cause.
 - **`tests/core_commands.rs`** (no Docker): unblocking, `SWAPDB` waking waiters, `MIGRATE`
   connecting to nothing, passwords in command lines, random arguments to every core command.
 - **The lab gate** (`rsh-lab diff` with `lab/corpus/redis`, 5 repetitions), the real clients of
@@ -249,7 +282,19 @@ Every `RedisEvent` has `seq`, `elapsed_ms` and a typed, serde-serialisable `kind
   configuration; the bytes were checked against the captured payload by hand (sizes, type
   bytes, the LZF stream of the captured list), not by a test. Quicklist node splitting, intset
   and the hashtable fall-back thresholds follow the parameters' meaning, not observation.
-- `ACL LOG` field types and grouping, the diskless mark, the ping period.
+- `ACL LOG` field types, the diskless mark, the ping period.
+- Replication streams `XREADGROUP` and `XCLAIM` as sent. A blocked `XREADGROUP … CLAIM` is not
+  woken by idle time alone. `radix-tree-nodes` of `XINFO` may differ after deletions.
+- Hash field expiry is applied when the key is looked at; an expired field is not replicated as
+  `HDEL`. `DUMP` of a hash after `HPERSIST` carries another minimum expiry than the reference's.
+- `DUMP` writes hash tables in insertion order; RDB types that only old servers write
+  (ziplists, zipmaps) are not loaded.
+- The geohash constants and cell walk are the mechanism's, checked with random searches; the
+  trigonometry of the decoy's C library is taken to round as the reference's.
+- The bind address list of `CONFIG SET` is the persona's.
+- Slow log times are drawn from the persona's ranges, not measured; blocked commands are not
+  logged.
+- LFU counters use the engine's own random generator.
 - Errors inside an ACL selector other than unknown names, syntax and a pattern after `~*`
   (those three were observed).
 - Parts of the `MEMORY USAGE` model (see PROVENANCE.md).
@@ -262,57 +307,51 @@ Differences from the reference that remain, each one a choice not to act or a mo
 - **Commands answered with the miss** (`miss`, or `miss_denyoom` for writes): an attentive
   client can recognise the decoy by one of them, since the reference answers them. Each raises
   a `Miss` event.
-  - Stream consumer groups, `XINFO` and `XSETID` on an existing stream (`XGROUP CREATE …
-    MKSTREAM` of a missing key too).
-  - Hash field expiry that sets or reads a time on a field that exists (`HEXPIRE`…, `HSETEX`
-    and `HGETEX` with an expiry).
-  - `GEOADD` and geo reads of an existing key; vector set writes (`VADD`…); `PFDEBUG`.
-  - Scripts beyond one constant or one command: no loops, locals or library calls, and no
-    compile errors (`SCRIPT LOAD` of broken code answers its digest).
-  - `IFDEQ`/`IFDNE` with a well-formed digest, `DIGEST` of an existing key, `DUMP` of an
-    existing key, `RESTORE` of a valid payload, `ACL DRYRUN` where a selector or a channel
-    pattern decides, `LCS` of strings whose lengths multiply to more than 4 M, float
-    increments beyond 1.7e21, `SORT` patterns over more than 65 536 lookups.
-  - `CLUSTER`, `LOLWUT` with other arguments.
+  - `MOVE`; `FAILOVER`; `PFDEBUG`, `PFSELFTEST`; `XNACK`, `XCFGSET`, `XIDMPRECORD`.
+  - The array commands (`AR…`), set member expiry (`SADDEX`, `SEXPIRE…`, `STTL…`), `ZMOVE`,
+    `LMOVEM`, `BLMOVEM`, `BZMOVE`, `ZMOVEMEMBER`, `SDIFFCARD`, `SUNIONCARD`, `INCREX`,
+    `TRIMSLOTS`, and vector set writes (`VADD`, `VSIM`, `VRANGE`).
+  - Scripts that use what the interpreter does not reproduce or go over its bounds (see
+    "Scripts" above).
+  - `ACL` rules the engine cannot decide, `LCS` of strings whose lengths multiply to more than
+    4 M, float increments beyond 1.7e21, `SORT` patterns over more than 65 536 lookups,
+    `LOLWUT` drawings of another size than the default one.
 - **Core commands that differ.** `PUBSUB` shows only the connection's own subscriptions, and
-  `CLIENT LIST`/`KILL` only its own line, as `PUBLISH` reaches only itself. `SLOWLOG GET` is
-  always empty. `CLIENT PAUSE` pauses nobody. `CLIENT TRACKING` is accepted and no
-  invalidation is ever sent.
-- **`MEMORY USAGE`** of a hash table, B-tree, stream or a list of several nodes gets the miss
-  (`redis-cli --memkeys` stops on such a key), and a string grown in place (`APPEND`,
-  `SETRANGE`, `SETBIT`) is counted at its length, where the reference keeps a larger
-  allocation. `OBJECT FREQ` under an LFU policy gets the miss.
-- **Arguments not checked** where the reference refuses them: values given to `CONFIG SET`
-  outside the kinds of the persona and a parameter named twice, `REPLICAOF` ports out of range,
-  `REPLCONF listening-port`, filters of `CLIENT LIST` and `CLIENT KILL`, `CLIENT SETINFO`
-  values, the body given to `SCRIPT LOAD`. `INCRBY` and `HINCRBY` past 64 bits and `EXPIRE` past
-  the largest time answer "not an integer" where the reference names the overflow.
+  `CLIENT LIST`/`KILL` only its own line, as `PUBLISH` reaches only itself. `CLIENT PAUSE`
+  pauses nobody. `CLIENT TRACKING` is accepted and no invalidation is ever sent.
+- **`MEMORY USAGE`** of a B-tree sorted set, or of a hash table with field expiry, gets the miss; the figures of streams with several
+  nodes, groups and pending entries are approximations, and a hash table being grown by the
+  reference counts both tables there.
+- **`LOLWUT`** answers one of the outputs recorded from the reference (32 of the default
+  version, 4 and 2 of versions 5 and 6); a client that collects enough sees them repeat.
+- **ACL.** A connection that only listens is closed (user deleted, channel revoked) when it
+  next sends something, not at once; a `SORT` with `BY`/`GET` patterns is not checked for
+  read access to all keys; `ACL DRYRUN` of a selector decides by the same rules and is not
+  captured for every mix.
 - **Blocked clients** are served first come, first served per key, as the reference does; at
   most `limits.max_blocked_per_key` wait on one key (the next ones wait out their timeout,
-  with a `BlockedQueueFull` anomaly).
+  with a `BlockedQueueFull` anomaly). Commands that block do not run from scripts.
 - **Encodings** follow what a key holds now: a hash or set that grew past a limit and shrank
   again reads as compact, where a real server keeps the larger encoding.
 - **Orders** that the reference takes from a randomly seeded hash table (`SCAN` of created
   keys, large sets) are fixed here. Scores beyond 2^63 are printed with shortest digits, where
   the reference's formatter can print longer ones.
 - **Persistence.** Streams are not written to the RDB. A caller that keeps keys between
-  runs reads them with `View::get` and `View::export`; consumer groups travel with a stream,
-  but the engine creates none, so there are no pending entries to keep.
+  runs reads them with `View::get` and `View::export`; `export` keeps a stream's consumer
+  groups by name and last delivered identifier, not their consumers or pending entries. Hash
+  field expiry is beside the hash: save it with `View::field_expiries` and restore it with
+  `View::set_field_expiries`.
 - **Replication.** Only full resynchronisations (no partial `PSYNC <id> <offset>`
   continuation, no backlog). The attached replicas listed by `INFO` and `ROLE` are kept in
   memory only. A replica is disconnected when it sends a command the persona does not allow on
   the link.
-- **ACL** permissions are recorded and shown, never enforced; `DRYRUN` evaluates command
-  and key rules of the scope's users. A deleted user's other connections stay open.
 - **Server-wide state is per scope** (by default per principal key, the farm's actor): one
   attacker's `CONFIG SET`, `REPLICAOF`, ACL users and counters are invisible to another, as
   `MONITOR` (own commands only) and `PUBLISH` (own subscriptions only) are. A caller wanting one
   state for everybody returns a constant `state_scope`.
-- **ACL**: created users get no `new_user_rules` in the captured persona (not captured).
 - **`maxmemory`** refuses `denyoom` commands only; no eviction policy.
 - **Counters**: `rdb_changes_since_last_save` counts write commands, not changed keys; fork,
   copy-on-write and backlog figures stay at their captured values.
-- **`LOLWUT`** returns one recorded rendering; the reference draws new art per call.
 - **`used_memory_peak_time`** follows the decoy's own start, as the reference's follows its own.
 - Inside `EXEC`, `CLIENT INFO` lacks the reference's `obl`, transaction memory and `tot-cmds`
   accounting.

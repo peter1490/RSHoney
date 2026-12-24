@@ -149,6 +149,8 @@ pub enum EndReason {
     PolicyClose,
     /// `ACL DELUSER` removed the user the connection was logged in as.
     UserDeleted,
+    /// `ACL SETUSER` took away a channel the connection was subscribed to.
+    PermissionsRevoked,
     /// Transport error.
     Io {
         /// Error text.

@@ -25,7 +25,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
+use crate::hash_value::HashValue;
 use crate::state::MemoryState;
+use crate::stream_data::{Group, NodeLimits};
 pub use crate::values::StreamId;
 use crate::values::{Score, Stream, ZSet};
 use crate::waiting::Waiting;
@@ -86,7 +88,8 @@ pub struct StreamData {
     pub entries_added: u64,
     /// The largest identifier ever removed.
     pub max_deleted: StreamId,
-    /// Consumer groups: name and last delivered identifier. The engine creates none today.
+    /// Consumer groups: name and last delivered identifier. A group's consumers, pending
+    /// entries and read counter are not carried: an imported group has none.
     pub groups: Vec<(Bytes, StreamId)>,
 }
 
@@ -158,13 +161,17 @@ impl Collection {
                         return Err(ImportError::Invalid);
                     }
                     previous = id;
-                    s.entries.insert(id, fields);
+                    s.append(id, fields, NodeLimits::default());
                 }
                 let mut names = std::collections::HashSet::new();
                 if !data.groups.iter().all(|(name, _)| names.insert(name)) {
                     return Err(ImportError::Invalid);
                 }
-                s.groups = data.groups;
+                s.groups = data
+                    .groups
+                    .into_iter()
+                    .map(|(name, last)| Group::new(name, last, None))
+                    .collect();
                 Ok(Stored::Stream(s))
             }
         }
@@ -176,7 +183,7 @@ impl Collection {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Stored {
     Str(Bytes),
-    Hash(Vec<(Bytes, Bytes)>),
+    Hash(HashValue),
     List(VecDeque<Bytes>),
     Set(Vec<Bytes>),
     ZSet(ZSet),
@@ -214,7 +221,7 @@ impl Stored {
     pub(crate) fn size(&self) -> usize {
         match self {
             Stored::Str(b) => b.len(),
-            Stored::Hash(kv) => kv.iter().map(|(k, v)| k.len() + v.len() + 16).sum(),
+            Stored::Hash(kv) => kv.size(),
             Stored::List(v) => v.iter().map(|x| x.len() + 8).sum(),
             Stored::Set(v) => v.iter().map(|x| x.len() + 8).sum(),
             Stored::ZSet(z) => z.size(),
@@ -225,7 +232,7 @@ impl Stored {
     fn into_data(self) -> Option<Data> {
         Some(match self {
             Stored::Str(b) => Data::Str(b),
-            Stored::Hash(h) => Data::Hash(h),
+            Stored::Hash(h) => Data::Hash(h.into_fields()),
             Stored::List(l) => Data::List(l),
             Stored::Set(m) => Data::Set(m),
             Stored::ZSet(_) | Stored::Stream(_) => return None,
@@ -237,7 +244,7 @@ impl From<Data> for Stored {
     fn from(d: Data) -> Self {
         match d {
             Data::Str(b) => Stored::Str(b),
-            Data::Hash(h) => Stored::Hash(h),
+            Data::Hash(h) => Stored::Hash(h.into()),
             Data::List(l) => Stored::List(l),
             Data::Set(m) => Stored::Set(m),
         }
@@ -373,20 +380,78 @@ struct Overlay {
     watched: HashMap<(u32, Bytes), Watched>,
     /// Last access of a key (`OBJECT IDLETIME`), at most `max_keys` of them.
     access: HashMap<(u32, Bytes), u64>,
-    /// Strings modified in place since they were written; a subset of `entries`.
-    raw: std::collections::HashSet<(u32, Bytes)>,
+    /// Strings modified in place since they were written; a subset of `entries`. The value
+    /// is the bytes allocated for one that was given room to grow, 0 otherwise.
+    raw: HashMap<(u32, Bytes), u64>,
+    /// How keys are counted while an LFU policy is in force.
+    lfu: Option<Lfu>,
+    /// Access frequency of a key, as the server's 8-bit counter, and when it last decayed;
+    /// at most `max_keys` of them.
+    frequency: HashMap<(u32, Bytes), (u8, u64)>,
     /// Commands blocked on keys of this view.
     waiting: Waiting,
     /// No entry expires before this: a full overlay is not searched for expired entries
     /// again until one can have expired. `None`: no entry expires.
     next_expiry_ms: Option<u64>,
+    /// No hash field expires before this. `None`: no field expires.
+    next_field_ms: Option<u64>,
 }
 
+/// The parameters of the server's access counter.
+#[derive(Clone, Copy, Debug)]
+struct Lfu {
+    /// `lfu-log-factor`.
+    factor: u64,
+    /// `lfu-decay-time`, minutes.
+    decay_minutes: u64,
+    /// State of the generator that decides whether an access counts.
+    random: u64,
+}
+
+/// The counter of a key as it is created.
+const LFU_NEW: u8 = 5;
+
 impl Overlay {
+    /// Counts one access of `k` under an LFU policy: the more a key was counted, the less
+    /// likely the next access counts. `written`: a write of a key without a counter makes it.
+    fn count_access(&mut self, k: &(u32, Bytes), now_ms: u64, written: bool, max_keys: usize) {
+        let Some(lfu) = self.lfu.as_mut() else {
+            return;
+        };
+        let Some((counter, at)) = self.frequency.get_mut(k) else {
+            if self.frequency.len() < max_keys {
+                // A key written before the policy was chosen counts from nothing.
+                let first = if written { LFU_NEW } else { 1 };
+                self.frequency.insert(k.clone(), (first, now_ms));
+            }
+            return;
+        };
+        *counter = decayed(*counter, *at, now_ms, lfu.decay_minutes);
+        *at = now_ms;
+        // xorshift64.
+        lfu.random ^= lfu.random << 13;
+        lfu.random ^= lfu.random >> 7;
+        lfu.random ^= lfu.random << 17;
+        let base = u64::from(counter.saturating_sub(LFU_NEW));
+        let odds = base.saturating_mul(lfu.factor).saturating_add(1);
+        if lfu.random % odds == 0 {
+            *counter = counter.saturating_add(1);
+        }
+    }
+
     /// Records that an entry now expires at `at`.
     fn expires(&mut self, at: Option<u64>) {
         if let Some(at) = at {
             self.next_expiry_ms = Some(self.next_expiry_ms.map_or(at, |n| n.min(at)));
+        }
+    }
+
+    /// Records the expiries of a hash's fields that a written value holds.
+    fn fields_expire(&mut self, e: Option<&Slot>) {
+        if let Some(Stored::Hash(h)) = e.map(|e| &e.data)
+            && let Some(at) = h.next_expiry()
+        {
+            self.next_field_ms = Some(self.next_field_ms.map_or(at, |n| n.min(at)));
         }
     }
 }
@@ -594,6 +659,11 @@ impl Store {
         }
     }
 
+    /// Bytes one overlay holds at most.
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.limits.max_bytes
+    }
+
     /// Creation time, Unix milliseconds.
     pub fn started_ms(&self) -> u64 {
         self.started_ms
@@ -637,6 +707,7 @@ impl Store {
             started_ms: self.started_ms,
             worked: 0,
         };
+        v.expire_fields();
         f(&mut v)
     }
 
@@ -696,19 +767,75 @@ pub struct View<'a> {
     pub(crate) worked: usize,
 }
 
+/// `counter` after the minutes since `at`, one less for every `period` of them.
+fn decayed(counter: u8, at: u64, now_ms: u64, period: u64) -> u8 {
+    let periods = (now_ms.saturating_sub(at) / 60_000)
+        .checked_div(period)
+        .unwrap_or(0);
+    counter.saturating_sub(u8::try_from(periods).unwrap_or(u8::MAX))
+}
+
 impl View<'_> {
     /// Marks the string at `key` as modified in place (held `raw` by the server). The next
     /// write of the key ends the mark.
     pub(crate) fn mark_raw(&mut self, db: u32, key: &[u8]) {
         let k = (db, Bytes::copy_from_slice(key));
         if self.ov.entries.contains_key(&k) {
-            self.ov.raw.insert(k);
+            self.ov.raw.entry(k).or_insert(0);
         }
     }
 
     /// `key` was modified in place since it was last written.
     pub(crate) fn is_raw(&self, db: u32, key: &[u8]) -> bool {
-        self.ov.raw.contains(&(db, Bytes::copy_from_slice(key)))
+        self.ov.raw.contains_key(&(db, Bytes::copy_from_slice(key)))
+    }
+
+    /// Bytes allocated for the string at `key`, when it was given room to grow.
+    pub(crate) fn grown(&self, db: u32, key: &[u8]) -> Option<u64> {
+        self.ov
+            .raw
+            .get(&(db, Bytes::copy_from_slice(key)))
+            .copied()
+            .filter(|&n| n > 0)
+    }
+
+    /// Records the allocation of the raw string at `key`.
+    pub(crate) fn set_grown(&mut self, db: u32, key: &[u8], bytes: u64) {
+        if let Some(n) = self.ov.raw.get_mut(&(db, Bytes::copy_from_slice(key))) {
+            *n = bytes;
+        }
+    }
+
+    /// Starts or ends the access counting of an LFU policy: `factor`, decay minutes and the
+    /// seed of the counter's chance. Counters are dropped when it ends.
+    pub(crate) fn set_lfu(&mut self, parameters: Option<(u64, u64, u64)>) {
+        match parameters {
+            Some((factor, decay_minutes, seed)) => {
+                let random = self.ov.lfu.map_or(seed.max(1), |l| l.random);
+                self.ov.lfu = Some(Lfu {
+                    factor,
+                    decay_minutes,
+                    random,
+                });
+            }
+            None => {
+                self.ov.lfu = None;
+                self.ov.frequency.clear();
+            }
+        }
+    }
+
+    /// `OBJECT FREQ` of a key; 0 for one not counted since the policy was chosen.
+    pub(crate) fn frequency(&self, db: u32, key: &[u8]) -> u8 {
+        let Some(lfu) = self.ov.lfu else {
+            return 0;
+        };
+        self.ov
+            .frequency
+            .get(&(db, Bytes::copy_from_slice(key)))
+            .map_or(0, |&(counter, at)| {
+                decayed(counter, at, self.now_ms, lfu.decay_minutes)
+            })
     }
 }
 
@@ -761,7 +888,11 @@ impl View<'_> {
                     last_id: s.last_id,
                     entries_added: s.entries_added,
                     max_deleted: s.max_deleted,
-                    groups: s.groups.clone(),
+                    groups: s
+                        .groups
+                        .iter()
+                        .map(|g| (g.name.clone(), g.last_id))
+                        .collect(),
                 }),
                 _ => return Ok(None),
             };
@@ -842,6 +973,11 @@ impl View<'_> {
             let other = slot
                 .as_ref()
                 .is_some_and(|s| matches!(s.data, Stored::ZSet(_) | Stored::Stream(_)));
+            // What a hash keeps beside its pairs, which an entry does not carry.
+            let kept = match slot.as_ref().map(|s| &s.data) {
+                Some(Stored::Hash(h)) if h.has_times() => Some(h.clone()),
+                _ => None,
+            };
             let mut entry = if other {
                 None
             } else {
@@ -849,7 +985,11 @@ impl View<'_> {
             };
             let (r, added, removed) = f(&mut entry);
             if let Some(e) = entry {
-                *slot = Some(e.into());
+                let mut next = Slot::from(e);
+                if let (Some(old), Stored::Hash(h)) = (&kept, &mut next.data) {
+                    h.adopt(old);
+                }
+                *slot = Some(next);
             }
             (r, added, removed)
         })
@@ -914,7 +1054,14 @@ impl View<'_> {
             .saturating_add(slot.as_ref().map_or(0, |e| e.data.weight()));
         let emptied = slot.is_none();
         let at = slot.as_ref().and_then(|e| e.expire_at_ms);
+        let fields_at = slot.as_ref().and_then(|e| match &e.data {
+            Stored::Hash(h) => h.next_expiry(),
+            _ => None,
+        });
         self.ov.expires(at);
+        if let Some(at) = fields_at {
+            self.ov.next_field_ms = Some(self.ov.next_field_ms.map_or(at, |n| n.min(at)));
+        }
         self.ov.bytes = self.ov.bytes.saturating_add(added).saturating_sub(removed);
         // A removed key that the seed does not hold needs no tombstone.
         if emptied
@@ -949,7 +1096,7 @@ impl View<'_> {
         if let Some(w) = self.ov.watched.get_mut(k) {
             w.version = w.version.saturating_add(1);
         }
-        self.touch(k.0, &k.1);
+        self.record_access(k.clone(), true);
     }
 
     /// Writes `key`.
@@ -978,6 +1125,7 @@ impl View<'_> {
             }
             self.modified(&k);
             self.ov.access.remove(&k);
+            self.ov.frequency.remove(&k);
             self.ov.raw.remove(&k);
         }
         Ok(true)
@@ -1007,12 +1155,34 @@ impl View<'_> {
         };
         self.ov.bytes = bytes;
         self.ov.expires(e.as_ref().and_then(|e| e.expire_at_ms));
+        self.ov.fields_expire(e.as_ref());
         let gone = e.is_none();
         self.ov.entries.insert(k.clone(), e);
         self.modified(&k);
         if gone {
             self.ov.access.remove(&k);
+            self.ov.frequency.remove(&k);
         }
+        Ok(())
+    }
+
+    /// Takes the seed's entry of `key` into the overlay as it is, so that a change inside the
+    /// value that leaves its size (a consumer group's) is kept. Nobody waiting is woken.
+    pub(crate) fn own(&mut self, db: u32, key: &[u8]) -> Result<(), Full> {
+        let k = (db, Bytes::copy_from_slice(key));
+        if self.ov.entries.contains_key(&k) {
+            return Ok(());
+        }
+        let Some(entry) = self.seed_entry(db, key) else {
+            return Ok(());
+        };
+        let entry = Some(entry);
+        let bytes = self.ov.bytes.saturating_add(entry_size(&k.1, &entry));
+        if bytes > self.limits.max_bytes || self.ov.entries.len() >= self.limits.max_keys {
+            return Err(Full);
+        }
+        self.ov.bytes = bytes;
+        self.ov.entries.insert(k, entry);
         Ok(())
     }
 
@@ -1038,6 +1208,7 @@ impl View<'_> {
                 self.ov.bytes = self.ov.bytes.saturating_sub(entry_size(&k.1, &old));
             }
             self.ov.access.remove(&k);
+            self.ov.frequency.remove(&k);
             self.ov.raw.remove(&k);
             if self.in_seed(k.0, &k.1) {
                 self.ov.bytes = self.ov.bytes.saturating_add(entry_size(&k.1, &None));
@@ -1046,9 +1217,114 @@ impl View<'_> {
         }
     }
 
+    /// Removes the hash fields whose time has come, and the hashes this empties: every use of
+    /// the view sees them gone, as if the server's active expiry had just run. A change of a
+    /// watched key breaks the watch; it is no access.
+    fn expire_fields(&mut self) {
+        let now = self.now_ms;
+        if self.ov.next_field_ms.is_none_or(|t| t > now) {
+            return;
+        }
+        let mut due: Vec<(u32, Bytes)> = Vec::new();
+        let mut next: Option<u64> = None;
+        for (k, e) in &self.ov.entries {
+            if let Some(Stored::Hash(h)) = e.as_ref().map(|e| &e.data)
+                && let Some(at) = h.next_expiry()
+            {
+                if at <= now {
+                    due.push(k.clone());
+                } else {
+                    next = Some(next.map_or(at, |n| n.min(at)));
+                }
+            }
+        }
+        for k in due {
+            let in_seed = self.in_seed(k.0, &k.1);
+            let Some(entry) = self.ov.entries.get_mut(&k) else {
+                continue;
+            };
+            let Some(slot) = entry else {
+                continue;
+            };
+            let Stored::Hash(h) = &mut slot.data else {
+                continue;
+            };
+            let before = h.size();
+            h.purge(now);
+            let after = h.size();
+            if let Some(at) = h.next_expiry() {
+                next = Some(next.map_or(at, |n| n.min(at)));
+            }
+            let emptied = h.is_empty();
+            self.ov.bytes = self.ov.bytes.saturating_sub(before).saturating_add(after);
+            if emptied {
+                *entry = None;
+                self.ov.bytes = self.ov.bytes.saturating_sub(after);
+                self.ov.access.remove(&k);
+                if !in_seed && let Some(old) = self.ov.entries.remove(&k) {
+                    self.ov.bytes = self.ov.bytes.saturating_sub(entry_size(&k.1, &old));
+                }
+            }
+            self.ov.waiting.written(&k);
+            if let Some(w) = self.ov.watched.get_mut(&k) {
+                w.version = w.version.saturating_add(1);
+            }
+        }
+        self.ov.next_field_ms = next;
+    }
+
+    /// The hash fields of `key` that expire, with their times in Unix milliseconds. Field
+    /// expiry is kept beside [`Data::Hash`]: a caller that saves a hash saves these too.
+    pub fn field_expiries(&self, db: u32, key: &[u8]) -> Vec<(Bytes, u64)> {
+        self.peek_slot(db, key, |e| match e.map(|e| &e.data) {
+            Some(Stored::Hash(h)) => h.expiries(),
+            _ => Vec::new(),
+        })
+    }
+
+    /// Gives fields of the hash at `key` an expiry (Unix milliseconds); fields it does not
+    /// hold are passed over. [`ImportError::Full`]: the overlay has no room.
+    pub fn set_field_expiries(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        times: &[(Bytes, u64)],
+    ) -> Result<(), ImportError> {
+        let Some(mut slot) = self.slot(db, key) else {
+            return Ok(());
+        };
+        let Stored::Hash(h) = &mut slot.data else {
+            return Ok(());
+        };
+        let index: HashMap<&Bytes, u64> = times.iter().map(|(f, t)| (f, *t)).collect();
+        let fields: Vec<Bytes> = h.iter().map(|(f, _)| f.clone()).collect();
+        for f in fields {
+            if let Some(&at) = index.get(&f)
+                && let Some(i) = h.iter().position(|(have, _)| *have == f)
+            {
+                // The saved order is already the order the fields had.
+                h.set_expiry(i, Some(at), false);
+            }
+        }
+        self.set_slot(db, key, slot).map_err(|_| ImportError::Full)
+    }
+
+    /// `key` was last accessed `ms` ago (`RESTORE … IDLETIME`).
+    pub(crate) fn set_idle(&mut self, db: u32, key: &[u8], ms: u64) {
+        let at = self.now_ms.saturating_sub(ms);
+        if let Some(t) = self.ov.access.get_mut(&(db, Bytes::copy_from_slice(key))) {
+            *t = at;
+        }
+    }
+
     /// Marks `key` as just accessed.
     pub(crate) fn touch(&mut self, db: u32, key: &[u8]) {
-        let k = (db, Bytes::copy_from_slice(key));
+        self.record_access((db, Bytes::copy_from_slice(key)), false);
+    }
+
+    fn record_access(&mut self, k: (u32, Bytes), written: bool) {
+        self.ov
+            .count_access(&k, self.now_ms, written, self.limits.max_keys);
         if let Some(t) = self.ov.access.get_mut(&k) {
             *t = self.now_ms;
         } else if self.ov.access.len() < self.limits.max_keys {
@@ -1145,6 +1421,20 @@ impl View<'_> {
         (keys.len(), expires)
     }
 
+    /// Live hashes of `db` that `INFO keyspace` counts under `subexpiry`.
+    pub fn hashes_with_expiries(&self, db: u32) -> usize {
+        self.ov
+            .entries
+            .iter()
+            .filter(|((d, _), e)| {
+                *d == db
+                    && e.as_ref().is_some_and(|e| {
+                        self.live(e) && matches!(&e.data, Stored::Hash(h) if h.listed())
+                    })
+            })
+            .count()
+    }
+
     /// Empties `db` for this principal.
     pub fn flush(&mut self, db: u32) {
         // Watchers of keys that exist see the flush.
@@ -1159,7 +1449,8 @@ impl View<'_> {
             self.modified(&k);
         }
         self.ov.access.retain(|(d, _), _| *d != db);
-        self.ov.raw.retain(|(d, _)| *d != db);
+        self.ov.frequency.retain(|(d, _), _| *d != db);
+        self.ov.raw.retain(|(d, _), _| *d != db);
         let gone: Vec<(u32, Bytes)> = self
             .ov
             .entries

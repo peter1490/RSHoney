@@ -458,6 +458,10 @@ pub struct ConfigParam {
     /// Values `CONFIG SET` accepts; another value gets the kind's error. Optional: any value.
     #[serde(default)]
     pub kind: Option<ConfigKind>,
+    /// The parameter this one is another name of: they hold one value, and naming both in
+    /// one `CONFIG SET` is naming one twice. Optional.
+    #[serde(default)]
+    pub alias_of: Option<String>,
 }
 
 /// The values a configuration parameter accepts. Error replies see `{param}` (the name as
@@ -517,6 +521,83 @@ pub enum ConfigKind {
         values: Vec<String>,
         /// Reply to another value.
         error: ReplySpec,
+    },
+    /// A host or node name: ASCII letters, digits and the characters of `extra`.
+    Name {
+        /// Accepted punctuation.
+        extra: String,
+        /// The value ends at its first zero byte, as a C string does. Optional, default
+        /// false.
+        #[serde(default)]
+        c_string: bool,
+        /// Bytes above 127 are accepted too. Optional, default false.
+        #[serde(default)]
+        high_bytes: bool,
+        /// Longest value. Optional: any length.
+        #[serde(default)]
+        max_len: Option<usize>,
+        /// Reply to another character.
+        error: ReplySpec,
+        /// Reply to a longer value. Optional: `error`.
+        #[serde(default)]
+        too_long: Option<ReplySpec>,
+    },
+    /// Numbers from 0 to 100 separated by single spaces, kept as `%g` prints them.
+    Percentiles {
+        /// Reply to text that is not numbers.
+        error: ReplySpec,
+        /// Reply to a number outside 0 to 100.
+        out_of_range: ReplySpec,
+    },
+    /// A process title template: `{variable}` names a variable, `{{` a brace; what it
+    /// expands to is not blank.
+    TitleTemplate {
+        /// Variables that expand to text.
+        variables: Vec<String>,
+        /// Variables that expand to nothing here (no UNIX socket, say).
+        #[serde(default)]
+        empty: Vec<String>,
+        /// Reply to another value.
+        error: ReplySpec,
+    },
+    /// `class hard soft seconds` groups, as `client-output-buffer-limit` takes them; the
+    /// value kept names every class.
+    BufferLimits {
+        /// Accepted class names (any case) and the class each stands for.
+        classes: Vec<(String, String)>,
+        /// Unit suffixes of the two byte counts.
+        units: Vec<(String, u64)>,
+        /// Reply to words that do not make groups of four.
+        wrong_count: ReplySpec,
+        /// Reply to an unknown class.
+        unknown_class: ReplySpec,
+        /// Reply to a limit or a time that is not one.
+        bad_value: ReplySpec,
+    },
+    /// A fixed number of integers separated by single spaces, kept in canonical form.
+    Integers {
+        /// How many.
+        count: usize,
+        /// Smallest value.
+        min: i64,
+        /// Largest value.
+        max: i64,
+        /// Reply to another number of words.
+        wrong_count: ReplySpec,
+        /// Reply to a word that is not an integer in range.
+        out_of_range: ReplySpec,
+    },
+    /// Listening addresses separated by spaces. A leading `-` lets an address that is not
+    /// this host's pass.
+    BindAddresses {
+        /// The addresses of this host, and names that resolve to them.
+        addresses: Vec<String>,
+        /// Most addresses.
+        max: usize,
+        /// Reply to an address that cannot be bound.
+        failed: ReplySpec,
+        /// Reply to too many.
+        too_many: ReplySpec,
     },
 }
 
@@ -580,18 +661,39 @@ impl ConfigKind {
         (n < range.min || n > range.max).then_some(&range.error)
     }
 
-    /// What `CONFIG SET` keeps for an accepted value, when not the text sent.
-    pub(crate) fn kept(&self, value: &[u8]) -> Option<String> {
-        let ConfigKind::Memory {
-            normalize: true,
-            floor,
-            ..
-        } = self
-        else {
-            return None;
-        };
-        let n = self.bytes(value)?;
-        Some(floor.map_or(n, |f| n.max(f)).to_string())
+    /// What `CONFIG SET` keeps for an accepted value, when not the text sent. `current` is
+    /// the value the parameter holds.
+    pub(crate) fn kept(&self, value: &[u8], current: Option<&str>) -> Option<String> {
+        match self {
+            ConfigKind::Name { c_string: true, .. } => {
+                Some(String::from_utf8_lossy(before_zero(value)).into_owned())
+            }
+            ConfigKind::Memory {
+                normalize: true,
+                floor,
+                ..
+            } => {
+                let n = self.bytes(value)?;
+                Some(floor.map_or(n, |f| n.max(f)).to_string())
+            }
+            ConfigKind::Percentiles { .. } => {
+                let numbers = percentiles(value).ok()?;
+                Some(join(numbers.into_iter().map(six_decimals)))
+            }
+            ConfigKind::Integers { count, .. } => {
+                let numbers = self.integers(value, *count).ok()?;
+                Some(join(numbers.into_iter().map(|n| n.to_string())))
+            }
+            ConfigKind::BufferLimits { classes, .. } => {
+                let changes = self.buffer_limits(value).ok()?;
+                Some(merged_limits(
+                    classes,
+                    current.unwrap_or_default(),
+                    &changes,
+                ))
+            }
+            _ => None,
+        }
     }
 
     /// The reply to a refused value.
@@ -601,14 +703,182 @@ impl ConfigKind {
             | ConfigKind::Integer { error, .. }
             | ConfigKind::Chars { error, .. }
             | ConfigKind::IntegerPairs { error }
-            | ConfigKind::Choice { error, .. } => error,
+            | ConfigKind::Choice { error, .. }
+            | ConfigKind::Name { error, .. }
+            | ConfigKind::Percentiles { error, .. }
+            | ConfigKind::TitleTemplate { error, .. } => error,
+            ConfigKind::BufferLimits { bad_value, .. } => bad_value,
+            ConfigKind::Integers { out_of_range, .. } => out_of_range,
+            ConfigKind::BindAddresses { failed, .. } => failed,
         }
+    }
+
+    /// Every reply the kind can give.
+    pub(crate) fn replies(&self) -> Vec<&ReplySpec> {
+        let mut out = vec![self.error()];
+        match self {
+            ConfigKind::Memory { range, .. } => out.extend(range.iter().map(|r| &r.error)),
+            ConfigKind::Integer { out_of_range, .. } => out.extend(out_of_range),
+            ConfigKind::Name { too_long, .. } => out.extend(too_long),
+            ConfigKind::Percentiles { out_of_range, .. } => out.push(out_of_range),
+            ConfigKind::BufferLimits {
+                wrong_count,
+                unknown_class,
+                ..
+            } => out.extend([wrong_count, unknown_class]),
+            ConfigKind::Integers { wrong_count, .. } => out.push(wrong_count),
+            ConfigKind::BindAddresses { too_many, .. } => out.push(too_many),
+            _ => {}
+        }
+        out
+    }
+
+    fn integers(&self, value: &[u8], count: usize) -> Result<Vec<i64>, &ReplySpec> {
+        let ConfigKind::Integers {
+            min,
+            max,
+            wrong_count,
+            out_of_range,
+            ..
+        } = self
+        else {
+            return Err(self.error());
+        };
+        let words: Vec<&[u8]> = value.split(|&b| b == b' ').collect();
+        if words.len() != count {
+            return Err(wrong_count);
+        }
+        words
+            .iter()
+            .map(|w| {
+                std::str::from_utf8(w)
+                    .ok()
+                    .and_then(|w| w.parse::<i64>().ok())
+                    .filter(|n| (*min..=*max).contains(n))
+                    .ok_or(out_of_range)
+            })
+            .collect()
+    }
+
+    /// The groups of a buffer limit value: class and its three numbers.
+    fn buffer_limits(&self, value: &[u8]) -> Result<Vec<(String, String)>, &ReplySpec> {
+        let ConfigKind::BufferLimits {
+            classes,
+            units,
+            wrong_count,
+            unknown_class,
+            bad_value,
+        } = self
+        else {
+            return Err(self.error());
+        };
+        let words: Vec<&[u8]> = if value.is_empty() {
+            Vec::new()
+        } else {
+            value.split(|&b| b == b' ').collect()
+        };
+        if !words.len().is_multiple_of(4) {
+            return Err(wrong_count);
+        }
+        // The two byte counts, read as memory values are.
+        let memory = ConfigKind::Memory {
+            units: units.clone(),
+            normalize: true,
+            saturate: true,
+            floor: None,
+            error: bad_value.clone(),
+            range: None,
+        };
+        let mut out = Vec::new();
+        for group in words.chunks(4) {
+            let word = |i: usize| group.get(i).copied().unwrap_or_default();
+            let class = classes
+                .iter()
+                .find(|(name, _)| word(0).eq_ignore_ascii_case(name.as_bytes()))
+                .map(|(_, class)| class.clone())
+                .ok_or(unknown_class)?;
+            let hard = memory.bytes(word(1)).ok_or(bad_value)?;
+            let soft = memory.bytes(word(2)).ok_or(bad_value)?;
+            let seconds = std::str::from_utf8(word(3))
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                .filter(|&s| s >= 0)
+                .ok_or(bad_value)?;
+            out.push((class, format!("{hard} {soft} {seconds}")));
+        }
+        Ok(out)
     }
 
     /// The reply refusing `value`, when it is refused.
     pub(crate) fn refusal(&self, value: &[u8]) -> Option<&ReplySpec> {
         if let Some(e) = self.range_error(value) {
             return Some(e);
+        }
+        match self {
+            ConfigKind::Name {
+                extra,
+                high_bytes,
+                max_len,
+                error,
+                too_long,
+                c_string,
+            } => {
+                let value = if *c_string { before_zero(value) } else { value };
+                if max_len.is_some_and(|m| value.len() > m) {
+                    return Some(too_long.as_ref().unwrap_or(error));
+                }
+                let ok = value.iter().all(|&b| {
+                    b.is_ascii_alphanumeric()
+                        || (b.is_ascii() && extra.contains(char::from(b)))
+                        || (*high_bytes && !b.is_ascii())
+                });
+                return (!ok).then_some(error);
+            }
+            ConfigKind::Percentiles {
+                error,
+                out_of_range,
+            } => {
+                return match percentiles(value) {
+                    Ok(_) => None,
+                    Err(true) => Some(out_of_range),
+                    Err(false) => Some(error),
+                };
+            }
+            ConfigKind::TitleTemplate {
+                variables,
+                empty,
+                error,
+            } => return (!title_template(value, variables, empty)).then_some(error),
+            ConfigKind::Integers { count, .. } => return self.integers(value, *count).err(),
+            ConfigKind::BufferLimits { .. } => return self.buffer_limits(value).err(),
+            ConfigKind::BindAddresses {
+                addresses,
+                max,
+                failed,
+                too_many,
+            } => {
+                if value.is_empty() {
+                    return None;
+                }
+                let words: Vec<&[u8]> = value.split(|&b| b == b' ').collect();
+                if words.len() > *max {
+                    return Some(too_many);
+                }
+                // A value of nothing but blanks names the same address over again.
+                let named = words.iter().any(|w| !w.is_empty());
+                let ok = named
+                    && words.iter().all(|w| {
+                        let (optional, a) = match w.split_first() {
+                            Some((b'-', rest)) => (true, rest),
+                            _ => (false, *w),
+                        };
+                        a.is_empty()
+                            || addresses.iter().any(|x| x.as_bytes() == a)
+                            || (optional && is_address(a))
+                    });
+                return (!ok).then_some(failed);
+            }
+            _ => {}
         }
         if self.parse(value).is_some() {
             return None;
@@ -659,8 +929,108 @@ impl ConfigKind {
                 .iter()
                 .any(|v| v.eq_ignore_ascii_case(text))
                 .then_some(0),
+            ConfigKind::Name { .. }
+            | ConfigKind::Percentiles { .. }
+            | ConfigKind::TitleTemplate { .. }
+            | ConfigKind::BufferLimits { .. }
+            | ConfigKind::Integers { .. }
+            | ConfigKind::BindAddresses { .. } => self.refusal(value).is_none().then_some(0),
         }
     }
+}
+
+fn join(words: impl Iterator<Item = String>) -> String {
+    words.collect::<Vec<_>>().join(" ")
+}
+
+/// `value` up to its first zero byte.
+pub(crate) fn before_zero(value: &[u8]) -> &[u8] {
+    value.split(|&b| b == 0).next().unwrap_or_default()
+}
+
+/// Whether `a` reads as a numeric address (the short forms of IPv4 included).
+fn is_address(a: &[u8]) -> bool {
+    !a.is_empty() && a.iter().all(|&b| b.is_ascii_digit() || b == b'.')
+        || std::str::from_utf8(a).is_ok_and(|a| a.parse::<std::net::IpAddr>().is_ok())
+}
+
+/// The numbers of a percentile list; `Err(true)`: a number out of range.
+fn percentiles(value: &[u8]) -> Result<Vec<f64>, bool> {
+    if value.is_empty() {
+        return Ok(Vec::new());
+    }
+    let words: Vec<&[u8]> = value.split(|&b| b == b' ').collect();
+    let mut out = Vec::new();
+    for w in words {
+        let v = crate::values::parse_score(w).ok_or(false)?;
+        if !(0.0..=100.0).contains(&v) {
+            return Err(true);
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+/// Six decimals with the trailing zeros removed.
+fn six_decimals(v: f64) -> String {
+    let text = format!("{v:.6}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// What a process title template expands to is not blank.
+fn title_template(value: &[u8], variables: &[String], empty: &[String]) -> bool {
+    let mut text = false;
+    let mut rest = value;
+    while let Some((&b, tail)) = rest.split_first() {
+        rest = tail;
+        if b != b'{' {
+            text |= !b.is_ascii_whitespace();
+            continue;
+        }
+        if let Some((b'{', tail)) = rest.split_first() {
+            text = true;
+            rest = tail;
+            continue;
+        }
+        let Some(end) = rest.iter().position(|&c| c == b'}') else {
+            return false;
+        };
+        let (name, tail) = rest.split_at(end);
+        rest = tail.get(1..).unwrap_or_default();
+        if variables.iter().any(|v| v.as_bytes() == name) {
+            text = true;
+        } else if !empty.iter().any(|v| v.as_bytes() == name) {
+            return false;
+        }
+    }
+    text
+}
+
+/// `current` with the classes of `changes` replaced, in the order the classes are listed.
+fn merged_limits(
+    classes: &[(String, String)],
+    current: &str,
+    changes: &[(String, String)],
+) -> String {
+    let words: Vec<&str> = current.split(' ').collect();
+    let mut order: Vec<&str> = Vec::new();
+    for (_, class) in classes {
+        if !order.contains(&class.as_str()) {
+            order.push(class);
+        }
+    }
+    join(order.into_iter().filter_map(|class| {
+        let new = changes.iter().rev().find(|(c, _)| c == class);
+        let numbers = match new {
+            Some((_, numbers)) => numbers.clone(),
+            None => words
+                .chunks(4)
+                .find(|g| g.first() == Some(&class))
+                .and_then(|g| g.get(1..))?
+                .join(" "),
+        };
+        Some(format!("{class} {numbers}"))
+    }))
 }
 
 /// `INFO` layout.
@@ -673,7 +1043,8 @@ pub struct InfoSpec {
     pub sections: Vec<InfoSection>,
     /// Sections sent for `INFO` without arguments (and `default`).
     pub default_sections: Vec<String>,
-    /// Per-database line of the keyspace section (`{db}`, `{keys}`, `{expires}`).
+    /// Per-database line of the keyspace section (`{db}`, `{keys}`, `{expires}`,
+    /// `{subexpiry}`: hashes with field expiry).
     pub keyspace_line: Template,
 }
 
@@ -1021,6 +1392,21 @@ pub struct Limits {
     /// timeout"). Optional, default 60000.
     #[serde(default = "default_max_wait_ms")]
     pub max_wait_ms: u64,
+    /// Statements and expressions one script evaluates before it is left unanswered.
+    /// Optional, default 200000.
+    #[serde(default = "default_max_script_steps")]
+    pub max_script_steps: u64,
+    /// Bytes one script allocates before it is left unanswered. Optional, default 1 MiB.
+    #[serde(default = "default_max_script_memory")]
+    pub max_script_memory: usize,
+}
+
+fn default_max_script_steps() -> u64 {
+    200_000
+}
+
+fn default_max_script_memory() -> usize {
+    1 << 20
 }
 
 fn default_max_turn_bytes() -> usize {
@@ -1220,6 +1606,9 @@ pub struct AclRuleErrors {
     pub key_after_all: ReplySpec,
     /// A selector without its closing parenthesis.
     pub unmatched_selector: ReplySpec,
+    /// A first argument after a subcommand. Optional, default `unknown_command`.
+    #[serde(default)]
+    pub first_arg_of_subcommand: Option<ReplySpec>,
 }
 
 /// ACL users the engine keeps: `ACL SETUSER`, `DELUSER`, `USERS`, `LIST`, `GETUSER`,
@@ -1278,6 +1667,34 @@ pub struct AclSpec {
     /// `ACL LOG` entries per scope. Optional, default 128.
     #[serde(default = "default_acl_log")]
     pub max_log: usize,
+    /// The errors of a command the connection's user may not run. Optional; absent:
+    /// permissions are recorded and shown, not enforced.
+    #[serde(default)]
+    pub denied: Option<AclDeniedSpec>,
+}
+
+/// The errors of refused permissions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AclDeniedSpec {
+    /// A command the user may not run (`{arg}` user, `{arg2}` command).
+    pub command: ReplySpec,
+    /// A key the user may not access.
+    pub key: ReplySpec,
+    /// A channel the user may not access.
+    pub channel: ReplySpec,
+    /// A queued command the user may no longer run at `EXEC`. Optional, default `command`.
+    #[serde(default)]
+    pub exec_command: Option<ReplySpec>,
+    /// The same for a key. Optional, default `key`.
+    #[serde(default)]
+    pub exec_key: Option<ReplySpec>,
+    /// The same for a channel. Optional, default `channel`.
+    #[serde(default)]
+    pub exec_channel: Option<ReplySpec>,
+    /// The error `redis.call` raises for one of these (`{message}`: the error without its
+    /// code).
+    pub script: String,
 }
 
 fn default_rule_order() -> Vec<AclRuleKind> {
@@ -1316,9 +1733,33 @@ pub struct AclLogSpec {
     /// Optional, default 0 (no grouping).
     #[serde(default)]
     pub group_ms: u64,
+    /// The newest entries looked at for one to share. Optional, default 0 (all).
+    #[serde(default)]
+    pub group_scan: usize,
     /// Entries listed by `ACL LOG` without a count. Optional, default 10.
     #[serde(default = "default_log_count")]
     pub default_count: usize,
+    /// The words of an entry for a refused command. Optional; absent: none is logged.
+    #[serde(default)]
+    pub denied: Option<AclLogDenials>,
+}
+
+/// `{reason}` and `{context}` of the entries for refused commands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AclLogDenials {
+    /// Reason: the command.
+    pub command_reason: String,
+    /// Reason: a key.
+    pub key_reason: String,
+    /// Reason: a channel.
+    pub channel_reason: String,
+    /// Context: a command of its own.
+    pub toplevel: String,
+    /// Context: inside `MULTI`.
+    pub multi: String,
+    /// Context: inside a script.
+    pub script: String,
 }
 
 fn default_log_count() -> usize {
@@ -1882,14 +2323,7 @@ impl RedisPersona {
         }
         for c in &self.config {
             if let Some(k) = &c.kind {
-                if let ConfigKind::Integer {
-                    out_of_range: Some(e),
-                    ..
-                } = k
-                {
-                    replies.push(("config.kind.out_of_range", e));
-                }
-                replies.push(("config.kind", k.error()));
+                replies.extend(k.replies().into_iter().map(|r| ("config.kind", r)));
             }
             if let Some(e) = &c.set_error {
                 replies.push(("config.set_error", e));

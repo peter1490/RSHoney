@@ -2,7 +2,7 @@
 //! number formats they are answered in.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use bytes::Bytes;
 
@@ -81,6 +81,14 @@ impl ZSet {
         let (k, old) = self.scores.remove_entry(member)?;
         self.order.remove(&(old, k));
         Some(old.get())
+    }
+
+    /// Members with a score in `[from, to)`, in order.
+    pub(crate) fn within(&self, from: f64, to: f64) -> impl Iterator<Item = (&Bytes, f64)> {
+        self.order
+            .range((Score(from), Bytes::new())..)
+            .take_while(move |(s, _)| s.get() < to)
+            .map(|(s, m)| (m, s.get()))
     }
 
     /// Members in order.
@@ -174,44 +182,7 @@ pub(crate) fn parse_u64(t: &str) -> Option<u64> {
     t.parse().ok()
 }
 
-/// Entries of a stream and what it remembers about them.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Stream {
-    pub(crate) entries: BTreeMap<StreamId, Vec<(Bytes, Bytes)>>,
-    pub(crate) last_id: StreamId,
-    pub(crate) entries_added: u64,
-    pub(crate) max_deleted: StreamId,
-    /// Consumer groups created: name and last delivered identifier.
-    pub(crate) groups: Vec<(Bytes, StreamId)>,
-}
-
-/// Bytes counted for one stream entry.
-pub(crate) fn entry_bytes(fields: &[(Bytes, Bytes)]) -> usize {
-    fields
-        .iter()
-        .map(|(f, v)| f.len() + v.len() + 16)
-        .sum::<usize>()
-        + 24
-}
-
-impl Stream {
-    /// Entries held.
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub(crate) fn size(&self) -> usize {
-        self.entries.values().map(|f| entry_bytes(f)).sum::<usize>()
-            + self.groups.iter().map(|(n, _)| n.len() + 24).sum::<usize>()
-    }
-
-    /// Removes `id`, remembering the largest removed identifier.
-    pub(crate) fn remove(&mut self, id: StreamId) -> Option<usize> {
-        let f = self.entries.remove(&id)?;
-        self.max_deleted = self.max_deleted.max(id);
-        Some(entry_bytes(&f))
-    }
-}
+pub(crate) use crate::stream_data::{Stream, entry_bytes};
 
 /// A score as Redis writes it (`addReplyDouble`): integers within ±2^62 as integers, else the
 /// shortest digits laid out as `fpconv_dtoa` does.

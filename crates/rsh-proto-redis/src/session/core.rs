@@ -12,6 +12,7 @@ use super::server::Prop;
 use super::{Done, KErr, Reply, Session, arg, bulk, count, int, null, parse_int, upper};
 use crate::data_types::CoreSpec;
 use crate::events::EndReason;
+use crate::hash_value::HashValue;
 use crate::keyspace::{Slot, Stored};
 use crate::persona::ReplySpec;
 use crate::resp::Value;
@@ -201,7 +202,7 @@ impl Session {
         Done::reply(self.err(&p.errors.syntax, canon, args))
     }
 
-    fn not_int(&mut self, canon: &str, args: &[Bytes]) -> Done {
+    pub(super) fn not_int(&mut self, canon: &str, args: &[Bytes]) -> Done {
         let p = std::sync::Arc::clone(&self.p);
         Done::reply(self.err(&p.errors.not_integer, canon, args))
     }
@@ -237,12 +238,11 @@ impl Session {
             "msetex" => self.msetex(c, canon, args),
             "incrbyfloat" | "hincrbyfloat" => return self.incr_float(c, canon, args),
             "delex" => return self.delex(c, canon, args),
-            "digest" => {
-                if self.read(arg(args, 1)).is_some() {
-                    return None;
-                }
-                Done::reply(null())
-            }
+            "digest" => match self.read(arg(args, 1)).map(|s| s.data) {
+                None => Done::reply(null()),
+                Some(Stored::Str(v)) => Done::reply(bulk(Bytes::from(digest_of(&v)))),
+                Some(_) => self.wrong(canon, args),
+            },
             "set" => return self.set_if(c, canon, args),
             "lcs" => return self.lcs(c, canon, args),
             "sort" | "sort_ro" => return self.sort(c, canon, args),
@@ -254,10 +254,21 @@ impl Session {
             "client" => return self.client_more(c, canon, args),
             "acl" => return self.acl_more(c, canon, args),
             "command" => return self.command_more(c, canon, args),
-            "slowlog" => return self.slowlog_more(c, canon, args),
+            "lolwut" => return self.lolwut(c, canon, args),
+            "slowlog" => {
+                return self
+                    .slowlog_cmd(args)
+                    .or_else(|| self.slowlog_more(c, canon, args));
+            }
             "latency" => return self.latency_more(c, canon, args),
             "migrate" => return self.migrate(c, canon, args),
-            "restore" | "restore-asking" => return self.restore(c, canon, args),
+            "restore" | "restore-asking" => {
+                return match &c.dump {
+                    Some(dump) => self.restore_cmd(c, dump, canon, args),
+                    None => self.restore(c, canon, args),
+                };
+            }
+            "dump" if c.dump.is_some() => self.dump_cmd(c.dump.as_deref()?, args),
             "dump" => {
                 if self.read(arg(args, 1)).is_some() {
                     return None;
@@ -265,13 +276,19 @@ impl Session {
                 Done::reply(null())
             }
             "httl" | "hpttl" | "hexpiretime" | "hpexpiretime" | "hpersist" | "hexpire"
-            | "hpexpire" | "hexpireat" | "hpexpireat" | "hgetdel" | "hgetex" => {
-                return self.hash_fields(c, canon, args);
+            | "hpexpire" | "hexpireat" | "hpexpireat" | "hgetdel" | "hgetex" | "hsetex" => {
+                let hash = p.data_types.hash_commands.as_ref()?;
+                if let Some(expiry) = &hash.expiry {
+                    self.hash_expiry_cmd(expiry, c, canon, args)
+                } else if canon == "hsetex" {
+                    return self.hsetex(c, canon, args);
+                } else {
+                    return self.hash_fields(c, canon, args);
+                }
             }
-            "hsetex" => return self.hsetex(c, canon, args),
             "xgroup" | "xinfo" | "xack" | "xpending" | "xclaim" | "xautoclaim" | "xreadgroup"
             | "xsetid" => return self.stream_groups(c, canon, args),
-            "geodist" | "geopos" | "geohash" | "geosearch" => {
+            "geodist" | "geopos" | "geohash" | "geosearch" if p.data_types.geo.is_none() => {
                 return self.geo(canon, args);
             }
             "script" => {
@@ -529,7 +546,7 @@ impl Session {
             Some(Slot {
                 data: Stored::Str(b),
                 expire_at_ms,
-            }) if !hash => Some((Some(b), Vec::new(), expire_at_ms)),
+            }) if !hash => Some((Some(b), HashValue::default(), expire_at_ms)),
             Some(Slot {
                 data: Stored::Hash(kv),
                 expire_at_ms,
@@ -540,7 +557,7 @@ impl Session {
             )),
             Some(_) => return Some(self.wrong(canon, args)),
         };
-        let (old, mut kv, expire_at_ms) = current.unwrap_or((None, Vec::new(), None));
+        let (old, mut kv, expire_at_ms) = current.unwrap_or((None, HashValue::default(), None));
         let cur = match old.as_deref().map(parse_decimal) {
             None => 0,
             Some(Float::Finite(v)) => v,
@@ -591,7 +608,7 @@ impl Session {
         Some(Done::reply(bulk(text)))
     }
 
-    /// `DELEX` with the value conditions; a digest condition is not computed.
+    /// `DELEX` with the value conditions.
     fn delex(&mut self, c: &CoreSpec, canon: &str, args: &[Bytes]) -> Option<Done> {
         let key = arg(args, 1).to_vec();
         let slot = self.read(&key);
@@ -612,10 +629,14 @@ impl Session {
                         Some((cur.as_ref() == value) == (op == "IFEQ"))
                     }
                     "IFDEQ" | "IFDNE" => {
-                        if !is_digest(value) {
+                        let Stored::Str(cur) = &slot.data else {
+                            return Some(self.core_reply(&c.delex_type, canon, args, &[]));
+                        };
+                        if value.len() != DIGEST_LEN {
                             return Some(self.core_reply(&c.digest_format, canon, args, &[]));
                         }
-                        return None;
+                        let same = digest_of(cur).as_bytes().eq_ignore_ascii_case(value);
+                        Some(same == (op == "IFDEQ"))
                     }
                     _ => {
                         if !matches!(slot.data, Stored::Str(_)) {
@@ -625,7 +646,10 @@ impl Session {
                     }
                 }
             }
-            _ => return Some(self.syntax(canon, args)),
+            _ => {
+                let p = std::sync::Arc::clone(&self.p);
+                return Some(Done::reply(self.err(&p.errors.wrong_arity, canon, args)));
+            }
         };
         if cond == Some(false) {
             self.prop = Prop::Nothing;
@@ -642,7 +666,7 @@ impl Session {
         }
     }
 
-    /// `SET` with `IFEQ` or `IFNE`; `None`: without a condition, as before.
+    /// `SET` with a value or digest condition; `None`: without a condition, as before.
     fn set_if(&mut self, c: &CoreSpec, canon: &str, args: &[Bytes]) -> Option<Done> {
         let cond_at = (3..args.len()).find(|&i| {
             ["IFEQ", "IFNE", "IFDEQ", "IFDNE"]
@@ -650,24 +674,20 @@ impl Session {
                 .any(|o| arg(args, i).eq_ignore_ascii_case(o.as_bytes()))
         })?;
         let op = upper(arg(args, cond_at));
-        let Some(want) = args.get(cond_at + 1).cloned() else {
+        let Some(mut want) = args.get(cond_at + 1).cloned() else {
             return Some(self.syntax(canon, args));
         };
-        if op.starts_with("IFD") {
-            if !is_digest(&want) {
-                return Some(self.core_reply(&c.digest_format, canon, args, &[]));
-            }
-            return None;
-        }
         let (mut get, mut keepttl) = (false, false);
         let mut exp: Option<(i64, bool, bool)> = None;
         let mut i = 3;
         while i < args.len() {
-            if i == cond_at {
+            let opt = upper(arg(args, i));
+            // The same condition may be repeated; the last value counts.
+            if opt == op && i + 1 < args.len() {
+                want = args.get(i + 1).cloned().unwrap_or_default();
                 i += 2;
                 continue;
             }
-            let opt = upper(arg(args, i));
             match opt.as_str() {
                 "GET" => get = true,
                 "KEEPTTL" if exp.is_none() => keepttl = true,
@@ -695,11 +715,17 @@ impl Session {
             }) => (Some(b), expire_at_ms),
             Some(_) => return Some(self.wrong(canon, args)),
         };
-        let matches = match (&old, op.as_str()) {
-            (Some(cur), "IFEQ") => *cur == want,
-            (None, "IFEQ") => false,
-            (Some(cur), _) => *cur != want,
-            (None, _) => true,
+        let by_digest = op.starts_with("IFD");
+        if by_digest && old.is_some() && want.len() != DIGEST_LEN {
+            return Some(self.core_reply(&c.digest_format, canon, args, &[]));
+        }
+        let wants_equal = op.ends_with("EQ");
+        let matches = match &old {
+            None => !wants_equal,
+            Some(cur) if by_digest => {
+                digest_of(cur).as_bytes().eq_ignore_ascii_case(&want) == wants_equal
+            }
+            Some(cur) => (*cur == want) == wants_equal,
         };
         let reply = |s: &Session, written: bool, old: Option<Bytes>| match (get, written) {
             (true, _) => Done::reply(Reply::V(old.map_or(Value::Null, Value::Bulk))),
@@ -1329,7 +1355,9 @@ impl Session {
                         "TYPE" => !Self::known_client_type(v),
                         "USER" => !self.acl_user_exists(v),
                         "MAXAGE" => !parse_int(v).is_some_and(|n| n > 0),
-                        _ => false,
+                        "ADDR" | "LADDR" | "SKIPME" => false,
+                        // The filters are read in order: an unknown one ends the reading.
+                        _ => return None,
                     };
                     if bad && f.len() == 2 {
                         let text = super::lossy(v);
@@ -1337,6 +1365,10 @@ impl Session {
                             "ID" => &c.client_id_positive,
                             "TYPE" => &c.client_type_unknown,
                             "USER" => &c.client_no_user,
+                            _ if parse_int(v).is_some() => c
+                                .client_maxage_positive
+                                .as_ref()
+                                .unwrap_or(&c.client_maxage),
                             _ => &c.client_maxage,
                         };
                         return Some(self.core_reply(spec, canon, args, &[&text]));
@@ -1347,10 +1379,12 @@ impl Session {
             "LIST" if args.len() > 2 => return self.client_list(c, canon, args),
             "SETINFO" if args.len() == 4 => {
                 let attr = arg(args, 2).to_ascii_lowercase();
+                let value = crate::persona::before_zero(arg(args, 3));
                 if (attr == b"lib-name" || attr == b"lib-ver")
-                    && arg(args, 3).iter().any(|&b| !(b'!'..=b'~').contains(&b))
+                    && value.iter().any(|&b| !(b'!'..=b'~').contains(&b))
                 {
-                    let attr = super::lossy(&attr);
+                    // Named as the client spelled it.
+                    let attr = super::lossy(arg(args, 2));
                     self.core_reply(&c.client_info_chars, canon, args, &[&attr])
                 } else {
                     return None;
@@ -1606,19 +1640,18 @@ impl Session {
                 }
                 let entry = entry?;
                 let keys = keys_of(&command, entry, words)?;
-                let categories: Vec<String> = entry_field(entry, 6)?
-                    .iter()
-                    .filter_map(|v| text_of(v))
-                    .map(|b| {
-                        String::from_utf8_lossy(b.strip_prefix(b"@").unwrap_or(b)).into_owned()
-                    })
-                    .collect();
+                let categories = command_categories(entry);
                 let user = super::lossy(arg(args, 2));
                 Some(
-                    match self.acl_dryrun(&user, &command, &categories, &keys)? {
+                    match self.acl_dryrun(&user, &command, &categories, &keys, words)? {
                         Ok(()) => self.ok_done(),
                         Err(Denied::Command) => {
                             self.core_reply(&c.dryrun_no_command, canon, args, &[&user, &command])
+                        }
+                        Err(Denied::Channel(channel)) => {
+                            let channel = super::lossy(&channel);
+                            let spec = c.dryrun_no_channel.as_ref()?;
+                            self.core_reply(spec, canon, args, &[&user, &channel])
                         }
                         Err(Denied::Key(key)) => {
                             let key = super::lossy(&key);
@@ -1629,6 +1662,41 @@ impl Session {
             }
             _ => None,
         }
+    }
+
+    /// `LOLWUT [VERSION n [size…]]`.
+    fn lolwut(&mut self, c: &CoreSpec, canon: &str, args: &[Bytes]) -> Option<Done> {
+        let p = std::sync::Arc::clone(&self.p);
+        let spec = p.data_types.lolwut.as_ref()?;
+        let named = args.len() >= 3 && arg(args, 1).eq_ignore_ascii_case(b"VERSION");
+        let version = if named {
+            let Some(n) = parse_int(arg(args, 2)) else {
+                return Some(self.core_reply(&spec.not_integer, canon, args, &[]));
+            };
+            n
+        } else {
+            spec.default_version
+        };
+        let Some(drawn) = spec.versions.iter().find(|v| v.version == version) else {
+            return Some(self.core_reply(&spec.other, canon, args, &[]));
+        };
+        let sizes = args.get(3..).filter(|_| named).unwrap_or_default();
+        if drawn.sizes && !sizes.is_empty() {
+            if sizes.iter().any(|a| parse_int(a).is_none()) {
+                return Some(self.core_reply(&spec.not_integer, canon, args, &[]));
+            }
+            return None;
+        }
+        let mut random = [0u8; 8];
+        self.env.fill_random(&mut random);
+        let at =
+            u64::from_le_bytes(random).checked_rem(u64::try_from(drawn.outputs.len()).ok()?)?;
+        let text = drawn.outputs.get(usize::try_from(at).ok()?)?;
+        let _ = c;
+        Some(Done::reply(Reply::V(Value::Verbatim {
+            format: *b"txt",
+            text: Bytes::copy_from_slice(text.as_bytes()),
+        })))
     }
 
     /// `COMMAND GETKEYS`, `GETKEYSANDFLAGS` (from the table's key specifications) and an
@@ -1795,7 +1863,7 @@ impl Session {
     }
 
     /// The `FIELDS n field…` of the hash field commands; `Err` is the refusal.
-    fn hash_field_args<'a>(
+    pub(super) fn hash_field_args<'a>(
         &mut self,
         c: &CoreSpec,
         canon: &str,
@@ -1923,7 +1991,7 @@ impl Session {
         };
         let key = arg(args, 1).to_vec();
         let (mut kv, expire_at_ms) = match self.read(&key) {
-            None => (Vec::new(), None),
+            None => (HashValue::default(), None),
             Some(Slot {
                 data: Stored::Hash(kv),
                 expire_at_ms,
@@ -1984,7 +2052,10 @@ impl Session {
 
     /// Consumer group commands where the key holds no stream.
     fn stream_groups(&mut self, c: &CoreSpec, canon: &str, args: &[Bytes]) -> Option<Done> {
-        self.p.data_types.streams.as_ref()?;
+        // A persona with consumer groups answers these itself, keys or no keys.
+        if self.p.data_types.streams.as_ref()?.groups.is_some() {
+            return None;
+        }
         let p = std::sync::Arc::clone(&self.p);
         let sub = upper(arg(args, 1));
         let (key, group) = match canon {
@@ -2065,8 +2136,12 @@ fn pairs_of(args: &[Bytes]) -> Vec<(Bytes, Bytes)> {
         .collect()
 }
 
-fn is_digest(s: &[u8]) -> bool {
-    s.len() == 16 && s.iter().all(u8::is_ascii_hexdigit)
+/// Characters of a digest condition: only the length is checked.
+const DIGEST_LEN: usize = 16;
+
+/// The digest of a string value: its XXH3, in hexadecimal.
+fn digest_of(value: &[u8]) -> String {
+    format!("{:016x}", twox_hash::XxHash3_64::oneshot(value))
 }
 
 /// One common run of `LCS`, as `IDX` reports it.
@@ -2130,7 +2205,7 @@ fn lcs_of(a: &[u8], b: &[u8]) -> (usize, Vec<Match>, Vec<u8>) {
     (length, matches, out)
 }
 
-fn entry_int(entry: &Value, at: usize) -> Option<i64> {
+pub(super) fn entry_int(entry: &Value, at: usize) -> Option<i64> {
     match entry {
         Value::Array(f) => match f.get(at) {
             Some(Value::Integer(n)) => Some(*n),
@@ -2174,9 +2249,23 @@ fn int_of(v: Option<&Value>) -> Option<i64> {
     }
 }
 
+/// The ACL categories of a command (element 6 of its `COMMAND` entry), without the `@`.
+pub(super) fn command_categories(entry: &Value) -> Vec<String> {
+    entry_field(entry, 6).map_or_else(Vec::new, |list| {
+        list.iter()
+            .filter_map(text_of)
+            .map(|b| String::from_utf8_lossy(b.strip_prefix(b"@").unwrap_or(b)).into_owned())
+            .collect()
+    })
+}
+
 /// The keys of a command by the table's key specifications (element 8 of its `COMMAND` entry),
 /// with their flags; `None`: not computed here.
-fn keys_of(name: &str, entry: &Value, words: &[Bytes]) -> Option<Vec<(Bytes, Vec<String>)>> {
+pub(super) fn keys_of(
+    name: &str,
+    entry: &Value,
+    words: &[Bytes],
+) -> Option<Vec<(Bytes, Vec<String>)>> {
     let argc = i64::try_from(words.len()).ok()?;
     let at = |i: i64| usize::try_from(i).ok().and_then(|i| words.get(i));
     let flag_names = |spec: &Value| -> Vec<String> {

@@ -368,6 +368,7 @@ impl Session {
             .bytes_at(&key)
             .ok()
             .map_or(need, |b| need.saturating_sub(b.map_or(0, |b| b.len())));
+        let before = self.string_before(&key);
         let r = self.view(|v| {
             v.update_slot(db, &key, grow, |slot| {
                 let fresh = slot.is_none();
@@ -413,6 +414,7 @@ impl Session {
             Ok((old, changed)) => {
                 // The server holds the string raw from here on, changed or not.
                 self.mark_raw(&key);
+                self.mark_grown(&key, before);
                 if !changed {
                     self.prop = Prop::Nothing;
                 }
@@ -529,6 +531,7 @@ impl Session {
         let old_len = current.map(|b| b.len());
         let grow = need.saturating_sub(old_len.unwrap_or(0));
         let db = self.db;
+        let before = self.string_before(&key);
         let r = self.view(|v| {
             v.update_slot(db, &key, grow, |slot| {
                 let fresh = slot.is_none();
@@ -569,6 +572,7 @@ impl Session {
             Err(e) => Done::reply(self.kerr(e, canon, args)),
             Ok((out, changed)) => {
                 self.mark_raw(&key);
+                self.mark_grown(&key, before);
                 if !changed {
                     self.prop = Prop::Nothing;
                 }

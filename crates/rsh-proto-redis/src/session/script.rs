@@ -1,15 +1,18 @@
-//! The scripts the decoy can answer: one `return` of a literal, of an argument or of a single
+//! Scripts and functions. With `data_types.lua` they are compiled and run by [`crate::lua`];
+//! without it, the decoy answers one `return` of a literal, of an argument or of a single
 //! command, the refusals a sandbox gives, and libraries whose functions return a constant.
-//! Nothing else of Lua is interpreted.
+
+use std::sync::Arc;
 
 use bytes::Bytes;
 
 use super::server::Prop;
 use super::{Done, Reply, Session, arg, arity_ok, bulk, has_flag, parse_int, upper};
-use crate::data_types::CoreSpec;
+use crate::data_types::{CoreSpec, LuaSpec};
 use crate::events::{AnomalyKind, Outcome, RedisEventKind};
-use crate::persona::ReplySpec;
-use crate::resp::Value;
+use crate::lua::{self, LoadFailure, Refusal};
+use crate::persona::{RedisPersona, ReplySpec};
+use crate::resp::{self, Value};
 use crate::state::{FunctionLibrary, LibraryFunction};
 
 /// Longest script or library that is read.
@@ -20,6 +23,10 @@ const MAX_DEPTH: usize = 8;
 const MAX_LIBRARIES: usize = 16;
 /// Functions of one library.
 const MAX_FUNCTIONS: usize = 32;
+/// Longest script that is compiled.
+const MAX_SOURCE: usize = 64 * 1024;
+/// Commands one script runs.
+const MAX_CALLS: u32 = 1000;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Tok {
@@ -397,10 +404,14 @@ enum LoadError {
     Engine(String),
     NameChars,
     NoFunctions,
+    /// A library of that name is loaded and `REPLACE` was not given.
+    Exists(String),
+    /// The whole text of the error.
+    Text(Vec<u8>),
 }
 
-/// Reads a library; `Ok(None)`: code beyond what is read.
-fn parse_library(code: &[u8]) -> Result<Option<FunctionLibrary>, LoadError> {
+/// The metadata of a library: its name and the code below the first line.
+fn metadata(code: &[u8]) -> Result<(String, &[u8]), LoadError> {
     let Some(body) = code.strip_prefix(b"#!") else {
         return Err(LoadError::NoMetadata);
     };
@@ -420,6 +431,12 @@ fn parse_library(code: &[u8]) -> Result<Option<FunctionLibrary>, LoadError> {
     if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
         return Err(LoadError::NameChars);
     }
+    Ok((name.to_owned(), rest))
+}
+
+/// Reads a library; `Ok(None)`: code beyond what is read.
+fn parse_library(code: &[u8]) -> Result<Option<FunctionLibrary>, LoadError> {
+    let (name, rest) = metadata(code)?;
     let Ok(text) = std::str::from_utf8(code) else {
         return Ok(None);
     };
@@ -451,7 +468,7 @@ fn parse_library(code: &[u8]) -> Result<Option<FunctionLibrary>, LoadError> {
         return Err(LoadError::NoFunctions);
     }
     Ok(Some(FunctionLibrary {
-        name: name.to_owned(),
+        name,
         code: text.to_owned(),
         functions,
     }))
@@ -598,6 +615,9 @@ impl Session {
         let nk = usize::try_from(parse_int(arg(args, 2))?).ok()?;
         let rest = args.get(3..)?;
         let (keys, argv) = (rest.get(..nk)?, rest.get(nk..)?);
+        if let Some(spec) = p.data_types.lua.as_deref() {
+            return self.run_lua(spec, c, canon, [keys, argv], sha, body);
+        }
         let t = tokens(body)?;
         let readonly = canon.ends_with("_ro");
         if let Some(refused) = sandbox_refusal(&t) {
@@ -655,6 +675,12 @@ impl Session {
         if readonly && has_flag(&flags, "write") {
             return Some(self.script_error(&c.script_write_ro, canon, args, "", sha));
         }
+        // What a refused user's script is told is not captured on this path.
+        if Self::full_name(&p, &inner)
+            .is_some_and(|full| self.acl_denial(&full, &flags, &inner).is_some())
+        {
+            return None;
+        }
         // A script talks to the server in RESP2 whatever the client speaks.
         let proto = std::mem::replace(&mut self.proto, 2);
         self.prop = Prop::AsSent;
@@ -682,6 +708,78 @@ impl Session {
         } else {
             Done::reply(Reply::V(Value::NullBulk))
         })
+    }
+
+    fn lua_limits(&self) -> lua::Limits {
+        lua::Limits {
+            steps: self.p.limits.max_script_steps,
+            memory: self.p.limits.max_script_memory,
+        }
+    }
+
+    /// The error of a script the server does not take: its first line or a syntax error.
+    pub(super) fn script_refusal(&self, body: &[u8]) -> Option<Reply> {
+        let p = Arc::clone(&self.p);
+        let spec = p.data_types.lua.as_deref()?;
+        match prepare(spec, body) {
+            Err(Some(text)) => Some(Reply::V(Value::Error(Bytes::from(text)))),
+            _ => None,
+        }
+    }
+
+    fn run_lua(
+        &mut self,
+        spec: &LuaSpec,
+        c: &CoreSpec,
+        canon: &str,
+        arguments: [&[Bytes]; 2],
+        sha: &str,
+        body: &[u8],
+    ) -> Option<Done> {
+        let (code, flags) = match prepare(spec, body) {
+            Ok(p) => p,
+            Err(Some(text)) => {
+                self.prop = Prop::Nothing;
+                return Some(Done::reply(Reply::V(Value::Error(Bytes::from(text)))));
+            }
+            Err(None) => return None,
+        };
+        let read_only_command = canon.ends_with("_ro");
+        let no_writes = flags
+            .as_ref()
+            .is_some_and(|f| f.iter().any(|x| x == "no-writes"));
+        // A script that declares its flags and may write is not run by the `_RO` commands.
+        if read_only_command && flags.is_some() && !no_writes {
+            return Some(Done::reply(self.err(&c.function_write_ro, canon, &[])));
+        }
+        let limits = self.lua_limits();
+        let (outcome, writes) = self.hosted(read_only_command || no_writes, |host| {
+            lua::run(spec, host, limits, code, arguments, sha)
+        });
+        self.prop = propagation(writes);
+        answer(outcome)
+    }
+
+    /// Runs `f` with a host that executes commands on this session; also the writes it made.
+    fn hosted<T>(
+        &mut self,
+        read_only: bool,
+        f: impl FnOnce(&mut (dyn lua::Host + Send)) -> T,
+    ) -> (T, Vec<Vec<Bytes>>) {
+        let db = self.db;
+        let persona = Arc::clone(&self.p);
+        let mut host = ScriptHost {
+            session: self,
+            p: persona,
+            read_only,
+            calls: 0,
+            writes: Vec::new(),
+        };
+        let out = f(&mut host);
+        let writes = host.writes;
+        // `SELECT` in a script lasts as long as the script.
+        self.db = db;
+        (out, writes)
     }
 
     fn libraries(&self) -> Vec<FunctionLibrary> {
@@ -817,12 +915,19 @@ impl Session {
         let error = |s: &mut Self, spec: &ReplySpec, name: &str| {
             s.script_error(spec, canon, args, name, "")
         };
-        let done = match parse_library(&code) {
+        let p = Arc::clone(&self.p);
+        let parsed = match p.data_types.lua.as_deref() {
+            Some(spec) => self.load_library(spec, &code, replace),
+            None => parse_library(&code),
+        };
+        let done = match parsed {
             Err(LoadError::NoMetadata) => error(self, &c.library_no_metadata, ""),
             Err(LoadError::NoName) => error(self, &c.library_no_name, ""),
             Err(LoadError::Engine(e)) => error(self, &c.library_engine, &e),
             Err(LoadError::NameChars) => error(self, &c.library_name_chars, ""),
             Err(LoadError::NoFunctions) => error(self, &c.no_functions, ""),
+            Err(LoadError::Exists(name)) => error(self, &c.library_exists, &name),
+            Err(LoadError::Text(text)) => Done::reply(Reply::V(Value::Error(Bytes::from(text)))),
             Ok(None) => return None,
             Ok(Some(lib)) => {
                 let max = self.p.limits.max_state_value;
@@ -866,6 +971,73 @@ impl Session {
         Some(done)
     }
 
+    /// Reads a library by running its top level; `Ok(None)`: it is beyond what is run.
+    fn load_library(
+        &mut self,
+        spec: &LuaSpec,
+        code: &[u8],
+        replace: bool,
+    ) -> Result<Option<FunctionLibrary>, LoadError> {
+        let (name, rest) = metadata(code)?;
+        if !replace && self.libraries().iter().any(|l| l.name == name) {
+            return Err(LoadError::Exists(name));
+        }
+        let (Ok(text), true) = (std::str::from_utf8(code), rest.len() <= MAX_SOURCE) else {
+            return Ok(None);
+        };
+        let limits = self.lua_limits();
+        let (loaded, _) = self.hosted(true, |host| lua::load(spec, host, limits, rest));
+        let registered = match loaded {
+            Ok(r) => r,
+            Err(LoadFailure::Compile(fault)) => {
+                return Err(LoadError::Text(lua::fill(
+                    &spec.compile_function,
+                    &[
+                        ("line", fault.line.to_string().as_bytes()),
+                        ("message", &lua::compile_message(spec, &fault)),
+                    ],
+                )));
+            }
+            Err(LoadFailure::Error(text)) => return Err(LoadError::Text(text)),
+            Err(LoadFailure::Unsupported) => return Ok(None),
+        };
+        if registered.is_empty() {
+            return Err(LoadError::NoFunctions);
+        }
+        let functions = registered
+            .into_iter()
+            .map(|r| LibraryFunction {
+                name: r.name,
+                description: r.description,
+                flags: r.flags,
+                ..LibraryFunction::default()
+            })
+            .collect();
+        Ok(Some(FunctionLibrary {
+            name,
+            code: text.to_owned(),
+            functions,
+        }))
+    }
+
+    /// `FCALL` of a function of a library that is run.
+    fn call_function(
+        &mut self,
+        spec: &LuaSpec,
+        library: &FunctionLibrary,
+        function: &LibraryFunction,
+        arguments: [&[Bytes]; 2],
+    ) -> Option<Done> {
+        let (_, rest) = metadata(library.code.as_bytes()).ok()?;
+        let read_only = function.flags.iter().any(|x| x == "no-writes");
+        let limits = self.lua_limits();
+        let (outcome, writes) = self.hosted(read_only, |host| {
+            lua::call(spec, host, limits, rest, &function.name, arguments)
+        });
+        self.prop = propagation(writes);
+        answer(outcome)
+    }
+
     fn emit_library(&mut self, args: &[Bytes], code: &[u8], answered: bool) {
         self.emit(RedisEventKind::Script {
             command: "FUNCTION LOAD".into(),
@@ -882,27 +1054,44 @@ impl Session {
     pub(super) fn fcall(&mut self, c: &CoreSpec, canon: &str, args: &[Bytes]) -> Option<Done> {
         let p = std::sync::Arc::clone(&self.p);
         let name = arg(args, 1);
-        let found = self
-            .libraries()
-            .into_iter()
-            .find_map(|l| l.functions.into_iter().find(|f| f.name.as_bytes() == name));
+        let found = self.libraries().into_iter().find_map(|l| {
+            let f = l.functions.iter().find(|f| f.name.as_bytes() == name)?;
+            let f = f.clone();
+            Some((l, f))
+        });
         let done = match found {
-            None => Done::reply(self.err(&c.function_not_found, canon, args)),
-            Some(f) => match parse_int(arg(args, 2)) {
-                None => Done::reply(self.err(&c.bad_numkeys, canon, args)),
-                Some(n) if n < 0 => Done::reply(self.err(&p.errors.numkeys_negative, canon, args)),
+            None => Some(Done::reply(self.err(&c.function_not_found, canon, args))),
+            Some((library, f)) => match parse_int(arg(args, 2)) {
+                None => Some(Done::reply(self.err(&c.bad_numkeys, canon, args))),
+                Some(n) if n < 0 => Some(Done::reply(self.err(
+                    &p.errors.numkeys_negative,
+                    canon,
+                    args,
+                ))),
                 Some(n) if usize::try_from(n).is_ok_and(|n| n > args.len().saturating_sub(3)) => {
-                    Done::reply(self.err(&p.errors.numkeys_too_large, canon, args))
+                    Some(Done::reply(self.err(
+                        &p.errors.numkeys_too_large,
+                        canon,
+                        args,
+                    )))
                 }
                 Some(_) if canon == "fcall_ro" && !f.flags.iter().any(|x| x == "no-writes") => {
-                    Done::reply(self.err(&c.function_write_ro, canon, args))
+                    Some(Done::reply(self.err(&c.function_write_ro, canon, args)))
                 }
-                Some(_) => {
-                    let t = tokens(f.returns.as_bytes())?;
-                    let value = Parser { t: &t, i: 0 }.expr(MAX_DEPTH)?;
-                    self.prop = Prop::Nothing;
-                    Done::reply(Reply::V(convert(&value, &[], &[])?))
-                }
+                Some(n) => match p.data_types.lua.as_deref() {
+                    Some(spec) => {
+                        let rest = args.get(3..).unwrap_or(&[]);
+                        let n = usize::try_from(n).unwrap_or(0).min(rest.len());
+                        let (keys, argv) = rest.split_at(n);
+                        self.call_function(spec, &library, &f, [keys, argv])
+                    }
+                    None => {
+                        let t = tokens(f.returns.as_bytes())?;
+                        let value = Parser { t: &t, i: 0 }.expr(MAX_DEPTH)?;
+                        self.prop = Prop::Nothing;
+                        Some(Done::reply(Reply::V(convert(&value, &[], &[])?)))
+                    }
+                },
             },
         };
         self.emit(RedisEventKind::Script {
@@ -912,9 +1101,219 @@ impl Session {
             numkeys: parse_int(arg(args, 2)),
             keys: vec![],
             args: self.rec_all(args.get(2..).unwrap_or(&[])),
-            answered: true,
+            answered: done.is_some(),
         });
-        Some(done)
+        done
+    }
+}
+
+/// What a script is compiled from, and its flags when its first line declares them.
+type Prepared<'a> = (&'a [u8], Option<Vec<String>>);
+
+/// Checks that a script loads. `Err(Some)` is the error it is refused with, `Err(None)`: it is
+/// beyond what is read.
+fn prepare<'a>(spec: &LuaSpec, body: &'a [u8]) -> Result<Prepared<'a>, Option<Vec<u8>>> {
+    if body.len() > MAX_SOURCE {
+        return Err(None);
+    }
+    let (mut code, mut flags) = (body, None);
+    if body.starts_with(b"#!") {
+        // The end of the first line is looked for as in a C string.
+        let line = crate::persona::before_zero(body);
+        let Some(eol) = line.iter().position(|&c| c == b'\n') else {
+            return Err(Some(spec.shebang.invalid.clone().into_bytes()));
+        };
+        let (head, rest) = body.split_at(eol);
+        // How the server unquotes this line is not reproduced.
+        if head.iter().any(|&c| matches!(c, b'"' | b'\'' | b'\\')) {
+            return Err(None);
+        }
+        code = rest;
+        let mut words = head
+            .split(|c| c.is_ascii_whitespace())
+            .filter(|w| !w.is_empty());
+        let engine = words.next().unwrap_or_default();
+        if engine != b"#!lua" {
+            return Err(Some(lua::fill(&spec.shebang.engine, &[("engine", engine)])));
+        }
+        let mut given = Vec::new();
+        for word in words {
+            let Some(list) = word.strip_prefix(b"flags=") else {
+                return Err(Some(lua::fill(&spec.shebang.option, &[("option", word)])));
+            };
+            for flag in list.split(|&c| c == b',').filter(|f| !f.is_empty()) {
+                let Some(known) = spec.flags.iter().find(|f| f.as_bytes() == flag) else {
+                    return Err(Some(lua::fill(&spec.shebang.flag, &[("flag", flag)])));
+                };
+                if !given.contains(known) {
+                    given.push(known.clone());
+                }
+            }
+        }
+        flags = Some(given);
+    }
+    match lua::check(code) {
+        Ok(()) => Ok((code, flags)),
+        Err(fault) => Err(Some(lua::fill(
+            &spec.compile_script,
+            &[
+                ("line", fault.line.to_string().as_bytes()),
+                ("message", &lua::compile_message(spec, &fault)),
+            ],
+        ))),
+    }
+}
+
+/// What a replica is sent for the writes a script made.
+fn propagation(writes: Vec<Vec<Bytes>>) -> Prop {
+    if writes.is_empty() {
+        Prop::Nothing
+    } else {
+        Prop::Instead(writes)
+    }
+}
+
+/// The reply of a run; `None`: a miss.
+fn answer(outcome: lua::Outcome) -> Option<Done> {
+    match outcome {
+        lua::Outcome::Reply(v) => Some(Done::reply(Reply::V(v))),
+        lua::Outcome::Error(text) => Some(Done::reply(Reply::V(Value::Error(Bytes::from(text))))),
+        lua::Outcome::Unsupported | lua::Outcome::Budget => None,
+    }
+}
+
+/// Runs the commands of a script on its session.
+struct ScriptHost<'a> {
+    session: &'a mut Session,
+    p: Arc<RedisPersona>,
+    read_only: bool,
+    calls: u32,
+    writes: Vec<Vec<Bytes>>,
+}
+
+impl lua::Host for ScriptHost<'_> {
+    fn allowed(&mut self, args: &[Bytes]) -> Result<bool, Refusal> {
+        let p = Arc::clone(&self.p);
+        let name = upper(arg(args, 0));
+        let spec = Session::resolve(&p, &name).ok_or(Refusal::UnknownCommand)?;
+        if !spec.subcommands.is_empty() && args.len() < 2 {
+            return Err(Refusal::WrongArguments);
+        }
+        let full = Session::full_name(&p, args).ok_or(Refusal::UnknownCommand)?;
+        let entry = p.table();
+        let arity = entry
+            .as_ref()
+            .and_then(|t| t.by_name.get(&full))
+            .and_then(|e| super::core::entry_int(e, 1))
+            .unwrap_or(spec.arity);
+        if !arity_ok(arity, args.len()) {
+            return Err(Refusal::WrongArguments);
+        }
+        let flags = spec
+            .subcommands
+            .iter()
+            .find(|s| s.name.as_bytes().eq_ignore_ascii_case(arg(args, 1)))
+            .map_or(&spec.flags, |s| &s.flags);
+        Ok(self.session.acl_denial(&full, flags, args).is_none())
+    }
+
+    fn call(&mut self, args: Vec<Bytes>) -> Result<Value, Refusal> {
+        self.calls = self.calls.saturating_add(1);
+        if self.calls > MAX_CALLS {
+            return Err(Refusal::Unsupported);
+        }
+        let p = Arc::clone(&self.p);
+        let name = upper(arg(&args, 0));
+        let spec = Session::resolve(&p, &name).ok_or(Refusal::UnknownCommand)?;
+        if !arity_ok(spec.arity, args.len()) {
+            return Err(Refusal::WrongArguments);
+        }
+        let flags = spec
+            .subcommands
+            .iter()
+            .find(|s| s.name.as_bytes().eq_ignore_ascii_case(arg(&args, 1)))
+            .map_or(&spec.flags, |s| &s.flags);
+        if has_flag(flags, "noscript") {
+            return Err(Refusal::NotAllowed);
+        }
+        // Nothing that blocks, reaches out or manages the server runs from here.
+        if has_flag(flags, "blocking") || has_flag(flags, "admin") || has_flag(flags, "module") {
+            return Err(Refusal::Unsupported);
+        }
+        let write = has_flag(flags, "write");
+        if self.read_only && write {
+            return Err(Refusal::WriteReadOnly);
+        }
+        let session = &mut *self.session;
+        if let Some(full) = Session::full_name(&p, &args)
+            && let Some((user, denied)) = session.acl_denial(&full, flags, &args)
+        {
+            session.acl_log_denial(&user, &full, &denied, |w| &w.script);
+            let Reply::V(Value::Error(text)) = session.acl_refusal(&user, &full, &denied) else {
+                return Err(Refusal::Unsupported);
+            };
+            let message = text
+                .iter()
+                .position(|&c| c == b' ')
+                .and_then(|i| text.get(i + 1..))
+                .unwrap_or_default();
+            let template = p.acl.as_ref().and_then(|a| a.denied.as_ref());
+            let Some(template) = template else {
+                return Err(Refusal::Unsupported);
+            };
+            return Ok(Value::Error(Bytes::from(lua::fill(
+                &template.script,
+                &[("message", message)],
+            ))));
+        }
+        // What a full server says to a script is not captured.
+        if session.over_maxmemory(flags) {
+            return Err(Refusal::Unsupported);
+        }
+        if write && session.replica_of().is_some() {
+            let Some(ro) = &p.data_types.readonly else {
+                return Err(Refusal::Unsupported);
+            };
+            return match session.err(&ro.error, &spec.name.to_ascii_lowercase(), &args) {
+                Reply::V(v) => Ok(v),
+                Reply::Raw(_) => Err(Refusal::Unsupported),
+            };
+        }
+        let command = spec.name.to_ascii_lowercase();
+        // A script talks to the server in RESP2 whatever the client speaks.
+        let proto = std::mem::replace(&mut session.proto, 2);
+        session.prop = Prop::AsSent;
+        let done = session.exec_sync(&command, &args);
+        session.proto = proto;
+        session.log_slow(&command, &args, true, None);
+        match std::mem::take(&mut session.prop) {
+            Prop::AsSent if write => self.writes.push(args),
+            Prop::Instead(cmds) => self.writes.extend(cmds),
+            _ => {}
+        }
+        if done.miss || done.end.is_some() {
+            return Err(Refusal::Unsupported);
+        }
+        let [reply] = done.replies.as_slice() else {
+            return Err(Refusal::Unsupported);
+        };
+        let bytes = match reply {
+            Reply::V(v) => v.clone().for_protocol(2).to_bytes(),
+            Reply::Raw(b) => b.clone(),
+        };
+        let limits = resp::Limits {
+            max_bulk_len: p.limits.max_script_memory,
+            max_multibulk_len: p.limits.max_script_memory / 16,
+            max_inline_len: p.limits.max_script_memory,
+            max_depth: 16,
+        };
+        if bytes.len() > p.limits.max_script_memory {
+            return Err(Refusal::Unsupported);
+        }
+        match resp::parse_value(&bytes, &limits) {
+            Ok(Some((value, used))) if used == bytes.len() => Ok(value),
+            _ => Err(Refusal::Unsupported),
+        }
     }
 }
 
