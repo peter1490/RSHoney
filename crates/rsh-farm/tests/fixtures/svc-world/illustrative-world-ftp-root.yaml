@@ -1,0 +1,27 @@
+# UNVERIFIED — not captured from a reference system
+#
+# The FTP tree the descriptor writes itself: nothing but the accounts it needs.
+rules:
+  flavor: unix
+  case_sensitive: true
+  dotdot: physical
+  max_component_len: 255
+  max_path_len: 4096
+  max_depth: 64
+  max_symlink_hops: 40
+  dir_link_count: subdirs_plus_two
+  block_size: 4096
+defaults:
+  file_mode: "0644"
+  dir_mode: "0755"
+  symlink_mode: "0777"
+  uid: 0
+  gid: 0
+  owner: root
+  group: root
+  mtime: "2026-01-01T00:00:00Z"
+  dir_size: 4096
+  first_inode: 2
+entries:
+  - { path: /etc/passwd, type: file, content: { inline: "root:x:0:0:root:/root:/bin/sh\n" } }
+  - { path: /srv/ftp, type: dir }

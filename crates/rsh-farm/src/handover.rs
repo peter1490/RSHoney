@@ -13,7 +13,8 @@
 //!   denies ([`TwinManager::egress_check`]): with `egress.mode: deny_all` the kind must have
 //!   no default route (`gateway`); with `fake_internet` a routed kind needs the node's fake
 //!   internet; `fetch_proxy` grants narrow the fake internet's fetch policy to the decoys
-//!   that have them; a `controlled_callback` is never provided (build warning).
+//!   that have them; a `controlled_callback` is never provided (the decoy is refused at
+//!   build).
 //! * **Recording**: the attacker side is the session's own recorded stream; the twin side is
 //!   wrapped by the session recorder (label `twin`), so both directions are in the recording.
 //!   A recorder that must stop closes the twin gate and refuses the hand-over.
@@ -233,6 +234,9 @@ impl HandoverInstance {
         }
         // What earlier sessions of this actor on the decoy showed (a honey login, a
         // command, an exploit stage, a statement the persona cannot answer) qualifies it now.
+        if let Some(actor) = ctx.actor.as_deref() {
+            self.manager.recall_actor(&ctx.conn.decoy_id, actor).await;
+        }
         let facts = self.manager.first_byte_facts(
             &ctx.conn.decoy_id,
             ctx.actor.as_deref(),

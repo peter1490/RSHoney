@@ -68,6 +68,10 @@ pub struct FilesystemSpec {
     /// The base tree (descriptor kind `vfs-manifest`, YAML or JSON).
     #[serde(default)]
     pub manifest: Option<String>,
+    /// What the tree takes from the persona's world (with `manifest`): files, homes,
+    /// histories, logs and account lines. The manifest's own entries keep priority.
+    #[serde(default)]
+    pub world: Option<crate::catalog::world::files::WorldFiles>,
     /// rsh-vfs configuration (with `manifest`): identifier, world mode (an overlay per
     /// actor, or one shared world), quotas (files, bytes, file size, nodes and the error each
     /// reports), expiry, modes and owners of new entries, host-protection limits.

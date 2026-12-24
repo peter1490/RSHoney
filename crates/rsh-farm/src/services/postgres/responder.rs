@@ -39,7 +39,7 @@ use super::sqlcommon::{EventPush, EventQueue, FileFacts, cap, file_event, store_
 use super::tables::{ActorTables, TableAnswer, parse as parse_table};
 use crate::services::SessionCtx;
 use crate::shared::access;
-use crate::shared::redact::{SQL_TOKENS, Written};
+use crate::shared::redact::{SQL_TOKENS, Written, past_reader_limit};
 use crate::shared::text::wire_cap;
 
 /// Source prefix of answers to captured statements.
@@ -167,19 +167,27 @@ impl SessionResponder {
         )
         .await;
         let reported = self.ctx.emitter.reported();
+        // Passwords past the engine's reader are reported after this event (by the
+        // telemetry, which has the statement as the engine reports it): until then nothing
+        // cuts them, so the targets, which may hold them, are left to the stored statement.
+        let unread = !past_reader_limit(&Dialect::POSTGRES, bytes).is_empty();
+        let targets = if unread { &[] } else { c.targets.as_slice() };
         let mut extra = Map::new();
         extra.insert("classes".into(), json!(classes));
         extra.insert("rules".into(), json!(c.rules));
         extra.insert(
             "targets".into(),
             Value::Array(
-                c.targets
+                targets
                     .iter()
                     .take(super::sqlcommon::MAX_EVENT_ITEMS)
                     .map(|t| Value::String(cap(&written.value(t, reported), 1024)))
                     .collect(),
             ),
         );
+        if unread {
+            extra.insert("targets_omitted".into(), json!(true));
+        }
         extra.insert("statement_cut".into(), json!(keep < bytes.len()));
         extra.insert("path".into(), json!(super::sqlcommon::label(&path, "path")));
         extra.insert("captured".into(), json!("statement"));
@@ -191,8 +199,7 @@ impl SessionResponder {
             "postgresql",
             ArtifactOrigin::Upload,
             FileFacts {
-                name: c
-                    .targets
+                name: targets
                     .first()
                     .map(|t| cap(&written.value(t, reported), 1024)),
                 stored,

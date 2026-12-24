@@ -232,6 +232,9 @@ impl RdpInstance {
         let authenticated = remember.contains(&actor);
         // The watch list and what earlier sessions of the actor showed on this decoy
         // (through any service: a honey login, a command).
+        if let Some(actor) = ctx.actor.as_deref() {
+            h.manager.recall_actor(&ctx.conn.decoy_id, actor).await;
+        }
         let mut facts = h.manager.first_byte_facts(
             &ctx.conn.decoy_id,
             ctx.actor.as_deref(),

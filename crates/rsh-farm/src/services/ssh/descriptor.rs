@@ -322,6 +322,10 @@ pub struct CommandLineSpec {
 pub struct FilesystemSpec {
     /// The base tree (`vfs-manifest/<name>`, YAML or JSON).
     pub manifest: String,
+    /// What the tree takes from the persona's world: files, homes, histories, logs and
+    /// account lines. The manifest's own entries keep priority.
+    #[serde(default)]
+    pub world: Option<crate::catalog::world::files::WorldFiles>,
     /// Special files rsh-vfs does not model (`shell-fs/<name>`: device nodes, FIFOs), laid
     /// under the manifest's tree and never saved.
     #[serde(default)]

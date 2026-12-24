@@ -23,6 +23,7 @@ use rsh_clishell::{
     ShellSession,
 };
 use rsh_profile::{ScopeKey, StateKey, StateStore};
+use rsh_vfs::{BlobStore, Manifest};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, OnceCell, watch};
@@ -31,17 +32,21 @@ use tokio_util::sync::CancellationToken;
 use super::actorfs::{SharedFs, Workspace, World};
 use super::departed::Gone;
 use super::descriptor::{
-    CaptureSpec, EngineChoice, KIND_CLI_CONFIG, KIND_CLI_DIALECT, KIND_CMD_DIALECT,
+    CaptureSpec, EngineChoice, FilesystemSpec, KIND_CLI_CONFIG, KIND_CLI_DIALECT, KIND_CMD_DIALECT,
     KIND_SHELL_DIALECT, KIND_SHELL_FS, KIND_VFS_MANIFEST, ServiceDescriptor, parse_octal,
 };
 use super::input::Holding;
 use super::telemetry::{HoneytokenPaths, Note, Telemetry, TokenCtx};
+use crate::catalog::world::files;
+use crate::catalog::world::{Collection, DecoyWorld};
 use crate::services::DecoyContext;
 use crate::shared::auth::HoneyAuth;
 use crate::shared::state::MAX_VALUE_BYTES;
 
 /// State-store profile the per-actor CLI configurations are kept under.
 const CLI_STATE_PROFILE: &str = "rsh-farm/cli";
+/// Largest world file kept whole in a filesystem's blob cache.
+const MAX_WORLD_BLOB_CACHE: u64 = 32 << 20;
 
 enum Prepared {
     Shell {
@@ -109,6 +114,55 @@ fn merge(dst: &mut Value, src: &Value) {
     }
 }
 
+/// What a filesystem is built from: its manifest, its section and the store of the files
+/// without text.
+type WorldTree = (Manifest, FilesystemSpec, Option<Arc<dyn BlobStore>>);
+
+/// The manifest of a filesystem with what the decoy's world adds to it, the filesystem
+/// section to build it with and the store of the files without text.
+fn world_tree(
+    ctx: &DecoyContext<'_>,
+    fs: &FilesystemSpec,
+    manifest: &str,
+    warnings: &mut Vec<String>,
+) -> Result<WorldTree, String> {
+    let mut manifest = Manifest::from_yaml(manifest).map_err(|e| format!("manifest: {e}"))?;
+    let mut fs = fs.clone();
+    let Some(world) = fs.world.clone() else {
+        return Ok((manifest, fs, None));
+    };
+    let view = DecoyWorld::open(&ctx.persona.persona, ctx.catalog)?;
+    let merged = files::merge(
+        &view,
+        &world,
+        &[
+            Collection::FileTrees,
+            Collection::Shells,
+            Collection::LogStreams,
+        ],
+        &mut manifest,
+        None,
+    )
+    .map_err(|e| format!("filesystem.world: {e}"))?;
+    // A session works on a copy of the whole tree: a cut file would contradict what the
+    // other services show.
+    if merged.bytes > fs.load.max_bytes || merged.entries > fs.load.max_nodes {
+        return Err(format!(
+            "filesystem.world adds {} bytes in {} entries, more than filesystem.load holds \
+             ({} bytes, {} objects): take fewer roots, lower world.max_file_bytes or raise the \
+             load limits",
+            merged.bytes, merged.entries, fs.load.max_bytes, fs.load.max_nodes
+        ));
+    }
+    fs.config.limits.blob_cache_bytes = fs
+        .config
+        .limits
+        .blob_cache_bytes
+        .max(merged.largest.min(MAX_WORLD_BLOB_CACHE));
+    warnings.extend(merged.warnings);
+    Ok((manifest, fs, Some(merged.blobs)))
+}
+
 impl CommandLine {
     /// Loads the dialect, the filesystem or configuration model, and the settings the
     /// descriptor names.
@@ -152,9 +206,11 @@ impl CommandLine {
                     ),
                     None => None,
                 };
+                let (manifest, fs, blobs) = world_tree(ctx, fs, &manifest, &mut warnings)?;
                 Some(Arc::new(World::build(
-                    fs,
-                    &manifest,
+                    &fs,
+                    manifest,
+                    blobs,
                     special.as_deref(),
                     &decoy,
                     ctx.shared.state.clone(),

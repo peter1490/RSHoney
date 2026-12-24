@@ -48,7 +48,24 @@ accounts:
 basis: synthetic                    # rshoney.response.basis
 bridge: { event_queue: 1024 }
 node: { events: { window_ms, max_sources, max_kinds_per_source, burst, per_sec } }  # CLDAP aggregation
+world:                              # optional: the entries of the persona's generated world
+  roots: [directory]
+  attributes:                       # neutral key -> attribute, in wire order; others are left out
+    - { from: account, to: uid }
+    - { from: display_name, to: displayName }
+  classes:                          # object classes by entry kind; a kind without is left out
+    user: [top, person]             # domain, organizational_unit, user, group, computer,
+    group: [top, group]             # service_account
+  object_class: objectClass
+  time: "%Y%m%d%H%M%S.0Z"           # or filetime
+  booleans: ["TRUE", "FALSE"]
 ```
+
+**Content from a generated world** (`SERVICES.md`). The world's DNs are rewritten from its own
+domain to the naming context of the directory descriptor, which has to be that domain
+(`dc=…` of the world's internal domain; otherwise the build fails). The attribute that names an
+entry is added whatever `attributes` says; entries whose parent is left out are left out. The
+descriptor's own entries win. At most 100,000 entries.
 
 Each of the following is a build error that names the document or the field at fault:
 

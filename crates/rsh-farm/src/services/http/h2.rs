@@ -2,10 +2,14 @@
 //!
 //! * Requests without a body are answered once their header block is complete
 //!   ([`H2Handler::handle`]).
+//! * A request that is never handed over is recorded all the same, unanswered, with what had
+//!   arrived of it: its stream was reset or its connection ended first. So is an upload whose
+//!   body cannot be completed (the client closed its side); neither is shown to the profile.
 //! * Requests with a body are handed over before it ([`H2Handler::stream_request`]):
 //!   - uploads are checked on their head (`Runtime::check_head`, early answers as on
 //!     HTTP/1), then their body is read as it arrives and recorded in bounded memory (the
 //!     first `limits.max_request_body_bytes` kept for the request view), then answered;
+//!     interim (1xx) responses of the route go out on the request's writer;
 //!   - `CONNECT` (extended CONNECT of RFC 8441 included) is answered from its head through
 //!     the profile; a 2xx opens a tunnel that is never relayed anywhere: what the client
 //!     sends into it is recorded until it ends the stream.
@@ -27,10 +31,12 @@ use rsh_fingerprint::http2::{
     Http2ClientPreface, Http2Limits, Http2Priority, akamai_string, http2_fingerprint_from_bytes,
 };
 use rsh_http2::{
-    ClientFingerprint, CloseReason, H2Event, H2Handler, H2Persona, H2Request, ResponsePlan,
-    StreamingRequest,
+    AppliedReaction, ClientFingerprint, CloseReason, H2Event, H2Handler, H2Persona, H2Request,
+    ResponsePlan, ResponseWriter, StreamingRequest,
 };
+use rsh_profile::InterimResponse;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_util::sync::CancellationToken;
 
 use super::plan;
 use super::session::{ExchangeIn, HeadReply, HttpSession, Reply};
@@ -82,10 +88,12 @@ struct TapState {
     open: bool,
 }
 
-/// Copies the first [`TAP_BYTES`] bytes read from the client.
+/// Copies the first [`TAP_BYTES`] bytes read from the client, and tells when the client
+/// closed its side.
 struct Tap {
     inner: BoxedIo,
     state: Arc<Mutex<TapState>>,
+    eof: CancellationToken,
 }
 
 impl AsyncRead for Tap {
@@ -95,8 +103,12 @@ impl AsyncRead for Tap {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let before = buf.filled().len();
+        let room = buf.remaining();
         let r = Pin::new(&mut self.inner).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = &r {
+            if room > 0 && buf.filled().len() == before {
+                self.eof.cancel();
+            }
             let mut st = self.state.lock();
             if st.open {
                 let new = buf.filled().get(before..).unwrap_or_default();
@@ -148,6 +160,8 @@ struct H2Front {
     /// The persona's `data.max_frame_size`.
     max_frame: u32,
     tap: Arc<Mutex<TapState>>,
+    /// The client closed its side.
+    eof: CancellationToken,
 }
 
 impl H2Front {
@@ -175,36 +189,88 @@ impl H2Front {
         akamai(fp)
     }
 
+    /// Writes `interim` on the request's writer, each after its pause.
+    async fn write_interim(writer: &ResponseWriter, interim: &[InterimResponse]) {
+        for (pause, status, fields) in plan::interim_h2(interim) {
+            if !pause.is_zero() {
+                tokio::time::sleep(pause).await;
+            }
+            if writer.headers(status, fields, false).is_err() {
+                break;
+            }
+        }
+    }
+
+    /// The engine plan of `reply` for a request with a writer: the answer's interim
+    /// responses first, the answer after what remains of its delay.
+    async fn answer(&self, reply: Reply, writer: &ResponseWriter) -> ResponsePlan {
+        let Reply::Profile(mut p) = reply else {
+            return self.plan_of(reply);
+        };
+        if !p.interim.is_empty() {
+            Self::write_interim(writer, &p.interim).await;
+            p.delay = p.delay_after_interim();
+            p.interim.clear();
+        }
+        plan::to_h2(&p, self.max_frame)
+    }
+
     async fn upload(&self, stream: StreamingRequest) -> ResponsePlan {
         let StreamingRequest {
-            request, mut body, ..
+            request,
+            mut body,
+            writer,
         } = stream;
         let key = u64::from(request.stream_id);
+        // Records the request if this future is dropped before handing it over.
+        let mut guard = self.session.upload_guard(key);
         let head = view::from_h2(&request, Bytes::new(), 0);
         let head_raw = view::h2_to_h1_bytes(&head);
-        // The writer is dropped unused: an early answer goes through the plan, and the
-        // unread body stays with the engine. Interim responses are not sent over HTTP/2.
         let mut early = ExchangeIn::new(key, &head, head_raw, true);
         // A request that streams has a body, none of which is held yet.
         early.cut = true;
-        if let HeadReply::Early(p, _fate) = self.session.before_body(early).await {
-            return plan::to_h2(&p, self.max_frame);
+        match self.session.before_body(early).await {
+            // The unread body stays with the engine.
+            HeadReply::Early(p, _fate) => {
+                guard.disarm();
+                return self.answer(Reply::Profile(p), &writer).await;
+            }
+            HeadReply::Read(interim) => Self::write_interim(&writer, &interim).await,
         }
         let media_type = request
             .field("content-type")
             .map(|v| String::from_utf8_lossy(v).into_owned());
         let keep = body.collect_limit();
-        let streamed = self
-            .session
-            .stream_body(&mut body, keep, "http-request-body", media_type)
+        self.session
+            .stream_body(
+                &mut body,
+                &mut guard.collected,
+                keep,
+                "http-request-body",
+                media_type,
+                &self.eof,
+            )
             .await;
+        if !guard.collected.complete() {
+            // The rest cannot come: nothing is asked about a request that never became
+            // whole (the guard records it).
+            if self.eof.is_cancelled() {
+                guard.cause = Some("client_closed");
+            }
+            return ResponsePlan::NoResponse;
+        }
+        let streamed = std::mem::take(&mut guard.collected).finish(self.session.body_threshold());
+        // The exchange records it from here: nothing is awaited in between.
+        guard.disarm();
         let v = view::from_h2(&request, streamed.kept.clone(), streamed.received);
         let raw = view::h2_to_h1_bytes(&v);
         let mut ex = ExchangeIn::new(key, &v, raw, true);
         ex.cut = v.body_length > u64::try_from(v.body.len()).unwrap_or(u64::MAX);
+        ex.trailers = streamed.trailers;
+        ex.trailers_omitted = streamed.trailers_omitted;
         ex.streamed_body = (!streamed.in_kept).then(|| Mutex::new(streamed.body));
         let reply = self.session.exchange(ex).await;
-        self.plan_of(reply)
+        self.answer(reply, &writer).await
     }
 
     async fn tunnel(&self, stream: StreamingRequest) -> ResponsePlan {
@@ -220,7 +286,7 @@ impl H2Front {
         // Nothing is read before the answer: the tunnel's bytes are recorded below.
         ex.streamed_body = Some(Mutex::default());
         let reply = self.session.exchange(ex).await;
-        let plan = self.plan_of(reply);
+        let plan = self.answer(reply, &writer).await;
         let r = match plan {
             ResponsePlan::Respond(r) if (200..300).contains(&r.status) => r,
             // Refused (or no answer): the engine sends the plan and ends the stream.
@@ -236,10 +302,19 @@ impl H2Front {
             return ResponsePlan::NoResponse;
         }
         let authority = request.field(":authority").cloned().unwrap_or_default();
-        let streamed = self
-            .session
-            .stream_body(&mut body, 0, "http2-connect-tunnel", None)
+        let mut tunnel = self.session.tunnel_guard(key, &authority);
+        self.session
+            .stream_body(
+                &mut body,
+                &mut tunnel.collected,
+                0,
+                "http2-connect-tunnel",
+                None,
+                &self.eof,
+            )
             .await;
+        let streamed = std::mem::take(&mut tunnel.collected).finish(self.session.body_threshold());
+        tunnel.disarm();
         let complete = streamed.complete;
         self.session.tunnel_closed(key, &authority, streamed).await;
         if complete {
@@ -259,7 +334,9 @@ impl H2Handler for H2Front {
         Box::pin(async move {
             let v = view::from_h2_request(&request);
             let raw = view::h2_to_h1_bytes(&v);
-            let ex = ExchangeIn::new(u64::from(request.stream_id), &v, raw, true);
+            let mut ex = ExchangeIn::new(u64::from(request.stream_id), &v, raw, true);
+            // The engine takes only a plan for it, which has no interim responses.
+            ex.interim_writable = false;
             // A request the persona's server push promised: the decoy's own, not the
             // client's (no request event, no detection or authentication path).
             if let Some(from) = request.meta.pushed_from {
@@ -270,6 +347,7 @@ impl H2Handler for H2Front {
                     reply => self.plan_of(reply),
                 };
             }
+            self.session.h2_request();
             let reply = self.session.exchange(ex).await;
             self.plan_of(reply)
         })
@@ -277,7 +355,12 @@ impl H2Handler for H2Front {
 
     /// Every request with a body streams: uploads are recorded as they arrive, CONNECT
     /// opens a recorded tunnel.
-    fn stream_request(&self, _conn: &ConnInfo, _request: &H2Request) -> bool {
+    fn stream_request(&self, _conn: &ConnInfo, request: &H2Request) -> bool {
+        // Kept from now: the stream may end before the handler is first polled.
+        self.session.announce(
+            u64::from(request.stream_id),
+            view::from_h2(request, Bytes::new(), 0),
+        );
         true
     }
 
@@ -312,6 +395,14 @@ impl H2Handler for H2Front {
                 self.session
                     .engine_credential(u64::from(*stream_id), credential.clone());
             }
+            H2Event::StreamReset { stream_id, .. } => {
+                self.session.h2_reset(u64::from(*stream_id));
+            }
+            H2Event::Anomaly {
+                stream_id: Some(stream_id),
+                reaction: AppliedReaction::RstStream { .. },
+                ..
+            } => self.session.h2_violation(u64::from(*stream_id)),
             _ => {}
         }
     }
@@ -329,24 +420,30 @@ pub async fn serve(
         bytes: Vec::new(),
         open: true,
     }));
+    let eof = CancellationToken::new();
     let handler = Arc::new(H2Front {
-        session,
+        session: session.clone(),
         max_frame: persona.data.max_frame_size,
         tap: tap.clone(),
+        eof: eof.clone(),
     });
     let io = Tap {
         inner: io,
         state: tap,
+        eof,
     };
     let run = rsh_http2::serve_connection(io, conn, persona, handler, ctx.env.clone());
-    tokio::select! {
+    // Each branch drops the engine, and with it every handler, before it is run.
+    let (reason, requests) = tokio::select! {
         r = run => match r {
-            Ok(summary) => SessionEnd::reason(close_reason(&summary.close)),
+            Ok(summary) => (close_reason(&summary.close), Some(summary.requests)),
             Err(e) => {
                 tracing::warn!(error = %e, "HTTP/2 engine refused its persona");
-                SessionEnd::reason("engine_error")
+                ("engine_error", None)
             }
         },
-        () = ctx.cancel.cancelled() => SessionEnd::reason("cancelled"),
-    }
+        () = ctx.cancel.cancelled() => ("cancelled", None),
+    };
+    session.h2_closed(reason, requests);
+    SessionEnd::reason(reason)
 }

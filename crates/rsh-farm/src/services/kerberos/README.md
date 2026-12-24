@@ -53,7 +53,22 @@ bridge: { event_queue: 1024 }
 node:
   max_reply_delay_ms: 2000           # cap on persona pacing before a datagram reply (at most 60000)
   events: { window_ms, max_sources, max_kinds_per_source, burst, per_sec }   # datagram aggregation
+world:                               # optional: principals of the persona's generated world
+  roots: [principals]
+  users: { name_type: 1, preauth_required: true, etypes: [18, 17], kvno: 3 }   # each kind optional
+  services: { name_type: 1, preauth_required: true, etypes: [18, 17], kvno: 2, spns: ["{name}/{fqdn}"] }
+  computers: { name_type: 1, preauth_required: true, etypes: [18, 17], kvno: 9, spns: ["host/{fqdn}"] }
 ```
+
+**Content from a generated world** (`SERVICES.md`). `users` are the world's people and
+administration accounts and the persona's accounts that list `kerberos` or `*`; `services` its
+service accounts; `computers` its domain-joined hosts (`HOST$`). `spns` take `{name}`,
+`{fqdn}`, `{hostname}` and `{dns_domain}`. A principal the directory descriptor writes wins.
+The KDC only has keys for planted principals: each honey account of the persona that lists
+`kerberos` or `*` gets them from its password, so that what opens SMB or LDAP also gets a
+ticket, and using it is a honeytoken trip (the planted value's token when the world planted
+the password, else `ht-krb-<account>`). Other principals have no key, as the directory's
+names without key material. At most 100,000 principals.
 
 Bait principals in the directory use `password_from_auth_policy: true`, so their keys come
 from the persona account of the same name (`CORP\svc-backup`).

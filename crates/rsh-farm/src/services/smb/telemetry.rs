@@ -1071,12 +1071,13 @@ impl Telemetry {
             .finish_write(&self.actor, &VPath::root(), path)
             .await;
         let names = vec![capped_str(&format!("\\\\{}{}", world.name, rb.canonical))];
+        let holds = keep > 0 && self.auth.contains_password(&rb.data);
         let object = if keep > 0 {
             self.stored = self.stored.saturating_add(1);
             store_object(
                 &self.ctx,
                 BodyRole::Upload,
-                &access::escaped(&names[0]),
+                &access::label(&names[0], holds),
                 "application/octet-stream",
                 &rb.data,
             )
@@ -1097,6 +1098,9 @@ impl Telemetry {
             artifact
                 .extra
                 .insert("stored_truncated".into(), json!(true));
+        }
+        if holds && artifact.object.is_some() {
+            artifact.extra.insert("access".into(), json!("credential"));
         }
         let file = Payload::File(FileArtifact {
             file: File {

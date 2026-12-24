@@ -1,0 +1,26 @@
+# UNVERIFIED — not captured from a reference system
+#
+# The Kerberos descriptor of the one-world tests: the world's principals.
+persona: illustrative-farm-kdc-a
+directory: illustrative-world-principals
+facts:
+  realm: { derived: { from: host.dns_domain, transform: upper } }
+  dns_domain: { decoy_fact: host.dns_domain }
+  netbios: { decoy_fact: host.netbios_domain }
+  netbios_host: { decoy_fact: host.netbios_name }
+  host_fqdn: { decoy_fact: host.fqdn }
+  partner_realm: { value: PARTNER.EXAMPLE }
+  udp_max_reply: { value: "1400" }
+accounts:
+  domains:
+    "{{realm}}": "{{netbios}}"
+    "{{dns_domain}}": "{{netbios}}"
+    "{{netbios}}": "{{netbios}}"
+basis: synthetic
+node:
+  max_reply_delay_ms: 2000
+world:
+  roots: [principals]
+  users: { name_type: 1, preauth_required: true, etypes: [18, 17], kvno: 3 }
+  services: { name_type: 1, preauth_required: true, etypes: [18, 17], kvno: 2, spns: ["{name}/{fqdn}"] }
+  computers: { name_type: 1, preauth_required: true, etypes: [18, 17], kvno: 9, spns: ["host/{fqdn}"] }

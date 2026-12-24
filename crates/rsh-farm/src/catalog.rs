@@ -38,6 +38,7 @@ use crate::config::{BundleLocation, CatalogConfig};
 use crate::error::FarmError;
 
 pub mod delivery;
+pub mod world;
 
 use delivery::Delivered;
 
@@ -252,6 +253,12 @@ pub struct LoadedPersona {
     pub digest: String,
 }
 
+/// Personas with their world's accounts kept, at most.
+const MAX_WORLD_PERSONAS: usize = 256;
+
+/// Personas merged with their world's accounts, by the digests of both.
+type WorldPersonas = BTreeMap<(String, String), Arc<Persona>>;
+
 /// The catalogue.
 pub struct Catalog {
     cfg: CatalogConfig,
@@ -261,6 +268,7 @@ pub struct Catalog {
     bundles: Mutex<BTreeMap<(PathBuf, String), Arc<Bundle>>>,
     kept: Mutex<BTreeMap<(String, String), Vec<u8>>>,
     delivered: RwLock<Arc<Delivered>>,
+    world_personas: Mutex<WorldPersonas>,
 }
 
 impl std::fmt::Debug for Catalog {
@@ -348,6 +356,7 @@ impl Catalog {
             bundles: Mutex::new(BTreeMap::new()),
             kept: Mutex::new(BTreeMap::new()),
             delivered: RwLock::default(),
+            world_personas: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -481,8 +490,47 @@ impl Catalog {
     }
 
     /// Loads persona `id`: the delivered one when the control plane delivers it, else the
-    /// local file.
+    /// local file. A persona of a world the node holds also has the world's accounts of its
+    /// host (its own win), and a digest that changes with the world, so that a changed world
+    /// rebuilds the decoys that live in it.
     pub fn persona(&self, id: &PersonaId) -> Result<LoadedPersona, FarmError> {
+        self.own_persona(id).map(|p| self.in_world(p))
+    }
+
+    /// The persona as its document says, with the world's accounts when it names a world
+    /// the node holds.
+    fn in_world(&self, loaded: LoadedPersona) -> LoadedPersona {
+        let Some(name) = world::world_id(&loaded.persona) else {
+            return loaded;
+        };
+        let (held, digest) = {
+            let delivered = self.delivered.read();
+            match (delivered.world(&name), delivered.world_digest(&name)) {
+                (Some(w), Some(d)) => (w, d.to_string()),
+                _ => return loaded,
+            }
+        };
+        let combined = sha256_hex(format!("{}+{digest}", loaded.digest).as_bytes());
+        let key = (loaded.digest.clone(), digest);
+        if let Some(persona) = self.world_personas.lock().get(&key) {
+            return LoadedPersona {
+                persona: persona.clone(),
+                digest: combined,
+            };
+        }
+        let persona = Arc::new(with_world_accounts(&loaded.persona, &held));
+        let mut kept = self.world_personas.lock();
+        if kept.len() >= MAX_WORLD_PERSONAS {
+            kept.clear();
+        }
+        kept.insert(key, persona.clone());
+        LoadedPersona {
+            persona,
+            digest: combined,
+        }
+    }
+
+    fn own_persona(&self, id: &PersonaId) -> Result<LoadedPersona, FarmError> {
         if let Some(found) = self.delivered.read().persona(*id) {
             return found.clone().map_err(|code| {
                 FarmError::Config(format!(
@@ -809,6 +857,32 @@ impl Catalog {
         }
         Ok(Arc::new(identity_for(ck.chain, ck.key, spec)))
     }
+}
+
+/// `persona` with the accounts its world gives its host. An account the persona has keeps
+/// its own values.
+fn with_world_accounts(persona: &Persona, world: &rsh_world::World) -> Persona {
+    let mut out = persona.clone();
+    let Some(host) = world::host_of(world, persona).map(|h| h.id.clone()) else {
+        return out;
+    };
+    let derived = match rsh_world::derive_persona(world, &host) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(persona = %persona.persona, error = %e, "no accounts from the world");
+            return out;
+        }
+    };
+    for account in derived.accounts {
+        if !out
+            .accounts
+            .iter()
+            .any(|a| a.username.eq_ignore_ascii_case(&account.username))
+        {
+            out.accounts.push(account);
+        }
+    }
+    out
 }
 
 fn identity_for(

@@ -12,14 +12,16 @@ use parking_lot::Mutex;
 use rsh_base::{AuthPolicy, BoxFuture, BoxedIo, ConnInfo, TlsSummary, TlsUpgrader, UpgradeError};
 use rsh_core::event::{
     AnomalyDetail, ArtifactDetail, ArtifactOrigin, CredentialAttempt, Event, File, FileArtifact,
-    Hashes, LineCommand, LineDetail, ObjectRef, Payload,
+    Hashes, HoneytokenAction, HoneytokenDetail, HoneytokenKind, LineCommand, LineDetail, ObjectRef,
+    Payload,
 };
+use rsh_core::ids::HoneytokenId;
 use rsh_proto_ftp::{
     DataChannelProvider, DataError, DataTlsUpgrader, FtpEvent, FtpEventKind, FtpFileSystem,
     FtpHandler, PassiveListener, PassiveRequest, SinkError, UnixIdentity, UpgradedData, UploadInfo,
     UploadOutcome, UploadSink, UploadWriter,
 };
-use rsh_recorder::{BodyMeta, BodyRole, BodyWriter};
+use rsh_recorder::{BodyMeta, BodyRole};
 use rsh_tls::{HandshakeInfo, TlsPersona};
 use serde_json::{Value, json};
 
@@ -27,8 +29,8 @@ use super::descriptor::{CaptureSpec, DataSpec};
 use crate::frontend::data::{DataListenRequest, DataListener, DataListeners};
 use crate::metrics::{DecoyCounter, Metrics};
 use crate::services::SessionCtx;
-use crate::shared::access;
 use crate::shared::auth::HoneyAuth;
+use crate::shared::mail::MarkedBody;
 use crate::shared::redact::{Held, is_auth_verb};
 use crate::shared::tls::{Captured, HandshakeCapture, tls_payload};
 
@@ -450,6 +452,8 @@ pub struct StoredUpload {
     pub size: u64,
     /// Cut at the descriptor's or the recorder's cap.
     pub truncated: bool,
+    /// It holds a persona password: the object is marked.
+    pub holds_password: bool,
 }
 
 /// Uploads stored, waiting for the engine event that reports them.
@@ -479,21 +483,28 @@ pub struct RecorderSink {
     ctx: SessionCtx,
     slot: Arc<UploadSlot>,
     cap: u64,
+    auth: Arc<HoneyAuth>,
 }
 
 impl RecorderSink {
-    /// The sink of one session.
-    pub fn new(ctx: SessionCtx, slot: Arc<UploadSlot>, capture: &CaptureSpec) -> Self {
+    /// The sink of one session; an upload holding a password of `auth`'s accounts is marked.
+    pub fn new(
+        ctx: SessionCtx,
+        slot: Arc<UploadSlot>,
+        capture: &CaptureSpec,
+        auth: Arc<HoneyAuth>,
+    ) -> Self {
         Self {
             ctx,
             slot,
             cap: capture.max_upload_bytes,
+            auth,
         }
     }
 }
 
 struct RecorderUpload {
-    writer: Option<BodyWriter>,
+    body: Option<MarkedBody>,
     slot: Arc<UploadSlot>,
     path: String,
     room: u64,
@@ -508,16 +519,10 @@ impl UploadSink for RecorderSink {
     ) -> BoxFuture<'a, Result<Box<dyn UploadWriter>, SinkError>> {
         Box::pin(async move {
             let mut meta = BodyMeta::new(BodyRole::Upload);
-            meta.label = Some(access::escaped(&capped(&info.path)));
             meta.stream = self.ctx.wire.as_ref().map(|w| w.id());
-            let writer = self
-                .ctx
-                .recorder
-                .body_writer(meta)
-                .await
-                .map_err(|e| SinkError(e.to_string()))?;
+            let body = MarkedBody::new(&self.ctx, meta, &capped(&info.path), self.auth.clone());
             Ok(Box::new(RecorderUpload {
-                writer: Some(writer),
+                body: Some(body),
                 slot: self.slot.clone(),
                 path: info.path.clone(),
                 room: self.cap,
@@ -539,9 +544,9 @@ impl UploadWriter for RecorderUpload {
                 return Ok(());
             }
             self.room = self.room.saturating_sub(part.len() as u64);
-            match self.writer.as_mut() {
-                Some(w) => w.write(part).await.map_err(|e| {
-                    self.writer = None;
+            match self.body.as_mut() {
+                Some(b) => b.write(part).await.map_err(|e| {
+                    self.body = None;
                     SinkError(e.to_string())
                 }),
                 None => Err(SinkError("storage failed earlier".into())),
@@ -554,15 +559,17 @@ impl UploadWriter for RecorderUpload {
         _outcome: UploadOutcome,
     ) -> BoxFuture<'static, Result<(), SinkError>> {
         Box::pin(async move {
-            let Some(w) = self.writer else {
+            let Some(body) = self.body else {
                 return Err(SinkError("storage failed".into()));
             };
-            let entry = w.finish().await.map_err(|e| SinkError(e.to_string()))?;
+            let (entry, holds_password) =
+                body.finish().await.map_err(|e| SinkError(e.to_string()))?;
             self.slot.put(StoredUpload {
                 path: self.path,
                 sha256: entry.sha256.to_hex(),
                 size: entry.size,
                 truncated: entry.truncated || self.cut,
+                holds_password,
             });
             Ok(())
         })
@@ -582,6 +589,9 @@ struct State {
     held: Held,
 }
 
+/// Honeytoken files of the file system: path → token id and kind.
+pub type HoneyPaths = BTreeMap<String, (String, Option<String>)>;
+
 /// The engine's handler for one session.
 pub struct Bridge {
     ctx: SessionCtx,
@@ -593,6 +603,7 @@ pub struct Bridge {
     slot: Arc<UploadSlot>,
     tls: Option<SessionTls>,
     identities: Arc<BTreeMap<String, UnixIdentity>>,
+    honeytokens: Arc<HoneyPaths>,
     clients: u32,
     max_details: usize,
     state: Mutex<State>,
@@ -628,6 +639,8 @@ pub struct BridgeParts {
     pub control_session: Option<ControlSession>,
     /// Unix identities of principals.
     pub identities: Arc<BTreeMap<String, UnixIdentity>>,
+    /// Honeytoken files: reading one is reported.
+    pub honeytokens: Arc<HoneyPaths>,
     /// Clients of the decoy connected when this session started, itself included.
     pub clients: u32,
 }
@@ -647,10 +660,11 @@ impl Bridge {
         });
         Self {
             data: FarmData::new(p.ctx.data_listeners.clone(), p.data),
-            sink: RecorderSink::new(p.ctx.clone(), slot.clone(), &p.capture),
+            sink: RecorderSink::new(p.ctx.clone(), slot.clone(), &p.capture, p.auth.clone()),
             slot,
             tls,
             identities: p.identities,
+            honeytokens: p.honeytokens,
             clients: p.clients,
             max_details: p.capture.max_details_per_command,
             ctx: p.ctx,
@@ -680,6 +694,33 @@ impl Bridge {
             return;
         }
         st.details.push((key.to_owned(), value));
+    }
+
+    /// Reports a download of a honeytoken file.
+    fn honeytoken(&self, path: &str, bytes: u64) {
+        let Some((token, kind)) = self.honeytokens.get(path) else {
+            return;
+        };
+        let mut d = HoneytokenDetail {
+            id: token.parse::<HoneytokenId>().ok().map(|_| token.clone()),
+            kind: kind
+                .as_deref()
+                .and_then(|k| k.parse::<HoneytokenKind>().ok()),
+            action: Some(HoneytokenAction::Emitted),
+            planted_decoy: Some(self.ctx.conn.decoy_id.clone()),
+            planted_session: Some(self.ctx.conn.session_id.clone()),
+            planted_in: Some(capped(path)),
+            ..HoneytokenDetail::default()
+        };
+        d.extra
+            .insert("token_ref".into(), Value::String(capped(token)));
+        if let Some(k) = kind {
+            d.extra
+                .insert("token_kind".into(), Value::String(capped(k)));
+        }
+        d.extra.insert("bytes_read".into(), json!(bytes));
+        self.pump
+            .push(self.ctx.emitter.event(Payload::Honeytoken(d)));
     }
 
     fn anomaly(&self, code: &str, detail: &str, raw: Option<&[u8]>, extra: Vec<(&str, Value)>) {
@@ -817,6 +858,9 @@ impl Bridge {
             },
         };
         let extra = &mut file.artifact.extra;
+        if stored.as_ref().is_some_and(|s| s.holds_password) {
+            extra.insert("access".into(), Value::String("credential".into()));
+        }
         extra.insert("mode".into(), Value::String(label(mode)));
         extra.insert("offset".into(), json!(offset));
         extra.insert("stored_bytes".into(), json!(outcome.stored));
@@ -921,7 +965,10 @@ impl Bridge {
             FtpEventKind::PassiveOpened { .. } => self.detail("passive", jsonify(kind)),
             FtpEventKind::DataConnection { .. } => self.detail("data_connection", jsonify(kind)),
             FtpEventKind::Listing { .. } => self.detail("listing", jsonify(kind)),
-            FtpEventKind::Download { .. } => self.detail("download", jsonify(kind)),
+            FtpEventKind::Download { path, bytes, .. } => {
+                self.detail("download", jsonify(kind));
+                self.honeytoken(path, *bytes);
+            }
             FtpEventKind::FsChange { .. } => self.detail("fs_change", jsonify(kind)),
         }
     }
@@ -1015,6 +1062,7 @@ mod tests {
                 sha256: String::new(),
                 size: i,
                 truncated: false,
+                holds_password: false,
             });
         }
         assert!(s.take("/p0").is_none());

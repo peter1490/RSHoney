@@ -1,0 +1,45 @@
+# UNVERIFIED — not captured from a reference system
+#
+# The schema of the one-world tests' directory; every entry comes from the world.
+schema:
+  default_syntax: case_ignore
+  attributes:
+    - { name: objectClass, oid: 2.5.4.0 }
+    - { name: cn, aliases: [commonName] }
+    - { name: sn }
+    - { name: uid }
+    - { name: dc }
+    - { name: ou }
+    - { name: mail }
+    - { name: userPrincipal }
+    - { name: description }
+    - { name: dnsHostName }
+    - { name: displayName }
+    - { name: domainId }
+    - { name: member, syntax: dn }
+    - { name: memberOf, syntax: dn }
+    - { name: manager, syntax: dn }
+    - { name: accountFlags, syntax: integer, single_valued: true }
+    - { name: accountState }
+    - { name: employeeNumber, syntax: integer }
+    - { name: servicePrincipal, sensitive: true }
+    - { name: secretNote, sensitive: true }
+    - { name: userPassword, syntax: octet, sensitive: true, password: plain }
+    - { name: quotedPassword, syntax: octet, sensitive: true, password: utf16le_quoted }
+    - { name: hasChildren, syntax: boolean, operational: true }
+    - { name: entryDN, syntax: dn, operational: true }
+    - { name: allGroups, syntax: dn, operational: true }
+  matching_rules:
+    - { oid: 1.3.6.1.4.1.55555.1.1, names: [bitAnd], kind: bit_and }
+    - { oid: 1.3.6.1.4.1.55555.1.2, names: [bitOr], kind: bit_or }
+    - { oid: 1.3.6.1.4.1.55555.1.3, names: [inChain], kind: in_chain }
+    - { oid: 2.5.13.5, names: [caseExactMatch], kind: { equality: case_exact } }
+    - { oid: 2.5.13.2, names: [caseIgnoreMatch], kind: { equality: case_ignore } }
+naming_contexts: ["{{base_dn}}"]
+indexes: [objectClass, uid, cn, userPrincipal, member, servicePrincipal]
+constructed:
+  - { kind: back_link, attribute: memberOf, forward: member }
+  - { kind: transitive, attribute: allGroups, via: memberOf, collect: entryDN, max_depth: 8, operational: true }
+  - { kind: dn, attribute: entryDN, operational: true }
+  - { kind: has_subordinates, attribute: hasChildren, true_value: "TRUE", false_value: "FALSE", operational: true }
+entries: []

@@ -91,6 +91,21 @@ filesystem:                     # required by the shell and cmd engines
   providers: { <name>: <template> }      # content providers named by the manifest
   load: { max_nodes: 4096, max_bytes: 4194304, max_snapshot_bytes: 33554432 }
   keep_secs: 604800             # expiry of a saved world in the state store; none = no expiry
+  world:                        # optional: content of the persona's generated world
+    roots: [file_trees, shells, log_streams]   # or content root names of the persona
+    home: "/home/{account}"     # where home trees go and accounts' homes are
+    share: "/srv/{name}"        # where share trees go
+    web: "/var/www/{name}"      # where web roots go
+    history: .bash_history      # required for shell histories
+    accounts:                   # account lines added to /etc/passwd and /etc/group
+      uid_base: 2000
+      shell: /bin/sh
+      gecos: "{display_name}"
+      shadow: "{account}:!:{days}:0:99999:7:::"
+    logs:                       # required for log streams
+      time: "%b %e %H:%M:%S"    # %Y %m %d %H %M %S %b %a %e %z
+      line: "{time} {host} {event}: {fields}"
+    max_file_bytes: 16777216    # also max_total_bytes, max_entries, filler: { ext: hex }
 capture:                        # not visible to the attacker; all optional
   max_file_bytes: 16777216
   max_session_bytes: 67108864
@@ -102,6 +117,9 @@ capture:                        # not visible to the attacker; all optional
 cancel_grace_ms: 2000           # time a cancelled session gets to save the actor's world
 client_gone_ms: 30000           # time a command line has once its client has left
 ```
+
+`world` (see `../../../SERVICES.md`) adds to the manifest, whose own entries win; raise
+`load.max_nodes` and `load.max_bytes` to hold it (a build over them fails).
 
 Catalogue kinds: `ssh-persona`, `telnet-persona`, `ssh-hostkey`, `shell-dialect`, `cli-dialect`,
 `cmd-dialect`, `cli-config`, `vfs-manifest`, `shell-fs`. The shell's (and cmd's) facts are the
@@ -260,4 +278,10 @@ shell prints for real commands is not verified here.
   the captured persona, as on the reference) or until the node stops. The input of an `exec` is
   reported, and the actor's world saved, only then; a node that dies meanwhile loses both.
 - Credential events carry the secret in clear, as rsh-core and the HTTP service do.
-- `rsh-world` is not used at runtime. Facts come from the persona fact tree and the descriptor.
+- Content from a generated world (`filesystem.world`, see `../../../SERVICES.md`): the account
+  lines, histories and logs are laid out as the descriptor says, not as any reference system
+  was seen to. The shell's other facts (processes, sockets, kernel) come from the persona fact
+  tree and the descriptor only.
+- A command line typed ahead of a slow command and never run, because the client left, is
+  recorded from the last 64 KiB of what was typed, matched to the commands run by counting
+  lines: input a command or a here-document read itself can be counted as such a line.

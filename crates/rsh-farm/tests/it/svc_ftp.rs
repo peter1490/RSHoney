@@ -1219,3 +1219,107 @@ async fn an_anomaly_excerpt_shows_no_password_an_attacker_sent() {
         assert!(!p.contains("Atk-Ftp-1"), "{p}");
     }
 }
+
+/// Commands a client sends behind a slow one and leaves are on record, whether the server
+/// still served them or only received them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn commands_sent_behind_a_slow_one_are_recorded_when_the_client_leaves() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let source = crate_dir().join("../rsh-proto-ftp/tests/fixtures/illustrative-kestrel.yaml");
+    let mut persona: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&std::fs::read_to_string(source).unwrap_or_else(|e| panic!("{e}")))
+            .unwrap_or_else(|e| panic!("{e}"));
+    let slow: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str("SYST: { min_ms: 1500, max_ms: 1500 }")
+            .unwrap_or_else(|e| panic!("{e}"));
+    persona
+        .as_mapping_mut()
+        .unwrap_or_else(|| panic!("a mapping"))
+        .insert("command_delays".into(), slow);
+    let path = dir.path().join("illustrative-slow.yaml");
+    std::fs::write(
+        &path,
+        serde_yaml_ng::to_string(&persona).unwrap_or_else(|e| panic!("{e}")),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let mut farm = Farm::start(ftp_opts(
+        Variant::Kestrel,
+        Some(Box::new(move |c: &mut NodeConfig| {
+            c.catalog
+                .descriptors
+                .entry("ftp-persona".into())
+                .or_default()
+                .insert("illustrative-kestrel".into(), path);
+        })),
+    ))
+    .await;
+    let mut c = Ftp::tcp(farm.addr(DECOY_IP, FTP)).await;
+    c.reply().await;
+    assert_eq!(c.login("alice", "Spring2026!").await.code, 230);
+    c.send(b"SYST\r\nDELE behind-one\r\nMKD behind-two\r\n")
+        .await;
+    // The client is gone while the first command is still waiting.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(c);
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    farm.stop().await;
+    for (verb, argument) in [("DELE", "behind-one"), ("MKD", "behind-two")] {
+        let seen = commands(&events, verb);
+        assert_eq!(seen.len(), 1, "{verb}: {seen:?}");
+        assert_eq!(str_at(seen[0], "/rshoney/line/argument"), argument);
+    }
+}
+
+/// An upload that holds a password of the persona is marked, by its label in the manifest and
+/// by the event that names it; another upload is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_that_holds_a_persona_password_is_marked() {
+    let mut farm = ftp_farm(Variant::Kestrel).await;
+    let mut c = Ftp::tcp(farm.addr(DECOY_IP, FTP)).await;
+    c.reply().await;
+    assert_eq!(c.login(ALICE.0, ALICE.1).await.code, 230);
+    assert_eq!(c.cmd("TYPE I").await.code, 200);
+    let secret = format!("user={} password={}\n", BOB.0, BOB.1).into_bytes();
+    let plain = b"nothing to see\n".to_vec();
+    for (name, body) in [("secret.ini", &secret), ("plain.txt", &plain)] {
+        let (_, done) = passive_write(&mut c, &format!("STOR {name}"), body).await;
+        assert_eq!(done.code, 226, "{done:?}");
+    }
+    c.cmd("QUIT").await;
+    drop(c);
+    let v = farm.wait_summaries(1).await;
+    assert_events_valid(&v);
+    let labels = artifact_labels(&farm, &v);
+    for (body, marked) in [(&secret, true), (&plain, false)] {
+        let digest = sha256_hex(body);
+        let of: Vec<&str> = labels
+            .iter()
+            .filter(|(sha, _)| *sha == digest)
+            .map(|(_, l)| l.as_str())
+            .collect();
+        assert!(!of.is_empty(), "{labels:?}");
+        assert!(
+            of.iter()
+                .all(|l| l.ends_with(";access=credential") == marked),
+            "{of:?}"
+        );
+        let events: Vec<&Value> = v
+            .iter()
+            .filter(|e| {
+                e.pointer("/rshoney/artifact/object/sha256")
+                    .and_then(Value::as_str)
+                    == Some(digest.as_str())
+            })
+            .collect();
+        assert!(!events.is_empty(), "no event names the object");
+        for e in events {
+            assert_eq!(
+                e.pointer("/rshoney/artifact/access").is_some(),
+                marked,
+                "{e}"
+            );
+        }
+    }
+    farm.stop().await;
+}

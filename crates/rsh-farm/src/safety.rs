@@ -114,11 +114,17 @@ impl Listed {
         out
     }
 
+    /// Why sensor `id` of `group` is switched off. A sensor whose group the node does not
+    /// know (one of `frontend.tunnel` that no desired state lists) may be in any group: every
+    /// group switch covers it.
     fn sensor(&self, id: &str, group: Option<&str>) -> Option<&String> {
         self.global
             .as_ref()
             .or_else(|| self.sensors.get(id))
-            .or_else(|| group.and_then(|g| self.groups.get(g)))
+            .or_else(|| match group {
+                Some(g) => self.groups.get(g),
+                None => self.groups.values().next(),
+            })
     }
 }
 
@@ -153,6 +159,8 @@ struct State {
     /// Sensors of the desired state.
     sensors: BTreeMap<String, SensorSeen>,
     list: Listed,
+    /// Targets of sensor and group switches the node knows nothing of, as last reported.
+    unknown_targets: Vec<String>,
     /// Addresses of killed sensors, derived from the above.
     addresses: HashMap<IpAddr, String>,
     live: HashMap<u64, Live>,
@@ -232,10 +240,36 @@ impl State {
             Some((id.as_str(), s.addresses.as_slice(), reason))
         });
         let configured = self.static_sensors.iter().filter_map(|(id, addresses)| {
-            let reason = self.list.sensor(id, None)?.clone();
+            let group = self.sensors.get(id).and_then(|s| s.group.as_deref());
+            let reason = self.list.sensor(id, group)?.clone();
             Some((id.as_str(), addresses.as_slice(), reason))
         });
         desired.chain(configured)
+    }
+
+    /// The sensor and group switches of the list that name what this node has never heard of
+    /// (neither its desired state nor its configuration): another node's, gone, or newer
+    /// than the state it holds. Each is kept and applies if the target appears.
+    fn targets_not_known(&self) -> Vec<String> {
+        let sensors = self
+            .list
+            .sensors
+            .keys()
+            .filter(|id| !self.sensors.contains_key(*id) && !self.static_sensors.contains_key(*id))
+            .map(|id| format!("sensor {id}"));
+        let groups = self
+            .list
+            .groups
+            .keys()
+            .filter(|g| {
+                !self
+                    .sensors
+                    .values()
+                    .any(|s| s.group.as_deref() == Some(g.as_str()))
+                    && !self.decoy_groups.values().any(|d| d == *g)
+            })
+            .map(|g| format!("sensor group {g}"));
+        sensors.chain(groups).collect()
     }
 
     fn derive_addresses(&mut self) {
@@ -410,6 +444,19 @@ impl Safety {
             let mut s = self.state.lock();
             let out = f(&mut s);
             s.derive_addresses();
+            // Before the first desired state every one of its sensors is unknown.
+            if s.served.is_some() {
+                let unknown = s.targets_not_known();
+                if unknown != s.unknown_targets {
+                    if !unknown.is_empty() {
+                        tracing::warn!(
+                            targets = ?unknown,
+                            "kill switches name sensors or groups this node does not know"
+                        );
+                    }
+                    s.unknown_targets = unknown;
+                }
+            }
             // Under the lock, so that nobody sees a switch engaged with the twin gate still
             // open.
             if let Some(r) = s.operator_reason() {
@@ -432,6 +479,12 @@ impl Safety {
                 twins.kill_session(s);
             }
         }
+    }
+
+    /// The targets of sensor and group switches this node knows nothing of (none before its
+    /// first desired state).
+    pub fn unknown_targets(&self) -> Vec<String> {
+        self.state.lock().unknown_targets.clone()
     }
 
     /// The node kill reason, when engaged.
@@ -1054,6 +1107,76 @@ mod tests {
     fn a_switch_of_an_unknown_scope_stops_everything() {
         let listed = Listed::from_entries(&[entry("k", KillScope::Unknown, Some("r1"))]);
         assert!(listed.global.is_some_and(|r| r.contains("does not know")),);
+    }
+
+    #[test]
+    fn a_switch_on_what_the_node_has_never_heard_of_is_reported_and_fails_closed() {
+        let s = Safety::new(&SafetySection::default(), TwinGate::new());
+        s.set_static_sensors([("edge".to_owned(), vec![ip(7)])]);
+        // A sensor of a desired state, in group `lab`, and the sensor of the configuration,
+        // of whose group nothing is known.
+        s.change(|st| {
+            st.served = Some(BTreeSet::from(["dcy".to_owned()]));
+            st.sensors.insert(
+                "wg-lab".into(),
+                SensorSeen {
+                    group: Some("lab".into()),
+                    addresses: vec![ip(8)],
+                    killed_by_state: false,
+                },
+            );
+        });
+        // A sensor nobody has heard of: kept and reported, nothing else is cut.
+        s.apply_kill_list(&[entry("k", KillScope::Sensor, Some("wg-elsewhere"))]);
+        assert_eq!(s.killed_sensors(), KilledSensors::default());
+        assert_eq!(s.unknown_targets(), ["sensor wg-elsewhere"]);
+        // A group nobody has heard of: the sensor of unknown group may be in it.
+        s.apply_kill_list(&[entry("g", KillScope::SensorGroup, Some("dmz"))]);
+        assert_eq!(s.killed_sensors().ids, BTreeSet::from(["edge".to_owned()]));
+        assert!(s.blocked("dcy", ip(7)).is_some());
+        assert!(s.blocked("dcy", ip(8)).is_none());
+        assert_eq!(s.unknown_targets(), ["sensor group dmz"]);
+        // A known group, of which the configuration's sensor may be a member too.
+        s.apply_kill_list(&[entry("g", KillScope::SensorGroup, Some("lab"))]);
+        assert_eq!(
+            s.killed_sensors().ids,
+            BTreeSet::from(["edge".to_owned(), "wg-lab".to_owned()])
+        );
+        assert!(s.unknown_targets().is_empty());
+        // The desired state says the configuration's sensor is in another group: it is let
+        // through again.
+        s.change(|st| {
+            st.sensors.insert(
+                "edge".into(),
+                SensorSeen {
+                    group: Some("other".into()),
+                    addresses: vec![ip(7)],
+                    killed_by_state: false,
+                },
+            );
+        });
+        assert_eq!(
+            s.killed_sensors().ids,
+            BTreeSet::from(["wg-lab".to_owned()])
+        );
+        // The sensor that was unknown appears: its switch applies.
+        s.apply_kill_list(&[entry("k", KillScope::Sensor, Some("wg-late"))]);
+        assert_eq!(s.unknown_targets(), ["sensor wg-late"]);
+        s.change(|st| {
+            st.sensors.insert(
+                "wg-late".into(),
+                SensorSeen {
+                    group: Some("lab".into()),
+                    addresses: vec![ip(9)],
+                    killed_by_state: false,
+                },
+            );
+        });
+        assert!(s.killed_sensors().covers("wg-late"));
+        assert!(s.blocked("dcy", ip(9)).is_some());
+        assert!(s.unknown_targets().is_empty());
+        s.apply_kill_list(&[]);
+        assert_eq!(s.killed_sensors(), KilledSensors::default());
     }
 
     #[test]

@@ -35,8 +35,8 @@ use rsh_clishell::shell::fs::{
 };
 use rsh_profile::StateStore;
 use rsh_vfs::{
-    Actor, BaseTree, FileType, Flavor, Manifest, Mode, NullObserver, Ownership, SetTimes,
-    TemplateProvider, Timestamp, VPath as VfsPath, Vfs,
+    Actor, BaseTree, BlobStore, FileType, Flavor, Manifest, Mode, NullObserver, Ownership,
+    SetTimes, TemplateProvider, Timestamp, VPath as VfsPath, Vfs,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
@@ -68,17 +68,18 @@ impl std::fmt::Debug for World {
 }
 
 impl World {
-    /// Builds the world from the descriptor's filesystem section, the manifest text and the
-    /// optional special-file tree (rsh-clishell `FsSpec` YAML).
+    /// Builds the world from the descriptor's filesystem section, its manifest (with what
+    /// the decoy's world added to it), the store of the files without text and the optional
+    /// special-file tree (rsh-clishell `FsSpec` YAML).
     pub fn build(
         spec: &FilesystemSpec,
-        manifest: &str,
+        manifest: Manifest,
+        blobs: Option<Arc<dyn BlobStore>>,
         special: Option<&str>,
         decoy: &str,
         state: Arc<dyn StateStore>,
         env: Arc<dyn Env>,
     ) -> Result<Self, String> {
-        let manifest = Manifest::from_yaml(manifest).map_err(|e| format!("manifest: {e}"))?;
         if manifest.rules.flavor != Flavor::Unix {
             return Err("manifest: the shell needs a unix-flavour filesystem".into());
         }
@@ -122,6 +123,9 @@ impl World {
         let mut builder = Vfs::builder(Arc::new(base), spec.config.clone(), env)
             .overlay_store(Arc::new(store))
             .observer(Arc::new(NullObserver));
+        if let Some(blobs) = blobs {
+            builder = builder.blob_store(blobs);
+        }
         for (name, template) in &spec.providers {
             builder = builder.provider(name.clone(), Arc::new(TemplateProvider::new(template)));
         }
@@ -1043,7 +1047,8 @@ load: { max_nodes: 1000, max_bytes: 1048576 }
             "{ path: /bin/busybox, type: file, size: 4096, content: { inline_base64: \"\" } }",
             "{ path: /bin/busybox, type: file, content: { inline: \"ELF\" } }",
         );
-        Arc::new(World::build(&spec(), &manifest, None, "d1", state, env).expect("world"))
+        let manifest = Manifest::from_yaml(&manifest).expect("manifest");
+        Arc::new(World::build(&spec(), manifest, None, None, "d1", state, env).expect("world"))
     }
 
     fn creator() -> Creator {
@@ -1155,22 +1160,12 @@ load: { max_nodes: 1000, max_bytes: 1048576 }
             max_bytes: 10,
             max_snapshot_bytes: 1 << 20,
         };
-        let w = Arc::new(
-            World::build(
-                &s,
-                MANIFEST
-                    .replace(
-                        "size: 4096, content: { inline_base64: \"\" }",
-                        "content: { inline: \"x\" }",
-                    )
-                    .as_str(),
-                None,
-                "d1",
-                state,
-                env,
-            )
-            .expect("world"),
-        );
+        let manifest = Manifest::from_yaml(&MANIFEST.replace(
+            "size: 4096, content: { inline_base64: \"\" }",
+            "content: { inline: \"x\" }",
+        ))
+        .expect("manifest");
+        let w = Arc::new(World::build(&s, manifest, None, None, "d1", state, env).expect("world"));
         let a = Workspace::new(w, "a", "s");
         let fs = a.fs().await.expect("load");
         assert!(a.load_report().skipped > 0);

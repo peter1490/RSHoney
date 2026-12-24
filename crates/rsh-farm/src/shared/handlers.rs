@@ -25,11 +25,15 @@
 //! own. `http.handler_state` still bounds what a handler may write: with `enabled: false`
 //! every call sees an empty snapshot and no mutation is passed on; mutations whose name or
 //! value exceed `max_key_bytes` / `max_value_bytes` are dropped, and so are new variables past
-//! `max_vars` per scope. Variable lifetimes are the runtime's state TTLs.
+//! `max_vars` per scope. `session_ttl_secs` and `actor_ttl_secs` are how long a session's and
+//! an actor's variables live after their last change ([`super::state::HandlerStore`]).
 //!
 //! A reply without a response (the SDK's "let the route's template answer") cannot be
 //! expressed through the runtime's handler contract, which needs a response: it is an error
-//! (the request is a miss with `handler_failed`), and its mutations are not applied.
+//! (the request is a miss with `handler_failed`). Its state mutations are still applied: the
+//! adapter saves them itself, with compare-and-swap, over what the runtime read for the call
+//! ([`super::state::observing_reads`]) and within the profile's bounds. The flow events,
+//! honeytokens and tags of such a reply are not applied.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -40,19 +44,23 @@ use rsh_base::BoxFuture;
 use rsh_profile::{
     ChunkPlan, ConnectionDisposition, Framing, HandlerAnswer, HandlerCall, HandlerEffects,
     HandlerError, HandlerEvent, HandlerHost, HandlerMutation, HandlerOp, HandlerResponse,
-    HandlerScope, HandlerState, HandlerToken, HandlerValue, LineEnding, PlannedHeader,
+    HandlerScope, HandlerState, HandlerToken, HandlerValue, LineEnding, PlannedHeader, ScopeKey,
+    StateStore,
 };
 use rsh_script::abi::{self, Invocation, RequestView, StateValue};
 use rsh_script::{HandlerOutcome, HandlerRef, HostConfig, ModuleSource, ScriptHost};
 use serde_json::Value;
 
 use crate::config::HandlerStateSection;
+use crate::shared::state::{HandlerBounds, handler_reads, note_kept};
 
 /// The rsh-script adapter.
 pub struct ScriptHandlers {
     host: Arc<ScriptHost>,
     loaded: Mutex<HashSet<String>>,
     limits: HandlerStateSection,
+    /// Where the changes of a reply without a response are saved.
+    store: Option<Arc<dyn StateStore>>,
 }
 
 impl std::fmt::Debug for ScriptHandlers {
@@ -158,6 +166,48 @@ pub fn mutations(
     out
 }
 
+/// Times a change of a reply without a response is tried against concurrent ones.
+const KEEP_ATTEMPTS: usize = 4;
+
+/// Applies mutations one by one, skipping those that would exceed the profile's bounds, as the
+/// runtime does for the mutations of an answer.
+fn apply(
+    mut map: BTreeMap<String, HandlerValue>,
+    muts: &[&HandlerMutation],
+    bounds: HandlerBounds,
+) -> BTreeMap<String, HandlerValue> {
+    for m in muts {
+        let previous = map.get(&m.key).cloned();
+        match &m.op {
+            HandlerOp::Set(v) => {
+                map.insert(m.key.clone(), v.clone());
+            }
+            HandlerOp::Delete => {
+                map.remove(&m.key);
+            }
+            HandlerOp::Add(d) => {
+                let current = match map.get(&m.key) {
+                    Some(HandlerValue::Int(n)) => *n,
+                    _ => 0,
+                };
+                map.insert(m.key.clone(), HandlerValue::Int(current.saturating_add(*d)));
+            }
+        }
+        let size = serde_json::to_vec(&map).map_or(usize::MAX, |v| v.len());
+        if map.len() > bounds.max_keys || size > bounds.max_bytes {
+            match previous {
+                Some(v) => {
+                    map.insert(m.key.clone(), v);
+                }
+                None => {
+                    map.remove(&m.key);
+                }
+            }
+        }
+    }
+    map
+}
+
 /// The guest's reply as the runtime's effects.
 pub fn effects(
     reply: &mut abi::Reply,
@@ -200,7 +250,77 @@ impl ScriptHandlers {
             host: Arc::new(host),
             loaded: Mutex::new(HashSet::new()),
             limits,
+            store: None,
         })
+    }
+
+    /// Saves the state changes of replies without a response in `store`, the runtime's.
+    #[must_use]
+    pub fn with_store(mut self, store: Arc<dyn StateStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// Saves the mutations of a reply that has no response: the runtime commits them only with
+    /// an answer.
+    async fn keep(&self, handler: &str, muts: &[HandlerMutation], state: &HandlerState) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let Some((reads, bounds)) = handler_reads(handler) else {
+            return;
+        };
+        for scope in [HandlerScope::Session, HandlerScope::Actor] {
+            let muts: Vec<&HandlerMutation> = muts.iter().filter(|m| m.scope == scope).collect();
+            // What the runtime read last for this scope is what the handler was given.
+            let read = reads.iter().rev().find(|(k, _)| match scope {
+                HandlerScope::Session => matches!(k.scope, ScopeKey::Session(_)),
+                HandlerScope::Actor => matches!(k.scope, ScopeKey::Actor(_)),
+            });
+            let (false, Some((key, raw))) = (muts.is_empty(), read) else {
+                continue;
+            };
+            let mut raw = raw.clone();
+            let mut map = match scope {
+                HandlerScope::Session => state.session.clone(),
+                HandlerScope::Actor => state.actor.clone(),
+            };
+            let mut saved = false;
+            for _ in 0..KEEP_ATTEMPTS {
+                let next = apply(map.clone(), &muts, bounds);
+                let Ok(value) = serde_json::to_value(&next) else {
+                    break;
+                };
+                match store.compare_and_swap(key, raw.as_ref(), value, None).await {
+                    Ok(true) => {
+                        saved = true;
+                        break;
+                    }
+                    Ok(false) => match store.get(key).await {
+                        Ok(current) => {
+                            map = current
+                                .clone()
+                                .and_then(|v| serde_json::from_value(v).ok())
+                                .unwrap_or_default();
+                            raw = current;
+                        }
+                        Err(e) => {
+                            tracing::warn!(handler, error = %e, "handler state not saved");
+                            break;
+                        }
+                    },
+                    Err(e) => {
+                        tracing::warn!(handler, error = %e, "handler state not saved");
+                        break;
+                    }
+                }
+            }
+            if saved {
+                note_kept();
+            } else {
+                tracing::warn!(handler, "handler state not saved: concurrent changes");
+            }
+        }
     }
 
     fn ensure_loaded(&self, sha: &str, module: &Bytes) -> Result<(), HandlerError> {
@@ -351,11 +471,10 @@ impl HandlerHost for ScriptHandlers {
                 HandlerOutcome::Miss => Err(HandlerError("handler declined".into())),
                 HandlerOutcome::Respond(mut reply) => {
                     let fx = effects(&mut reply, call.state, &self.limits);
-                    let response = reply
-                        .response
-                        .take()
-                        .map(to_response)
-                        .ok_or_else(|| HandlerError("handler returned no response".into()))?;
+                    let Some(response) = reply.response.take().map(to_response) else {
+                        self.keep(call.handler, &fx.mutations, call.state).await;
+                        return Err(HandlerError("handler returned no response".into()));
+                    };
                     Ok(HandlerAnswer::new(response).with_effects(fx))
                 }
             }
@@ -366,6 +485,111 @@ impl HandlerHost for ScriptHandlers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mutations_without_a_response_keep_within_the_profile_bounds() {
+        let set = |k: &str, v: HandlerValue| {
+            HandlerMutation::new(HandlerScope::Session, k, HandlerOp::Set(v))
+        };
+        let add = HandlerMutation::new(HandlerScope::Session, "hits", HandlerOp::Add(2));
+        let delete = HandlerMutation::new(HandlerScope::Session, "old", HandlerOp::Delete);
+        let third = set("third", HandlerValue::Bool(true));
+        let long = set("long", HandlerValue::Text("x".repeat(200)));
+        let start = BTreeMap::from([
+            ("hits".to_owned(), HandlerValue::Int(1)),
+            ("old".to_owned(), HandlerValue::Null),
+        ]);
+        let bounds = HandlerBounds {
+            max_keys: 2,
+            max_bytes: 128,
+        };
+        let out = apply(start, &[&add, &delete, &long, &third, &third], bounds);
+        assert_eq!(out.get("hits"), Some(&HandlerValue::Int(3)));
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(
+            !out.contains_key("old") && !out.contains_key("long"),
+            "{out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_a_response_saves_its_changes_over_what_was_read() {
+        use crate::shared::state::{HandlerStore, observing_reads};
+        use rsh_base::TestEnv;
+        use rsh_profile::{MemoryStateStore, StateKey};
+        use std::time::Duration;
+
+        let env: Arc<dyn rsh_base::Env> = Arc::new(TestEnv::default());
+        let store: Arc<dyn StateStore> = Arc::new(HandlerStore::new(
+            Arc::new(MemoryStateStore::new(env.clone(), 16)),
+            Duration::from_secs(60),
+            Duration::from_secs(600),
+        ));
+        let handlers =
+            ScriptHandlers::new(HostConfig::default(), env, HandlerStateSection::default())
+                .expect("script host")
+                .with_store(store.clone());
+        let key = |handler: &str| StateKey {
+            decoy: "dcy".into(),
+            profile: "p@1".into(),
+            scope: ScopeKey::Session("s".into()),
+            name: format!("handler/{handler}"),
+        };
+        let vars = |pairs: &[(&str, i64)]| -> BTreeMap<String, HandlerValue> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), HandlerValue::Int(*v)))
+                .collect()
+        };
+        let json = |v: &BTreeMap<String, HandlerValue>| serde_json::to_value(v).expect("json");
+        store
+            .put(&key("diag"), json(&vars(&[("hits", 1)])), None)
+            .await
+            .expect("put");
+        let add = [HandlerMutation::new(
+            HandlerScope::Session,
+            "hits",
+            HandlerOp::Add(2),
+        )];
+        let given = HandlerState {
+            session: vars(&[("hits", 1)]),
+            actor: BTreeMap::new(),
+        };
+        let bounds = HandlerBounds {
+            max_keys: 8,
+            max_bytes: 1024,
+        };
+
+        let (_, kept) = observing_reads(bounds, async {
+            // What the runtime reads before the call, then another request's change.
+            store.get(&key("diag")).await.expect("get");
+            store
+                .put(
+                    &key("diag"),
+                    json(&vars(&[("hits", 5), ("other", 1)])),
+                    None,
+                )
+                .await
+                .expect("put");
+            handlers.keep("diag", &add, &given).await;
+        })
+        .await;
+        assert!(kept);
+        let saved = store.get(&key("diag")).await.expect("get").expect("there");
+        assert_eq!(saved, json(&vars(&[("hits", 7), ("other", 1)])));
+
+        // A handler whose variables the request never read is not written over.
+        let (_, kept) = observing_reads(bounds, async {
+            handlers.keep("unread", &add, &given).await;
+        })
+        .await;
+        assert!(!kept);
+        assert_eq!(store.get(&key("unread")).await.expect("get"), None);
+        // Nor is anything outside a request the adapter watches.
+        handlers.keep("diag", &add, &given).await;
+        let saved = store.get(&key("diag")).await.expect("get").expect("there");
+        assert_eq!(saved, json(&vars(&[("hits", 7), ("other", 1)])));
+    }
 
     #[test]
     fn handler_config_is_placed_under_handlers() {

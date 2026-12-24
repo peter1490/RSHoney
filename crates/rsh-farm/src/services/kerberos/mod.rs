@@ -35,6 +35,8 @@ use rsh_proto_kerberos::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::catalog::world::DecoyWorld;
+use crate::catalog::world::principals as world_principals;
 use crate::events::anomaly_payload;
 use crate::metrics::Metrics;
 use crate::shared::descriptor::{load_text as load, parse_yaml};
@@ -239,7 +241,13 @@ fn build(ctx: &DecoyContext<'_>) -> Result<KerberosInstance, String> {
 
     let directory_text = load_with_facts(ctx, DIRECTORY_KIND, &d.directory, &facts)?;
     let what = format!("{DIRECTORY_KIND}/{}", d.directory);
-    let dd: DirectoryDescriptor = parse_yaml(&what, &directory_text)?;
+    let mut dd: DirectoryDescriptor = parse_yaml(&what, &directory_text)?;
+    if let Some(spec) = &d.world {
+        let view = DecoyWorld::open(&ctx.persona.persona, ctx.catalog)
+            .map_err(|e| format!("{KIND}/{name}: {e}"))?;
+        world_principals::merge(&view, spec, &mut dd)
+            .map_err(|e| format!("{KIND}/{name}: world: {e}"))?;
+    }
     if !dd.realm.eq_ignore_ascii_case(&persona.realm.name) {
         warnings.push(format!(
             "directory realm {} is not the persona's realm {}",

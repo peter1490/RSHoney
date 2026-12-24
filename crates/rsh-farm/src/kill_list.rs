@@ -1244,13 +1244,23 @@ mod tests {
         let rig = Rig::new();
         let m = rig.manager();
         // With 0o300 files can be written and renamed, but the directory cannot be opened to
-        // be synced: that is not stored either.
+        // be synced: that is not stored either. Permissions do not bind root: there a
+        // directory in the list's place makes the write fail.
+        mode(rig.dir.path(), 0o500);
+        let bound = std::fs::write(rig.dir.path().join("probe"), b"x").is_err();
+        mode(rig.dir.path(), 0o700);
+        let list = rig.dir.path().join(KILL_LIST_FILE);
         for (locked, generation) in [(0o500, 2), (0o300, 4)] {
             mode(rig.dir.path(), 0o700);
             rig.serve(Some(rig.list(generation - 1, Duration::ZERO, &[])));
             m.poll().await;
             assert_eq!(m.problem(), None);
-            mode(rig.dir.path(), locked);
+            if bound {
+                mode(rig.dir.path(), locked);
+            } else {
+                std::fs::remove_file(&list).unwrap_or_else(|e| panic!("{e}"));
+                std::fs::create_dir(&list).unwrap_or_else(|e| panic!("{e}"));
+            }
             rig.serve(Some(rig.list(generation, Duration::ZERO, &["a"])));
             assert!(m.poll().await);
             let said = m.problem().unwrap_or_default();
@@ -1260,7 +1270,11 @@ mod tests {
             rig.serve(None);
             m.poll().await;
             assert!(m.problem().unwrap_or_default().contains("not stored"));
-            mode(rig.dir.path(), 0o700);
+            if bound {
+                mode(rig.dir.path(), 0o700);
+            } else {
+                std::fs::remove_dir(&list).unwrap_or_else(|e| panic!("{e}"));
+            }
             // Written at the next poll, although that one fetches nothing.
             m.poll().await;
             assert!(!m.problem().unwrap_or_default().contains("not stored"));

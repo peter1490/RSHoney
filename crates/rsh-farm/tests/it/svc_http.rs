@@ -281,6 +281,153 @@ async fn an_extractor_of_the_mechanism_is_decided_by_the_exchange_not_the_accoun
     assert_eq!(status(&other), "HTTP/1.1 400 Bad Request", "{other}");
 }
 
+// ---------------------------------------------------------------------------------------------
+// Digest
+// ---------------------------------------------------------------------------------------------
+
+/// A Digest extractor on `/secure`.
+const DIGEST: &str = r#"
+  - id: digest
+    when: { path: { equals: /secure } }
+    mechanism: http-digest
+    scheme:
+      digest:
+        realm: "gw"
+        algorithms: [md5]
+        nonce: { bytes: 16, encoding: hex, lifetime_secs: 300 }
+"#;
+
+const DIGEST_ROUTES: &str = r#"
+  - id: secure-ok
+    layer: framework
+    match: { exact: { method: GET, target: /secure } }
+    priority: 4
+    when: { auth: { state: accepted, extractor: digest } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Length, "0"]
+  - id: secure-rejected
+    layer: framework
+    match: { exact: { method: GET, target: /secure } }
+    priority: 3
+    when: { auth: { state: rejected, extractor: digest } }
+    response:
+      status: HTTP/1.1 403 Forbidden
+      headers:
+        - [Content-Length, "0"]
+  - id: secure
+    layer: framework
+    match: { exact: { method: GET, target: /secure } }
+    priority: 2
+    response:
+      status: HTTP/1.1 401 Unauthorized
+      headers:
+        - [WWW-Authenticate, 'Digest realm="gw", qop="auth", nonce="${auth.challenge}"']
+        - [Content-Length, "0"]
+"#;
+
+/// `Authorization` of a client that knows `password` (RFC 7616, MD5, `qop=auth`).
+fn digest_header(user: &str, password: &str, nonce: &str, target: &str) -> String {
+    use md5::{Digest as _, Md5};
+    let h = |s: String| hex::encode(Md5::digest(s.as_bytes()));
+    let ha1 = h(format!("{user}:gw:{password}"));
+    let ha2 = h(format!("GET:{target}"));
+    let response = h(format!("{ha1}:{nonce}:00000001:0a4f113b:auth:{ha2}"));
+    format!(
+        "Digest username=\"{user}\", realm=\"gw\", nonce=\"{nonce}\", uri=\"{target}\", \
+         qop=auth, nc=00000001, cnonce=\"0a4f113b\", response=\"{response}\""
+    )
+}
+
+async fn get_with(s: &mut TcpStream, target: &str, authorization: Option<&str>) -> String {
+    let auth = authorization.map_or_else(String::new, |a| format!("Authorization: {a}\r\n"));
+    let request = format!("GET {target} HTTP/1.1\r\nHost: {HOST}\r\n{auth}\r\n");
+    s.write_all(request.as_bytes())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    String::from_utf8_lossy(&read_response(s).await).into_owned()
+}
+
+/// A Digest login with the honey account's password is accepted, a wrong one is refused,
+/// whether the profile's extractor reads it or only the wire engine does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn digest_logins_are_verified_against_the_honey_accounts() {
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(|c: &mut NodeConfig, dir: &Path| {
+            let out = dir.join("bundle");
+            copy_dir(&bundle_dir(), &out);
+            edit(&out, "profile.yaml", |s| {
+                s.replacen("\ncredentials:", &format!("\ncredentials:{DIGEST}"), 1)
+            });
+            edit(&out, "routes/conditions.yaml", |s| {
+                s.replacen(
+                    "  # --- Auth verdicts.",
+                    &format!("{DIGEST_ROUTES}\n  # --- Auth verdicts."),
+                    1,
+                )
+            });
+            c.catalog
+                .bundles
+                .insert(PROFILE.into(), BundleLocation::Path(out));
+        })),
+        ..FarmOpts::default()
+    })
+    .await;
+    let addr = farm.addr(DECOY_IP, 80);
+    let connect = || async move {
+        TcpStream::connect(addr)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"))
+    };
+    let mut s = connect().await;
+    let challenge = get_with(&mut s, "/secure", None).await;
+    assert_eq!(
+        status(&challenge),
+        "HTTP/1.1 401 Unauthorized",
+        "{challenge}"
+    );
+    let nonce = header(&challenge, "WWW-Authenticate")
+        .and_then(|v| v.split("nonce=\"").nth(1))
+        .and_then(|v| v.split('"').next())
+        .unwrap_or_else(|| panic!("no nonce: {challenge}"))
+        .to_owned();
+
+    // The profile's extractor: right and wrong password.
+    let right = digest_header("admin", "correct-horse", &nonce, "/secure");
+    let ok = get_with(&mut s, "/secure", Some(&right)).await;
+    assert_eq!(status(&ok), "HTTP/1.1 200 OK", "{ok}");
+    let wrong = digest_header("admin", "battery-staple", &nonce, "/secure");
+    let refused = get_with(&mut s, "/secure", Some(&wrong)).await;
+    assert_eq!(status(&refused), "HTTP/1.1 403 Forbidden", "{refused}");
+    // A path no extractor reads: the wire engine captures it, the farm verifies it.
+    let right = digest_header("admin", "correct-horse", &nonce, "/elsewhere");
+    let _ = get_with(&mut s, "/elsewhere", Some(&right)).await;
+    let wrong = digest_header("admin", "battery-staple", &nonce, "/elsewhere2");
+    let _ = get_with(&mut s, "/elsewhere2", Some(&wrong)).await;
+    drop(s);
+
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    let results: Vec<(String, String)> = of_dataset(&events, "rshoney.credential")
+        .into_iter()
+        .map(|e| {
+            let at = |p: &str| e.pointer(p).and_then(|v| v.as_str()).unwrap_or_default();
+            (
+                at("/rshoney/credential/mechanism").to_owned(),
+                at("/rshoney/credential/result").to_owned(),
+            )
+        })
+        .collect();
+    // One event for each request that carried a credential, never two for one.
+    assert_eq!(
+        results.iter().map(|(_, r)| r.as_str()).collect::<Vec<_>>(),
+        ["accepted", "rejected", "accepted", "rejected"],
+        "{results:?}"
+    );
+    farm.stop().await;
+}
+
 /// What a handshake settled.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Negotiated {

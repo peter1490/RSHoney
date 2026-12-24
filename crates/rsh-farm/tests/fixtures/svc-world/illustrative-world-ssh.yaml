@@ -1,0 +1,83 @@
+# UNVERIFIED — not captured from a reference system
+#
+# The SSH descriptor of the one-world tests (svc_world): the shell takes the world's share
+# and home trees, shell states and logs. The engine persona is the captured OpenSSH one (it
+# serves SFTP); every value here is made up.
+persona: captured-openssh-10.0p1
+host_keys:
+  - { type: ssh-ed25519 }
+  - { type: ecdsa-sha2-nistp256 }
+  - { type: ssh-rsa, bits: 1024 }
+command_line:
+  engine: shell
+  dialect: illustrative-busybox
+  download_outcome: { outcome: connection_refused }
+  umask: "0022"
+  fallback_login: root
+  facts:
+    kernel: "4.9.0-illustrative"
+    kernel_build: "#1 SMP PREEMPT Thu Jan 1 00:00:00 UTC 2026"
+    machine: armv7l
+    boot_time: 1767225600
+    load: "0.00, 0.01, 0.05"
+    tz_offset: 0
+    tz_name: UTC
+    processes:
+      - { pid: 1, user: root, vsz: 1220, stat: S, cmd: init }
+      - { pid: 412, user: root, vsz: 2104, stat: S, cmd: /usr/sbin/dropbear }
+    sockets:
+      - { proto: tcp, local: "0.0.0.0:22", remote: "0.0.0.0:*", state: LISTEN }
+filesystem:
+  manifest: illustrative-world-root
+  config:
+    fs_id: illustrative-root
+    world_mode: private
+    quota:
+      max_bytes: 1048576
+      max_files: 256
+      max_file_size: 262144
+      max_nodes: 65536
+      bytes_error: no_space
+      files_error: no_space
+      file_size_error: file_too_large
+    ttl: { idle_secs: 604800 }
+    persist: { write_through: false, min_interval_secs: 0 }
+    new_entries:
+      umask: "0022"
+      file_mode: "0666"
+      dir_mode: "0777"
+      symlink_mode: "0777"
+      uid: 0
+      gid: 0
+      owner: root
+      group: root
+      file_attributes: 0
+      dir_attributes: 0
+      modify_attributes: 0
+    limits:
+      max_input_path_bytes: 4096
+      max_read_len: 262144
+      max_generated_size: 65536
+      max_generated_cache_bytes: 262144
+      blob_cache_bytes: 262144
+      max_resident_worlds: 64
+      max_symlink_target_len: 1024
+  load: { max_nodes: 65536, max_bytes: 1073741824 }
+  world:
+    roots: [file_trees, shells, log_streams]
+    home: "/home/{account}"
+    share: "/srv/ftp/{name}"
+    history: .bash_history
+    accounts:
+      uid_base: 2000
+      shell: /bin/sh
+      gecos: "{display_name}"
+      shadow: "{account}:!:{days}:0:99999:7:::"
+    logs:
+      time: "%b %e %H:%M:%S"
+      line: "{time} {host} {event}: {fields}"
+  keep_secs: 604800
+capture:
+  max_file_bytes: 1048576
+  max_session_bytes: 8388608
+cancel_grace_ms: 1000

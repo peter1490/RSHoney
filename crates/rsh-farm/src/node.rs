@@ -72,7 +72,7 @@ use crate::services::{Service, ServiceInstance, SharedDeps, TickCtx};
 use crate::session::Pipeline;
 use crate::shared::handlers::ScriptHandlers;
 use crate::shared::honeytokens::NodeHoneytokens;
-use crate::shared::state::KvStateStore;
+use crate::shared::state::{HandlerStore, KvStateStore};
 use crate::twin::{FarmRecorderObserver, TwinGate, TwinManager};
 
 /// Whether applying a state asks the control plane for its content.
@@ -594,13 +594,18 @@ impl Node {
 
         // State, handlers, twins.
         let state = build_state(&config, &env, options.kv.clone(), memory_bus.as_ref()).await?;
+        let state: Arc<dyn StateStore> = Arc::new(HandlerStore::new(
+            state,
+            Duration::from_secs(config.http.handler_state.session_ttl_secs),
+            Duration::from_secs(config.http.handler_state.actor_ttl_secs),
+        ));
         let handlers: Option<Arc<dyn rsh_profile::HandlerHost>> = if config.http.handlers {
             match ScriptHandlers::new(
                 rsh_script::HostConfig::default(),
                 env.clone(),
                 config.http.handler_state.clone(),
             ) {
-                Ok(h) => Some(Arc::new(h)),
+                Ok(h) => Some(Arc::new(h.with_store(state.clone()))),
                 Err(e) => {
                     tracing::warn!(error = %e, "WASM handler host unavailable; handler routes miss");
                     None
@@ -636,23 +641,35 @@ impl Node {
         let twins = match &config.twins {
             Some(t) => {
                 let mut t = t.clone();
-                if let Some(v) = &last_good {
+                // The pool is built once: with no document kept from an earlier run, the one
+                // the source serves now sizes it and pins its images.
+                let first = match &last_good {
+                    Some(_) => None,
+                    None => desired.fetch_verified().await.ok(),
+                };
+                if let Some(v) = last_good.as_ref().or(first.as_ref()) {
                     for note in crate::twin::apply_pool_sizing(&mut t, &v.state.twin_pools) {
                         tracing::warn!(%note, "twin pool sizing");
                     }
                 }
-                Some(
-                    TwinManager::start(
-                        t,
-                        config.fakenet.clone(),
-                        env.clone(),
-                        gate.clone(),
-                        object_sink.clone(),
-                        options.twin_probes.clone(),
-                        options.twin_driver.clone(),
-                    )
-                    .await?,
+                let manager = TwinManager::start(
+                    t,
+                    config.fakenet.clone(),
+                    env.clone(),
+                    gate.clone(),
+                    object_sink.clone(),
+                    options.twin_probes.clone(),
+                    options.twin_driver.clone(),
                 )
+                .await?;
+                manager.remember_actors_in(state.clone());
+                if config.state.actor_key == crate::config::ActorKey::None {
+                    tracing::warn!(
+                        "state.actor_key is none: no actor is remembered, so no connection \
+                         qualifies for a twin by what earlier ones showed"
+                    );
+                }
+                Some(manager)
             }
             None => None,
         };
@@ -1679,6 +1696,11 @@ impl Inner {
                 f(u64::from(self.safety.problem().is_some())),
             ),
             (
+                "kill_switch_unknown_targets",
+                "Sensor and group switches naming what this node has never heard of",
+                f(u64::try_from(self.safety.unknown_targets().len()).unwrap_or(u64::MAX)),
+            ),
+            (
                 "kill_scan_errors",
                 "Scans that could not read every kill file",
                 f(self.safety.scan_errors()),
@@ -1700,6 +1722,11 @@ impl Inner {
                 "twins_total",
                 "Twins in the pool",
                 f(u64::try_from(m.total_twins).unwrap_or(u64::MAX)),
+            ));
+            g.push((
+                "twin_pools_refused",
+                "Desired twin pools this node's kinds cannot honour",
+                f(u64::try_from(t.refused_pools().len()).unwrap_or(u64::MAX)),
             ));
         }
         if let Some(k) = &self.kill_list {

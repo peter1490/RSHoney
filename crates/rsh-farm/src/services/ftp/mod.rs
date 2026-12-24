@@ -38,8 +38,12 @@ use rsh_proto_ftp::{
 };
 use rsh_vfs::{Actor, BaseTree, Manifest, NullObserver, TemplateProvider, Vfs};
 
-use self::bridge::{Bridge, BridgeParts, ControlSession, FtpTls, Pump, close_reason, handshake};
+use self::bridge::{
+    Bridge, BridgeParts, ControlSession, FtpTls, HoneyPaths, Pump, close_reason, handshake,
+};
 use self::descriptor::{FtpDescriptor, MANIFEST_KIND, PERSONA_KIND, SEED_KIND, TlsRef};
+use crate::catalog::world::files;
+use crate::catalog::world::{Collection, DecoyWorld};
 use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
 use crate::shared::auth::HoneyAuth;
 use crate::shared::overlay::{StateOverlayStore, actor_quota_warning, externalised_warning};
@@ -98,6 +102,7 @@ pub struct FtpInstance {
     implicit: bool,
     fs: FsBackend,
     identities: Arc<BTreeMap<String, UnixIdentity>>,
+    honeytokens: Arc<HoneyPaths>,
     clients: Arc<AtomicU32>,
     auth: Arc<HoneyAuth>,
     warnings: Vec<String>,
@@ -161,12 +166,30 @@ fn resolve_tls(
     Ok(tls)
 }
 
-/// The file system and the identities its `/etc/passwd` and `/etc/group` give (`None`
-/// when it has no readable passwd file).
-type BuiltFs = (FsBackend, Option<BTreeMap<String, UnixIdentity>>);
+/// The file system, the identities its `/etc/passwd` and `/etc/group` give (`None` when it
+/// has no readable passwd file) and the honeytoken files of its manifest.
+type BuiltFs = (
+    FsBackend,
+    Option<BTreeMap<String, UnixIdentity>>,
+    HoneyPaths,
+);
 
-fn build_fs(ctx: &DecoyContext<'_>, desc: &FtpDescriptor) -> Result<BuiltFs, String> {
+/// Largest world file kept whole in the blob cache.
+const MAX_WORLD_BLOB_CACHE: u64 = 32 << 20;
+
+fn build_fs(
+    ctx: &DecoyContext<'_>,
+    desc: &FtpDescriptor,
+    warnings: &mut Vec<String>,
+) -> Result<BuiltFs, String> {
     let fs = &desc.filesystem;
+    if fs.world.is_some() && fs.manifest.is_none() {
+        return Err(
+            "ftp service: filesystem.world needs a manifest (an engine seed takes nothing \
+             from a world)"
+                .into(),
+        );
+    }
     if let Some(name) = &fs.seed {
         let text = descriptor_text(ctx, SEED_KIND, name)?;
         let seed: FsSeed = serde_yaml_ng::from_str(&text)
@@ -179,29 +202,72 @@ fn build_fs(ctx: &DecoyContext<'_>, desc: &FtpDescriptor) -> Result<BuiltFs, Str
             fs.overlay.unwrap_or_default(),
             fs.max_actors.unwrap_or(1),
         );
-        return Ok((FsBackend::Seed(Arc::new(registry)), ids));
+        return Ok((FsBackend::Seed(Arc::new(registry)), ids, HoneyPaths::new()));
     }
     let (Some(manifest_name), Some(config)) = (&fs.manifest, &fs.config) else {
         return Err("ftp service: the descriptor names no file system".into());
     };
     let text = descriptor_text(ctx, MANIFEST_KIND, manifest_name)?;
-    let manifest = Manifest::from_yaml(&text)
+    let mut manifest = Manifest::from_yaml(&text)
         .map_err(|e| format!("ftp service: manifest {manifest_name}: {e}"))?;
+    let mut config = config.clone();
+    let mut blobs = None;
+    if let Some(world) = &fs.world {
+        let view = DecoyWorld::open(&ctx.persona.persona, ctx.catalog)
+            .map_err(|e| format!("ftp service: {e}"))?;
+        let merged = files::merge(
+            &view,
+            world,
+            &[
+                Collection::FileTrees,
+                Collection::Shells,
+                Collection::LogStreams,
+            ],
+            &mut manifest,
+            None,
+        )
+        .map_err(|e| format!("ftp service: filesystem.world: {e}"))?;
+        config.limits.blob_cache_bytes = config
+            .limits
+            .blob_cache_bytes
+            .max(merged.largest.min(MAX_WORLD_BLOB_CACHE));
+        warnings.extend(merged.warnings);
+        blobs = Some(merged.blobs);
+    }
     let ids = identity::from_manifest(&manifest);
+    let honeytokens: HoneyPaths = manifest
+        .entries
+        .iter()
+        .filter_map(|e| {
+            let h = e.honeytoken.as_ref()?;
+            let path = format!(
+                "/{}",
+                e.path
+                    .split('/')
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            );
+            Some((path, (h.id.clone(), h.kind.clone())))
+        })
+        .collect();
     let base = BaseTree::from_manifest(manifest)
         .map_err(|e| format!("ftp service: manifest {manifest_name}: {e}"))?;
     let store =
-        StateOverlayStore::for_config(ctx.shared.state.clone(), &ctx.decoy.id.to_string(), config);
+        StateOverlayStore::for_config(ctx.shared.state.clone(), &ctx.decoy.id.to_string(), &config);
     let mut builder = Vfs::builder(Arc::new(base), config.clone(), ctx.shared.env.clone())
         .overlay_store(Arc::new(store))
         .observer(Arc::new(NullObserver));
+    if let Some(blobs) = blobs {
+        builder = builder.blob_store(blobs);
+    }
     for (name, template) in &fs.providers {
         builder = builder.provider(name.clone(), Arc::new(TemplateProvider::new(template)));
     }
     let vfs = builder
         .build()
         .map_err(|e| format!("ftp service: file system: {e}"))?;
-    Ok((FsBackend::Vfs(Arc::new(vfs)), ids))
+    Ok((FsBackend::Vfs(Arc::new(vfs)), ids, honeytokens))
 }
 
 /// What the persona says about passive mode that belongs to the deployment, not to the
@@ -297,7 +363,7 @@ impl FtpInstance {
         }
         deployment_passive(persona_name, &mut persona, &mut warnings);
         check_persona(ctx, persona_name, &persona, &desc, &mut warnings);
-        let (fs, fs_ids) = build_fs(ctx, &desc)?;
+        let (fs, fs_ids, honeytokens) = build_fs(ctx, &desc, &mut warnings)?;
         if let Some(w) = desc
             .filesystem
             .vfs_config()
@@ -337,6 +403,7 @@ impl FtpInstance {
             implicit,
             fs,
             identities: Arc::new(identities),
+            honeytokens: Arc::new(honeytokens),
             clients,
             auth: Arc::new(ctx.auth.clone()),
             desc,
@@ -398,6 +465,7 @@ impl FtpInstance {
             implicit: self.implicit,
             control_session,
             identities: self.identities.clone(),
+            honeytokens: self.honeytokens.clone(),
             clients,
         }));
         let result = rsh_proto_ftp::serve_connection(

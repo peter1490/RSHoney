@@ -34,9 +34,23 @@ pub struct SmtpDescriptor {
     /// mailbox in the decoy's mail store (the one its IMAP and POP3 services serve).
     #[serde(default)]
     pub delivery: Option<DeliveryDescriptor>,
+    /// The mailboxes of the persona's world as local recipients.
+    #[serde(default)]
+    pub world: Option<SmtpWorld>,
     /// Event bridge bounds.
     #[serde(default)]
     pub bridge: BridgeLimits,
+}
+
+/// Recipients taken from the persona's world: the mail domains of the selected mailboxes
+/// become local domains, their local parts known users (when the engine persona lists
+/// users), and the address of each persona account's mailbox is delivered to it (with
+/// `delivery`, where an explicit `addresses` entry wins).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SmtpWorld {
+    /// Roots: `mailboxes`.
+    pub roots: Vec<String>,
 }
 
 /// Local delivery into the decoy's mail store.

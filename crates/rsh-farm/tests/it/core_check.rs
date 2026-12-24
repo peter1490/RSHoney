@@ -216,3 +216,66 @@ async fn check_reads_the_files_of_the_bus_connection() {
         assert!(found.iter().any(|e| e.contains(expected)), "{found:?}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_refuses_twin_pools_and_gateway_wiring_the_node_cannot_honour() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let mut fleet = Fleet::new();
+    fleet.twin_pools = vec![crate::twin::pool_spec()];
+    fleet.write(
+        &dir.path().join("desired.json"),
+        &fleet.state(1, vec![fleet.decoy()]),
+    );
+    let mut config = base_config(dir.path(), &fleet);
+    let target: SocketAddr = "127.0.0.1:1".parse().unwrap_or_else(|e| panic!("{e}"));
+    let docker = |gateway: bool| {
+        let mut driver = rsh_twin::driver::docker::DockerDriverConfig::new("node");
+        if gateway {
+            driver.gateway = Some(
+                serde_json::from_value(serde_json::json!({
+                    "upstream": "172.30.0.1:8443", "dns_upstream": "172.30.0.1:53",
+                }))
+                .unwrap_or_else(|e| panic!("{e}")),
+            );
+        }
+        TwinDriverConfig::Docker { config: driver }
+    };
+
+    // A container kind does not serve a pool of virtual machines unless it says it stands in.
+    let mut twins = twins_section(target);
+    twins.driver = docker(false);
+    config.twins = Some(twins.clone());
+    let found = errors(&config, dir.path()).await.join("; ");
+    assert!(
+        found.contains("hypervisor") && found.contains("stands_in_for"),
+        "{found}"
+    );
+    twins.identities.insert(
+        crate::twin::POOL.into(),
+        serde_json::from_value(serde_json::json!({ "stands_in_for": "firecracker" }))
+            .unwrap_or_else(|e| panic!("{e}")),
+    );
+    config.twins = Some(twins.clone());
+    let found = errors(&config, dir.path()).await;
+    assert!(found.is_empty(), "{found:?}");
+
+    // A gateway needs a fake internet, listeners and peers that can be trusted.
+    twins.driver = docker(true);
+    config.twins = Some(twins.clone());
+    let found = errors(&config, dir.path()).await.join("; ");
+    assert!(found.contains("needs a fake internet"), "{found}");
+    let mut fakenet = rsh_fakenet::FakeNetConfig::default();
+    fakenet.listen.gateway = vec![
+        serde_json::from_value(serde_json::json!({
+            "address": "0.0.0.0:8443", "trusted_peers": ["0.0.0.0/0"],
+        }))
+        .unwrap_or_else(|e| panic!("{e}")),
+    ];
+    config.fakenet = Some(rsh_farm::config::FakeNetSection {
+        config: fakenet,
+        probe_timeout_ms: 100,
+    });
+    let found = errors(&config, dir.path()).await.join("; ");
+    assert!(found.contains("trusted_peers"), "{found}");
+    assert!(found.contains("dns_upstream"), "{found}");
+}

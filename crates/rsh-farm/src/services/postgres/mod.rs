@@ -449,7 +449,9 @@ impl PgInstance {
         );
         let slots = Arc::new(UploadSlots::default());
         let task = EventQueue::<PgEvent>::spawn(
-            Translator::new(ctx.clone(), self.guard.clone(), slots.clone()).run(rx),
+            Translator::new(ctx.clone(), self.guard.clone(), slots.clone())
+                .engine_text_limit(self.persona.limits.max_event_bytes)
+                .run(rx),
         );
         let stop = ctx.cancel.child_token();
         let events: Arc<dyn EventPush> = queue.clone();

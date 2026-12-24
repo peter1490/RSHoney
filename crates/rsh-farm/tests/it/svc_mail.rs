@@ -1175,3 +1175,120 @@ async fn an_anomaly_excerpt_shows_no_password_an_attacker_sent() {
         }
     }
 }
+
+/// Commands a client sends behind a slow one and leaves are on record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn smtp_commands_sent_behind_a_slow_one_are_recorded_when_the_client_leaves() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let source =
+        crate_dir().join("../rsh-proto-smtp/tests/fixtures/illustrative-postfix-like.yaml");
+    let mut persona: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&std::fs::read_to_string(source).unwrap_or_else(|e| panic!("{e}")))
+            .unwrap_or_else(|e| panic!("{e}"));
+    let slow: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str("{ code: 250, text: \"Ok\", delay_ms: 1500 }")
+            .unwrap_or_else(|e| panic!("{e}"));
+    persona
+        .get_mut("custom_commands")
+        .and_then(serde_yaml_ng::Value::as_mapping_mut)
+        .unwrap_or_else(|| panic!("custom_commands"))
+        .insert("SLOW".into(), slow);
+    let path = dir.path().join("illustrative-slow.yaml");
+    std::fs::write(
+        &path,
+        serde_yaml_ng::to_string(&persona).unwrap_or_else(|e| panic!("{e}")),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(move |c: &mut NodeConfig, _| {
+            configure_mail(c);
+            c.catalog
+                .descriptors
+                .entry("smtp-persona".into())
+                .or_default()
+                .insert("illustrative-postfix-like".into(), path);
+        })),
+        decoys_from: Some(Box::new(|f: &Fleet| {
+            vec![f.decoy_with(&f.decoy, DECOY_IP, mail_surfaces())]
+        })),
+        ..FarmOpts::default()
+    })
+    .await;
+    let mut c = Conn::tcp(farm.addr(DECOY_IP, SMTP)).await;
+    c.smtp_hello(CLIENT).await;
+    c.send(b"SLOW\r\nMAIL FROM:<behind@example.test>\r\nRCPT TO:<bob@example.test>\r\n")
+        .await;
+    // The client is gone while the first command is still waiting.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(c);
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    farm.stop().await;
+    for verb in ["SLOW", "MAIL", "RCPT"] {
+        assert_eq!(lines_with_verb(&events, "smtp", verb).len(), 1, "{verb}");
+    }
+}
+
+/// A mail that carries a password of the persona, sent (SMTP) or appended (IMAP), is marked:
+/// the stored message's label in the manifest and the file event say who may read it. A mail
+/// without one is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mail_that_carries_a_persona_password_is_marked() {
+    let mut farm = mail_farm().await;
+    let secret = format!(
+        "From: alice@example.test\r\nSubject: access\r\n\r\nuse {} to get in\r\n",
+        BOB.1
+    );
+    let plain = "From: alice@example.test\r\nSubject: lunch\r\n\r\nat noon\r\n".to_owned();
+    let appended = format!("From: a@example.test\r\n\r\npassword: {}\r\n", ALICE.1);
+
+    let mut smtp = Conn::tcp(farm.addr(DECOY_IP, SMTP)).await;
+    smtp.smtp_hello(CLIENT).await;
+    for message in [&secret, &plain] {
+        let (code, reply) = smtp
+            .smtp_send("alice@example.test", &["bob@example.test"], message)
+            .await;
+        assert_eq!(code, 250, "{reply:?}");
+    }
+    assert_eq!(smtp.smtp("QUIT").await.0, 221);
+    let mut imap = Conn::tcp(farm.addr(DECOY_IP, IMAP)).await;
+    imap.imap_greeting().await;
+    let r = imap.imap_login(ALICE.0, ALICE.1).await;
+    assert!(r.starts_with("l1 OK"), "{r}");
+    let r = imap.imap_append("a1", "INBOX", appended.as_bytes()).await;
+    assert!(r.starts_with("a1 OK"), "{r}");
+    let (_, r) = imap.imap("a2", "LOGOUT").await;
+    assert!(r.starts_with("a2 OK"), "{r}");
+
+    let v = farm.wait_summaries(2).await;
+    assert_events_valid(&v);
+    let labels = artifact_labels(&farm, &v);
+    let files = of_dataset(&v, "rshoney.file");
+    assert_eq!(files.len(), 3, "{files:?}");
+    let mut marked_files = 0;
+    for file in files {
+        let digest = str_at(file, "/file/hash/sha256");
+        let stored = farm.object(digest).expect("the stored message");
+        let text = String::from_utf8_lossy(&stored);
+        let holds = text.contains(BOB.1) || text.contains(ALICE.1);
+        marked_files += usize::from(holds);
+        assert_eq!(
+            file.pointer("/rshoney/artifact/access").is_some(),
+            holds,
+            "{file}"
+        );
+        let of: Vec<&str> = labels
+            .iter()
+            .filter(|(sha, _)| sha == digest)
+            .map(|(_, l)| l.as_str())
+            .collect();
+        assert!(!of.is_empty(), "{labels:?}");
+        assert!(
+            of.iter()
+                .all(|l| l.ends_with(";access=credential") == holds),
+            "{of:?}"
+        );
+    }
+    assert_eq!(marked_files, 2);
+    farm.stop().await;
+}

@@ -1,0 +1,6 @@
+# UNVERIFIED — not captured from a reference system
+#
+# The one principal the descriptor writes itself; the rest is the world's.
+realm: "{{realm}}"
+principals:
+  - { name: [krbtgt, "{{realm}}"], name_type: 2, kind: ticket_granting, state: active, preauth_required: true, etypes: [18, 17, 23], kvno: 2 }

@@ -131,7 +131,7 @@ under the names its services already used and adds what only that family needs.
 | `state`, `handlers` | per-actor state store; WASM handler host |
 | `sqlcommon` | PostgreSQL and MySQL: database, command, file and anomaly events, `BridgeLimits` with `cancel_grace_ms`, 4096-byte statement text |
 | `dbcommon` | Redis and TDS: descriptor loading with facts, anomaly, outbound and file events, 2048-byte text |
-| `mail` | SMTP, IMAP, POP3: descriptor with surface overrides, TLS per surface, line events, message capture and head parsing, `check_hostname` |
+| `mail` | SMTP, IMAP, POP3: descriptor with surface overrides, TLS per surface, line events, message capture and head parsing, `check_hostname`; `PasswordScan` (a persona password in a stream) and `MarkedBody` (an attacker's bytes stored with the `access=credential` mark), also used by FTP and SSH |
 | `windows` | SMB and RDP: descriptor parsing, `Budget`, anomaly events, stored objects, 1024-byte text |
 
 **Events are large** (`Event` is about 14 KiB) **and a worker's stack is 2 MiB.** A debug build
@@ -139,7 +139,10 @@ keeps a stack slot for every temporary of every branch, so a `match` with many a
 build an event by value needs megabytes: the SMB telemetry overflowed this way. Where a
 function has many branches, hold `Box<Event>` and build it with `shared::boxed`, whose
 functions are never inlined. `svc_windows::sessions_fit_in_a_small_part_of_a_worker_stack`
-runs SMB and RDP sessions on 768 KiB stacks.
+runs SMB and RDP sessions on 768 KiB stacks. Trees of the virtual file system are also freed
+recursively: an SMB persona that lets a share grow deeper than 512 levels (`rules.max_depth`,
+at most 2049, what the captured server takes) is served and freed on threads of its own with
+8 MiB stacks (`services::smb::deep`).
 
 Helpers that look alike but stay apart, and why:
 
@@ -161,6 +164,48 @@ Helpers that look alike but stay apart, and why:
   theirs (CredSSP public-key capture; the HTTP stack's own TLS acceptor).
 * The SSH shell world keeps `ssh::actorfs` (a whole-tree copy the shell edits, saved at the
   end), but its store is `shared::overlay::StateOverlayStore` like FTP's and SMB's.
+
+## Content from a generated world
+
+A persona names a world (`world.id`, or a `world:<id>/…` content root). The control plane
+delivers that one frozen world, `crate::catalog::world::DecoyWorld` reads it, and each
+service takes from it what a `world` section of its descriptor asks for, so that one host
+does not contradict itself across protocols. Without a `world` section a service serves only
+what its own documents say.
+
+| Where | Section | Collections `roots` may name | What it becomes |
+|---|---|---|---|
+| `ssh`, `telnet` | `filesystem.world` | `file_trees`, `shells`, `log_streams` | home and share trees, account lines in `/etc/passwd`, shell histories, log files |
+| `ftp` | `filesystem.world` | `file_trees`, `shells`, `log_streams` | the same, in the tree FTP serves |
+| `smb` | `shares.<name>.world`, `homes.world` | `file_trees`, `log_streams` | files of the share; `homes` holds the connecting account's own trees |
+| `smb` | `world_shares` | `file_trees` | one disk share per share tree, with the persona settings of the share `like` |
+| mailbox seed (`imap`, `pop3`) | `world` | `mailboxes` | mailboxes, folders and messages of the persona's mail accounts |
+| `smtp` | `world` | `mailboxes` | which recipients are local |
+| `ldap` | `world` | `directory` | the directory entries, under the descriptor's attribute and class names |
+| `kerberos` | `world` | `principals` | user, service and computer principals |
+
+* `roots` names content roots of the persona (`finance`, `mailboxes`, `shell`) or a whole
+  collection. A root the persona does not have, a collection the service does not serve, a
+  world the node does not hold, or a text that still holds a `{{token:…}}` slot fails the
+  build, so `--check` says which. Worlds come only from the control plane: `--check` reads
+  what the node stored of the delivery.
+* What the descriptor writes itself wins: a manifest entry, a share, a mail folder, a
+  directory entry or a principal of the same name is never replaced.
+* The persona also gets the accounts the world gives its host (its own win), so the honey
+  passwords of the world work on every service that lists them.
+* The same file is the same bytes over SSH, FTP and SMB only while each section leaves
+  `max_file_bytes` and `filler` alone (files without text are generated from the world's
+  seed, the file's tree and path, and its size).
+* Layout choices are the descriptor's (mount points, account and log line formats, folder
+  and attribute names). The content is the generator's: none of it was observed on a real
+  system.
+* A changed world changes the persona's digest, so the next reconcile rebuilds the decoys that
+  live in it. A session keeps the instance, and so the version, it started on.
+* Planted values served from a world are reported as `rshoney.honeytoken` like a
+  descriptor's: files (SSH, Telnet, FTP, SMB), messages (IMAP, POP3), directory entries
+  (LDAP).
+* Bounds: `world.max_file_bytes` (16 MiB), `max_total_bytes` (1 GiB of files, 128 MiB of
+  mail), `max_entries` (50 000), 64 roots, 100 000 directory entries or principals.
 
 ## Credentials: `HoneyAuth`
 

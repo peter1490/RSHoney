@@ -58,6 +58,8 @@ pub(super) struct RequestJob {
     pub h2: bool,
     /// `raw` is not the whole request.
     pub cut: bool,
+    /// The request had trailer fields, which `raw` does not.
+    pub trailers_dropped: bool,
     pub body: Body,
     /// The request holds, or may hold, a secret: its objects are marked.
     pub holds: bool,
@@ -245,6 +247,7 @@ impl Worker {
             raw,
             h2,
             cut,
+            trailers_dropped,
             body,
             holds,
         } = job;
@@ -257,6 +260,9 @@ impl Worker {
             }
         };
         self.keep(&raw, h2, cut, holds, &mut extra).await;
+        if trailers_dropped && extra.contains_key("request_sha256") {
+            extra.insert("request_trailers_dropped".into(), true.into());
+        }
         if holds && (body_ref.is_some() || extra.contains_key("request_sha256")) {
             extra.insert("request_access".into(), "credential".into());
         }

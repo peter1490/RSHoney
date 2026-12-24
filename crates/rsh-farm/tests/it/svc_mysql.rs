@@ -131,10 +131,17 @@ async fn greeting_from_the_persona_then_caching_sha2_over_tls_and_queries() {
         .object(sha)
         .unwrap_or_else(|| panic!("handshake response not stored: {h}"));
     assert!(packet.windows(7).any(|w| w == b"appuser"), "{packet:?}");
-    // It holds the client's answer to the challenge.
+    // It holds the client's answer to the challenge, and the manifest says so too.
     assert_eq!(
         str_at(h, "/rshoney/db/handshake_packet/access"),
         "credential"
+    );
+    let labels = artifact_labels(&farm, &v);
+    assert!(
+        labels
+            .iter()
+            .any(|(d, l)| d == sha && l.ends_with(CREDENTIAL_MARK)),
+        "{labels:?}"
     );
     assert_eq!(of_dataset(&v, "rshoney.tls").len(), 1, "{v:?}");
     assert_eq!(db_events(&v, "COM_PING").len(), 1, "{v:?}");
@@ -1294,5 +1301,36 @@ async fn a_mysql_family_cli_logs_in_and_queries() {
         of_dataset(&v, "rshoney.file").is_empty(),
         "the client sent a file: {v:?}"
     );
+    farm.stop().await;
+}
+
+/// A connection string with more passwords than the engine reads in one string: the ones past
+/// its reader have no credential event, so the events that keep the statement are counted and
+/// marked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn passwords_past_the_readers_limit_of_one_string_are_counted_and_marked() {
+    let mut farm = my_farm(Variant::A).await;
+    let addr = farm.addr(DECOY_IP, MY);
+    let (mut c, l) = MyConn::open(addr, true, APPUSER.0, APPUSER.1, Some("app")).await;
+    assert!(l.ok, "{l:?}");
+    let keys: Vec<String> = (0..80).map(|i| format!("pwd=Qz{i:02}")).collect();
+    let _ = c.query(&format!("SELECT '{}'", keys.join(";"))).await;
+    c.quit().await;
+    drop(c);
+    let v = farm.wait_summaries(1).await;
+    assert_events_valid(&v);
+    let reported = of_dataset(&v, "rshoney.credential")
+        .iter()
+        .filter(|e| str_at(e, "/rshoney/credential/mechanism") == "mysql_statement")
+        .count();
+    assert_eq!(reported, 64);
+    let counted: Vec<&Value> = v
+        .iter()
+        .filter(|e| e.to_string().contains("\"passwords_not_reported\":16"))
+        .collect();
+    assert!(!counted.is_empty(), "{v:?}");
+    for e in counted {
+        assert!(e.to_string().contains("\"access\":\"credential\""), "{e}");
+    }
     farm.stop().await;
 }

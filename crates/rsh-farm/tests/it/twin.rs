@@ -17,7 +17,7 @@ use rsh_twin::{ContainmentProbe, StaticProbe};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-const POOL: &str = "gw-twin";
+pub(crate) const POOL: &str = "gw-twin";
 
 /// A stand-in for the real software: answers every request with `twin:<target>`.
 pub(crate) struct TwinServer {
@@ -369,5 +369,197 @@ async fn recorder_failure_trips_the_gate_until_rearmed() {
         "{}",
         String::from_utf8_lossy(&r)
     );
+    farm.stop().await;
+}
+
+fn declared(section: &mut TwinsSection) {
+    section.identities.insert(
+        POOL.into(),
+        rsh_farm::config::KindIdentity {
+            stands_in_for: Some(rsh_core::fleet::Hypervisor::Firecracker),
+            ..Default::default()
+        },
+    );
+}
+
+/// A desired pool the node's kind cannot honour (here `dressed`) gives no twin: the miss
+/// degrades and says why, no twin is kept warm and the metric counts it. Once the desired
+/// state agrees with the kind, sessions get twins again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pool_the_kind_cannot_honour_gives_no_twin_until_it_agrees() {
+    let twin = twin_server().await;
+    let mut section = twins_section(twin.addr);
+    declared(&mut section);
+    let mut pool = pool_spec();
+    pool.dressed = true;
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(move |c: &mut NodeConfig, _| {
+            c.twins = Some(section)
+        })),
+        twin_pools: vec![pool],
+        decoys_from: Some(Box::new(|f: &Fleet| vec![twin_decoy(f)])),
+        ..FarmOpts::default()
+    })
+    .await;
+    let manager = farm
+        .node()
+        .twins()
+        .cloned()
+        .unwrap_or_else(|| panic!("no twins"));
+    let refused = manager.refused_pools();
+    assert!(
+        refused.get(POOL).is_some_and(|why| why.contains("dressed")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        metric_value(&farm.node().metrics_text(), "twin_pools_refused"),
+        1
+    );
+    let kind = rsh_twin::TwinKind::new(POOL).unwrap_or_else(|e| panic!("{e}"));
+    eventually("no warm twin of the refused kind", || {
+        manager
+            .metrics()
+            .kinds
+            .get(&kind)
+            .is_none_or(|k| k.warm == 0)
+    })
+    .await;
+    assert_eq!(
+        http_once(farm.http_addr(), &get_request("/api/nope")).await,
+        golden("miss-api.http")
+    );
+    assert_eq!(twin.connections.load(Ordering::SeqCst), 0);
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    let miss = of_dataset(&events, "rshoney.http")[0];
+    assert!(
+        str_at(miss, "/rshoney/response/twin_refused")
+            .is_some_and(|r| r.contains("twin pool refused") && r.contains("dressed")),
+        "{miss}"
+    );
+
+    farm.fleet.twin_pools = vec![pool_spec()];
+    let decoys = vec![twin_decoy(&farm.fleet)];
+    farm.apply(decoys).await;
+    assert!(manager.refused_pools().is_empty());
+    assert_eq!(
+        metric_value(&farm.node().metrics_text(), "twin_pools_refused"),
+        0
+    );
+    eventually("a warm twin again", || {
+        manager
+            .metrics()
+            .kinds
+            .get(&kind)
+            .is_some_and(|k| k.warm >= 1)
+    })
+    .await;
+    let r = http_once(farm.http_addr(), &get_request("/api/nope")).await;
+    assert!(
+        r.ends_with(b"twin:/api/nope"),
+        "{}",
+        String::from_utf8_lossy(&r)
+    );
+    farm.stop().await;
+}
+
+/// SSH `direct-tcpip` forwarding to a twin counts against the pool's quotas: the second
+/// forward of one source is refused by them (and the first is granted, which it would not be
+/// with no requester to count it against).
+#[cfg(feature = "svc-shell")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ssh_forwarding_to_a_twin_counts_against_the_quotas() {
+    use crate::svc_shell_support::*;
+
+    let Some(ssh) = OpenSsh::find() else {
+        eprintln!("SKIPPED: no OpenSSH client on PATH");
+        return;
+    };
+    let twin = twin_server().await;
+    let mut section = twins_section(twin.addr);
+    section.pool.quotas.max_grants_per_source = Some(1);
+    section.watchlist = vec!["127.0.0.1".into()];
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(move |c: &mut NodeConfig, dir| {
+            shell_catalog(c);
+            let base = std::fs::read_to_string(fixtures().join("illustrative-ssh.yaml"))
+                .unwrap_or_else(|e| panic!("{e}"));
+            let forwarding = "forwarding:\n  direct_tcpip:\n    rules:\n      \
+                              - { action: !twin { service: http } }\n";
+            let path = dir.join("ssh-forward.yaml");
+            std::fs::write(&path, format!("{base}{forwarding}")).unwrap_or_else(|e| panic!("{e}"));
+            c.catalog
+                .descriptors
+                .entry("ssh".into())
+                .or_default()
+                .insert(PROFILE_NAME.into(), path);
+            c.twins = Some(section);
+        })),
+        twin_pools: vec![pool_spec()],
+        decoys_from: Some(Box::new(|f: &Fleet| {
+            let mut d = shell_decoy(f);
+            d.twin_policy.enabled = true;
+            d.twin_policy.pool = Some(POOL.into());
+            d.twin_policy.max_concurrent = 4;
+            vec![d]
+        })),
+        ..FarmOpts::default()
+    })
+    .await;
+    let port = farm.addr(DECOY_IP, SSH_PORT).port();
+    let manager = farm
+        .node()
+        .twins()
+        .cloned()
+        .unwrap_or_else(|| panic!("no twins"));
+    eventually("a warm twin", || {
+        manager.metrics().kinds.values().any(|k| k.warm >= 1)
+    })
+    .await;
+    let mut answers = Vec::new();
+    for target in ["app.internal:80", "db.internal:80"] {
+        let mut c = ssh.command(port, USER, PASSWORD, false, &["-W", target]);
+        c.stdin(std::process::Stdio::piped());
+        let mut child = c.spawn().unwrap_or_else(|e| panic!("ssh: {e}"));
+        let mut stdin = child.stdin.take().unwrap_or_else(|| panic!("no stdin"));
+        let mut stdout = child.stdout.take().unwrap_or_else(|| panic!("no stdout"));
+        let _ = stdin
+            .write_all(b"GET /through-ssh HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await;
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !got.ends_with(b"twin:/through-ssh") {
+            match tokio::time::timeout(std::time::Duration::from_secs(15), stdout.read(&mut chunk))
+                .await
+            {
+                Ok(Ok(n)) if n > 0 => got.extend_from_slice(&chunk[..n]),
+                _ => break,
+            }
+        }
+        answers.push(got);
+        drop(stdin);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(20), child.wait()).await;
+    }
+    assert!(
+        answers[0].ends_with(b"twin:/through-ssh"),
+        "{}",
+        String::from_utf8_lossy(&answers[0])
+    );
+    assert!(!answers[1].ends_with(b"twin:/through-ssh"));
+    assert_eq!(twin.connections.load(Ordering::SeqCst), 1);
+    let events = farm
+        .wait_for("a refused forward", |v| {
+            of_dataset(v, "rshoney.twin")
+                .iter()
+                .any(|e| str_at(e, "/rshoney/twin/state") == Some("unavailable"))
+        })
+        .await;
+    let refusal = of_dataset(&events, "rshoney.twin")
+        .into_iter()
+        .find(|e| str_at(e, "/rshoney/twin/state") == Some("unavailable"))
+        .and_then(|e| str_at(e, "/rshoney/twin/reason"))
+        .unwrap_or_default()
+        .to_owned();
+    assert!(refusal.contains("quota"), "{refusal}");
     farm.stop().await;
 }

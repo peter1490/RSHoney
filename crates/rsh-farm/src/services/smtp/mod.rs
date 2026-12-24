@@ -21,6 +21,7 @@
 pub mod descriptor;
 mod session;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rsh_base::{BoxFuture, BoxedIo, TokenExchangeFactory, Transport};
@@ -28,6 +29,7 @@ use rsh_proto_smtp::{MechanismKind, SmtpHandler, SmtpPersona};
 
 use self::descriptor::{PERSONA_KIND, SmtpDescriptor};
 use self::session::{Delivery, SmtpSession};
+use crate::catalog::world::{DecoyWorld, mail};
 use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
 use crate::shared::auth::HoneyAuth;
 use crate::shared::mail::{
@@ -103,6 +105,35 @@ fn advertises(lines: &[rsh_proto_smtp::Template], keyword: &str) -> bool {
     })
 }
 
+/// Makes the mailboxes of the decoy's world local recipients of `persona`; returns the
+/// addresses its accounts read.
+fn add_world(
+    ctx: &DecoyContext<'_>,
+    persona: &mut SmtpPersona,
+    roots: &[String],
+) -> Result<BTreeMap<String, String>, String> {
+    let view = DecoyWorld::open(&ctx.persona.persona, ctx.catalog)?;
+    let found = mail::recipients(&view, roots)?;
+    let recipients = &mut persona.recipients;
+    for domain in &found.domains {
+        if !recipients
+            .domains
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(domain))
+        {
+            recipients.domains.push(domain.clone());
+        }
+    }
+    if let Some(users) = &mut recipients.users {
+        for local in &found.local_parts {
+            if !users.iter().any(|u| u.eq_ignore_ascii_case(local)) {
+                users.push(local.clone());
+            }
+        }
+    }
+    Ok(found.addresses)
+}
+
 impl SmtpInstance {
     /// Builds the instance for one surface.
     pub fn build(ctx: &DecoyContext<'_>) -> Result<Self, String> {
@@ -117,7 +148,12 @@ impl SmtpInstance {
         let persona_name = over
             .and_then(|o| o.persona.as_deref())
             .unwrap_or(&desc.persona);
-        let persona: SmtpPersona = load_descriptor(ctx, PERSONA_KIND, persona_name)?;
+        let mut persona: SmtpPersona = load_descriptor(ctx, PERSONA_KIND, persona_name)?;
+        let mut world_addresses = BTreeMap::new();
+        if let Some(world) = &desc.world {
+            world_addresses = add_world(ctx, &mut persona, &world.roots)
+                .map_err(|e| format!("SMTP descriptor {profile}: world: {e}"))?;
+        }
         persona
             .validate()
             .map_err(|e| format!("SMTP persona {persona_name}: {e}"))?;
@@ -171,7 +207,17 @@ impl SmtpInstance {
                     &d.store_limits,
                     &mut warnings,
                 )?;
-                for (address, principal) in &d.addresses {
+                let mut cfg = d.clone();
+                for (address, principal) in world_addresses {
+                    if !cfg
+                        .addresses
+                        .keys()
+                        .any(|a| a.eq_ignore_ascii_case(&address))
+                    {
+                        cfg.addresses.insert(address, principal);
+                    }
+                }
+                for (address, principal) in &cfg.addresses {
                     if !readers.contains(principal) {
                         warnings.push(format!(
                             "delivery address {address} maps to principal {principal}, whom no \
@@ -182,7 +228,7 @@ impl SmtpInstance {
                 Some(Arc::new(Delivery {
                     store,
                     readers,
-                    cfg: d.clone(),
+                    cfg,
                 }))
             }
             None => None,

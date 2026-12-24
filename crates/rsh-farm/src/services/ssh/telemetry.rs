@@ -36,6 +36,7 @@ use crate::services::SessionCtx;
 use crate::shared::access;
 use crate::shared::auth::HoneyAuth;
 use crate::shared::honeytokens::{NodeHoneytokens, TokenRef};
+use crate::shared::mail::PasswordScan;
 
 /// Longest text copied into an event field.
 const MAX_FIELD: usize = 4096;
@@ -51,6 +52,13 @@ pub enum Note {
     Telnet(Box<TelnetEvent>),
     /// The Telnet connection's summary (client fingerprint material).
     TelnetSummary(Box<TelnetSummary>),
+    /// What was typed on a `shell` channel whose command line did not end by itself.
+    TypedAhead {
+        /// The channel.
+        channel: u32,
+        /// The start of what was typed on it.
+        data: Vec<u8>,
+    },
     /// Command-line event of shell session `channel`.
     Shell {
         /// Which command-line session of the connection (SSH channel; 0 for Telnet).
@@ -261,6 +269,9 @@ struct PendingCommand {
 
 /// Most files tracked per command; beyond it, file events are emitted as writes happen.
 const MAX_FILES_PER_COMMAND: usize = 256;
+/// Most forwarded channels whose last bytes are kept to find a password split between two
+/// messages.
+const MAX_FORWARD_SCANS: usize = 64;
 
 struct StoredBody {
     object: Option<ObjectRef>,
@@ -268,6 +279,8 @@ struct StoredBody {
     size: u64,
     truncated: bool,
     referenced: bool,
+    /// It holds a persona password: the object is marked.
+    holds: bool,
 }
 
 /// Turns one session's notes into events.
@@ -275,6 +288,11 @@ pub struct Pump {
     ctx: SessionCtx,
     cfg: PumpConfig,
     stored_bytes: u64,
+    /// The password scan of each forwarded channel.
+    forwards: BTreeMap<u32, PasswordScan>,
+    /// Lines of each channel that the command line took: its commands and the secrets typed
+    /// at its prompts.
+    taken: HashMap<u32, usize>,
     pending: BTreeMap<u32, PendingCommand>,
     bodies: HashMap<String, StoredBody>,
     sequence: u64,
@@ -355,6 +373,8 @@ impl Pump {
             ctx,
             cfg,
             stored_bytes: 0,
+            forwards: BTreeMap::new(),
+            taken: HashMap::new(),
             pending: BTreeMap::new(),
             bodies: HashMap::new(),
             sequence: 0,
@@ -491,6 +511,7 @@ impl Pump {
             Note::SshFile(e) => self.ssh_file(*e).await,
             Note::Telnet(e) => self.telnet(*e).await,
             Note::TelnetSummary(s) => self.telnet_summary(&s).await,
+            Note::TypedAhead { channel, data } => self.typed_ahead(channel, &data).await,
             Note::Shell { channel, record } => self.shell(channel, *record).await,
             Note::Written {
                 path,
@@ -533,15 +554,16 @@ impl Pump {
     /// The standard input a command read, raw: what was kept of it as an object, and how much
     /// there was. It is where `sudo -S`, `passwd` and the like take a password from, so the
     /// object is marked, unless the same bytes were stored as a file (`cat > file`): those are
-    /// one object, and a file is not marked.
+    /// one object, and a file is marked only when it holds a password of the persona.
     async fn exec_input(&mut self, channel: u32, data: &[u8], bytes: u64) {
         let sha256 = hex_sha256(data);
         let filed = self
             .bodies
             .values()
             .any(|b| b.sha256 == sha256 && b.object.is_some());
+        let holds = !filed || self.cfg.auth.contains_password(data);
         let object = self
-            .store(BodyRole::Upload, "ssh-exec-input", data, !filed)
+            .store(BodyRole::Upload, "ssh-exec-input", data, holds)
             .await;
         let mut d = ssh_detail();
         d.channel = Some(SshChannel {
@@ -557,7 +579,7 @@ impl Pump {
         }
         if let Some(o) = object.and_then(|o| serde_json::to_value(o).ok()) {
             d.extra.insert("input_data".into(), o);
-            if !filed {
+            if holds {
                 d.extra.insert("access".into(), json!("credential"));
             }
         }
@@ -767,12 +789,22 @@ impl Pump {
             }
             SshEvent::ForwardData { channel, data } => {
                 let keep = data.len().min(self.cfg.capture.max_forward_bytes);
+                // A password can be split between two messages of the channel.
+                if self.forwards.len() >= MAX_FORWARD_SCANS && !self.forwards.contains_key(&channel)
+                {
+                    self.forwards.pop_first();
+                }
+                let holds = self
+                    .forwards
+                    .entry(channel)
+                    .or_insert_with(|| PasswordScan::new(self.cfg.auth.clone()))
+                    .feed(&data);
                 let object = self
                     .store(
                         BodyRole::Other,
                         "ssh-forward-data",
                         data.get(..keep).unwrap_or_default(),
-                        false,
+                        holds,
                     )
                     .await;
                 let mut d = ssh_detail();
@@ -784,6 +816,9 @@ impl Pump {
                 d.extra.insert("forward_bytes".into(), json!(data.len()));
                 if let Some(o) = object.and_then(|o| serde_json::to_value(o).ok()) {
                     d.extra.insert("forward_data".into(), o);
+                    if holds {
+                        d.extra.insert("access".into(), json!("credential"));
+                    }
                 }
                 self.ssh_event(d).await;
             }
@@ -1145,9 +1180,11 @@ impl Pump {
         extra: Map<String, Value>,
     ) {
         let (dir, name, ext) = split_path(path);
+        let mut holds = false;
         let (object, digest, stored, truncated) = match self.bodies.get_mut(path) {
             Some(b) if b.sha256 == sha256 => {
                 b.referenced = true;
+                holds = b.holds;
                 (
                     b.object.clone(),
                     b.sha256.clone(),
@@ -1166,6 +1203,9 @@ impl Pump {
             ..ArtifactDetail::default()
         };
         artifact.extra = extra;
+        if holds && artifact.object.is_some() {
+            artifact.extra.insert("access".into(), json!("credential"));
+        }
         if truncated {
             artifact
                 .extra
@@ -1295,6 +1335,8 @@ impl Pump {
                 context,
             } => {
                 self.flush(channel, None).await;
+                let lines = typed_lines(raw.text.as_bytes(), true).len().max(1);
+                self.take_lines(channel, lines);
                 let (interface, words) = match &parsed {
                     ParsedLine::Cli { path, .. } => ("cli", path.clone()),
                     ParsedLine::Shell { commands, .. } => (
@@ -1412,6 +1454,7 @@ impl Pump {
                 let mut extra = Map::new();
                 extra.insert("context".into(), json!(cut(&context)));
                 extra.insert("in_session".into(), json!(true));
+                self.take_lines(channel, 1);
                 self.credential(&credential, &decision, extra).await;
             }
             ShellEvent::FileWritten {
@@ -1550,7 +1593,8 @@ impl Pump {
             return;
         }
         let label = format!("file:{path}");
-        let object = self.store(BodyRole::Upload, &label, &data, false).await;
+        let holds = self.cfg.auth.contains_password(&data);
+        let object = self.store(BodyRole::Upload, &label, &data, holds).await;
         let pending = self.pending.values().any(|p| p.files.contains_key(&path));
         if let Some(prev) = self.bodies.get(&path)
             && !prev.referenced
@@ -1567,6 +1611,7 @@ impl Pump {
                 size,
                 truncated,
                 referenced: false,
+                holds,
             },
         );
     }
@@ -1574,9 +1619,11 @@ impl Pump {
     async fn file_event(&mut self, path: &str, cause: Option<String>, written: Option<u64>) {
         let (dir, name, ext) = split_path(path);
         let body = self.bodies.get_mut(path);
+        let mut holds = false;
         let (object, sha256, size, truncated) = match body {
             Some(b) => {
                 b.referenced = true;
+                holds = b.holds;
                 (
                     b.object.clone(),
                     Some(b.sha256.clone()),
@@ -1599,6 +1646,9 @@ impl Pump {
         }
         if let Some(n) = written {
             artifact.extra.insert("bytes_written".into(), json!(n));
+        }
+        if holds && artifact.object.is_some() {
+            artifact.extra.insert("access".into(), json!("credential"));
         }
         if truncated {
             artifact
@@ -1630,6 +1680,45 @@ impl Pump {
             .collect();
         for p in paths {
             self.file_event(&p, None, None).await;
+        }
+    }
+
+    fn take_lines(&mut self, channel: u32, lines: usize) {
+        let taken = self.taken.entry(channel).or_default();
+        *taken = taken.saturating_add(lines);
+    }
+
+    /// The lines typed on `channel` after those its command line took: received, and neither
+    /// answered nor run.
+    async fn typed_ahead(&mut self, channel: u32, data: &[u8]) {
+        self.flush(channel, None).await;
+        let taken = self.taken.remove(&channel).unwrap_or(0);
+        let lines = typed_lines(data, false);
+        for line in lines.into_iter().skip(taken).take(MAX_TYPED_COMMANDS) {
+            let text = cut(&String::from_utf8_lossy(&line));
+            let words: Vec<String> = text
+                .split_whitespace()
+                .take(256)
+                .map(str::to_owned)
+                .collect();
+            let mut detail = CommandDetail {
+                interface: Some("shell".into()),
+                ..CommandDetail::default()
+            };
+            detail.extra.insert("channel".into(), json!(channel));
+            detail.extra.insert("answered".into(), json!(false));
+            detail.extra.insert("executed".into(), json!(false));
+            let process = Process {
+                name: words.first().cloned(),
+                args: Some(words),
+                command_line: Some(text),
+                ..Process::default()
+            };
+            self.emit_payload(Payload::Command(CommandExecution {
+                process,
+                detail: Some(detail),
+            }))
+            .await;
         }
     }
 
@@ -1685,9 +1774,73 @@ impl Pump {
     }
 }
 
+/// Most lines typed ahead that are reported for one channel.
+const MAX_TYPED_COMMANDS: usize = 64;
+
+/// The lines a terminal's line discipline would take from `typed`, blank ones left out:
+/// ended by CR or LF, edited by backspace and DEL, dropped by `^C` and `^U`, escape
+/// sequences left out. `whole`: an unterminated last line counts too.
+fn typed_lines(typed: &[u8], whole: bool) -> Vec<Vec<u8>> {
+    let mut lines = Vec::new();
+    let mut line: Vec<u8> = Vec::new();
+    let mut bytes = typed.iter().copied().peekable();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'\r' | b'\n' => {
+                let done = std::mem::take(&mut line);
+                if done.iter().any(|c| !c.is_ascii_whitespace()) {
+                    lines.push(done);
+                }
+            }
+            0x08 | 0x7F => {
+                line.pop();
+            }
+            0x03 | 0x15 => line.clear(),
+            0x1B => {
+                // `ESC [ ... final` or `ESC O x`; anything else takes one byte.
+                if bytes.next_if(|c| *c == b'[' || *c == b'O').is_some() {
+                    for c in bytes.by_ref() {
+                        if (0x40..=0x7E).contains(&c) {
+                            break;
+                        }
+                    }
+                } else {
+                    bytes.next();
+                }
+            }
+            b'\t' => line.push(b),
+            0x00..=0x1F => {}
+            _ => line.push(b),
+        }
+    }
+    if whole && line.iter().any(|c| !c.is_ascii_whitespace()) {
+        lines.push(line);
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_lines_follow_the_line_discipline() {
+        let typed = b"ls -la\r\n\rrm x\x7fy\recho a\x03echo b\r\x1b[Apwd\rpartial";
+        let lines: Vec<String> = typed_lines(typed, false)
+            .iter()
+            .map(|l| String::from_utf8_lossy(l).into_owned())
+            .collect();
+        assert_eq!(lines, ["ls -la", "rm y", "echo b", "pwd"]);
+        assert_eq!(typed_lines(typed, true).len(), 5);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn any_bytes_split_without_panicking(data in proptest::collection::vec(proptest::num::u8::ANY, 0..2048)) {
+            let lines = typed_lines(&data, true);
+            proptest::prop_assert!(lines.iter().map(Vec::len).sum::<usize>() <= data.len());
+        }
+    }
 
     #[test]
     fn paths_split_into_directory_name_and_extension() {

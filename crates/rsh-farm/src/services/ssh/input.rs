@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use parking_lot::Mutex;
@@ -194,6 +194,98 @@ impl ExecInputs {
     }
 }
 
+/// Most bytes typed on the `shell` channels of one connection that are kept.
+const MAX_TYPED_BYTES: usize = 64 * 1024;
+
+/// What the client typed on one `shell` channel.
+#[derive(Debug)]
+struct Typed {
+    channel: u32,
+    data: Vec<u8>,
+    /// Set when the command line ran to its end: everything typed was then dealt with.
+    done: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Default)]
+struct TypedState {
+    open: HashMap<u32, Typed>,
+    closed: Vec<Typed>,
+    held: usize,
+}
+
+/// The input of one connection's `shell` channels. A command line with a terminal is hung up
+/// with its client, and what was typed ahead of the command then running dies unread inside
+/// it: the start of each channel's input is kept here, and what no command line was reported
+/// for is recorded as received and not run.
+#[derive(Debug, Default)]
+pub struct TypedInputs {
+    state: Mutex<TypedState>,
+}
+
+impl TypedInputs {
+    /// A `shell` is started on `channel`. The returned flag is set by whoever sees its
+    /// command line end by itself.
+    pub fn open(&self, channel: u32) -> Arc<AtomicBool> {
+        let done = Arc::new(AtomicBool::new(false));
+        let mut state = self.state.lock();
+        let typed = Typed {
+            channel,
+            data: Vec::new(),
+            done: done.clone(),
+        };
+        if let Some(old) = state.open.insert(channel, typed) {
+            state.closed.push(old);
+        }
+        done
+    }
+
+    /// The number `channel` belongs to a new channel.
+    pub fn retire(&self, channel: u32) {
+        let mut state = self.state.lock();
+        if let Some(old) = state.open.remove(&channel) {
+            state.closed.push(old);
+        }
+    }
+
+    /// `data` came for `channel`.
+    pub fn add(&self, channel: u32, data: &[u8]) {
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
+        let Some(typed) = state.open.get_mut(&channel) else {
+            return;
+        };
+        let room = MAX_TYPED_BYTES.saturating_sub(state.held).min(data.len());
+        state.held = state.held.saturating_add(room);
+        typed
+            .data
+            .extend_from_slice(data.get(..room).unwrap_or_default());
+    }
+
+    /// Hands what was typed on each channel whose command line did not end by itself to the
+    /// telemetry, once.
+    pub async fn report(&self, telemetry: &Telemetry) {
+        let all = {
+            let mut state = self.state.lock();
+            state.held = 0;
+            let mut open: Vec<_> = state.open.drain().map(|(_, t)| t).collect();
+            open.sort_by_key(|t| t.channel);
+            let mut all = std::mem::take(&mut state.closed);
+            all.extend(open);
+            all
+        };
+        for typed in all {
+            if !typed.done.load(Ordering::Acquire) && !typed.data.is_empty() {
+                telemetry
+                    .deliver(Note::TypedAhead {
+                        channel: typed.channel,
+                        data: typed.data,
+                    })
+                    .await;
+            }
+        }
+    }
+}
+
 /// What one command line holds of the client's input, out of the connection's upload budget.
 #[derive(Debug)]
 pub struct Holding(UploadReservation);
@@ -288,6 +380,38 @@ mod tests {
             });
         }
         out
+    }
+
+    #[tokio::test]
+    async fn only_a_shell_that_was_cut_reports_what_was_typed() {
+        let typed = TypedInputs::default();
+        let finished = typed.open(0);
+        typed.add(0, b"exit\r");
+        finished.store(true, Ordering::Release);
+        let _cut = typed.open(1);
+        typed.add(1, b"sleep 30\rls\r");
+        typed.add(7, b"no shell there");
+        let (telemetry, mut rx) = Telemetry::new(64, 1024);
+        typed.report(&telemetry).await;
+        typed.report(&telemetry).await;
+        drop(telemetry);
+        let mut seen = Vec::new();
+        while let Some(n) = rx.recv().await {
+            if let Note::TypedAhead { channel, data } = n {
+                seen.push((channel, data));
+            }
+        }
+        assert_eq!(seen, [(1, b"sleep 30\rls\r".to_vec())]);
+    }
+
+    #[test]
+    fn what_is_kept_of_the_typing_is_bounded() {
+        let typed = TypedInputs::default();
+        let _done = typed.open(0);
+        for _ in 0..100 {
+            typed.add(0, &[b'a'; 4096]);
+        }
+        assert_eq!(typed.state.lock().held, MAX_TYPED_BYTES);
     }
 
     #[tokio::test]

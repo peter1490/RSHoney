@@ -15,20 +15,25 @@
 //! POP3, POP3S, SMTP delivery) shares it, and it lives as long as one of them is built, so a
 //! principal's changes persist across sessions and protocols for the life of the node.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock, Weak};
 
 use parking_lot::Mutex;
-use rsh_base::{AuthPolicy, BoxFuture, BoxedIo, ConnInfo, TlsUpgrader, TokenExchangeFactory};
-use rsh_core::event::LineDetail;
+use rsh_base::{
+    AuthDecision, AuthPolicy, BoxFuture, BoxedIo, ConnInfo, TlsUpgrader, TokenExchangeFactory,
+};
+use rsh_core::event::{HoneytokenAction, HoneytokenDetail, HoneytokenKind, LineDetail, Payload};
+use rsh_core::ids::HoneytokenId;
 use rsh_proto_mailbox::{
     AppendInfo, AppendOutcome, AppendSink, AppendWriter, ImapPersona, MailStore, MailboxEvent,
     MailboxEventKind, MailboxHandler, MechanismKind, MemoryStore, Pop3Persona, SinkError,
-    StoreLimits, StoreSeed,
+    StoreLimits, StoreSeed, UidRange,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::catalog::world::DecoyWorld;
+use crate::catalog::world::mail::{self, MailTokens, WorldMail};
 use crate::services::{DecoyContext, SessionCtx, SessionEnd};
 use crate::shared::auth::HoneyAuth;
 use crate::shared::credentials::credential_event;
@@ -147,6 +152,7 @@ struct StoreEntry {
     key: String,
     accounts: Vec<String>,
     has_default: bool,
+    tokens: Arc<MailTokens>,
     store: Weak<MemoryStore>,
 }
 
@@ -162,6 +168,8 @@ pub struct SharedStore {
     pub accounts: Vec<String>,
     /// The seed shows a default account to principals it does not list.
     pub has_default: bool,
+    /// Honeytokens held by messages of the decoy's world.
+    pub tokens: Arc<MailTokens>,
 }
 
 /// The decoy version's store for seed `seed` with `limits` (the live one when another surface
@@ -192,6 +200,14 @@ fn open_store(
     warnings: &mut Vec<String>,
 ) -> Result<SharedStore, String> {
     let (text, digest) = descriptor_text(ctx, SEED_KIND, seed)?;
+    let context = |e: String| format!("descriptor {SEED_KIND}/{seed}: {e}");
+    let mut document: serde_yaml_ng::Value = parse_descriptor(&text).map_err(context)?;
+    let world = document.as_mapping_mut().and_then(|m| m.remove("world"));
+    // World content also depends on the persona and its world.
+    let digest = match world {
+        Some(_) => format!("{digest}+{}", ctx.persona.digest),
+        None => digest,
+    };
     let key = format!(
         "{digest}:{}",
         serde_json::to_string(limits).unwrap_or_default()
@@ -209,6 +225,7 @@ fn open_store(
             store,
             accounts: e.accounts.clone(),
             has_default: e.has_default,
+            tokens: e.tokens.clone(),
         });
     }
     if stores.iter().any(|e| e.decoy == decoy && e.seed == seed) {
@@ -217,8 +234,20 @@ fn open_store(
              contents or limits: mailboxes are not shared between them"
         ));
     }
-    let parsed: StoreSeed =
-        parse_descriptor(&text).map_err(|e| format!("descriptor {SEED_KIND}/{seed}: {e}"))?;
+    let (parsed, tokens) = match world {
+        None => (
+            parse_descriptor::<StoreSeed>(&text).map_err(context)?,
+            MailTokens::new(),
+        ),
+        Some(world) => {
+            let parsed: StoreSeed =
+                serde_yaml_ng::from_value(document).map_err(|e| context(e.to_string()))?;
+            let world: WorldMail =
+                serde_yaml_ng::from_value(world).map_err(|e| context(format!("world: {e}")))?;
+            add_world(ctx, parsed, &world).map_err(|e| context(format!("world: {e}")))?
+        }
+    };
+    let tokens = Arc::new(tokens);
     let store = Arc::new(
         MemoryStore::new(&parsed, limits.clone())
             .map_err(|e| format!("mailbox seed {seed}: {e}"))?,
@@ -231,13 +260,36 @@ fn open_store(
         key,
         accounts: accounts.clone(),
         has_default,
+        tokens: tokens.clone(),
         store: Arc::downgrade(&store),
     });
     Ok(SharedStore {
         store,
         accounts,
         has_default,
+        tokens,
     })
+}
+
+/// `seed` with the mailboxes of the decoy's world, and the honeytokens their messages hold.
+/// A folder the seed lists wins over the world's.
+fn add_world(
+    ctx: &DecoyContext<'_>,
+    mut seed: StoreSeed,
+    spec: &WorldMail,
+) -> Result<(StoreSeed, MailTokens), String> {
+    let view = DecoyWorld::open(&ctx.persona.persona, ctx.catalog)?;
+    let content = mail::content(&view, spec)?;
+    let mut tokens = content.tokens;
+    tokens.retain(|(principal, folder), _| {
+        !seed.accounts.get(principal).is_some_and(|a| {
+            a.folders
+                .iter()
+                .any(|f| f.name.eq_ignore_ascii_case(folder))
+        })
+    });
+    mail::merge_accounts(&mut seed.accounts, content.accounts);
+    Ok((seed, tokens))
 }
 
 /// Principals the decoy's accounts yield for `service` (as [`crate::shared::auth::HoneyAuth`]
@@ -279,6 +331,7 @@ pub struct MailboxInstance {
     ntlm: Option<Arc<dyn TokenExchangeFactory>>,
     auth: Arc<HoneyAuth>,
     store: Arc<MemoryStore>,
+    tokens: Arc<MailTokens>,
     bridge: BridgeLimits,
     warnings: Vec<String>,
 }
@@ -412,6 +465,7 @@ impl MailboxInstance {
             ntlm,
             auth,
             store: shared.store,
+            tokens: shared.tokens,
             bridge: desc.bridge,
             warnings,
         })
@@ -457,6 +511,7 @@ impl MailboxInstance {
                 ctx: ctx.clone(),
                 slot: Arc::new(ObjectSlot::default()),
                 label: self.proto.recording_label(),
+                auth: self.auth.clone(),
             },
             state: Mutex::new(State::default()),
         });
@@ -508,6 +563,7 @@ struct AppendCapture {
     ctx: SessionCtx,
     slot: Arc<ObjectSlot>,
     label: &'static str,
+    auth: Arc<HoneyAuth>,
 }
 
 struct AppendMessage {
@@ -522,7 +578,7 @@ impl AppendSink for AppendCapture {
         _info: &'a AppendInfo,
     ) -> BoxFuture<'a, Result<Box<dyn AppendWriter>, SinkError>> {
         Box::pin(async move {
-            let capture = MessageCapture::open(&self.ctx, self.label).await;
+            let capture = MessageCapture::new(&self.ctx, self.label, self.auth.clone());
             Ok(Box::new(AppendMessage {
                 capture,
                 slot: self.slot.clone(),
@@ -542,10 +598,11 @@ impl AppendWriter for AppendMessage {
     fn finish(self: Box<Self>, outcome: AppendOutcome) -> BoxFuture<'static, ()> {
         let me = *self;
         Box::pin(async move {
-            let (object, head) = me.capture.finish().await;
+            let (object, holds_password, head) = me.capture.finish().await;
             me.slot.put(CapturedMessage {
                 key: outcome.sha256,
                 object,
+                holds_password,
                 head,
                 delivered: Vec::new(),
             });
@@ -561,6 +618,10 @@ struct State {
     held: Held,
     /// The engine said that what follows is not answered.
     unanswered: bool,
+    /// The principal logged in.
+    principal: Option<String>,
+    /// Honeytokens already reported in this session.
+    reported_tokens: BTreeSet<String>,
 }
 
 /// The engine's handler for one session.
@@ -599,6 +660,46 @@ impl MailboxSession {
         };
         line.extra.insert("effects".into(), Value::Array(effects));
         self.pump.push(line_event(&self.ctx, line, None));
+    }
+
+    /// Reports the honeytokens of the messages whose content was sent, once each.
+    fn honeytokens_read(&self, folder: &str, uids: &[UidRange]) {
+        let mut st = self.state.lock();
+        let Some(principal) = st.principal.clone() else {
+            return;
+        };
+        let Some(by_uid) = self.inst.tokens.get(&(principal, folder.to_lowercase())) else {
+            return;
+        };
+        let mut found = Vec::new();
+        for (uid, tokens) in by_uid {
+            if !uids.iter().any(|r| (r.first..=r.last).contains(uid)) {
+                continue;
+            }
+            for (id, kind) in tokens {
+                if st.reported_tokens.insert(id.clone()) {
+                    found.push((*uid, id, *kind));
+                }
+            }
+        }
+        drop(st);
+        for (uid, id, kind) in found {
+            let mut d = HoneytokenDetail {
+                id: id.parse::<HoneytokenId>().ok().map(|_| id.clone()),
+                kind: kind.parse::<HoneytokenKind>().ok(),
+                action: Some(HoneytokenAction::Emitted),
+                planted_decoy: Some(self.ctx.conn.decoy_id.clone()),
+                planted_session: Some(self.ctx.conn.session_id.clone()),
+                planted_in: Some(capped_str(&format!("mail/{folder}/{uid}"))),
+                ..HoneytokenDetail::default()
+            };
+            d.extra
+                .insert("token_ref".into(), Value::String(capped_str(id)));
+            d.extra
+                .insert("token_kind".into(), Value::String(kind.into()));
+            self.pump
+                .push(self.ctx.emitter.event(Payload::Honeytoken(d)));
+        }
     }
 
     fn effect(&self, value: Value) {
@@ -692,6 +793,11 @@ impl MailboxSession {
                 decision,
             } => {
                 let unanswered = self.state.lock().unanswered;
+                if let AuthDecision::Accept { principal } = decision
+                    && !unanswered
+                {
+                    self.state.lock().principal = Some(principal.clone());
+                }
                 let mut extra = Map::new();
                 if let Some(z) = authzid {
                     extra.insert("authzid".into(), Value::String(capped_str(z)));
@@ -728,8 +834,11 @@ impl MailboxSession {
             }
             MailboxEventKind::Appended { sha256, .. } => {
                 self.effect(jsonify(kind));
-                if let Some(o) = self.appends.slot.take(sha256).and_then(|m| m.object) {
-                    self.pump.push(file_event(ctx, service, &o, None));
+                if let Some(m) = self.appends.slot.take(sha256)
+                    && let Some(o) = &m.object
+                {
+                    self.pump
+                        .push(file_event(ctx, service, o, None, m.holds_password));
                 }
             }
             MailboxEventKind::Anomaly {
@@ -764,13 +873,23 @@ impl MailboxSession {
                 self.pump.push(line_event(ctx, line, None));
             }
             MailboxEventKind::SessionStart { .. } | MailboxEventKind::SessionEnd(_) => {}
+            MailboxEventKind::MessagesRead {
+                folder,
+                uids,
+                content_bytes,
+                ..
+            } => {
+                self.effect(jsonify(kind));
+                if *content_bytes > 0 {
+                    self.honeytokens_read(folder, uids);
+                }
+            }
             MailboxEventKind::StartTls(_)
             | MailboxEventKind::ClientId { .. }
             | MailboxEventKind::Enabled { .. }
             | MailboxEventKind::FolderList { .. }
             | MailboxEventKind::FolderStatus { .. }
             | MailboxEventKind::FolderSelected { .. }
-            | MailboxEventKind::MessagesRead { .. }
             | MailboxEventKind::Search { .. }
             | MailboxEventKind::FlagsChanged { .. }
             | MailboxEventKind::Expunged { .. }
