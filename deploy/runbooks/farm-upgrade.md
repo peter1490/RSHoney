@@ -50,7 +50,7 @@ The reverse order: sensors, control plane, farm nodes.
    ([backup-restore.md](backup-restore.md)), then see
    [kill-switches.md](kill-switches.md), "After restoring the control plane from a
    backup". Switches engaged since the backup must be engaged again. On a single
-   host the restore leaves the farm stopped until its step 7; elsewhere stop what
+   host the restore leaves the farm stopped until its step 8; elsewhere stop what
    the nodes hold before the restored control plane starts, as described there.
 3. Publish once (`POST /api/v1/desired-state/publish`): documents are stored
    signed, and the last one may hold fields the old nodes refuse.

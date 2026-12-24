@@ -147,11 +147,11 @@ their own (last two rows).
 | systemd units, Docker daemon | `systemd-analyze verify`; exposure rsh-edge 2.0, rsh-farm 1.7, rsh-node-relay 1.2; `dockerd --validate` |
 | fetch proxy | **SKIP** of 10 IPv6 cases (the kernel has `ipv6.disable=1`), the 34 others pass. All 44 passed once by hand in a QEMU virtual machine with Debian's 6.12 kernel, which has IPv6 |
 | alert rules and dashboards | 45 alerts with `promtool check` and `test`; 50 metric names found in the crates; all 300 exported metric families are on a dashboard (`tests/monitoring/`) |
-| runbooks | 21 runbooks; 249 commands, scripts, routes, paths and alerts exist, unknown command names and programs that the distroless images lack are reported, and the checker finds each of 13 planted mistakes |
+| runbooks | 21 runbooks; 254 commands, scripts, routes, paths and alerts exist, unknown command names and programs that the distroless images lack are reported, and the checker finds each of 13 planted mistakes |
 | NATS permissions | a farm node's credential against a real `nats-server` |
 | ansible-lint, kill switch | production profile; `playbooks/kill-switch.yml` in a container |
 | role convergence | the six roles, one at a time: converged twice, idempotent, verified, on stand-in containers |
-| backup and restore | `tests/backup/run.sh`, on the stores of `dev/compose.yaml` and on those of `compose/compose.yaml` with its key volumes (there also as an unprivileged user of the `docker` group): every volume destroyed, restored and equal; changed, restored over, and equal again; a backup that fails or is terminated restarts what it stopped and leaves nothing half done; a restore never replaces a farm volume that holds something and always leaves the farm stopped, also when it fails part way. The farm, the API and the workers are stand-ins |
+| backup and restore | `tests/backup/run.sh`, on the stores of `dev/compose.yaml` and on those of `compose/compose.yaml` with its key volumes (there also as an unprivileged user of the `docker` group): every volume destroyed, restored and equal; changed, restored over, and equal again; a backup that fails or is terminated restarts what it stopped and leaves nothing half done; a restore never replaces a farm volume that holds something and always leaves the farm stopped, also when it fails part way and when that volume was made by hand, without compose's labels; a farm that mounts no volume is refused. The farm, the API and the workers are stand-ins |
 | `seed` job | `compose/bootstrap/seed.sh` against the real `rsh-api` on in-memory stores (`tests/seed/`): it succeeds with a decoy, sensor or global kill switch engaged and nothing stopped comes back; a twin-farm switch does not hold the fleet definition back |
 | image builds | given the proxy of `RSH_DEPLOY_HTTPS_PROXY` (`tests/build-proxy/`) |
 | signing-key rotation | the single-host commands of `runbooks/rotate-keys.md`, run as written against `compose/compose.yaml` with stand-in images (`tests/rotate-bundle-key/`): the old key is trusted until the farm restarts, the new one after |
@@ -235,6 +235,9 @@ farm (`rsh-api` and `rsh-workers` were scraped once, with in-memory stores).
 - **Backups are taken by hand.** `backup/rsh-backup.sh` is for a single host;
   nothing schedules it, and the cluster's stores are backed up by their
   operators ([runbooks/backup-restore.md](runbooks/backup-restore.md)).
+- **A key volume made by hand is not found.** `rsh-backup.sh` looks the volumes
+  other than `farm-state` up by compose's labels: `backup` then fails, and
+  `restore` fails part way, with the farm already left stopped.
 - **A restart brings paused decoys back.** `compose/bootstrap/seed.sh` sets
   every decoy `active` at each `up`, unless a kill switch is engaged (it then
   leaves the fleet as it is); kill switches stay. After a restore they have to

@@ -49,7 +49,7 @@ again about every 30 s while the farm polls, each time one generation higher.
 Once that passes the farm's, the farm takes the list and drops every switch the
 backup does not hold, without any approval; this can take less than two minutes.
 So `restore` always leaves the farm stopped with the node's kill file, which the
-control plane cannot release: **no decoy serves until step 7**.
+control plane cannot release: **no decoy serves until step 8**.
 
 1. While the farm's volume exists, keep a copy of its kill list with the case
    notes:
@@ -69,7 +69,9 @@ control plane cannot release: **no decoy serves until step 7**.
    kept (with a copy of its kill lists as
    `state/kill-switches.*.before-restore-<time>.json`), an empty one (a new host)
    is filled from the backup; either way it gets the node's kill file, also when
-   a later step of the restore fails.
+   a later step of the restore fails. The farm's volume is the one its container
+   mounts, also one made by hand; if the compose file has a farm and nothing is
+   found, the script refuses before it replaces anything.
 5. `docker compose -f deploy/compose/compose.yaml up -d --wait`. If the restored
    data holds an engaged kill switch (other than on a session or the twin farm),
    `seed` says so and leaves the fleet as the backup had it.
@@ -79,16 +81,17 @@ control plane cannot release: **no decoy serves until step 7**.
    `tar -tf <dir>/volumes/farm-state.tar` names those of the backed-up farm
    (`./KILL`, `./kill/<decoy>`). Where `restore` kept the farm's volume, put back
    the ones that still apply and are missing there.
-7. Once steps 6 and 8 are done, two people lift the node's kill file. First look at it:
+7. What was withdrawn after the backup is back. First rotate again the keys
+   rotated since ([rotate-keys.md](rotate-keys.md); the kill file stays until step
+   8, also where a rotation there ends by removing it) and revoke again the node
+   credentials and accounts revoked since. Then, after the last `up`, pause again
+   the decoys that were paused: each `up` runs `seed`, which sets every decoy
+   `active` unless a kill switch is engaged.
+8. Once steps 6 and 7 are done, two people lift the node's kill file. First look at it:
    `docker compose -f deploy/compose/compose.yaml run --rm --no-deps -T --entrypoint cat init /var/lib/rsh-farm/KILL`.
    It should say that `rsh-backup.sh restore` engaged it. Anything else means the
    farm was stopped before the restore: find out why before lifting it. Then
    `docker compose -f deploy/compose/compose.yaml run --rm --no-deps -T --entrypoint rm init /var/lib/rsh-farm/KILL`.
-8. What was withdrawn after the backup is back: pause again the decoys that were
-   paused (`up` also runs `seed`, which sets every decoy `active` unless a kill
-   switch is engaged), revoke again
-   the node credentials and accounts revoked since, and rotate again the keys
-   rotated since ([rotate-keys.md](rotate-keys.md)).
 
 Check: sign in; the newest sessions before the backup are there; open a recording
 of one; `rsh kill-switch ls`.
@@ -117,8 +120,10 @@ compared by content, then changed and restored over; a backup while files of the
 farm's volume come and go; backups that fail at each store and one that is
 terminated (the API and the workers run again, nothing half done is left); the
 farm's volume kept, filled and half copied, left stopped each time, also by a
-restore that fails part way. It passed on 24 December 2026 (Linux x86_64). Not
-covered by it: the full single-host stack with the platform running (so also not
+restore that fails part way; a farm volume made by hand, without compose's
+labels; a farm that mounts no volume (refused) and a compose file without a farm.
+Its parts passed on 24 December 2026 (Linux x86_64), the last two groups in a
+shortened run of their own. Not covered by it: the full single-host stack with the platform running (so also not
 a real farm's reading of the kill file), the cluster methods, a restore onto
 another host, and sizes beyond a few megabytes (so no duration to plan with).
 

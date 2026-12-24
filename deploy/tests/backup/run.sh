@@ -5,8 +5,8 @@
 # compares. Also: a backup while the farm writes and removes files; a backup
 # that fails or is interrupted (the services it stopped run again, nothing half
 # done is left); a restore on a host where switches were engaged since the
-# backup, and one that fails part way (the farm is left stopped); and what the
-# script refuses.
+# backup, and one that fails part way (the farm is left stopped); a farm volume
+# made by hand, without compose's labels; and what the script refuses.
 # The API, the workers and the farm are stand-ins that only sleep.
 #
 #   run.sh [dev]     the stores of deploy/dev, and one key volume of the test's
@@ -135,6 +135,8 @@ CHURN="$PROJECT-churn"
 cleanup() {
   docker rm -f "$CHURN" >/dev/null 2>&1
   dc --profile init --profile unused --profile monitoring down -v --remove-orphans >/dev/null 2>&1
+  # `down -v` leaves a volume that compose did not make.
+  docker volume rm -f "${PROJECT}_farm-state" >/dev/null 2>&1
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -396,7 +398,48 @@ if diff "$TMP/before" "$TMP/after2" >"$TMP/diff"; then ok "nothing written since
   bad "state differs after the second restore"; sed 's/^/     /' "$TMP/diff" | cut -c1-300 | head -n 30
 fi
 
+# --- a farm volume made by hand ----------------------------------------------------------------------
+# A farm's memory carried over with `docker volume create` has none of compose's labels. Compose
+# mounts it all the same: it is backed up, kept and left stopped like any other.
+stop_app
+dc rm -f farm keys >/dev/null 2>&1 # the job that made the volumes may hold it
+docker volume rm "${PROJECT}_farm-state" >/dev/null || die "remove the farm volume"
+docker volume create "${PROJECT}_farm-state" >/dev/null || die "make a farm volume by hand"
+kill_list 50 '{\"id\":\"ks_1\",\"scope\":\"decoy\",\"target\":\"dcy_web01\"}' |
+  docker run --rm -i --network none -v "${PROJECT}_farm-state:/v" --entrypoint sh "$PG_IMAGE" -c \
+    'mkdir /v/state && cat >/v/state/kill-switches.last.json && chown -R 65532:65532 /v' || die "seed the hand-made volume"
+farm_state >"$TMP/farm.hand"
+"$SCRIPT" restore "$TMP/backup" >"$TMP/out" 2>&1 || { bad "restore with a farm volume made by hand"; tail -n 10 "$TMP/out" | sed 's/^/     /'; }
+farm '[ -e /v/KILL ]' && grep -q 'farm-state: KEPT' "$TMP/out" && grep -q 'LEFT STOPPED' "$TMP/out" &&
+  ok "a farm volume made by hand is kept and left stopped, and the restore says so" ||
+  bad "a farm volume made by hand: the farm is not left stopped"
+farm_state | grep -v -e '^./KILL ' -e 'before-restore' >"$TMP/farm.now"
+diff "$TMP/farm.hand" "$TMP/farm.now" >/dev/null && ok "its files are kept" || bad "its files changed"
+check "a backup with a farm volume made by hand" "$SCRIPT" backup "$TMP/backup-hand"
+tar -tf "$TMP/backup-hand/volumes/farm-state.tar" 2>/dev/null | grep -q 'state/kill-switches.last.json' &&
+  ok "that backup holds its kill list" || bad "the farm's memory is not in that backup"
+rm -rf "$TMP/backup-hand"
+
 # --- what it refuses -----------------------------------------------------------------------------
+# The test's compose file with its farm changed by one Python statement.
+variant() { # STATEMENT
+  dc config --format json |
+    python3 -I -c 'import json, sys; d = json.load(sys.stdin); exec(sys.argv[1]); json.dump(d, sys.stdout)' "$1"
+}
+farm 'rm -f /v/KILL'
+stop_app
+variant 'd["services"]["farm"]["volumes"] = []' >"$TMP/nomount.json" || die "variant without the farm's mount"
+refused "restore when the farm mounts no memory" "could not be left stopped" \
+  env RSH_BACKUP_COMPOSE_FILE="$TMP/nomount.json" RSH_BACKUP_VOLUMES= "$SCRIPT" restore "$TMP/backup"
+grep -q 'before it replaced any stored data' "$TMP/out" && ok "nothing was replaced by that one" ||
+  bad "that restore does not say that it replaced nothing"
+variant 'del d["services"]["farm"]' >"$TMP/nofarm.json" || die "variant without a farm"
+check "restore with a compose file without a farm" \
+  env RSH_BACKUP_COMPOSE_FILE="$TMP/nofarm.json" RSH_BACKUP_VOLUMES= "$SCRIPT" restore "$TMP/backup"
+grep -q 'no farm was stopped' "$TMP/out" && farm '[ ! -e /v/KILL ]' &&
+  ok "it says that no farm was stopped" || bad "nothing says that no farm was stopped"
+# The farm's own container again.
+dc create farm >/dev/null 2>&1
 cp "$ENV" "$TMP/env.other"
 sed -i 's/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=another/' "$TMP/env.other"
 refused "restore with another .env" "differs from" env RSH_BACKUP_ENV_FILE="$TMP/env.other" "$SCRIPT" restore "$TMP/backup"

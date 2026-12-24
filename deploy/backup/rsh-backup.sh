@@ -23,7 +23,9 @@
 # The farm's own volume (farm-state) holds what is stopped: the kill files and
 # the newest signed kill list. A backup is older than that, so a restore never
 # replaces a farm-state volume that holds something; it fills an empty one from
-# the backup. Either way it leaves the farm stopped (a KILL file): the restored
+# the backup. The volume is the one the farm's container mounts, however it was
+# made; where the compose file has a farm and nothing is found, `restore` refuses.
+# Either way it leaves the farm stopped (a KILL file): the restored
 # control plane releases what the backup does not hold once it has numbered its
 # kill list past the farm's. The restore says how to lift the file once the
 # switches engaged since the backup are engaged again.
@@ -92,6 +94,15 @@ env_of() { # SERVICE VARIABLE: from the container's configuration, never printed
 volume_name() { # compose volume -> docker volume of this project
   docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT" \
     --filter "label=com.docker.compose.volume=$1" | head -n 1
+}
+# The farm's memory is what its container mounts, not what carries compose's labels: a
+# volume made by hand (a memory carried to a new host) has none, and compose mounts it all
+# the same. Nothing when the compose file has no farm or there is no farm container.
+farm_memory() {
+  local id
+  id=$(container farm 2>/dev/null) || return 0
+  [ -z "$id" ] || docker inspect -f \
+    '{{range .Mounts}}{{if eq .Destination "/var/lib/rsh-farm"}}{{or .Name .Source}}{{end}}{{end}}' "$id"
 }
 
 # The helper that packs and unpacks volumes: the PostgreSQL image of the stack
@@ -278,8 +289,9 @@ backup() {
   dc exec -T postgres pg_restore -l <"$DIR/postgres/database.dump" >/dev/null
 
   for v in $VOLUMES; do
-    local volume
-    volume=$(volume_name "$v")
+    local volume=
+    [ "$v" != farm-state ] || volume=$(farm_memory)
+    [ -n "$volume" ] || volume=$(volume_name "$v")
     [ -n "$volume" ] || die "project $PROJECT has no volume $v (set RSH_BACKUP_VOLUMES)"
     say "volume $v"
     volume_archive "$volume" >"$DIR/volumes/$v.tar"
@@ -382,11 +394,20 @@ restore() {
   dc up -d --no-deps $DATA_SERVICES >/dev/null 2>&1 || dc up -d --no-deps $DATA_SERVICES
   for s in $DATA_SERVICES; do healthy "$s"; done
 
-  # The farm first, so that a restore that fails further on leaves it stopped as well.
-  local volume
-  volume=$(volume_name farm-state)
+  # The farm first, so that a restore that fails further on leaves it stopped as well. A farm
+  # whose memory is not found could not be left stopped: nothing is replaced then.
+  local volume services
+  volume=$(farm_memory)
+  services=$(dc config --services)
+  if [ -z "$volume" ] && grep -qx farm <<<"$services"; then
+    die "nothing is mounted at /var/lib/rsh-farm in the farm's container: the farm could not be left stopped"
+  fi
   WRITING=1
-  [ -z "$volume" ] || restore_farm_state "$volume"
+  if [ -n "$volume" ]; then
+    restore_farm_state "$volume"
+  else
+    say "$COMPOSE_FILE_ has no farm service: no farm was stopped"
+  fi
 
   for v in $VOLUMES; do
     [ "$v" != farm-state ] || continue

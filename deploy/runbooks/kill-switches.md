@@ -199,7 +199,7 @@ restored control plane starts**:
    needed then).
 4. Watch `nodes` turn to `applied`. Only then do two people lift what was put in place
    before the restored control plane started (single host:
-   [backup-restore.md](backup-restore.md) step 7; elsewhere `kill_scope=clear`).
+   [backup-restore.md](backup-restore.md) step 8; elsewhere `kill_scope=clear`).
 
 If the signing key changed as well, put the new public key on the nodes first. A farm node
 that restarts with a stored list it can no longer verify stops everything until it accepts a
