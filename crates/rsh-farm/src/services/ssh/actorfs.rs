@@ -7,7 +7,11 @@
 //!
 //! 1. **Load**: the actor's view of the world is walked through the `Vfs` and copied into an
 //!    in-memory [`MemFs`] (bounded by the descriptor's `load` limits), on top of the optional
-//!    special-file tree (device nodes, which rsh-vfs does not model).
+//!    special-file tree (device nodes, which rsh-vfs does not model). The bytes of a file
+//!    the actor has not changed are not copied: the copy holds its name and metadata, and
+//!    reading it takes the bytes every session shares (text of the manifest, or the
+//!    generator of the world's files without text). `load.max_bytes` bounds what a session's
+//!    copy holds of its own: what it reads into the copy, creates and changes.
 //! 2. **Work**: every channel of the connection shares that copy through [`SharedFs`].
 //! 3. **Persist**: at the end, the copy is compared with what was loaded and the difference
 //!    (new, changed and removed entries, modes, owners, times) is applied to the `Vfs`, which
@@ -23,35 +27,111 @@
 //! the session broke is broken in the world too). When the copy cannot link, `ln` without
 //! `-s` stays a miss and linked files are copied and saved as separate files, as before.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use parking_lot::Mutex;
 use rsh_base::Env;
 use rsh_clishell::shell::fs::{
-    Creator, DirEntry as ShellDirEntry, FileKind, FileMeta, FsError, FsSpec, MemFs, ShellFs,
-    VPath as ShellPath,
+    Appended, Creator, DirEntry as ShellDirEntry, FileKind, FileMeta, FsError, FsSpec, MemFs,
+    ShellFs, VPath as ShellPath,
 };
 use rsh_profile::StateStore;
 use rsh_vfs::{
-    Actor, BaseTree, BlobStore, FileType, Flavor, Manifest, Mode, NullObserver, Ownership,
-    SetTimes, TemplateProvider, Timestamp, VPath as VfsPath, Vfs,
+    Actor, BaseTree, ContentSpec, EntryType, FileType, Flavor, Manifest, Mode, NullObserver,
+    Ownership, SetTimes, Stat, TemplateProvider, Timestamp, VPath as VfsPath, Vfs,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 
 use super::descriptor::{FilesystemSpec, LoadLimits};
 use super::telemetry::HoneytokenPaths;
+use crate::catalog::world::content::{Filler, FillerStore, bytes_of};
 use crate::shared::overlay::StateOverlayStore;
+
+/// Who looks at the base tree as it is, without anybody's changes.
+const BASE_ACTOR: &str = "rsh:base";
 
 // ---------------------------------------------------------------------------------------------
 // The world of a service instance
 // ---------------------------------------------------------------------------------------------
 
+/// Where the bytes of a file of the base tree come from.
+enum BaseSource {
+    /// Text of the manifest.
+    Inline(Bytes),
+    /// A file the world gives no text: made from its seed.
+    Generated(Filler),
+}
+
+/// A file of the base tree whose bytes sessions share.
+struct BaseFile {
+    source: BaseSource,
+    size: u64,
+    sha256: [u8; 32],
+}
+
+impl BaseFile {
+    fn bytes(&self) -> Bytes {
+        match &self.source {
+            BaseSource::Inline(b) => b.clone(),
+            BaseSource::Generated(f) => bytes_of(f),
+        }
+    }
+}
+
+/// The files of `manifest` whose bytes need no copy, by path.
+fn base_files(manifest: &Manifest, blobs: Option<&FillerStore>) -> HashMap<String, Arc<BaseFile>> {
+    let mut out = HashMap::new();
+    for e in &manifest.entries {
+        if e.entry_type != EntryType::File {
+            continue;
+        }
+        let file = match &e.content {
+            Some(ContentSpec::Inline(text)) => BaseFile {
+                size: text.len() as u64,
+                sha256: digest(text.as_bytes()),
+                source: BaseSource::Inline(Bytes::copy_from_slice(text.as_bytes())),
+            },
+            Some(ContentSpec::Blob { sha256, size }) => {
+                let Some(filler) = blobs.and_then(|b| b.filler(sha256)) else {
+                    continue;
+                };
+                BaseFile {
+                    size: *size,
+                    sha256: sha256.0,
+                    source: BaseSource::Generated(filler.clone()),
+                }
+            }
+            _ => continue,
+        };
+        if let Ok(path) = ShellPath::parse(&e.path) {
+            out.insert(path.to_string(), Arc::new(file));
+        }
+    }
+    out
+}
+
+/// Whether `now` is the file of the base tree that `base` is: the same node, not written,
+/// renamed over or touched since.
+fn untouched(now: &Stat, base: &Stat) -> bool {
+    now.file_type == FileType::File
+        && base.file_type == FileType::File
+        && now.size == base.size
+        && now.meta.inode == base.meta.inode
+        && now.meta.mtime == base.meta.mtime
+        && now.meta.ctime == base.meta.ctime
+}
+
 /// The filesystem of one service instance: the `Vfs` and what a session needs to copy it.
 pub struct World {
     vfs: Vfs,
+    /// The base tree as it is, for telling which files of an actor are untouched.
+    pristine: Vfs,
+    base_files: HashMap<String, Arc<BaseFile>>,
     load: LoadLimits,
     special: Option<FsSpec>,
     honeytokens: Arc<HoneytokenPaths>,
@@ -74,7 +154,7 @@ impl World {
     pub fn build(
         spec: &FilesystemSpec,
         manifest: Manifest,
-        blobs: Option<Arc<dyn BlobStore>>,
+        blobs: Option<Arc<FillerStore>>,
         special: Option<&str>,
         decoy: &str,
         state: Arc<dyn StateStore>,
@@ -113,25 +193,38 @@ impl World {
             ),
             None => None,
         };
-        let base = BaseTree::from_manifest(manifest).map_err(|e| format!("manifest: {e}"))?;
+        let base_files = base_files(&manifest, blobs.as_deref());
+        let base =
+            Arc::new(BaseTree::from_manifest(manifest).map_err(|e| format!("manifest: {e}"))?);
         let store = StateOverlayStore::new(
             state,
             decoy,
             spec.keep_secs.map(Duration::from_secs),
             spec.load.max_snapshot_bytes,
         );
-        let mut builder = Vfs::builder(Arc::new(base), spec.config.clone(), env)
+        let builder = |base: &Arc<BaseTree>, env: &Arc<dyn Env>| {
+            let mut builder = Vfs::builder(base.clone(), spec.config.clone(), env.clone())
+                .observer(Arc::new(NullObserver));
+            if let Some(blobs) = &blobs {
+                builder = builder.blob_store(blobs.clone());
+            }
+            for (name, template) in &spec.providers {
+                builder = builder.provider(name.clone(), Arc::new(TemplateProvider::new(template)));
+            }
+            builder
+        };
+        let vfs = builder(&base, &env)
             .overlay_store(Arc::new(store))
-            .observer(Arc::new(NullObserver));
-        if let Some(blobs) = blobs {
-            builder = builder.blob_store(blobs);
-        }
-        for (name, template) in &spec.providers {
-            builder = builder.provider(name.clone(), Arc::new(TemplateProvider::new(template)));
-        }
-        let vfs = builder.build().map_err(|e| format!("filesystem: {e}"))?;
+            .build()
+            .map_err(|e| format!("filesystem: {e}"))?;
+        // Never written to and without a store: what it shows is the base tree.
+        let pristine = builder(&base, &env)
+            .build()
+            .map_err(|e| format!("filesystem: {e}"))?;
         Ok(Self {
             vfs,
+            pristine,
+            base_files,
             load: spec.load,
             special,
             honeytokens: Arc::new(honeytokens),
@@ -155,9 +248,127 @@ impl World {
 // A session's copy
 // ---------------------------------------------------------------------------------------------
 
+/// The tree a session works on: the in-memory copy, and the files of the base tree whose
+/// bytes are not in it.
+struct Tree {
+    mem: MemFs,
+    /// Copy inode → the shared bytes of a file the session has not written.
+    shared: HashMap<u64, Arc<BaseFile>>,
+}
+
+/// Blocks of 1 KiB a file of `size` bytes takes, as the copy counts them.
+fn blocks_for(size: u64) -> u64 {
+    size.div_ceil(4096).saturating_mul(4)
+}
+
+impl Tree {
+    /// The shared bytes `meta` stands for, when the copy does not hold them.
+    fn shared_of(&self, meta: &FileMeta) -> Option<&Arc<BaseFile>> {
+        (meta.kind == FileKind::File)
+            .then(|| self.shared.get(&meta.inode))
+            .flatten()
+    }
+
+    /// `meta` with the size of the shared bytes.
+    fn shown(&self, mut meta: FileMeta) -> FileMeta {
+        if let Some(f) = self.shared_of(&meta) {
+            meta.size = f.size;
+            meta.blocks = blocks_for(f.size);
+        }
+        meta
+    }
+
+    fn stat(&self, path: &ShellPath) -> Result<FileMeta, FsError> {
+        self.mem.stat(path).map(|m| self.shown(m))
+    }
+
+    fn lstat(&self, path: &ShellPath) -> Result<FileMeta, FsError> {
+        self.mem.lstat(path).map(|m| self.shown(m))
+    }
+
+    fn read(&self, path: &ShellPath, max: usize) -> Result<Vec<u8>, FsError> {
+        if let Ok(meta) = self.mem.stat(path)
+            && let Some(f) = self.shared_of(&meta)
+        {
+            if f.size > max as u64 {
+                return Err(FsError::TooLarge);
+            }
+            return Ok(f.bytes().to_vec());
+        }
+        self.mem.read(path, max)
+    }
+
+    fn read_dir(&self, path: &ShellPath) -> Result<Vec<ShellDirEntry>, FsError> {
+        let mut entries = self.mem.read_dir(path)?;
+        for e in &mut entries {
+            if let Some(f) = self.shared_of(&e.meta) {
+                e.meta.size = f.size;
+                e.meta.blocks = blocks_for(f.size);
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Takes the shared bytes of the file at `path` into the copy, before they are changed
+    /// in part. Counted against the copy's bound like any write.
+    fn take_in(&mut self, path: &ShellPath, who: Creator) -> Result<(), FsError> {
+        let Ok(meta) = self.mem.stat(path) else {
+            return Ok(());
+        };
+        let Some(f) = self.shared_of(&meta) else {
+            return Ok(());
+        };
+        let bytes = f.bytes();
+        let who = Creator {
+            now: meta.mtime,
+            ..who
+        };
+        self.mem.write(path, &bytes, false, who)?;
+        self.shared.remove(&meta.inode);
+        Ok(())
+    }
+
+    fn write(
+        &mut self,
+        path: &ShellPath,
+        data: &[u8],
+        append: bool,
+        who: Creator,
+    ) -> Result<(), FsError> {
+        if append {
+            self.take_in(path, who)?;
+            return self.mem.write(path, data, true, who);
+        }
+        let written = self.mem.stat(path).map(|m| m.inode);
+        self.mem.write(path, data, false, who)?;
+        if let Ok(inode) = written {
+            self.shared.remove(&inode);
+        }
+        Ok(())
+    }
+
+    fn append(
+        &mut self,
+        path: &ShellPath,
+        data: &[u8],
+        max: usize,
+        who: Creator,
+    ) -> Result<Appended, FsError> {
+        if let Ok(meta) = self.mem.stat(path)
+            && let Some(f) = self.shared_of(&meta)
+        {
+            if f.size.saturating_add(data.len() as u64) > max as u64 {
+                return Err(FsError::TooLarge);
+            }
+            self.take_in(path, who)?;
+        }
+        self.mem.append(path, data, max, who)
+    }
+}
+
 /// The copy of the actor's world a connection works on, shared by its channels.
 #[derive(Clone)]
-pub struct SharedFs(Arc<Mutex<MemFs>>);
+pub struct SharedFs(Arc<Mutex<Tree>>);
 
 impl std::fmt::Debug for SharedFs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -178,7 +389,7 @@ impl SharedFs {
             Ok(d) => Some((d, false)),
             Err(FsError::TooLarge) => {
                 // Only a prefix is kept; MemFs reads all or nothing, so read the whole file
-                // within the copy's own bound and cut it.
+                // within its own size and cut it.
                 let all = fs
                     .read(&p, usize::try_from(meta.size).unwrap_or(usize::MAX))
                     .ok()?;
@@ -197,7 +408,7 @@ impl ShellFs for SharedFs {
         self.0.lock().lstat(path)
     }
     fn canonicalize(&self, path: &ShellPath) -> Result<ShellPath, FsError> {
-        self.0.lock().canonicalize(path)
+        self.0.lock().mem.canonicalize(path)
     }
     fn read(&self, path: &ShellPath, max: usize) -> Result<Vec<u8>, FsError> {
         self.0.lock().read(path, max)
@@ -214,39 +425,51 @@ impl ShellFs for SharedFs {
     ) -> Result<(), FsError> {
         self.0.lock().write(path, data, append, who)
     }
+    fn append(
+        &mut self,
+        path: &ShellPath,
+        data: &[u8],
+        max: usize,
+        who: Creator,
+    ) -> Result<Appended, FsError> {
+        self.0.lock().append(path, data, max, who)
+    }
     fn mkdir(&mut self, path: &ShellPath, who: Creator) -> Result<(), FsError> {
-        self.0.lock().mkdir(path, who)
+        self.0.lock().mem.mkdir(path, who)
     }
     fn remove(&mut self, path: &ShellPath, recursive: bool) -> Result<(), FsError> {
-        self.0.lock().remove(path, recursive)
+        self.0.lock().mem.remove(path, recursive)
     }
     fn remove_dir(&mut self, path: &ShellPath) -> Result<(), FsError> {
-        self.0.lock().remove_dir(path)
+        self.0.lock().mem.remove_dir(path)
     }
     fn rename(&mut self, from: &ShellPath, to: &ShellPath) -> Result<(), FsError> {
-        self.0.lock().rename(from, to)
+        self.0.lock().mem.rename(from, to)
     }
     fn set_mode(&mut self, path: &ShellPath, mode: u32) -> Result<(), FsError> {
-        self.0.lock().set_mode(path, mode)
+        self.0.lock().mem.set_mode(path, mode)
     }
     fn set_owner(&mut self, path: &ShellPath, uid: u32, gid: u32) -> Result<(), FsError> {
-        self.0.lock().set_owner(path, uid, gid)
+        self.0.lock().mem.set_owner(path, uid, gid)
     }
     fn set_mtime(&mut self, path: &ShellPath, mtime: i64) -> Result<(), FsError> {
-        self.0.lock().set_mtime(path, mtime)
+        self.0.lock().mem.set_mtime(path, mtime)
+    }
+    fn set_attributes(&mut self, path: &ShellPath, attributes: u32) -> Result<(), FsError> {
+        self.0.lock().mem.set_attributes(path, attributes)
     }
     fn symlink(&mut self, target: &str, link: &ShellPath, who: Creator) -> Result<(), FsError> {
-        self.0.lock().symlink(target, link, who)
+        self.0.lock().mem.symlink(target, link, who)
     }
     /// The copy is always loaded from the actor's rsh-vfs world, which links; links are
     /// offered when the in-memory copy can hold them too.
     fn supports_links(&self) -> bool {
-        self.0.lock().supports_links()
+        self.0.lock().mem.supports_links()
     }
     /// A link of the copy; [`Workspace::persist`] recreates it in the world with
     /// [`Vfs::link`].
     fn link(&mut self, existing: &ShellPath, new: &ShellPath) -> Result<(), FsError> {
-        self.0.lock().link(existing, new)
+        self.0.lock().mem.link(existing, new)
     }
 }
 
@@ -359,6 +582,42 @@ impl Workspace {
         self.load_report.lock().clone()
     }
 
+    /// The shared bytes the file at `path`, as the actor sees it, is to be read from: those
+    /// of an untouched base file, or, when the copy could not hold it whole, those of a
+    /// base file of the same content (moved, or its mode changed).
+    async fn shared_source(
+        &self,
+        base_actor: &Actor,
+        path: &str,
+        st: &Stat,
+        budget: u64,
+    ) -> Option<Arc<BaseFile>> {
+        let cwd = root();
+        if let Some(file) = self.world.base_files.get(path)
+            && file.size == st.size
+            && self
+                .world
+                .pristine
+                .stat(base_actor, &cwd, path, false)
+                .await
+                .is_ok_and(|base| untouched(st, &base))
+        {
+            return Some(file.clone());
+        }
+        if st.size <= budget || !self.world.base_files.values().any(|f| f.size == st.size) {
+            return None;
+        }
+        let data = read_all(&self.world.vfs, &self.actor, path, st.size)
+            .await
+            .ok()?;
+        let sha256 = digest(&data);
+        self.world
+            .base_files
+            .values()
+            .find(|f| f.sha256 == sha256 && f.size == st.size)
+            .cloned()
+    }
+
     async fn load(&self) -> Result<Loaded, String> {
         let vfs = &self.world.vfs;
         let limits = self.world.load;
@@ -408,6 +667,8 @@ impl Workspace {
             },
         );
         let links = mem.supports_links();
+        let mut shared: HashMap<u64, Arc<BaseFile>> = HashMap::new();
+        let base_actor = Actor::new(BASE_ACTOR);
         // First name loaded of each world inode with several names: (copy path, world
         // path). Bounded by the copy's node bound.
         let mut first_names: HashMap<u64, (ShellPath, String)> = HashMap::new();
@@ -467,31 +728,52 @@ impl Workspace {
                             report.entries = report.entries.saturating_add(1);
                             continue;
                         }
-                        let want = st.size.min(budget);
-                        let data = read_all(vfs, actor, &full, want).await;
-                        match data {
-                            Ok(data) => {
-                                if (data.len() as u64) < st.size {
-                                    partial.insert(full.clone());
-                                    report.partial = report.partial.saturating_add(1);
+                        // Bytes of the base tree stay where they are.
+                        if let Some(file) = self.shared_source(&base_actor, &full, st, budget).await
+                        {
+                            let r = mem.write(&path, &[], false, who);
+                            if let Ok(meta) = mem.lstat(&path)
+                                && r.is_ok()
+                            {
+                                shared.insert(meta.inode, file.clone());
+                                let mut ix = index_of_stat(st);
+                                ix.sha256 = Some(file.sha256);
+                                if linked && !first_names.contains_key(&st.meta.inode) {
+                                    first_names.insert(st.meta.inode, (path.clone(), full.clone()));
+                                    ix.group = Some(st.meta.inode);
                                 }
-                                budget = budget.saturating_sub(data.len() as u64);
-                                let r = mem.write(&path, &data, false, who);
-                                if r.is_ok() {
-                                    let mut ix = index_of_stat(st);
-                                    ix.sha256 = Some(digest(&data));
-                                    if linked && !first_names.contains_key(&st.meta.inode) {
-                                        first_names
-                                            .insert(st.meta.inode, (path.clone(), full.clone()));
-                                        ix.group = Some(st.meta.inode);
-                                    }
-                                    initial.insert(full.clone(), ix);
-                                }
-                                r
+                                initial.insert(full.clone(), ix);
                             }
-                            Err(e) => {
-                                report.fail(format!("read {full}: {e}"));
-                                continue;
+                            r
+                        } else {
+                            let want = st.size.min(budget);
+                            let data = read_all(vfs, actor, &full, want).await;
+                            match data {
+                                Ok(data) => {
+                                    if (data.len() as u64) < st.size {
+                                        partial.insert(full.clone());
+                                        report.partial = report.partial.saturating_add(1);
+                                    }
+                                    budget = budget.saturating_sub(data.len() as u64);
+                                    let r = mem.write(&path, &data, false, who);
+                                    if r.is_ok() {
+                                        let mut ix = index_of_stat(st);
+                                        ix.sha256 = Some(digest(&data));
+                                        if linked && !first_names.contains_key(&st.meta.inode) {
+                                            first_names.insert(
+                                                st.meta.inode,
+                                                (path.clone(), full.clone()),
+                                            );
+                                            ix.group = Some(st.meta.inode);
+                                        }
+                                        initial.insert(full.clone(), ix);
+                                    }
+                                    r
+                                }
+                                Err(e) => {
+                                    report.fail(format!("read {full}: {e}"));
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -522,9 +804,10 @@ impl Workspace {
             let _ = mem.set_mtime(&p, t);
         }
         let _ = vfs.evict(actor).await;
+        let _ = self.world.pristine.evict(&base_actor).await;
         *self.load_report.lock() = report;
         Ok(Loaded {
-            fs: SharedFs(Arc::new(Mutex::new(mem))),
+            fs: SharedFs(Arc::new(Mutex::new(Tree { mem, shared }))),
             initial,
             partial,
             links,
@@ -615,7 +898,7 @@ impl Workspace {
                         if o.is_some() {
                             let _ = vfs.unlink(actor, &cwd, path).await;
                         }
-                        vfs.write_file(actor, &cwd, path, &now.data)
+                        vfs.write_file(actor, &cwd, path, &now.bytes())
                             .await
                             .map(|_| ())
                     }
@@ -644,7 +927,7 @@ impl Workspace {
                                 Err(rsh_vfs::VfsError::FileTooLarge)
                             } else {
                                 changed = true;
-                                vfs.write_file(actor, &cwd, path, &now.data)
+                                vfs.write_file(actor, &cwd, path, &now.bytes())
                                     .await
                                     .map(|_| ())
                             }
@@ -928,10 +1211,22 @@ struct Current {
     meta: FileMeta,
     sha256: Option<[u8; 32]>,
     data: Vec<u8>,
+    /// Set for a file whose bytes the session never wrote: they are made only if the save
+    /// needs them (it moved or was linked).
+    shared: Option<Arc<BaseFile>>,
     truncated: bool,
 }
 
-fn walk(fs: &MemFs, max: usize) -> BTreeMap<String, Current> {
+impl Current {
+    fn bytes(&self) -> Cow<'_, [u8]> {
+        match &self.shared {
+            Some(f) => Cow::Owned(f.bytes().to_vec()),
+            None => Cow::Borrowed(&self.data),
+        }
+    }
+}
+
+fn walk(fs: &Tree, max: usize) -> BTreeMap<String, Current> {
     let mut out = BTreeMap::new();
     if let Ok(meta) = fs.lstat(&ShellPath::root()) {
         out.insert(
@@ -940,6 +1235,7 @@ fn walk(fs: &MemFs, max: usize) -> BTreeMap<String, Current> {
                 meta,
                 sha256: None,
                 data: Vec::new(),
+                shared: None,
                 truncated: false,
             },
         );
@@ -951,7 +1247,8 @@ fn walk(fs: &MemFs, max: usize) -> BTreeMap<String, Current> {
         };
         for e in entries {
             let p = dir.join(&e.name);
-            let (data, truncated) = if e.meta.kind == FileKind::File {
+            let shared = fs.shared_of(&e.meta).cloned();
+            let (data, truncated) = if e.meta.kind == FileKind::File && shared.is_none() {
                 match fs.read(&p, max) {
                     Ok(d) => (d, false),
                     Err(_) => (Vec::new(), true),
@@ -962,13 +1259,17 @@ fn walk(fs: &MemFs, max: usize) -> BTreeMap<String, Current> {
             if e.meta.kind == FileKind::Dir {
                 stack.push(p.clone());
             }
-            let sha256 = (e.meta.kind == FileKind::File && !truncated).then(|| digest(&data));
+            let sha256 = match &shared {
+                Some(f) => Some(f.sha256),
+                None => (e.meta.kind == FileKind::File && !truncated).then(|| digest(&data)),
+            };
             out.insert(
                 p.to_string(),
                 Current {
                     meta: e.meta,
                     sha256,
                     data,
+                    shared,
                     truncated,
                 },
             );
@@ -980,6 +1281,7 @@ fn walk(fs: &MemFs, max: usize) -> BTreeMap<String, Current> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::world::content::FillerStore;
     use rsh_base::SystemEnv;
     use rsh_profile::MemoryStateStore;
 
@@ -1174,6 +1476,138 @@ load: { max_nodes: 1000, max_bytes: 1048576 }
             fs.write(&p("/big"), &[0u8; 64], false, creator()),
             Err(FsError::NoSpace)
         );
+    }
+
+    /// A tree of a generated 8 MiB file and two small ones, for a copy that may hold 64 KiB.
+    fn shared_world(state: Arc<dyn StateStore>) -> (Arc<World>, Vec<u8>) {
+        let filler = crate::catalog::world::content::Filler {
+            seed: crate::catalog::world::content::seed_of(&[b"actorfs", b"big.bin"]),
+            size: 8 << 20,
+            kind: crate::catalog::world::content::FillKind::Binary,
+            magic: Arc::from(&b"PK\x03\x04"[..]),
+        };
+        let bytes = crate::catalog::world::content::generate(&filler);
+        let mut store = FillerStore::new();
+        let sha256 = store.add(filler);
+        let mut manifest = Manifest::from_yaml(&MANIFEST.replace(
+            "  - { path: /bin/busybox, type: file, size: 4096, content: { inline_base64: \"\" } }\n",
+            "  - { path: /tmp/note, type: file, content: { inline: \"first\\n\" } }\n",
+        ))
+        .expect("manifest");
+        let mut big = manifest.entries.last().cloned().expect("an entry");
+        big.path = "/tmp/big.bin".to_owned();
+        big.content = Some(ContentSpec::Blob {
+            sha256,
+            size: 8 << 20,
+        });
+        manifest.entries.push(big);
+        let mut s = spec();
+        s.load = LoadLimits {
+            max_nodes: 1000,
+            max_bytes: 64 << 10,
+            // A moved file is saved with its bytes.
+            max_snapshot_bytes: 32 << 20,
+        };
+        s.config.quota.max_file_size = 16 << 20;
+        s.config.quota.max_bytes = 32 << 20;
+        let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+        let w = World::build(&s, manifest, Some(Arc::new(store)), None, "d1", state, env)
+            .expect("world");
+        (Arc::new(w), bytes)
+    }
+
+    fn held(a: &Workspace) -> u64 {
+        a.loaded().expect("loaded").0.lock().mem.used_bytes()
+    }
+
+    #[tokio::test]
+    async fn untouched_files_are_not_copied_into_a_session() {
+        let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+        let state: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new(env, 10_000));
+        let (w, bytes) = shared_world(state.clone());
+
+        let a = Workspace::new(w.clone(), "actor-a", "s1");
+        let mut fs = a.fs().await.expect("load");
+        let report = a.load_report();
+        assert_eq!((report.skipped, report.partial), (0, 0), "{report:?}");
+        // Far less than the tree holds is in the copy.
+        assert!(held(&a) < 1024, "{}", held(&a));
+        let big = fs.stat(&p("/tmp/big.bin")).expect("big");
+        assert_eq!((big.size, big.blocks), (8 << 20, 8 << 10));
+        assert_eq!(
+            fs.read_dir(&p("/tmp"))
+                .expect("tmp")
+                .iter()
+                .map(|e| (e.name.as_str(), e.meta.size))
+                .collect::<Vec<_>>(),
+            [("big.bin", 8 << 20), ("note", 6)]
+        );
+        assert_eq!(fs.read(&p("/tmp/big.bin"), 16 << 20).expect("read"), bytes);
+        assert_eq!(fs.read(&p("/tmp/big.bin"), 1024), Err(FsError::TooLarge));
+        assert!(held(&a) < 1024, "reading keeps nothing: {}", held(&a));
+        // Saved without a change: nothing is written.
+        assert_eq!(a.persist().await.expect("saved").entries, 0);
+
+        // Appending needs the bytes: a small file takes them in, one too large for the copy
+        // is refused and stays as it was.
+        let b = Workspace::new(w.clone(), "actor-b", "s2");
+        let mut fsb = b.fs().await.expect("load");
+        fsb.append(&p("/tmp/note"), b"second\n", 1 << 20, creator())
+            .expect("append");
+        assert_eq!(
+            fsb.read(&p("/tmp/note"), 64).expect("note"),
+            b"first\nsecond\n"
+        );
+        assert_eq!(
+            fsb.write(&p("/tmp/big.bin"), b"x", true, creator()),
+            Err(FsError::NoSpace)
+        );
+        assert_eq!(fsb.stat(&p("/tmp/big.bin")).expect("big").size, 8 << 20);
+        let report = b.persist().await.expect("saved");
+        assert_eq!(report.skipped, 0, "{report:?}");
+        let b2 = Workspace::new(w.clone(), "actor-b", "s3");
+        assert_eq!(
+            b2.fs()
+                .await
+                .expect("load")
+                .read(&p("/tmp/note"), 64)
+                .expect("note"),
+            b"first\nsecond\n"
+        );
+        // Truncated, it holds what was written and nothing of the base.
+        fs.write(&p("/tmp/big.bin"), b"gone", false, creator())
+            .expect("truncate");
+        assert_eq!(fs.read(&p("/tmp/big.bin"), 64).expect("read"), b"gone");
+        assert_eq!(fs.stat(&p("/tmp/big.bin")).expect("big").size, 4);
+    }
+
+    #[tokio::test]
+    async fn a_moved_or_rewritten_file_is_saved_with_its_bytes() {
+        let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+        let state: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new(env, 10_000));
+        let (w, bytes) = shared_world(state.clone());
+
+        let a = Workspace::new(w.clone(), "actor-a", "s1");
+        let mut fs = a.fs().await.expect("load");
+        fs.rename(&p("/tmp/big.bin"), &p("/root/moved.bin"))
+            .expect("mv");
+        // Rewritten at the same size: not to be mistaken for the base file.
+        fs.write(&p("/tmp/note"), b"other\n", false, creator())
+            .expect("write");
+        let report = a.persist().await.expect("saved");
+        assert_eq!(report.skipped, 0, "{report:?}");
+
+        let again = Workspace::new(w, "actor-a", "s2");
+        let fs = again.fs().await.expect("load");
+        assert_eq!(fs.stat(&p("/tmp/big.bin")), Err(FsError::NotFound));
+        // Too large for the copy, and still whole: the bytes are those of the base file.
+        assert_eq!(again.load_report().partial, 0);
+        assert_eq!(fs.stat(&p("/root/moved.bin")).expect("moved").size, 8 << 20);
+        assert_eq!(
+            fs.read(&p("/root/moved.bin"), 16 << 20).expect("read"),
+            bytes
+        );
+        assert_eq!(fs.read(&p("/tmp/note"), 64).expect("note"), b"other\n");
     }
 
     #[test]

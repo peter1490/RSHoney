@@ -178,7 +178,7 @@ what its own documents say.
 | `ssh`, `telnet` | `filesystem.world` | `file_trees`, `shells`, `log_streams` | home and share trees, account lines in `/etc/passwd`, shell histories, log files |
 | `ftp` | `filesystem.world` | `file_trees`, `shells`, `log_streams` | the same, in the tree FTP serves |
 | `smb` | `shares.<name>.world`, `homes.world` | `file_trees`, `log_streams` | files of the share; `homes` holds the connecting account's own trees |
-| `smb` | `world_shares` | `file_trees` | one disk share per share tree, with the persona settings of the share `like` |
+| `smb` | `world_shares` | `file_trees` | one disk share per share tree, holding that tree, with the persona settings of the share `like` |
 | mailbox seed (`imap`, `pop3`) | `world` | `mailboxes` | mailboxes, folders and messages of the persona's mail accounts |
 | `smtp` | `world` | `mailboxes` | which recipients are local |
 | `ldap` | `world` | `directory` | the directory entries, under the descriptor's attribute and class names |
@@ -193,9 +193,15 @@ what its own documents say.
   directory entry or a principal of the same name is never replaced.
 * The persona also gets the accounts the world gives its host (its own win), so the honey
   passwords of the world work on every service that lists them.
-* The same file is the same bytes over SSH, FTP and SMB only while each section leaves
-  `max_file_bytes` and `filler` alone (files without text are generated from the world's
-  seed, the file's tree and path, and its size).
+* In a shell or FTP tree every entry of a person's files carries that account's name and
+  group, so an FTP listing and `ls -l` name the same owner. Every account that has a line in
+  `/etc/passwd` has its home directory, empty when the world gives it no files (its mode is
+  `accounts.home_mode`, its date the hiring or creation date of the account).
+* The same file is the same bytes over SSH (SFTP, SCP and the shell), FTP and SMB only while
+  each section leaves `max_file_bytes` and `filler` alone (files without text are generated
+  from the world's seed, the file's tree and path, and its size). A shell command's own output
+  stops at the engine's `limits.max_output_bytes` (1 MiB): `ssh host cat FILE` of a larger
+  file gives its start, while `wc`, `sha256sum` and a file transfer see all of it.
 * Layout choices are the descriptor's (mount points, account and log line formats, folder
   and attribute names). The content is the generator's: none of it was observed on a real
   system.
@@ -206,6 +212,11 @@ what its own documents say.
   (LDAP).
 * Bounds: `world.max_file_bytes` (16 MiB), `max_total_bytes` (1 GiB of files, 128 MiB of
   mail), `max_entries` (50 000), 64 roots, 100 000 directory entries or principals.
+* Memory: the world's files are not held. A file without text is made when it is read, and the
+  bytes made last are kept for the node (64 MiB, `catalog::world::content`). A shell, SFTP or
+  SCP session copies names and metadata (`filesystem.load.max_nodes` bounds them) and only the
+  bytes of what it changes (`load.max_bytes`): the bytes of an unchanged file are shared by
+  every session.
 
 ## Credentials: `HoneyAuth`
 

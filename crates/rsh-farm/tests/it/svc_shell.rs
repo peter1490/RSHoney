@@ -1375,8 +1375,10 @@ async fn openssh_commands_typed_behind_a_slow_one_are_recorded_when_the_client_l
         let mut child = c.spawn().unwrap_or_else(|e| panic!("{e}"));
         let mut stdin = child.stdin.take().unwrap_or_else(|| panic!("no stdin"));
         let end = if extra == "-tt" { "\r" } else { "\n" };
+        // Blank Enters before the slow command: they are no command, and cost none of the
+        // lines typed behind it their record.
         let typed = format!(
-            "echo started-{marker}{end}sleep 30{end}echo typed-{marker}{end}\
+            "{end}{end}echo started-{marker}{end}{end}sleep 30{end}echo typed-{marker}{end}\
              wget http://203.0.113.9/{marker}{end}"
         );
         stdin

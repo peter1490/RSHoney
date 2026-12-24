@@ -189,25 +189,13 @@ fn add_world_shares(
         persona.shares.insert(at, share);
         let mut one = spec.spec.clone();
         one.config.fs_id = format!("{}-{}", one.config.fs_id, name.to_lowercase());
+        // The share holds its own tree and no other, however the roots name the trees.
         if let Some(files) = &mut one.world {
-            files.roots = root_of(&ctx.persona.persona, tree.id.as_str())
-                .map(|r| vec![r])
-                .ok_or_else(|| format!("no content root of the persona names tree {}", tree.id))?;
+            files.only_tree = Some(tree.id.clone());
         }
         out.push((name.to_owned(), one));
     }
     Ok(out)
-}
-
-/// The content root of `persona` that names tree `id` (or all trees).
-fn root_of(persona: &rsh_core::persona::Persona, id: &str) -> Option<String> {
-    let ends = |source: &str, entity: &str| source.ends_with(&format!("/file_trees/{entity}"));
-    persona
-        .content_roots
-        .iter()
-        .find(|r| ends(&r.source, id))
-        .or_else(|| persona.content_roots.iter().find(|r| ends(&r.source, "*")))
-        .map(|r| r.name.clone())
 }
 
 impl SmbInstance {

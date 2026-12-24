@@ -62,7 +62,8 @@ filesystem:
       blob_cache_bytes: 262144
       max_resident_worlds: 64
       max_symlink_target_len: 1024
-  load: { max_nodes: 65536, max_bytes: 1073741824 }
+  # Far less than the world's files hold: the bytes of unchanged files are shared, not copied.
+  load: { max_nodes: 65536, max_bytes: 1048576 }
   world:
     roots: [file_trees, shells, log_streams]
     home: "/home/{account}"

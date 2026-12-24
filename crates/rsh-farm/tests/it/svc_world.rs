@@ -774,17 +774,35 @@ async fn one_world_is_the_same_over_every_protocol() {
     let exists = format!("* {} EXISTS", inbox.len());
     assert!(untagged.contains(&exists), "{untagged:?}, want {exists}");
     let (untagged, r) = imap
-        .imap("a2", "FETCH 1:* BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]")
+        .imap(
+            "a2",
+            "FETCH 1:* BODY.PEEK[HEADER.FIELDS (MESSAGE-ID IN-REPLY-TO REFERENCES)]",
+        )
         .await;
     assert!(r.starts_with("a2 OK"), "{r}");
     let fetched = untagged.join("\n");
+    // The first field of each literal follows its `{size}` on the same line.
+    let has_line = |line: &str| fetched.lines().any(|l| l.trim_end().ends_with(line));
+    // One pair of brackets, whatever the world writes around its identifiers.
+    let bracketed = |id: &str| format!("<{}>", id.trim_start_matches('<').trim_end_matches('>'));
+    let mut replies = 0;
     for message in &inbox {
-        assert!(
-            fetched.contains(&message.message_id),
-            "{}",
-            message.message_id
-        );
+        let line = format!("Message-ID: {}", bracketed(&message.message_id));
+        assert!(has_line(&line), "{line} in {fetched}");
+        if let Some(parent) = message
+            .in_reply_to
+            .as_ref()
+            .and_then(|id| world.content.messages.iter().find(|m| &m.id == id))
+        {
+            replies += 1;
+            for name in ["In-Reply-To", "References"] {
+                let line = format!("{name}: {}", bracketed(&parent.message_id));
+                assert!(has_line(&line), "{line} in {fetched}");
+            }
+        }
     }
+    assert!(replies > 0, "the inbox holds a reply");
+    assert!(!fetched.contains("<<"), "{fetched}");
 
     // POP3: the same inbox.
     let mut pop = Conn::tcp(addr(&node, POP3)).await;
@@ -1177,5 +1195,246 @@ async fn a_new_world_applies_to_new_sessions_without_mixing() {
     let mut after = smb_session(&node, &account, &share).await;
     let (status, read) = after.read_file(&smb_path(&path)).await;
     assert_eq!((status, read.as_slice()), (0, changed.as_bytes()));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_world_share_holds_its_own_tree() {
+    let world = generate(7, true);
+    let picked = pick(&world);
+    let lab = Lab::new();
+    // One root for every tree of the host, shares and homes alike.
+    let mut value: Value =
+        serde_json::from_slice(&persona(&world, &picked, lab.fleet.persona)).expect("persona");
+    let trees = format!("world:{}/file_trees/", world.meta.id);
+    let roots = value["content_roots"].as_array_mut().expect("roots");
+    roots.retain(|r| !r["source"].as_str().is_some_and(|s| s.starts_with(&trees)));
+    roots.push(json!({ "name": "trees", "source": format!("{trees}*") }));
+    let smb_only = surfaces()
+        .into_iter()
+        .filter(|s| s.protocol == "smb")
+        .collect();
+    lab.publish(
+        1,
+        smb_only,
+        &serde_json::to_vec(&value).expect("json"),
+        &canonical(&world),
+    );
+    let node = lab.start(lab.config(&[])).await;
+    assert_eq!(
+        lab.report().failed,
+        vec![],
+        "{}",
+        lab.check(lab.config(&[])).await
+    );
+
+    let shares: Vec<&FileTree> = world
+        .content
+        .file_trees
+        .iter()
+        .filter(|t| t.host == picked.host.id && t.kind == TreeKind::Share)
+        // The persona's own shares of these names keep their own content.
+        .filter(|t| !["Public", "Finance"].contains(&t.name.as_str()))
+        .collect();
+    assert!(shares.len() > 2, "{shares:?}");
+    for tree in shares {
+        let mut session = smb_session(&node, &picked.person.account, &tree.name).await;
+        let listed: BTreeSet<String> = session
+            .list("")
+            .await
+            .into_iter()
+            .filter(|n| n != "." && n != "..")
+            .collect();
+        assert_eq!(listed, top_level(tree), "share {}", tree.name);
+    }
+    node.shutdown().await;
+}
+
+/// Name → owner and group of a long listing (`mode links owner group size date... name`).
+fn owners(listing: &[u8]) -> BTreeMap<String, (String, String)> {
+    String::from_utf8_lossy(listing)
+        .lines()
+        .filter_map(|l| {
+            let columns: Vec<&str> = l.split_whitespace().collect();
+            let name = l.rsplit(' ').next()?;
+            (columns.len() > 7).then(|| {
+                (
+                    name.to_owned(),
+                    (columns[2].to_owned(), columns[3].to_owned()),
+                )
+            })
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn listings_name_the_same_owners_and_every_account_has_a_home() {
+    let world = generate(7, true);
+    let picked = pick(&world);
+    let lab = Lab::new();
+    // An account the world has no files for.
+    let mut value: Value =
+        serde_json::from_slice(&persona(&world, &picked, lab.fleet.persona)).expect("persona");
+    value["accounts"]
+        .as_array_mut()
+        .expect("accounts")
+        .push(json!({
+            "username": "nofiles",
+            "password": PASSWORD,
+            "role": "user",
+            "honey": true,
+            "services": ["*"],
+        }));
+    lab.publish(
+        1,
+        surfaces(),
+        &serde_json::to_vec(&value).expect("json"),
+        &canonical(&world),
+    );
+    let node = lab.start(lab.config(&[])).await;
+    assert_eq!(
+        lab.report().failed,
+        vec![],
+        "{}",
+        lab.check(lab.config(&[])).await
+    );
+
+    // FTP chroots into the home directory: an empty one, not the root of the tree.
+    let mut ftp = Ftp::tcp(addr(&node, FTP)).await;
+    ftp.reply().await;
+    assert_eq!(ftp.login("nofiles", PASSWORD).await.code, 230);
+    let (names, _, done) = passive_read(&mut ftp, "NLST /").await;
+    assert_eq!(done.code, 226);
+    assert_eq!(lines(&names), BTreeSet::new());
+
+    // The directory that holds the note: its files have owners.
+    let (share, note, _) = picked.text.clone();
+    let share = match note.rsplit_once('/') {
+        Some((directory, _)) => format!("{share}/{directory}"),
+        None => share,
+    };
+    let mut ftp = Ftp::tcp(addr(&node, FTP)).await;
+    ftp.reply().await;
+    assert_eq!(ftp.login("anonymous", "x@y").await.code, 230);
+    let (listing, _, done) = passive_read(&mut ftp, &format!("LIST /{share}")).await;
+    assert_eq!(done.code, 226);
+    let over_ftp = owners(&listing);
+    assert!(
+        over_ftp.values().any(|(owner, _)| owner != "root"),
+        "{over_ftp:?}"
+    );
+
+    if let Some(ssh) = OpenSsh::find() {
+        let port = addr(&node, SSH_PORT).port();
+        let out = ssh_bytes(&ssh, port, "nofiles", "cd; pwd; echo x > probe; ls").await;
+        assert_eq!(String::from_utf8_lossy(&out), "/home/nofiles\nprobe\n");
+        let out = ssh_bytes(
+            &ssh,
+            port,
+            &picked.person.account,
+            &format!("ls -l \"/srv/ftp/{share}\""),
+        )
+        .await;
+        let over_ssh = owners(&out);
+        assert!(!over_ssh.is_empty(), "{}", String::from_utf8_lossy(&out));
+        assert_eq!(over_ssh, over_ftp, "owner and group of the same files");
+    } else {
+        eprintln!("SKIPPED: the SSH half of the owners test: no OpenSSH client on PATH");
+    }
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whole_world_is_served_to_many_sessions_without_copying_it() {
+    let world = generate(7, true);
+    let picked = pick(&world);
+    let lab = Lab::new();
+    // The persona as the control plane derives it: every content root of the host.
+    let mut value: Value =
+        serde_json::from_slice(&persona(&world, &picked, lab.fleet.persona)).expect("persona");
+    let derived = rsh_world::derive_persona(&world, &picked.host.id).expect("persona");
+    let mut roots = serde_json::to_value(&derived.content_roots).expect("json");
+    // The derived persona names the trees; the shell states and the log are added.
+    roots.as_array_mut().expect("roots").extend(
+        value["content_roots"]
+            .as_array()
+            .expect("roots")
+            .iter()
+            .filter(|r| matches!(r["name"].as_str(), Some("shell" | "log-auth")))
+            .cloned(),
+    );
+    value["content_roots"] = roots;
+    let trees: Vec<&FileTree> = world
+        .content
+        .file_trees
+        .iter()
+        // Web roots are not mounted by this descriptor.
+        .filter(|t| t.host == picked.host.id && t.kind != TreeKind::WebRoot)
+        .collect();
+    let bytes: u64 = trees
+        .iter()
+        .flat_map(|t| &t.entries)
+        .filter(|e| e.kind == EntryKind::File)
+        .map(|e| e.size)
+        .sum();
+    // What a session's copy may hold of its own (the fixture's `load.max_bytes`).
+    const COPY: u64 = 1 << 20;
+    assert!(bytes > 32 * COPY, "the world is far larger: {bytes}");
+    let largest = trees
+        .iter()
+        .filter(|t| t.kind == TreeKind::Share)
+        .flat_map(|t| t.entries.iter().map(move |e| (*t, e)))
+        .filter(|(_, e)| e.text.is_none() && e.size <= 16 << 20)
+        .filter(|(t, e)| plain_name(&t.name) && plain_name(&e.path))
+        .max_by_key(|(_, e)| e.size)
+        .expect("a large file");
+    assert!(largest.1.size > COPY, "{}", largest.1.size);
+    let ssh_only = surfaces()
+        .into_iter()
+        .filter(|s| s.protocol == "ssh")
+        .collect();
+    lab.publish(
+        1,
+        ssh_only,
+        &serde_json::to_vec(&value).expect("json"),
+        &canonical(&world),
+    );
+    let Some(ssh) = OpenSsh::find() else {
+        eprintln!("SKIPPED: the many-sessions world test: no OpenSSH client on PATH");
+        return;
+    };
+    let node = lab.start(lab.config(&[])).await;
+    assert_eq!(
+        lab.report().failed,
+        vec![],
+        "{}",
+        lab.check(lab.config(&[])).await
+    );
+
+    let port = addr(&node, SSH_PORT).port();
+    let files = trees
+        .iter()
+        .flat_map(|t| &t.entries)
+        .filter(|e| e.kind == EntryKind::File)
+        .count();
+    let command = format!(
+        "ls -lAR /srv/ftp /home | grep -c '^-'; wc -c < \"/srv/ftp/{}/{}\"",
+        largest.0.name, largest.1.path
+    );
+    let session = || ssh_bytes(&ssh, port, &picked.person.account, &command);
+    let (a, b, c, d) = tokio::join!(session(), session(), session(), session());
+    for out in [a, b, c, d] {
+        let out = String::from_utf8_lossy(&out).into_owned();
+        let mut numbers = out.split_whitespace().map(|n| n.parse::<u64>().expect("n"));
+        let found = usize::try_from(numbers.next().expect("count")).expect("count");
+        assert!(found >= files, "{found} of {files} files");
+        assert_eq!(numbers.next(), Some(largest.1.size), "{out}");
+    }
+    let partly = lab
+        .published_events()
+        .iter()
+        .filter(|e| e.to_string().contains("world_partly_loaded"))
+        .count();
+    assert_eq!(partly, 0, "every session holds the whole tree");
     node.shutdown().await;
 }

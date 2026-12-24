@@ -23,7 +23,7 @@ use rsh_clishell::{
     ShellSession,
 };
 use rsh_profile::{ScopeKey, StateKey, StateStore};
-use rsh_vfs::{BlobStore, Manifest};
+use rsh_vfs::Manifest;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, OnceCell, watch};
@@ -37,6 +37,7 @@ use super::descriptor::{
 };
 use super::input::Holding;
 use super::telemetry::{HoneytokenPaths, Note, Telemetry, TokenCtx};
+use crate::catalog::world::content::FillerStore;
 use crate::catalog::world::files;
 use crate::catalog::world::{Collection, DecoyWorld};
 use crate::services::DecoyContext;
@@ -116,7 +117,7 @@ fn merge(dst: &mut Value, src: &Value) {
 
 /// What a filesystem is built from: its manifest, its section and the store of the files
 /// without text.
-type WorldTree = (Manifest, FilesystemSpec, Option<Arc<dyn BlobStore>>);
+type WorldTree = (Manifest, FilesystemSpec, Option<Arc<FillerStore>>);
 
 /// The manifest of a filesystem with what the decoy's world adds to it, the filesystem
 /// section to build it with and the store of the files without text.
@@ -144,14 +145,13 @@ fn world_tree(
         None,
     )
     .map_err(|e| format!("filesystem.world: {e}"))?;
-    // A session works on a copy of the whole tree: a cut file would contradict what the
-    // other services show.
-    if merged.bytes > fs.load.max_bytes || merged.entries > fs.load.max_nodes {
+    // A session holds every entry of the tree: one left out would contradict what the
+    // other services show. The bytes are not copied (see `actorfs`).
+    if merged.entries > fs.load.max_nodes {
         return Err(format!(
-            "filesystem.world adds {} bytes in {} entries, more than filesystem.load holds \
-             ({} bytes, {} objects): take fewer roots, lower world.max_file_bytes or raise the \
-             load limits",
-            merged.bytes, merged.entries, fs.load.max_bytes, fs.load.max_nodes
+            "filesystem.world adds {} entries, more than filesystem.load holds ({} objects): \
+             take fewer roots or raise load.max_nodes",
+            merged.entries, fs.load.max_nodes
         ));
     }
     fs.config.limits.blob_cache_bytes = fs

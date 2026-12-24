@@ -14,7 +14,7 @@ use rsh_vfs::{
 };
 use serde::Deserialize;
 
-use rsh_world::model::{EntryKind, LogStream, TreeKind};
+use rsh_world::model::{EntryKind, LogStream, TreeId, TreeKind};
 
 use super::content::{Filler, FillerStore, kind_of_extension, seed_of};
 use super::logs::{LogLayout, render_line};
@@ -71,6 +71,10 @@ pub struct WorldFiles {
     /// signatures.
     #[serde(default)]
     pub filler: BTreeMap<String, String>,
+    /// Of the trees `roots` select, only this one: a share made for one tree of the world.
+    /// Set by the service, not by a descriptor.
+    #[serde(skip)]
+    pub only_tree: Option<TreeId>,
 }
 
 /// The account lines of a Unix filesystem.
@@ -298,9 +302,22 @@ impl Builder<'_> {
 /// One account's line in the account files.
 #[derive(Clone, Debug)]
 struct Login {
+    name: String,
     uid: u32,
     gid: u32,
     home: String,
+}
+
+/// `name:x:gid:members` lines: the name of each group.
+fn parse_groups(text: &str) -> HashMap<u32, String> {
+    text.lines()
+        .filter_map(|line| {
+            let mut f = line.split(':');
+            let name = f.next()?;
+            f.next()?;
+            Some((f.next()?.parse().ok()?, name.to_owned()))
+        })
+        .collect()
 }
 
 /// `name:x:uid:gid:gecos:home:shell` lines.
@@ -317,6 +334,7 @@ fn parse_passwd(text: &str) -> HashMap<String, Login> {
             Some((
                 name.to_lowercase(),
                 Login {
+                    name: name.to_owned(),
                     uid,
                     gid,
                     home: home.to_owned(),
@@ -383,7 +401,10 @@ struct Accounts<'s> {
     lines: Option<&'s AccountLines>,
     home: Option<&'s str>,
     known: HashMap<String, Login>,
+    groups: HashMap<u32, String>,
     uids: Uids,
+    /// The accounts whose lines were added to the account files.
+    added: Vec<String>,
 }
 
 impl Accounts<'_> {
@@ -409,7 +430,25 @@ impl Accounts<'_> {
             let uid = self.uids.of(account);
             (uid, self.lines.and_then(|l| l.gid).unwrap_or(uid))
         };
-        Some(Login { uid, gid, home })
+        Some(Login {
+            name: account.to_owned(),
+            uid,
+            gid,
+            home,
+        })
+    }
+
+    /// Makes `e` belong to `login`, by number and by the names listings print.
+    fn own(&self, e: &mut EntrySpec, login: &Login) {
+        e.uid = Some(login.uid);
+        e.gid = Some(login.gid);
+        e.owner = Some(login.name.clone());
+        // A group of its own is numbered and named like the user.
+        e.group = self
+            .groups
+            .get(&login.gid)
+            .cloned()
+            .or_else(|| (login.gid == login.uid).then(|| login.name.clone()));
     }
 }
 
@@ -449,11 +488,18 @@ fn add_accounts<'s>(
     } else {
         inline_text(b.manifest, "/etc/passwd")?
     };
+    let group = if b.windows {
+        None
+    } else {
+        inline_text(b.manifest, "/etc/group")?
+    };
     let mut accounts = Accounts {
         lines,
         home: spec.home.as_deref(),
         known: passwd.as_deref().map(parse_passwd).unwrap_or_default(),
+        groups: group.as_deref().map(parse_groups).unwrap_or_default(),
         uids: view.uids(lines.map_or(1000, |l| l.uid_base)),
+        added: Vec::new(),
     };
     let Some(lines) = lines else {
         return Ok(accounts);
@@ -468,14 +514,13 @@ fn add_accounts<'s>(
         return Err("world.accounts.shell is not a path".into());
     }
     let mut passwd = passwd.unwrap_or_default();
-    let mut group = inline_text(b.manifest, "/etc/group")?.unwrap_or_default();
+    let mut group = group.unwrap_or_default();
     let mut shadow = inline_text(b.manifest, "/etc/shadow")?;
     let groups: BTreeSet<String> = group
         .lines()
         .filter_map(|l| l.split(':').next())
         .map(str::to_lowercase)
         .collect();
-    let mut added = false;
     for name in needed_accounts(view, selection) {
         if !account_ok(&name) || accounts.known.contains_key(&name.to_lowercase()) {
             continue;
@@ -502,6 +547,10 @@ fn add_accounts<'s>(
         );
         if login.gid == login.uid && !groups.contains(&name.to_lowercase()) {
             append_line(&mut group, &format!("{name}:x:{}:", login.gid));
+            accounts
+                .groups
+                .entry(login.gid)
+                .or_insert_with(|| name.clone());
         }
         if let Some(template) = &lines.shadow {
             let changed = view
@@ -517,9 +566,9 @@ fn add_accounts<'s>(
             append_line(shadow.get_or_insert_with(String::new), &line);
         }
         accounts.known.insert(name.to_lowercase(), login);
-        added = true;
+        accounts.added.push(name);
     }
-    if added {
+    if !accounts.added.is_empty() {
         set_inline(b.manifest, "/etc/passwd", passwd, 0o644);
         set_inline(b.manifest, "/etc/group", group, 0o644);
         if let Some(s) = shadow {
@@ -530,14 +579,70 @@ fn add_accounts<'s>(
 }
 
 /// Directory entry for a home.
-fn home_dir(b: &mut Builder<'_>, login: &Login, mode: Option<Mode>, at: i64) -> Result<(), String> {
+fn home_dir(
+    b: &mut Builder<'_>,
+    accounts: &Accounts<'_>,
+    login: &Login,
+    mode: Option<Mode>,
+    at: i64,
+) -> Result<(), String> {
     let parts = split(&login.home, b.windows);
     let mut e = entry(String::new(), EntryType::Dir);
-    e.uid = Some(login.uid);
-    e.gid = Some(login.gid);
+    accounts.own(&mut e, login);
     e.mode = mode;
     stamp(&mut e, at, at);
     b.add(&parts, e).map(drop)
+}
+
+/// When the world's account `name` came to be: its person's first day, its service
+/// account's creation, else the world's own time.
+fn account_since(view: &DecoyWorld, name: &str) -> i64 {
+    let world = view.world();
+    view.person_of(name)
+        .map(|p| p.hired)
+        .or_else(|| {
+            world
+                .service_accounts
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(name))
+                .map(|s| s.created)
+        })
+        .unwrap_or(world.meta.reference_time)
+        .unix_seconds()
+}
+
+/// A home directory for every account that has one and no tree, history or file in it: an
+/// account that can log in has somewhere to land. With account lines, those of the lines
+/// added; without, every account a home is mounted for.
+fn add_homes(
+    view: &DecoyWorld,
+    spec: &WorldFiles,
+    selection: &Selection<'_>,
+    accounts: &mut Accounts<'_>,
+    b: &mut Builder<'_>,
+) -> Result<(), String> {
+    if b.windows
+        || !spec
+            .home
+            .as_deref()
+            .is_some_and(|h| h.contains("{account}"))
+    {
+        return Ok(());
+    }
+    let names: Vec<String> = match accounts.lines {
+        Some(_) => accounts.added.clone(),
+        None => needed_accounts(view, selection)
+            .into_iter()
+            .filter(|n| !n.eq_ignore_ascii_case("root"))
+            .collect(),
+    };
+    let mode = spec.accounts.as_ref().and_then(|a| a.home_mode);
+    for name in names {
+        if let Some(login) = accounts.login(&name) {
+            home_dir(b, accounts, &login, mode, account_since(view, &name))?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether a tree goes into this filesystem, and where.
@@ -595,6 +700,9 @@ fn add_trees(
     let seed = world.meta.seed.to_le_bytes();
     let owned = spec.accounts.is_some();
     for tree in &selection.trees {
+        if spec.only_tree.as_ref().is_some_and(|only| *only != tree.id) {
+            continue;
+        }
         let Some((mount, owner)) = mount_of(view, spec, tree, only_owner)? else {
             continue;
         };
@@ -619,8 +727,7 @@ fn add_trees(
             let parts: Vec<&str> = mount_parts.iter().map(String::as_str).collect();
             let mut e = entry(String::new(), EntryType::Dir);
             if let Some(l) = &home {
-                e.uid = Some(l.uid);
-                e.gid = Some(l.gid);
+                accounts.own(&mut e, l);
                 e.mode = spec.accounts.as_ref().and_then(|a| a.home_mode);
             }
             stamp(&mut e, newest, oldest);
@@ -637,11 +744,13 @@ fn add_trees(
             if b.kind(&parts).is_some() || b.blocked(&parts) {
                 continue;
             }
+            // Listings name the owner over every protocol, with account lines or without.
+            // A Windows filesystem only takes it where it has accounts.
             let person = file
                 .owner
                 .as_ref()
                 .and_then(|p| view.account_of_person(p))
-                .filter(|_| owned);
+                .filter(|_| owned || !b.windows);
             let login = person
                 .and_then(|a| accounts.login(a))
                 .or_else(|| home.clone());
@@ -652,8 +761,7 @@ fn add_trees(
                 if dir { EntryType::Dir } else { EntryType::File },
             );
             if let Some(l) = &login {
-                e.uid = Some(l.uid);
-                e.gid = Some(l.gid);
+                accounts.own(&mut e, l);
             }
             stamp(&mut e, modified, created);
             if !dir {
@@ -752,12 +860,11 @@ fn add_shells(
                 append_line(&mut text, c);
             }
             view.check_filled(&text, format_args!("history of `{}`", history.account))?;
-            home_dir(b, &login, home_mode, reference)?;
+            home_dir(b, accounts, &login, home_mode, reference)?;
             let mut parts = split(&login.home, false);
             parts.push(name);
             let mut e = entry(String::new(), EntryType::File);
-            e.uid = Some(login.uid);
-            e.gid = Some(login.gid);
+            accounts.own(&mut e, &login);
             e.mode = Some(spec.history_mode.unwrap_or(Mode(0o600)));
             e.honeytoken = view.planted_in(&text).map(|p| HoneytokenSpec {
                 id: p.id.clone(),
@@ -783,12 +890,11 @@ fn add_shells(
             };
             view.check_filled(&file.text, format_args!("file `{}`", file.path))?;
             let created = file.created.unix_seconds();
-            home_dir(b, &login, home_mode, created)?;
+            home_dir(b, accounts, &login, home_mode, created)?;
             let mut parts = split(&login.home, false);
             parts.extend(inner);
             let mut e = entry(String::new(), EntryType::File);
-            e.uid = Some(login.uid);
-            e.gid = Some(login.gid);
+            accounts.own(&mut e, &login);
             e.mode = mode_of(&file.mode);
             e.honeytoken = view.planted_in(&file.text).map(|p| HoneytokenSpec {
                 id: p.id.clone(),
@@ -941,7 +1047,9 @@ pub fn merge(
             lines: None,
             home: spec.home.as_deref(),
             known: HashMap::new(),
+            groups: HashMap::new(),
             uids: view.uids(1000),
+            added: Vec::new(),
         }
     } else {
         add_accounts(view, spec, &selection, &mut b)?
@@ -952,6 +1060,7 @@ pub fn merge(
     if only_owner.is_none() {
         add_shells(view, spec, &selection, &mut accounts, &mut b)?;
         add_logs(view, spec, &selection, &mut b)?;
+        add_homes(view, spec, &selection, &mut accounts, &mut b)?;
     }
     let mut out = b.out;
     out.blobs = Arc::new(b.store);

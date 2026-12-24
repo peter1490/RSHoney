@@ -8,7 +8,7 @@ use rsh_vfs::{ContentSpec, Manifest};
 use rsh_world::World;
 use rsh_world::model::{HostId, TreeKind};
 
-use super::{Collection, DecoyWorld, directory, files, principals};
+use super::{Collection, DecoyWorld, directory, files, mail, principals};
 
 /// A small world with its honeytokens minted.
 pub(super) fn world() -> World {
@@ -235,4 +235,73 @@ fn what_a_world_adds_to_a_filesystem_is_bounded() {
         .collect();
     assert!(!sizes.is_empty());
     assert!(sizes.iter().all(|s| *s <= 10), "{sizes:?}");
+}
+
+#[test]
+fn an_attached_file_whose_token_has_no_value_is_not_served() {
+    use rsh_world::model::{Attachment, DocumentRef, FolderKind};
+
+    let mut world = world();
+    let host = share_host(&world);
+    let (tree, document) = world
+        .content
+        .file_trees
+        .iter_mut()
+        .find_map(|t| {
+            let tree = t.id.clone();
+            let entry = t.entries.iter_mut().find(|e| e.text.is_some())?;
+            Some((tree, entry))
+        })
+        .expect("a file with text");
+    document.text = Some("password {{token:t-1}}".into());
+    let document = DocumentRef {
+        tree,
+        path: document.path.clone(),
+    };
+    // A mailbox somebody of the persona reads, with a message of its inbox.
+    let mailbox = world.content.mailboxes.first().expect("a mailbox").clone();
+    let owner = world
+        .people
+        .iter()
+        .find(|p| p.id == mailbox.owner)
+        .expect("its owner")
+        .clone();
+    let message = world
+        .content
+        .messages
+        .iter_mut()
+        .find(|m| m.deliveries.iter().any(|d| d.mailbox == mailbox.id))
+        .expect("a message");
+    for delivery in &mut message.deliveries {
+        delivery.folder = FolderKind::Inbox;
+    }
+    message.attachments = vec![Attachment {
+        name: "notes.txt".into(),
+        mime: "text/plain".into(),
+        size: 20,
+        document: Some(document),
+    }];
+    let mut persona = rsh_world::derive_persona(&world, &host).expect("persona");
+    persona.accounts = vec![
+        serde_json::from_value(serde_json::json!({
+            "username": owner.account, "password": "x", "role": "user", "honey": true,
+            "services": ["imap"],
+        }))
+        .expect("account"),
+    ];
+    persona.content_roots = vec![
+        serde_json::from_value(serde_json::json!({
+            "name": "mail",
+            "source": format!("world:{}/mailboxes/{}", world.meta.id, mailbox.id),
+        }))
+        .expect("root"),
+    ];
+    let view = DecoyWorld::new(Arc::new(world), Arc::new(persona));
+    let spec: mail::WorldMail = serde_yaml_ng::from_str(
+        "{ roots: [mail], folders: { inbox: INBOX, sent: Sent, drafts: Drafts, \
+         deleted: Trash, archive: Archive }, uid_validity: 7 }",
+    )
+    .expect("spec");
+    let why = mail::content(&view, &spec).expect_err("an unfilled attachment");
+    assert!(why.contains("attachment `notes.txt`"), "{why}");
 }

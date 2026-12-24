@@ -8,11 +8,11 @@
 //! proposal, forwarded data) with the session recorder. A full queue drops the note and counts
 //! it; the count is reported as an anomaly when the session ends.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rsh_base::{AuthDecision, BoxFuture, CapturedCredential};
+use rsh_base::{AuthDecision, BoxFuture, CapturedCredential, CapturedSecret};
 use rsh_clishell::event::ParsedLine;
 use rsh_clishell::{EventRecord, ResponseSource as ShellSource, ShellEvent};
 use rsh_core::event::{
@@ -56,7 +56,7 @@ pub enum Note {
     TypedAhead {
         /// The channel.
         channel: u32,
-        /// The start of what was typed on it.
+        /// What was typed on it (the last of it, when there was too much to keep).
         data: Vec<u8>,
     },
     /// Command-line event of shell session `channel`.
@@ -290,9 +290,9 @@ pub struct Pump {
     stored_bytes: u64,
     /// The password scan of each forwarded channel.
     forwards: BTreeMap<u32, PasswordScan>,
-    /// Lines of each channel that the command line took: its commands and the secrets typed
-    /// at its prompts.
-    taken: HashMap<u32, usize>,
+    /// What the command line of each channel took of its input, to tell what it was sent
+    /// and never ran.
+    taken: HashMap<u32, Taken>,
     pending: BTreeMap<u32, PendingCommand>,
     bodies: HashMap<String, StoredBody>,
     sequence: u64,
@@ -1335,8 +1335,10 @@ impl Pump {
                 context,
             } => {
                 self.flush(channel, None).await;
-                let lines = typed_lines(raw.text.as_bytes(), true).len().max(1);
-                self.take_lines(channel, lines);
+                let taken = self.taken.entry(channel).or_default();
+                for line in raw.text.split('\n') {
+                    taken.push(Took::Ran(line.trim().to_owned()));
+                }
                 let (interface, words) = match &parsed {
                     ParsedLine::Cli { path, .. } => ("cli", path.clone()),
                     ParsedLine::Shell { commands, .. } => (
@@ -1454,7 +1456,17 @@ impl Pump {
                 let mut extra = Map::new();
                 extra.insert("context".into(), json!(cut(&context)));
                 extra.insert("in_session".into(), json!(true));
-                self.take_lines(channel, 1);
+                let secret = match &credential.secret {
+                    CapturedSecret::Plaintext { password } => Some(password.clone()),
+                    CapturedSecret::PlaintextBytes { password } => {
+                        Some(String::from_utf8_lossy(password).into_owned())
+                    }
+                    _ => None,
+                };
+                if let Some(secret) = secret {
+                    let taken = self.taken.entry(channel).or_default();
+                    taken.push(Took::Secret(secret.trim().to_owned()));
+                }
                 self.credential(&credential, &decision, extra).await;
             }
             ShellEvent::FileWritten {
@@ -1554,8 +1566,12 @@ impl Pump {
                     .unwrap_or("command_line");
                 self.anomaly(protocol, &cut(&kind), detail).await;
             }
-            ShellEvent::SessionStarted { .. }
-            | ShellEvent::SessionEnded { .. }
+            // A channel number given again: what an earlier command line on it took says
+            // nothing about what is typed to this one.
+            ShellEvent::SessionStarted { .. } => {
+                self.taken.remove(&channel);
+            }
+            ShellEvent::SessionEnded { .. }
             | ShellEvent::FileDeleted { .. }
             | ShellEvent::FileModeChanged { .. }
             | ShellEvent::DirectoryChanged { .. }
@@ -1683,19 +1699,13 @@ impl Pump {
         }
     }
 
-    fn take_lines(&mut self, channel: u32, lines: usize) {
-        let taken = self.taken.entry(channel).or_default();
-        *taken = taken.saturating_add(lines);
-    }
-
-    /// The lines typed on `channel` after those its command line took: received, and neither
+    /// The lines typed on `channel` that its command line never ran: received, and neither
     /// answered nor run.
     async fn typed_ahead(&mut self, channel: u32, data: &[u8]) {
         self.flush(channel, None).await;
-        let taken = self.taken.remove(&channel).unwrap_or(0);
-        let lines = typed_lines(data, false);
-        for line in lines.into_iter().skip(taken).take(MAX_TYPED_COMMANDS) {
-            let text = cut(&String::from_utf8_lossy(&line));
+        let taken = self.taken.remove(&channel).unwrap_or_default();
+        for line in taken.left_of(data).into_iter().take(MAX_TYPED_COMMANDS) {
+            let text = cut(&line);
             let words: Vec<String> = text
                 .split_whitespace()
                 .take(256)
@@ -1776,27 +1786,129 @@ impl Pump {
 
 /// Most lines typed ahead that are reported for one channel.
 const MAX_TYPED_COMMANDS: usize = 64;
+/// Most things a command line took that are remembered for one channel, and their most text.
+/// The oldest are forgotten: only the last of what was typed is kept too.
+const MAX_TOOK: usize = 8192;
+const MAX_TOOK_BYTES: usize = 128 * 1024;
+/// How far past the oldest waiting line a line that ran is looked for. Bounds the work of
+/// one report.
+const MAX_LOOKAHEAD: usize = 1024;
 
-/// The lines a terminal's line discipline would take from `typed`, blank ones left out:
-/// ended by CR or LF, edited by backspace and DEL, dropped by `^C` and `^U`, escape
-/// sequences left out. `whole`: an unterminated last line counts too.
-fn typed_lines(typed: &[u8], whole: bool) -> Vec<Vec<u8>> {
+/// One thing a command line took of its input.
+#[derive(Debug)]
+enum Took {
+    /// A line it ran (empty for a blank one), without the space around it.
+    Ran(String),
+    /// A password typed at one of its prompts, once or several times.
+    Secret(String),
+}
+
+/// What the command line of one channel took, oldest first.
+#[derive(Debug, Default)]
+struct Taken {
+    took: VecDeque<Took>,
+    bytes: usize,
+}
+
+impl Taken {
+    fn push(&mut self, took: Took) {
+        let len = |t: &Took| match t {
+            Took::Ran(s) | Took::Secret(s) => s.len(),
+        };
+        self.bytes = self.bytes.saturating_add(len(&took));
+        self.took.push_back(took);
+        while self.took.len() > MAX_TOOK || self.bytes > MAX_TOOK_BYTES {
+            let Some(old) = self.took.pop_front() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(len(&old));
+        }
+    }
+
+    /// The lines of `typed` that none of what was taken accounts for, in the order typed.
+    /// A line is accounted for by its own text, not by its place, so a blank one, or one a
+    /// command read as its input, costs no other. A line edited with control keys (recalled
+    /// from the history, completed, changed in the middle) no longer reads like what ran:
+    /// it goes with the next command run while it is the oldest one waiting. What cannot be
+    /// told stays reported.
+    fn left_of(&self, typed: &[u8]) -> Vec<String> {
+        let mut waiting: VecDeque<(String, bool)> = typed_lines(typed)
+            .into_iter()
+            .map(|l| (String::from_utf8_lossy(&l.text).trim().to_owned(), l.keys))
+            .collect();
+        for took in &self.took {
+            match took {
+                Took::Ran(ran) => match waiting.front() {
+                    Some((text, _)) if text == ran => {
+                        waiting.pop_front();
+                    }
+                    // A blank line that ran only ever stands for a blank one.
+                    Some((text, true)) if !ran.is_empty() || text.is_empty() => {
+                        waiting.pop_front();
+                    }
+                    _ if !ran.is_empty() => {
+                        let mut near = waiting.iter().take(MAX_LOOKAHEAD);
+                        if let Some(i) = near.position(|(text, _)| text == ran) {
+                            waiting.drain(..=i);
+                        }
+                    }
+                    _ => {}
+                },
+                Took::Secret(secret) => {
+                    while waiting.front().is_some_and(|(text, _)| text == secret) {
+                        waiting.pop_front();
+                    }
+                }
+            }
+        }
+        let secret = |text: &str| {
+            self.took
+                .iter()
+                .any(|t| matches!(t, Took::Secret(s) if s == text))
+        };
+        waiting
+            .into_iter()
+            .map(|(text, _)| text)
+            .filter(|text| !text.is_empty() && !secret(text))
+            .collect()
+    }
+}
+
+/// One line a terminal's line discipline would take from what was typed.
+#[derive(Debug, PartialEq, Eq)]
+struct TypedLine {
+    text: Vec<u8>,
+    /// Control keys went into it that a line editor reads as more than erasing.
+    keys: bool,
+}
+
+/// The lines of `typed`: ended by CR or LF, edited by backspace and DEL, dropped by `^C` and
+/// `^U`, escape sequences left out. Blank lines that no control key went into are left out;
+/// an unterminated last line counts.
+fn typed_lines(typed: &[u8]) -> Vec<TypedLine> {
     let mut lines = Vec::new();
     let mut line: Vec<u8> = Vec::new();
+    let mut keys = false;
+    let mut end = |line: &mut Vec<u8>, keys: &mut bool| {
+        let text = std::mem::take(line);
+        let keys = std::mem::take(keys);
+        if keys || text.iter().any(|c| !c.is_ascii_whitespace()) {
+            lines.push(TypedLine { text, keys });
+        }
+    };
     let mut bytes = typed.iter().copied().peekable();
     while let Some(b) = bytes.next() {
         match b {
-            b'\r' | b'\n' => {
-                let done = std::mem::take(&mut line);
-                if done.iter().any(|c| !c.is_ascii_whitespace()) {
-                    lines.push(done);
-                }
-            }
+            b'\r' | b'\n' => end(&mut line, &mut keys),
             0x08 | 0x7F => {
                 line.pop();
             }
-            0x03 | 0x15 => line.clear(),
+            0x03 | 0x15 => {
+                line.clear();
+                keys = false;
+            }
             0x1B => {
+                keys = true;
                 // `ESC [ ... final` or `ESC O x`; anything else takes one byte.
                 if bytes.next_if(|c| *c == b'[' || *c == b'O').is_some() {
                     for c in bytes.by_ref() {
@@ -1808,14 +1920,16 @@ fn typed_lines(typed: &[u8], whole: bool) -> Vec<Vec<u8>> {
                     bytes.next();
                 }
             }
-            b'\t' => line.push(b),
-            0x00..=0x1F => {}
+            b'\t' => {
+                keys = true;
+                line.push(b);
+            }
+            0x00 => {}
+            0x01..=0x1F => keys = true,
             _ => line.push(b),
         }
     }
-    if whole && line.iter().any(|c| !c.is_ascii_whitespace()) {
-        lines.push(line);
-    }
+    end(&mut line, &mut keys);
     lines
 }
 
@@ -1826,19 +1940,118 @@ mod tests {
     #[test]
     fn typed_lines_follow_the_line_discipline() {
         let typed = b"ls -la\r\n\rrm x\x7fy\recho a\x03echo b\r\x1b[Apwd\rpartial";
-        let lines: Vec<String> = typed_lines(typed, false)
+        let lines: Vec<(String, bool)> = typed_lines(typed)
             .iter()
-            .map(|l| String::from_utf8_lossy(l).into_owned())
+            .map(|l| (String::from_utf8_lossy(&l.text).into_owned(), l.keys))
             .collect();
-        assert_eq!(lines, ["ls -la", "rm y", "echo b", "pwd"]);
-        assert_eq!(typed_lines(typed, true).len(), 5);
+        let plain = |s: &str| (s.to_owned(), false);
+        assert_eq!(
+            lines,
+            [
+                plain("ls -la"),
+                plain("rm y"),
+                plain("echo b"),
+                ("pwd".to_owned(), true),
+                plain("partial"),
+            ]
+        );
+    }
+
+    fn left(took: &[Took], typed: &str) -> Vec<String> {
+        let mut taken = Taken::default();
+        for t in took {
+            taken.push(match t {
+                Took::Ran(s) => Took::Ran(s.clone()),
+                Took::Secret(s) => Took::Secret(s.clone()),
+            });
+        }
+        taken.left_of(typed.as_bytes())
+    }
+
+    fn ran(line: &str) -> Took {
+        Took::Ran(line.to_owned())
+    }
+
+    #[test]
+    fn a_blank_line_costs_no_line_typed_ahead() {
+        // Enter alone, then a slow command with two lines typed behind it.
+        let blanks = [ran(""), ran(""), ran(""), ran("sleep 30")];
+        assert_eq!(
+            left(&blanks, "\r\r\rsleep 30\recho typed-a\recho typed-b\r"),
+            ["echo typed-a", "echo typed-b"]
+        );
+        // A line erased to nothing runs as a blank one.
+        assert_eq!(
+            left(&[ran(""), ran("sleep 30")], "ab\x7f\x7f\rsleep 30\rid\r"),
+            ["id"]
+        );
+    }
+
+    #[test]
+    fn recalled_completed_and_read_lines_are_not_reported_as_waiting() {
+        // Recalled with the arrow key.
+        assert_eq!(
+            left(
+                &[ran("ls"), ran("ls"), ran("sleep 30")],
+                "ls\r\x1b[A\rsleep 30\rls\r"
+            ),
+            ["ls"]
+        );
+        // Completed with TAB.
+        assert_eq!(
+            left(&[ran("cat /etc/passwd")], "cat /etc/pas\t\rid\r"),
+            ["id"]
+        );
+        // Read by a command as its input, before the next one ran.
+        assert_eq!(
+            left(
+                &[ran("read x"), ran("sleep 30")],
+                "read x\rfoo\rsleep 30\rid\r"
+            ),
+            ["id"]
+        );
+        // The arrow key with no history gives a blank line: it must not take the next one.
+        assert_eq!(left(&[ran(""), ran("id")], "\x1b[A\rid\rw\r"), ["w"]);
+        // A continued command is run as its lines.
+        assert_eq!(
+            left(&[ran("echo 'a"), ran("b'")], "echo 'a\rb'\runame\r"),
+            ["uname"]
+        );
+        // Given up with ^C at the continuation prompt: received, and not run.
+        assert_eq!(left(&[], "echo 'a\r\x03"), ["echo 'a"]);
+    }
+
+    #[test]
+    fn a_password_typed_at_a_prompt_is_not_a_command() {
+        let took = [
+            ran("passwd"),
+            Took::Secret("s3cret".to_owned()),
+            ran("sleep 30"),
+        ];
+        assert_eq!(
+            left(&took, "passwd\rs3cret\rs3cret\rsleep 30\rid\r"),
+            ["id"]
+        );
+    }
+
+    #[test]
+    fn what_a_channel_took_is_bounded() {
+        let mut taken = Taken::default();
+        for i in 0..MAX_TOOK + 10 {
+            taken.push(ran(&format!("echo {i}")));
+        }
+        assert_eq!(taken.took.len(), MAX_TOOK);
+        taken.push(ran(&"x".repeat(MAX_TOOK_BYTES)));
+        assert_eq!(taken.took.len(), 1);
+        taken.push(ran(&"y".repeat(MAX_TOOK_BYTES + 1)));
+        assert_eq!((taken.took.len(), taken.bytes), (0, 0));
     }
 
     proptest::proptest! {
         #[test]
         fn any_bytes_split_without_panicking(data in proptest::collection::vec(proptest::num::u8::ANY, 0..2048)) {
-            let lines = typed_lines(&data, true);
-            proptest::prop_assert!(lines.iter().map(Vec::len).sum::<usize>() <= data.len());
+            let lines = typed_lines(&data);
+            proptest::prop_assert!(lines.iter().map(|l| l.text.len()).sum::<usize>() <= data.len());
         }
     }
 

@@ -183,7 +183,11 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
 - **Per-actor world.** The world is keyed by `ctx.actor` and falls back to `session:<id>`. It is
   saved through the node's `StateStore` (profile `rsh-farm/vfs`, decoy scope) as a JSON snapshot cut
   into 45 000-byte base64 chunks. A corrupt or oversized saved world is ignored and the base tree is
-  used. A session works on a copy bounded by `filesystem.load`. At the end, the changes are written
+  used. A session works on a copy bounded by `filesystem.load`: it holds the names and metadata
+  of the whole tree (`max_nodes`) and the bytes of what the session creates or changes
+  (`max_bytes`); the bytes of a file of the base tree that is unchanged are shared by all
+  sessions and not copied, so a tree far larger than `max_bytes` loads whole. Appending to or
+  resizing a shared file takes its bytes into the copy and counts them. At the end, the changes are written
   back through rsh-vfs (quotas apply). Partial loads and saves are reported as the anomalies
   `world_partly_loaded` and `world_partly_saved`. A CLI configuration is saved per actor
   (`rsh-farm/cli`, actor scope) when `persist_config` is set; when it does not fit, the anomaly is
@@ -220,8 +224,10 @@ With the defaults, one connection holds at most:
   written by `cat`, a script read from the input). A command line that would hold more than is
   left is killed. SFTP and SCP uploads over it are accepted and left out of the capture;
 - 32 MiB of file content in the telemetry queue (`capture.max_queued_bytes`);
-- its copy of the actor's world (`filesystem.load.max_bytes`, plus what it writes, within the
-  filesystem's quota);
+- its copy of the actor's world: names and metadata of the tree (at most `load.max_nodes`
+  objects), and the bytes of what was changed (`filesystem.load.max_bytes`, plus what it
+  writes, within the filesystem's quota). Generated file content that was read is kept for the
+  node, at most 64 MiB (`catalog::world::content::MAX_CACHED_BYTES`);
 - the memory budget of each command line that is running (`command_line.limits.max_line_memory`,
   64 MiB), one a session channel, at most `max_channels` (10) of them.
 
@@ -283,5 +289,8 @@ shell prints for real commands is not verified here.
   was seen to. The shell's other facts (processes, sockets, kernel) come from the persona fact
   tree and the descriptor only.
 - A command line typed ahead of a slow command and never run, because the client left, is
-  recorded from the last 64 KiB of what was typed, matched to the commands run by counting
-  lines: input a command or a here-document read itself can be counted as such a line.
+  recorded from the last 64 KiB of what was typed on the connection. It is told from the lines
+  that ran by its text: a blank Enter costs no other line, and a line changed with control keys
+  (history, completion, cursor movement) goes with the next command run while it is the oldest
+  one waiting. Input a command or a here-document read itself, with no command run after it, is
+  still reported as not executed.

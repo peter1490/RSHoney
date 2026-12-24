@@ -4,12 +4,13 @@
 //! on demand by [`FillerStore`] (a `rsh_vfs::BlobStore`): deterministic bytes of the declared
 //! size, seeded from the world, the tree and the path, so that every service of a decoy, and
 //! every decoy of the same world, gives the same bytes for the same file. Only the digests are
-//! computed at build time.
+//! computed at build time; the bytes made last are kept, node-wide, up to
+//! [`MAX_CACHED_BYTES`].
 //!
 //! The bytes are filler: a format signature (PDF, ZIP container, JPEG, PNG) and random data,
 //! or words for text types. They are not real documents.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
@@ -20,6 +21,8 @@ use sha2::Digest as _;
 
 /// Digests kept in the process.
 const MAX_CACHED_DIGESTS: usize = 200_000;
+/// Most bytes of generated content kept in the process for re-reads.
+pub const MAX_CACHED_BYTES: usize = 64 << 20;
 /// Words text files are made of.
 const WORDS: &[&str] = &[
     "account",
@@ -214,9 +217,73 @@ pub fn generate(f: &Filler) -> Vec<u8> {
 /// Digests by everything that goes into the bytes: seed, size, shape and signature.
 static DIGESTS: LazyLock<Mutex<HashMap<[u8; 32], Sha256>>> = LazyLock::new(Mutex::default);
 
+/// Everything that goes into the bytes of `f`, in one value.
+fn key_of(f: &Filler) -> [u8; 32] {
+    seed_of(&[&f.seed, &f.size.to_le_bytes(), &[f.kind as u8], &f.magic])
+}
+
+/// The bytes made last, the least recently read dropped first.
+#[derive(Default)]
+struct Recent {
+    by_key: HashMap<[u8; 32], (u64, Bytes)>,
+    /// Last read → key.
+    order: BTreeMap<u64, [u8; 32]>,
+    bytes: usize,
+    clock: u64,
+}
+
+impl Recent {
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.saturating_add(1);
+        self.clock
+    }
+
+    fn get(&mut self, key: &[u8; 32]) -> Option<Bytes> {
+        let now = self.tick();
+        let (seen, bytes) = self.by_key.get_mut(key)?;
+        self.order.remove(seen);
+        *seen = now;
+        let bytes = bytes.clone();
+        self.order.insert(now, *key);
+        Some(bytes)
+    }
+
+    fn keep(&mut self, key: [u8; 32], bytes: Bytes) {
+        // One file never takes more than a quarter of the room.
+        if bytes.len() > MAX_CACHED_BYTES / 4 || self.by_key.contains_key(&key) {
+            return;
+        }
+        while self.bytes.saturating_add(bytes.len()) > MAX_CACHED_BYTES {
+            let Some((_, oldest)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some((_, gone)) = self.by_key.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(gone.len());
+            }
+        }
+        let now = self.tick();
+        self.bytes = self.bytes.saturating_add(bytes.len());
+        self.by_key.insert(key, (now, bytes));
+        self.order.insert(now, key);
+    }
+}
+
+static RECENT: LazyLock<Mutex<Recent>> = LazyLock::new(Mutex::default);
+
+/// The bytes of `f`, shared by whoever reads the same file while they are kept.
+pub fn bytes_of(f: &Filler) -> Bytes {
+    let key = key_of(f);
+    if let Some(b) = RECENT.lock().get(&key) {
+        return b;
+    }
+    let bytes = Bytes::from(generate(f));
+    RECENT.lock().keep(key, bytes.clone());
+    bytes
+}
+
 /// The digest of `f`'s bytes.
 pub fn digest_of(f: &Filler) -> Sha256 {
-    let key = seed_of(&[&f.seed, &f.size.to_le_bytes(), &[f.kind as u8], &f.magic]);
+    let key = key_of(f);
     if let Some(d) = DIGESTS.lock().get(&key) {
         return *d;
     }
@@ -259,6 +326,11 @@ impl FillerStore {
         d
     }
 
+    /// How the file read by `sha256` is made, when it is one of this store.
+    pub fn filler(&self, sha256: &Sha256) -> Option<&Filler> {
+        self.files.get(sha256)
+    }
+
     /// Number of files.
     pub fn len(&self) -> usize {
         self.files.len()
@@ -274,7 +346,7 @@ impl BlobStore for FillerStore {
     fn get<'a>(&'a self, sha256: &'a Sha256) -> BoxFuture<'a, Result<Option<Bytes>, StoreError>> {
         match self.files.get(sha256) {
             Some(f) => {
-                let bytes = Bytes::from(generate(f));
+                let bytes = bytes_of(f);
                 Box::pin(async move { Ok(Some(bytes)) })
             }
             None => self.inner.get(sha256),
@@ -331,6 +403,33 @@ mod tests {
         assert_eq!(got.as_deref(), Some(generate(&f).as_slice()));
         let none = s.get(&Sha256::digest(b"other")).await;
         assert_eq!(none.unwrap_or_else(|e| panic!("{e}")), None);
+    }
+
+    #[test]
+    fn bytes_read_again_are_kept_and_the_room_is_bounded() {
+        let one = |n: u64, size: u64| Filler {
+            seed: seed_of(&[b"kept", &n.to_le_bytes()]),
+            size,
+            kind: FillKind::Binary,
+            magic: Arc::from(&b""[..]),
+        };
+        let small = one(0, 1000);
+        let first = bytes_of(&small);
+        assert_eq!(first.as_ref(), generate(&small).as_slice());
+        // The same buffer: not made again.
+        assert_eq!(bytes_of(&small).as_ptr(), first.as_ptr());
+
+        let mut recent = Recent::default();
+        let block = Bytes::from(vec![0u8; MAX_CACHED_BYTES / 4]);
+        for i in 0..10u8 {
+            recent.keep([i; 32], block.clone());
+            assert!(recent.bytes <= MAX_CACHED_BYTES);
+            assert_eq!(recent.by_key.len(), recent.order.len());
+        }
+        assert!(recent.get(&[9; 32]).is_some(), "the last one");
+        assert!(recent.get(&[0; 32]).is_none(), "the first one went");
+        recent.keep([42; 32], Bytes::from(vec![0u8; MAX_CACHED_BYTES / 4 + 1]));
+        assert!(recent.get(&[42; 32]).is_none(), "too large to keep");
     }
 
     proptest::proptest! {

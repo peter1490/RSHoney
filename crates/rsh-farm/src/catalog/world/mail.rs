@@ -207,7 +207,11 @@ fn list_header(view: &DecoyWorld, parties: &[MailParty]) -> String {
 }
 
 /// The bytes of attachment `a`: the file it is a copy of, else filler.
-fn attachment_bytes(view: &DecoyWorld, message: &MailMessage, a: &Attachment) -> Vec<u8> {
+fn attachment_bytes(
+    view: &DecoyWorld,
+    message: &MailMessage,
+    a: &Attachment,
+) -> Result<Vec<u8>, String> {
     let world = view.world();
     let seed = world.meta.seed.to_le_bytes();
     let ext = a
@@ -221,11 +225,15 @@ fn attachment_bytes(view: &DecoyWorld, message: &MailMessage, a: &Attachment) ->
         && let Some(file) = tree.entries.iter().find(|e| e.path == doc.path)
     {
         if let Some(text) = &file.text {
-            return text.clone().into_bytes();
+            view.check_filled(
+                text,
+                format_args!("attachment `{}` of message {}", a.name, message.id),
+            )?;
+            return Ok(text.clone().into_bytes());
         }
         let size = file.size.min(DEFAULT_MAX_FILE_BYTES);
         // As `files::add_trees` makes the file in a filesystem.
-        return generate(&Filler {
+        return Ok(generate(&Filler {
             seed: seed_of(&[
                 world.meta.id.as_bytes(),
                 &seed,
@@ -237,10 +245,10 @@ fn attachment_bytes(view: &DecoyWorld, message: &MailMessage, a: &Attachment) ->
             size,
             kind,
             magic: std::sync::Arc::from(magic),
-        });
+        }));
     }
     let size = a.size.min(DEFAULT_MAX_FILE_BYTES);
-    generate(&Filler {
+    Ok(generate(&Filler {
         seed: seed_of(&[
             world.meta.id.as_bytes(),
             &seed,
@@ -252,7 +260,7 @@ fn attachment_bytes(view: &DecoyWorld, message: &MailMessage, a: &Attachment) ->
         size,
         kind,
         magic: std::sync::Arc::from(magic),
-    })
+    }))
 }
 
 fn base64_lines(data: &[u8], out: &mut String) {
@@ -271,6 +279,16 @@ fn crlf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
+/// A world's message identifier without its angle brackets: a world may write them, and a
+/// header holds one pair.
+fn message_id_of(m: &MailMessage) -> String {
+    let id = clean(&m.message_id);
+    let id = id.trim();
+    let id = id.strip_prefix('<').unwrap_or(id);
+    let id = id.strip_suffix('>').unwrap_or(id);
+    format!("<{id}>")
+}
+
 /// The message as it is stored.
 fn render(view: &DecoyWorld, spec: &WorldMail, m: &MailMessage) -> Result<String, String> {
     view.check_filled(&m.body, format_args!("message {}", m.id))?;
@@ -282,7 +300,7 @@ fn render(view: &DecoyWorld, spec: &WorldMail, m: &MailMessage) -> Result<String
         sent,
         zone.offset_minutes_at(sent),
     );
-    let message_id = format!("<{}>", clean(&m.message_id));
+    let message_id = message_id_of(m);
     let (_, from_address) = address_of(view, &m.from);
     let mut out = String::new();
     for template in &spec.headers {
@@ -314,7 +332,7 @@ fn render(view: &DecoyWorld, spec: &WorldMail, m: &MailMessage) -> Result<String
         .as_ref()
         .and_then(|id| view.world().content.messages.iter().find(|p| &p.id == id))
     {
-        let parent_id = format!("<{}>", clean(&parent.message_id));
+        let parent_id = message_id_of(parent);
         header("In-Reply-To", &parent_id);
         header("References", &parent_id);
     }
@@ -360,7 +378,7 @@ fn render(view: &DecoyWorld, spec: &WorldMail, m: &MailMessage) -> Result<String
             "--{boundary}\r\nContent-Type: {mime}; name=\"{name}\"\r\nContent-Disposition: \
              attachment; filename=\"{name}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n"
         ));
-        base64_lines(&attachment_bytes(view, m, a), &mut out);
+        base64_lines(&attachment_bytes(view, m, a)?, &mut out);
     }
     out.push_str(&format!("--{boundary}--\r\n"));
     Ok(out)
