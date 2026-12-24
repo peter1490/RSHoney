@@ -9,6 +9,7 @@ use crate::wire::{Put, Reader};
 
 const FSCTL_VALIDATE_NEGOTIATE_INFO: u32 = 0x0014_0204;
 const FSCTL_PIPE_TRANSCEIVE: u32 = 0x0011_C017;
+const FSCTL_DFS_GET_REFERRALS: u32 = 0x0006_0194;
 /// The control codes that name no file and carry an all-ones `FileId` (MS-SMB2 3.3.5.15):
 /// DFS referrals (two forms), pipe wait, validate negotiate and network interface query.
 const HANDLELESS: [u32; 5] = [
@@ -20,6 +21,15 @@ const HANDLELESS: [u32; 5] = [
 ];
 /// `SMB2_0_IOCTL_IS_FSCTL`.
 const IOCTL_IS_FSCTL: u32 = 0x0000_0001;
+
+/// What the `FileId` of an `IOCTL` names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IoctlTarget {
+    None,
+    File,
+    Directory,
+    Pipe,
+}
 
 impl Conn {
     pub(crate) async fn ioctl(&mut self, req: &Request<'_>) -> Reply {
@@ -45,30 +55,28 @@ impl Conn {
                     self.transceive(req, file_id, &io.input, io.max_output)
                         .await
                 }
-                FSCTL_NETWORK_INTERFACE_INFO if self.persona.ioctl.network_interface.is_some() => {
-                    match self.network_interfaces(io.file_id, io.max_output) {
-                        Some(reply) => (reply, None),
-                        None => (Reply::err(self.persona.ioctl.default_status), None),
-                    }
-                }
                 code => {
+                    let target = self.ioctl_target(req, file_id);
                     // A code that acts on a file fails on its handle before anything else.
-                    if !HANDLELESS.contains(&code) && self.open_for(req, file_id).is_none() {
+                    if !HANDLELESS.contains(&code) && target == IoctlTarget::None {
                         (Reply::err(st.file_closed), None)
+                    } else if let Some(status) = self.short_output(code, io.max_output) {
+                        (Reply::err(status), None)
+                    } else if code == FSCTL_NETWORK_INTERFACE_INFO
+                        && let Some(reply) = self.network_interfaces(io.file_id, io.max_output)
+                    {
+                        (reply, None)
                     } else if let Some(served) = self
                         .file_code(req, file_id, code, &io.input, io.max_output)
                         .await
                     {
                         served
                     } else {
-                        let status = self
-                            .persona
-                            .ioctl
-                            .statuses
-                            .iter()
-                            .find(|s| s.ctl_code == code)
-                            .map(|s| s.status)
-                            .unwrap_or(self.persona.ioctl.default_status);
+                        // A DFS referral that names no path asks for nothing.
+                        let no_input = io.input.is_empty()
+                            || (code == FSCTL_DFS_GET_REFERRALS
+                                && io.input.get(2..).is_none_or(|n| n.starts_with(&[0, 0])));
+                        let status = self.ioctl_status(code, target, no_input);
                         (Reply::err(status), None)
                     }
                 }
@@ -81,6 +89,49 @@ impl Conn {
             status: reply.status,
         });
         reply
+    }
+
+    fn ioctl_target(&self, req: &Request<'_>, file_id: FileId) -> IoctlTarget {
+        match self
+            .open_for(req, file_id)
+            .and_then(|v| self.opens.get(&v))
+            .map(|o| &o.target)
+        {
+            None => IoctlTarget::None,
+            Some(Target::Pipe { .. }) => IoctlTarget::Pipe,
+            Some(Target::File { meta, .. }) if meta.is_directory => IoctlTarget::Directory,
+            Some(Target::File { .. }) => IoctlTarget::File,
+        }
+    }
+
+    fn short_output(&self, code: u32, max_output: u32) -> Option<u32> {
+        let s = self
+            .persona
+            .ioctl
+            .statuses
+            .iter()
+            .find(|s| s.ctl_code == code)?;
+        s.short_status.filter(|_| max_output < s.min_output)
+    }
+
+    /// The answer to a code this engine does not serve on `target`.
+    fn ioctl_status(&self, code: u32, target: IoctlTarget, no_input: bool) -> u32 {
+        let p = &self.persona.ioctl;
+        let Some(s) = p.statuses.iter().find(|s| s.ctl_code == code) else {
+            return match target {
+                IoctlTarget::Pipe => p.pipe_default_status.unwrap_or(p.default_status),
+                _ => p.default_status,
+            };
+        };
+        let other = match target {
+            IoctlTarget::None => s.no_file,
+            IoctlTarget::Pipe => s.pipe,
+            IoctlTarget::Directory => s.directory,
+            IoctlTarget::File => None,
+        };
+        other
+            .or(s.no_input.filter(|_| no_input))
+            .unwrap_or(s.status)
     }
 
     /// `FSCTL_VALIDATE_NEGOTIATE_INFO` on a request without a session; `None` when the request
@@ -179,7 +230,16 @@ impl Conn {
         };
         let name = match self.opens.get(&v).map(|o| &o.target) {
             Some(Target::Pipe { name, .. }) => name.clone(),
-            _ => return (Reply::err(st.invalid_device_request), None),
+            _ => {
+                let status = self
+                    .persona
+                    .ioctl
+                    .statuses
+                    .iter()
+                    .find(|s| s.ctl_code == FSCTL_PIPE_TRANSCEIVE)
+                    .map_or(st.invalid_device_request, |s| s.status);
+                return (Reply::err(status), None);
+            }
         };
         if input.len() > self.persona.limits.max_pipe_buffer as usize {
             return (Reply::err(st.invalid_parameter), Some(name));

@@ -771,8 +771,10 @@ impl Conn {
         let andx_pos = m.len();
         m.put_u16(0);
         m.put_u16(0);
-        let total = u16::try_from(m.len()).unwrap_or(0);
-        crate::wire::patch(&mut m, andx_pos, &total.to_le_bytes());
+        if !f.lock_andx_offset_zero {
+            let total = u16::try_from(m.len()).unwrap_or(0);
+            crate::wire::patch(&mut m, andx_pos, &total.to_le_bytes());
+        }
         m
     }
 }

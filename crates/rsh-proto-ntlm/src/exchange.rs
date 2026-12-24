@@ -169,6 +169,7 @@ impl NtlmFactory {
             shared: self.shared(service, conn),
             state: SpState::Initial,
             first_resp_sent: false,
+            first_resp_bare: false,
             keys: None,
             mics: (0, 0),
             handed_over: false,
@@ -303,6 +304,8 @@ pub struct SpnegoExchange {
     shared: Shared,
     state: SpState,
     first_resp_sent: bool,
+    /// The first reply went without a `responseToken`.
+    first_resp_bare: bool,
     keys: Option<SessionKeys>,
     /// mechListMICs sent and verified.
     mics: (u32, u32),
@@ -353,9 +356,14 @@ impl SpnegoExchange {
     }
 
     fn resp(&mut self, state: NegState, token: Option<Vec<u8>>) -> Vec<u8> {
-        let supported_mech = (!self.first_resp_sent
-            && self.shared.persona.spnego.supported_mech_in_first_response)
+        let spnego = &self.shared.persona.spnego;
+        // A first reply without a token named the mechanism; some products name it again
+        // with the CHALLENGE.
+        let again = spnego.repeat_supported_mech && self.first_resp_bare && token.is_some();
+        let supported_mech = ((!self.first_resp_sent && spnego.supported_mech_in_first_response)
+            || again)
             .then(Self::ntlmssp_oid);
+        self.first_resp_bare = !self.first_resp_sent && token.is_none();
         self.first_resp_sent = true;
         encode_neg_token_resp(&NegTokenResp {
             neg_state: Some(state.value()),
@@ -443,7 +451,11 @@ impl SpnegoExchange {
                         "optimistic token for a mechanism other than NTLMSSP",
                     );
                 }
-                let state = self.shared.persona.spnego.non_preferred_state;
+                let spnego = &self.shared.persona.spnego;
+                let state = spnego
+                    .preferred_without_token_state
+                    .filter(|_| idx == 0)
+                    .unwrap_or(spnego.non_preferred_state);
                 let out = self.resp(state, None);
                 self.shared.emit(self.server.take_events());
                 TokenStep::Continue(out)

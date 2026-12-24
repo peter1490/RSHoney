@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Behaviour probes of an SMB2 server, recorded so that they can be replayed.
 
-    probe.py HOST PORT OUT.json [CASE_PREFIX ...]
+    [PROBE_CASES=cases2] probe.py HOST PORT OUT.json [CASE_PREFIX ...]
 
 Every case opens its own connection(s) (dialect 2.1 unless the case says otherwise), logs on as
 the lab account `jsmith` with raw NTLMSSP, connects a tree and sends hand-built requests. For
@@ -51,8 +51,9 @@ def u16(s):
 
 
 class Conn:
-    def __init__(self, probe, index, share, dialects, user):
+    def __init__(self, probe, index, share, dialects, user, guid=None):
         self.probe, self.index = probe, index
+        self.guid = guid or b"\x11" * 16
         self.sock = socket.create_connection((probe.host, probe.port), timeout=5)
         self.mid = 0
         self.sid = 0
@@ -126,7 +127,7 @@ class Conn:
 
     # -- connection set up ----------------------------------------------------------------------
     def _negotiate(self, dialects):
-        body = struct.pack("<HHHHI16sQ", 36, len(dialects), 1, 0, 0x7F, b"\x11" * 16, 0)
+        body = struct.pack("<HHHHI16sQ", 36, len(dialects), 1, 0, 0x7F, self.guid, 0)
         body += b"".join(struct.pack("<H", d) for d in dialects)
         r = self.call(NEGOTIATE, body)
         assert r["status"] == 0, r
@@ -170,9 +171,12 @@ class Probe:
         self.steps = []
         self.cleanup = []
 
-    def conn(self, share="finance", dialects=(0x0202, 0x0210), user=USER):
-        c = Conn(self, len(self.conns), share, dialects, user)
-        self.conns.append((c, {"share": share, "dialects": list(dialects), "user": user}))
+    def conn(self, share="finance", dialects=(0x0202, 0x0210), user=USER, guid=None):
+        c = Conn(self, len(self.conns), share, dialects, user, guid)
+        meta = {"share": share, "dialects": list(dialects), "user": user}
+        if guid:
+            meta["guid"] = guid.hex()
+        self.conns.append((c, meta))
         return c
 
     # -- recording -------------------------------------------------------------------------------
@@ -258,6 +262,11 @@ class Probe:
             c.send(CANCEL, body, mid=ticket["mid"], credits=0)
         self.steps.append({"conn": c.index, "op": "cancel", "of": ticket["step"]})
         return self.final(ticket, wait)
+
+    def drop(self, c):
+        """The client goes away: its socket is closed with no LOGOFF."""
+        c.close_socket()
+        self.steps.append({"conn": c.index, "op": "drop"})
 
     # -- commands ----------------------------------------------------------------------------------
     def create(self, c, name, access=RW, share=ALL_SHARE, disp=OPEN_IF, options=NON_DIR_FILE,
@@ -388,7 +397,8 @@ def case(fn):
 
 
 def run(host, port, out, prefixes):
-    import cases  # noqa: F401  (registers the cases)
+    # PROBE_CASES names the module of cases: "cases" (the first session) or "cases2".
+    cases = __import__(os.environ.get("PROBE_CASES", "cases"))
     result = []
     for fn in cases.CASES:
         name = fn.__name__

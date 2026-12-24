@@ -124,7 +124,7 @@ yourself.
 | `oem_code_page` | `{kind: ascii_latin1}` (default: decode Latin-1, encode ASCII), `{kind: latin1}`, or `{kind: table, name, high (128 characters for 0x80–0xFF), replacement}`. No code page is built in. |
 | `checks` | `timestamp {max_past_secs, max_future_secs, on_violation: report\|reject}`, `channel_bindings {enforcement: none\|when_supported\|required}`, `single_host {machine_id (32 bytes hex), on_local_machine: report\|reject}`. All default to reporting only. |
 | `connectionless` | Optional `{flags}` of the server-initiated CHALLENGE; must contain `NEGOTIATE_DATAGRAM`. |
-| `spnego` | `hint_mechs` (dotted OIDs, in order), `hint_name`, `hint_address`, `supported_mech_in_first_response`, `non_preferred_state`, `mech_list_mic` (`if_client_sent`, `always`, `never`), `reject_token`, `raw_ntlm_passthrough`. |
+| `spnego` | `hint_mechs` (dotted OIDs, in order), `hint_name`, `hint_address`, `supported_mech_in_first_response`, `non_preferred_state`, `preferred_without_token_state` (`negState` when NTLMSSP was preferred but no token came; default: `non_preferred_state`), `repeat_supported_mech` (name `supportedMech` again with the CHALLENGE after a reply without a token), `mech_list_mic` (`if_client_sent`, `always`, `never`), `reject_token`, `raw_ntlm_passthrough`. |
 | `limits` | `max_token_len` (65536), `max_av_pairs` (64), `max_legs` (8), `max_mech_types` (32), `max_name_components` (16, Kerberos principals), `max_negoex_items` (16, NegoEx messages and list entries). These are safety bounds, not product values. |
 
 There is no built-in or default product persona. The fixtures
@@ -164,6 +164,7 @@ The credential itself is returned through `TokenStep::Complete`.
 | Behaviour | Evidence |
 |---|---|
 | NTOWFv1/LMOWFv1/NTOWFv2, NTLMv1, NTLMv1-ESS and NTLMv2 responses, SessionBaseKey, KXKEY, encrypted session key, SIGNKEY/SEALKEY, sealing and signatures (v1, ESS, v2) | Byte-for-byte known-answer tests against the worked examples of [MS-NLMP] §4.2 (`tests/kat_msnlmp.rs`). The CHALLENGE messages of those examples are regenerated from a persona. |
+| The acceptor of Samba 4.22.11 `smbd` | 21 logons captured with `tests/fixtures/captured-samba-4.22.11/acceptor_probe.py` and replayed by `tests/captured_acceptor.rs`: which domain an NTLMv2 key may be made with (as sent, upper-cased, empty; not lower-cased and not the server's own for another one), keys taken from the AUTHENTICATE flags, `negState` and `supportedMech` when NTLMSSP is not first or no token came, no reject token, the refusal of a Kerberos-only or unknown-mechanism offer. Answers match byte for byte except the server challenge and time. |
 | Verification, session keys, wrong passwords | Samba 4.23.14 `ntlm_auth` as client (NTLMv2 on both personas; NTLMv1 on the 40-byte header), same session key on both sides (`tests/docker_ref.rs`). |
 | Signing, SPNEGO mechListMIC, sequence numbers after it | Samba's GENSEC client: signatures checked in both directions, its mechListMIC verified here, ours verified there (a flipped bit is refused), signing afterwards with `session_security()`. |
 | Signing and sealing of a session that follows | impacket 0.13 signed and sealed LDAP sessions against rsh-proto-ldap (`rsh-proto-ldap/tests/sasl_layer.rs`); the context itself in `tests/exchange.rs`. No reference server. |
@@ -184,11 +185,8 @@ The reference tests skip without Docker or the image:
 
 - the Windows-like hint (mechanism list and `not_defined_in_RFC4178@please_ignore`);
 - the flag rules and AV order of the illustrative personas;
-- the NTLMv2 domain fallback order;
-- the use of the AUTHENTICATE flags (rather than an intersection with the CHALLENGE flags)
-  for key derivation;
-- the `negState` and `supportedMech` choices in non-preferred-mechanism exchanges;
-- whether a product returns a reject token;
+- for any product but Samba 4.22.11: the NTLMv2 domain fallback order, which flags the keys
+  follow, the `negState` and `supportedMech` choices and whether there is a reject token;
 - that `when_supported` lets an all-zero `MsvAvChannelBindings` through;
 - the 32-byte header layout (no client tried accepts it), and the 52- to 64-byte AUTHENTICATE
   headers;
@@ -197,7 +195,8 @@ The reference tests skip without Docker or the image:
   A client that does send that NEGOTIATE gets the ordinary exchange;
 - the sequence number after a mechListMIC without extended session security.
 
-All of these must be captured in the Golden Lab per product.
+All of these must be captured in the Golden Lab per product. The `samba-4.22.11` persona's flag
+rules for client flag sets the captured logons did not send are not covered by the capture.
 
 ## Known gaps
 

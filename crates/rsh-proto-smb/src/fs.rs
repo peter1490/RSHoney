@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
@@ -440,6 +441,34 @@ pub trait SmbFilesystem: Send + Sync + 'static {
         self.delete_at(path, now)
     }
 
+    // Hard links.
+
+    /// Whether the filesystem can give a file a second name. When false (the default) the
+    /// engine refuses `FileLinkInformation`.
+    fn has_hard_links(&self) -> bool {
+        false
+    }
+
+    /// Gives the file `from` the further name `to` at FILETIME `now`, taking the place of a
+    /// file there when `replace`. Both names then stand for one file: its content, attributes,
+    /// times and `IndexNumber`.
+    fn hard_link<'a>(
+        &'a self,
+        from: &'a SmbPath,
+        to: &'a SmbPath,
+        replace: bool,
+        now: u64,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        let _ = (from, to, replace, now);
+        Box::pin(async { Err(FsError::ReadOnly) })
+    }
+
+    /// The number of names of the file `path` names.
+    fn link_count<'a>(&'a self, path: &'a SmbPath) -> BoxFuture<'a, Result<u32, FsError>> {
+        let _ = path;
+        Box::pin(async { Ok(1) })
+    }
+
     /// `open` is over: the `CREATE` failed, the open was closed (after its `FileClose` event),
     /// or the connection ended. Must not block.
     fn close(&self, open: OpenId) {
@@ -468,15 +497,49 @@ impl FileTimes {
     }
 }
 
-#[derive(Clone, Debug)]
-struct MemNode {
+/// The file or directory behind a name. The names of a hard-linked file share one.
+#[derive(Debug)]
+struct Inode {
+    /// Everything but the name, which belongs to the [`MemNode`].
     meta: FileMeta,
     content: Vec<u8>,
-    children: BTreeMap<String, MemNode>,
     /// Named data streams by folded name: (name, content).
     streams: BTreeMap<String, (String, Vec<u8>)>,
+}
+
+#[derive(Debug)]
+struct MemNode {
+    name: String,
+    inode: Arc<RwLock<Inode>>,
+    children: BTreeMap<String, MemNode>,
     /// Creation order, for [`MemFs::with_insertion_order`].
     seq: u64,
+}
+
+impl MemNode {
+    fn new(meta: FileMeta, content: Vec<u8>, seq: u64) -> Self {
+        Self {
+            name: meta.name.clone(),
+            inode: Arc::new(RwLock::new(Inode {
+                meta,
+                content,
+                streams: BTreeMap::new(),
+            })),
+            children: BTreeMap::new(),
+            seq,
+        }
+    }
+
+    /// The metadata as seen through this name.
+    fn meta(&self) -> FileMeta {
+        let mut m = self.inode.read().meta.clone();
+        m.name = self.name.clone();
+        m
+    }
+
+    fn is_directory(&self) -> bool {
+        self.inode.read().meta.is_directory
+    }
 }
 
 /// A client makes directories as deep as names may be long: a tree is not dropped by
@@ -541,13 +604,7 @@ impl MemFs {
             security_descriptor: None,
         };
         Self {
-            root: RwLock::new(MemNode {
-                meta,
-                content: Vec::new(),
-                children: BTreeMap::new(),
-                streams: BTreeMap::new(),
-                seq: 0,
-            }),
+            root: RwLock::new(MemNode::new(meta, Vec::new(), 0)),
             writable: false,
             next_id: AtomicU64::new(first_file_id.saturating_add(1)),
             cluster: 4096,
@@ -593,8 +650,8 @@ impl MemFs {
     }
 
     /// The metadata of a stream of `node` with `size` bytes.
-    fn stream_meta(&self, node: &MemNode, size: u64) -> FileMeta {
-        let mut m = node.meta.clone();
+    fn stream_meta(&self, meta: &FileMeta, size: u64) -> FileMeta {
+        let mut m = meta.clone();
         m.is_directory = false;
         m.attributes &= !ATTR_DIRECTORY;
         if m.attributes == 0 {
@@ -615,17 +672,18 @@ impl MemFs {
         let (file, stream) = self.split(path);
         let mut root = self.root.write();
         let node = Self::find_mut(&mut root, &file)?;
+        let inode = &mut *node.inode.write();
         match stream {
-            Some(s) => f(&mut node.streams.get_mut(&key(&s)).ok_or(FsError::NotFound)?.1)?,
-            None if node.meta.is_directory => return Err(FsError::IsADirectory),
+            Some(s) => f(&mut inode.streams.get_mut(&key(&s)).ok_or(FsError::NotFound)?.1)?,
+            None if inode.meta.is_directory => return Err(FsError::IsADirectory),
             None => {
-                f(&mut node.content)?;
-                node.meta.size = node.content.len() as u64;
-                node.meta.allocation_size = round_up(node.meta.size, self.cluster);
+                f(&mut inode.content)?;
+                inode.meta.size = inode.content.len() as u64;
+                inode.meta.allocation_size = round_up(inode.meta.size, self.cluster);
             }
         }
         if let Some(now) = now {
-            Self::touch(&mut node.meta, now);
+            Self::touch(&mut inode.meta, now);
         }
         Ok(())
     }
@@ -638,13 +696,17 @@ impl MemFs {
         }
         let mut root = self.root.write();
         let node = Self::find_mut(&mut root, file)?;
-        if node.streams.contains_key(&key(name)) {
+        let mut inode = node.inode.write();
+        if inode.streams.contains_key(&key(name)) {
             return Err(FsError::AlreadyExists);
         }
-        node.streams
+        inode
+            .streams
             .insert(key(name), (name.to_owned(), Vec::new()));
-        node.meta.change_time = now;
-        Ok(self.stream_meta(node, 0))
+        inode.meta.change_time = now;
+        let mut meta = inode.meta.clone();
+        meta.name = node.name.clone();
+        Ok(self.stream_meta(&meta, 0))
     }
 
     fn create_node(&self, path: &SmbPath, directory: bool, now: u64) -> Result<FileMeta, FsError> {
@@ -657,24 +719,17 @@ impl MemFs {
             FsError::NotFound => FsError::PathNotFound,
             e => e,
         })?;
-        if !parent.meta.is_directory {
+        if !parent.is_directory() {
             return Err(FsError::PathNotFound);
         }
         if parent.children.contains_key(&key(name)) {
             return Err(FsError::AlreadyExists);
         }
-        Self::touch_dir(&mut parent.meta, now);
+        Self::touch_dir(&mut parent.inode.write().meta, now);
         let seq = self.seq();
-        parent.children.insert(
-            key(name),
-            MemNode {
-                meta: meta.clone(),
-                content: Vec::new(),
-                children: BTreeMap::new(),
-                streams: BTreeMap::new(),
-                seq,
-            },
-        );
+        parent
+            .children
+            .insert(key(name), MemNode::new(meta.clone(), Vec::new(), seq));
         Ok(meta)
     }
 
@@ -716,18 +771,15 @@ impl MemFs {
         let mut root = self.root.write();
         let mut node = &mut *root;
         for c in p.components() {
-            if !node.meta.is_directory {
+            if !node.is_directory() {
                 return Err(FsError::NotADirectory);
             }
             let meta = self.new_meta(c, true, 0, times);
             let seq = self.seq();
-            node = node.children.entry(key(c)).or_insert_with(|| MemNode {
-                meta,
-                content: Vec::new(),
-                children: BTreeMap::new(),
-                streams: BTreeMap::new(),
-                seq,
-            });
+            node = node
+                .children
+                .entry(key(c))
+                .or_insert_with(|| MemNode::new(meta, Vec::new(), seq));
         }
         Ok(())
     }
@@ -763,28 +815,17 @@ impl MemFs {
         for c in parents {
             let dmeta = self.new_meta(c, true, 0, times);
             let seq = self.seq();
-            node = node.children.entry(key(c)).or_insert_with(|| MemNode {
-                meta: dmeta,
-                content: Vec::new(),
-                children: BTreeMap::new(),
-                streams: BTreeMap::new(),
-                seq,
-            });
-            if !node.meta.is_directory {
+            node = node
+                .children
+                .entry(key(c))
+                .or_insert_with(|| MemNode::new(dmeta, Vec::new(), seq));
+            if !node.is_directory() {
                 return Err(FsError::NotADirectory);
             }
         }
         let seq = self.seq();
-        node.children.insert(
-            key(name),
-            MemNode {
-                meta,
-                content,
-                children: BTreeMap::new(),
-                streams: BTreeMap::new(),
-                seq,
-            },
-        );
+        node.children
+            .insert(key(name), MemNode::new(meta, content, seq));
         Ok(())
     }
 
@@ -793,14 +834,15 @@ impl MemFs {
         let p = SmbPath::parse(path);
         let root = self.root.read();
         let node = Self::find(&root, &p).ok()?;
-        (!node.meta.is_directory).then(|| node.content.clone())
+        let inode = node.inode.read();
+        (!inode.meta.is_directory).then(|| inode.content.clone())
     }
 
     fn find<'n>(root: &'n MemNode, path: &SmbPath) -> Result<&'n MemNode, FsError> {
         let mut node = root;
         let n = path.components().len();
         for (i, c) in path.components().iter().enumerate() {
-            if !node.meta.is_directory {
+            if !node.is_directory() {
                 return Err(FsError::PathNotFound);
             }
             node = match node.children.get(&key(c)) {
@@ -816,7 +858,7 @@ impl MemFs {
         let mut node = root;
         let n = path.components().len();
         for (i, c) in path.components().iter().enumerate() {
-            if !node.meta.is_directory {
+            if !node.is_directory() {
                 return Err(FsError::PathNotFound);
             }
             node = match node.children.get_mut(&key(c)) {
@@ -847,11 +889,13 @@ impl MemFs {
         if let (file, Some(stream)) = self.split(path) {
             let mut root = self.root.write();
             let node = Self::find_mut(&mut root, &file)?;
-            node.streams
+            let mut inode = node.inode.write();
+            inode
+                .streams
                 .remove(&key(&stream))
                 .ok_or(FsError::NotFound)?;
             if let Some(now) = now {
-                node.meta.change_time = now;
+                inode.meta.change_time = now;
             }
             return Ok(());
         }
@@ -862,11 +906,11 @@ impl MemFs {
         let parent = Self::find_mut(&mut root, &path.parent())?;
         match parent.children.get(&key(name)) {
             None => Err(FsError::NotFound),
-            Some(n) if n.meta.is_directory && !n.children.is_empty() => Err(FsError::NotEmpty),
+            Some(n) if n.is_directory() && !n.children.is_empty() => Err(FsError::NotEmpty),
             Some(_) => {
                 parent.children.remove(&key(name));
                 if let Some(now) = now {
-                    Self::touch_dir(&mut parent.meta, now);
+                    Self::touch_dir(&mut parent.inode.write().meta, now);
                 }
                 Ok(())
             }
@@ -889,13 +933,14 @@ impl MemFs {
             ((file, Some(old)), (to_file, Some(new))) if file == to_file => {
                 let mut root = self.root.write();
                 let node = Self::find_mut(&mut root, &file)?;
-                if key(&old) != key(&new) && node.streams.contains_key(&key(&new)) && !replace {
+                let mut inode = node.inode.write();
+                if key(&old) != key(&new) && inode.streams.contains_key(&key(&new)) && !replace {
                     return Err(FsError::AlreadyExists);
                 }
-                let (_, content) = node.streams.remove(&key(&old)).ok_or(FsError::NotFound)?;
-                node.streams.insert(key(&new), (new, content));
+                let (_, content) = inode.streams.remove(&key(&old)).ok_or(FsError::NotFound)?;
+                inode.streams.insert(key(&new), (new, content));
                 if let Some(now) = now {
-                    node.meta.change_time = now;
+                    inode.meta.change_time = now;
                 }
                 return Ok(());
             }
@@ -929,15 +974,69 @@ impl MemFs {
             .remove(&key(from_name))
             .ok_or(FsError::NotFound)?;
         if let Some(now) = now {
-            Self::touch_dir(&mut parent.meta, now);
-            node.meta.change_time = now;
+            Self::touch_dir(&mut parent.inode.write().meta, now);
+            node.inode.write().meta.change_time = now;
         }
-        node.meta.name = to_name.clone();
+        node.name = to_name.clone();
         let dest = Self::find_mut(&mut root, &to.parent())?;
         if let Some(now) = now {
-            Self::touch_dir(&mut dest.meta, now);
+            Self::touch_dir(&mut dest.inode.write().meta, now);
         }
         dest.children.insert(key(to_name), node);
+        Ok(())
+    }
+
+    fn link_inner(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace: bool,
+        now: u64,
+    ) -> Result<(), FsError> {
+        if !self.writable {
+            return Err(FsError::ReadOnly);
+        }
+        if self.split(from).1.is_some() || self.split(to).1.is_some() {
+            return Err(FsError::AccessDenied);
+        }
+        let Some((name, _)) = to.components().split_last() else {
+            return Err(FsError::AlreadyExists);
+        };
+        let mut root = self.root.write();
+        let inode = {
+            let node = Self::find(&root, from)?;
+            if node.is_directory() {
+                return Err(FsError::IsADirectory);
+            }
+            node.inode.clone()
+        };
+        let parent = Self::find_mut(&mut root, &to.parent()).map_err(|e| match e {
+            FsError::NotFound => FsError::PathNotFound,
+            e => e,
+        })?;
+        if !parent.is_directory() {
+            return Err(FsError::PathNotFound);
+        }
+        if let Some(there) = parent.children.get(&key(name)) {
+            if !replace {
+                return Err(FsError::AlreadyExists);
+            }
+            if there.is_directory() {
+                return Err(FsError::IsADirectory);
+            }
+        }
+        Self::touch_dir(&mut parent.inode.write().meta, now);
+        inode.write().meta.change_time = now;
+        let seq = self.seq();
+        parent.children.insert(
+            key(name),
+            MemNode {
+                name: name.clone(),
+                inode,
+                children: BTreeMap::new(),
+                seq,
+            },
+        );
         Ok(())
     }
 }
@@ -946,10 +1045,17 @@ impl SmbFilesystem for MemFs {
     fn stat<'a>(&'a self, path: &'a SmbPath) -> BoxFuture<'a, Result<FileMeta, FsError>> {
         let (file, stream) = self.split(path);
         let r = Self::find(&self.root.read(), &file).and_then(|n| match &stream {
-            None => Ok(n.meta.clone()),
+            None => Ok(n.meta()),
             Some(s) => {
-                let (_, content) = n.streams.get(&key(s)).ok_or(FsError::NotFound)?;
-                Ok(self.stream_meta(n, content.len() as u64))
+                let size = n
+                    .inode
+                    .read()
+                    .streams
+                    .get(&key(s))
+                    .ok_or(FsError::NotFound)?
+                    .1
+                    .len();
+                Ok(self.stream_meta(&n.meta(), size as u64))
             }
         });
         Box::pin(async move { r })
@@ -961,16 +1067,12 @@ impl SmbFilesystem for MemFs {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<FileMeta>, FsError>> {
         let r = Self::find(&self.root.read(), path).and_then(|n| {
-            if n.meta.is_directory && self.split(path).1.is_none() {
+            if n.is_directory() && self.split(path).1.is_none() {
                 let mut nodes: Vec<&MemNode> = n.children.values().collect();
                 if self.insertion_order {
                     nodes.sort_by_key(|c| c.seq);
                 }
-                Ok(nodes
-                    .into_iter()
-                    .take(limit)
-                    .map(|c| c.meta.clone())
-                    .collect())
+                Ok(nodes.into_iter().take(limit).map(MemNode::meta).collect())
             } else {
                 Err(FsError::NotADirectory)
             }
@@ -986,10 +1088,11 @@ impl SmbFilesystem for MemFs {
     ) -> BoxFuture<'a, Result<Bytes, FsError>> {
         let (file, stream) = self.split(path);
         let r = Self::find(&self.root.read(), &file).and_then(|n| {
+            let inode = n.inode.read();
             let content = match &stream {
-                Some(s) => &n.streams.get(&key(s)).ok_or(FsError::NotFound)?.1,
-                None if n.meta.is_directory => return Err(FsError::IsADirectory),
-                None => &n.content,
+                Some(s) => &inode.streams.get(&key(s)).ok_or(FsError::NotFound)?.1,
+                None if inode.meta.is_directory => return Err(FsError::IsADirectory),
+                None => &inode.content,
             };
             let start = usize::try_from(offset).unwrap_or(usize::MAX);
             let Some(tail) = content.get(start..) else {
@@ -1083,7 +1186,9 @@ impl SmbFilesystem for MemFs {
 
     fn streams<'a>(&'a self, path: &'a SmbPath) -> BoxFuture<'a, Result<Vec<StreamInfo>, FsError>> {
         let r = Self::find(&self.root.read(), path).map(|n| {
-            n.streams
+            n.inode
+                .read()
+                .streams
                 .values()
                 .map(|(name, content)| StreamInfo {
                     name: name.clone(),
@@ -1092,6 +1197,28 @@ impl SmbFilesystem for MemFs {
                 })
                 .collect()
         });
+        Box::pin(async move { r })
+    }
+
+    fn has_hard_links(&self) -> bool {
+        true
+    }
+
+    fn hard_link<'a>(
+        &'a self,
+        from: &'a SmbPath,
+        to: &'a SmbPath,
+        replace: bool,
+        now: u64,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        let r = self.link_inner(from, to, replace, now);
+        Box::pin(async move { r })
+    }
+
+    fn link_count<'a>(&'a self, path: &'a SmbPath) -> BoxFuture<'a, Result<u32, FsError>> {
+        let (file, _) = self.split(path);
+        let r = Self::find(&self.root.read(), &file)
+            .map(|n| u32::try_from(Arc::strong_count(&n.inode)).unwrap_or(u32::MAX));
         Box::pin(async move { r })
     }
 
@@ -1140,7 +1267,7 @@ impl SmbFilesystem for MemFs {
             let (file, _) = self.split(path);
             let mut root = self.root.write();
             let node = Self::find_mut(&mut root, &file)?;
-            let m = &mut node.meta;
+            let m = &mut node.inode.write().meta;
             if let Some(t) = info.creation_time {
                 m.creation_time = t;
             }

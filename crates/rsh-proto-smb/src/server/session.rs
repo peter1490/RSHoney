@@ -475,6 +475,7 @@ impl Conn {
                         domain: None,
                     },
                     signing_key: None,
+                    zero_key: false,
                     app_key: None,
                     cipher: None,
                     encrypt_data: false,
@@ -535,6 +536,8 @@ impl Conn {
         };
         let step = exchange.step(&ss.token);
         let mechanism = session.mechanism;
+        let raw_ntlm = ss.token.starts_with(b"NTLMSSP\0");
+        let anonymous_key = anonymous_session_key(&ss.token);
         match step {
             TokenStep::Continue(token) => {
                 let mut r = Reply::with_status(
@@ -583,6 +586,8 @@ impl Conn {
                         &neg,
                         ss.security_mode,
                         mechanism,
+                        raw_ntlm,
+                        anonymous_key,
                         output,
                         credential,
                         decision,
@@ -605,6 +610,8 @@ impl Conn {
         neg: &Negotiated,
         client_security_mode: u8,
         mechanism: &'static str,
+        raw_ntlm: bool,
+        anonymous_key: [u8; 16],
         output: Option<Vec<u8>>,
         credential: CapturedCredential,
         decision: AuthDecision,
@@ -655,7 +662,22 @@ impl Conn {
                 if let Some(s) = self.sessions.get_mut(&sid) {
                     // A session keeps the keys of its first authentication (MS-SMB2 3.3.5.5.3).
                     if !s.valid {
-                        s.signing_key = None;
+                        s.zero_key = p.session.unauthenticated_zero_key;
+                        s.signing_key = s.zero_key.then(|| {
+                            // A guest's key is unknown to the server; an anonymous client's is
+                            // the one it chose in its AUTHENTICATE.
+                            let session_key = if kind == SessionKind::Anonymous {
+                                anonymous_key
+                            } else {
+                                [0; 16]
+                            };
+                            crypto::derive_signing_key(
+                                neg.dialect,
+                                &session_key,
+                                Some(&s.preauth),
+                                neg.signing_algo,
+                            )
+                        });
                         s.app_key = None;
                         s.signing_required = false;
                         s.cipher = None;
@@ -671,7 +693,13 @@ impl Conn {
                         domain: credential.domain.clone(),
                     };
                 }
-                let mut r = Reply::ok(msg::session_setup_response(flag, &p.session.accept_token.0));
+                // A client that spoke raw NTLMSSP is never handed a SPNEGO token.
+                let token: &[u8] = if raw_ntlm {
+                    &[]
+                } else {
+                    &p.session.accept_token.0
+                };
+                let mut r = Reply::ok(msg::session_setup_response(flag, token));
                 r.no_sign = true;
                 r
             }
@@ -682,7 +710,7 @@ impl Conn {
                 let previous = self
                     .sessions
                     .get(&sid)
-                    .filter(|s| s.valid)
+                    .filter(|s| s.valid && !s.zero_key)
                     .and_then(|s| s.signing_key.clone().map(|k| (k, s.cipher.clone())));
                 let app_key = match previous {
                     Some(_) => self.sessions.get(&sid).and_then(|s| s.app_key),
@@ -723,6 +751,7 @@ impl Conn {
                     s.kind = SessionKind::Authenticated;
                     s.exchange = None;
                     s.signing_key = key.clone();
+                    s.zero_key = false;
                     s.app_key = app_key;
                     s.cipher = cipher;
                     s.encrypt_data = encrypt;
@@ -924,7 +953,7 @@ impl Conn {
             Some((i, sp)) => (i, std::borrow::Cow::Borrowed(sp)),
             None => match home.filter(|h| h.name.eq_ignore_ascii_case(share)) {
                 Some(h) => (p.shares.len(), std::borrow::Cow::Owned(h)),
-                None => return Err(st.bad_network_name),
+                None => return Err(self.no_share_status(share)),
             },
         };
         let access = match session.kind {
@@ -988,6 +1017,24 @@ impl Conn {
         ));
         r.tree_id = Some(tree_id);
         Ok(r)
+    }
+
+    /// The status of a tree connect to `name`, which is no share of this session.
+    pub(crate) fn no_share_status(&self, name: &str) -> u32 {
+        let others = self
+            .persona
+            .homes
+            .as_ref()
+            .and_then(|h| h.other_accounts.as_ref());
+        match others {
+            Some(o)
+                if o.names.iter().any(|n| n.eq_ignore_ascii_case(name))
+                    || self.handler.account_exists(name, None) == Some(true) =>
+            {
+                o.status
+            }
+            _ => self.persona.status.bad_network_name,
+        }
     }
 
     /// The home share of `principal` (Samba `[homes]`): named after the user, or after the guest
@@ -1083,6 +1130,39 @@ impl Conn {
         });
         Reply::ok(smb2::empty4_body())
     }
+}
+
+/// The session key an anonymous NTLM logon leaves the session with (MS-NLMP 3.2.5.1.2): the
+/// `KeyExchangeKey` is all zero, so it is the `EncryptedRandomSessionKey` of the AUTHENTICATE
+/// in `token` decrypted with zeros when key exchange was negotiated, and zero otherwise.
+fn anonymous_session_key(token: &[u8]) -> [u8; 16] {
+    const KEY_EXCHANGE: u32 = 0x4000_0000;
+    let zero = [0; 16];
+    let Some(message) = token
+        .windows(12)
+        .position(|w| w == b"NTLMSSP\0\x03\0\0\0")
+        .and_then(|at| token.get(at..))
+    else {
+        return zero;
+    };
+    let le32 = |at: usize| {
+        message
+            .get(at..at + 4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+    };
+    // `EncryptedRandomSessionKeyFields` at 52, `NegotiateFlags` at 60.
+    let (Some(flags), Some(lengths), Some(offset)) = (le32(60), le32(52), le32(56)) else {
+        return zero;
+    };
+    if flags & KEY_EXCHANGE == 0 || lengths & 0xFFFF != 16 {
+        return zero;
+    }
+    let sealed: Option<[u8; 16]> = usize::try_from(offset)
+        .ok()
+        .and_then(|o| message.get(o..o.checked_add(16)?))
+        .and_then(|b| b.try_into().ok());
+    sealed.map_or(zero, |s| crypto::rc4(&zero, s))
 }
 
 /// Whether a captured credential is an anonymous (null) logon.

@@ -1,0 +1,96 @@
+# Overlay on `persona.yaml`, merged key by key, for the reference started with
+# `server min protocol = NT1` (stock configuration refuses SMB1, which `persona.yaml` alone
+# does). Values from behaviour/smb1.json (PROVENANCE.md, "SMB1 session").
+
+rpc:
+  # The body of the bind_nak that answers a second bind on a bound pipe.
+  rebind_nak: "0000010500000000"
+
+smb1:
+  fallback:
+    action: legacy
+    dialect: "NT LM 0.12"
+    flags: 0x88
+    flags2: 0xC803
+    # SMB1 names another operating system than srvsvc and SMB2 do.
+    native_os: Windows 6.1
+    # The NEGOTIATE response alone does not claim signing.
+    negotiate_flags2: 0xC801
+    # QUERY_INFORMATION is answered with SMB_FLAGS2_IS_LONG_NAME too.
+    command_flags2: { 8: 0x0040 }
+    # A SESSION_SETUP_ANDX that is not the extended-security one (WordCount 0).
+    bad_session_setup_status: 0xC000000D
+    security_mode: 0x03
+    max_mpx_count: 50
+    max_number_vcs: 1
+    max_buffer_size: 16644
+    max_raw_size: 65536
+    # smbd sends a number that differs on every connection; the replay masks it.
+    session_key: 0x13
+    capabilities: 0x8080F3FD
+    server_time_zone: 0
+    # A random UID per session.
+    uid: 0
+    uid_random_mask: 0xFFFF
+    guest_action: 1
+    # ERRSRV/ERRunknownsmb (the DOS form), what an unknown command got.
+    unsupported_status: 0x00160002
+    echo_max_count: 100
+    andx_chains: true
+    tree:
+      tid: { start: 0, step: 0, random_mask: 0xFFFF }
+      optional_support: 0x0001
+      extended_response: true
+      disk_service: "A:"
+      ipc_service: "IPC"
+      print_service: "LPT1:"
+      native_file_system: NTFS
+      align_native_file_system: true
+      bad_uid_status: 0x005B0002
+      bad_tid_status: 0x00050002
+      # File commands on a tree that is not connected.
+      bad_tid_file_status: 0xC00000C9
+      wrong_service_status: 0xC00000CB
+      ipc_maximal_access: 0x000001FF
+      disk_guest_access: 0
+    # OPEN_ANDX is served by smbd, not by this engine: the DOS code it gave the probe's
+    # request (ERRDOS/ERRbadaccess).
+    command_statuses:
+      - { command: 0x2D, status: 0x000C0001 }
+      # PROCESS_EXIT succeeds.
+      - { command: 0x11, status: 0 }
+    files:
+      fid: { start: 0, step: 0, random_mask: 0xFFFF }
+      sid: { start: 0, step: 0, random_mask: 0xFFFF }
+      bad_fid_status: 0xC0000008
+      invalid_level_status: 0xC0000148
+      unsupported_transaction_status: 0xC0000002
+      pipe_resource_type: 2
+      pipe_status: 0x05FF
+      max_search_entries: 512
+      max_searches: 32
+      find_entry_alignment: 4
+      id_find_levels: true
+      dos_find_levels: true
+      find_pad_last: true
+      find_last_name_is_entry: true
+      find_late_end: true
+      find_next_unknown_status: 0x80000006
+      find_close_unknown_succeeds: true
+      basic_info_bytes: 36
+      standard_info_bytes: 24
+      passthrough_all_as_cifs: true
+      trim_empty_trans_data: true
+      file_write_available: 0
+      check_directory_file_status: 0xC0000103
+      lock_andx_offset_zero: true
+      pipe_query_status: 0xC0000148
+      fs_overflow_status: 0x80000005
+      volume_label_level: true
+      # SMB_QUERY_CIFS_UNIX_INFO: version 1.0, capabilities 0x17B.
+      unix_info: "010000007b01000000000000"
+      read_data_alignment: 4
+      transaction_alignment: 4
+      max_transaction_bytes: 65536
+      nt_transact: true
+      locking: true

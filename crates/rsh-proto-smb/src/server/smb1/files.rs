@@ -49,6 +49,8 @@ const TRANS2_SET_FILE_INFORMATION: u16 = 0x0008;
 /// `TRANS2_FIND_FIRST2` / `FIND_NEXT2` flags.
 const FIND_CLOSE_AFTER_REQUEST: u16 = 0x0001;
 const FIND_CLOSE_AT_EOS: u16 = 0x0002;
+/// `SMB_FIND_RETURN_RESUME_KEYS`.
+const FIND_RETURN_RESUME_KEYS: u16 = 0x0004;
 const FIND_CONTINUE_FROM_LAST: u16 = 0x0008;
 
 /// `SMB_INFO_PASSTHROUGH` (MS-SMB 2.2.2.3.5): added to a native information class.
@@ -93,6 +95,8 @@ struct T2<'a> {
     budget: usize,
     unicode: bool,
     passthru: bool,
+    /// Minutes local time is behind UTC.
+    tz: i16,
 }
 
 /// How a query level is encoded.
@@ -108,6 +112,8 @@ enum QueryLevel {
     Name,
     /// `SMB_QUERY_FILE_ALL_INFO` (MS-CIFS 2.2.8.3.10, not the FSCC layout).
     All,
+    /// `SMB_QUERY_FILE_BASIC_INFO`, whose length the persona may cut.
+    CifsBasic,
 }
 
 impl QueryLevel {
@@ -118,6 +124,7 @@ impl QueryLevel {
             QueryLevel::Standard => file_class::STANDARD,
             QueryLevel::Name => FILE_NAME_INFORMATION,
             QueryLevel::All => file_class::ALL,
+            QueryLevel::CifsBasic => file_class::BASIC,
         }
     }
 }
@@ -131,11 +138,15 @@ enum FsLevel {
     Fscc(u8),
     /// `SMB_INFO_ALLOCATION` (MS-CIFS 2.2.8.2.1), derived from `FileFsSizeInformation`.
     Allocation,
+    /// `SMB_INFO_VOLUME` (MS-CIFS 2.2.8.2.2), derived from `FileFsVolumeInformation`.
+    VolumeLabel,
+    /// `SMB_QUERY_CIFS_UNIX_INFO`: the persona's bytes.
+    UnixInfo,
 }
 
-fn query_level(level: u16, passthru: bool) -> Option<QueryLevel> {
+fn query_level(level: u16, passthru: bool, f: &Smb1FilesPersona) -> Option<QueryLevel> {
     match level {
-        0x0101 => Some(QueryLevel::Fscc(file_class::BASIC)),
+        0x0101 => Some(QueryLevel::CifsBasic),
         0x0102 => Some(QueryLevel::Standard),
         0x0103 => Some(QueryLevel::Fscc(file_class::EA)),
         0x0104 => Some(QueryLevel::Name),
@@ -147,6 +158,8 @@ fn query_level(level: u16, passthru: bool) -> Option<QueryLevel> {
             let class = u8::try_from(l - SMB_INFO_PASSTHROUGH).ok()?;
             if class == FILE_NAME_INFORMATION {
                 Some(QueryLevel::Name)
+            } else if class == file_class::ALL && f.passthrough_all_as_cifs {
+                Some(QueryLevel::All)
             } else {
                 Some(QueryLevel::Fscc(class))
             }
@@ -155,9 +168,11 @@ fn query_level(level: u16, passthru: bool) -> Option<QueryLevel> {
     }
 }
 
-fn fs_level(level: u16, passthru: bool) -> Option<FsLevel> {
+fn fs_level(level: u16, passthru: bool, f: &Smb1FilesPersona) -> Option<FsLevel> {
     match level {
         0x0001 => Some(FsLevel::Allocation),
+        0x0002 if f.volume_label_level => Some(FsLevel::VolumeLabel),
+        0x0200 if f.unix_info.is_some() => Some(FsLevel::UnixInfo),
         0x0102 => Some(FsLevel::Fscc(fs_class::VOLUME)),
         0x0103 => Some(FsLevel::Fscc(fs_class::SIZE)),
         0x0104 => Some(FsLevel::Fscc(fs_class::DEVICE)),
@@ -169,17 +184,131 @@ fn fs_level(level: u16, passthru: bool) -> Option<FsLevel> {
     }
 }
 
-/// The FSCC directory class of a find level (the four NT levels share the FSCC layouts).
-fn find_class(level: u16, passthru: bool) -> Option<u8> {
+/// How the entries of a find response are laid out.
+#[derive(Clone, Copy)]
+enum FindFormat {
+    /// An FSCC directory class (the NT levels share the FSCC layouts).
+    Fscc(u8),
+    /// `SMB_INFO_STANDARD` and `SMB_INFO_QUERY_EA_SIZE` (MS-CIFS 2.2.8.1.1 and 2.2.8.1.2),
+    /// with local times `tz` minutes behind UTC.
+    Dos {
+        ea_size: bool,
+        resume_key: bool,
+        tz: i16,
+    },
+}
+
+impl FindFormat {
+    /// The FSCC class reported in events.
+    fn class(self) -> u8 {
+        match self {
+            FindFormat::Fscc(c) => c,
+            FindFormat::Dos { ea_size: false, .. } => file_class::DIRECTORY,
+            FindFormat::Dos { .. } => file_class::FULL_DIRECTORY,
+        }
+    }
+}
+
+/// The layout of a find level.
+fn find_format(
+    level: u16,
+    flags: u16,
+    passthru: bool,
+    tz: i16,
+    f: &Smb1FilesPersona,
+) -> Option<FindFormat> {
     let class = match level {
+        0x0001 | 0x0002 if f.dos_find_levels => {
+            return Some(FindFormat::Dos {
+                ea_size: level == 0x0002,
+                resume_key: flags & FIND_RETURN_RESUME_KEYS != 0,
+                tz,
+            });
+        }
         0x0101 => file_class::DIRECTORY,
         0x0102 => file_class::FULL_DIRECTORY,
         0x0103 => file_class::NAMES,
         0x0104 => file_class::BOTH_DIRECTORY,
+        0x0105 if f.id_find_levels => file_class::ID_FULL_DIRECTORY,
+        0x0106 if f.id_find_levels => file_class::ID_BOTH_DIRECTORY,
         l if passthru && l > SMB_INFO_PASSTHROUGH => u8::try_from(l - SMB_INFO_PASSTHROUGH).ok()?,
         _ => return None,
     };
-    info::dir_entry_fixed_len(class).map(|_| class)
+    info::dir_entry_fixed_len(class).map(|_| FindFormat::Fscc(class))
+}
+
+/// A FILETIME as an SMB1 date and time (MS-CIFS 2.2.1.4) in local time `tz` minutes behind
+/// UTC; zeros before 1980.
+fn dos_date_time(filetime: u64, tz: i16) -> (u16, u16) {
+    let unix = i64::try_from(filetime / 10_000_000)
+        .unwrap_or(i64::MAX)
+        .saturating_sub(11_644_473_600)
+        .saturating_sub(i64::from(tz).saturating_mul(60));
+    let days = unix.div_euclid(86_400).clamp(-1_000_000, 10_000_000);
+    let secs = unix.rem_euclid(86_400);
+    // Civil date from days since 1970-01-01 (proleptic Gregorian).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    if !(1980..=2107).contains(&year) {
+        return (0, 0);
+    }
+    let date = ((year - 1980) << 9) | (month << 5) | day;
+    let time = ((secs / 3600) << 11) | (((secs / 60) % 60) << 5) | ((secs % 60) / 2);
+    (
+        u16::try_from(date).unwrap_or(0),
+        u16::try_from(time).unwrap_or(0),
+    )
+}
+
+/// One entry of the DOS-era find levels, to be placed at `at` of the data block.
+fn dos_entry(format: FindFormat, meta: &FileMeta, name: &str, at: usize) -> Vec<u8> {
+    let FindFormat::Dos {
+        ea_size,
+        resume_key,
+        tz,
+    } = format
+    else {
+        return Vec::new();
+    };
+    let name16 = utf16le(name);
+    let mut b = Vec::with_capacity(32 + name16.len());
+    if resume_key {
+        b.put_u32(0);
+    }
+    for t in [
+        meta.creation_time,
+        meta.last_access_time,
+        meta.last_write_time,
+    ] {
+        let (date, time) = dos_date_time(t, tz);
+        b.put_u16(date);
+        b.put_u16(time);
+    }
+    let size = if meta.is_directory { 0 } else { meta.size };
+    b.put_u32(u32::try_from(size).unwrap_or(u32::MAX));
+    b.put_u32(u32::try_from(meta.allocation_size).unwrap_or(u32::MAX));
+    b.put_u16((meta.attributes & 0xFFFF) as u16);
+    if ea_size {
+        b.put_u32(meta.ea_size);
+    }
+    b.put_u8(u8::try_from(name16.len()).unwrap_or(u8::MAX));
+    if !ea_size && at.saturating_add(b.len()) % 2 != 0 {
+        b.put_u8(0);
+    }
+    b.put_slice(&name16);
+    if ea_size {
+        b.put_u8(0);
+    } else {
+        b.put_u16(0);
+    }
+    b
 }
 
 /// A null-terminated `SMB_STRING` (UTF-16LE when `unicode`), at most [`MAX_NAME_UNITS`].
@@ -211,15 +340,14 @@ fn relative(name: &str) -> &str {
 /// Packs directory entries from `start`: the data block, the entries packed and the offset of
 /// the last entry's file name (`LastNameOffset`).
 fn pack_entries(
-    class: u8,
+    format: FindFormat,
     entries: &[(String, FileMeta)],
     start: usize,
     max_entries: usize,
     budget: usize,
-    align: usize,
+    f: &Smb1FilesPersona,
 ) -> (Vec<u8>, usize, usize) {
-    let fixed = info::dir_entry_fixed_len(class).unwrap_or(0);
-    let align = align.max(1);
+    let align = usize::from(f.find_entry_alignment.max(1));
     let mut buf: Vec<u8> = Vec::new();
     let mut last: Option<usize> = None;
     let mut n = 0usize;
@@ -227,6 +355,20 @@ fn pack_entries(
         if n >= max_entries {
             break;
         }
+        let class = match format {
+            FindFormat::Fscc(class) => class,
+            FindFormat::Dos { .. } => {
+                // No alignment and no link to the next entry.
+                let entry = dos_entry(format, m, name, buf.len());
+                if buf.len().saturating_add(entry.len()) > budget {
+                    break;
+                }
+                last = Some(buf.len());
+                buf.extend_from_slice(&entry);
+                n += 1;
+                continue;
+            }
+        };
         let entry = info::dir_entry(class, m, name, 0);
         let pos = buf.len().div_ceil(align).saturating_mul(align);
         if pos.saturating_add(entry.len()) > budget {
@@ -241,6 +383,22 @@ fn pack_entries(
         buf.extend_from_slice(&entry);
         n += 1;
     }
+    let fixed = match format {
+        FindFormat::Fscc(class) => info::dir_entry_fixed_len(class).unwrap_or(0),
+        FindFormat::Dos { .. } => 0,
+    };
+    if f.find_pad_last
+        && matches!(format, FindFormat::Fscc(_))
+        && let Some(ls) = last
+    {
+        let end = buf.len().div_ceil(align).saturating_mul(align);
+        if end <= budget {
+            buf.resize(end, 0);
+            let rel = u32::try_from(end.saturating_sub(ls)).unwrap_or(0);
+            crate::wire::patch(&mut buf, ls, &rel.to_le_bytes());
+        }
+    }
+    let fixed = if f.find_last_name_is_entry { 0 } else { fixed };
     (buf, n, last.map_or(0, |ls| ls.saturating_add(fixed)))
 }
 
@@ -288,8 +446,12 @@ fn trans_response(
     m.pad_to(align);
     let po = u16::try_from(m.len()).unwrap_or(0);
     m.put_slice(params);
-    m.pad_to(align);
-    let dof = u16::try_from(m.len()).unwrap_or(0);
+    let dof = if data.is_empty() && f.trim_empty_trans_data {
+        0
+    } else {
+        m.pad_to(align);
+        u16::try_from(m.len()).unwrap_or(0)
+    };
     m.put_slice(data);
     crate::wire::patch(&mut m, po_pos, &po.to_le_bytes());
     crate::wire::patch(&mut m, do_pos, &dof.to_le_bytes());
@@ -384,6 +546,7 @@ impl Conn {
                 kind: principal.kind,
                 principal: principal.clone(),
                 signing_key: None,
+                zero_key: false,
                 app_key,
                 signing_required: false,
                 cipher: None,
@@ -443,7 +606,7 @@ impl Conn {
                 maximal: x.maximal,
                 fs: x.fs.clone(),
             })
-            .ok_or(tp.bad_tid_status)
+            .ok_or(tp.bad_tid_file_status.unwrap_or(tp.bad_tid_status))
     }
 
     /// The open a `FID` names on tree `tid` for session `uid`.
@@ -929,7 +1092,7 @@ impl Conn {
                 }
                 self.summary.bytes_written =
                     self.summary.bytes_written.saturating_add(u64::from(length));
-                0xFFFF
+                f.file_write_available.unwrap_or(0xFFFF)
             }
         };
         let mut m = smb1_header(p, SMB1_WRITE_ANDX, 0, l.flags, l.flags2, t.uid);
@@ -992,7 +1155,7 @@ impl Conn {
             s.searches.retain(|x| !(x.sid == sid && x.tid == t.tid));
             s.searches.len() != before
         });
-        let status = if removed {
+        let status = if removed || f.find_close_unknown_succeeds {
             nt::SUCCESS
         } else {
             f.bad_fid_status
@@ -1030,6 +1193,7 @@ impl Conn {
                 .min(tr.max_data),
             unicode: le_u16(p, 10).unwrap_or(0) & FLAGS2_UNICODE != 0,
             passthru: l.capabilities & CAP_INFOLEVEL_PASSTHRU != 0,
+            tz: l.server_time_zone,
         };
         let out = match sub {
             TRANS2_FIND_FIRST2 => self.t2_find_first(&c).await,
@@ -1079,7 +1243,9 @@ impl Conn {
             );
             return Err(st.invalid_parameter);
         };
-        let class = find_class(level, c.passthru).ok_or(c.f.invalid_level_status)?;
+        let format =
+            find_format(level, flags, c.passthru, c.tz, c.f).ok_or(c.f.invalid_level_status)?;
+        let class = format.class();
         // Entry names are UTF-16 in every level served.
         if !c.unicode {
             return Err(c.f.invalid_level_status);
@@ -1142,15 +1308,8 @@ impl Conn {
         let wanted = Pattern::new(&pattern);
         entries.retain(|(n, _)| wanted.matches(n));
         let max_entries = usize::from(count.min(c.f.max_search_entries));
-        let (data, n, last_name) = pack_entries(
-            class,
-            &entries,
-            0,
-            max_entries,
-            c.budget,
-            usize::from(c.f.find_entry_alignment),
-        );
-        let end = n >= entries.len();
+        let (data, n, last_name) = pack_entries(format, &entries, 0, max_entries, c.budget, c.f);
+        let end = n >= entries.len() && (!c.f.find_late_end || n < max_entries);
         let status = if entries.is_empty() {
             st.no_such_file
         } else if n == 0 {
@@ -1216,19 +1375,22 @@ impl Conn {
             );
             return Err(st.invalid_parameter);
         };
-        let class = find_class(level, c.passthru).ok_or(c.f.invalid_level_status)?;
+        let format =
+            find_format(level, flags, c.passthru, c.tz, c.f).ok_or(c.f.invalid_level_status)?;
+        let class = format.class();
         if !c.unicode {
             return Err(c.f.invalid_level_status);
         }
         let tid = c.t.tid;
+        let unknown = c.f.find_next_unknown_status.unwrap_or(c.f.bad_fid_status);
         let Some(s) = self.smb1_legacy.as_mut() else {
-            return Err(c.f.bad_fid_status);
+            return Err(unknown);
         };
         let Some(i) = s.searches.iter().position(|x| x.sid == sid && x.tid == tid) else {
-            return Err(c.f.bad_fid_status);
+            return Err(unknown);
         };
         let Some(search) = s.searches.get_mut(i) else {
-            return Err(c.f.bad_fid_status);
+            return Err(unknown);
         };
         if flags & FIND_CONTINUE_FROM_LAST == 0
             && !name.is_empty()
@@ -1241,19 +1403,19 @@ impl Conn {
         }
         let max_entries = usize::from(count.min(c.f.max_search_entries));
         let (data, n, last_name) = pack_entries(
-            class,
+            format,
             &search.entries,
             search.cursor,
             max_entries,
             c.budget,
-            usize::from(c.f.find_entry_alignment),
+            c.f,
         );
         let remaining = search.entries.len().saturating_sub(search.cursor);
         search.cursor = search.cursor.saturating_add(n);
-        let end = search.cursor >= search.entries.len();
-        let status = if remaining == 0 {
+        let end = search.cursor >= search.entries.len() && (!c.f.find_late_end || n < max_entries);
+        let status = if remaining == 0 && !c.f.find_late_end {
             st.no_more_files
-        } else if n == 0 {
+        } else if n == 0 && remaining > 0 {
             st.info_length_mismatch
         } else {
             nt::SUCCESS
@@ -1297,13 +1459,27 @@ impl Conn {
             );
             return Err(st.invalid_parameter);
         };
-        let level = fs_level(level, c.passthru).ok_or(c.f.invalid_level_status)?;
+        let level = fs_level(level, c.passthru, c.f).ok_or(c.f.invalid_level_status)?;
         let vol = self
             .share_at(c.t.share_index)
             .and_then(|s| s.volume.clone())
             .ok_or(st.invalid_device_request)?;
         let (class, encoded) = match level {
             FsLevel::Fscc(class) => (class, info::fs_info(class, &vol, &c.t.share)),
+            FsLevel::UnixInfo => (0, c.f.unix_info.as_ref().map(|h| (h.0.clone(), h.0.len()))),
+            FsLevel::VolumeLabel => (
+                fs_class::VOLUME,
+                info::fs_info(fs_class::VOLUME, &vol, &c.t.share).map(|(v, _)| {
+                    let label = v.get(18..).unwrap_or_default();
+                    let mut b = Vec::with_capacity(7 + label.len());
+                    b.put_u32(le_u32(&v, 8).unwrap_or(0));
+                    b.put_u8(u8::try_from(label.len().saturating_add(2)).unwrap_or(u8::MAX));
+                    b.put_slice(label);
+                    b.put_u16(0);
+                    let len = b.len();
+                    (b, len)
+                }),
+            ),
             FsLevel::Allocation => (
                 fs_class::SIZE,
                 info::fs_info(fs_class::SIZE, &vol, &c.t.share).map(|(s, _)| {
@@ -1321,7 +1497,13 @@ impl Conn {
         };
         let result = encoded
             .ok_or(c.f.invalid_level_status)
-            .and_then(|e| fit(e, c.budget, st.info_length_mismatch));
+            .and_then(|(mut b, min)| match c.f.fs_overflow_status {
+                Some(status) if b.len() > c.budget => {
+                    b.truncate(c.budget);
+                    Ok((status, b))
+                }
+                _ => fit((b, min), c.budget, st.info_length_mismatch),
+            });
         self.emit(SmbEvent::QueryInfo {
             session_id: u64::from(c.t.uid),
             share: c.t.share.clone(),
@@ -1356,6 +1538,7 @@ impl Conn {
             stream_name: &p.files.default_stream_name,
             streams,
             delete_pending: false,
+            links: 1,
             alternate_name: p.files.alternate_name.as_ref(),
             is_root: path.is_root(),
         };
@@ -1377,9 +1560,23 @@ impl Conn {
             QueryLevel::Fscc(class) => info::file_info(class, &ctx),
             QueryLevel::Name => Some(name_info()),
             QueryLevel::Standard => {
+                let length = usize::from(c.f.standard_info_bytes.unwrap_or(22));
                 info::file_info(file_class::STANDARD, &ctx).map(|(mut b, _)| {
                     b.truncate(22);
-                    (b, 22)
+                    b.resize(length, 0);
+                    (b, length)
+                })
+            }
+            QueryLevel::CifsBasic => {
+                info::file_info(file_class::BASIC, &ctx).map(|(mut b, fixed)| {
+                    match c.f.basic_info_bytes {
+                        Some(length) => {
+                            b.truncate(usize::from(length));
+                            let len = b.len();
+                            (b, len)
+                        }
+                        None => (b, fixed),
+                    }
                 })
             }
             QueryLevel::All => {
@@ -1426,7 +1623,7 @@ impl Conn {
             );
             return Err(st.invalid_parameter);
         };
-        let level = query_level(level, c.passthru).ok_or(c.f.invalid_level_status)?;
+        let level = query_level(level, c.passthru, c.f).ok_or(c.f.invalid_level_status)?;
         let fs = c.t.fs.clone().ok_or(st.invalid_device_request)?;
         if c.t.maximal & access::FILE_READ_ATTRIBUTES == 0 {
             return Err(st.access_denied);
@@ -1467,7 +1664,7 @@ impl Conn {
             );
             return Err(st.invalid_parameter);
         };
-        let level = query_level(level, c.passthru).ok_or(c.f.invalid_level_status)?;
+        let level = query_level(level, c.passthru, c.f).ok_or(c.f.invalid_level_status)?;
         let v = self.legacy_fid(fid, c.t).ok_or(c.f.bad_fid_status)?;
         let Some(o) = self.opens.get(&v) else {
             return Err(c.f.bad_fid_status);
@@ -1488,6 +1685,9 @@ impl Conn {
                 (path, fresh)
             }
             Target::Pipe { name, .. } => {
+                if let Some(status) = c.f.pipe_query_status {
+                    return Err(status);
+                }
                 let po = p.files.pipe_open;
                 (
                     SmbPath::parse(name),

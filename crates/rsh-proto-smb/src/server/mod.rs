@@ -4,7 +4,10 @@ mod file;
 mod fsctl;
 mod ioctl;
 mod lock;
+mod meta;
 mod oplock;
+pub(crate) use file::map_generic;
+pub(crate) use oplock::Durable;
 pub(crate) mod path;
 mod session;
 mod smb1;
@@ -46,6 +49,7 @@ pub(crate) mod nt {
     pub(crate) const CANCELLED: u32 = 0xC000_0120;
     pub(crate) const BUFFER_TOO_SMALL: u32 = 0xC000_0023;
     pub(crate) const INVALID_VIEW_SIZE: u32 = 0xC000_001F;
+    pub(crate) const IO_REPARSE_TAG_MISMATCH: u32 = 0xC000_0277;
 }
 
 /// Failure that ends [`serve_connection`] without a summary.
@@ -195,8 +199,10 @@ pub async fn serve_connection(
     // The `CREATE`s that still wait are over; nobody is left to answer.
     c.abandon_creates(|_| true, nt::CANCELLED);
     c.abandon_locks(nt::CANCELLED);
-    // A connection that ends closes its opens: what was to be deleted on close is deleted.
+    // A connection that ends closes its opens: what was to be deleted on close is deleted,
+    // and durable opens are kept for the client to take up again.
     c.close_delete_on_close().await;
+    c.keep_durables();
     if c.persona.transport.drain_before_close && matches!(end, EndReason::ServerClosed { .. }) {
         drain_pending(&mut io).await;
     }
@@ -459,6 +465,8 @@ pub(crate) struct Session {
     pub(crate) kind: SessionKind,
     pub(crate) principal: SessionPrincipal,
     pub(crate) signing_key: Option<SigningKey>,
+    /// `signing_key` comes from the all-zero session key of an anonymous or guest session.
+    pub(crate) zero_key: bool,
     /// The key the RPC services on pipes are given (passwords in `svcctl` calls).
     pub(crate) app_key: Option<[u8; 16]>,
     pub(crate) signing_required: bool,
@@ -542,7 +550,12 @@ pub(crate) struct Open {
     pub(crate) target: Target,
     pub(crate) bytes_read: u64,
     pub(crate) bytes_written: u64,
+    /// Written since the write time was last told to watchers.
+    pub(crate) unreported_write: bool,
     pub(crate) delete_on_close: bool,
+    /// The file was marked for deletion through this open (`FileDispositionInformation`),
+    /// which other opens see at once.
+    pub(crate) disposed: bool,
     /// Oplock level held (0 when none or when the open holds a lease).
     pub(crate) oplock: u8,
     /// Level an oplock break notification asked for, until acknowledged.
@@ -552,6 +565,8 @@ pub(crate) struct Open {
     pub(crate) read_break_due: bool,
     /// Key of the lease this open belongs to.
     pub(crate) lease_key: Option<[u8; 16]>,
+    /// The open was made durable.
+    pub(crate) durable: Option<oplock::DurableInfo>,
 }
 
 impl Open {
@@ -574,6 +589,7 @@ pub(crate) fn file_key(share: &str, path: &SmbPath) -> String {
 }
 
 /// A lease (MS-SMB2 3.3.1.4), shared by the opens that carry its key.
+#[derive(Clone)]
 pub(crate) struct Lease {
     /// [`Open::file_key`] of the file it caches.
     pub(crate) file: String,
@@ -673,6 +689,8 @@ pub(crate) struct Reply {
     pub(crate) tree_id: Option<u32>,
     pub(crate) file_id: Option<FileId>,
     pub(crate) sign: Option<SigningKey>,
+    /// Set the signed flag over these bytes instead of computing a signature.
+    pub(crate) signature: Option<[u8; 16]>,
     /// Do not apply the default response signing.
     pub(crate) no_sign: bool,
     /// Hash this response into the session's pre-authentication hash.
@@ -697,6 +715,13 @@ impl Reply {
         Self::with_status(nt::SUCCESS, body)
     }
 
+    /// Nothing now: the request has been kept and is answered when it has run.
+    pub(crate) fn later() -> Self {
+        let mut r = Self::ok(Vec::new());
+        r.suppress = true;
+        r
+    }
+
     pub(crate) fn with_status(status: u32, body: Vec<u8>) -> Self {
         Self {
             status,
@@ -705,6 +730,7 @@ impl Reply {
             tree_id: None,
             file_id: None,
             sign: None,
+            signature: None,
             no_sign: false,
             preauth_session: None,
             preauth_connection: false,
@@ -750,6 +776,8 @@ pub(crate) struct Conn {
     pub(crate) handler: Arc<dyn SmbHandler>,
     pub(crate) env: Arc<dyn Env>,
     pub(crate) conn: ConnInfo,
+    /// `{pid}` and `{unique}` of this connection's temporary names, drawn when first needed.
+    pub(crate) temporary_ids: Option<(u32, u64)>,
     pub(crate) summary: SmbSummary,
     pub(crate) first_frame: bool,
     /// SMB1 negotiate answered with the 0x02FF upgrade.
@@ -768,11 +796,15 @@ pub(crate) struct Conn {
     /// Place among the connections whose caching conflicts with this one's. Declared before
     /// `waiters`, so that it is left before they are answered.
     pub(crate) scope: Option<Membership>,
+    /// Extended attributes and descriptors clients set, those of the scope when there is one.
+    pub(crate) kept: Arc<crate::kept::KeptFiles>,
     /// Other connections waiting to hear that their conflict is dealt with, each with the
     /// file whose breaks it waits for (`None`: only for the breaks to be written).
     pub(crate) waiters: Vec<(Option<String>, Done)>,
     /// `CREATE`s waiting for a break to be acknowledged.
     pub(crate) parked: Vec<oplock::ParkedCreate>,
+    /// Handles whose write time is told again, with when. At most one per open.
+    pub(crate) write_times: Vec<(u64, Instant)>,
     /// Breaks awaiting an acknowledgement, with when they take effect without it.
     pub(crate) break_deadlines: Vec<(oplock::Broken, Instant)>,
     /// The request being handled may be answered later.
@@ -797,6 +829,9 @@ pub(crate) struct Conn {
     /// Session whose keys encrypt the responses of the frame being handled (the request came
     /// in a transform message). Responses are then not signed.
     pub(crate) encrypt_for: Option<u64>,
+    /// Files marked for deletion that this connection, outside any scope, has to delete when
+    /// their last open closes.
+    pub(crate) orphans: std::collections::HashSet<String>,
     /// Keys of a session logged off by the frame being handled, so that its `LOGOFF` response
     /// can still be encrypted.
     pub(crate) retired_cipher: Option<(u64, SessionCipher)>,
@@ -899,6 +934,7 @@ impl Conn {
         let scope = self.handler.caching_scope(&self.conn)?;
         let locks = scope.locks();
         let changes = scope.changes();
+        self.kept = scope.kept();
         let (membership, rx) = scope.join();
         self.locks = locks.join(Some(membership.wake()), closing_wakes(&self.persona));
         let backlog = self.persona.limits.max_notify_backlog_bytes as usize;
@@ -921,6 +957,7 @@ impl Conn {
             handler,
             env,
             conn,
+            temporary_ids: None,
             summary: SmbSummary::default(),
             first_frame: true,
             smb1_upgraded: false,
@@ -933,9 +970,12 @@ impl Conn {
             watches: Watches::default(),
             changes: Arc::new(ChangeHub::default()).join(None, backlog),
             scope: None,
+            kept: Arc::default(),
             waiters: Vec::new(),
             parked: Vec::new(),
+            orphans: std::collections::HashSet::new(),
             break_deadlines: Vec::new(),
+            write_times: Vec::new(),
             may_wait: false,
             resuming: None,
             scope_dirty: false,
@@ -1162,7 +1202,7 @@ impl Conn {
             return None;
         }
         let s = self.sessions.get(&session_id)?;
-        if !s.valid || s.kind != SessionKind::Authenticated {
+        if !s.valid || (s.kind != SessionKind::Authenticated && !s.zero_key) {
             return None;
         }
         let key = s.signing_key.as_ref()?;
@@ -1626,12 +1666,14 @@ impl Conn {
         let reads = self.pending_reads.iter().map(|r| r.deadline);
         let creates = self.parked.iter().map(|p| p.deadline);
         let breaks = self.break_deadlines.iter().map(|(_, at)| *at);
-        reads.chain(creates).chain(breaks).min()
+        let writes = self.write_times.iter().map(|(_, at)| *at);
+        reads.chain(creates).chain(breaks).chain(writes).min()
     }
 
     /// Completes the pending operations whose time is up.
     pub(crate) fn expire(&mut self, now: Instant) -> FrameOutcome {
         self.expire_breaks(now);
+        self.expire_write_times(now);
         let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_reads)
             .into_iter()
             .partition(|r| r.deadline <= now);
@@ -1693,6 +1735,9 @@ impl Conn {
         if reply.async_id.is_some() {
             f |= flags::ASYNC;
         }
+        if reply.signature.is_some() {
+            f |= flags::SIGNED;
+        }
         let h = Header {
             credit_charge: if reply.interim {
                 0
@@ -1709,7 +1754,7 @@ impl Conn {
             process_id: req.hdr.process_id,
             tree_id: reply.tree_id.unwrap_or(req.tree_id),
             session_id: reply.session_id.unwrap_or(req.session_id),
-            signature: [0; 16],
+            signature: reply.signature.unwrap_or_default(),
         };
         let mut bytes = Vec::with_capacity(HEADER_LEN + reply.body.len());
         h.encode(&mut bytes);
@@ -1769,6 +1814,43 @@ impl Conn {
         Some(frame)
     }
 
+    /// The refusal of a request whose signature is wrong, or missing where the session
+    /// requires one (MS-SMB2 3.3.5.2.4 and 3.3.5.2.7). Encrypted requests carry none.
+    fn signature_refusal(&mut self, req: &Request<'_>) -> Option<Reply> {
+        if self.encrypt_for.is_some() {
+            return None;
+        }
+        let session = self.sessions.get(&req.session_id).filter(|s| s.valid)?;
+        let key = session.signing_key.clone()?;
+        let signing_required = session.signing_required;
+        let command = req.hdr.command;
+        if req.signed() {
+            if crypto::verify(&key, req.msg) {
+                return None;
+            }
+            self.anomaly(
+                AnomalyKind::BadSignature,
+                Some(command),
+                "signature mismatch",
+                req.msg,
+            );
+        } else if signing_required {
+            self.anomaly(
+                AnomalyKind::UnsignedRequest,
+                Some(command),
+                "unsigned request on a signing session",
+                &[],
+            );
+        } else {
+            return None;
+        }
+        let mut r = Reply::err(self.persona.status.access_denied);
+        if self.persona.session.sign_signature_errors {
+            r.sign = self.response_key(req.session_id, true);
+        }
+        Some(r)
+    }
+
     async fn dispatch(&mut self, req: &Request<'_>) -> Reply {
         let command = req.hdr.command;
         if command == cmd::NEGOTIATE {
@@ -1812,6 +1894,11 @@ impl Conn {
                 if req.msg.get(64..66) != Some(&4u16.to_le_bytes()[..]) {
                     return Reply::err(self.persona.status.invalid_parameter);
                 }
+                if self.persona.session.echo_checks_signing
+                    && let Some(refusal) = self.signature_refusal(req)
+                {
+                    return refusal;
+                }
                 let mut r = Reply::ok(smb2::empty4_body());
                 r.sign = self.response_key(req.session_id, req.signed());
                 return r;
@@ -1825,7 +1912,11 @@ impl Conn {
                 format!("unknown session {:#x}", req.session_id),
                 &[],
             );
-            return Reply::err(st.user_session_deleted);
+            let mut r = Reply::err(st.user_session_deleted);
+            if self.persona.session.unknown_session_echoes_signature && req.signed() {
+                r.signature = req.msg.get(48..64).and_then(|s| s.try_into().ok());
+            }
+            return r;
         };
         if !session.valid {
             if command == cmd::LOGOFF
@@ -1855,29 +1946,31 @@ impl Conn {
                 return r;
             }
         }
-        if self.encrypt_for.is_some() {
-            // Encrypted requests carry no signature (MS-SMB2 3.3.5.2.4).
-        } else if let Some(key) = &session.signing_key {
-            if req.signed() {
-                if !crypto::verify(key, req.msg) {
-                    self.anomaly(
-                        AnomalyKind::BadSignature,
-                        Some(command),
-                        "signature mismatch",
-                        req.msg,
-                    );
-                    return Reply::err(st.access_denied);
-                }
-            } else if session.signing_required {
+        if let Some(refusal) = self.signature_refusal(req) {
+            return refusal;
+        }
+        let Some(session) = self.sessions.get(&req.session_id) else {
+            return Reply::err(st.user_session_deleted);
+        };
+        if self.encrypt_for.is_none() && !req.signed() {
+            let sp = &self.persona.session;
+            if command == cmd::TREE_CONNECT
+                && session.kind == SessionKind::Authenticated
+                && session.signing_key.is_some()
+                && sp
+                    .tree_connect_signed_min_dialect
+                    .is_some_and(|min| self.neg.as_ref().is_some_and(|n| n.dialect >= min))
+            {
                 self.anomaly(
                     AnomalyKind::UnsignedRequest,
                     Some(command),
-                    "unsigned request on a signing session",
+                    "unsigned TREE_CONNECT",
                     &[],
                 );
                 return Reply::err(st.access_denied);
             }
-        } else if req.signed()
+        } else if self.encrypt_for.is_none()
+            && session.signing_key.is_none()
             && let Some(status) = self.persona.session.signed_request_without_key_status
         {
             self.anomaly(

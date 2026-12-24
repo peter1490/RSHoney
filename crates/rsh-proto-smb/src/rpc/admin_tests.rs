@@ -97,6 +97,7 @@ fn call(
                 size: 1,
             }],
         }),
+        now: 0,
     };
     let mut pipe = RpcPipe::new(0);
     let mut handles: Vec<[u8; HANDLE_LEN]> = Vec::new();

@@ -16,6 +16,8 @@ const WATCH_TREE: u16 = 0x0001;
 const LIST_DIRECTORY: u32 = 0x0000_0001;
 /// `FILE_ACTION_RENAMED_OLD_NAME`.
 const RENAMED_OLD_NAME: u32 = 4;
+/// `FILE_ACTION_RENAMED_NEW_NAME`.
+const RENAMED_NEW_NAME: u32 = 5;
 
 impl Conn {
     pub(crate) fn change_notify(&mut self, req: &Request<'_>) -> Reply {
@@ -177,18 +179,31 @@ impl Conn {
         renamed: Option<&SmbPath>,
         pick: impl Fn(&NotifyPersona) -> &ChangeReport,
     ) {
+        self.report_as(share, path, renamed.unwrap_or(path), pick, false);
+    }
+
+    /// [`Self::report`] with both names. `temporary`: `path` is the name the object was made
+    /// under, which only watches of the directory that holds it are told of.
+    fn report_as(
+        &mut self,
+        share: &str,
+        path: &SmbPath,
+        renamed: &SmbPath,
+        pick: impl Fn(&NotifyPersona) -> &ChangeReport,
+        temporary: bool,
+    ) {
         let persona = self.persona.clone();
         let Some(report) = persona.files.notify.as_ref().map(&pick) else {
             return;
         };
         // What a stream changes is not captured: nothing is told.
-        if names_stream(path) || path.is_root() {
+        if names_stream(renamed) || renamed.is_root() {
             return;
         }
         let share = share.to_uppercase();
         // One copy of each name for every connection and watch that is told.
         let old: Arc<[String]> = path.components().into();
-        let new: Arc<[String]> = renamed.map_or_else(|| old.clone(), |to| to.components().into());
+        let new: Arc<[String]> = renamed.components().into();
         let steps = report.here.len().max(report.below.len());
         let news: Vec<News> = (0..steps)
             .map(|step| {
@@ -207,11 +222,13 @@ impl Conn {
                 News::Changes(
                     here.chain(below)
                         .map(|(&(action, filter), below)| {
-                            // All but the old name of a rename speak of the new one.
-                            let named = if action == RENAMED_OLD_NAME {
-                                &old
-                            } else {
-                                &new
+                            // All but the old name of a rename speak of the new one. Of a
+                            // temporary name, all but the new name of the rename speak of
+                            // the old one, and a tree above hears of the new one only.
+                            let named = match (temporary, below) {
+                                (false, _) if action == RENAMED_OLD_NAME => &old,
+                                (true, false) if action != RENAMED_NEW_NAME => &old,
+                                _ => &new,
                             };
                             Change {
                                 share: share.clone(),
@@ -226,6 +243,47 @@ impl Conn {
             })
             .collect();
         self.changes.publish(&news);
+    }
+
+    /// The name the directory `name` has while it is made, where the persona gives one.
+    pub(crate) fn temporary_name(&mut self, name: &str) -> Option<String> {
+        let persona = self.persona.clone();
+        let t = persona.files.directory_temporary_name.as_ref()?;
+        let (pid, unique) = *self.temporary_ids.get_or_insert_with(|| {
+            let span = u64::from(t.pid_max.saturating_sub(t.pid_min)) + 1;
+            let [pid, unique] =
+                [(); 2].map(|()| u64::from_le_bytes(rsh_base::random_array::<8>(&*self.env)));
+            let offset = u32::try_from(pid % span).unwrap_or(0);
+            (t.pid_min.saturating_add(offset), unique)
+        });
+        // `{name}` last: a directory's name is never searched for the other placeholders.
+        Some(
+            t.template
+                .replace("{pid}", &pid.to_string())
+                .replace("{unique}", &unique.to_string())
+                .replace("{name}", name),
+        )
+    }
+
+    /// Whether the temporary name of the directory `name` is a name the server can make.
+    pub(crate) fn temporary_name_fits(&mut self, name: &str) -> bool {
+        match (self.temporary_name(name), self.persona.files.path_limits) {
+            (Some(t), Some(l)) => t.len() <= l.max_name_bytes as usize,
+            _ => true,
+        }
+    }
+
+    /// Reports the new directory `path`.
+    pub(crate) fn report_new_directory(&mut self, share: &str, path: &SmbPath) {
+        let temporary = self
+            .temporary_name(path.name())
+            .map(|t| path.parent().join(&t));
+        match temporary {
+            Some(temporary) => {
+                self.report_as(share, &temporary, path, |r| &r.directory_created, true)
+            }
+            None => self.report(share, path, None, |r| &r.directory_created),
+        }
     }
 
     /// Reports the rename of `from` to `to`: within one directory, or out of one into another.

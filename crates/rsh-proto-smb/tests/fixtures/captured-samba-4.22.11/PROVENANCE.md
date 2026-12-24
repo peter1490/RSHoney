@@ -2,8 +2,8 @@
 
 **Values of `persona.yaml` and `ntlm.yaml` without a record below are UNVERIFIED.** The fixtures
 were written as a capture of the reference below without keeping the record. What has one now:
-the values that `behaviour/reference.json`, `reference-responses.json` and `admin/` cover (see
-their sections); the replay tests check the first two against the engine.
+the values that the files in `behaviour/`, `reference-responses.json` and `admin/` cover (see
+their sections); the replay tests check all but `admin/` against the engine byte for byte.
 
 ## The reference
 
@@ -127,3 +127,68 @@ From them: `rpc.services` and `rpc.registry` in `persona.yaml`. Not from them, a
 
 The pipes `svcctl` and `winreg` themselves are declared with the interfaces of MS-SCMR and
 MS-RRP, which the captures bound.
+
+## The second behaviour session (captured 2026-12-24)
+
+Reference: the image of `lab/refs/samba-4.22.11/` started with `lab/up.sh samba-4.22.11`, or the
+same image run with `--domainname northwind-trading.example` as the compose file does. Host:
+Linux x86_64. Clients ran in containers on the reference's network; `rsh-proto-smb-tools:1`
+(`tests/docker/tools/`) holds Python 3 and impacket 0.12.0 from its pinned source archive. Every
+file keeps the requests as sent and the answers' status and bytes. Where `HOST` stands below,
+it is the reference's address.
+
+| file | made with | cases | replayed by |
+|---|---|---|---|
+| `session2.json` | `PROBE_CASES=cases2 python3 probe.py HOST 445 OUT.json [prefixes]` | 91 | `captured_behaviour.rs` |
+| `smb1.json` | `python3 smb1_probe.py HOST 445 OUT.json` (NT1 reference, below) | 11 | `captured_smb1.rs` |
+| `rpc.json` | `python3 rpc_probe.py HOST 445 OUT.json [prefixes]` | 15 | `captured_rpc.rs` |
+| `logon.json` | `python3 rsh-proto-ntlm/.../acceptor_probe.py HOST 445 logon.json` | 21 | `captured_logon.rs` |
+| `signing.json` | `python3 signing_probe.py HOST 445 signing.json` | 55 | `captured_logon.rs` |
+
+`acceptor_probe.py` and its own record are in
+`crates/rsh-proto-ntlm/tests/fixtures/captured-samba-4.22.11/`.
+
+SMB1 is off in the stock configuration. `smb1.json` and `persona-smb1.yaml` come from a scratch
+copy of the reference, the same image started with:
+
+```
+sed -i 's/^\[global\]/[global]\n   server min protocol = NT1/' /etc/samba/smb.conf
+exec /usr/sbin/smbd --foreground --no-process-group --debug-stdout
+```
+
+`persona-smb1.yaml` is an overlay on `persona.yaml` holding only what that change of
+configuration answers differently or adds.
+
+| persona values | file, cases |
+|---|---|
+| `files.oplocks`, `files.leases`, `files.durable`, share modes and pending deletes | `session2.json`: `share_*`, `oplock_*`, `lease_*`, `durable_*` |
+| `files.links`, `files.extended_attributes`, `files.security` | `session2.json`: `links_*`, `ea_*`, `sd_*`, `maxaccess_*` |
+| `files.notify.delayed_write_ms`, `files.notify.file_linked` | `session2.json`: `notify_write_time`, `links_notify` |
+| `files.notify.directory_created`, `files.directory_temporary_name` | `reference.json`: `notify_*mkdir`; `path_limits` |
+| `files.query.omit_unfitting_name` | `session2.json`: `query_name_lengths` |
+| `ioctl.statuses` (second sweep), `ioctl` file codes | `session2.json`: `ioctl_*` |
+| `session.sign_final_response_min_dialect`, `session.unauthenticated_zero_key`, `session.sign_signature_errors`, `session.echo_checks_signing`, `session.tree_connect_signed_min_dialect`, `session.unknown_session_echoes_signature` | `signing.json` |
+| `rpc.directory`, `rpc.rebind_nak`, `rpc.server_disks`, `rpc.connection_enum`, `rpc.file_enum`, `rpc.wksta_user_enum`, `rpc.remote_tod` | `rpc.json` |
+| NTLM and SPNEGO answers (`ntlm.yaml`) | `logon.json` |
+| `smb1.*`, `homes.other_accounts` | `smb1.json` |
+
+Values of one instance of the reference, which another instance has differently: the account
+domain SID and the account times in `rpc.directory`, `volume` serial numbers, times, object ids,
+FileIds, the server-process numbers of temporary directory names (`session2.json` has its own
+account SID, which the replay gives the engine). Temporary names were also sampled from 27 more
+server processes without keeping the files.
+
+## What real tools printed (2026-12-24, not kept)
+
+The same commands were run against the reference and against the engine
+(`examples/lab_candidate.rs` with `persona.yaml`) and their output compared. Outputs are not in
+the repository.
+
+| tool | run | differences seen |
+|---|---|---|
+| `smbclient`, `rpcclient` (Debian 13 packages) | share lists, listing, reading, writing and renaming, attributes, ACLs, wrong password, `NT1` refusal; `rpcclient` server, share, domain and account queries | volume sizes, times, transfer rates; the home share of the reference holds the skeleton files `.bash_logout`, `.bashrc`, `.profile` of the Debian package, the persona's does not |
+| impacket 0.12.0 examples | `smbclient.py`, `psexec.py`, `smbexec.py`, `secretsdump.py`, `wmiexec.py`, `atexec.py`, `services.py`, `reg.py`, `samrdump.py`, `rpcdump.py`, `lookupsid.py` | times, random service and file names, times a password was set |
+| nmap 7.94 | `smb-*` and `smb2-*` scripts, anonymous and as `jsmith` | order of some lines, timing, MAC address |
+| enum4linux-ng 1.3.4 | `-A`, anonymous and as `jsmith` | random user names it tries, timing |
+| NetExec 1.4.0 (commit `806e4c73b21fca54b5a6b79cf39fde5c01c89a45`, `tests/docker/netexec/`) | enumeration and password options, `-x`, `--sam`, `--lsa`, `--dir` | times a password was set |
+

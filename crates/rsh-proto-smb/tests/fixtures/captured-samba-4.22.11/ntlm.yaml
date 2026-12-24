@@ -1,7 +1,8 @@
 # NTLMSSP / SPNEGO persona (rsh-proto-ntlm schema) of the lab reference `samba-4.22.11`:
-# Samba 4.22.11 smbd (Debian 13), standalone server NWT-FS01. Meant to be the values of the
-# reference's CHALLENGE messages and SPNEGO answers, but no capture record is kept: treat them as
-# UNVERIFIED. PROVENANCE.md (same directory) says what is known.
+# Samba 4.22.11 smbd (Debian 13), standalone server NWT-FS01. The CHALLENGE messages and SPNEGO
+# answers of the 21 logons in behaviour/logon.json (2026-12-24, PROVENANCE.md) match what these values give,
+# byte for byte except the server challenge and time. Rules for client flag sets those logons did
+# not send rest on earlier probes whose record was not kept: treat them as UNVERIFIED.
 
 identity:
   nb_computer_name: NWT-FS01
@@ -53,6 +54,10 @@ spnego:
   hint_name: "not_defined_in_RFC4178@please_ignore"
   supported_mech_in_first_response: true
   non_preferred_state: request_mic
+  # NTLMSSP first without a token is answered accept-incomplete, and a reply that only named
+  # the mechanism is followed by one that names it again (acceptor.json, cases spnego_*).
+  preferred_without_token_state: accept_incomplete
+  repeat_supported_mech: true
   mech_list_mic: if_client_sent
   reject_token: false
   raw_ntlm_passthrough: true

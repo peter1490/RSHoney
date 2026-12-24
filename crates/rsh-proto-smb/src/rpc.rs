@@ -8,7 +8,9 @@ use uuid::Uuid;
 
 use crate::events::{SessionPrincipal, SmbEvent};
 use crate::host::{Role, ServiceStart, SmbHost, Upload};
-use crate::persona::{PipePersona, PipeService, RpcCall, RpcInterface, SharePersona, SmbPersona};
+use crate::persona::{
+    EmptyEnum, PipePersona, PipeService, RemoteTod, RpcCall, RpcInterface, SharePersona, SmbPersona,
+};
 use crate::wire::{Put, Reader, from_utf16le_z, le_u16, utf16_len, utf16le_z};
 
 #[cfg(test)]
@@ -90,6 +92,8 @@ pub(crate) struct RpcCaller<'a> {
     pub(crate) user: Option<String>,
     /// Present on `svcctl` and `winreg` pipes.
     pub(crate) host: Option<HostCtx>,
+    /// Seconds since the Unix epoch.
+    pub(crate) now: u64,
 }
 
 impl RpcCaller<'_> {
@@ -367,6 +371,16 @@ impl RpcPipe {
             set_frag_len(&mut out);
             return out;
         };
+        if pt == ptype::BIND
+            && !self.contexts.is_empty()
+            && let Some(body) = &rp.rebind_nak
+        {
+            let mut out = Vec::new();
+            header(&mut out, ptype::BIND_NAK, PFC_FIRST | PFC_LAST, call_id);
+            out.put_slice(&body.0);
+            set_frag_len(&mut out);
+            return out;
+        }
         let xmit = max_xmit.min(rp.max_xmit_frag);
         let recv = max_recv.min(rp.max_recv_frag);
         self.max_xmit = xmit.max(64);
@@ -848,6 +862,10 @@ struct NdrOut {
     b: Vec<u8>,
     next_ref: u32,
     step: u32,
+    /// `lsarpc` and `samr`: empty strings carry a buffer.
+    empty_buffers: bool,
+    /// `MaximumLength` of strings counts a terminating null.
+    strings_count_nul: bool,
 }
 
 impl NdrOut {
@@ -856,6 +874,8 @@ impl NdrOut {
             b: Vec::new(),
             next_ref: base,
             step: step.max(1),
+            empty_buffers: false,
+            strings_count_nul: false,
         }
     }
     fn u32(&mut self, v: u32) {
@@ -940,6 +960,70 @@ fn srvsvc(opnum: u16, stub: &[u8], caller: &RpcCaller<'_>) -> Outcome {
                     server.unwrap_or_default()
                 ),
                 werror,
+            }
+        }
+        // NetrConnectionEnum, NetrFileEnum
+        8 if rp.connection_enum.is_some() => match &rp.connection_enum {
+            Some(e) => empty_enum(caller, stub, e, 1, "NetrConnectionEnum"),
+            None => bad("NetrConnectionEnum"),
+        },
+        9 if rp.file_enum.is_some() => match &rp.file_enum {
+            Some(e) => empty_enum(caller, stub, e, 2, "NetrFileEnum"),
+            None => bad("NetrFileEnum"),
+        },
+        // NetrServerDiskEnum
+        23 if !rp.server_disks.is_empty() => disk_enum(caller, stub),
+        // NetrRemoteTOD
+        28 if rp.remote_tod.is_some() => match rp.remote_tod {
+            Some(t) => remote_tod(caller, stub, t),
+            None => bad("NetrRemoteTOD"),
+        },
+        // NetrSessionEnum
+        12 if rp.session_enum_status.is_some() => {
+            let status = rp.session_enum_status.unwrap_or_default();
+            let mut n = NdrIn::new(stub);
+            let parsed = (|| {
+                let server = n.unique_wstr()?;
+                let _client = n.unique_wstr()?;
+                let _user = n.unique_wstr()?;
+                let level = n.u32()?;
+                let _switch = n.u32()?;
+                if n.ptr()? != 0 {
+                    let _entries = n.u32()?;
+                    // Entries a client sends along are not read.
+                    if n.ptr()? != 0 {
+                        return None;
+                    }
+                }
+                let _pref_max = n.u32()?;
+                let resume = n.ptr()?;
+                if resume != 0 {
+                    n.u32()?;
+                }
+                Some((server, level, resume != 0))
+            })();
+            let Some((server, level, resume)) = parsed else {
+                return bad("NetrSessionEnum");
+            };
+            let mut o = caller.ndr_out(n.ptrs);
+            o.u32(level);
+            o.u32(level);
+            o.ptr();
+            o.u32(0);
+            o.u32(0);
+            o.u32(0);
+            if resume {
+                o.ptr();
+                o.u32(0);
+            } else {
+                o.u32(0);
+            }
+            o.u32(status);
+            Outcome::Reply {
+                stub: o.b,
+                operation: "NetrSessionEnum",
+                detail: format!("server={} level={level}", server.unwrap_or_default()),
+                werror: status,
             }
         }
         21 => {
@@ -1119,9 +1203,10 @@ fn server_get_info(caller: &RpcCaller<'_>, level: u32, request_ptrs: u32) -> (Ve
     let id = &p.identity;
     let rp = &p.rpc;
     let mut o = caller.ndr_out(request_ptrs);
+    let more = rp.server_info_102.as_ref().filter(|_| level == 102);
     let werror = if admin_denied(caller, level) {
         rp.werr_access_denied
-    } else if level == 100 || level == 101 {
+    } else if level == 100 || level == 101 || more.is_some() {
         0
     } else {
         rp.werr_invalid_level
@@ -1131,21 +1216,221 @@ fn server_get_info(caller: &RpcCaller<'_>, level: u32, request_ptrs: u32) -> (Ve
         o.ptr();
         o.u32(id.platform_id);
         o.ptr();
-        if level == 101 {
+        if level != 100 {
             o.u32(id.version_major);
             o.u32(id.version_minor);
             o.u32(id.server_type);
             o.ptr();
         }
+        if let Some(m) = more {
+            o.u32(m.users);
+            o.u32(m.disc);
+            o.u32(u32::from(m.hidden));
+            o.u32(m.announce);
+            o.u32(m.anndelta);
+            o.u32(m.licenses);
+            o.ptr();
+        }
         o.wstr(&id.netbios_name);
-        if level == 101 {
+        if level != 100 {
             o.wstr(&id.server_comment);
         }
-    } else {
+        if let Some(m) = more {
+            o.wstr(&m.userpath);
+        }
+    } else if !(rp.server_info_unknown_level_bare && werror == rp.werr_invalid_level) {
         o.u32(0);
     }
     o.u32(werror);
     (o.b, werror)
+}
+
+/// An enumeration with no entries: the request's container and resume handle come back empty.
+/// `strings` string parameters follow the server name before the `InfoStruct`.
+fn empty_enum(
+    caller: &RpcCaller<'_>,
+    stub: &[u8],
+    persona: &EmptyEnum,
+    strings: u32,
+    operation: &'static str,
+) -> Outcome {
+    let mut n = NdrIn::new(stub);
+    let parsed = (|| {
+        let server = n.unique_wstr()?;
+        for _ in 0..strings {
+            n.unique_wstr()?;
+        }
+        let level = n.u32()?;
+        let switch = n.u32()?;
+        let mut array = None;
+        if n.ptr()? != 0 {
+            let _entries = n.u32()?;
+            let pointer = n.ptr()?;
+            // Entries a client sends along are not read.
+            if pointer != 0 && n.u32()? != 0 {
+                return None;
+            }
+            array = Some(pointer != 0);
+        }
+        let _pref_max = n.u32()?;
+        let resume = n.ptr()? != 0;
+        if resume {
+            n.u32()?;
+        }
+        Some((server, level, switch, array, resume))
+    })();
+    let Some((server, level, switch, array, resume)) = parsed else {
+        return Outcome::Fault {
+            status: caller.persona.rpc.fault_bad_stub,
+            operation: Some(operation),
+        };
+    };
+    let werror = persona
+        .levels
+        .get(&level)
+        .copied()
+        .unwrap_or(persona.status);
+    let mut o = caller.ndr_out(n.ptrs);
+    o.u32(level);
+    o.u32(switch);
+    match array {
+        Some(array) => {
+            o.ptr();
+            o.u32(0);
+            if array {
+                o.ptr();
+                o.u32(0);
+            } else {
+                o.u32(0);
+            }
+        }
+        None => o.u32(0),
+    }
+    o.u32(0);
+    if resume {
+        o.ptr();
+        o.u32(0);
+    } else {
+        o.u32(0);
+    }
+    o.u32(werror);
+    Outcome::Reply {
+        stub: o.b,
+        operation,
+        detail: format!("server={} level={level}", server.unwrap_or_default()),
+        werror,
+    }
+}
+
+/// `NetrServerDiskEnum`: the drives, an empty entry after them, and their number.
+fn disk_enum(caller: &RpcCaller<'_>, stub: &[u8]) -> Outcome {
+    let mut n = NdrIn::new(stub);
+    let parsed = (|| {
+        let server = n.unique_wstr()?;
+        let level = n.u32()?;
+        let _entries = n.u32()?;
+        // Entries a client sends along are not read.
+        if n.ptr()? != 0 {
+            return None;
+        }
+        let _pref_max = n.u32()?;
+        let resume = n.ptr()? != 0;
+        if resume {
+            n.u32()?;
+        }
+        Some((server, level, resume))
+    })();
+    let Some((server, level, resume)) = parsed else {
+        return Outcome::Fault {
+            status: caller.persona.rpc.fault_bad_stub,
+            operation: Some("NetrServerDiskEnum"),
+        };
+    };
+    let disks = &caller.persona.rpc.server_disks;
+    let total = u32::try_from(disks.len()).unwrap_or(0);
+    let listed = total.saturating_add(1);
+    let mut o = caller.ndr_out(n.ptrs);
+    o.u32(listed);
+    o.ptr();
+    o.u32(listed);
+    o.u32(0);
+    o.u32(listed);
+    for disk in disks.iter().map(String::as_str).chain([""]) {
+        // A fixed string of MS-SRVS 2.2.4.92: offset, count and characters.
+        o.u32(0);
+        o.u32(u32::try_from(utf16_len(disk) + 1).unwrap_or(0));
+        for unit in disk.encode_utf16().chain([0]) {
+            o.b.put_u16(unit);
+        }
+    }
+    o.u32(total);
+    if resume {
+        o.ptr();
+        o.u32(total);
+    } else {
+        o.u32(0);
+    }
+    o.u32(0);
+    Outcome::Reply {
+        stub: o.b,
+        operation: "NetrServerDiskEnum",
+        detail: format!("server={} level={level}", server.unwrap_or_default()),
+        werror: 0,
+    }
+}
+
+/// `NetrRemoteTOD`: the decoy's clock, in UTC.
+fn remote_tod(caller: &RpcCaller<'_>, stub: &[u8], persona: RemoteTod) -> Outcome {
+    let mut n = NdrIn::new(stub);
+    let Some(server) = n.unique_wstr() else {
+        return Outcome::Fault {
+            status: caller.persona.rpc.fault_bad_stub,
+            operation: Some("NetrRemoteTOD"),
+        };
+    };
+    // Bounded so the calendar arithmetic cannot overflow.
+    let now = caller.now.min(u64::from(u32::MAX));
+    let (days, seconds) = (now / 86_400, now % 86_400);
+    let (year, month, day) = civil_from_days(days);
+    let mut o = caller.ndr_out(n.ptrs);
+    o.ptr();
+    // tod_elapsedt is the clock itself, truncated to its 32 bits.
+    o.u32(u32::try_from(now).unwrap_or(u32::MAX));
+    o.u32(0);
+    o.u32(u32::try_from(seconds / 3600).unwrap_or(0));
+    o.u32(u32::try_from(seconds / 60 % 60).unwrap_or(0));
+    o.u32(u32::try_from(seconds % 60).unwrap_or(0));
+    o.u32(0);
+    o.u32(persona.timezone.cast_unsigned());
+    o.u32(persona.tinterval);
+    o.u32(day);
+    o.u32(month);
+    o.u32(year);
+    // 1970-01-01 was a Thursday; Sunday is 0.
+    o.u32(u32::try_from((days + 4) % 7).unwrap_or(0));
+    o.u32(0);
+    Outcome::Reply {
+        stub: o.b,
+        operation: "NetrRemoteTOD",
+        detail: format!("server={}", server.unwrap_or_default()),
+        werror: 0,
+    }
+}
+
+/// The proleptic Gregorian date of the day `days` after 1970-01-01, as (year, month, day).
+fn civil_from_days(days: u64) -> (u32, u32, u32) {
+    // Count from 0000-03-01, so a leap day is the last day of its year.
+    let z = days.min(u64::from(u32::MAX)) + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    let narrow = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+    (narrow(year), narrow(month), narrow(day))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1194,6 +1479,14 @@ fn wkssvc(opnum: u16, stub: &[u8], caller: &RpcCaller<'_>) -> Outcome {
                 werror,
             }
         }
+        // NetrWkstaUserEnum
+        2 if rp.wksta_user_enum.is_some() => match &rp.wksta_user_enum {
+            Some(e) => empty_enum(caller, stub, e, 0, "NetrWkstaUserEnum"),
+            None => Outcome::Fault {
+                status: rp.fault_bad_stub,
+                operation: Some("NetrWkstaUserEnum"),
+            },
+        },
         1..=30 => Outcome::Fault {
             status: rp.fault_unimplemented,
             operation: None,
@@ -1208,6 +1501,18 @@ fn wkssvc(opnum: u16, stub: &[u8], caller: &RpcCaller<'_>) -> Outcome {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn days_become_calendar_dates() {
+        for (days, date) in [
+            (0, (1970, 1, 1)),
+            (11_016, (2000, 2, 29)),
+            (20_088, (2024, 12, 31)),
+            (47_541, (2100, 3, 1)),
+        ] {
+            assert_eq!(civil_from_days(days), date);
+        }
+    }
 
     /// A bind PDU for `iface` with NDR32 (context 0) and NDR64 (context 1).
     pub(crate) fn bind_pdu(iface: &RpcInterface, call_id: u32) -> Vec<u8> {
@@ -1361,6 +1666,7 @@ pub(crate) mod tests {
             kind: crate::events::SessionKind::Authenticated,
             user: None,
             host: None,
+            now: 0,
         };
         let mut pipe = RpcPipe::new(index);
         let notes = pipe.write(&pipe_p, &bind_pdu(&pipe_p.interfaces[0], 1), &mut caller);
@@ -1440,6 +1746,7 @@ pub(crate) mod tests {
             kind: crate::events::SessionKind::Authenticated,
             user: None,
             host: None,
+            now: 0,
         };
         let mut pipe = RpcPipe::new(0);
         let notes = pipe.write(
@@ -1522,6 +1829,7 @@ pub(crate) mod tests {
             kind: crate::events::SessionKind::Anonymous,
             user: None,
             host: None,
+            now: 0,
         };
         match srvsvc(16, &request, &caller) {
             Outcome::Reply { stub, werror, .. } => {

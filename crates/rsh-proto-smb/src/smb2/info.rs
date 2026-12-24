@@ -17,6 +17,7 @@ pub(crate) mod file_class {
     pub(crate) const ACCESS: u8 = 8;
     pub(crate) const NAME: u8 = 9;
     pub(crate) const RENAME: u8 = 10;
+    pub(crate) const LINK: u8 = 11;
     pub(crate) const NAMES: u8 = 12;
     pub(crate) const DISPOSITION: u8 = 13;
     pub(crate) const POSITION: u8 = 14;
@@ -122,6 +123,8 @@ pub(crate) struct FileInfoCtx<'a> {
     /// Named alternate data streams, for `FILE_STREAM_INFORMATION`.
     pub(crate) streams: &'a [StreamInfo],
     pub(crate) delete_pending: bool,
+    /// The number of names of the file.
+    pub(crate) links: u32,
     /// Persona `files.alternate_name`.
     pub(crate) alternate_name: Option<&'a AlternateNamePersona>,
     /// The handle is the root directory of the share.
@@ -141,7 +144,7 @@ fn standard(b: &mut Vec<u8>, c: &FileInfoCtx<'_>) {
     let m = c.meta;
     b.put_u64(m.allocation_size);
     b.put_u64(m.size);
-    b.put_u32(1);
+    b.put_u32(c.links);
     b.put_u8(u8::from(c.delete_pending));
     b.put_u8(u8::from(m.is_directory));
     b.put_u16(0);
@@ -504,6 +507,7 @@ mod tests {
             granted_access: 0x0012_0089,
             mode: 0,
             alignment: 0,
+            links: 1,
             stream_name: "::$DATA",
             streams: &[],
             delete_pending: false,

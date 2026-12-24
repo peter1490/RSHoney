@@ -1,0 +1,3674 @@
+{
+ "cases": [
+  {
+   "case": "202-anonymous-mode1",
+   "dialect": 514,
+   "who": "anonymous",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "202-anonymous-mode2",
+   "dialect": 514,
+   "who": "anonymous",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "202-anonymous-kx-mode1",
+   "dialect": 514,
+   "who": "anonymous-kx",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "202-anonymous-kx-mode2",
+   "dialect": 514,
+   "who": "anonymous-kx",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "202-guest-mode1",
+   "dialect": 514,
+   "who": "guest",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "202-guest-mode2",
+   "dialect": 514,
+   "who": "guest",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "202-guest-kx-mode1",
+   "dialect": 514,
+   "who": "guest-kx",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "202-guest-kx-mode2",
+   "dialect": 514,
+   "who": "guest-kx",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "202-user-mode1",
+   "dialect": 514,
+   "who": "user",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "key",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "202-user-mode2",
+   "dialect": 514,
+   "who": "user",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "key",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    }
+   ]
+  },
+  {
+   "case": "210-anonymous-mode1",
+   "dialect": 528,
+   "who": "anonymous",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "210-anonymous-mode2",
+   "dialect": 528,
+   "who": "anonymous",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "210-anonymous-kx-mode1",
+   "dialect": 528,
+   "who": "anonymous-kx",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "210-anonymous-kx-mode2",
+   "dialect": 528,
+   "who": "anonymous-kx",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "210-guest-mode1",
+   "dialect": 528,
+   "who": "guest",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "210-guest-mode2",
+   "dialect": 528,
+   "who": "guest",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "210-guest-kx-mode1",
+   "dialect": 528,
+   "who": "guest-kx",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "210-guest-kx-mode2",
+   "dialect": 528,
+   "who": "guest-kx",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "210-user-mode1",
+   "dialect": 528,
+   "who": "user",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "key",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "210-user-mode2",
+   "dialect": 528,
+   "who": "user",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "key",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    }
+   ]
+  },
+  {
+   "case": "300-anonymous-mode1",
+   "dialect": 768,
+   "who": "anonymous",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "300-anonymous-mode2",
+   "dialect": 768,
+   "who": "anonymous",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "300-anonymous-kx-mode1",
+   "dialect": 768,
+   "who": "anonymous-kx",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "300-anonymous-kx-mode2",
+   "dialect": 768,
+   "who": "anonymous-kx",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "300-guest-mode1",
+   "dialect": 768,
+   "who": "guest",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "300-guest-mode2",
+   "dialect": 768,
+   "who": "guest",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "300-guest-kx-mode1",
+   "dialect": 768,
+   "who": "guest-kx",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "300-guest-kx-mode2",
+   "dialect": 768,
+   "who": "guest-kx",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "300-user-mode1",
+   "dialect": 768,
+   "who": "user",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "key",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "300-user-mode2",
+   "dialect": 768,
+   "who": "user",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "key",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    }
+   ]
+  },
+  {
+   "case": "302-anonymous-mode1",
+   "dialect": 770,
+   "who": "anonymous",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "302-anonymous-mode2",
+   "dialect": 770,
+   "who": "anonymous",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "302-anonymous-kx-mode1",
+   "dialect": 770,
+   "who": "anonymous-kx",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "302-anonymous-kx-mode2",
+   "dialect": 770,
+   "who": "anonymous-kx",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "302-guest-mode1",
+   "dialect": 770,
+   "who": "guest",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "302-guest-mode2",
+   "dialect": 770,
+   "who": "guest",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "302-guest-kx-mode1",
+   "dialect": 770,
+   "who": "guest-kx",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "302-guest-kx-mode2",
+   "dialect": 770,
+   "who": "guest-kx",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "302-user-mode1",
+   "dialect": 770,
+   "who": "user",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "key",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "302-user-mode2",
+   "dialect": 770,
+   "who": "user",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "key",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    }
+   ]
+  },
+  {
+   "case": "311-anonymous-mode1",
+   "dialect": 785,
+   "who": "anonymous",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "311-anonymous-mode2",
+   "dialect": 785,
+   "who": "anonymous",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "311-anonymous-kx-mode1",
+   "dialect": 785,
+   "who": "anonymous-kx",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "311-anonymous-kx-mode2",
+   "dialect": 785,
+   "who": "anonymous-kx",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "311-guest-mode1",
+   "dialect": 785,
+   "who": "guest",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "311-guest-mode2",
+   "dialect": 785,
+   "who": "guest",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "311-guest-kx-mode1",
+   "dialect": 785,
+   "who": "guest-kx",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "311-guest-kx-mode2",
+   "dialect": 785,
+   "who": "guest-kx",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "no",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "311-user-mode1",
+   "dialect": 785,
+   "who": "user",
+   "security_mode": 1,
+   "setup": "0x00000000",
+   "setup_answer": "key",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0x00000000",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "311-user-mode2",
+   "dialect": 785,
+   "who": "user",
+   "security_mode": 2,
+   "setup": "0x00000000",
+   "setup_answer": "key",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    },
+    {
+     "command": "echo",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0xC0000022",
+     "answer": "key"
+    },
+    {
+     "command": "logoff",
+     "signing": "signed",
+     "status": "0x00000000",
+     "answer": "key"
+    }
+   ]
+  },
+  {
+   "case": "202-unknown-session",
+   "dialect": 514,
+   "who": "unknown",
+   "security_mode": 1,
+   "setup": "",
+   "setup_answer": "",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0xC0000203",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000203",
+     "answer": "request's"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0xC0000203",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "210-unknown-session",
+   "dialect": 528,
+   "who": "unknown",
+   "security_mode": 1,
+   "setup": "",
+   "setup_answer": "",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0xC0000203",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000203",
+     "answer": "request's"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0xC0000203",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "300-unknown-session",
+   "dialect": 768,
+   "who": "unknown",
+   "security_mode": 1,
+   "setup": "",
+   "setup_answer": "",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0xC0000203",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000203",
+     "answer": "request's"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0xC0000203",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "302-unknown-session",
+   "dialect": 770,
+   "who": "unknown",
+   "security_mode": 1,
+   "setup": "",
+   "setup_answer": "",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0xC0000203",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000203",
+     "answer": "request's"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0xC0000203",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  },
+  {
+   "case": "311-unknown-session",
+   "dialect": 785,
+   "who": "unknown",
+   "security_mode": 1,
+   "setup": "",
+   "setup_answer": "",
+   "steps": [
+    {
+     "command": "tree_connect",
+     "signing": "unsigned",
+     "status": "0xC0000203",
+     "answer": "no"
+    },
+    {
+     "command": "tree_connect",
+     "signing": "wrong",
+     "status": "0xC0000203",
+     "answer": "request's"
+    },
+    {
+     "command": "logoff",
+     "signing": "unsigned",
+     "status": "0xC0000203",
+     "answer": "no"
+    },
+    {
+     "command": "logoff",
+     "signing": "wrong",
+     "status": "0xC0000203",
+     "answer": "request's"
+    }
+   ]
+  }
+ ]
+}

@@ -450,6 +450,14 @@ pub struct SpnegoPersona {
     /// `negState` when NTLMSSP was not the client's preferred mechanism (or no NTLM token
     /// came with the NegTokenInit).
     pub non_preferred_state: NegState,
+    /// `negState` when NTLMSSP was the client's preferred mechanism but no token came with
+    /// the NegTokenInit. Absent: `non_preferred_state`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_without_token_state: Option<NegState>,
+    /// Name `supportedMech` again in the reply that carries the CHALLENGE when the first
+    /// reply carried no token.
+    #[serde(default)]
+    pub repeat_supported_mech: bool,
     pub mech_list_mic: MechListMicPolicy,
     /// Return a `negState: reject` token when authentication fails.
     pub reject_token: bool,

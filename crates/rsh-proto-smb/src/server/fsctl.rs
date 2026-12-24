@@ -20,6 +20,12 @@ const FSCTL_COPYCHUNK: u32 = 0x0014_40F2;
 const FSCTL_COPYCHUNK_WRITE: u32 = 0x0014_80F2;
 const ATTRIBUTE_SPARSE: u32 = 0x0000_0200;
 const ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+const FSCTL_SET_COMPRESSION: u32 = 0x0009_C040;
+const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+const FSCTL_DELETE_REPARSE_POINT: u32 = 0x0009_00AC;
+/// The longest reparse data (MS-FSCC 2.1.2).
+const MAX_REPARSE: usize = 16 * 1024;
 /// Bytes moved between the filesystem and memory at a time.
 const PIECE: u64 = 64 * 1024;
 /// Bytes of one resume key, and the fixed part before the chunks of a copy.
@@ -28,6 +34,17 @@ const COPY_HEADER: usize = 32;
 const CHUNK: usize = 24;
 /// Bytes of one `NETWORK_INTERFACE_INFO`.
 const INTERFACE: usize = 152;
+
+/// The tag of well-formed reparse data: a header of eight bytes, a tag that is not reserved
+/// and the data length it names.
+fn reparse_tag(data: &[u8]) -> Option<u32> {
+    let mut r = Reader::new(data);
+    let tag = r.u32()?;
+    let length = usize::from(r.u16()?);
+    let _reserved = r.u16()?;
+    let whole = data.len() <= MAX_REPARSE && data.len() == length.checked_add(8)?;
+    (tag > 1 && whole).then_some(tag)
+}
 
 /// What a server-side copy has done so far.
 #[derive(Default)]
@@ -81,6 +98,10 @@ impl Conn {
             FSCTL_QUERY_ALLOCATED_RANGES => served.allocated_ranges,
             FSCTL_SET_ZERO_DATA => served.zero_data,
             FSCTL_GET_COMPRESSION => served.compression,
+            FSCTL_SET_COMPRESSION => served.set_compression,
+            FSCTL_SET_REPARSE_POINT | FSCTL_GET_REPARSE_POINT | FSCTL_DELETE_REPARSE_POINT => {
+                served.reparse_points
+            }
             FSCTL_RESUME_KEY | FSCTL_COPYCHUNK | FSCTL_COPYCHUNK_WRITE => {
                 served.copy_chunk.is_some()
             }
@@ -88,6 +109,9 @@ impl Conn {
         };
         if !wanted {
             return None;
+        }
+        if let Some(reply) = self.pipe_code(req, file_id, code, max_output) {
+            return Some(reply);
         }
         let at = self.file_open(req, file_id)?;
         let path = at.path.to_string();
@@ -107,6 +131,22 @@ impl Conn {
                 }
             }
             FSCTL_RESUME_KEY => self.resume_key(file_id, max_output),
+            FSCTL_SET_COMPRESSION if !input.is_empty() && !at.directory => {
+                self.set_compression(&at, file_id, input)
+            }
+            FSCTL_SET_REPARSE_POINT if !at.directory && reparse_tag(input).is_some() => {
+                self.set_reparse(&at, file_id, input).await
+            }
+            FSCTL_GET_REPARSE_POINT if !at.directory => {
+                self.get_reparse(&at, file_id, max_output).await?
+            }
+            FSCTL_DELETE_REPARSE_POINT if !at.directory => {
+                self.delete_reparse(&at, file_id, input).await?
+            }
+            FSCTL_SET_COMPRESSION
+            | FSCTL_SET_REPARSE_POINT
+            | FSCTL_GET_REPARSE_POINT
+            | FSCTL_DELETE_REPARSE_POINT => return None,
             _ if at.directory => Reply::err(st.invalid_parameter),
             _ => {
                 self.copy_chunks(req, &at, file_id, code, input, max_output)
@@ -114,6 +154,143 @@ impl Conn {
             }
         };
         Some((reply, Some(path)))
+    }
+
+    /// The codes a named pipe is answered too; `None` for any other target or code.
+    fn pipe_code(
+        &mut self,
+        req: &Request<'_>,
+        file_id: FileId,
+        code: u32,
+        max_output: u32,
+    ) -> Option<(Reply, Option<String>)> {
+        let volume = self.persona.ioctl.files.as_ref()?.on_pipes.clone()?;
+        let volatile = self.open_for(req, file_id)?;
+        let Target::Pipe { name, .. } = &self.opens.get(&volatile)?.target else {
+            return None;
+        };
+        let name = name.clone();
+        let reply = match code {
+            FSCTL_GET_COMPRESSION => self.ioctl_ok(code, file_id, &[0, 0]),
+            FSCTL_RESUME_KEY => self.resume_key(file_id, max_output),
+            FSCTL_OBJECT_ID => {
+                let mut out = vec![0; 16];
+                out.extend(volume.0.iter().copied().chain([0; 16]).take(16));
+                out.resize(64, 0);
+                out.truncate(max_output as usize);
+                self.ioctl_ok(code, file_id, &out)
+            }
+            _ => return None,
+        };
+        Some((reply, Some(name)))
+    }
+
+    fn set_compression(&mut self, at: &FileOpen, file_id: FileId, input: &[u8]) -> Reply {
+        let st = self.persona.status;
+        let format = input.get(..2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+        let status = match format {
+            None => st.invalid_parameter,
+            Some(0) => self
+                .change_refused(at, access::FILE_WRITE_DATA)
+                .unwrap_or(nt::SUCCESS),
+            Some(_) => st.not_supported,
+        };
+        self.modified(at, "set_compression", None, status);
+        if status != nt::SUCCESS {
+            return Reply::err(status);
+        }
+        self.ioctl_ok(FSCTL_SET_COMPRESSION, file_id, &[])
+    }
+
+    /// What is kept of a reparse point of the file, and the file's index.
+    async fn reparse_of(&mut self, at: &FileOpen) -> Result<(u64, Option<Vec<u8>>), FsError> {
+        let meta = at.meta().await?;
+        let kept = self.kept.get(&at.share, meta.file_id);
+        Ok((meta.file_id, kept.and_then(|k| k.reparse)))
+    }
+
+    async fn set_reparse(&mut self, at: &FileOpen, file_id: FileId, input: &[u8]) -> Reply {
+        let st = self.persona.status;
+        let (index, held) = match self.reparse_of(at).await {
+            Ok(v) => v,
+            Err(e) => return Reply::err(self.fs_status(&e)),
+        };
+        let other = held.is_some_and(|h| reparse_tag(&h) != reparse_tag(input));
+        let status = if let Some(status) =
+            self.change_refused(at, access::FILE_WRITE_DATA | access::FILE_WRITE_ATTRIBUTES)
+        {
+            status
+        } else if other {
+            nt::IO_REPARSE_TAG_MISMATCH
+        } else {
+            let max = self.persona.limits.max_kept_files;
+            let data = input.to_vec();
+            match self.kept.update(&at.share, index, max, |k| {
+                k.reparse = Some(data);
+                Ok::<(), ()>(())
+            }) {
+                Ok(_) => nt::SUCCESS,
+                Err(crate::kept::Full) => st.insufficient_resources,
+            }
+        };
+        self.modified(at, "set_reparse_point", None, status);
+        if status != nt::SUCCESS {
+            return Reply::err(status);
+        }
+        self.ioctl_ok(FSCTL_SET_REPARSE_POINT, file_id, &[])
+    }
+
+    /// `None` when the file has no reparse point: the persona's status answers.
+    async fn get_reparse(
+        &mut self,
+        at: &FileOpen,
+        file_id: FileId,
+        max_output: u32,
+    ) -> Option<Reply> {
+        let (_, held) = match self.reparse_of(at).await {
+            Ok(v) => v,
+            Err(e) => return Some(Reply::err(self.fs_status(&e))),
+        };
+        let data = held?;
+        if (max_output as usize) < data.len() {
+            return Some(Reply::err(nt::BUFFER_TOO_SMALL));
+        }
+        Some(self.ioctl_ok(FSCTL_GET_REPARSE_POINT, file_id, &data))
+    }
+
+    /// `None` when the file has no reparse point, or the input names none.
+    async fn delete_reparse(
+        &mut self,
+        at: &FileOpen,
+        file_id: FileId,
+        input: &[u8],
+    ) -> Option<Reply> {
+        let tag = input.get(..4)?;
+        let (index, held) = match self.reparse_of(at).await {
+            Ok(v) => v,
+            Err(e) => return Some(Reply::err(self.fs_status(&e))),
+        };
+        let held = held?;
+        let status = if let Some(status) =
+            self.change_refused(at, access::FILE_WRITE_DATA | access::FILE_WRITE_ATTRIBUTES)
+        {
+            status
+        } else if held.get(..4) != Some(tag) {
+            nt::IO_REPARSE_TAG_MISMATCH
+        } else {
+            let max = self.persona.limits.max_kept_files;
+            let _ = self.kept.update(&at.share, index, max, |k| {
+                k.reparse = None;
+                Ok::<(), ()>(())
+            });
+            nt::SUCCESS
+        };
+        self.modified(at, "delete_reparse_point", None, status);
+        Some(if status == nt::SUCCESS {
+            self.ioctl_ok(FSCTL_DELETE_REPARSE_POINT, file_id, &[])
+        } else {
+            Reply::err(status)
+        })
     }
 
     fn file_open(&self, req: &Request<'_>, file_id: FileId) -> Option<FileOpen> {
@@ -420,6 +597,10 @@ impl Conn {
         if count > limits.max_chunks {
             return too_much();
         }
+        // Nothing to copy: the source is not looked at.
+        if count == 0 {
+            return answer(nt::SUCCESS, 0, 0, 0, pad);
+        }
         let listed = COPY_HEADER.saturating_add(CHUNK.saturating_mul(count as usize));
         if input.len() < listed {
             return Reply::err(st.invalid_parameter);
@@ -619,6 +800,9 @@ impl Conn {
     /// reached.
     pub(crate) fn network_interfaces(&self, file_id: FileId, max_output: u32) -> Option<Reply> {
         let interface = self.persona.ioctl.network_interface?;
+        if file_id != FileId::ANY {
+            return None;
+        }
         if (max_output as usize) < INTERFACE {
             return Some(Reply::err(nt::BUFFER_TOO_SMALL));
         }

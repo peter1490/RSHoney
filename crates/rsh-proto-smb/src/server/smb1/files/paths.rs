@@ -159,7 +159,9 @@ impl Conn {
             SMB1_CHECK_DIRECTORY => {
                 let status = match fs.stat(&path).await {
                     Ok(m) if m.is_directory => nt::SUCCESS,
-                    Ok(_) => st.object_path_not_found,
+                    Ok(_) => f
+                        .check_directory_file_status
+                        .unwrap_or(st.object_path_not_found),
                     Err(e) => self.fs_status(&e),
                 };
                 return error_reply(p, command, status, l);

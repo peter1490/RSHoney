@@ -72,7 +72,17 @@ session:
   guest_unknown_accounts_only: true
   accept_token: a1073005a0030a0100
   session_id: { start: 0, step: 0, random_mask: 0x00000000FFFFFFFF }
-  sign_final_response_min_dialect: 0x0300
+  # behaviour/signing.json: the final SESSION_SETUP of an authenticated session is signed on every
+  # dialect, anonymous and guest sessions have keys from an all-zero session key, refusals for a
+  # signature are signed, ECHO is checked like any request, an unsigned TREE_CONNECT needs no
+  # required signing to be refused on 3.1.1, and a signed request on an unknown session gets its
+  # own signature back.
+  sign_final_response_min_dialect: 0x0202
+  unauthenticated_zero_key: true
+  sign_signature_errors: true
+  echo_checks_signing: true
+  tree_connect_signed_min_dialect: 0x0311
+  unknown_session_echoes_signature: true
   anonymous_session_flags: 0x0000
   empty_token_status: 0xC000000D
   first_leg_failure_session_id_zero: true
@@ -209,6 +219,11 @@ homes:
   capabilities: 0
   access: { anonymous: null, guest: null, authenticated: 0x001F00A9 }
   share_security_descriptor: *share_sd
+  # smbd refuses (valid users = %S) the home of any other account of the server's passwd file.
+  other_accounts:
+    status: 0xC0000022
+    names: [root, daemon, bin, sys, sync, games, man, lp, mail, news, uucp, proxy, www-data,
+            backup, list, irc, _apt, nobody, jsmith, mlopez]
   root_security_descriptor: "0100049014000000300000000000000040000000010500000000000515000000e1c6ed8f93ca70342d942bf5e8030000010200000000001602000000e9030000020058000300000000002400ff011f00010500000000000515000000e1c6ed8f93ca70342d942bf5e80300000000180000000000010200000000001602000000e90300000000140000000000010100000000000100000000"
   volume:
     label: "{share}"
@@ -231,6 +246,13 @@ homes:
 files:
   persistent_id: { start: 0, step: 0, random_mask: 0x00000000FFFFFFFF }
   volatile_id: { start: 0, step: 0, random_mask: 0x00000000FFFFFFFF }
+  # behaviour/ cases notify_records_mkdir, path_limits: the name a new directory has first.
+  # Both numbers are of the server process. 29 processes were seen (PROVENANCE.md): pids 3978
+  # to 4848, the other number 17 to 20 digits. `pid_min` and `pid_max` are an assumed range.
+  directory_temporary_name:
+    template: '.::TMPNAME:D:{pid}%{unique}:{name}'
+    pid_min: 1000
+    pid_max: 9999
   dot_entries: true
   dot_entries_at_root: true
   oplock_level: 0
@@ -241,6 +263,66 @@ files:
   mode: 0
   pipe_open: { allocation_size: 0, end_of_file: 0, attributes: 0x00000080, time: 116444736000000000 }
   pipe_maximal_access: 0x0012019F
+  # behaviour/session2.json, cases oplock_*, lease_*: every level and every lease state is
+  # granted, directory leases without the capability being announced, breaks are acknowledged
+  # within 35 s (case oplock_timeout measured 35.04 s).
+  oplocks:
+    max_level: 9
+    file_lease_states: 7
+    keep_unknown_lease_bits: true
+    directory_lease_states: 3
+    directory_leases_for_v1: true
+    directory_leases_unadvertised: true
+    no_oplock_for_attribute_opens: true
+    handle_leases_exclude_oplocks: true
+    bad_ack_level_status: 0xC000000D
+    send_breaks: true
+    ack_timeout_ms: 35000
+    # session2.json create_contexts: a 52-byte lease context is ignored below SMB 3.
+    lease_v2_needs_smb3: true
+  # behaviour/session2.json, cases durable_*: DH2Q of 0 is answered 60 s, at most 300 s.
+  durable: { v1: true, v2: true, default_timeout_ms: 60000, max_timeout_ms: 300000, reconnect: true }
+  # session2.json durable_v1, durable_v2: the durable answer is listed before the lease.
+  durable_contexts_first: true
+  # session2.json ea_*: what is refused, what the list may hold (36 bytes of its own, 16 an
+  # attribute, name and value each rounded to 4), and the order it is read back in.
+  extended_attributes:
+    max_list_bytes: 4096
+    list_overhead: 36
+    entry_overhead: 16
+    max_name_bytes: 250
+    invalid_name_chars: '*?"/\:|<>,+=;[]'
+    protected_names: [DOSATTRIB, SAMBA_PAI]
+    protected_prefixes: ["DosStream."]
+    sort_by_name_after_first: true
+    bad_name_status: 0x80000013
+    list_too_large_status: 0xC000007F
+    none_status: 0xC0000052
+    # session2.json ea_basic: an empty file with attributes occupies one block.
+    allocation_bytes: 4096
+  # session2.json links_*.
+  hard_links:
+    open_target_status: 0xC0000043
+    read_only_target_status: 0xC0000121
+    directory_status: 0xC00000BA
+    dot_dot_status: 0xC000003B
+    rename_onto_link_status: 0xC0000022
+  # session2.json sd_*, maxaccess_*. The accounts are `pdbedit -L -v` and `id` in the lab
+  # reference (PROVENANCE.md): the group of the files is `finance`, gid 1000. The domain SID
+  # is that of the instance the descriptors above were captured from.
+  security:
+    accounts:
+      jsmith:
+        sid: S-1-5-21-2414724833-879807123-4113273901-1000
+        groups: [S-1-22-2-1001, S-1-22-2-1000]
+      mlopez:
+        sid: S-1-5-21-2414724833-879807123-4113273901-1001
+        groups: [S-1-22-2-1002]
+    malformed_descriptor_status: 0xC0000023
+    invalid_owner_status: 0xC000005A
+    directory_read_attributes: true
+    read_only_share_strips: 0x00130156
+    read_only_attribute_strips: 0x00130116
   # behaviour/: CREATE without contexts is 88 bytes, a WRITE response 16, a READ of nothing 16.
   trim_empty_buffers: true
   # behaviour/ case path_limits: a name of 256 bytes and a parent path of 4096 are refused.
@@ -248,6 +330,8 @@ files:
   # behaviour/ cases query_*: access by class, classes answered with a status, short buffers.
   query:
     # FILE_READ_ATTRIBUTES for 4, 18, 34, 35; FILE_READ_EA for 15.
+    # session2.json links_pipe, maxaccess_pipe.
+    pipe_class_status: { 7: 0xC00000BB, 8: 0xC00000BB, 15: 0xC00000BB }
     file_class_access: { 4: 0x80, 15: 0x8, 18: 0x80, 34: 0x80, 35: 0x80 }
     # STATUS_NO_EAS_ON_FILE, NOT_SUPPORTED, INVALID_LEVEL.
     file_class_status: { 15: 0xC0000052, 48: 0xC00000BB, 100: 0xC0000148 }
@@ -260,6 +344,9 @@ files:
     set_classes_readable: true
     label_information: true
     file_class_minimum: { 9: 0 }
+    # behaviour/session2.json, case query_name_lengths: the name is left out of an answer whose
+    # buffer cannot hold it alone.
+    omit_unfitting_name: true
     fs_class_minimum: { 8: 0 }
     quota_info_type: 0xC0000008
     unknown_info_type: 0xC000000D
@@ -317,9 +404,16 @@ files:
     enum_dir: 0x0000010C
     delete_pending: 0xC0000056
     file_created: { here: [[[1, 0x1]], [[3, 0x1B4]]], below: [[[1, 0x1]]] }
-    # smbd creates a directory under a temporary name and renames it: not imitated.
-    directory_created: { here: [[[1, 0x2]], [[3, 0x1B4]]], below: [[[1, 0x2]]] }
+    # The temporary name (files.directory_temporary_name) is added, changed and renamed;
+    # reference.json notify_records_mkdir, notify_bits_mkdir, notify_below_mkdir.
+    directory_created:
+      here: [[[1, 0x2]], [[3, 0x1B4]], [[4, 0x6], [5, 0x6]]]
+      below: [[[1, 0x2]]]
+    # session2.json links_notify: one record, the new name added.
+    file_linked: { here: [[[1, 0x1]]], below: [[[1, 0x1]]] }
     file_written: { here: [[[3, 0x4]]] }
+    # session2.json notify_write_time, reference.json notify_write_steps.
+    delayed_write_ms: 2000
     file_write_closed: { here: [[[3, 0x1B4]]] }
     file_overwritten: { here: [[[3, 0x4]], [[3, 0x1BC]]], below: [[[3, 0x1BC]]] }
     file_truncated: { here: [[[3, 0x4]], [[3, 0x1BC]]], below: [[[3, 0x1BC]]] }
@@ -338,6 +432,121 @@ files:
     directory_deleted: { here: [[[2, 0x2]]], below: [[[2, 0x2]]] }
 
 rpc:
+  # Account database behind lsarpc and samr, from behaviour/rpc.json (PROVENANCE.md). The
+  # account SIDs are those of the image of the first capture; times that depend on the image
+  # keep that capture's values.
+  directory:
+    account_domain: { name: NWT-FS01, sid: S-1-5-21-2414724833-879807123-4113273901 }
+    primary_domain: { name: NORTHWIND }
+    builtin_domain: { name: Builtin, lsa_name: BUILTIN, sid: S-1-5-32 }
+    accounts:
+      - name: jsmith
+        rid: 1000
+        kind: user
+        full_name: John Smith
+        account_control: 0x10
+        primary_group: 513
+        home_directory: '\\NWT-FS01\jsmith'
+        profile_path: '\\NWT-FS01\jsmith\profile'
+        times: &account_times
+          last_logon: 0
+          last_logoff: 137303967990000000
+          password_last_set: 134418921450000000
+          account_expires: 137303967990000000
+          password_can_change: 134418921450000000
+          password_must_change: 9223372036854775807
+      - name: mlopez
+        rid: 1001
+        kind: user
+        full_name: Maria Lopez
+        account_control: 0x10
+        primary_group: 513
+        home_directory: '\\NWT-FS01\mlopez'
+        profile_path: '\\NWT-FS01\mlopez\profile'
+        times: *account_times
+      # Found by RID (and `None` by name), but not enumerated or counted.
+      - { name: "None", rid: 513, kind: group, account_control: 7, description: Ordinary Users,
+          unlisted: true }
+      # The guest account: opened and translated from its SID, not found by name.
+      - { name: nobody, rid: 501, kind: user, account_control: 0x11, primary_group: 513,
+          unlisted: true, unnamed: true }
+    builtin_aliases:
+      - { name: Administrators, rid: 544, kind: alias, unlisted: true, unopenable: true }
+      - { name: Users, rid: 545, kind: alias, unlisted: true, unopenable: true }
+    well_known:
+      - { sid: S-1-1-0, name: Everyone, sid_type: 5, domain: '', domain_sid: S-1-1 }
+      - { sid: S-1-5-7, name: Anonymous Logon, sid_type: 5, domain: NT Authority, domain_sid: S-1-5, name_lookup_domain: NT AUTHORITY }
+      - { sid: S-1-5-11, name: Authenticated Users, sid_type: 5, domain: NT Authority, domain_sid: S-1-5, name_lookup_domain: NT AUTHORITY }
+      - { sid: S-1-5-18, name: SYSTEM, sid_type: 5, domain: NT Authority, domain_sid: S-1-5, name_lookup_domain: NT AUTHORITY }
+      - { sid: S-1-22-1-0, name: root, sid_type: 1, domain: Unix User, domain_sid: S-1-22-1,
+          name_lookup_domain: UNIX USER }
+      - { sid: S-1-22-1-1000, name: jsmith, sid_type: 1, domain: Unix User, domain_sid: S-1-22-1,
+          name_lookup_domain: UNIX USER }
+      - { sid: S-1-22-1-65534, name: nobody, sid_type: 1, domain: Unix User, domain_sid: S-1-22-1,
+          name_lookup_domain: UNIX USER }
+      - { sid: S-1-22-2-1000, name: finance, sid_type: 2, domain: Unix Group, domain_sid: S-1-22-2,
+          name_lookup_domain: UNIX GROUP }
+    domain_info:
+      min_password_length: 5
+      password_history_length: 0
+      password_properties: 0
+      max_password_age: -42949672950000001
+      min_password_age: 0
+      force_logoff: -42949672950000001
+      oem_information: Samba 4.22.11-Debian-4.22.11+dfsg-0+deb13u1
+      replica_source: NWT-FS01
+      modified_count: 1797419638
+      server_state: 1
+      server_role: 3
+      uas_compatibility_required: true
+      lockout_duration: -18000000001
+      lockout_observation_window: -18000000001
+      lockout_threshold: 0
+    default_primary_group: 513
+    allow_anonymous: true
+    allow_guest: true
+    samr_revision: 3
+    samr_supported_features: 0
+    user_all_which_fields: 0x00FFFFFF
+    logon_units_per_week: 168
+    lsarpc_max_opnum: 130
+    samr_max_opnum: 77
+    enum_page: 100
+    membership: { group_attributes: 7 }
+    get_user_name: true
+    lookup_names3: true
+    unmapped_name: sid
+    # How smbd writes its answers.
+    empty_strings_have_buffers: true
+    strings_count_nul: true
+    wrong_kind_handle_status: true
+    referenced_domains_max_entries: 32
+    empty_domain_list_max_zero: true
+    domain_enum_rids_are_indexes: true
+    unmapped_name_zero_sid: true
+    unmapped_rid: 0xFFFFFFFF
+    display_sizes: [64, 32768]
+    domain_enum_context_zero: true
+    domain_miss_empty_sid: true
+    general_domain_name: NORTHWIND
+    name_info_domain_name: NWT-FS01
+    unmapped_sid_references_domain: true
+    account_domain_sid_unnamed: true
+    bad_handle_fault: 0x1C00001A
+    bad_stub_fault: 0x000006F7
+    # LsarQueryInformationPolicy2.
+    lsarpc_unimplemented: [46]
+    # LsarQueryInformationPolicy levels and LsarEnumerateTrustedDomains, as answered.
+    lsarpc_answers:
+      "7/1": "000002000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      "7/2": "0000020002000000010000000400020007000000070000000300000003000000030000000300000003000000030000000300000000000000"
+      "7/6": "00000200060000000300000000000000"
+      "7/10": "000000000d0000c0"
+      "7/12": "000002000c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000030000c0"
+      "13": "ffffffff00000000000000001a000080"
+    # What `rpcclient lsaenumsid` listed.
+    lsa_accounts:
+      [S-1-5-32-550, S-1-5-32-548, S-1-5-32-551, S-1-5-32-549, S-1-5-32-544, S-1-1-0]
   max_xmit_frag: 4280
   max_recv_frag: 4280
   assoc_group_id: { start: 0, step: 0, random_mask: 0x0007FFFF }
@@ -358,6 +567,24 @@ rpc:
   # NetrShareGetInfo of an unknown share: WERR_INVALID_NAME (rpcclient netsharegetinfo nosuch).
   werr_net_name_not_found: 123
   admin_levels: []
+  # NetrServerGetInfo level 102 and an unknown level, and NetrSessionEnum for a session
+  # without administrator rights (behaviour/rpc.json, cases srvsvc_*).
+  server_info_102:
+    users: 0xFFFFFFFF
+    disc: 15
+    hidden: false
+    announce: 240
+    anndelta: 3000
+    licenses: 100000
+    userpath: 'C:\'
+  server_info_unknown_level_bare: true
+  session_enum_status: 5
+  # behaviour/rpc.json, cases enumerations_* and wksta_users_* (every caller alike).
+  server_disks: ['C:']
+  connection_enum: { status: 5 }
+  file_enum: { status: 5, levels: { 2: 124 } }
+  wksta_user_enum: { status: 5 }
+  remote_tod: { timezone: 0, tinterval: 10000 }
   transceive_interim: bind
   interim_pad: 0x21
   share_level_2: true
@@ -621,13 +848,33 @@ rpc:
 ioctl:
   validate_negotiate: { action: respond }
   validate_negotiate_311: { action: respond }
+  # behaviour/ cases ioctl_*, among them ioctl_sweep_*: each code on a file, a directory, a
+  # named pipe and with no file.
   statuses:
-    - { ctl_code: 0x00060194, status: 0xC0000225 }   # FSCTL_DFS_GET_REFERRALS
-    # behaviour/ cases ioctl_*.
+    # FSCTL_DFS_GET_REFERRALS with a path, and without input.
+    - { ctl_code: 0x00060194, status: 0xC0000225, no_input: 0xC000000D }
+    - { ctl_code: 0x000601B0, status: 0xC000000D, no_file: 0xC0000010 }   # DFS_GET_REFERRALS_EX
+    - { ctl_code: 0x00110018, status: 0xC000000D, no_file: 0xC0000010 }   # PIPE_WAIT
+    - { ctl_code: 0x001401FC, status: 0xC000000D }   # QUERY_NETWORK_INTERFACE_INFO with a file
+    - { ctl_code: 0x0011C017, status: 0xC00000BB }   # PIPE_TRANSCEIVE on a file
+    - { ctl_code: 0x0009003C, status: 0xC0000010, min_output: 2, short_status: 0xC00000E8 }
+    - { ctl_code: 0x00090078, status: 0xC000000D }
+    - { ctl_code: 0x0009008F, status: 0xC000000D }
     - { ctl_code: 0x000900A8, status: 0xC0000275 }   # FSCTL_GET_REPARSE_POINT
-    - { ctl_code: 0x000900A4, status: 0xC0000206 }   # FSCTL_SET_REPARSE_POINT, on a file
-    - { ctl_code: 0x0009C040, status: 0xC000000D }   # FSCTL_SET_COMPRESSION, no input
+    - { ctl_code: 0x000900AC, status: 0xC0000275 }   # FSCTL_DELETE_REPARSE_POINT
+    # FSCTL_SET_REPARSE_POINT: malformed data, then none.
+    - { ctl_code: 0x000900A4, status: 0xC0000278, no_input: 0xC0000206, directory: 0xC0000022, pipe: 0xC0000022 }
+    - { ctl_code: 0x000900C4, status: 0xC000000D, pipe: 0xC00000A2 }   # FSCTL_SET_SPARSE
+    - { ctl_code: 0x000940CF, status: 0xC000000D }   # FSCTL_QUERY_ALLOCATED_RANGES
+    - { ctl_code: 0x000980C8, status: 0xC000000D }   # FSCTL_SET_ZERO_DATA
+    - { ctl_code: 0x0009C040, status: 0xC000000D }   # FSCTL_SET_COMPRESSION
+    - { ctl_code: 0x00098344, status: 0xC0000010 }
+    - { ctl_code: 0x001440F2, status: 0xC000000D }   # FSCTL_SRV_COPYCHUNK
+    - { ctl_code: 0x001480F2, status: 0xC000000D }
+    # FSCTL_SRV_ENUMERATE_SNAPSHOTS.
+    - { ctl_code: 0x00144064, status: 0xC0000010, pipe: 0xC000019C, min_output: 16, short_status: 0xC000000D }
   default_status: 0xC0000010
+  pipe_default_status: 0xC000019C
   validate_negotiate_without_session: true
   # behaviour/ cases ioctl_*: what smbd serves on a file, its copy limits, and the one
   # interface it lists (index 11, 10 Gbit/s).
@@ -637,6 +884,10 @@ ioctl:
     allocated_ranges: true
     zero_data: true
     compression: true
+    set_compression: true
+    reparse_points: true
+    # The volume object id IPC$ answers a pipe's object id with.
+    on_pipes: "b0f1971d32a21bf405f55123dfce35c6"
     copy_chunk: { max_chunks: 256, max_chunk_bytes: 1048576, max_total_bytes: 16777216 }
   network_interface: { interface_index: 11, capability: 0, link_speed: 10000000000 }
 
@@ -683,6 +934,12 @@ status:
   no_common_dialect: 0xC00000BB
   lock_not_granted: 0xC0000055
   invalid_oplock_protocol: 0xC00000E3
+  # behaviour/session2.json: share modes (cases share_*, lease_share_conflict) and a second
+  # acknowledgement of a lease break (lease_acks).
+  sharing_violation: 0xC0000043
+  lease_not_breaking: 0xC0000001
+  # session2.json: a delete disposition keeps the file until its last handle closes.
+  delete_pending: 0xC0000056
   unexpected_io_error: 0xC00000E9
   no_preauth_hash_overlap: 0xC05D0000
   unknown_command: 0xC000000D
@@ -732,356 +989,20 @@ pipes:
         default: true
         request: "000000000000000000000000010000000000000000000000000000000000000000000000f4010000"
         response: "000000000000000000000000000000000000000012000000f40100000000000012000000000000000000000000000000000000000100000000000000090000006576656e746c6f6700000000000000000000000000000000000000000200000000000000070000006e74737663730000000000000000000000000000000000000300000000000000070000006e747376637300000000000000000000000000000000000004000000000000001300000046696c655365727665725673734167656e740000000000000000000000000000000000000500000000000000070000006d647373766300000000000000000000000000000000000006000000000000000700000077696e7265670000000000000000000000000000000000000700000000000000070000007372767376630000000000000000000000000000000000000800000000000000070000006c73617270630000000000000000000000000000000000000900000000000000070000006c73617270630000000000000000000000000000000000000a000000000000000800000073706f6f6c737300000000000000000000000000000000000b000000000000000900000065706d617070657200000000000000000000000000000000000000000c0000000000000007000000776b737376630000000000000000000000000000000000000d000000000000000700000073766363746c0000000000000000000000000000000000000e000000000000000500000073616d7200000000000000000000000000000000000000000f000000000000000d000000696e697473687574646f776e00000000000000000000000000000000000000001000000000000000080000006473736574757000000000000000000000000000000000001100000000000000080000006473736574757000000000000000000000000000000000001200000000000000070000006e657464667300005500000055000000050013000ddc3f27822ae3c3183f78827929dc23ea00000200000013000d045d888aeb1cc9119fe808002b10486002000200000001000b0200000001000f0f005c706970655c6576656e746c6f67000100110100000000005300000053000000050013000d404e9f8d3da0ce118f6908003e30051b01000200000013000d045d888aeb1cc9119fe808002b10486002000200000001000b0200000001000f0d005c706970655c6e747376637300010011010000005500000055000000050013000d404e9f8d3da0ce118f6908003e30051b01000200000013000d045d888aeb1cc9119fe808002b10486002000200000001000b0200000001000f0f005c706970655c706c7567706c6179000100110100000000005800000058000000050013000d3c65e0a844278943a61d7373df8b229201000200000013000d045d888aeb1cc9119fe808002b10486002000200000001000b0200000001000f12005c706970655c4673736167656e74527063000100110100005300000053000000050013000dfb855d8854c76240a0e76872ce0064f402000200000013000d045d888aeb1cc9119fe808002b10486002000200000001000b0200000001000f0d005c706970655c6d647373766300010011010000005300000053000000050013000d01d08c334422f131aaaa90003800100301000200000013000d045d888aeb1cc9119fe808002b10486002000200000001000b0200000001000f0d005c706970655c77696e72656700010011010000005300000053000000050013000dc84f324b7016d30112785a47bf6ee18803000200000013000d045d888aeb1cc9119fe808002b10486002000200000001000b0200000001000f0d005c706970655c73727673766300010011010000005300000053000000050013000d785734123412cdabef000123456789ab00000200000013000d045d888aeb1cc9119fe808002b10486002000200000001000b0200000001000f0d005c706970655c6c736172706300010011010000005200000052000000050013000d785734123412cdabef000123456789ab00000200000013000d045d888aeb1cc9119fe808002b10486002000200000001000b0200000001000f0c005c706970655c6c736173730001001101000000005400000054000000050013000d785634123412cdabef000123456789ab01000200000013000d045d888aeb1cc9119fe808002b10486002000200000001000b0200000001000f0e005c706970655c73706f6f6c7373000100110100005500000055000000050013000d0883afe11f5dc91191a408002b14a0fa03000200000013000d045d888aeb1cc9119fe808002b10486002000200000001000b0200000001000f0f005c706970655c65706d6170706572000100110100000000005300000053000000050013000d98d0ff6b12a11036983346c3f87e345a01000200000013000d045d888aeb1cc9119fe808002b10486002000200000001000b0200000001000f0d005c706970655c776b7373766300010011010000005300000053000000050013000d81bb7a364498f135ad3298f03800100302000200000013000d045d888aeb1cc9119fe808002b10486002000200000001000b0200000001000f0d005c706970655c73766363746c00010011010000005100000051000000050013000d785734123412cdabef000123456789ac01000200000013000d045d888aeb1cc9119fe808002b10486002000200000001000b0200000001000f0b005c706970655c73616d72000100110100000000005900000059000000050013000dc0e04d89550dd311a32200c04fa321a101000200000013000d045d888aeb1cc9119fe808002b10486002000200000001000b0200000001000f13005c706970655c496e697453687574646f776e000100110100000000005300000053000000050013000d6a2819390cb1d0119ba800c04fd92ef500000200000013000d045d888aeb1cc9119fe808002b10486002000200000001000b0200000001000f0d005c706970655c6c736172706300010011010000005200000052000000050013000d6a2819390cb1d0119ba800c04fd92ef500000200000013000d045d888aeb1cc9119fe808002b10486002000200000001000b0200000001000f0c005c706970655c6c736173730001001101000000005300000053000000050013000de042c74f104acf11827300aa004ae67303000200000013000d045d888aeb1cc9119fe808002b10486002000200000001000b0200000001000f0d005c706970655c6e65746466730001001101000000d6a0c916"
+  # RpcEnumPrinters with no buffer: no printers (behaviour/rpc.json, case spoolss_user).
+  - name: spoolss
+    service: transcript
+    interfaces: [{ uuid: 12345678-1234-abcd-ef00-0123456789ab, version_major: 1, version_minor: 0 }]
+    transcript:
+      - interface: 0
+        opnum: 0
+        default: true
+        request: "0200000000000000010000000000000000000000"
+        response: "00000000000000000000000000000000"
+  # Served natively from `rpc.directory` (captured with behaviour/rpc_probe.py).
   - name: lsarpc
-    service: transcript
-    interfaces:
-      - { uuid: 12345778-1234-abcd-ef00-0123456789ab, version_major: 0, version_minor: 0 }
-    transcript:
-      - interface: 0
-        opnum: 6
-        default: true
-        request: "000002005c0000001800000000000000000000000000000000000000040002000c0000000200010000000002"
-        response: "010000007d85fa52b57b26458c17d0ed7594319100000000"
-        response_handles: [0]
-      - interface: 0
-        opnum: 7
-        default: true
-        request: "010000007d85fa52b57b26458c17d0ed759431910300"
-        request_handles: [0]
-        response: "00000200030000001200140004000200000000000a00000000000000090000004e004f00520054004800570049004e004400000000000000"
-      - interface: 0
-        opnum: 0
-        default: true
-        request: "010000007d85fa52b57b26458c17d0ed75943191"
-        request_handles: [0]
-        response: "000000000000000000000000000000000000000000000000"
-      - interface: 0
-        opnum: 6
-        request: "000002005c0000001800000000000000000000000000000000000000040002000c0000000200010000080000"
-        response: "010000005d05eec0fcd7f94390f98ecf9660fdcb00000000"
-        response_handles: [0]
-      - interface: 0
-        opnum: 14
-        default: true
-        request: "010000005d05eec0fcd7f94390f98ecf9660fdcb01000000010000000c000c00000002000600000000000000060000006a0073006d0069007400680000000000000000000100000000000000"
-        request_handles: [0]
-        response: "0400020001000000080002002000000001000000100012000c000200100002000900000000000000080000004e00570054002d00460053003000310004000000010400000000000515000000e1c6ed8f93ca70342d942bf501000000140002000100000001000000e8030000000000000100000000000000"
-      - interface: 0
-        opnum: 0
-        request: "010000005d05eec0fcd7f94390f98ecf9660fdcb"
-        request_handles: [0]
-        response: "000000000000000000000000000000000000000000000000"
-      - interface: 0
-        opnum: 2
-        default: true
-        request: "010000007d85fa52b57b26458c17d0ed759431910000000000100000"
-        request_handles: [0]
-        response: "090000000900000000000200090000003200340004000200060000000000000030003200080002000900000000000000220024000c0002001100000000000000240026001000020012000000000000003200340014000200180000000000000030003200180002000110000000000000260028001c00020002100000000000002e003000200002000310000000000000260028002400020008000000000000001a0000000000000019000000530065004d0061006300680069006e0065004100630063006f0075006e007400500072006900760069006c00650067006500000019000000000000001800000053006500540061006b0065004f0077006e00650072007300680069007000500072006900760069006c00650067006500120000000000000011000000530065004200610063006b0075007000500072006900760069006c0065006700650000001300000000000000120000005300650052006500730074006f0072006500500072006900760069006c006500670065001a000000000000001900000053006500520065006d006f0074006500530068007500740064006f0077006e00500072006900760069006c006500670065000000190000000000000018000000530065005000720069006e0074004f00700065007200610074006f007200500072006900760069006c006500670065001400000000000000130000005300650041006400640055007300650072007300500072006900760069006c006500670065000000180000000000000017000000530065004400690073006b004f00700065007200610074006f007200500072006900760069006c0065006700650000001400000000000000130000005300650053006500630075007200690074007900500072006900760069006c00650067006500000000000000"
-      - interface: 0
-        opnum: 44
-        default: true
-        request: "0000000000000000000000000000000000000000000000000000000000080002"
-        response: "01000000ff6bf6606c14ee4d8b326cd6605fe0a900000000"
-        response_handles: [0]
-      - interface: 0
-        opnum: 46
-        default: true
-        request: "01000000ff6bf6606c14ee4d8b326cd6605fe0a90500"
-        request_handles: [0]
-        fault: 0x1C010002
+    service: lsarpc
+    interfaces: [{ uuid: 12345778-1234-abcd-ef00-0123456789ab, version_major: 0, version_minor: 0 }]
   - name: samr
-    service: transcript
-    interfaces:
-      - { uuid: 12345778-1234-abcd-ef00-0123456789ac, version_major: 1, version_minor: 0 }
-    transcript:
-      - interface: 0
-        opnum: 64
-        default: true
-        request: "000002002100000000000000210000005c005c0046005300300031002e004e004f00520054004800570049004e0044002d00540052004100440049004e0047002e004500580041004d0050004c004500000000000000000201000000010000000200000000000000"
-        response: "0100000001000000030000000000000000000000f24c737ee0121b48b7462ed1e16b975100000000"
-        response_handles: [16]
-      - interface: 0
-        opnum: 6
-        default: true
-        request: "00000000f24c737ee0121b48b7462ed1e16b975100000000ffff0000"
-        request_handles: [0]
-        response: "0000000000000200020000000400020002000000000000001000100008000200010000000e000e000c0002000800000000000000080000004e00570054002d0046005300300031000700000000000000070000004200750069006c00740069006e0000000200000000000000"
-      - interface: 0
-        opnum: 5
-        default: true
-        request: "00000000f24c737ee0121b48b7462ed1e16b975110001000000002000800000000000000080000004e00570054002d004600530030003100"
-        request_handles: [0]
-        response: "0400020004000000010400000000000515000000e1c6ed8f93ca70342d942bf500000000"
-      - interface: 0
-        opnum: 7
-        default: true
-        request: "00000000f24c737ee0121b48b7462ed1e16b97510000000204000000010400000000000515000000e1c6ed8f93ca70342d942bf5"
-        request_handles: [0]
-        response: "0100000044cd1bdb7f0e6d4e95834a9b578f83ef00000000"
-        response_handles: [0]
-      - interface: 0
-        opnum: 13
-        default: true
-        request: "0100000044cd1bdb7f0e6d4e95834a9b578f83ef0000000010000000ffff0000"
-        request_handles: [0]
-        response: "0200000000000200020000000400020002000000e80300000c000c0008000200e90300000c000c000c0002000600000000000000060000006a0073006d006900740068000600000000000000060000006d006c006f00700065007a000200000000000000"
-      - interface: 0
-        opnum: 1
-        default: true
-        request: "0100000044cd1bdb7f0e6d4e95834a9b578f83ef"
-        request_handles: [0]
-        response: "000000000000000000000000000000000000000000000000"
-      - interface: 0
-        opnum: 1
-        request: "00000000f24c737ee0121b48b7462ed1e16b9751"
-        request_handles: [0]
-        response: "000000000000000000000000000000000000000000000000"
-      - interface: 0
-        opnum: 8
-        default: true
-        request: "0100000044cd1bdb7f0e6d4e95834a9b578f83ef0200"
-        request_handles: [0]
-        response: "00000200020000007f969800806967ff56005600040002001200120008000200100010000c0002007672226b000000000100000003000000010000000200000000000000000000002b000000000000002b000000530061006d0062006100200034002e00320032002e00310031002d00440065006200690061006e002d0034002e00320032002e00310031002b0064006600730067002d0030002b00640065006200310033007500310000000900000000000000090000004e004f00520054004800570049004e00440000000800000000000000080000004e00570054002d00460053003000310000000000"
-      - interface: 0
-        opnum: 11
-        default: true
-        request: "0100000044cd1bdb7f0e6d4e95834a9b578f83ef00000000ffff0000"
-        request_handles: [0]
-        response: "000000000000020000000000000000000000000000000000"
-      - interface: 0
-        opnum: 56
-        default: true
-        request: "000002000000000000000000"
-        response: "050000000000000000000000"
-      - interface: 0
-        opnum: 34
-        default: true
-        request: "0100000044cd1bdb7f0e6d4e95834a9b578f83ef00000002e8030000"
-        request_handles: [0]
-        response: "0200000043fb28044aa9334aa8ae55a68b787e5f00000000"
-        response_handles: [0]
-      - interface: 0
-        opnum: 36
-        default: true
-        request: "0200000043fb28044aa9334aa8ae55a68b787e5f1500"
-        request_handles: [0]
-        response: "0000020015000000000000000000000080a94b3e3bcde701804e1e004c8ddd0180a94b3e3bcde701804e1e004c8ddd01ffffffffffffff7f0c000c00040002001400140008000200220022000c000200000000001000020000000000140002003200320018000200000000001c0002000000000020000200000000002400020000000000280002000000000000000000000000000000000000000000000000000000000000000000e80300000102000010000000ffffff00a80000002c0002000000000000000000000000000600000000000000060000006a0073006d006900740068000a000000000000000a0000004a006f0068006e00200053006d006900740068001100000000000000110000005c005c004e00570054002d0046005300300031005c006a0073006d0069007400680000000000000000000000000000000000000000000000000000001900000000000000190000005c005c004e00570054002d0046005300300031005c006a0073006d006900740068005c00700072006f00660069006c0065000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ec0400000000000015000000ffffffffffffffffffffffffffffffffffffffffff00000000000000"
-      - interface: 0
-        opnum: 1
-        request: "0200000043fb28044aa9334aa8ae55a68b787e5f"
-        request_handles: [0]
-        response: "000000000000000000000000000000000000000000000000"
-      - interface: 0
-        opnum: 0
-        default: true
-        request: "dec800000000000000000002"
-        response: "00000000f152e4c2abac6d4db4fd965e770d7d4d00000000"
-        response_handles: [0]
-      - interface: 0
-        opnum: 6
-        request: "00000000f152e4c2abac6d4db4fd965e770d7d4d00000000ffffffff"
-        request_handles: [0]
-        response: "0000000000000200020000000400020002000000000000001000100008000200010000000e000e000c0002000800000000000000080000004e00570054002d0046005300300031000700000000000000070000004200750069006c00740069006e0000000200000000000000"
-      - interface: 0
-        opnum: 5
-        request: "00000000f152e4c2abac6d4db4fd965e770d7d4d10001000f7b600000800000000000000080000004e00570054002d004600530030003100"
-        request_handles: [0]
-        response: "0400020004000000010400000000000515000000e1c6ed8f93ca70342d942bf500000000"
-      - interface: 0
-        opnum: 7
-        request: "00000000f152e4c2abac6d4db4fd965e770d7d4d0000000204000000010400000000000515000000e1c6ed8f93ca70342d942bf5"
-        request_handles: [0]
-        response: "010000007aa1548918ca7b4393dd27d7ce1f46da00000000"
-        response_handles: [0]
-      - interface: 0
-        opnum: 13
-        request: "010000007aa1548918ca7b4393dd27d7ce1f46da0000000010000000ffffffff"
-        request_handles: [0]
-        response: "0200000000000200020000000400020002000000e80300000c000c0008000200e90300000c000c000c0002000600000000000000060000006a0073006d006900740068000600000000000000060000006d006c006f00700065007a000200000000000000"
-      - interface: 0
-        opnum: 34
-        request: "010000007aa1548918ca7b4393dd27d7ce1f46da00000002e8030000"
-        request_handles: [0]
-        response: "02000000248f462f6dedf44095ce0c2d562d7a7700000000"
-        response_handles: [0]
-      - interface: 0
-        opnum: 47
-        default: true
-        request: "02000000248f462f6dedf44095ce0c2d562d7a771500"
-        request_handles: [0]
-        response: "0000020015000000000000000000000080a94b3e3bcde701804e1e004c8ddd0180a94b3e3bcde701804e1e004c8ddd01ffffffffffffff7f0c000c00040002001400140008000200220022000c000200000000001000020000000000140002003200320018000200000000001c0002000000000020000200000000002400020000000000280002000000000000000000000000000000000000000000000000000000000000000000e80300000102000010000000ffffff00a80000002c0002000000000000000000000000000600000000000000060000006a0073006d006900740068000a000000000000000a0000004a006f0068006e00200053006d006900740068001100000000000000110000005c005c004e00570054002d0046005300300031005c006a0073006d0069007400680000000000000000000000000000000000000000000000000000001900000000000000190000005c005c004e00570054002d0046005300300031005c006a0073006d006900740068005c00700072006f00660069006c0065000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ec0400000000000015000000ffffffffffffffffffffffffffffffffffffffffff00000000000000"
-      - interface: 0
-        opnum: 1
-        request: "02000000248f462f6dedf44095ce0c2d562d7a7700000000"
-        request_handles: [0]
-        response: "000000000000000000000000000000000000000000000000"
-      - interface: 0
-        opnum: 34
-        request: "010000007aa1548918ca7b4393dd27d7ce1f46da00000002e9030000"
-        request_handles: [0]
-        response: "020000003f865640f1ae3542a0aa60ded0e770d900000000"
-        response_handles: [0]
-      - interface: 0
-        opnum: 47
-        request: "020000003f865640f1ae3542a0aa60ded0e770d91500"
-        request_handles: [0]
-        response: "0000020015000000000000000000000080a94b3e3bcde701804e1e004c8ddd0180a94b3e3bcde701804e1e004c8ddd01ffffffffffffff7f0c000c00040002001600160008000200220022000c000200000000001000020000000000140002003200320018000200000000001c0002000000000020000200000000002400020000000000280002000000000000000000000000000000000000000000000000000000000000000000e90300000102000010000000ffffff00a80000002c0002000000000000000000000000000600000000000000060000006d006c006f00700065007a000b000000000000000b0000004d00610072006900610020004c006f00700065007a0000001100000000000000110000005c005c004e00570054002d0046005300300031005c006d006c006f00700065007a0000000000000000000000000000000000000000000000000000001900000000000000190000005c005c004e00570054002d0046005300300031005c006d006c006f00700065007a005c00700072006f00660069006c0065000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ec0400000000000015000000ffffffffffffffffffffffffffffffffffffffffff00000000000000"
-      - interface: 0
-        opnum: 1
-        request: "020000003f865640f1ae3542a0aa60ded0e770d900000000"
-        request_handles: [0]
-        response: "000000000000000000000000000000000000000000000000"
-      - interface: 0
-        opnum: 57
-        default: true
-        request: "fd1000000100000000000000010000000000bfbf00000002"
-        response: "00000000b9c72dc7b02f954f95c77178b065247700000000"
-        response_handles: [0]
-      - interface: 0
-        opnum: 6
-        request: "00000000b9c72dc7b02f954f95c77178b065247700000000f4010000"
-        request_handles: [0]
-        response: "0000000000000200020000000400020002000000000000001000100008000200010000000e000e000c0002000800000000000000080000004e00570054002d0046005300300031000700000000000000070000004200750069006c00740069006e0000000200000000000000"
-      - interface: 0
-        opnum: 5
-        request: "00000000b9c72dc7b02f954f95c77178b06524771000100097b400000800000000000000080000004e00570054002d004600530030003100"
-        request_handles: [0]
-        response: "0400020004000000010400000000000515000000e1c6ed8f93ca70342d942bf500000000"
-      - interface: 0
-        opnum: 7
-        request: "00000000b9c72dc7b02f954f95c77178b06524770000000204000000010400000000000515000000e1c6ed8f93ca70342d942bf5"
-        request_handles: [0]
-        response: "01000000568638a5351fb343a81cc1a30202a0eb00000000"
-        response_handles: [0]
-      - interface: 0
-        opnum: 13
-        request: "01000000568638a5351fb343a81cc1a30202a0eb0000000010000000ffffffff"
-        request_handles: [0]
-        response: "0200000000000200020000000400020002000000e80300000c000c0008000200e90300000c000c000c0002000600000000000000060000006a0073006d006900740068000600000000000000060000006d006c006f00700065007a000200000000000000"
-      - interface: 0
-        opnum: 34
-        request: "01000000568638a5351fb343a81cc1a30202a0eb00000002e8030000"
-        request_handles: [0]
-        response: "02000000b48a8d88ca2ae94a9e9e2fad7e17f88d00000000"
-        response_handles: [0]
-      - interface: 0
-        opnum: 47
-        request: "02000000b48a8d88ca2ae94a9e9e2fad7e17f88d1500"
-        request_handles: [0]
-        response: "0000020015000000000000000000000080a94b3e3bcde701804e1e004c8ddd0180a94b3e3bcde701804e1e004c8ddd01ffffffffffffff7f0c000c00040002001400140008000200220022000c000200000000001000020000000000140002003200320018000200000000001c0002000000000020000200000000002400020000000000280002000000000000000000000000000000000000000000000000000000000000000000e80300000102000010000000ffffff00a80000002c0002000000000000000000000000000600000000000000060000006a0073006d006900740068000a000000000000000a0000004a006f0068006e00200053006d006900740068001100000000000000110000005c005c004e00570054002d0046005300300031005c006a0073006d0069007400680000000000000000000000000000000000000000000000000000001900000000000000190000005c005c004e00570054002d0046005300300031005c006a0073006d006900740068005c00700072006f00660069006c0065000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ec0400000000000015000000ffffffffffffffffffffffffffffffffffffffffff00000000000000"
-      - interface: 0
-        opnum: 1
-        request: "02000000b48a8d88ca2ae94a9e9e2fad7e17f88d00000000"
-        request_handles: [0]
-        response: "000000000000000000000000000000000000000000000000"
-      - interface: 0
-        opnum: 34
-        request: "01000000568638a5351fb343a81cc1a30202a0eb00000002e9030000"
-        request_handles: [0]
-        response: "02000000daf2c4707879034195194d9fc12a9dac00000000"
-        response_handles: [0]
-      - interface: 0
-        opnum: 47
-        request: "02000000daf2c4707879034195194d9fc12a9dac1500"
-        request_handles: [0]
-        response: "0000020015000000000000000000000080a94b3e3bcde701804e1e004c8ddd0180a94b3e3bcde701804e1e004c8ddd01ffffffffffffff7f0c000c00040002001600160008000200220022000c000200000000001000020000000000140002003200320018000200000000001c0002000000000020000200000000002400020000000000280002000000000000000000000000000000000000000000000000000000000000000000e90300000102000010000000ffffff00a80000002c0002000000000000000000000000000600000000000000060000006d006c006f00700065007a000b000000000000000b0000004d00610072006900610020004c006f00700065007a0000001100000000000000110000005c005c004e00570054002d0046005300300031005c006d006c006f00700065007a0000000000000000000000000000000000000000000000000000001900000000000000190000005c005c004e00570054002d0046005300300031005c006d006c006f00700065007a005c00700072006f00660069006c0065000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ec0400000000000015000000ffffffffffffffffffffffffffffffffffffffffff00000000000000"
-      - interface: 0
-        opnum: 1
-        request: "02000000daf2c4707879034195194d9fc12a9dac00000000"
-        request_handles: [0]
-        response: "000000000000000000000000000000000000000000000000"
-      - interface: 0
-        opnum: 57
-        request: "1e4000000100000000000000010000000000bfbf00000002"
-        response: "000000000302797504e67242883e44a2273c8d1d00000000"
-        response_handles: [0]
-      - interface: 0
-        opnum: 6
-        request: "000000000302797504e67242883e44a2273c8d1d00000000f4010000"
-        request_handles: [0]
-        response: "0000000000000200020000000400020002000000000000001000100008000200010000000e000e000c0002000800000000000000080000004e00570054002d0046005300300031000700000000000000070000004200750069006c00740069006e0000000200000000000000"
-      - interface: 0
-        opnum: 5
-        request: "000000000302797504e67242883e44a2273c8d1d10001000cf1600000800000000000000080000004e00570054002d004600530030003100"
-        request_handles: [0]
-        response: "0400020004000000010400000000000515000000e1c6ed8f93ca70342d942bf500000000"
-      - interface: 0
-        opnum: 7
-        request: "000000000302797504e67242883e44a2273c8d1d0000000204000000010400000000000515000000e1c6ed8f93ca70342d942bf5"
-        request_handles: [0]
-        response: "01000000b7cb6ccb01df9c49bd077cc9873d5e9900000000"
-        response_handles: [0]
-      - interface: 0
-        opnum: 46
-        default: true
-        request: "01000000b7cb6ccb01df9c49bd077cc9873d5e990100"
-        request_handles: [0]
-        response: "000002000100000005000000000000007f969800806967ff000000000000000000000000"
-      - interface: 0
-        opnum: 46
-        request: "01000000b7cb6ccb01df9c49bd077cc9873d5e990c00"
-        request_handles: [0]
-        response: "000002000c000000ffcb1dcffbffffffffcb1dcffbffffff0000000000000000"
-      - interface: 0
-        opnum: 46
-        request: "01000000b7cb6ccb01df9c49bd077cc9873d5e990300"
-        request_handles: [0]
-        response: "00000200030000007f969800806967ff00000000"
-      - interface: 0
-        opnum: 57
-        request: "753600000100000000000000010000000000bfbf00000002"
-        response: "00000000a6939cf02fb7dd42884898921a048adf00000000"
-        response_handles: [0]
-      - interface: 0
-        opnum: 6
-        request: "00000000a6939cf02fb7dd42884898921a048adf00000000f4010000"
-        request_handles: [0]
-        response: "0000000000000200020000000400020002000000000000001000100008000200010000000e000e000c0002000800000000000000080000004e00570054002d0046005300300031000700000000000000070000004200750069006c00740069006e0000000200000000000000"
-      - interface: 0
-        opnum: 5
-        request: "00000000a6939cf02fb7dd42884898921a048adf10001000535300000800000000000000080000004e00570054002d004600530030003100"
-        request_handles: [0]
-        response: "0400020004000000010400000000000515000000e1c6ed8f93ca70342d942bf500000000"
-      - interface: 0
-        opnum: 7
-        request: "00000000a6939cf02fb7dd42884898921a048adf0000000204000000010400000000000515000000e1c6ed8f93ca70342d942bf5"
-        request_handles: [0]
-        response: "010000007e390cd43eccfb46ad23ff1b01591c0d00000000"
-        response_handles: [0]
-      - interface: 0
-        opnum: 13
-        request: "010000007e390cd43eccfb46ad23ff1b01591c0d0000000010000000ffffffff"
-        request_handles: [0]
-        response: "0200000000000200020000000400020002000000e80300000c000c0008000200e90300000c000c000c0002000600000000000000060000006a0073006d006900740068000600000000000000060000006d006c006f00700065007a000200000000000000"
-      - interface: 0
-        opnum: 34
-        request: "010000007e390cd43eccfb46ad23ff1b01591c0d00000002e8030000"
-        request_handles: [0]
-        response: "020000006ba7eb49a882a7489aaed6a975e1c47300000000"
-        response_handles: [0]
-      - interface: 0
-        opnum: 47
-        request: "020000006ba7eb49a882a7489aaed6a975e1c4731500"
-        request_handles: [0]
-        response: "0000020015000000000000000000000080a94b3e3bcde701804e1e004c8ddd0180a94b3e3bcde701804e1e004c8ddd01ffffffffffffff7f0c000c00040002001400140008000200220022000c000200000000001000020000000000140002003200320018000200000000001c0002000000000020000200000000002400020000000000280002000000000000000000000000000000000000000000000000000000000000000000e80300000102000010000000ffffff00a80000002c0002000000000000000000000000000600000000000000060000006a0073006d006900740068000a000000000000000a0000004a006f0068006e00200053006d006900740068001100000000000000110000005c005c004e00570054002d0046005300300031005c006a0073006d0069007400680000000000000000000000000000000000000000000000000000001900000000000000190000005c005c004e00570054002d0046005300300031005c006a0073006d006900740068005c00700072006f00660069006c0065000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ec0400000000000015000000ffffffffffffffffffffffffffffffffffffffffff00000000000000"
-      - interface: 0
-        opnum: 1
-        request: "020000006ba7eb49a882a7489aaed6a975e1c47300000000"
-        request_handles: [0]
-        response: "000000000000000000000000000000000000000000000000"
-      - interface: 0
-        opnum: 34
-        request: "010000007e390cd43eccfb46ad23ff1b01591c0d00000002e9030000"
-        request_handles: [0]
-        response: "02000000cccf8788ce7dc84e8718a6f589b9ae9600000000"
-        response_handles: [0]
-      - interface: 0
-        opnum: 47
-        request: "02000000cccf8788ce7dc84e8718a6f589b9ae961500"
-        request_handles: [0]
-        response: "0000020015000000000000000000000080a94b3e3bcde701804e1e004c8ddd0180a94b3e3bcde701804e1e004c8ddd01ffffffffffffff7f0c000c00040002001600160008000200220022000c000200000000001000020000000000140002003200320018000200000000001c0002000000000020000200000000002400020000000000280002000000000000000000000000000000000000000000000000000000000000000000e90300000102000010000000ffffff00a80000002c0002000000000000000000000000000600000000000000060000006d006c006f00700065007a000b000000000000000b0000004d00610072006900610020004c006f00700065007a0000001100000000000000110000005c005c004e00570054002d0046005300300031005c006d006c006f00700065007a0000000000000000000000000000000000000000000000000000001900000000000000190000005c005c004e00570054002d0046005300300031005c006d006c006f00700065007a005c00700072006f00660069006c0065000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ec0400000000000015000000ffffffffffffffffffffffffffffffffffffffffff00000000000000"
-      - interface: 0
-        opnum: 1
-        request: "02000000cccf8788ce7dc84e8718a6f589b9ae9600000000"
-        request_handles: [0]
-        response: "000000000000000000000000000000000000000000000000"
+    service: samr
+    interfaces: [{ uuid: 12345778-1234-abcd-ef00-0123456789ac, version_major: 1, version_minor: 0 }]
