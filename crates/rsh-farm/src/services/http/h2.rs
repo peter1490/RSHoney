@@ -5,6 +5,9 @@
 //! * A request that is never handed over is recorded all the same, unanswered, with what had
 //!   arrived of it: its stream was reset or its connection ended first. So is an upload whose
 //!   body cannot be completed (the client closed its side); neither is shown to the profile.
+//! * A client that sends its requests and leaves at once resets the connection, and the
+//!   decoy's next write fails: what the client had sent before is read and handled all the
+//!   same, and what the engine writes from then on goes nowhere.
 //! * Requests with a body are handed over before it ([`H2Handler::stream_request`]):
 //!   - uploads are checked on their head (`Runtime::check_head`, early answers as on
 //!     HTTP/1), then their body is read as it arrives and recorded in bounded memory (the
@@ -21,6 +24,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -88,12 +92,41 @@ struct TapState {
     open: bool,
 }
 
-/// Copies the first [`TAP_BYTES`] bytes read from the client, and tells when the client
-/// closed its side.
+/// Copies the first [`TAP_BYTES`] bytes read from the client, tells when the client closed
+/// its side, and keeps the engine reading when a write finds the client gone.
 struct Tap {
     inner: BoxedIo,
     state: Arc<Mutex<TapState>>,
     eof: CancellationToken,
+    /// A write found the client gone. The engine stops at a failed write, with what the
+    /// client sent before it left still unread: from here writes are taken and dropped.
+    gone: Arc<AtomicBool>,
+}
+
+impl Tap {
+    /// `result` of a write, or `done` when it says that the client is gone.
+    fn unless_gone<T>(
+        &self,
+        result: Poll<std::io::Result<T>>,
+        done: T,
+    ) -> Poll<std::io::Result<T>> {
+        match result {
+            Poll::Ready(Err(e)) if client_gone(&e) => {
+                self.gone.store(true, Ordering::Release);
+                Poll::Ready(Ok(done))
+            }
+            other => other,
+        }
+    }
+}
+
+/// Whether a failed write says that nobody is there to be answered any more. Every other
+/// failure ends the connection as the engine decides.
+fn client_gone(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+    )
 }
 
 impl AsyncRead for Tap {
@@ -131,15 +164,27 @@ impl AsyncWrite for Tap {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        if self.gone.load(Ordering::Acquire) {
+            return Poll::Ready(Ok(buf.len()));
+        }
+        let r = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.unless_gone(r, buf.len())
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        if self.gone.load(Ordering::Acquire) {
+            return Poll::Ready(Ok(()));
+        }
+        let r = Pin::new(&mut self.inner).poll_flush(cx);
+        self.unless_gone(r, ())
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        if self.gone.load(Ordering::Acquire) {
+            return Poll::Ready(Ok(()));
+        }
+        let r = Pin::new(&mut self.inner).poll_shutdown(cx);
+        self.unless_gone(r, ())
     }
 
     fn poll_write_vectored(
@@ -147,7 +192,12 @@ impl AsyncWrite for Tap {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+        let all = bufs.iter().fold(0usize, |n, b| n.saturating_add(b.len()));
+        if self.gone.load(Ordering::Acquire) {
+            return Poll::Ready(Ok(all));
+        }
+        let r = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.unless_gone(r, all)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -427,10 +477,12 @@ pub async fn serve(
         tap: tap.clone(),
         eof: eof.clone(),
     });
+    let gone = Arc::new(AtomicBool::new(false));
     let io = Tap {
         inner: io,
         state: tap,
         eof,
+        gone: gone.clone(),
     };
     let run = rsh_http2::serve_connection(io, conn, persona, handler, ctx.env.clone());
     // Each branch drops the engine, and with it every handler, before it is run.
@@ -443,6 +495,11 @@ pub async fn serve(
             }
         },
         () = ctx.cancel.cancelled() => ("cancelled", None),
+    };
+    // The engine reached the end of what the client had sent, but the connection had broken.
+    let reason = match reason {
+        "client_closed" if gone.load(Ordering::Acquire) => "io_error",
+        other => other,
     };
     session.h2_closed(reason, requests);
     SessionEnd::reason(reason)

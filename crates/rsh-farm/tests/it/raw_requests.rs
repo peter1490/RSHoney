@@ -884,6 +884,58 @@ async fn an_http2_request_reset_before_it_is_read_is_accounted_for() {
     farm.stop().await;
 }
 
+/// The bytes of an HTTP/2 connection that asks for `path` once.
+fn h2_get_bytes(path: &str) -> Vec<u8> {
+    // HPACK: :method GET, :scheme https (indexed), :path and :authority as literals.
+    let mut block = vec![0x82, 0x87, 0x04];
+    block.push(u8::try_from(path.len()).unwrap_or(0));
+    block.extend_from_slice(path.as_bytes());
+    block.push(0x01);
+    block.push(u8::try_from(HOST.len()).unwrap_or(0));
+    block.extend_from_slice(HOST.as_bytes());
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    out.extend(frame(4, 0, 0, &[]));
+    out.extend(frame(1, 0x5, 1, &block));
+    out
+}
+
+/// A client that sends its request and is gone before any answer (one shot of a scanner or
+/// an exploit) has it recorded, over HTTP/2 as over HTTP/1.1. The decoy writes first over
+/// HTTP/2, finds the connection reset, and has to read what arrived all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_of_a_client_that_leaves_at_once_is_recorded() {
+    const CLIENTS: usize = 10;
+    for alpn in ["h2", "http/1.1"] {
+        let mut farm = Farm::start(FarmOpts::default()).await;
+        for i in 0..CLIENTS {
+            let path = format!("/left-at-once-{i}");
+            let mut tls = tls_connect(farm.https_addr(), &[alpn.as_bytes()]).await;
+            let out = if alpn == "h2" {
+                h2_get_bytes(&path)
+            } else {
+                format!("GET {path} HTTP/1.1\r\nHost: {HOST}\r\n\r\n").into_bytes()
+            };
+            tls.write_all(&out).await.unwrap_or_else(|e| panic!("{e}"));
+            tls.flush().await.unwrap_or_else(|e| panic!("{e}"));
+            drop(tls);
+        }
+        let events = farm.wait_summaries(CLIENTS).await;
+        assert_events_valid(&events);
+        // A connection that broke in its TLS handshake never carried its request here.
+        let carried = summaries(&events)
+            .iter()
+            .filter(|e| str_at(e, "/rshoney/connection/close_reason") != Some("tls_failed"))
+            .count();
+        assert!(carried > 0, "{alpn}: {events:?}");
+        let recorded: std::collections::BTreeSet<&str> = request_events(&events)
+            .iter()
+            .filter_map(|e| str_at(e, "/url/path"))
+            .collect();
+        assert_eq!(recorded.len(), carried, "{alpn}: {events:?}");
+        farm.stop().await;
+    }
+}
+
 /// The illustrative bundle with `interim` as its `interim/test.yaml`, in `dir`.
 fn bundle_with_interim(dir: &std::path::Path, interim: &str) -> std::path::PathBuf {
     let out = dir.join("interim-bundle");

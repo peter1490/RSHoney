@@ -80,7 +80,8 @@ twins.egress_check(&Decoy, &TwinKind) -> (Result<(), String>, Vec<String>);
 twin::fetch_policy(&FetchPolicy, &grants, &sessions) -> FetchPolicy;  twin::TwinDirectory (SessionDirectory);
 twins.note_actor(decoy, actor, QualifiedActor);  twins.first_byte_facts(decoy, actor, peer, session, exposure) -> SessionFacts;
 twin::ActorFactsSink::new(Arc<dyn EventSink>, Arc<TwinManager>)  // EventSink: feeds note_actor
-twins.remember_actors_in(Arc<dyn StateStore>);  twins.keeps_actors();  twins.recall_actor(decoy, actor).await;
+twins.remember_actors_in(Arc<dyn StateStore>);  twins.keeps_actors();
+twins.recall_actor(decoy, actor).await;   // before a twin decision, bounded; never on the event path
 twins.refused_pools() -> BTreeMap<pool, reasons>;
 twin::{pool_conflicts(&TwinsSection, &TwinPoolSpec, &KindConfig), desired_conflicts(&TwinsSection, &[TwinPoolSpec])} -> Vec<String>;
 twin::gateway_wiring(&TwinsSection, Option<&FakeNetSection>) -> Result<Vec<String>, String>;
@@ -519,7 +520,11 @@ login (`credentials` of the bundle, whatever their `when` says). HTTP/2 is alike
 stream the client resets (also in the middle of an upload) and for a client that leaves: the
 event says `answered: false`, `cause` (`client_reset`, `client_closed`, …) and
 `request_truncated: true` when the body was not all received. At most 256 such requests a
-connection; how many more there were is said in an anomaly. A Telnet client that leaves is
+connection; how many more there were is said in an anomaly. An HTTP/2 client that sends a
+request and is gone at once resets the connection, and the decoy's next write fails: what
+had arrived is read and handled all the same (profile, credentials, events), and the session
+closes with `io_error`. The response fields of such a request, over HTTP/1.1 as over HTTP/2,
+say what the decoy decided to send, not that it arrived. A Telnet client that leaves is
 handled alike: what was recorded but not served says `answered: false`, and commands say they
 were not executed. So do SQL Server batches, FTP commands, and MySQL and PostgreSQL
 statements (outcome `not_run`); a login among them has no decision. IMAP and POP3 commands
@@ -720,7 +725,11 @@ starts from the current time in microseconds. Two nodes must not share a produce
 installed): `e2e_http` (clear HTTP/1, TLS+HTTP/1, TLS+HTTP/2, curl, golden bytes, schema-valid
 events, manifests verify, state across requests and sessions, honey login, degraded miss,
 vuln annotations, honeytokens), `twin` (miss to a twin with both sides recorded, containment
-and recorder failures), `bus` (outage, spool, recovery without loss or duplicates),
+and recorder failures), `state_store` (a state store that does not answer delays and loses
+no event on a decoy with twins; what an actor showed is known after a restart of the node; the
+variables of a handler that returns no response are saved), `mysql_marks` (the MySQL handshake
+packet and the answer for another plugin are marked in the manifest and the events), `bus`
+(outage, spool, recovery without loss or duplicates),
 `reconcile` (add/change/remove, rollback, signature refusal, last good state across restart,
 desired-state drain), `core_delivery` (delivered content served and reported, restart without
 a control plane, only the affected decoys rebuilt, every refusal of a newer release or
@@ -801,6 +810,10 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   gives such a request's handler no writer; its event says `interim_not_sent` with how many
   were due. A stream reset before its handler first ran may be only counted
   (`requests_not_handled`), without its content.
+- The HTTP profile runtime keeps its counters and flows in the state store: a request whose
+  state cannot be read or written is a miss (`state_unavailable`), not the profile's answer,
+  and waits as long as the store takes to fail. So an HTTP decoy is not served as itself
+  while the store is away. This is not the twin-first memory, which holds nothing up.
 - The `access=credential` mark is missing from uploads and mail that hold a persona password
   and from data forwarded over SSH. The mark is a label: names a client chooses are escaped in
   it (`access%3Dcredential`).
@@ -820,11 +833,12 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   SMB scope.
 - Kill switches: the list names sensors and groups, not addresses; a node resolves them with
   the sensors and decoys of the last desired state it verified (and `frontend.tunnel`'s static
-  sensors). A switch on a sensor or group it has never heard of fails towards stopping: a
-  static sensor whose group the node does not know is stopped by any sensor-group switch in
-  force. Such targets are logged and counted (`kill_switch_unknown_targets`); the control
-  plane is not told, the report has no field for it. A switch on a decoy the node does not
-  serve is kept and applies if the decoy arrives. Nothing here was run against a
+  sensors). A group switch fails towards stopping: a static sensor whose group the node does
+  not know is stopped by any sensor-group switch in force. A switch on a sensor the node has
+  never heard of stops nothing on this node; it is kept and applies if the sensor appears.
+  Unknown sensors and groups are logged and counted (`kill_switch_unknown_targets`); the
+  control plane is not told, the report has no field for it. A switch on a decoy the node does
+  not serve is kept and applies if the decoy arrives. Nothing here was run against a
   deployed control plane: the list's signature, kind and wire form are shared code
   (`rsh_core::fleet::kill`), the HTTPS pull is the desired state's client.
 - HTTP/HTTPS, SSH, Telnet, SMTP, IMAP, POP3, SNMP and IKE are attached; see `SERVICES.md`
@@ -845,9 +859,16 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   on the decoy (accepted credentials, commands, HTTP exploit stages, MySQL misses after a
   honey login); the current session's own credentials come after its first byte. It is held
   in memory (4096 actors) and in the state store (`twins.actor_memory_secs`), so it survives
-  a restart only with `state.kind: bus_kv`; a store that does not answer within 2 s leaves the
-  connection unqualified. With `state.actor_key: none` nothing is remembered (warned at start
-  and by `--check`).
+  a restart only with `state.kind: bus_kv`. With `state.actor_key: none` nothing is remembered
+  (warned at start and by `--check`).
+- Twin-first memory and the state store: publishing an event never waits for the store, which
+  is read and written by tasks of their own. A decision (stream hand-over, RDP, an HTTP miss)
+  waits for the read for 2 s at most; after a read that fails or is not answered in time the
+  store is left alone for 10 s, and connections judged meanwhile have only what the process
+  remembers. A write that fails is made again at the actor's next login or command, not
+  before; a node that stops waits up to 5 s for the writes in flight. SSH forwarding does not
+  wait: it decides on what has been read since the connection opened. Tested with a store that
+  hangs in process and with the manager's unit tests, not against a NATS server that is away.
 - Egress: `controlled_callback` is not provided: a decoy that asks for it is refused, at
   build and by `--check`. `fetch_proxy` needs the twin's
   traffic tied to its session (a fixed `network.twin_address`, or a twin gateway naming the
@@ -868,8 +889,9 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   while serving is logged and the value is kept for the life of the process only.
 - A verdict covers one request: a request after the handshake, on the same connection and
   without `Authorization`, has none (the profile keeps the login with its own session or flow
-  state). A Digest login succeeds only where the profile's extractor has a `digest` scheme,
-  which verifies it against the honey accounts; the auth policy itself rejects Digest.
+  state). The farm verifies a Digest login the engine captures against the honey accounts and
+  reports it accepted or rejected; the profile sees that verdict (and answers a login) only
+  where its extractor has a `digest` scheme.
 - WASM handler state lives in the node's state store (not shared between nodes unless
   `state.kind: bus_kv`); `state.kind: bus_kv` with NATS needs the bus reachable at start.
   `handler_state.session_ttl_secs` and `actor_ttl_secs` count from the last time the handler

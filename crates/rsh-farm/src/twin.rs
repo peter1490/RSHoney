@@ -21,6 +21,11 @@
 //! `image_sha256`, `profile` and `dressed` fields are applied or refused ([`pool_conflicts`]):
 //! a pool the node's kind cannot honour gives no twin, is logged as an error, counted
 //! (`twin_pools_refused`) and fails `--check`.
+//!
+//! **Twin-first memory**: what earlier sessions of an actor showed ([`QualifiedActor`]) is
+//! kept in the process and in the node's state store. The store is read and written by tasks
+//! of their own: publishing an event never waits for it, and only the places that take a twin
+//! decision wait for a read ([`TwinManager::recall_actor`]), for a bounded time.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -41,7 +46,7 @@ use rsh_twin::{
     ProbeStatus, QualificationPolicy, Requester, Rule, SessionFacts, TwinDriver, TwinError,
     TwinEventRecord, TwinKind, TwinLease, TwinNetworkIdentity, TwinObserver, TwinPool,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{FakeNetSection, KindIdentity, TwinDriverConfig, TwinsSection};
@@ -385,11 +390,8 @@ pub struct TwinManager {
     fakenet: tokio::sync::Mutex<Option<rsh_fakenet::FakeNetHandle>>,
     cancel: CancellationToken,
     env: Arc<dyn Env>,
-    qualified: Mutex<QualifiedActors>,
-    /// Where `qualified` is kept across restarts.
-    remembered: OnceLock<ActorStore>,
-    /// When the store was last asked about an actor (monotonic), by decoy and actor.
-    recalled: Mutex<HashMap<(String, String), Duration>>,
+    /// What earlier sessions of actors showed, and the state store's copy.
+    memory: Arc<ActorMemory>,
     /// Desired-state sizing by pool name ([`TwinManager::set_desired`]).
     sizing: Mutex<BTreeMap<String, PoolSizing>>,
     /// Desired pools this node's kinds cannot honour, and why: they give no twin.
@@ -1072,12 +1074,41 @@ struct QualifiedActors {
     map: HashMap<(String, String), Remembered>,
 }
 
+impl QualifiedActors {
+    /// Adds an actor not remembered yet, forgetting the one seen longest ago when full.
+    fn insert(&mut self, id: (String, String), actor: QualifiedActor, saved: Option<Duration>) {
+        let order = self.next;
+        self.next = order.wrapping_add(1);
+        self.map.insert(
+            id,
+            Remembered {
+                order,
+                actor,
+                saved,
+                writing: false,
+            },
+        );
+        if self.map.len() > MAX_QUALIFIED_ACTORS
+            && let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, r)| r.order)
+                .map(|(k, _)| k.clone())
+        {
+            self.map.remove(&oldest);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Remembered {
     order: u64,
     actor: QualifiedActor,
-    /// When it was last written to the state store (monotonic).
+    /// When the state store last took it (monotonic). `None`: it has not, and the actor's
+    /// next fact writes it.
     saved: Option<Duration>,
+    /// A write is running; what changes meanwhile goes with it.
+    writing: bool,
 }
 
 /// Where the memory of qualified actors is kept across restarts, and for how long.
@@ -1091,8 +1122,18 @@ struct ActorStore {
 const SAVE_AGAIN_AFTER: Duration = Duration::from_secs(3600);
 /// The store is asked about one actor of one decoy at most this often.
 const RECALL_AFTER: Duration = Duration::from_secs(30);
-/// Longest wait for the store: a session does not stall on it.
-const RECALL_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longest wait for one operation of the store, and for a decision that waits for a read.
+const STORE_TIMEOUT: Duration = Duration::from_secs(2);
+/// After a read that failed or was not answered in time, the store is not read for this long:
+/// no decision waits for it meanwhile.
+const STORE_RETRY_AFTER: Duration = Duration::from_secs(10);
+/// Most reads of the store in flight; beyond it an actor is not read, and its connection is
+/// not qualified by what the store holds.
+const MAX_READS: usize = 256;
+/// Most writes to the store in flight; beyond it a memory is written at the actor's next fact.
+const MAX_WRITES: u32 = 64;
+/// Longest a node that stops waits for the writes in flight.
+const WRITE_FLUSH: Duration = Duration::from_secs(5);
 /// Writes of one memory tried against concurrent ones.
 const SAVE_ATTEMPTS: usize = 4;
 
@@ -1106,14 +1147,23 @@ fn actor_key_of(decoy: &str, actor: &str) -> StateKey {
     }
 }
 
-/// Merges `why` into what the store holds for `key`.
-async fn save_actor(store: Arc<dyn StateStore>, key: StateKey, why: QualifiedActor, ttl: Duration) {
+/// Merges `why` into what the store holds for `key`; whether the store has it.
+async fn save_actor(
+    store: &dyn StateStore,
+    key: &StateKey,
+    why: &QualifiedActor,
+    ttl: Duration,
+) -> bool {
     for _ in 0..SAVE_ATTEMPTS {
-        let current = match store.get(&key).await {
-            Ok(c) => c,
-            Err(e) => {
+        let current = match tokio::time::timeout(STORE_TIMEOUT, store.get(key)).await {
+            Ok(Ok(current)) => current,
+            Ok(Err(e)) => {
                 tracing::warn!(error = %e, "twin-first memory not saved");
-                return;
+                return false;
+            }
+            Err(_) => {
+                tracing::warn!("twin-first memory not saved: the state store does not answer");
+                return false;
             }
         };
         let mut next: QualifiedActor = current
@@ -1122,21 +1172,221 @@ async fn save_actor(store: Arc<dyn StateStore>, key: StateKey, why: QualifiedAct
             .unwrap_or_default();
         next.merge(why.clone());
         let Ok(value) = serde_json::to_value(&next) else {
-            return;
+            return false;
         };
-        match store
-            .compare_and_swap(&key, current.as_ref(), value, Some(ttl))
-            .await
-        {
-            Ok(true) => return,
-            Ok(false) => {}
-            Err(e) => {
+        let swap = store.compare_and_swap(key, current.as_ref(), value, Some(ttl));
+        match tokio::time::timeout(STORE_TIMEOUT, swap).await {
+            Ok(Ok(true)) => return true,
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => {
                 tracing::warn!(error = %e, "twin-first memory not saved");
-                return;
+                return false;
+            }
+            Err(_) => {
+                tracing::warn!("twin-first memory not saved: the state store does not answer");
+                return false;
             }
         }
     }
     tracing::warn!("twin-first memory not saved: concurrent changes");
+    false
+}
+
+/// What the node remembers of actors: in this process and, once a store is set, there too.
+struct ActorMemory {
+    env: Arc<dyn Env>,
+    qualified: Mutex<QualifiedActors>,
+    /// Where `qualified` is kept across restarts.
+    kept: OnceLock<ActorStore>,
+    reads: Mutex<Reads>,
+    /// One permit per write in flight.
+    writes: Arc<Semaphore>,
+}
+
+/// Reads of the store, running and done.
+#[derive(Default)]
+struct Reads {
+    by_actor: HashMap<(String, String), Read>,
+    in_flight: usize,
+    /// Until when the store is left alone after a failed read (monotonic).
+    left_alone_until: Option<Duration>,
+}
+
+struct Read {
+    /// `true` once the store has answered, failed or been given up on.
+    done: watch::Receiver<bool>,
+    /// When the store may be asked about this actor again, once `done`.
+    again_at: Duration,
+}
+
+impl ActorMemory {
+    fn new(env: Arc<dyn Env>) -> Self {
+        Self {
+            env,
+            qualified: Mutex::new(QualifiedActors::default()),
+            kept: OnceLock::new(),
+            reads: Mutex::new(Reads::default()),
+            writes: Arc::new(Semaphore::new(MAX_WRITES as usize)),
+        }
+    }
+
+    /// Starts reading what the store holds of `actor` on `decoy` into memory, when that is
+    /// due, and returns what tells when it is in. Never waits.
+    fn start_read(self: &Arc<Self>, decoy: &str, actor: &str) -> Option<watch::Receiver<bool>> {
+        let kept = self.kept.get()?;
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let id = (decoy.to_owned(), actor.to_owned());
+        let now = self.env.monotonic();
+        let (answered, done) = watch::channel(false);
+        {
+            let mut reads = self.reads.lock();
+            // One read at a time for an actor: whoever asks meanwhile waits for it.
+            if let Some(read) = reads.by_actor.get(&id)
+                && (!*read.done.borrow() || now < read.again_at)
+            {
+                return Some(read.done.clone());
+            }
+            if reads.left_alone_until.is_some_and(|until| now < until)
+                || reads.in_flight >= MAX_READS
+            {
+                return None;
+            }
+            if reads.by_actor.len() >= MAX_QUALIFIED_ACTORS {
+                reads.by_actor.clear();
+            }
+            reads.in_flight = reads.in_flight.saturating_add(1);
+            let read = Read {
+                done: done.clone(),
+                again_at: now.saturating_add(RECALL_AFTER),
+            };
+            reads.by_actor.insert(id.clone(), read);
+        }
+        let memory = self.clone();
+        let store = kept.store.clone();
+        runtime.spawn(async move {
+            let key = actor_key_of(&id.0, &id.1);
+            let failure = match tokio::time::timeout(STORE_TIMEOUT, store.get(&key)).await {
+                Ok(Ok(value)) => {
+                    if let Some(known) = value.and_then(|v| serde_json::from_value(v).ok()) {
+                        memory.recalled(&id, known);
+                    }
+                    None
+                }
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(_) => Some("the state store does not answer".to_owned()),
+            };
+            memory.read_done(&id, failure);
+            let _ = answered.send(true);
+        });
+        Some(done)
+    }
+
+    fn read_done(&self, id: &(String, String), failure: Option<String>) {
+        let now = self.env.monotonic();
+        let mut reads = self.reads.lock();
+        reads.in_flight = reads.in_flight.saturating_sub(1);
+        let Some(why) = failure else {
+            return;
+        };
+        let said = reads.left_alone_until.is_some_and(|until| now < until);
+        let until = now.saturating_add(STORE_RETRY_AFTER);
+        reads.left_alone_until = Some(until);
+        if let Some(read) = reads.by_actor.get_mut(id) {
+            read.again_at = until;
+        }
+        drop(reads);
+        if !said {
+            tracing::warn!(error = %why, "twin-first memory not read; the store is left alone for a while");
+        }
+    }
+
+    /// Merges what the store holds into memory; what this process saw since stays.
+    fn recalled(&self, id: &(String, String), mut known: QualifiedActor) {
+        let now = self.env.monotonic();
+        let mut q = self.qualified.lock();
+        if let Some(here) = q.map.get_mut(id) {
+            known.merge(here.actor.clone());
+            here.actor = known;
+        } else {
+            q.insert(id.clone(), known, Some(now));
+        }
+    }
+
+    /// Merges `why` into the memory in this process; whether it is to be written to the store:
+    /// a fact changed, the store does not have it, or it is old.
+    fn remember(&self, id: &(String, String), why: QualifiedActor) -> bool {
+        let now = self.env.monotonic();
+        let mut q = self.qualified.lock();
+        let order = q.next;
+        if let Some(here) = q.map.get_mut(id) {
+            let before = here.actor.facts();
+            here.actor.merge(why);
+            here.order = order;
+            let save = here.actor.facts() != before
+                || here
+                    .saved
+                    .is_none_or(|at| now.saturating_sub(at) >= SAVE_AGAIN_AFTER);
+            q.next = order.wrapping_add(1);
+            return save;
+        }
+        q.insert(id.clone(), why, None);
+        true
+    }
+
+    /// Writes what is remembered of `id` to the store, in a task of its own.
+    fn write(self: &Arc<Self>, id: (String, String)) {
+        let Some(kept) = self.kept.get() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        // Too many in flight: the actor's next fact writes it.
+        let Ok(permit) = self.writes.clone().try_acquire_owned() else {
+            return;
+        };
+        let mut why = {
+            let mut q = self.qualified.lock();
+            let Some(here) = q.map.get_mut(&id) else {
+                return;
+            };
+            if here.writing {
+                return;
+            }
+            here.writing = true;
+            here.actor.clone()
+        };
+        let memory = self.clone();
+        let (store, ttl) = (kept.store.clone(), kept.ttl);
+        runtime.spawn(async move {
+            let key = actor_key_of(&id.0, &id.1);
+            loop {
+                let saved = save_actor(store.as_ref(), &key, &why, ttl).await;
+                let now = memory.env.monotonic();
+                let mut q = memory.qualified.lock();
+                let Some(here) = q.map.get_mut(&id) else {
+                    break;
+                };
+                // What changed while it was written goes too.
+                if saved && here.actor.facts() != why.facts() {
+                    why = here.actor.clone();
+                    continue;
+                }
+                here.writing = false;
+                here.saved = saved.then_some(now);
+                break;
+            }
+            drop(permit);
+        });
+    }
+
+    /// Waits, for at most [`WRITE_FLUSH`], until no write is in flight.
+    async fn flush(&self) {
+        let all = self.writes.acquire_many(MAX_WRITES);
+        if tokio::time::timeout(WRITE_FLUSH, all).await.is_err() {
+            tracing::warn!("twin-first memory: writes to the state store were still running");
+        }
+    }
 }
 
 /// Why an actor qualifies for a twin on its next connection.
@@ -1164,6 +1414,11 @@ impl QualifiedActor {
 
     fn worth_keeping(&self) -> bool {
         self.honey_credential_used || self.exploit_stage > ExploitStage::None
+    }
+
+    /// What qualifies (the reason only says why).
+    fn facts(&self) -> (bool, ExploitStage) {
+        (self.honey_credential_used, self.exploit_stage)
     }
 }
 
@@ -1222,16 +1477,15 @@ impl rsh_core::ports::EventSink for ActorFactsSink {
         &'a self,
         event: &'a rsh_core::event::Event,
     ) -> BoxFuture<'a, Result<(), rsh_core::ports::PortError>> {
-        Box::pin(async move {
-            // What earlier sessions of this actor showed, before this process started too, is
-            // at hand for the decisions that follow.
-            let decoy = event.rshoney.decoy.as_ref().and_then(|d| d.id.as_deref());
-            if let (Some(decoy), Some(actor)) = (decoy, event_actor(event)) {
-                self.twins.recall_actor(decoy, actor).await;
-            }
-            self.observe(event);
-            self.inner.publish(event).await
-        })
+        // Nothing here waits: an event must reach the bus whatever the state store does.
+        // What the store holds of this actor is read by a task of its own, started now so
+        // that it is in when a twin decision waits for it (`TwinManager::recall_actor`).
+        let decoy = event.rshoney.decoy.as_ref().and_then(|d| d.id.as_deref());
+        if let (Some(decoy), Some(actor)) = (decoy, event_actor(event)) {
+            drop(self.twins.start_recall(decoy, actor));
+        }
+        self.observe(event);
+        self.inner.publish(event)
     }
 }
 
@@ -1349,10 +1603,8 @@ impl TwinManager {
             active: Mutex::new(HashMap::new()),
             fakenet: tokio::sync::Mutex::new(fakenet_handle),
             cancel: cancel.clone(),
+            memory: Arc::new(ActorMemory::new(env.clone())),
             env,
-            qualified: Mutex::new(QualifiedActors::default()),
-            remembered: OnceLock::new(),
-            recalled: Mutex::new(HashMap::new()),
             sizing: Mutex::new(BTreeMap::new()),
             refused: Mutex::new(BTreeMap::new()),
             twin_decoys: parking_lot::RwLock::new(HashSet::new()),
@@ -1727,7 +1979,7 @@ impl TwinManager {
                 .map(|d| d.id.to_string())
                 .collect();
             self.twin_decoys.write().retain(|d| with_twin.contains(d));
-            let mut q = self.qualified.lock();
+            let mut q = self.memory.qualified.lock();
             q.map.retain(|(d, _), _| with_twin.contains(d));
         }
         for n in &notes {
@@ -1850,96 +2102,30 @@ impl TwinManager {
     /// state store that does, `state.kind: bus_kv`) and is shared by the nodes of the store.
     pub fn remember_actors_in(&self, store: Arc<dyn StateStore>) {
         let ttl = Duration::from_secs(self.cfg.actor_memory_secs);
-        let _ = self.remembered.set(ActorStore { store, ttl });
+        let _ = self.memory.kept.set(ActorStore { store, ttl });
     }
 
     /// Whether the memory of qualified actors is kept in a state store.
     pub fn keeps_actors(&self) -> bool {
-        self.remembered.get().is_some()
+        self.memory.kept.get().is_some()
     }
 
-    /// Reads what the state store holds of `actor` on `decoy` into memory, before a decision
-    /// that depends on it. Bounded in time; a store that fails leaves the memory as it is.
-    pub async fn recall_actor(&self, decoy: &str, actor: &str) {
-        let Some(kept) = self.remembered.get() else {
-            return;
-        };
+    /// Starts reading what the state store holds of `actor` on `decoy` into memory, without
+    /// waiting for it; returns what tells when it is in.
+    fn start_recall(&self, decoy: &str, actor: &str) -> Option<watch::Receiver<bool>> {
         if !self.twin_decoys.read().contains(decoy) {
-            return;
+            return None;
         }
-        let id = (decoy.to_owned(), actor.to_owned());
-        let now = self.env.monotonic();
-        {
-            let mut recalled = self.recalled.lock();
-            if recalled
-                .get(&id)
-                .is_some_and(|&at| now.saturating_sub(at) < RECALL_AFTER)
-            {
-                return;
-            }
-            if recalled.len() >= MAX_QUALIFIED_ACTORS {
-                recalled.clear();
-            }
-            recalled.insert(id.clone(), now);
-        }
-        let key = actor_key_of(decoy, actor);
-        match tokio::time::timeout(RECALL_TIMEOUT, kept.store.get(&key)).await {
-            Ok(Ok(Some(value))) => {
-                if let Ok(known) = serde_json::from_value::<QualifiedActor>(value) {
-                    self.remember(decoy, actor, known);
-                }
-            }
-            Ok(Ok(None)) => {}
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, "twin-first memory not read");
-                self.recalled.lock().remove(&id);
-            }
-            Err(_) => {
-                tracing::warn!("twin-first memory not read: the state store is slow");
-                self.recalled.lock().remove(&id);
-            }
-        }
+        self.memory.start_read(decoy, actor)
     }
 
-    /// Merges `why` into the memory in this process; returns the merged facts and whether
-    /// they are to be written to the store.
-    fn remember(&self, decoy: &str, actor: &str, why: QualifiedActor) -> (QualifiedActor, bool) {
-        let now = self.env.monotonic();
-        let mut q = self.qualified.lock();
-        let order = q.next;
-        q.next = q.next.wrapping_add(1);
-        let key = (decoy.to_owned(), actor.to_owned());
-        let (merged, mut saved, changed) = match q.map.remove(&key) {
-            Some(known) => {
-                let mut merged = known.actor.clone();
-                merged.merge(why);
-                let changed = merged != known.actor;
-                (merged, known.saved, changed)
-            }
-            None => (why, None, true),
-        };
-        let save = changed || saved.is_none_or(|at| now.saturating_sub(at) >= SAVE_AGAIN_AFTER);
-        if save {
-            saved = Some(now);
+    /// Waits until what the state store holds of `actor` on `decoy` is in memory, before a
+    /// decision that depends on it. Bounded in time: a store that fails or does not answer
+    /// leaves the memory as it is, and is left alone for a while.
+    pub async fn recall_actor(&self, decoy: &str, actor: &str) {
+        if let Some(mut done) = self.start_recall(decoy, actor) {
+            let _ = tokio::time::timeout(STORE_TIMEOUT, done.wait_for(|done| *done)).await;
         }
-        q.map.insert(
-            key,
-            Remembered {
-                order,
-                actor: merged.clone(),
-                saved,
-            },
-        );
-        if q.map.len() > MAX_QUALIFIED_ACTORS
-            && let Some(oldest) = q
-                .map
-                .iter()
-                .min_by_key(|(_, r)| r.order)
-                .map(|(k, _)| k.clone())
-        {
-            q.map.remove(&oldest);
-        }
-        (merged, save)
     }
 
     /// Remembers that `actor` qualifies for a twin of `decoy` on its next connection
@@ -1947,17 +2133,9 @@ impl TwinManager {
     /// state store keeps it for its time). The stream hand-over (`twins.stream`) adds these
     /// facts to the session's qualification.
     pub fn qualify_actor(&self, decoy: &str, actor: &str, why: QualifiedActor) {
-        let (merged, save) = self.remember(decoy, actor, why);
-        if save
-            && let Some(kept) = self.remembered.get()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            runtime.spawn(save_actor(
-                kept.store.clone(),
-                actor_key_of(decoy, actor),
-                merged,
-                kept.ttl,
-            ));
+        let id = (decoy.to_owned(), actor.to_owned());
+        if self.memory.remember(&id, why) {
+            self.memory.write(id);
         }
     }
 
@@ -1995,7 +2173,8 @@ impl TwinManager {
     /// What [`Self::qualify_actor`] remembered of `actor` on `decoy`, in this process (see
     /// [`Self::recall_actor`]).
     pub fn qualified_actor(&self, decoy: &str, actor: &str) -> Option<QualifiedActor> {
-        self.qualified
+        self.memory
+            .qualified
             .lock()
             .map
             .get(&(decoy.to_owned(), actor.to_owned()))
@@ -2247,19 +2426,26 @@ impl TwinManager {
         &self.env
     }
 
-    /// Stops maintenance, freezes the pool and stops the fake internet.
+    /// Stops maintenance, freezes the pool, stops the fake internet and lets the twin-first
+    /// memory reach the state store.
     pub async fn shutdown(&self) {
         self.cancel.cancel();
         self.pool.freeze("node shutdown").await;
         if let Some(f) = self.fakenet.lock().await.take() {
             f.shutdown().await;
         }
+        self.memory.flush().await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use rsh_base::TestEnv;
+    use rsh_core::Timestamp;
+    use rsh_core::event::{ActorBlock, AnomalyDetail, Event, Payload};
+    use rsh_core::ports::EventSink;
+    use rsh_core::ports::memory::MemoryEventSink;
+    use rsh_profile::StateError;
     use rsh_recorder::MemorySink;
 
     use super::*;
@@ -2341,48 +2527,283 @@ mod tests {
         twins.shutdown().await;
     }
 
+    /// A node's manager over `store`, with the decoy `d1` taking twins.
+    async fn memory_manager(env: Arc<TestEnv>, store: Arc<dyn StateStore>) -> Arc<TwinManager> {
+        let cfg: TwinsSection = serde_json::from_value(serde_json::json!({
+            "driver": { "kind": "memory", "targets": {} },
+            "actor_memory_secs": 1000,
+            "pool": {
+                "kinds": [], "max_total_twins": 1, "probe_max_age_ms": 30_000,
+                "probe_timeout_ms": 1_000, "allow_without_probes": false,
+                "destroy_attempts": 1,
+            },
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let twins = TwinManager::start(
+            cfg,
+            None,
+            env,
+            TwinGate::new(),
+            Arc::new(MemorySink::new()),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+        twins.remember_actors_in(store);
+        twins.twin_decoys.write().insert("d1".into());
+        twins
+    }
+
+    /// The memory store, which answers only while it is open and refuses writes when told.
+    struct Gated {
+        inner: rsh_profile::MemoryStateStore,
+        open: watch::Sender<bool>,
+        refuses_writes: AtomicBool,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Gated {
+        fn new(env: Arc<TestEnv>, open: bool) -> Arc<Self> {
+            Arc::new(Self {
+                inner: rsh_profile::MemoryStateStore::new(env, 100),
+                open: watch::channel(open).0,
+                refuses_writes: AtomicBool::new(false),
+                reads: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        async fn answering(&self) {
+            let mut open = self.open.subscribe();
+            let _ = open.wait_for(|o| *o).await;
+        }
+
+        fn set_open(&self, open: bool) {
+            self.open.send_replace(open);
+        }
+
+        fn reads(&self) -> usize {
+            self.reads.load(Ordering::SeqCst)
+        }
+
+        async fn stored(&self, actor: &str) -> Option<QualifiedActor> {
+            self.inner
+                .get(&actor_key_of("d1", actor))
+                .await
+                .unwrap_or_else(|e| panic!("{e}"))
+                .and_then(|v| serde_json::from_value(v).ok())
+        }
+    }
+
+    impl StateStore for Gated {
+        fn get<'a>(
+            &'a self,
+            key: &'a StateKey,
+        ) -> BoxFuture<'a, Result<Option<serde_json::Value>, StateError>> {
+            Box::pin(async move {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.answering().await;
+                self.inner.get(key).await
+            })
+        }
+
+        fn put<'a>(
+            &'a self,
+            key: &'a StateKey,
+            value: serde_json::Value,
+            ttl: Option<Duration>,
+        ) -> BoxFuture<'a, Result<(), StateError>> {
+            self.inner.put(key, value, ttl)
+        }
+
+        fn put_if_absent<'a>(
+            &'a self,
+            key: &'a StateKey,
+            value: serde_json::Value,
+            ttl: Option<Duration>,
+        ) -> BoxFuture<'a, Result<serde_json::Value, StateError>> {
+            self.inner.put_if_absent(key, value, ttl)
+        }
+
+        fn increment<'a>(
+            &'a self,
+            key: &'a StateKey,
+            delta: i64,
+            ttl: Option<Duration>,
+        ) -> BoxFuture<'a, Result<i64, StateError>> {
+            self.inner.increment(key, delta, ttl)
+        }
+
+        fn compare_and_swap<'a>(
+            &'a self,
+            key: &'a StateKey,
+            expected: Option<&'a serde_json::Value>,
+            value: serde_json::Value,
+            ttl: Option<Duration>,
+        ) -> BoxFuture<'a, Result<bool, StateError>> {
+            Box::pin(async move {
+                self.answering().await;
+                if self.refuses_writes.load(Ordering::SeqCst) {
+                    return Err(StateError::Unavailable("refused".into()));
+                }
+                self.inner.compare_and_swap(key, expected, value, ttl).await
+            })
+        }
+    }
+
+    fn login() -> QualifiedActor {
+        QualifiedActor {
+            honey_credential_used: true,
+            reason: "honey credential accepted".into(),
+            ..QualifiedActor::default()
+        }
+    }
+
+    fn command() -> QualifiedActor {
+        QualifiedActor {
+            exploit_stage: ExploitStage::PostExploitation,
+            reason: "command executed".into(),
+            ..QualifiedActor::default()
+        }
+    }
+
+    /// Lets every task that can run do so; no time passes.
+    async fn settle() {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn event_of(env: &TestEnv, decoy: &str, actor: &str) -> Event {
+        let mut e = Event::from_payload(
+            Timestamp::now(env),
+            Payload::Anomaly(AnomalyDetail::default()),
+        );
+        e.decoy_mut().id = Some(decoy.into());
+        let mut block = ActorBlock::default();
+        block.extra.insert("key".into(), actor.into());
+        e.rshoney.actor = Some(block);
+        e
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_does_not_answer_holds_up_no_event_and_a_decision_once() {
+        const A: &str = "198.51.100.7";
+        const B: &str = "203.0.113.9";
+        let slack = Duration::from_millis(10);
+        let env = Arc::new(TestEnv::default());
+        let store = Gated::new(env.clone(), false);
+        let twins = memory_manager(env.clone(), store.clone()).await;
+        let events = Arc::new(MemoryEventSink::new(100));
+        let sink = ActorFactsSink::new(events.clone(), twins.clone());
+
+        let began = tokio::time::Instant::now();
+        for _ in 0..50 {
+            sink.publish(&event_of(&env, "d1", A))
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        assert!(began.elapsed() < slack, "{:?}", began.elapsed());
+        assert_eq!(events.events().len(), 50);
+
+        // A decision waits for the read, for its time and no longer.
+        twins.recall_actor("d1", A).await;
+        let waited = began.elapsed();
+        assert!(
+            waited >= STORE_TIMEOUT && waited < STORE_TIMEOUT + slack,
+            "{waited:?}"
+        );
+        settle().await;
+        assert_eq!(store.reads(), 1);
+        // The store is left alone: nothing waits, for this actor or another.
+        let began = tokio::time::Instant::now();
+        twins.recall_actor("d1", A).await;
+        twins.recall_actor("d1", B).await;
+        assert!(began.elapsed() < slack, "{:?}", began.elapsed());
+        assert_eq!(store.reads(), 1);
+        // It is asked again later.
+        env.advance(STORE_RETRY_AFTER);
+        store.set_open(true);
+        twins.recall_actor("d1", B).await;
+        assert_eq!(store.reads(), 2);
+        twins.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn whoever_asks_while_a_read_runs_waits_for_it() {
+        const A: &str = "198.51.100.7";
+        let env = Arc::new(TestEnv::default());
+        let store = Gated::new(env.clone(), false);
+        let value = serde_json::to_value(login()).unwrap_or_else(|e| panic!("{e}"));
+        store
+            .put(&actor_key_of("d1", A), value, None)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let twins = memory_manager(env, store.clone()).await;
+        let ask = || {
+            let twins = twins.clone();
+            tokio::spawn(async move {
+                twins.recall_actor("d1", A).await;
+                twins.qualified_actor("d1", A)
+            })
+        };
+        let (first, second) = (ask(), ask());
+        settle().await;
+        assert!(!first.is_finished() && !second.is_finished());
+        store.set_open(true);
+        for asked in [first, second] {
+            let known = asked.await.unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(known, Some(login()));
+        }
+        assert_eq!(store.reads(), 1);
+        twins.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn what_the_store_did_not_take_is_written_again() {
+        const A: &str = "198.51.100.7";
+        const B: &str = "203.0.113.9";
+        let env = Arc::new(TestEnv::default());
+        let store = Gated::new(env.clone(), true);
+        let twins = memory_manager(env, store.clone()).await;
+        store.refuses_writes.store(true, Ordering::SeqCst);
+        twins.note_actor("d1", A, login());
+        settle().await;
+        assert_eq!(store.stored(A).await, None);
+        // The same fact again: the store does not have it, so it is written.
+        store.refuses_writes.store(false, Ordering::SeqCst);
+        twins.note_actor("d1", A, login());
+        settle().await;
+        assert_eq!(store.stored(A).await, Some(login()));
+        // What changes while a write runs goes with it, and the stop waits for it.
+        store.set_open(false);
+        twins.note_actor("d1", B, login());
+        settle().await;
+        twins.note_actor("d1", B, command());
+        let stop = tokio::spawn({
+            let twins = twins.clone();
+            async move { twins.shutdown().await }
+        });
+        settle().await;
+        assert!(!stop.is_finished(), "a write is still running");
+        store.set_open(true);
+        stop.await.unwrap_or_else(|e| panic!("{e}"));
+        let kept = store
+            .stored(B)
+            .await
+            .unwrap_or_else(|| panic!("not stored"));
+        assert!(kept.honey_credential_used);
+        assert_eq!(kept.exploit_stage, ExploitStage::PostExploitation);
+    }
+
     #[tokio::test]
     async fn what_an_actor_showed_is_kept_in_the_state_store() {
         let env = Arc::new(TestEnv::default());
         let store: Arc<dyn StateStore> =
             Arc::new(rsh_profile::MemoryStateStore::new(env.clone(), 100));
         // A manager as a node starts it: a later one is the same node restarted.
-        let start = async || {
-            let cfg: TwinsSection = serde_json::from_value(serde_json::json!({
-                "driver": { "kind": "memory", "targets": {} },
-                "actor_memory_secs": 1000,
-                "pool": {
-                    "kinds": [], "max_total_twins": 1, "probe_max_age_ms": 30_000,
-                    "probe_timeout_ms": 1_000, "allow_without_probes": false,
-                    "destroy_attempts": 1,
-                },
-            }))
-            .unwrap_or_else(|e| panic!("{e}"));
-            let twins = TwinManager::start(
-                cfg,
-                None,
-                env.clone(),
-                TwinGate::new(),
-                Arc::new(MemorySink::new()),
-                Vec::new(),
-                None,
-            )
-            .await
-            .unwrap_or_else(|e| panic!("{e}"));
-            twins.remember_actors_in(store.clone());
-            twins.twin_decoys.write().insert("d1".into());
-            twins
-        };
-        let login = QualifiedActor {
-            honey_credential_used: true,
-            reason: "honey credential accepted".into(),
-            ..QualifiedActor::default()
-        };
-        let command = QualifiedActor {
-            exploit_stage: ExploitStage::PostExploitation,
-            reason: "command executed".into(),
-            ..QualifiedActor::default()
-        };
+        let start = async || memory_manager(env.clone(), store.clone()).await;
+        let (login, command) = (login(), command());
         let stored = || async {
             store
                 .get(&actor_key_of("d1", "198.51.100.7"))

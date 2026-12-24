@@ -1330,8 +1330,6 @@ impl HttpSession {
         self.ctx.emitter.emit(event).await;
     }
 
-    /// Hands the request's event over for publication, with what to keep for it.
-    /// `reported` is what [`State::reported`] was before the request's credentials were.
     /// The profile's bounds on handler variables.
     fn handler_bounds(&self) -> HandlerBounds {
         let spec = &self.inst.runtime.bundle().spec().limits;
@@ -1346,6 +1344,8 @@ impl HttpSession {
         }
     }
 
+    /// Hands the request's event over for publication, with what to keep for it.
+    /// `reported` is what [`State::reported`] was before the request's credentials were.
     fn publish(&self, st: &State, ex: &ExchangeIn<'_>, mut event: Event, reported: u64) {
         if st.handler_state_kept == Some(ex.key) {
             event

@@ -169,6 +169,15 @@ pub fn mutations(
 /// Times a change of a reply without a response is tried against concurrent ones.
 const KEEP_ATTEMPTS: usize = 4;
 
+/// What became of the state of a handler that returned no response.
+enum Kept {
+    Saved,
+    /// The store (or the value) failed.
+    Failed(String),
+    /// Another request changed it between every read and write.
+    Contended,
+}
+
 /// Applies mutations one by one, skipping those that would exceed the profile's bounds, as the
 /// runtime does for the mutations of an answer.
 fn apply(
@@ -285,15 +294,20 @@ impl ScriptHandlers {
                 HandlerScope::Session => state.session.clone(),
                 HandlerScope::Actor => state.actor.clone(),
             };
-            let mut saved = false;
+            // Why nothing was saved is said once: by the failure, or after the last attempt.
+            let mut outcome = Kept::Contended;
             for _ in 0..KEEP_ATTEMPTS {
                 let next = apply(map.clone(), &muts, bounds);
-                let Ok(value) = serde_json::to_value(&next) else {
-                    break;
+                let value = match serde_json::to_value(&next) {
+                    Ok(value) => value,
+                    Err(e) => {
+                        outcome = Kept::Failed(e.to_string());
+                        break;
+                    }
                 };
                 match store.compare_and_swap(key, raw.as_ref(), value, None).await {
                     Ok(true) => {
-                        saved = true;
+                        outcome = Kept::Saved;
                         break;
                     }
                     Ok(false) => match store.get(key).await {
@@ -305,20 +319,24 @@ impl ScriptHandlers {
                             raw = current;
                         }
                         Err(e) => {
-                            tracing::warn!(handler, error = %e, "handler state not saved");
+                            outcome = Kept::Failed(e.to_string());
                             break;
                         }
                     },
                     Err(e) => {
-                        tracing::warn!(handler, error = %e, "handler state not saved");
+                        outcome = Kept::Failed(e.to_string());
                         break;
                     }
                 }
             }
-            if saved {
-                note_kept();
-            } else {
-                tracing::warn!(handler, "handler state not saved: concurrent changes");
+            match outcome {
+                Kept::Saved => note_kept(),
+                Kept::Failed(error) => {
+                    tracing::warn!(handler, %error, "handler state not saved");
+                }
+                Kept::Contended => {
+                    tracing::warn!(handler, "handler state not saved: concurrent changes");
+                }
             }
         }
     }
