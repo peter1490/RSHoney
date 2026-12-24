@@ -1079,7 +1079,8 @@ FAST_HIDE = 0x40000000
 
 def fast_as(cred, user="jsmith", inner_challenge=True, wrong=False, armor_ap_kw=None,
             armor_type=1, armor=None, fast_kw=None, no_subkey=False, sub_cname=None,
-            armor_ctime=None, ticket=None, auth_usage=11, password_user=None):
+            armor_ctime=None, ticket=None, auth_usage=11, password_user=None, inner_extra=(),
+            outer_extra=()):
     """An AS-REQ armored with `cred`'s ticket-granting ticket."""
     sub = kdc.random_key()
     auth = kdc.authenticator(cred, b"", cksum=False, subkey=None if no_subkey else sub,
@@ -1093,27 +1094,31 @@ def fast_as(cred, user="jsmith", inner_challenge=True, wrong=False, armor_ap_kw=
         client_key = kdc.s2k(18, "wrong", "x")
     inner_body = body(user)
     inner = [kdc.pa_challenge(armor_key, client_key)] if inner_challenge else []
+    inner += inner_extra
     if armor is None:
         armor = kdc.armor_field(ap, armor_type)
     elif armor == "none":
         armor = None
     pa = kdc.pa_fx_fast(armor_key, inner, inner_body, inner_body, armor, **(fast_kw or {}))
-    return kdc.as_req(inner_body, [pa])
+    return kdc.as_req(inner_body, [pa, *outer_extra])
 
 
 def fast_tgs(cred, sname=SVC_HTTP, subkey=True, armor=None, armor_sub=None, fast_kw=None,
-             options=FORWARDABLE | RENEWABLE_OK | CANONICALIZE):
-    """A TGS-REQ armored implicitly (its own subkey), or with an explicit `armor` field."""
+             options=FORWARDABLE | RENEWABLE_OK | CANONICALIZE, outer_options=None):
+    """A TGS-REQ armored implicitly (its own subkey), or with an explicit `armor` field.
+    `outer_options` gives the body outside the armor its own KDC options."""
     sub = kdc.random_key() if subkey else None
     inner_body = kdc.req_body(sname=kdc.names(sname), options=options)
-    auth = kdc.authenticator(cred, inner_body, subkey=sub)
+    outer_body = inner_body if outer_options is None else kdc.req_body(
+        sname=kdc.names(sname), options=outer_options)
+    auth = kdc.authenticator(cred, outer_body, subkey=sub)
     ap = kdc.ap_req(cred, auth)
     if sub is None and armor_sub is not None:
         armor_key = kdc.cf2(armor_sub[0], armor_sub[1], b"subkeyarmor", b"ticketarmor")
     else:
         armor_key = kdc.cf2(sub or kdc.random_key(), cred["session"], b"subkeyarmor", b"ticketarmor")
     pa = kdc.pa_fx_fast(armor_key, [], inner_body, ap, armor, **(fast_kw or {}))
-    msg = kdc.kdc_req(12, inner_body, [(1, ap), pa])
+    msg = kdc.kdc_req(12, outer_body, [(1, ap), pa])
     return msg, sub
 
 
@@ -1205,6 +1210,118 @@ def fast_cases():
     t("armor-garbage-no-subkey", subkey=False,
       armor=der.seq(der.ctx(0, der.integer(1)), der.ctx(1, der.octets(b"zz"))))
     t("armor-type2-no-subkey", subkey=False, armor=kdc.armor_field(b"zz", 2))
+
+
+def fastreq_cases():
+    """What of a FAST request counts inside and outside the armor, and the label of the sealed
+    request."""
+    g = "fastreq"
+    cred = kdc.login("kdc", "mlopez")
+
+    def a(rid, **kw):
+        send(f"fastreq-{rid}", g, fast_as(cred, **kw), transport="tcp")
+
+    # PA-REQ-ENC-PA-REP outside the armor only, inside only, and both.
+    a("pa149-outer", outer_extra=[(149, b"")])
+    a("pa149-inner", inner_extra=[(149, b"")])
+    a("pa149-both", inner_extra=[(149, b"")], outer_extra=[(149, b"")])
+    for label in (17, 99):
+        a(f"label-{label}", fast_kw={"enc_label": label})
+
+    me = kdc.login("kdc", "jsmith", options=FORWARDABLE | RENEWABLE, rtime=int(time.time()) + 86400)
+    krbtgt = "krbtgt/" + REALM
+    plain = FORWARDABLE | RENEWABLE_OK | CANONICALIZE
+
+    def t(rid, **kw):
+        msg, sub = fast_tgs(me, **kw)
+        send(f"fastreq-tgs-{rid}", g, msg, transport="tcp", cred=me,
+             subkey={"etype": sub.enctype, "key": sub.contents.hex()})
+
+    for label in (17, 99):
+        t(f"label-{label}", fast_kw={"enc_label": label})
+    t("renew-outer", outer_options=RENEW)
+    t("renew-outer-krbtgt", sname=krbtgt, outer_options=RENEW)
+    t("renew-inner", sname=krbtgt, options=RENEW, outer_options=plain)
+    t("renew-inner-service", options=RENEW, outer_options=plain)
+    t("renew-both", sname=krbtgt, options=RENEW)
+    t("forwarded-outer", outer_options=FORWARDABLE | FORWARDED)
+    t("forwarded-inner", options=FORWARDABLE | FORWARDED, outer_options=plain)
+
+
+def canon_cases():
+    """The name types a reply writes with and without the canonicalize option."""
+    g = "canon"
+    plain = FORWARDABLE
+    canon = FORWARDABLE | CANONICALIZE
+    for flag, options in (("plain", plain), ("canon", canon)):
+        for kind in (0, 1, 2, 3, 10):
+            send(f"canon-as-cname{kind}-{flag}", g,
+                 preauthed("jsmith", options=options, cname_type=kind), transport="tcp")
+        for kind in (0, 1, 3):
+            send(f"canon-as-krbtgt{kind}-{flag}", g,
+                 preauthed("jsmith", options=options, sname_type=kind), transport="tcp")
+        send(f"canon-as-service-{flag}", g,
+             preauthed("jsmith", options=options, cname_type=2, sname=kdc.names(SVC_HTTP),
+                       sname_type=1), transport="tcp")
+        send(f"canon-as-changepw-{flag}", g,
+             preauthed("jsmith", options=options, cname_type=2, sname=["kadmin", "changepw"],
+                       sname_type=1), transport="tcp")
+
+    me = kdc.login("kdc", "jsmith", options=FORWARDABLE | RENEWABLE | PROXIABLE,
+                   rtime=int(time.time()) + 86400)
+    krbtgt = "krbtgt/" + REALM
+    for flag, extra in (("plain", 0), ("canon", CANONICALIZE)):
+        tgs(f"canon-tgs-forward-{flag}", me, krbtgt, options=FORWARDABLE | FORWARDED | extra,
+            sname_type=1, group=g)
+        tgs(f"canon-tgs-renew-{flag}", me, krbtgt, options=RENEW | extra, sname_type=1, group=g)
+        tgs(f"canon-tgs-krbtgt-{flag}", me, krbtgt, options=FORWARDABLE | extra, sname_type=3,
+            group=g)
+        tgs(f"canon-tgs-service-{flag}", me, SVC_HTTP, options=FORWARDABLE | extra, sname_type=1,
+            group=g)
+
+
+def emptyaddl_cases():
+    """An additional-tickets list that holds nothing."""
+    g = "emptyaddl"
+    me = kdc.login("kdc", "jsmith")
+    nothing = "HTTP/nothing.northwind-trading.example"
+    for label, options in {"plain": FORWARDABLE, "cname": FORWARDABLE | CNAME_IN_ADDL_TKT,
+                           "u2u": FORWARDABLE | ENC_TKT_IN_SKEY}.items():
+        tgs(f"emptyaddl-{label}", me, SVC_HTTP, options=options, additional=[], group=g)
+    tgs("emptyaddl-cname-unknown-server", me, nothing, options=CNAME_IN_ADDL_TKT, additional=[],
+        group=g)
+
+
+def optorder_cases():
+    """Which fault answers a forward, proxy or renew request that has several."""
+    g = "optorder"
+    krbtgt = "krbtgt/" + REALM
+    partner = "krbtgt/PARTNER.KESTREL.TEST"
+    nothing = "HTTP/nothing.northwind-trading.example"
+    later = int(time.time()) + 86400
+    me = kdc.login("kdc", "jsmith", options=FORWARDABLE | RENEWABLE | PROXIABLE, rtime=later)
+    bare = kdc.login("kdc", "jsmith", options=0)
+    forward, renew, proxy = FORWARDABLE | FORWARDED, RENEW, PROXY
+    asked = {"forward": forward, "renew": renew, "proxy": proxy}
+
+    def t(rid, cred, sname, options, **kw):
+        tgs(f"optorder-{rid}", cred, sname, options=options, group=g, **kw)
+
+    for label, options in asked.items():
+        t(f"{label}-unknown-server", me, nothing, options)
+        # The ticket lacks what the option needs.
+        t(f"{label}-bare-unknown-server", bare, nothing, options)
+        t(f"{label}-bare-other-server", bare, SVC_HTTP, options)
+        t(f"{label}-bare-partner", bare, partner, options)
+        t(f"{label}-bare-locked", bare, "locked.user", options)
+        t(f"{label}-bare-own-server", bare, krbtgt, options, sname_type=2)
+        t(f"{label}-cname-no-ticket", me, SVC_HTTP, options | CNAME_IN_ADDL_TKT)
+        t(f"{label}-bare-cname-no-ticket", bare, krbtgt, options | CNAME_IN_ADDL_TKT, sname_type=2)
+    http = derived(me, "optorder-http-ticket", SVC_HTTP, options=FORWARDABLE | PROXIABLE, group=g)
+    t("proxy-service-ticket-krbtgt", http, krbtgt, proxy, sname_type=2)
+    t("proxy-tgt-partner", me, partner, proxy, sname_type=2)
+    t("proxy-tgt-own", me, krbtgt, proxy, sname_type=2)
+    t("proxy-tgt-other-server", me, SVC_HTTP, proxy)
 
 
 # -- real client tools ------------------------------------------------------------------------
@@ -1370,7 +1487,8 @@ def main():
     ap.add_argument("--target", help="HOST:PORT[:KPASSWD_PORT] of a KDC; run only the client tools")
     ap.add_argument("--only", help="comma separated groups (as,tgs,options,order,names,sesskey,decode,"
                     "tgsx,nopreauth,malformed,tcp,variant,expired,lookaside,kpasswd,kpwchange,"
-                    "addr,susec,time32,attempts,tgsflags,rc4sub,kpwerr,fast,aspac,tool)")
+                    "addr,susec,time32,attempts,tgsflags,rc4sub,kpwerr,fast,aspac,fastreq,canon,"
+                    "emptyaddl,optorder,tool)")
     args = ap.parse_args()
     work = tempfile.mkdtemp(prefix="krbcap")
     groups = args.only.split(",") if args.only else None
@@ -1432,6 +1550,14 @@ def main():
             fast_cases()
         if wanted("aspac"):
             aspac_cases()
+        if wanted("fastreq"):
+            fastreq_cases()
+        if wanted("canon"):
+            canon_cases()
+        if wanted("emptyaddl"):
+            emptyaddl_cases()
+        if wanted("optorder"):
+            optorder_cases()
         if wanted("tool"):
             relay = net.Relay()
             tool_cases(Tools("127.0.0.1", 88, 464, relay, work), "127.0.0.1")

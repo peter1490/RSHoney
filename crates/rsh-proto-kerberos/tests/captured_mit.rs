@@ -1244,7 +1244,7 @@ async fn captured_requests_get_the_reference_s_answers() {
         "{compared} exchanges as the reference, {} known divergences",
         diverged.len()
     );
-    assert!(compared >= 851, "only {compared} exchanges compared");
+    assert!(compared >= 926, "only {compared} exchanges compared");
 }
 
 /// The ticket of a password-change request (without its record mark) that is for

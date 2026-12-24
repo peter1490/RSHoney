@@ -7,7 +7,7 @@
 
 use crate::crypto::{self, Etype, Key};
 use crate::der::{DecodeError, Deviation};
-use crate::kdc::{Ctx, capture_fast_armor};
+use crate::kdc::{Ctx, answers, capture_fast_armor};
 use crate::msg::fast::{
     FX_FAST_ARMOR_AP_REQUEST, FastArmoredReq, FastReq, FastResponse, decode_fast_request,
     encode_fast_reply,
@@ -129,7 +129,12 @@ fn open(
     let bad = |case: ErrorCase| refuse(cfg.invalid_armor, case);
     let undecryptable = || bad(ErrorCase::FastRequestUndecryptable);
     if fast.enc_fast_req.etype != key.etype().id() {
-        return Err(undecryptable());
+        // Some servers report a wrong label apart from a request that does not decrypt.
+        return Err(if answers(ctx, ErrorCase::FastRequestEtype) {
+            bad(ErrorCase::FastRequestEtype)
+        } else {
+            undecryptable()
+        });
     }
     let plain = crypto::decrypt(&key, USAGE_FAST_ENC, &fast.enc_fast_req.cipher)
         .map_err(|_| undecryptable())?;

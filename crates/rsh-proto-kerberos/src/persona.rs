@@ -461,6 +461,10 @@ pub struct NameConfig {
     /// (name-type and spelling), instead of with `krbtgt_name_type`.
     #[serde(default)]
     pub tgt_sname_as_requested: bool,
+    /// With `tgt_sname_as_requested`: an AS-REQ with the canonicalize option gets the
+    /// `krbtgt_name_type` name all the same.
+    #[serde(default)]
+    pub tgt_sname_canonical_if_requested: bool,
     /// Issue tickets for `krbtgt/<other realm>` when the directory holds it (a trust), like for
     /// any service; otherwise `cross_realm_refused`.
     #[serde(default)]
@@ -814,7 +818,9 @@ pub struct TgsConfig {
     pub renew_flags: Vec<u32>,
     /// Forwarded, proxy and renew requests must name the server of the presented ticket (case
     /// `tgs_server_mismatch`), and proxy never applies to a ticket-granting ticket (case
-    /// `tgs_proxy_tgt`).
+    /// `tgs_proxy_tgt`). Such a request is judged in this order: the server asked for is
+    /// looked up, the S4U faults are found, then the ticket's flags, the server's name and
+    /// the proxy of a ticket-granting ticket.
     #[serde(default)]
     pub option_server_rules: bool,
     /// Services (`name/instance`) that no ticket-granting ticket can obtain (case
@@ -1119,6 +1125,9 @@ pub enum ErrorCase {
     FastArmorNoSubkey,
     /// Armored request that does not decrypt with the armor key.
     FastRequestUndecryptable,
+    /// Armored request labelled with another encryption type than the armor key's. Without
+    /// this entry it is answered as `fast_request_undecryptable`.
+    FastRequestEtype,
     /// Armored request that decrypts to something else than a KrbFastReq.
     FastRequestUndecodable,
     /// Request checksum that does not verify.

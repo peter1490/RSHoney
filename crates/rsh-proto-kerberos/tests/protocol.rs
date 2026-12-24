@@ -383,6 +383,64 @@ async fn an_invalid_flagged_ticket_is_neither_armor_nor_a_tgt() {
     assert_eq!(send(&d, &req.encode()).await.err().error_code, invalid);
 }
 
+/// A PA-ENCRYPTED-CHALLENGE as the client of `user` builds it inside `armor`, saying `unix`.
+fn challenge(d: &Decoy, armor: &Key, user: &Key, unix: i64) -> PaData {
+    let key = crypto::fx_cf2(armor, user, b"clientchallengearmor", b"challengelongterm")
+        .unwrap_or_else(|e| panic!("{e}"));
+    // The plaintext of PA-ENC-TIMESTAMP, under key usage 54.
+    let sealed = enc_ts(&key, unix, d.env.as_ref());
+    let inside = with_decoder(|dec| padata::decode_encrypted(dec, &sealed.value))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let plain = crypto::decrypt(&key, 1, &inside.cipher).unwrap_or_else(|e| panic!("{e}"));
+    let cipher = crypto::encrypt_with_env(&key, 54, &plain, d.env.as_ref())
+        .unwrap_or_else(|e| panic!("{e}"));
+    PaData::new(
+        padata::PA_ENCRYPTED_CHALLENGE,
+        EncryptedData {
+            etype: key.etype().id(),
+            kvno: None,
+            cipher,
+            extra: Vec::new(),
+        }
+        .encode(),
+    )
+}
+
+/// The sender chooses both the list of encryption types and the number of challenges: the work
+/// of a request must not grow with their product. One challenge key for each of the account's
+/// keys serves every challenge. A key made for every pair, as here 4,000 x 500, takes far
+/// longer than the bound.
+#[tokio::test]
+async fn many_types_times_many_challenges_are_answered_in_linear_time() {
+    let mut persona = fast_persona();
+    persona.as_exchange.preauth_attempts = Some(u16::MAX);
+    persona.transport.datagram.max_request_bytes = 65_507;
+    persona.decoding.limits.max_elements = 65_536;
+    let d = Decoy::new(persona);
+    let armor = Armor::new(&d, honey_tgt(&d, &[18]).await);
+    let user = user_key(Etype::Aes256Sha1, HONEY_PW, &salt_of(HONEY_USER));
+    let other = user_key(Etype::Aes256Sha1, "not the password", &salt_of(HONEY_USER));
+    // The type whose key opens the right challenge comes last.
+    let mut etypes = vec![23; 2000];
+    etypes.extend(vec![17; 2000]);
+    etypes.push(18);
+    let mut inner = Req::as_req(HONEY_USER, &etypes, d.now());
+    let wrong = challenge(&d, &armor.key, &other, d.now());
+    inner.padata = vec![wrong; 500];
+    // As a real server does, the right one after all the wrong ones is still found.
+    inner.padata.push(challenge(&d, &armor.key, &user, d.now()));
+    let request = armor.request(&d, &inner, 0, false);
+    assert!(request.len() < 65_507, "{} octets", request.len());
+
+    let start = std::time::Instant::now();
+    let reply = send(&d, &request).await;
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(15), "one request took {took:?}");
+    let rep = reply.rep();
+    let response = armor.open(&rep.padata.as_deref().unwrap_or_default()[0].value);
+    assert!(response.finished.is_some(), "the right challenge verified");
+}
+
 // ---------------------------------------------------------------------------------------------
 // PAC
 // ---------------------------------------------------------------------------------------------

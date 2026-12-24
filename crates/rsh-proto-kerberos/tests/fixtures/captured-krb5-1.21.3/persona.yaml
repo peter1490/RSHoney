@@ -57,9 +57,10 @@ names:
   service_by_account_name: true
   unknown_client: distinguishable
   phantom: { etypes: [18, 17] }   # unused: unknown clients are told apart
-  reply_cname: as_requested
+  reply_cname: canonical_if_requested   # with the option, the directory's name type
   krbtgt_name_type: 2
   tgt_sname_as_requested: true
+  tgt_sname_canonical_if_requested: true
   issue_trust_tickets: true
   ignore_name_type: true
 accounts:
@@ -82,7 +83,8 @@ as_exchange:
   invalid_options: [2, 4, 14, 28, 30, 31]
   anonymous_needs_anonymous_name: true
   postdate_after_preauth: true
-  # MIT has no limit: nine to 2000 timestamps with only the last right were accepted.
+  # No limit was found up to 2000: nine to 2000 timestamps with only the last right were
+  # accepted.
   preauth_attempts: 65535
   max_reported_preauth: 64        # a limit of the decoy's telemetry
   challenge_without_fast: preauth_failed
@@ -285,6 +287,7 @@ errors:
     fast_armor_not_tgt: { code: 26, text: FIND_FAST }
     fast_armor_no_subkey: { code: 12, text: FIND_FAST }
     fast_request_undecryptable: { code: 31, text: FIND_FAST }
+    fast_request_etype: { code: 60, text: FIND_FAST }
     fast_request_undecodable: { code: 60, text: FIND_FAST }
     fast_checksum: { code: 41, text: FIND_FAST }
     fast_checksum_type: { code: 60, text: FIND_FAST }

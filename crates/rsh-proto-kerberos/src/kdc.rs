@@ -1030,8 +1030,7 @@ pub(crate) async fn process(ctx: &Ctx<'_>, raw: &[u8], max_reply: Option<usize>)
                                 armored_event(ctx, &inner, true);
                                 ectx.set_request(&inner.body);
                                 ectx.fast = Some(state);
-                                let wants_rep = req.padata_of(pa::PA_REQ_ENC_PA_REP).is_some();
-                                as_exchange(ctx, &inner, wants_rep, &mut ectx).await
+                                as_exchange(ctx, &inner, &mut ectx).await
                             }
                             Err(refused) => {
                                 armored_event(ctx, &req, false);
@@ -1039,7 +1038,7 @@ pub(crate) async fn process(ctx: &Ctx<'_>, raw: &[u8], max_reply: Option<usize>)
                             }
                         }
                     }
-                    _ => as_exchange(ctx, &req, false, &mut ectx).await,
+                    _ => as_exchange(ctx, &req, &mut ectx).await,
                 }
             } else {
                 if ctx
@@ -1352,7 +1351,7 @@ fn armor_refusal(ctx: &Ctx<'_>, ectx: &mut ErrCtx, refused: crate::fast::Refused
 
 /// Whether the persona describes how it answers `case` (which is what turns on the checks
 /// that only some products make).
-fn answers(ctx: &Ctx<'_>, case: ErrorCase) -> bool {
+pub(crate) fn answers(ctx: &Ctx<'_>, case: ErrorCase) -> bool {
     ctx.persona.errors.cases.contains_key(&case)
 }
 
@@ -1376,43 +1375,58 @@ struct EncTsInput<'a> {
     subject: &'a HintSubject,
     principal: Option<&'a Principal>,
     keys: Option<&'a PlantedKeys>,
+    /// What [`challenge_keys`] made of `keys` for this request. Empty when the factor is not
+    /// an encrypted challenge.
+    challenge_keys: &'a [(Key, &'a Key)],
     /// Whether this attempt is reported. One that succeeds always is.
     report: bool,
 }
 
-/// Decrypts a PA-ENCRYPTED-CHALLENGE with each of the principal's keys (the challenge key mixes
-/// the armor key with the long-term key, so its etype does not say which one). Returns the
-/// plaintext, the long-term key that opened it, and its type.
-fn open_challenge<'k>(
+/// The client challenge keys of one request, each with the long-term key it mixes in: one for
+/// each of the principal's keys, in the order of the client's types and then the principal's.
+///
+/// The sender chooses both the length of its list of types and the number of challenges, so
+/// repeats are dropped and the keys are made once: every challenge is tried with these, and the
+/// work of a request grows with its size, never with the product of the two.
+fn challenge_keys<'k>(
     armor: &Key,
     keys: &'k PlantedKeys,
     client_etypes: &[i32],
-    cipher: &[u8],
-) -> Option<(Vec<u8>, &'k Key)> {
-    let ordered = client_etypes
+) -> Vec<(Key, &'k Key)> {
+    let mut order: Vec<Etype> = Vec::new();
+    for e in client_etypes
         .iter()
         .filter_map(|i| Etype::from_id(*i))
-        .chain(keys.etypes());
-    for e in ordered {
-        let Some(long_term) = keys.get(e) else {
-            continue;
-        };
-        let Some(k) = crate::fast::challenge_key(armor, long_term, b"clientchallengearmor") else {
-            continue;
-        };
-        if let Ok(pt) = crypto::decrypt(&k, crate::fast::USAGE_CHALLENGE_CLIENT, cipher) {
-            return Some((pt, long_term));
+        .chain(keys.etypes())
+    {
+        if !order.contains(&e) {
+            order.push(e);
         }
     }
-    None
+    order
+        .into_iter()
+        .filter_map(|e| {
+            let long_term = keys.get(e)?;
+            let k = crate::fast::challenge_key(armor, long_term, b"clientchallengearmor")?;
+            Some((k, long_term))
+        })
+        .collect()
+}
+
+/// Decrypts a PA-ENCRYPTED-CHALLENGE with each of the request's challenge keys (the challenge
+/// key mixes the armor key with the long-term key, so its etype does not say which one).
+/// Returns the plaintext and the long-term key that opened it.
+fn open_challenge<'k>(made: &[(Key, &'k Key)], cipher: &[u8]) -> Option<(Vec<u8>, &'k Key)> {
+    made.iter().find_map(|(k, long_term)| {
+        let pt = crypto::decrypt(k, crate::fast::USAGE_CHALLENGE_CLIENT, cipher).ok()?;
+        Some((pt, *long_term))
+    })
 }
 
 async fn eval_enc_ts(ctx: &Ctx<'_>, inp: EncTsInput<'_>, ectx: &mut ErrCtx) -> Preauth {
     // Inside FAST the factor is the encrypted challenge; otherwise the encrypted timestamp.
-    let challenge = (inp.pa.padata_type == pa::PA_ENCRYPTED_CHALLENGE)
-        .then(|| ectx.fast.as_ref().map(|f| f.armor_key.clone()))
-        .flatten();
-    let factor = if challenge.is_some() {
+    let challenge = inp.pa.padata_type == pa::PA_ENCRYPTED_CHALLENGE && ectx.fast.is_some();
+    let factor = if challenge {
         "kerberos-pa-encrypted-challenge"
     } else {
         "kerberos-pa-enc-timestamp"
@@ -1456,7 +1470,7 @@ async fn eval_enc_ts(ctx: &Ctx<'_>, inp: EncTsInput<'_>, ectx: &mut ErrCtx) -> P
         }
     };
     // No cracker knows the encrypted challenge: the armor key is part of it.
-    let crack = if challenge.is_some() {
+    let crack = if challenge {
         None
     } else {
         crackable::pa_enc_timestamp(
@@ -1507,28 +1521,26 @@ async fn eval_enc_ts(ctx: &Ctx<'_>, inp: EncTsInput<'_>, ectx: &mut ErrCtx) -> P
     };
     let verdict = match (inp.principal, inp.keys) {
         (None, _) => Preauth::Unknown,
-        (Some(_), Some(keys)) => match &challenge {
-            Some(armor) => match open_challenge(armor, keys, &ectx.client_etypes, &enc.cipher) {
-                None => Preauth::Wrong,
-                Some((pt, long_term)) => {
-                    let long_term = long_term.clone();
-                    if let Some(f) = ectx.fast.as_mut() {
-                        f.challenge_key = Some(long_term);
-                    }
-                    check_time(&pt, ectx)
+        (Some(_), Some(_)) if challenge => match open_challenge(inp.challenge_keys, &enc.cipher) {
+            None => Preauth::Wrong,
+            Some((pt, long_term)) => {
+                let long_term = long_term.clone();
+                if let Some(f) = ectx.fast.as_mut() {
+                    f.challenge_key = Some(long_term);
                 }
-            },
-            None => match Etype::from_id(enc.etype).and_then(|e| keys.get(e)) {
-                None => {
-                    if inp.report {
-                        ctx.anomaly(AnomalyKind::PreauthEtype, format!("etype {}", enc.etype));
-                    }
-                    Preauth::Wrong
+                check_time(&pt, ectx)
+            }
+        },
+        (Some(_), Some(keys)) => match Etype::from_id(enc.etype).and_then(|e| keys.get(e)) {
+            None => {
+                if inp.report {
+                    ctx.anomaly(AnomalyKind::PreauthEtype, format!("etype {}", enc.etype));
                 }
-                Some(k) => match crypto::decrypt(k, 1, &enc.cipher) {
-                    Err(_) => Preauth::Wrong,
-                    Ok(pt) => check_time(&pt, ectx),
-                },
+                Preauth::Wrong
+            }
+            Some(k) => match crypto::decrypt(k, 1, &enc.cipher) {
+                Err(_) => Preauth::Wrong,
+                Ok(pt) => check_time(&pt, ectx),
             },
         },
         (Some(_), None) => {
@@ -1590,12 +1602,7 @@ async fn eval_enc_ts(ctx: &Ctx<'_>, inp: EncTsInput<'_>, ectx: &mut ErrCtx) -> P
     verdict
 }
 
-async fn as_exchange(
-    ctx: &Ctx<'_>,
-    req: &KdcReq,
-    outer_wants_enc_pa_rep: bool,
-    ectx: &mut ErrCtx,
-) -> Answer {
+async fn as_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer {
     let p = ctx.persona;
     let body = &req.body;
     if !p.served.as_req {
@@ -1733,6 +1740,7 @@ async fn as_exchange(
                     subject: &subject,
                     principal: None,
                     keys: None,
+                    challenge_keys: &[],
                     report: true,
                 },
                 ectx,
@@ -1864,6 +1872,13 @@ async fn as_exchange(
                 attempts = attempts.min(reported);
             }
             let subject = HintSubject::of(&pr);
+            // Made once for the request, before its challenges are walked.
+            let made = match (&ectx.fast, keys.as_deref()) {
+                (Some(f), Some(k)) if first.padata_type == pa::PA_ENCRYPTED_CHALLENGE => {
+                    challenge_keys(&f.armor_key, k, &ectx.client_etypes)
+                }
+                _ => Vec::new(),
+            };
             let mut verdict = Preauth::Absent;
             let mut unreported = 0_usize;
             for (i, pa_ts) in req
@@ -1887,6 +1902,7 @@ async fn as_exchange(
                         subject: &subject,
                         principal: Some(&pr),
                         keys: keys.as_deref(),
+                        challenge_keys: &made,
                         report,
                     },
                     ectx,
@@ -1986,7 +2002,8 @@ async fn as_exchange(
     let Some(client_key) = keys.get(reply_etype) else {
         return error(ctx, ectx, Outcome::ClientWithoutKey);
     };
-    let enc_pa_rep = outer_wants_enc_pa_rep || req.padata_of(pa::PA_REQ_ENC_PA_REP).is_some();
+    // Inside FAST this is the armored request: padata outside the armor does not count.
+    let enc_pa_rep = req.padata_of(pa::PA_REQ_ENC_PA_REP).is_some();
     issue_as(
         ctx,
         req,
@@ -2821,7 +2838,9 @@ fn issue_as(
     if renew_till.is_none() {
         fl &= !bit(flags::RENEWABLE);
     }
-    let sname = if is_tgt && !p.names.tgt_sname_as_requested {
+    let echo_tgs_name = p.names.tgt_sname_as_requested
+        && !(canonicalize && p.names.tgt_sname_canonical_if_requested);
+    let sname = if is_tgt && !echo_tgs_name {
         ctx.krbtgt()
     } else {
         body.sname.clone().unwrap_or_else(|| ctx.krbtgt())
@@ -3011,13 +3030,12 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
     // service) checked like a ticket-granting ticket and refused afterwards.
     let mut service_key: Option<Arc<PlantedKeys>> = None;
     let other_realm_tgs = !is_tgs && ours && is_krbtgt_for_us(p, &t.sname) == Some(false);
-    let names_own_server = body.kdc_options.has(flags::RENEW)
-        || body.kdc_options.has(flags::FORWARDED)
-        || body.kdc_options.has(flags::PROXY);
-    let served_with_service_key = (body.kdc_options.has(flags::RENEW)
-        && p.tgs_exchange.renew_service_tickets)
-        || ((body.kdc_options.has(flags::FORWARDED) || body.kdc_options.has(flags::PROXY))
-            && p.tgs_exchange.forward_service_tickets);
+    let with_service_key = |o: &KerberosFlags| {
+        (o.has(flags::RENEW) && p.tgs_exchange.renew_service_tickets)
+            || ((o.has(flags::FORWARDED) || o.has(flags::PROXY))
+                && p.tgs_exchange.forward_service_tickets)
+    };
+    let served_with_service_key = with_service_key(&body.kdc_options);
     let check_before_refusing = p.tgs_exchange.name_client_of_service_tickets
         || (other_realm_tgs && answers(ctx, ErrorCase::TgsServerInstance));
     if !is_tgs {
@@ -3108,13 +3126,14 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
     rec.verified = true;
     // A ticket that is not this realm's ticket-granting ticket serves only the options that
     // name its own server. It is refused below, after the checks a server makes first.
-    let refused_as_tgt = !is_tgs
-        && !(names_own_server
-            && served_with_service_key
-            && body
-                .sname
-                .as_ref()
-                .is_none_or(|n| same_name(p, &n.parts(), &t.sname.parts())));
+    let not_for_own_server = |b: &KdcReqBody| {
+        !is_tgs
+            && !(with_service_key(&b.kdc_options)
+                && b.sname
+                    .as_ref()
+                    .is_none_or(|n| same_name(p, &n.parts(), &t.sname.parts())))
+    };
+    let refused_as_tgt = not_for_own_server(body);
     if refused_as_tgt {
         reject_ticket(ctx, rec, TicketRejection::NotTgt);
     } else {
@@ -3235,6 +3254,9 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
     };
     let req = armored.as_ref().unwrap_or(outer);
     let body = &req.body;
+    // Inside FAST it is the armored options that count.
+    let renew = body.kdc_options.has(flags::RENEW);
+    let refused_as_tgt = refused_as_tgt || not_for_own_server(body);
 
     // Extensions: recorded, answered per persona, never implemented.
     let ext = |kind: &'static str, detail: String, honoured: bool| {
@@ -3261,8 +3283,9 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
         ext("validate", hex::encode(&opts.bits), false);
         return error(ctx, ectx, Outcome::ValidateRefused);
     }
-    let no_second_ticket =
-        body.additional_tickets.is_none() && answers(ctx, ErrorCase::TgsNoSecondTicket);
+    // An empty list of additional tickets is a list without the ticket.
+    let tickets = body.additional_tickets.as_deref().unwrap_or_default();
+    let no_second_ticket = tickets.is_empty() && answers(ctx, ErrorCase::TgsNoSecondTicket);
     if opts.has(flags::ENC_TKT_IN_SKEY) {
         ext("user_to_user", hex::encode(&opts.bits), false);
         ctx.signal(SignalKind::Delegation, "user_to_user");
@@ -3275,7 +3298,7 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
     // a server finds only after it has looked up the server asked for.
     let deferred = s4u_fault(ctx, req).or_else(|| {
         (opts.has(flags::CNAME_IN_ADDL_TKT)
-            && body.additional_tickets.is_none()
+            && tickets.is_empty()
             && answers(ctx, ErrorCase::TgsCnameNoTicket))
         .then_some((Outcome::DelegationRefused, ErrorCase::TgsCnameNoTicket))
     });
@@ -3299,15 +3322,11 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
     }
     let unasked = !opts.has(flags::CNAME_IN_ADDL_TKT) && p.tgs_exchange.ignore_unasked_tickets;
     if deferred.is_none()
-        && (opts.has(flags::CNAME_IN_ADDL_TKT) || (body.additional_tickets.is_some() && !unasked))
+        && (opts.has(flags::CNAME_IN_ADDL_TKT) || (!tickets.is_empty() && !unasked))
     {
-        let detail = body
-            .additional_tickets
-            .as_ref()
-            .and_then(|t| t.first())
-            .map_or_else(String::new, |t| {
-                format!("{}@{}", t.sname.display(), t.realm.display())
-            });
+        let detail = tickets.first().map_or_else(String::new, |t| {
+            format!("{}@{}", t.sname.display(), t.realm.display())
+        });
         ext("s4u2proxy", detail, false);
         ctx.signal(SignalKind::Delegation, "s4u2proxy");
         if no_second_ticket {
@@ -3318,30 +3337,54 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
     let forwarded = opts.has(flags::FORWARDED);
     let proxy = opts.has(flags::PROXY);
     let rules = p.tgs_exchange.option_server_rules;
+    // A server with these rules has looked up the server asked for, and found the S4U faults,
+    // before it judges an option.
+    if rules
+        && (forwarded || proxy || renew)
+        && p.realm_matches(&body.realm.bytes)
+        && let Some(sname) = &body.sname
+    {
+        match resolve_target(ctx, sname, false) {
+            Ok(_) => {}
+            Err(Outcome::ServerUnknown | Outcome::CrossRealmRefused)
+                if referral_for(ctx, sname, opts.has(flags::CANONICALIZE)).is_some() => {}
+            Err(o) => return error(ctx, ectx, o),
+        }
+        if let Some((outcome, case)) = deferred {
+            return error_case(ctx, ectx, outcome, case);
+        }
+    }
+    let proxied_tgt = rules
+        && proxy
+        && body
+            .sname
+            .as_ref()
+            .is_some_and(|n| is_krbtgt_for_us(p, n).is_some());
     if forwarded || proxy {
         let allowed = p.tgs_exchange.forward == crate::persona::Allow::Allow;
         let case = if forwarded && !etp.flags.has(flags::FORWARDABLE) {
             Some(ErrorCase::TgsNotForwardable)
         } else if proxy && !etp.flags.has(flags::PROXIABLE) {
             Some(ErrorCase::TgsNotProxiable)
-        } else if rules
-            && proxy
-            && body
-                .sname
-                .as_ref()
-                .is_some_and(|n| is_krbtgt_for_us(p, n).is_some())
-        {
-            Some(ErrorCase::TgsProxyTgt)
         } else {
             None
         };
-        let honoured = allowed && case.is_none();
-        ext("forward", hex::encode(&opts.bits), honoured);
-        if !honoured {
+        let allowed = allowed && case.is_none();
+        ext("forward", hex::encode(&opts.bits), allowed && !proxied_tgt);
+        if !allowed {
             return match case {
                 Some(c) => error_case(ctx, ectx, Outcome::ForwardRefused, c),
                 None => error(ctx, ectx, Outcome::ForwardRefused),
             };
+        }
+    }
+    if renew {
+        let honoured = p.tgs_exchange.renew == crate::persona::Allow::Allow
+            && etp.flags.has(flags::RENEWABLE)
+            && etp.renew_till.is_some();
+        ext("renew", hex::encode(&opts.bits), honoured);
+        if !honoured {
+            return error(ctx, ectx, Outcome::RenewRefused);
         }
     }
     if rules
@@ -3354,14 +3397,8 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
         ext("option_server", hex::encode(&opts.bits), false);
         return error_case(ctx, ectx, Outcome::BadOption, ErrorCase::TgsServerMismatch);
     }
-    if renew {
-        let honoured = p.tgs_exchange.renew == crate::persona::Allow::Allow
-            && etp.flags.has(flags::RENEWABLE)
-            && etp.renew_till.is_some();
-        ext("renew", hex::encode(&opts.bits), honoured);
-        if !honoured {
-            return error(ctx, ectx, Outcome::RenewRefused);
-        }
+    if proxied_tgt {
+        return error_case(ctx, ectx, Outcome::ForwardRefused, ErrorCase::TgsProxyTgt);
     }
 
     if !p.realm_matches(&body.realm.bytes) {
@@ -4662,5 +4699,30 @@ pub(crate) fn capture_fast_armor(ctx: &Ctx<'_>, req: &KdcReq) {
     }));
     if etp.is_none() {
         ctx.signal(SignalKind::TicketRejected, &t.sname.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn challenge_keys_are_made_once_however_long_the_clients_list() {
+        let password = PlantedPassword::new("unit-test".to_owned());
+        let types = [Etype::Aes256Sha1, Etype::Aes128Sha1, Etype::Rc4Hmac];
+        let keys = PlantedKeys::derive(&password, b"salt", &types, Some(1))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let armor = keys.get(Etype::Aes256Sha1).unwrap_or_else(|| panic!("key"));
+        // RC4 first, then types the account has no key for, then one it has, all repeated.
+        let mut listed = vec![23; 10_000];
+        listed.extend([99, 20].repeat(5_000));
+        listed.extend([17; 10_000]);
+        let made = challenge_keys(armor, &keys, &listed);
+        let long_term: Vec<Etype> = made.iter().map(|(_, k)| k.etype()).collect();
+        assert_eq!(
+            long_term,
+            [Etype::Rc4Hmac, Etype::Aes128Sha1, Etype::Aes256Sha1],
+            "one for each key, in the client's order and then the account's"
+        );
     }
 }

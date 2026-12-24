@@ -283,8 +283,9 @@ def random_key(etype=18):
     return kc.Key(etype, bytes(random.getrandbits(8) for _ in range(size)))
 
 
-def encrypted(key, usage, plain):
-    return seq(ctx(0, integer(key.enctype)), ctx(2, octets(encrypt(key, usage, plain))))
+def encrypted(key, usage, plain, label=None):
+    etype = key.enctype if label is None else label
+    return seq(ctx(0, integer(etype)), ctx(2, octets(encrypt(key, usage, plain))))
 
 
 def armor_field(ap, armor_type=1):
@@ -294,9 +295,10 @@ def armor_field(ap, armor_type=1):
 
 def pa_fx_fast(armor_key, inner_pa, inner_body, cksum_over, armor=None, fast_options=0,
                cksumtype=None, bad_cksum=False, cksum_usage=50, enc_usage=51, plain=None,
-               cksum_value=None):
+               cksum_value=None, enc_label=None):
     """PA-FX-FAST with a KrbFastArmoredReq. `plain` replaces the KrbFastReq to be sealed,
-    `cksum_value` (a function of the covered octets) the checksum octets."""
+    `cksum_value` (a function of the covered octets) the checksum octets, `enc_label` the
+    encryption type the sealed request claims."""
     if plain is None:
         plain = seq(ctx(0, bits(fast_options)), ctx(1, padata(inner_pa)), ctx(2, inner_body))
     kind = CKSUM_OF[armor_key.enctype] if cksumtype is None else cksumtype
@@ -307,7 +309,7 @@ def pa_fx_fast(armor_key, inner_pa, inner_body, cksum_over, armor=None, fast_opt
         value = bytes([value[0] ^ 1]) + value[1:]
     parts = [] if armor is None else [ctx(0, armor)]
     parts.append(ctx(1, seq(ctx(0, integer(kind)), ctx(1, octets(value)))))
-    parts.append(ctx(2, encrypted(armor_key, enc_usage, plain)))
+    parts.append(ctx(2, encrypted(armor_key, enc_usage, plain, enc_label)))
     return (136, ctx(0, seq(*parts)))
 
 

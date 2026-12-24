@@ -9,7 +9,7 @@
 | Image | built from `lab/refs/krb5-kdc-1.21.3/Dockerfile`: `debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0`, packages from snapshot.debian.org `20261123T000000Z` |
 | Image id of the run | `sha256:cd6aa3800718cacd7923f9fc3a9428900d74236f7ea4e8c0f0ef2460d420f6bc`, amd64 (`versions.txt`) |
 | Capture client | image of `lab/refs/krb5-kdc-1.21.3/client/`: MIT `krb5-user` 1.21.3-5+deb13u2, nmap 7.95+dfsg-3, impacket 0.13.1 (pyasn1 0.6.5, pycryptodomex 3.24.2), all pinned by hash |
-| Date (UTC) | 2026-12-24T09:53:20Z to 09:58:14Z |
+| Date (UTC) | 2026-12-24T09:53:20Z to 09:58:14Z; the groups `fastreq`, `canon`, `emptyaddl` and `optorder` 14:19Z to 14:24Z, same images |
 | Realm | `NORTHWIND-TRADING.EXAMPLE`; every account and password is invented (`lab/refs/krb5-kdc-1.21.3/seed.sh`) |
 
 ## Commands
@@ -25,11 +25,16 @@ internal lab network (UDP and TCP, ports 88 and 464), reads the lab database's o
 request itself (`kdc.py`, `der.py`); the tool runs go through a relay in the client container
 that records each datagram and TCP stream. Nothing comes from the engine.
 
+The groups `fastreq`, `canon`, `emptyaddl` and `optorder` were added later: a fresh stack of
+the same images, `capture.py --only` with those groups in the client container as `run.sh`
+starts it, and the 75 scenarios appended to `transcripts.json`. The realm's random keys were
+read the same way and equal those of `klist.txt`. A full `run.sh` includes the groups.
+
 ## Files
 
 | file | content |
 |---|---|
-| `transcripts.json` | 919 scenarios: for each request the bytes sent, the bytes received, times in milliseconds, whether the server closed; for the 53 tool runs the command, exit status, output and relayed exchanges |
+| `transcripts.json` | 994 scenarios: for each request the bytes sent, the bytes received, times in milliseconds, whether the server closed; for the 53 tool runs the command, exit status, output and relayed exchanges |
 | `klist.txt` | the lab database's random keys of `krbtgt`, `kadmin/changepw`, `kadmin/admin` and the trust, so that the tests can open the reference's tickets. Throw-away keys of a database that exists only inside the lab image |
 | `versions.txt` | package versions, image ids, `kdc.conf`, host kernel |
 | `persona.yaml` | the persona compiled from the transcripts |
@@ -48,6 +53,9 @@ Scenario ids are those of `transcripts.json`; `-udp`/`-tcp` pairs are written wi
 | `decoding.limits` (the decoy's own numbers, above what was answered) | `dec-etypes-5000`, `dec-padata-5000`, `dec-cname-100000`, `dec-components-600`, `malformed-many-etypes`, `malformed-huge-name` |
 | `decoding.tolerances` not marked assumed | `dec-cname-*`, `dec-realm-utf8`, `dec-sname-utf8` (string tags), `dec-till-*` (time format and ranges), `dec-nonce-*`, `dec-field-*` (extensible SEQUENCEs), `malformed-long-form-length`, `malformed-indefinite`, `malformed-trailing`, `malformed-pvno-4`, `malformed-msg-type-12-in-as`, `tgs-cusec-*` |
 | `encryption.supported`, `session_etypes`, `session_assumed`, `tgs_etypes`, `reply_etype`, `session_etype` | `as-etypes-*`, `as-preauth-rc4-rc4only`, `as-preauth-rc4only-aes-session`, `tgs-service-etype-*`, `tgs-rc4-service-*`, `as-sess-*`, `tgs-sess-*` |
+| `names.reply_cname: canonical_if_requested`, `tgt_sname_canonical_if_requested` (with the canonicalize option the stored name types are written; without it those of the request) | group `canon` |
+| `errors.cases.fast_request_etype`; inside FAST only the armored PA-REQ-ENC-PA-REP and KDC options count (engine) | group `fastreq` |
+| order of the checks under `tgs_exchange.option_server_rules`, and an empty additional-tickets list (engine) | groups `optorder`, `emptyaddl` |
 | `names.*` (with `ignore_name_type`), `issue_trust_tickets`, `tgt_sname_as_requested` | `as-cname-*`, `as-realm-*`, `as-canonicalize`, `as-unknown`, `as-sname-krbtgt-other`, `as-sname-krbtgt-unknown`, `tgs-krbtgt-*`, `tgs-account-name`, `tgs-srv-hst`, `as-order-cname-enterprise-type*` |
 | `accounts.*` (which account's state answers first; services with an expired password) | `as-order-*`, `tgs-service-state-*` |
 | `clock_skew_secs` | `as-skew-within`, `as-skew-future`, `as-skew-past` (variant: `as-shortskew-skew`) |
