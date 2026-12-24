@@ -33,6 +33,7 @@ use crate::modules::detection::live::LiveAlertConfig;
 use crate::modules::detection::rules::RuleValidator;
 use crate::modules::detection::webhooks::WebhookSender;
 use crate::modules::exploits::exposure::ExposureCorrelator;
+use crate::modules::exploits::imports::{ImportLimits, StoredInventory};
 use crate::modules::exploits::novelty::NoveltyQueue;
 use crate::modules::exploits::stats::ExploitStats;
 use crate::modules::fleet::delivery::{BundleLimits, BundleObjects};
@@ -44,6 +45,7 @@ use crate::modules::live::LiveHub;
 use crate::modules::live::pins::PinNotifier;
 use crate::modules::overview::ports::{ActivityStats, PlatformSignals};
 use crate::modules::profiles::ports::{FidelityLab, ProfileRegistry};
+use crate::modules::profiles::registry::BundleTrust;
 use crate::modules::reports::ScheduleRunner;
 use crate::modules::reports::render::ReportRenderer;
 use crate::modules::reports::schedule::ReportNotifier;
@@ -291,9 +293,6 @@ capabilities! {
         "no honeytoken keyring is configured on this server; no value was minted";
     WORLD_CONTENT = "world_content":
         "no world content builder is configured on this server; nothing was queued";
-    EXPOSURE_CORRELATION = "exposure_correlation":
-        "no asset inventory or scanner findings are connected to this server; exposure is not \
-         known";
     CTI_SHARING = "cti_sharing":
         "no CTI platform is configured on this server; nothing was sent";
     CREDENTIAL_VALIDITY = "credential_validity":
@@ -426,7 +425,6 @@ pub const REFUSALS: &[(Capability, &[Refusal])] = &[
         &[all("listTokenDescriptors"), all("createHoneytoken")],
     ),
     (WORLD_CONTENT, &[all("generateWorldContent")]),
-    (EXPOSURE_CORRELATION, &[all("getExposure")]),
     (
         CTI_SHARING,
         &[
@@ -542,6 +540,16 @@ pub fn classify(id: TypeId) -> Option<PortClass> {
             RecorderTrust,
             WorldPolicy,
             HealthPolicy,
+            // Read from the uploaded releases.
+            dyn ProfileRegistry,
+            // No key: bundle signatures read as `unverified`, which a promotion needs an
+            // approval for.
+            BundleTrust,
+            // The stored asset inventory: with nothing imported it names no asset and says
+            // that no source is available.
+            dyn ExposureCorrelator,
+            StoredInventory,
+            ImportLimits,
         ],
         // Nothing useful, or nothing safe, happens without an adapter.
         Required => [
@@ -585,7 +593,6 @@ pub fn classify(id: TypeId) -> Option<PortClass> {
         Missing(RULE_EXPORT) => [dyn RuleRepository],
         Missing(HONEYTOKEN_MINTING) => [dyn TokenMinter],
         Missing(WORLD_CONTENT) => [dyn ContentQueue],
-        Missing(EXPOSURE_CORRELATION) => [dyn ExposureCorrelator],
         Missing(CTI_SHARING) => [dyn CtiSink],
         Missing(CREDENTIAL_VALIDITY) => [dyn ValidityChecker],
         Missing(REPORT_SCHEDULES) => [dyn ScheduleRunner],
@@ -600,7 +607,6 @@ pub fn classify(id: TypeId) -> Option<PortClass> {
         Reviewed("rebuilds replay frames from the stored transactions and objects") => [
             dyn ReplaySource,
         ],
-        Reviewed("holds no profile bundle, so profile views are empty") => [dyn ProfileRegistry],
         Reviewed("evaluates rules over the stored sessions it can read") => [dyn RuleTester],
         Reviewed(
             "runs the platform's world rules and adds only the findings a builder recorded"

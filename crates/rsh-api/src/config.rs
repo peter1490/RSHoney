@@ -57,10 +57,18 @@ pub struct ApiConfig {
     pub anonymous_burst: u32,
     /// Keys tracked by each rate limiter.
     pub rate_max_keys: usize,
+    /// Sustained honeytoken reports per second per caller of the intake (`reportTokenTrips`),
+    /// on top of the request rate.
+    pub intake_rate: f64,
+    /// Burst of honeytoken reports per caller.
+    pub intake_burst: u32,
     /// Origins allowed by CORS (empty: CORS closed).
     pub cors_origins: Vec<String>,
     /// Send `Strict-Transport-Security` (when served behind TLS).
     pub hsts: bool,
+    /// The public routes do not say what answers: every problem's `type` is `about:blank`,
+    /// `/healthz` and `/readyz` answer without a body, and the public contract answers `404`.
+    pub neutral_public: bool,
     /// Grace period for in-flight requests at shutdown.
     pub shutdown_grace: Duration,
     /// List limits.
@@ -104,8 +112,11 @@ impl Default for ApiConfig {
             anonymous_rate: 5.0,
             anonymous_burst: 30,
             rate_max_keys: 100_000,
+            intake_rate: 20.0,
+            intake_burst: 500,
             cors_origins: Vec::new(),
             hsts: false,
+            neutral_public: false,
             shutdown_grace: Duration::from_secs(20),
             list: ListLimits::default(),
             stream: StreamLimits::default(),

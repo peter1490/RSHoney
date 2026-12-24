@@ -751,6 +751,8 @@ async fn a_full_queue_does_not_repeat_what_was_delivered() {
     })
     .await;
     subscribe(&h, &net.url("hooks.zz", "/ok"), &["alert.raised"]).await;
+    // Subscriptions are served in the order of their identifiers: the later one sorts after.
+    h.env.advance(Duration::from_millis(2));
     let (down, _) = subscribe(&h, &net.url("nosuch.zz", "/down"), &["alert.raised"]).await;
     look(&h).await;
     h.env.advance(Duration::from_secs(5));
@@ -1464,4 +1466,94 @@ async fn a_writer_far_ahead_hides_nothing_and_leaves_no_history() {
     assert_eq!(ahead.len(), 5_100);
     ahead.dedup();
     assert_eq!(ahead.len(), 5_100);
+}
+
+/// The alerts raised because a delivery was given up.
+async fn give_ups(h: &Harness) -> Vec<Value> {
+    let ann = h.token("ann", &["analyst"]);
+    let r = h.get("/api/v1/alerts?limit=100", &ann).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    r.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["rule"] == "delivery.dead_letter")
+        .cloned()
+        .collect()
+}
+
+/// A delivery given up is announced through the alert path, once per destination and day;
+/// the announcement of that alert, given up in its turn, raises no further one.
+#[tokio::test]
+async fn a_delivery_given_up_raises_an_alert() {
+    let net = network().await;
+    let h = Harness::build(relaxed(), |b| b.with_delivery(net.delivery(false))).await;
+    let (gone, _) = subscribe(&h, &net.url("hooks.zz", "/gone"), &["ping"]).await;
+    let (down, _) = subscribe(&h, &net.url("inside.zz", "/"), &["alert.raised"]).await;
+    look(&h).await;
+    for _ in 0..2 {
+        net.receiver.answers.lock().push_back(410);
+        ping(&h, &gone).await;
+        assert_eq!(send(&h).await.dead, 1);
+        let raised = give_ups(&h).await;
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert_eq!(raised[0]["severity"], "high");
+        assert!(
+            raised[0]["title"].as_str().unwrap().contains(&gone),
+            "{raised:?}"
+        );
+    }
+    // The alert goes to who listens for alerts; that delivery fails too, and ends it.
+    h.env.advance(Duration::from_secs(5));
+    assert_eq!(look(&h).await.queued, 1);
+    h.env.advance(Duration::from_secs(1));
+    assert_eq!(send(&h).await.dead, 1);
+    let dead = deliveries(&h, &format!("?q=destination:{down}")).await;
+    assert_eq!(dead.len(), 1, "{dead:?}");
+    assert_eq!(give_ups(&h).await.len(), 1);
+}
+
+/// A kill switch says whether its notification arrived, and one that did not is an alert.
+#[tokio::test]
+async fn a_kill_switch_says_whether_its_notification_arrived() {
+    let net = network().await;
+    let h = Harness::build(relaxed(), |b| b.with_delivery(net.delivery(true))).await;
+    let ann = h.token("ann", &["analyst"]);
+    let engage = async |scope: &str| {
+        let r = h
+            .post(
+                "/api/v1/kill-switches",
+                &ann,
+                json!({"scope": scope, "reason": "INC-9"}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+        h.contract().check("engageKillSwitch", &r);
+        assert_eq!(r.json["notification"]["state"], "queued", "{}", r.text());
+        assert_eq!(r.json["notification"]["of"], "engaged");
+        r.json["id"].as_str().unwrap().to_owned()
+    };
+    let notification = async |id: &str| {
+        let r = h.get(&format!("/api/v1/kill-switches/{id}"), &ann).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        h.contract().check("getKillSwitch", &r);
+        r.json["notification"].clone()
+    };
+    let told = engage("twin_farm").await;
+    assert_eq!(send(&h).await.sent, 1);
+    let shown = notification(&told).await;
+    assert_eq!(shown["state"], "delivered", "{shown}");
+    assert_eq!(shown["of"], "engaged");
+    assert!(give_ups(&h).await.is_empty());
+
+    net.receiver.answers.lock().push_back(410);
+    let untold = engage("global").await;
+    assert_eq!(send(&h).await.dead, 1);
+    let shown = notification(&untold).await;
+    assert_eq!(shown["state"], "given_up", "{shown}");
+    assert!(shown["detail"].is_string(), "{shown}");
+    assert_eq!(notification(&told).await["state"], "delivered");
+    let raised = give_ups(&h).await;
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0]["severity"], "critical", "{raised:?}");
 }

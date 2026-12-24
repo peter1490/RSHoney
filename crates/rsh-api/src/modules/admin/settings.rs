@@ -32,6 +32,7 @@ use crate::authz::Role;
 use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
 use crate::etag::{IfMatch, etag};
 use crate::ids::ApprovalId;
+use crate::macros::api_enum;
 use crate::store::{Repository, Versioned};
 
 /// Storage key of a singleton.
@@ -299,6 +300,80 @@ pub struct RetentionRecord {
     pub approval: Option<ApprovalId>,
 }
 
+api_enum! {
+    /// What kind of reason keeps retention from being carried out.
+    pub enum NotEnforcedReason {
+        /// This server does not apply retention.
+        NotApplied => "not_applied",
+        /// Retention has not started: the stores are not yet brought to the deletion rule.
+        NotStarted => "not_started",
+        /// The stores could not be read back.
+        StoresUnreadable => "stores_unreadable",
+        /// A rule of a store does not match these settings.
+        StoreRules => "store_rules",
+        /// No expiry pass has run yet.
+        NoPass => "no_pass",
+        /// The last expiry pass only counted: deletion starts one interval later.
+        CountedOnly => "counted_only",
+        /// No expiry pass has run with these settings yet.
+        SettingsNotPassed => "settings_not_passed",
+        /// The expiry passes have stopped: the last one is older than two intervals.
+        PassOverdue => "pass_overdue",
+        /// The last expiry pass left work for the next.
+        WorkLeft => "work_left",
+        /// The last expiry pass reported a problem.
+        PassProblem => "pass_problem",
+    }
+}
+
+/// One reason retention is not enforced.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NotEnforced {
+    /// Which kind of reason.
+    pub reason: NotEnforcedReason,
+    /// What was found, in words.
+    pub detail: String,
+}
+
+/// Most reasons one answer carries, and the longest detail of one.
+const MAX_REASONS: usize = 24;
+const MAX_DETAIL: usize = 300;
+
+impl NotEnforced {
+    /// A reason with `detail` cut to a bounded length and stripped of the credentials a URL in
+    /// a store's error may carry.
+    pub fn new(reason: NotEnforcedReason, detail: impl Into<String>) -> Self {
+        Self {
+            reason,
+            detail: crate::error::clip(&without_userinfo(&detail.into()), MAX_DETAIL),
+        }
+    }
+}
+
+/// `text` without the `user:password@` of any URL in it.
+fn without_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("://") {
+        out.push_str(before);
+        out.push_str("://");
+        // The authority ends at the first of these; userinfo ends at the last `@` within it.
+        let end = after
+            .find(['/', '?', '#', ' ', '"', '\'', '<', '>'])
+            .unwrap_or(after.len());
+        let (authority, tail) = after.split_at(end);
+        out.push_str(
+            authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host),
+        );
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Retention settings as served.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct RetentionView {
@@ -308,9 +383,11 @@ pub struct RetentionView {
     /// itself, the rules that move data and clear leftovers read back as these settings, and
     /// the last expiry pass deleted under them (it did not only count), recently, with nothing
     /// left over and no problem. Also `false` on a server that does not apply retention, where
-    /// changes answer `not_configured`.
-    // The reasons for `false` are logged.
+    /// changes answer `not_configured`. When `false`, `not_enforced` says why.
     pub enforced: bool,
+    /// Why retention is not enforced, one entry per reason found. Absent when it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_enforced: Vec<NotEnforced>,
     /// Floors below which a change takes two people.
     pub floors: RetentionFloors,
     /// Last change.
@@ -569,8 +646,12 @@ pub trait RetentionApplier: Send + Sync + 'static {
     /// keeps it until the settings are stored.
     fn apply<'a>(&'a self, s: &'a RetentionSettings) -> BoxFuture<'a, Result<Shield, String>>;
 
-    /// Reads the stores back: the reasons `s` is not in force, empty when it is.
-    fn drift<'a>(&'a self, s: &'a RetentionSettings) -> BoxFuture<'a, Result<Vec<String>, String>>;
+    /// Reads the stores back: the reasons `s` is not in force, empty when it is. An error means
+    /// that the stores could not be read, and is reported as such.
+    fn drift<'a>(
+        &'a self,
+        s: &'a RetentionSettings,
+    ) -> BoxFuture<'a, Result<Vec<NotEnforced>, String>>;
 
     /// The periods the deployment's configuration gives the stores, in force until one is set
     /// here (`None`: the documented defaults).
@@ -601,12 +682,18 @@ impl RetentionApplier for MemoryRetentionApplier {
         })
     }
 
-    fn drift<'a>(&'a self, s: &'a RetentionSettings) -> BoxFuture<'a, Result<Vec<String>, String>> {
+    fn drift<'a>(
+        &'a self,
+        s: &'a RetentionSettings,
+    ) -> BoxFuture<'a, Result<Vec<NotEnforced>, String>> {
         Box::pin(async move {
             Ok(if self.applied.lock().last() == Some(s) {
                 Vec::new()
             } else {
-                vec!["these settings were not applied".to_owned()]
+                vec![NotEnforced::new(
+                    NotEnforcedReason::StoreRules,
+                    "these settings were not applied",
+                )]
             })
         })
     }
@@ -659,20 +746,20 @@ fn longest(old: &RetentionSettings, new: &RetentionSettings) -> RetentionSetting
 
 async fn retention_view(ctx: &Ctx, v: Option<Versioned<RetentionRecord>>) -> RetentionView {
     let settings = in_force(ctx, v.as_ref());
-    let enforced = match ctx.state.port::<dyn RetentionApplier>() {
-        None => false,
-        Some(applier) => match applier.drift(&settings).await {
-            Ok(drift) if drift.is_empty() => true,
-            Ok(drift) => {
-                tracing::info!(reasons = %drift.join("; "), "retention is not enforced");
-                false
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "retention cannot be read back from the stores");
-                false
-            }
-        },
+    let mut not_enforced = match ctx.state.port::<dyn RetentionApplier>() {
+        None => vec![NotEnforced::new(
+            NotEnforcedReason::NotApplied,
+            "this server does not apply retention",
+        )],
+        Some(applier) => applier.drift(&settings).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "retention cannot be read back from the stores");
+            vec![NotEnforced::new(
+                NotEnforcedReason::StoresUnreadable,
+                format!("the stores could not be read back: {e}"),
+            )]
+        }),
     };
+    not_enforced.truncate(MAX_REASONS);
     let last_pass = match ctx.state.port::<dyn RetentionGuard>() {
         None => None,
         Some(guard) => guard.last_pass().await.unwrap_or_else(|e| {
@@ -691,7 +778,8 @@ async fn retention_view(ctx: &Ctx, v: Option<Versioned<RetentionRecord>>) -> Ret
     };
     RetentionView {
         settings,
-        enforced,
+        enforced: not_enforced.is_empty(),
+        not_enforced,
         floors: RetentionFloors::default(),
         updated_at,
         updated_by,
@@ -1171,5 +1259,29 @@ mod tests {
         let mut s = ok;
         s.issuer = "https://user:pw@idp.example.org".into();
         assert!(!sso_problems(&s).is_empty());
+    }
+
+    #[test]
+    fn a_reason_carries_no_credentials_of_a_url() {
+        let of = |t: &str| NotEnforced::new(NotEnforcedReason::StoresUnreadable, t).detail;
+        assert_eq!(
+            of("GET http://reader:hunter2@db.internal:8123/?q=1 failed"),
+            "GET http://db.internal:8123/?q=1 failed"
+        );
+        assert_eq!(
+            of("s3://k@bucket and https://u:p%40q@h/x, then a@b.example"),
+            "s3://bucket and https://h/x, then a@b.example"
+        );
+        assert_eq!(of("no address here"), "no address here");
+        assert_eq!(of(&"x".repeat(1000)).chars().count(), MAX_DETAIL + 1);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn a_detail_is_bounded_whatever_it_is(text in "\\PC{0,600}", url in "[a-z]{1,8}://[a-z:%@]{0,24}") {
+            let found = NotEnforced::new(NotEnforcedReason::PassProblem, format!("{text}{url}{text}"));
+            proptest::prop_assert!(found.detail.chars().count() <= MAX_DETAIL + 1);
+            proptest::prop_assert!(!found.detail.chars().any(char::is_control));
+        }
     }
 }

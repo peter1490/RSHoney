@@ -1350,3 +1350,93 @@ async fn release_says_what_comes_back_and_can_keep_decoys_paused() {
     let r = e.lifecycle(&a, "active").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
+
+/// Nodes say which desired-state generation they apply and how many sessions are in progress,
+/// in headers of their pulls; fleet health shows it and judges them by it.
+#[tokio::test]
+async fn nodes_say_what_they_run_and_health_judges_them_by_it() {
+    let e = estate().await;
+    e.decoy(EU[0], true).await;
+    let sensor = e.sensor_token(&e.sensor).await;
+    let generation =
+        e.h.app
+            .port::<dyn Repository<Published>>()
+            .unwrap()
+            .get("desired_state")
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .generation;
+    // Long enough after the publication for a node to hold it.
+    e.h.env.advance(Duration::from_secs(300));
+    let ann = e.h.token("ann", &["analyst"]);
+    let pull = async |token: &str, generation: &str, sessions: &str| {
+        let r =
+            e.h.call_with(
+                Method::GET,
+                "/api/v1/nodes/desired-state",
+                Some(token),
+                None,
+                &[
+                    ("rsh-desired-generation", generation),
+                    ("rsh-active-sessions", sessions),
+                ],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    };
+    let node = async |kind: &str, id: &str| {
+        let r = e.h.get("/api/v1/fleet/health", &ann).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        e.h.contract().check("getFleetHealth", &r);
+        r.json["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["kind"] == kind && n["id"] == id)
+            .cloned()
+            .unwrap()
+    };
+    pull(&sensor, "0", "4").await;
+    let shown = node("sensor", &e.sensor).await;
+    assert_eq!(shown["status"], "lagging", "{shown}");
+    assert_eq!(shown["telemetry"]["active_sessions"], 4, "{shown}");
+    assert!(
+        shown["telemetry"]["applied_generation"].is_null(),
+        "{shown}"
+    );
+    pull(&sensor, &generation.to_string(), "1").await;
+    let shown = node("sensor", &e.sensor).await;
+    assert_eq!(shown["status"], "ok", "{shown}");
+    assert_eq!(shown["telemetry"]["applied_generation"], generation);
+    assert_eq!(shown["telemetry"]["active_sessions"], 1);
+    // A header that is not a plain number says nothing.
+    pull(&sensor, "-3", "2; drop").await;
+    let shown = node("sensor", &e.sensor).await;
+    assert_eq!(
+        shown["telemetry"]["applied_generation"], generation,
+        "{shown}"
+    );
+    assert_eq!(shown["telemetry"]["active_sessions"], 1);
+
+    // The farm node says its sessions the same way.
+    pull(&e.node, &generation.to_string(), "7").await;
+    let shown = node("farm_node", "farm-1").await;
+    assert_eq!(shown["telemetry"]["active_sessions"], 7, "{shown}");
+    assert_eq!(shown["telemetry"]["applied_generation"], generation);
+
+    // Said long ago, it says nothing about now.
+    e.h.env.advance(Duration::from_secs(3 * 86_400));
+    let ann = e.h.token("ann", &["analyst"]);
+    let r = e.h.get("/api/v1/fleet/health", &ann).await;
+    let shown = r.json["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == e.sensor.as_str())
+        .cloned()
+        .unwrap();
+    assert_ne!(shown["status"], "ok", "{shown}");
+    assert!(shown["telemetry"]["active_sessions"].is_null(), "{shown}");
+}

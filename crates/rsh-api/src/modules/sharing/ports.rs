@@ -148,6 +148,10 @@ pub const MAX_TOMBSTONES: usize = 100_000;
 pub trait PipelineFeeds: Send + Sync + 'static {
     /// Every pipeline feed (bounded by the implementation).
     fn feeds(&self) -> BoxFuture<'_, Result<Vec<Feed>, String>>;
+    /// The feeds consumers may read as collections: those the pipeline publishes.
+    fn collections(&self) -> BoxFuture<'_, Result<Vec<Feed>, String>> {
+        self.feeds()
+    }
     /// One page of a pipeline feed's entries (fields of [`entry_fields`]).
     fn entries<'a>(
         &'a self,

@@ -37,7 +37,7 @@
 //!
 //! Software the file does not map is never matched (it is counted in the import report).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -47,7 +47,8 @@ use std::time::Duration;
 use parking_lot::RwLock;
 use rsh_base::{BoxFuture, Env};
 use rsh_core::Timestamp;
-use serde::Deserialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use super::http::ConnectorHttp;
 use crate::modules::exploits::exposure::{
@@ -89,16 +90,20 @@ pub enum InventorySource {
     },
 }
 
-/// One line of the mapping file.
-#[derive(Clone, Debug, Deserialize)]
+/// One line of the product mapping: software the export names, and the catalogue product it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct MappingLine {
-    name: String,
-    #[serde(default)]
-    vendor: Option<String>,
-    product: String,
-    #[serde(default)]
-    as_vendor: Option<String>,
+pub struct MappingLine {
+    /// Name in the export (compared without case).
+    pub name: String,
+    /// Only software of this vendor in the export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    /// Name in the profile catalogue.
+    pub product: String,
+    /// Vendor in the catalogue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_vendor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,11 +135,16 @@ impl ProductMapping {
         if file.products.is_empty() {
             return Err("`products` is empty: nothing would ever match".into());
         }
-        if file.products.len() > MAX_MAPPINGS {
+        Self::from_lines(file.products)
+    }
+
+    /// The mapping of `lines` (empty: nothing matches).
+    pub fn from_lines(lines: Vec<MappingLine>) -> Result<Self, String> {
+        if lines.len() > MAX_MAPPINGS {
             return Err(format!("more than {MAX_MAPPINGS} lines"));
         }
         let mut out = Self::default();
-        for (i, l) in file.products.into_iter().enumerate() {
+        for (i, l) in lines.into_iter().enumerate() {
             let line = i.saturating_add(1);
             if !good(&l.name)
                 || !good(&l.product)
@@ -171,46 +181,65 @@ impl ProductMapping {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// The export document.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Document {
-    generated_at: Timestamp,
-    assets: Vec<Asset>,
-    #[serde(default)]
-    findings: Option<Vec<ScannerFinding>>,
+pub struct InventoryDocument {
+    /// When the export was made.
+    pub generated_at: Timestamp,
+    /// Asset records (one per asset and source).
+    pub assets: Vec<InventoryAsset>,
+    /// What the scanner reports (absent: there is no scanner).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings: Option<Vec<ScannerFinding>>,
 }
 
-#[derive(Debug, Deserialize)]
+/// One asset as one source reports it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Asset {
-    id: String,
-    source: ExposureSource,
-    #[serde(default)]
-    hostname: Option<String>,
-    #[serde(default)]
-    addresses: Vec<IpAddr>,
-    #[serde(default)]
-    owner: Option<String>,
-    #[serde(default)]
-    business_unit: Option<String>,
-    #[serde(default)]
-    internet_facing: Option<bool>,
-    #[serde(default)]
-    last_seen: Option<Timestamp>,
-    #[serde(default)]
-    decoy: bool,
-    #[serde(default)]
-    software: Vec<Software>,
+pub struct InventoryAsset {
+    /// Asset identifier shared by the sources.
+    pub id: String,
+    /// Source reporting it.
+    pub source: ExposureSource,
+    /// Host name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    /// Addresses (at most 64).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<IpAddr>,
+    /// Owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Business unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub business_unit: Option<String>,
+    /// Reachable from the internet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internet_facing: Option<bool>,
+    /// Last seen by the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<Timestamp>,
+    /// Declared as a decoy (never reported as exposure).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decoy: bool,
+    /// Software it runs (at most 1000).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub software: Vec<InventorySoftware>,
 }
 
-#[derive(Debug, Deserialize)]
+/// Software of an asset, as the export names it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Software {
-    name: String,
-    #[serde(default)]
-    vendor: Option<String>,
-    #[serde(default)]
-    version: Option<String>,
+pub struct InventorySoftware {
+    /// Name.
+    pub name: String,
+    /// Vendor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    /// Version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// Why an import was not taken. Says nothing of the content.
@@ -250,7 +279,7 @@ struct Snapshot {
     findings: BTreeSet<String>,
 }
 
-fn check_asset(a: &Asset) -> bool {
+fn check_asset(a: &InventoryAsset) -> bool {
     good(&a.id)
         && [&a.hostname, &a.owner, &a.business_unit]
             .iter()
@@ -264,21 +293,9 @@ fn check_asset(a: &Asset) -> bool {
         })
 }
 
-fn build(
-    bytes: &[u8],
-    mapping: &ProductMapping,
-    now: Timestamp,
-    max_age: Duration,
-) -> Result<(Snapshot, ImportReport), ImportError> {
+/// Checks `doc` against the bounds of the schema. `now` bounds how far ahead it may be dated.
+pub(crate) fn validate(doc: &InventoryDocument, now: Timestamp) -> Result<(), ImportError> {
     let invalid = |m: &str| ImportError::Invalid(m.to_owned());
-    let doc: Document = serde_json::from_slice(bytes).map_err(|e| {
-        // serde names the offending value: only the position is safe to log.
-        ImportError::Invalid(format!(
-            "not the documented document (line {}, column {})",
-            e.line(),
-            e.column()
-        ))
-    })?;
     if doc
         .generated_at
         .duration_since(now)
@@ -312,101 +329,193 @@ fn build(
             "a finding names no listed asset or no vulnerability",
         ));
     }
-    let oldest = now.checked_sub(max_age).unwrap_or(Timestamp::UNIX_EPOCH);
-    let mut report = ImportReport::default();
-    let mut entries = Vec::new();
-    let mut available = BTreeSet::new();
-    let mut products = HashSet::new();
-    let mut kept = HashSet::new();
-    for a in &doc.assets {
-        available.insert(a.source);
-        if a.last_seen.is_some_and(|t| t < oldest) {
-            report.aged_out = report.aged_out.saturating_add(1);
-            continue;
-        }
-        report.assets = report.assets.saturating_add(1);
-        kept.insert(a.id.as_str());
-        let entry =
-            |product: String, vendor: Option<String>, version: Option<String>| InventoryEntry {
-                asset_id: a.id.clone(),
-                source: a.source,
-                hostname: a.hostname.clone(),
-                addresses: a.addresses.clone(),
-                product,
-                vendor,
-                version,
-                owner: a.owner.clone(),
-                business_unit: a.business_unit.clone(),
-                internet_facing: a.internet_facing,
-                last_seen: a.last_seen,
-                decoy: a.decoy,
-            };
-        let before = entries.len();
-        let mut other = None;
-        for s in &a.software {
-            match mapping.map(&s.name, s.vendor.as_deref()) {
-                Some((product, vendor)) => {
-                    report.mapped = report.mapped.saturating_add(1);
-                    if !a.decoy {
-                        products.insert(lower(product));
+    Ok(())
+}
+
+/// Collects the entries of one or more validated documents under a mapping.
+#[derive(Default)]
+pub(crate) struct Collector {
+    entries: Vec<InventoryEntry>,
+    findings: Vec<ScannerFinding>,
+    available: BTreeSet<ExposureSource>,
+    as_of: BTreeMap<ExposureSource, Timestamp>,
+    products: HashSet<String>,
+    report: ImportReport,
+    /// Distinct names (and vendors) of software the mapping does not name.
+    unmapped: BTreeSet<(String, Option<String>)>,
+}
+
+/// Most distinct unmapped names a [`Collector`] keeps.
+const MAX_UNMAPPED_NAMES: usize = 100;
+
+impl Collector {
+    /// Adds the records of a document generated at `generated_at`. An asset last seen before
+    /// `oldest` is left out.
+    pub(crate) fn add(
+        &mut self,
+        generated_at: Timestamp,
+        assets: &[InventoryAsset],
+        findings: Option<&[ScannerFinding]>,
+        mapping: &ProductMapping,
+        oldest: Timestamp,
+    ) -> Result<(), ImportError> {
+        let invalid = |m: &str| ImportError::Invalid(m.to_owned());
+        let mut kept = HashSet::new();
+        for a in assets {
+            self.seen(a.source, generated_at);
+            if a.last_seen.is_some_and(|t| t < oldest) {
+                self.report.aged_out = self.report.aged_out.saturating_add(1);
+                continue;
+            }
+            self.report.assets = self.report.assets.saturating_add(1);
+            kept.insert(a.id.as_str());
+            let entry =
+                |product: String, vendor: Option<String>, version: Option<String>| InventoryEntry {
+                    asset_id: a.id.clone(),
+                    source: a.source,
+                    hostname: a.hostname.clone(),
+                    addresses: a.addresses.clone(),
+                    product,
+                    vendor,
+                    version,
+                    owner: a.owner.clone(),
+                    business_unit: a.business_unit.clone(),
+                    internet_facing: a.internet_facing,
+                    last_seen: a.last_seen,
+                    decoy: a.decoy,
+                };
+            let before = self.entries.len();
+            let mut other = None;
+            for s in &a.software {
+                match mapping.map(&s.name, s.vendor.as_deref()) {
+                    Some((product, vendor)) => {
+                        self.report.mapped = self.report.mapped.saturating_add(1);
+                        if !a.decoy {
+                            self.products.insert(lower(product));
+                        }
+                        self.entries.push(entry(
+                            product.clone(),
+                            vendor.clone(),
+                            s.version.clone(),
+                        ));
                     }
-                    entries.push(entry(product.clone(), vendor.clone(), s.version.clone()));
-                }
-                None => {
-                    report.unmapped = report.unmapped.saturating_add(1);
-                    other.get_or_insert(s);
+                    None => {
+                        self.report.unmapped = self.report.unmapped.saturating_add(1);
+                        if self.unmapped.len() < MAX_UNMAPPED_NAMES {
+                            self.unmapped.insert((s.name.clone(), s.vendor.clone()));
+                        }
+                        other.get_or_insert(s);
+                    }
                 }
             }
+            // An asset still has to be known when nothing on it is mapped: the scanner may
+            // report a flaw on it, and a decoy tag must hold.
+            if self.entries.len() == before {
+                self.entries.push(match other {
+                    Some(s) => entry(format!("(unmapped) {}", s.name), None, s.version.clone()),
+                    None => entry("(not reported)".to_owned(), None, None),
+                });
+            }
+            if self.entries.len() > MAX_ENTRIES {
+                return Err(invalid("too many software entries"));
+            }
         }
-        // An asset still has to be known when nothing on it is mapped: the scanner may report
-        // a flaw on it, and a decoy tag must hold.
-        if entries.len() == before {
-            entries.push(match other {
-                Some(s) => entry(format!("(unmapped) {}", s.name), None, s.version.clone()),
-                None => entry("(not reported)".to_owned(), None, None),
-            });
+        if let Some(findings) = findings {
+            self.seen(ExposureSource::Scanner, generated_at);
+            for f in findings {
+                if kept.contains(f.asset_id.as_str()) {
+                    self.findings.push(f.clone());
+                    self.report.findings = self.report.findings.saturating_add(1);
+                }
+            }
+            if self.findings.len() > MAX_FINDINGS {
+                return Err(invalid("too many findings"));
+            }
         }
-        if entries.len() > MAX_ENTRIES {
-            return Err(invalid("too many software entries"));
+        Ok(())
+    }
+
+    fn seen(&mut self, source: ExposureSource, at: Timestamp) {
+        self.available.insert(source);
+        let e = self.as_of.entry(source).or_insert(at);
+        *e = (*e).max(at);
+    }
+
+    /// What was counted, the names the mapping does not name, and the correlator holding it.
+    pub(crate) fn finish(self) -> Result<Collected, ImportError> {
+        let findings: BTreeSet<String> = self
+            .findings
+            .iter()
+            .map(|f| f.vuln.to_uppercase())
+            .collect();
+        let exposure = MemoryExposure::new(MAX_ENTRIES);
+        exposure
+            .add_entries(self.entries)
+            .and_then(|()| exposure.add_findings(self.findings))
+            .map_err(|_| ImportError::Invalid("too many entries".into()))?;
+        for source in ExposureSource::ALL {
+            match self.as_of.get(source) {
+                Some(at) => exposure.set_as_of(*source, *at),
+                None => exposure.set_unavailable(*source, true),
+            }
         }
+        Ok(Collected {
+            exposure,
+            available: self.available,
+            products: self.products,
+            findings,
+            report: self.report,
+            unmapped: self.unmapped.into_iter().collect(),
+        })
     }
-    let mut findings = BTreeSet::new();
-    let scanner = doc.findings.is_some();
-    let reported: Vec<ScannerFinding> = doc
-        .findings
-        .iter()
-        .flatten()
-        .filter(|f| kept.contains(f.asset_id.as_str()))
-        .cloned()
-        .collect();
-    for f in &reported {
-        findings.insert(f.vuln.to_uppercase());
-    }
-    report.findings = reported.len();
-    if scanner {
-        available.insert(ExposureSource::Scanner);
-    }
-    let exposure = MemoryExposure::new(MAX_ENTRIES);
-    exposure
-        .add_entries(entries)
-        .and_then(|()| exposure.add_findings(reported))
-        .map_err(|_| invalid("too many entries"))?;
-    for source in ExposureSource::ALL {
-        if available.contains(source) {
-            exposure.set_as_of(*source, doc.generated_at);
-        } else {
-            exposure.set_unavailable(*source, true);
-        }
-    }
+}
+
+/// What a [`Collector`] made of its documents.
+pub(crate) struct Collected {
+    pub(crate) exposure: MemoryExposure,
+    pub(crate) available: BTreeSet<ExposureSource>,
+    // Lower-case catalogue names of the mapped software present.
+    pub(crate) products: HashSet<String>,
+    // Upper-case vulnerabilities the scanner reports.
+    pub(crate) findings: BTreeSet<String>,
+    pub(crate) report: ImportReport,
+    pub(crate) unmapped: Vec<(String, Option<String>)>,
+}
+
+fn build(
+    bytes: &[u8],
+    mapping: &ProductMapping,
+    now: Timestamp,
+    max_age: Duration,
+) -> Result<(Snapshot, ImportReport), ImportError> {
+    let doc: InventoryDocument = serde_json::from_slice(bytes).map_err(|e| {
+        // serde names the offending value: only the position is safe to log.
+        ImportError::Invalid(format!(
+            "not the documented document (line {}, column {})",
+            e.line(),
+            e.column()
+        ))
+    })?;
+    validate(&doc, now)?;
+    let oldest = now.checked_sub(max_age).unwrap_or(Timestamp::UNIX_EPOCH);
+    let mut collector = Collector::default();
+    collector.add(
+        doc.generated_at,
+        &doc.assets,
+        doc.findings.as_deref(),
+        mapping,
+        oldest,
+    )?;
+    let c = collector.finish()?;
     Ok((
         Snapshot {
-            exposure,
+            exposure: c.exposure,
             generated_at: doc.generated_at,
-            available,
-            products,
-            findings,
+            available: c.available,
+            products: c.products,
+            findings: c.findings,
         },
-        report,
+        c.report,
     ))
 }
 

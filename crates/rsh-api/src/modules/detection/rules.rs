@@ -18,12 +18,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::app::{ApiJson, ApiPath, Ctx};
+use crate::app::{ApiJson, ApiPath, Ctx, ListReq};
 use crate::audit::AuditEvent;
 use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
 use crate::etag::ViewMeta;
-use crate::list::FieldSet;
-use crate::modules::shared::{Resource, Stored, load};
+use crate::list::filter::{Filter, Term};
+use crate::list::{FieldSet, ListQuery};
+use crate::modules::shared::{Resource, Stored, list_resources, load};
 use crate::store::{Repository, Versioned};
 
 use super::backtest::BacktestRun;
@@ -732,6 +733,47 @@ impl RuleValidator for StructuralRuleValidator {
     }
 }
 
+/// The catalog name of the group of the object form of `exclusive`.
+const GROUP_FIELD: &str = "exclusive_group";
+
+/// `query` with every test of `exclusive` also made against the group of `{group, by}`: the
+/// rule format writes `exclusive: name` and `exclusive: {group: name, by: [...]}` for the same
+/// thing.
+fn exclusive_groups(mut query: ListQuery) -> ListQuery {
+    if let (Some((name, _)), Some((group, _))) =
+        (query.fields.get("exclusive"), query.fields.get(GROUP_FIELD))
+    {
+        query.filter = query.filter.map(|f| either_form(f, name, group));
+    }
+    query
+}
+
+/// Recursion as deep as the parsed filter, which its limits bound.
+fn either_form(filter: Filter, name: usize, group: usize) -> Filter {
+    let each = |c: Vec<Filter>| -> Vec<Filter> {
+        c.into_iter().map(|c| either_form(c, name, group)).collect()
+    };
+    match filter {
+        Filter::And(c) => Filter::And(each(c)),
+        Filter::Or(c) => Filter::Or(each(c)),
+        Filter::Not(c) => Filter::Not(Box::new(either_form(*c, name, group))),
+        Filter::Term(t) if t.field == Some(name) => Filter::Or(vec![
+            Filter::Term(Term {
+                field: Some(group),
+                predicate: t.predicate.clone(),
+            }),
+            Filter::Term(t),
+        ]),
+        term @ Filter::Term(_) => term,
+    }
+}
+
+/// `GET` the rules: the generic collection, with `exclusive` reading both forms.
+pub async fn list(ctx: Ctx, ListReq(mut req): ListReq) -> Result<Response, ApiError> {
+    req.query = exclusive_groups(req.query);
+    list_resources::<AlertRule>(ctx, ListReq(req)).await
+}
+
 /// An alert rule as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which
 /// is also the stored shape, so filters and exports agree; `enforced` is added when it is
 /// served.
@@ -804,7 +846,17 @@ impl Resource for AlertRule {
                 .sortable()
                 .boolean("enabled", "/spec/enabled", "Enabled.")
                 .keyword("tag", "/spec/tags", "Tag.")
-                .keyword("exclusive", "/spec/exclusive", "Exclusive group.")
+                .keyword(
+                    "exclusive",
+                    "/spec/exclusive",
+                    "Exclusive group, in either form.",
+                )
+                .keyword(
+                    GROUP_FIELD,
+                    "/spec/exclusive/group",
+                    "Exclusive group of the `{group, by}` form (`exclusive` matches it too).",
+                )
+                .not_exported()
                 .keyword("created_by", "/meta/created_by", "Creator.")
                 .date("created_at", "/meta/created_at", "Creation time.")
                 .sortable()

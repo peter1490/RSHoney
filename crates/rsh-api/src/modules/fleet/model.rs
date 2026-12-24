@@ -542,6 +542,38 @@ api_enum! {
     }
 }
 
+api_enum! {
+    /// Where the notification of a switch's last change is.
+    pub enum NotificationState {
+        /// Queued for the receiver; nothing says it arrived.
+        Queued => "queued",
+        /// The receiver accepted it.
+        Delivered => "delivered",
+        /// Delivery was given up: the receiver never accepted it. It is a dead letter
+        /// (`/api/v1/deliveries`), and an alert says so.
+        GivenUp => "given_up",
+        /// It could not be queued (see `notification_failure`): nobody was told.
+        NotQueued => "not_queued",
+    }
+}
+
+/// The notification of one change of a kill switch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct KillNotification {
+    /// The change it tells of: the switch was engaged, or released.
+    pub of: KillSwitchState,
+    /// Where it is.
+    pub state: NotificationState,
+    /// Since when.
+    pub at: Timestamp,
+    /// Why it was given up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Attempts made, once it arrived or was given up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u32>,
+}
+
 /// A kill switch.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -567,6 +599,10 @@ pub struct KillSwitch {
     /// the notification was queued. The switch is in force either way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notification_failure: Option<String>,
+    /// Where the notification of the last change is: queued, delivered or given up. Absent on
+    /// a switch changed before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<KillNotification>,
     /// Who released it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released_by: Option<String>,
@@ -698,6 +734,29 @@ pub struct NodeKillReport {
     /// that it fetched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_document: Option<u64>,
+}
+
+/// What a node last said of what it runs (stored per node, apart from its kill-list report:
+/// each is as old as the pull it came with).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRuntimeReport {
+    /// `farm_node:<name>` or `sensor:<id>`.
+    pub node: String,
+    /// The desired-state generation the node applies (0: none), and when it said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_generation: Option<Said>,
+    /// Sessions in progress on the node, and when it said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_sessions: Option<Said>,
+}
+
+/// A number a node said, and when.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Said {
+    /// What it said.
+    pub value: u64,
+    /// When.
+    pub at: Timestamp,
 }
 
 /// A farm node that was deleted or retired and has not stopped yet, one record per machine,

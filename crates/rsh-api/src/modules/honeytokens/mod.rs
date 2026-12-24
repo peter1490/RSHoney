@@ -7,6 +7,7 @@
 //! `revealHoneytokenValue`, which is audited with its reason before the value is opened.
 //! Lists, details, graphs and trips never carry it: they carry its keyed hash.
 
+pub mod intake;
 pub mod keyring;
 pub mod model;
 
@@ -70,7 +71,9 @@ pub fn register(r: &mut Registrar) {
     r.repository_with::<StoredHoneytoken>(
         "stored_honeytoken",
         100_000,
-        Some(Arc::new(crate::backend::projections::HoneytokenProjection)),
+        Some(Arc::new(
+            crate::backend::projected::HoneytokenDecoyProjection,
+        )),
     );
     r.repository_with::<Placement>(
         "placement",
@@ -129,6 +132,25 @@ pub fn register(r: &mut Registrar) {
                 default_sort: "-at",
             }),
         list_trips,
+    );
+    r.add(
+        Op::post(
+            "/api/v1/honeytokens/trips",
+            "reportTokenTrips",
+            Access::Permission(Permission::DetectionWrite),
+        )
+        .summary("Report honeytokens seen in production logs")
+        .describe(
+            "The SIEM's intake: the token it matched, the value it saw, or the log line that \
+             holds it (the latter needs a keyring minter). Values and lines only find the \
+             token; they are not stored. A new sighting records a trip observed on production, \
+             and raises one critical alert per token, system and day; both reach subscribed \
+             webhooks. At most 100 reports a request, and a budget of reports per second per \
+             caller (`rate_limited` past it).",
+        )
+        .body::<intake::ReportTrips>()
+        .ok::<intake::TripsReported>(200, "What became of each report."),
+        intake::report,
     );
     r.add(
         Op::get(

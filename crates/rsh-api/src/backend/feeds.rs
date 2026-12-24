@@ -220,6 +220,19 @@ impl StorePipelineFeeds {
 }
 
 impl PipelineFeeds for StorePipelineFeeds {
+    fn collections(&self) -> BoxFuture<'_, Result<Vec<Feed>, String>> {
+        Box::pin(async move {
+            Ok(self
+                .feed_rows()
+                .await?
+                .iter()
+                // A feed switched off in the pipeline is published nowhere.
+                .filter(|(r, _)| r.enabled)
+                .filter_map(|(r, at)| feed_of(r, *at))
+                .collect())
+        })
+    }
+
     fn feeds(&self) -> BoxFuture<'_, Result<Vec<Feed>, String>> {
         Box::pin(async move {
             Ok(self

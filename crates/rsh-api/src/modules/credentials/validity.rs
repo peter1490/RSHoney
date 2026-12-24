@@ -33,13 +33,16 @@ use serde_json::json;
 use super::CredentialStore;
 use crate::app::{ApiJson, ApiPath, Ctx, ListReq, tagged};
 use crate::audit::AuditEvent;
-use crate::authz::approvals::{ApprovalExecutor, ApprovalKind, ApprovalRequest, Prepared};
+use crate::authz::approvals::{
+    ApprovalExecutor, ApprovalKind, ApprovalRequest, ApprovalStatus, Prepared,
+};
 use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, etag};
 use crate::ids::ApprovalId;
 use crate::ids::CredentialAttemptId;
 use crate::list::FieldSet;
 use crate::macros::api_enum;
+use crate::modules::profiles::lab::settlement_entry;
 use crate::modules::shared::repo_source;
 use crate::store::{Repository, StoreError, Versioned};
 
@@ -107,6 +110,8 @@ api_enum! {
         Pending => "pending",
         /// Rejected by a second person.
         Rejected => "rejected",
+        /// Withdrawn by the requester (through `/api/v1/approvals`).
+        Cancelled => "cancelled",
         /// Not decided in time.
         Expired => "expired",
         /// Approved and being checked.
@@ -352,6 +357,68 @@ async fn load(ctx: &Ctx, id: ValidityCheckId) -> Result<Versioned<ValidityCheck>
         .ok_or_else(|| ApiError::not_found("validity check"))
 }
 
+/// Most requests looked through for one whose approval was decided elsewhere.
+const SETTLE_SCAN: usize = 10_000;
+
+/// `v` with what its platform approval has since decided: a request rejected or withdrawn
+/// through `/api/v1/approvals` (which knows nothing of this record) is closed the first time
+/// anything reads it.
+async fn settle(
+    ctx: &Ctx,
+    v: Versioned<ValidityCheck>,
+) -> Result<Versioned<ValidityCheck>, ApiError> {
+    if v.value.status != ValidityStatus::Pending {
+        return Ok(v);
+    }
+    let Some(aid) = v.value.approval_id else {
+        return Ok(v);
+    };
+    let Some(approval) = ctx.state.approvals().repo().get(&aid.to_string()).await? else {
+        return Ok(v);
+    };
+    let status = match approval.value.status {
+        ApprovalStatus::Rejected => ValidityStatus::Rejected,
+        ApprovalStatus::Cancelled => ValidityStatus::Cancelled,
+        _ => return Ok(v),
+    };
+    let mut next = v.value.clone();
+    next.status = status;
+    next.decided_by = approval.value.decided_by.clone();
+    next.decided_at = approval.value.decided_at;
+    next.decision_comment = approval.value.decision_comment.clone();
+    let id = next.id.to_string();
+    let mut entry = settlement_entry(
+        &ctx.state,
+        ctx.now(),
+        "credentials.validity_check.settle",
+        KIND,
+        id.clone(),
+        aid,
+    );
+    entry.detail = Some(json!({
+        "status": next.status.as_str(),
+        "decided_by": next.decided_by,
+    }));
+    if let Err(e) = ctx.state.audit_log().append(entry).await {
+        tracing::error!(error = %e, "audit write failed: validity check left pending");
+        return Err(ApiError::new(ErrorCode::AuditUnavailable));
+    }
+    match repo(ctx)?.update(&id, v.revision, next).await {
+        Ok(v) => Ok(v),
+        // Changed meanwhile (settled by another read, or decided on the module's route).
+        Err(StoreError::Conflict { .. }) => load(ctx, v.value.id).await,
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// [`settle`]s every pending request, so that a list and its `status` filter are right.
+async fn settle_pending(ctx: &Ctx) -> Result<(), ApiError> {
+    for (_, v) in repo(ctx)?.scan_readable(SETTLE_SCAN).await? {
+        settle(ctx, v).await?;
+    }
+    Ok(())
+}
+
 fn respond(ctx: &Ctx, status: StatusCode, v: &Versioned<ValidityCheck>) -> Response {
     let view = ValidityCheckView::of(v, ctx.now());
     tagged(status, &view.etag.clone(), &view)
@@ -461,6 +528,7 @@ pub(super) async fn request(
 pub(super) async fn list(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiError> {
     ctx.audit(AuditEvent::new().detail(json!({"query": req.query.fingerprint})))
         .await?;
+    settle_pending(&ctx).await?;
     let env = ctx.state.env().clone();
     let source = repo_source(repo(&ctx)?, move |_, v| {
         ValidityCheckView::of(&v, Timestamp::now(env.as_ref()))
@@ -473,7 +541,7 @@ pub(super) async fn get(
     ctx: Ctx,
     ApiPath(id): ApiPath<ValidityCheckId>,
 ) -> Result<Response, ApiError> {
-    let v = load(&ctx, id).await?;
+    let v = settle(&ctx, load(&ctx, id).await?).await?;
     ctx.audit(AuditEvent::object(KIND, id)).await?;
     Ok(respond(&ctx, StatusCode::OK, &v))
 }
@@ -507,6 +575,7 @@ async fn decidable(
         return Err(ApiError::new(ErrorCode::SelfApprovalForbidden)
             .detail("the requester cannot decide their own request"));
     }
+    let cur = settle(ctx, cur).await?;
     match cur.value.effective_status(ctx.now()) {
         ValidityStatus::Pending => Ok(cur),
         ValidityStatus::Expired => Err(ApiError::new(ErrorCode::ApprovalExpired)),
@@ -541,9 +610,21 @@ pub(super) async fn reject(
             .action("credentials.validity_check.reject"),
     )
     .await?;
-    let v = repo(&ctx)?
+    let v = match repo(&ctx)?
         .update(&id.to_string(), cur.revision, next)
-        .await?;
+        .await
+    {
+        Ok(v) => v,
+        // A read settled the record from the approval in the meantime: the same decision.
+        Err(StoreError::Conflict { .. }) => {
+            let v = load(&ctx, id).await?;
+            if v.value.status != ValidityStatus::Rejected {
+                return Err(ApiError::new(ErrorCode::ApprovalNotPending));
+            }
+            v
+        }
+        Err(e) => return Err(e.into()),
+    };
     Ok(respond(&ctx, StatusCode::OK, &v))
 }
 

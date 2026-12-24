@@ -5,20 +5,28 @@
 //! addresses); no product behaviour is claimed.
 
 use super::common;
+use super::docker::{clickhouse, stack_lock};
 
+use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::{Harness, insert_events, relaxed};
 use http::{Method, StatusCode};
+use rsh_api::backend::objects::Buckets;
+use rsh_api::backend::{BackendLimits, StoreBackend};
 use rsh_api::etag::RecordMeta;
 use rsh_api::modules::sessions::model::record_from_events;
 use rsh_api::modules::shared::Stored;
 use rsh_api::store::Repository;
-use rsh_base::{Env, TestEnv};
-use rsh_core::event::{Dataset, Event};
+use rsh_base::{Env, SystemEnv, TestEnv};
+use rsh_core::event::{ConnectionPhase, Dataset, Event};
 use rsh_core::fleet::{Decoy, EgressPolicy, LifecycleState, TwinQualificationPolicy};
 use rsh_core::vocab::{ExposureClass, ResponseSource, SourceClass};
 use rsh_core::{DecoyId, PersonaId, SessionId, Timestamp, TransactionId};
+use rsh_store::config::QueryLimits;
+use rsh_store::objects::MemoryObjects;
+use rsh_store::state::MemoryStateStore;
 use serde_json::{Value, json};
 
 fn now(h: &Harness) -> Timestamp {
@@ -26,13 +34,18 @@ fn now(h: &Harness) -> Timestamp {
 }
 
 async fn decoy(h: &Harness, ids: &TestEnv, name: &str) -> String {
+    decoy_at(h, ids, name, Vec::new()).await
+}
+
+/// A decoy of the sensor group `eu` answering on `addresses`.
+async fn decoy_at(h: &Harness, ids: &TestEnv, name: &str, addresses: Vec<IpAddr>) -> String {
     let id = DecoyId::generate(ids);
     let spec = Decoy {
         id,
         name: Some(name.to_owned()),
         persona: PersonaId::generate(ids),
         profiles: Vec::new(),
-        addresses: Vec::new(),
+        addresses,
         sensor_group: "eu".into(),
         exposure: ExposureClass::Internal,
         twin_policy: TwinQualificationPolicy::default(),
@@ -103,7 +116,88 @@ fn row<'a>(health: &'a Value, list: &str, id: &str) -> &'a Value {
 
 #[tokio::test]
 async fn health_is_what_the_sessions_and_node_reports_say() {
-    let h = Harness::build(relaxed(), |b| b).await;
+    judged(Harness::build(relaxed(), |b| b).await).await;
+}
+
+/// The same on a ClickHouse server: the hourly roll-ups and the events are its own.
+/// `RSH_API_DOCKER_CLICKHOUSE=1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clickhouse_health_is_what_the_sessions_and_node_reports_say() {
+    if std::env::var("RSH_API_DOCKER_CLICKHOUSE").ok().as_deref() != Some("1") {
+        eprintln!("SKIPPED: set RSH_API_DOCKER_CLICKHOUSE=1 (ClickHouse needs about 1 GB)");
+        return;
+    }
+    let _one = stack_lock().lock().await;
+    let at = rsh_base::unix_seconds(&SystemEnv::new());
+    let env = Arc::new(TestEnv::new(at, 17));
+    let Some((ch, events)) = clickhouse(env.clone()).await else {
+        return;
+    };
+    let bucket = || Arc::new(MemoryObjects::new(env.clone()));
+    let buckets = Buckets {
+        captures: bucket(),
+        artifacts: bucket(),
+        samples: bucket(),
+        profiles: bucket(),
+    };
+    let backend = Arc::new(StoreBackend::new(
+        Arc::new(MemoryStateStore::new(env.clone())),
+        events,
+        QueryLimits::default(),
+        buckets,
+        env.clone(),
+        BackendLimits::default(),
+    ));
+    let h = Harness::build_on(backend, relaxed(), |b| b).await;
+    // The server drops what is older than its retention by its own clock: tell the real time.
+    h.env
+        .advance(Duration::from_secs(at.saturating_sub(common::START)));
+    judged(h).await;
+    drop(ch);
+}
+
+/// One connection of `decoy`, opened `ago` seconds ago, closed or still open.
+async fn connection(
+    h: &Harness,
+    ids: &TestEnv,
+    decoy: &str,
+    ago: u64,
+    closed: bool,
+    class: Option<SourceClass>,
+) {
+    let start = now(h).checked_sub(Duration::from_secs(ago)).unwrap();
+    let sid = SessionId::generate(ids);
+    let mut phases = vec![ConnectionPhase::Open];
+    if closed {
+        phases.push(ConnectionPhase::Close);
+    }
+    let events: Vec<(TransactionId, Event)> = phases
+        .into_iter()
+        .enumerate()
+        .map(|(i, phase)| {
+            let at = start.checked_add(Duration::from_secs(i as u64)).unwrap();
+            let mut e = Event::new(at, Dataset::Connection);
+            let mut conn = rsh_base::ConnInfo::for_test();
+            conn.decoy_id = decoy.into();
+            conn.session_id = sid.to_string();
+            e.set_conn(&conn);
+            if let Some(class) = class {
+                e.attribution_mut().source_class = Some(Some(class));
+            }
+            e.rshoney
+                .connection
+                .get_or_insert_with(Default::default)
+                .phase = Some(phase);
+            (TransactionId::generate(ids), e)
+        })
+        .collect();
+    let events_store = h.backend().unwrap().events().clone();
+    let record = record_from_events(sid, events).expect("events");
+    insert_events(events_store.as_ref(), &record).await;
+}
+
+/// Decoys and a sensor judged by what the event store and the node reports hold.
+async fn judged(h: Harness) {
     let ids = TestEnv::new(1_767_225_600, 91);
     let dee = h.token("dee", &["deception"]);
     let ann = h.token("ann", &["analyst"]);
@@ -167,6 +261,13 @@ async fn health_is_what_the_sessions_and_node_reports_say() {
         .await;
     }
     session(&h, &ids, &old, 3 * 86_400, None, &[Replica]).await;
+    // Sessions in progress: opened in the last hour and not closed, our own tooling aside.
+    let live = decoy(&h, &ids, "live").await;
+    connection(&h, &ids, &live, 300, false, None).await;
+    connection(&h, &ids, &live, 400, false, None).await;
+    connection(&h, &ids, &live, 600, true, None).await;
+    connection(&h, &ids, &live, 2 * 3600, false, None).await;
+    connection(&h, &ids, &live, 120, false, Some(SourceClass::OwnTooling)).await;
 
     let r = h.get("/api/v1/fleet/health", &ann).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -184,6 +285,9 @@ async fn health_is_what_the_sessions_and_node_reports_say() {
     let s = row(&health, "decoys", &scanned);
     assert_eq!(s["burn"], "suspected", "{s}");
     assert_eq!(s["telemetry"]["scanner_sessions_24h"], 20);
+    let l = row(&health, "decoys", &live);
+    assert_eq!(l["telemetry"]["active_sessions"], 2, "{l}");
+    assert_eq!(b["telemetry"]["active_sessions"], 0, "{b}");
     let o = row(&health, "decoys", &old);
     assert_eq!(o["burn"], "quiet", "{o}");
     assert_eq!(o["telemetry"]["sessions_24h"], 0);
@@ -240,6 +344,12 @@ async fn health_is_what_the_sessions_and_node_reports_say() {
     assert!(n["telemetry"].get("applied_generation").is_none(), "{n}");
     assert!(n["telemetry"].get("active_sessions").is_none(), "{n}");
 
+    // The sensor carries the sessions of the decoys on its addresses.
+    let carried = decoy_at(&h, &ids, "carried", vec!["198.51.100.10".parse().unwrap()]).await;
+    connection(&h, &ids, &carried, 30, false, None).await;
+    let n = sensor_health().await;
+    assert_eq!(n["telemetry"]["active_sessions"], 1, "{n}");
+
     pull("refused").await;
     let n = sensor_health().await;
     assert_eq!(n["status"], "down", "{n}");
@@ -251,4 +361,35 @@ async fn health_is_what_the_sessions_and_node_reports_say() {
     let r = h.get("/api/v1/fleet/health", &ann).await;
     let n = row(&r.json, "nodes", &sensor);
     assert_eq!(n["status"], "stale", "{n}");
+
+    // A node that says what it runs is judged by it.
+    let r = h.get("/api/v1/fleet/health", &ann).await;
+    let generation = r.json["published_generation"].as_u64().unwrap();
+    let said = |g: u64| {
+        let h = &h;
+        let node = node.clone();
+        async move {
+            let g = g.to_string();
+            let r = h
+                .call_with(
+                    Method::GET,
+                    "/api/v1/nodes/desired-state",
+                    Some(&node),
+                    None,
+                    &[("rsh-desired-generation", &g), ("rsh-active-sessions", "3")],
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        }
+    };
+    said(0).await;
+    let r = h.get("/api/v1/fleet/health", &ann).await;
+    let n = row(&r.json, "nodes", &sensor);
+    assert_eq!(n["status"], "lagging", "{n}");
+    assert_eq!(n["telemetry"]["active_sessions"], 3, "{n}");
+    said(generation).await;
+    let r = h.get("/api/v1/fleet/health", &ann).await;
+    let n = row(&r.json, "nodes", &sensor);
+    assert_eq!(n["status"], "ok", "{n}");
+    assert_eq!(n["telemetry"]["applied_generation"], generation);
 }

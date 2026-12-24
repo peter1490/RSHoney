@@ -51,7 +51,7 @@ use rsh_store::state::{
 };
 use serde_json::Value;
 
-use super::rows::{Col, RowMap, id_codec, page};
+use super::rows::{Col, RowMap, id_codec, page, total};
 use super::store_error;
 use crate::etag::etag;
 use crate::list::eval::select;
@@ -76,6 +76,10 @@ const MAX_CAMPAIGN_ACTORS: usize = 20;
 /// Sessions read per member for that.
 const MAX_CAMPAIGN_SESSIONS: u32 = 50;
 const MAX_ADDRESSES: usize = 50;
+/// The tag of a row absorbed by another, followed by the survivor's name.
+const MERGED_INTO: &str = "merged_into:";
+/// Most merges followed from an absorbed campaign.
+const MAX_MERGE_HOPS: usize = 32;
 
 const OPS_REFUSED: &str = "analyst operations are applied by the clustering engine, which this \
                            API deployment does not reach";
@@ -828,6 +832,41 @@ impl StoreClusterPort {
         Ok(out)
     }
 
+    /// The campaign that took `c` in, following later merges: its row carries the tag
+    /// `merged_into:<name of the survivor>`, as an absorbed actor's does. `None` when it was
+    /// not absorbed, or the campaign named is not stored.
+    async fn absorbed_into(&self, c: &CampaignRow) -> Result<Option<CampaignId>, StoreError> {
+        let survivor = |tags: &[String]| {
+            tags.iter()
+                .find_map(|t| t.strip_prefix(MERGED_INTO))
+                .map(str::to_owned)
+        };
+        let mut seen = BTreeSet::from([c.name.clone()]);
+        let mut next = survivor(&c.tags);
+        let mut found = None;
+        while let Some(name) = next.take() {
+            // A chain that comes back on itself, or is implausibly long, ends here.
+            if seen.len() > MAX_MERGE_HOPS || !seen.insert(name.clone()) {
+                break;
+            }
+            let q = StateQuery::new(1).when(Cond::Eq("name".into(), SqlValue::Text(name)));
+            let Some(row) = self
+                .state
+                .list::<CampaignRow>(&q)
+                .await
+                .map_err(store_error)?
+                .items
+                .into_iter()
+                .next()
+            else {
+                break;
+            };
+            found = Some(row.record.id);
+            next = survivor(&row.record.tags);
+        }
+        Ok(found)
+    }
+
     async fn campaign_summary(
         &self,
         v: &Versioned<CampaignRow>,
@@ -930,7 +969,10 @@ impl StoreClusterPort {
                 }
             }
         }
-        let ongoing = c.status == CampaignStatus::Active && v.meta.deleted_at.is_none();
+        let merged_into = self.absorbed_into(c).await?;
+        let ongoing = merged_into.is_none()
+            && c.status == CampaignStatus::Active
+            && v.meta.deleted_at.is_none();
         let actor_ids: Vec<ActorId> = members
             .iter()
             .filter(|(_, a)| status_of(a) == ActorStatus::Live)
@@ -939,6 +981,7 @@ impl StoreClusterPort {
         Ok((
             CampaignSummary {
                 id: c.id,
+                merged_into,
                 ongoing,
                 start: c.first_seen,
                 end: (!ongoing).then_some(c.last_seen),
@@ -954,6 +997,15 @@ impl StoreClusterPort {
             },
             members,
         ))
+    }
+
+    /// `page` of a scan that read `read` rows: with the scan at its bound, more may exist and
+    /// the total is not known.
+    fn bounded<T>(&self, mut page: PageOut<T>, read: usize) -> PageOut<T> {
+        if read >= self.max_scan {
+            page.total = None;
+        }
+        page
     }
 
     async fn summaries_page(
@@ -1014,6 +1066,7 @@ impl ClusterPort for StoreClusterPort {
             } else {
                 current
             };
+            let counted = extra.clone();
             if let Some((rows, next)) =
                 page(self.state.as_ref(), &self.actors, query, extra).await?
             {
@@ -1021,7 +1074,9 @@ impl ClusterPort for StoreClusterPort {
                     .iter()
                     .map(decode::<ActorRow>)
                     .collect::<Result<Vec<_>, _>>()?;
-                return self.summaries_page(rows, next).await;
+                let mut out = self.summaries_page(rows, next).await?;
+                out.total = total(self.state.as_ref(), &self.actors, query, counted).await?;
+                return Ok(out);
             }
             // Not expressible on the columns: a bounded scan, evaluated in memory.
             let rows = self.scan::<ActorRow>(include_retired).await?;
@@ -1039,7 +1094,7 @@ impl ClusterPort for StoreClusterPort {
                 }
                 docs.push((s.id.to_string(), doc, s));
             }
-            Ok(in_memory(&docs, query))
+            Ok(self.bounded(in_memory(&docs, query), rows.len()))
         })
     }
 
@@ -1498,11 +1553,9 @@ impl ClusterPort for StoreClusterPort {
                     let v = decode::<CampaignRow>(r)?;
                     items.push(self.campaign_summary(&v).await?.0);
                 }
-                return Ok(PageOut {
-                    items,
-                    next,
-                    total: None,
-                });
+                let total =
+                    total(self.state.as_ref(), &self.campaigns, query, RowFilter::All).await?;
+                return Ok(PageOut { items, next, total });
             }
             let rows = self.scan::<CampaignRow>(false).await?;
             let mut docs = Vec::with_capacity(rows.len());
@@ -1510,7 +1563,7 @@ impl ClusterPort for StoreClusterPort {
                 let s = self.campaign_summary(v).await?.0;
                 docs.push((s.id.to_string(), to_doc(&s)?, s));
             }
-            Ok(in_memory(&docs, query))
+            Ok(self.bounded(in_memory(&docs, query), rows.len()))
         })
     }
 

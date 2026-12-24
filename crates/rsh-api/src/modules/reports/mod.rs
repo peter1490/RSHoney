@@ -14,6 +14,7 @@ pub mod model;
 pub mod pdf;
 pub mod render;
 pub mod schedule;
+mod wide;
 
 use std::sync::Arc;
 use std::time::Duration;

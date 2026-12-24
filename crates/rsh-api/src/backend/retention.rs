@@ -66,8 +66,9 @@ use super::objects::Buckets;
 use crate::app::AppState;
 use crate::ids::TokenTripId;
 use crate::modules::admin::settings::{
-    AlertSessionCoverage, CURRENT, ObjectTransition, RetentionApplier, RetentionCounts,
-    RetentionGuard, RetentionPassView, RetentionRecord, RetentionSettings, Shield, Uncovered,
+    AlertSessionCoverage, CURRENT, NotEnforced, NotEnforcedReason, ObjectTransition,
+    RetentionApplier, RetentionCounts, RetentionGuard, RetentionPassView, RetentionRecord,
+    RetentionSettings, Shield, Uncovered,
 };
 use crate::modules::cases::model::{Case, CaseItemKind};
 use crate::store::{Repository, StoreError};
@@ -1780,21 +1781,40 @@ impl RetentionApplier for StoreRetention {
         })
     }
 
-    fn drift<'a>(&'a self, s: &'a RetentionSettings) -> BoxFuture<'a, Result<Vec<String>, String>> {
+    fn drift<'a>(
+        &'a self,
+        s: &'a RetentionSettings,
+    ) -> BoxFuture<'a, Result<Vec<NotEnforced>, String>> {
+        use NotEnforcedReason as Why;
         Box::pin(async move {
             let text = |e: rsh_store::StoreError| e.to_string();
             let policy = policy_of(s);
             policy.validate()?;
-            let mut out: Vec<String> = self
+            let mut out: Vec<NotEnforced> = self
                 .blocked
                 .lock()
                 .as_ref()
-                .map(|why| format!("retention has not started: {why}"))
+                .map(|why| {
+                    NotEnforced::new(Why::NotStarted, format!("retention has not started: {why}"))
+                })
                 .into_iter()
                 .collect();
-            out.extend(self.events.retention_drift(&policy).await.map_err(text)?);
-            for (_, bucket) in self.named_buckets() {
-                out.extend(bucket.retention_drift(&policy).await.map_err(text)?);
+            let rules = |found: Vec<String>| {
+                found
+                    .into_iter()
+                    .map(|detail| NotEnforced::new(Why::StoreRules, detail))
+            };
+            out.extend(rules(
+                self.events.retention_drift(&policy).await.map_err(text)?,
+            ));
+            for (name, bucket) in self.named_buckets() {
+                let found = bucket.retention_drift(&policy).await.map_err(text)?;
+                out.extend(rules(
+                    found
+                        .into_iter()
+                        .map(|d| format!("{name} bucket: {d}"))
+                        .collect(),
+                ));
             }
             let now = self.now();
             // Two intervals and an hour of work: beyond that the passes have stopped.
@@ -1803,28 +1823,40 @@ impl RetentionApplier for StoreRetention {
                 .saturating_mul(2)
                 .saturating_add(Duration::from_secs(3600));
             match self.previous().await? {
-                None => out.push("no expiry pass has run yet".to_owned()),
-                Some(p) if p.counted_at.is_some() => out.push(
-                    "the last pass only counted: deletion starts one interval later".to_owned(),
-                ),
-                Some(p) if p.settings != digest(s) => {
-                    out.push("no expiry pass has run with these settings yet".to_owned());
-                }
+                None => out.push(NotEnforced::new(Why::NoPass, "no expiry pass has run yet")),
+                Some(p) if p.counted_at.is_some() => out.push(NotEnforced::new(
+                    Why::CountedOnly,
+                    "the last pass only counted: deletion starts one interval later",
+                )),
+                Some(p) if p.settings != digest(s) => out.push(NotEnforced::new(
+                    Why::SettingsNotPassed,
+                    "no expiry pass has run with these settings yet",
+                )),
                 Some(last) => {
                     if now
                         .duration_since(last.finished_at)
                         .is_some_and(|age| age > stale)
                     {
-                        out.push(format!("the last expiry pass ran at {}", last.finished_at));
+                        out.push(NotEnforced::new(
+                            Why::PassOverdue,
+                            format!("the last expiry pass ran at {}", last.finished_at),
+                        ));
                     }
                     if last.more {
-                        out.push("the last expiry pass left work for the next".to_owned());
+                        out.push(NotEnforced::new(
+                            Why::WorkLeft,
+                            "the last expiry pass left work for the next",
+                        ));
                     }
-                    out.extend(last.problems);
+                    out.extend(
+                        last.problems
+                            .into_iter()
+                            .map(|detail| NotEnforced::new(Why::PassProblem, detail)),
+                    );
                 }
             }
             out.truncate(MAX_REASONS);
-            Ok(out.into_iter().map(reason).collect())
+            Ok(out)
         })
     }
 

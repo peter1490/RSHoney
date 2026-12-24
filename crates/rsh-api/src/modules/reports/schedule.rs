@@ -208,6 +208,8 @@ impl ReportScheduler {
     ) {
         let work = async {
             loop {
+                // A new installation's partner names are recorded while it has no feed yet.
+                crate::modules::sharing::names::settle(&state).await;
                 self.run_once(&state).await;
                 tokio::time::sleep(every).await;
             }

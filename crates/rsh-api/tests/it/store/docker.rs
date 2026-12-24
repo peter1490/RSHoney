@@ -40,9 +40,9 @@ pub(crate) const RUSTFS_IMAGE: &str =
     "rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c";
 pub(crate) const CLICKHOUSE_IMAGE: &str = "clickhouse/clickhouse-server@sha256:50ed04185e5da1dde9199083a0056475842a552b92e877752330858bc7b92600";
 
-const PASSWORD: &str = "rsh-api-test";
-const S3_ACCESS: &str = "rsh-api-access";
-const S3_SECRET: &str = "rsh-api-secret-key";
+pub(crate) const PASSWORD: &str = "rsh-api-test";
+pub(crate) const S3_ACCESS: &str = "rsh-api-access";
+pub(crate) const S3_SECRET: &str = "rsh-api-secret-key";
 
 /// A running container, removed on drop.
 pub(crate) struct Container {
@@ -466,6 +466,28 @@ pub(crate) async fn clickhouse(
     let mem = format!(
         "{root}/crates/rsh-store/tests/fixtures/clickhouse-test-memory.xml:/etc/clickhouse-server/config.d/zz-rsh-api-test.xml:ro"
     );
+    // ClickHouse asks for more open files than some Docker daemons may grant: the server
+    // then runs with the daemon's own limit.
+    let files = "nofile=262144:262144";
+    let probe = format!("rsh-api-ulimit-{}", std::process::id());
+    let granted = quiet(&[
+        "run",
+        "--rm",
+        "--pull",
+        "never",
+        "--name",
+        &probe,
+        "--ulimit",
+        files,
+        "--entrypoint",
+        "true",
+        CLICKHOUSE_IMAGE,
+    ]);
+    let limit: &[&str] = if granted { &["--ulimit", files] } else { &[] };
+    let extra: Vec<&str> = ["--memory", "1g", "-v", &dev, "-v", &mem]
+        .into_iter()
+        .chain(limit.iter().copied())
+        .collect();
     let ch = start(
         "ch",
         CLICKHOUSE_IMAGE,
@@ -475,16 +497,7 @@ pub(crate) async fn clickhouse(
             ("CLICKHOUSE_PASSWORD", PASSWORD),
             ("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1"),
         ],
-        &[
-            "--memory",
-            "1g",
-            "--ulimit",
-            "nofile=262144:262144",
-            "-v",
-            &dev,
-            "-v",
-            &mem,
-        ],
+        &extra,
         8123,
     )?;
     let cfg = ClickHouseConfig {

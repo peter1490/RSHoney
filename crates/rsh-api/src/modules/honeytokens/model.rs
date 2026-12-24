@@ -467,6 +467,21 @@ pub enum MintError {
     Unavailable(String),
 }
 
+/// A value of this minter found in a piece of text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recognised {
+    /// Descriptor it was minted from.
+    pub descriptor: String,
+    /// Placement number inside the minter.
+    pub minter_placement: u32,
+    /// Standing of the key that verified it.
+    pub key_standing: Option<KeyStanding>,
+    /// Encodings peeled to find it, outermost first.
+    pub transformations: Vec<String>,
+    /// Surrounding bytes with the value redacted.
+    pub context: Option<String>,
+}
+
 /// Mints token values (production: `rsh_honeytoken::Minter` over the deployment's descriptors
 /// and keyring).
 pub trait TokenMinter: Send + Sync + 'static {
@@ -474,6 +489,12 @@ pub trait TokenMinter: Send + Sync + 'static {
     fn descriptors(&self) -> Vec<TokenDescriptor>;
     /// Mints one value.
     fn mint<'a>(&'a self, request: &'a MintRequest) -> BoxFuture<'a, Result<Minted, MintError>>;
+
+    /// The values of this minter `text` holds, when it can tell them from other text (values
+    /// that carry their own MAC); `None`: it cannot.
+    fn recognise(&self, _text: &[u8]) -> Option<Vec<Recognised>> {
+        None
+    }
 }
 
 /// Development minter: one synthetic descriptor per kind (`dev-<kind>`), values under the
@@ -576,9 +597,16 @@ impl TokenMinter for DevMinter {
 
 // --- Trip store port -----------------------------------------------------------------------
 
-/// Read side of token trips (production: the events store, `rshoney.honeytoken` events with
-/// action `tripped`, fed by the `rsh-honeytoken` scanner and the SIEM intake).
+/// Token trips (production: the `honeytoken_trips` table, which the workers write from what
+/// their scanner finds, and the SIEM intake from what production logs show).
 pub trait TripStore: Send + Sync + 'static {
+    /// Records a trip the intake reports. `false`: one with its identifier is recorded already
+    /// and nothing changed.
+    fn record<'a>(&'a self, trip: &'a TokenTrip) -> BoxFuture<'a, Result<bool, StoreError>>;
+
+    /// The trip with `id`, when one is recorded.
+    fn find(&self, id: TokenTripId) -> BoxFuture<'_, Result<Option<TokenTrip>, StoreError>>;
+
     /// Trips matching `query` (fields of [`trip_fields`]).
     fn search<'a>(
         &'a self,
@@ -629,6 +657,25 @@ impl MemoryTripStore {
 }
 
 impl TripStore for MemoryTripStore {
+    fn record<'a>(&'a self, trip: &'a TokenTrip) -> BoxFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            let key = trip.id.to_string();
+            if self.rows.read().iter().any(|r| r.0 == key) {
+                return Ok(false);
+            }
+            self.insert(trip.clone())?;
+            Ok(true)
+        })
+    }
+
+    fn find(&self, id: TokenTripId) -> BoxFuture<'_, Result<Option<TokenTrip>, StoreError>> {
+        Box::pin(async move {
+            let key = id.to_string();
+            let rows = self.rows.read();
+            Ok(rows.iter().find(|r| r.0 == key).map(|r| r.1.clone()))
+        })
+    }
+
     fn search<'a>(
         &'a self,
         query: &'a ListQuery,

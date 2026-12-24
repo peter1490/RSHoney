@@ -1,8 +1,10 @@
 //! PDF layout of a report with `pdf-writer`: A4 pages, the standard Helvetica fonts in
-//! WinAnsi encoding (nothing embedded), text and rules only. The file holds no script, no
-//! action, no link, no form and no attachment; every text is a string operand, so whatever an
-//! attacker's value contains is shown, never interpreted. Characters outside WinAnsi are
-//! shown as `?`.
+//! WinAnsi encoding, text and rules only. The file holds no script, no action, no link, no
+//! form and no attachment; every text is a string operand, so whatever an attacker's value
+//! contains is shown, never interpreted. Characters outside WinAnsi are set in an embedded
+//! subset of DejaVu Sans ([`super::wide`]); what that font lacks (CJK, emoji) and what would
+//! be invisible (controls, direction overrides, joiners) is spelled as its code point,
+//! `<U+4E2D>`.
 //!
 //! Text that does not fit its column is cut with an ellipsis; paragraphs wrap. A report longer
 //! than [`MAX_PAGES`] pages stops there with a line saying so (the other formats carry it
@@ -14,6 +16,7 @@ use rsh_core::Timestamp;
 
 use super::content::{ReportContent, Table};
 use super::render::civil_from_days;
+use super::wide::{self, FontRefs, Subset, WideGlyph};
 
 /// Most pages of a PDF report.
 pub const MAX_PAGES: usize = 500;
@@ -43,8 +46,23 @@ const HELVETICA: [u16; 95] = [
     334, 260, 334, 584, // {..~
 ];
 
-/// Width of one WinAnsi byte at 1 pt, regular or bold (bold measured generously).
-fn glyph_w(b: u8, bold: bool) -> f32 {
+/// One character as it is set: a WinAnsi byte in Helvetica, or a glyph of the embedded font.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Glyph {
+    Latin(u8),
+    Wide(WideGlyph),
+}
+
+const SPACE: Glyph = Glyph::Latin(b' ');
+const ELLIPSIS: Glyph = Glyph::Latin(0x85);
+
+/// Width at 1 pt, regular or bold (bold measured generously). The embedded font has one
+/// weight.
+fn glyph_w(g: Glyph, bold: bool) -> f32 {
+    let b = match g {
+        Glyph::Wide(w) => return w.advance / 1000.0,
+        Glyph::Latin(b) => b,
+    };
     let w = match b {
         32..=126 => HELVETICA.get(usize::from(b - 32)).copied().unwrap_or(556),
         0x85 | 0x97 => 1000,
@@ -57,66 +75,107 @@ fn glyph_w(b: u8, bold: bool) -> f32 {
     if bold { w * 1.1 } else { w }
 }
 
-fn text_w(s: &[u8], size: f32, bold: bool) -> f32 {
-    s.iter().map(|b| glyph_w(*b, bold)).sum::<f32>() * size
+fn text_w(s: &[Glyph], size: f32, bold: bool) -> f32 {
+    s.iter().map(|g| glyph_w(*g, bold)).sum::<f32>() * size
 }
 
-/// WinAnsi bytes of `s` (Latin-1 range kept, common punctuation mapped, the rest `?`).
-fn encode(s: &str) -> Vec<u8> {
-    s.chars()
-        .map(|c| match c {
-            ' '..='~' => c as u8,
-            '\u{a0}'..='\u{ff}' => u8::try_from(u32::from(c)).unwrap_or(b'?'),
-            '\u{2013}' => 0x96,
-            '\u{2014}' => 0x97,
-            '\u{2018}' => 0x91,
-            '\u{2019}' => 0x92,
-            '\u{201c}' => 0x93,
-            '\u{201d}' => 0x94,
-            '\u{2022}' => 0x95,
-            '\u{2026}' => 0x85,
-            '\u{20ac}' => 0x80,
-            c if c.is_whitespace() => b' ',
-            _ => b'?',
-        })
-        .collect()
+/// The WinAnsi byte of `c`, for what Helvetica shows (Latin-1 and common punctuation).
+fn win_ansi(c: char) -> Option<u8> {
+    Some(match c {
+        ' '..='~' | '\u{a0}'..='\u{ff}' => u8::try_from(u32::from(c)).ok()?,
+        '\u{2013}' => 0x96,
+        '\u{2014}' => 0x97,
+        '\u{2018}' => 0x91,
+        '\u{2019}' => 0x92,
+        '\u{201c}' => 0x93,
+        '\u{201d}' => 0x94,
+        '\u{2022}' => 0x95,
+        '\u{2026}' => 0x85,
+        '\u{20ac}' => 0x80,
+        _ => return None,
+    })
+}
+
+/// Characters that show nothing or move what follows: a reader must see that they are there.
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{34f}'
+                | '\u{61c}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{17b4}'
+                | '\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+/// The glyphs of `s`: nothing is replaced by a placeholder.
+fn encode(s: &str) -> Vec<Glyph> {
+    let mut out = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        if let Some(b) = win_ansi(c) {
+            out.push(Glyph::Latin(b));
+        } else if c.is_whitespace() {
+            out.push(SPACE);
+        } else if let Some(g) = wide::glyph(c).filter(|_| !invisible(c)) {
+            out.push(Glyph::Wide(g));
+        } else {
+            out.extend(
+                format!("<U+{:04X}>", u32::from(c))
+                    .bytes()
+                    .map(Glyph::Latin),
+            );
+        }
+    }
+    out
 }
 
 /// `s` cut to `max` points, with an ellipsis when cut.
-fn fit(s: &[u8], max: f32, size: f32, bold: bool) -> Vec<u8> {
+fn fit(s: &[Glyph], max: f32, size: f32, bold: bool) -> Vec<Glyph> {
     if text_w(s, size, bold) <= max {
         return s.to_vec();
     }
-    let room = max - glyph_w(0x85, bold) * size;
+    let room = max - glyph_w(ELLIPSIS, bold) * size;
     let mut out = Vec::new();
     let mut w = 0.0;
-    for b in s {
-        let g = glyph_w(*b, bold) * size;
-        if w + g > room {
+    for g in s {
+        let step = glyph_w(*g, bold) * size;
+        if w + step > room {
             break;
         }
-        w += g;
-        out.push(*b);
+        w += step;
+        out.push(*g);
     }
-    out.push(0x85);
+    out.push(ELLIPSIS);
     out
 }
 
 /// `s` broken into lines of at most `max` points (long words broken anywhere).
-fn wrap(s: &str, max: f32, size: f32, bold: bool) -> Vec<Vec<u8>> {
-    let mut lines: Vec<Vec<u8>> = Vec::new();
-    let mut line: Vec<u8> = Vec::new();
-    for word in encode(s).split(|b| *b == b' ').filter(|w| !w.is_empty()) {
+fn wrap(s: &str, max: f32, size: f32, bold: bool) -> Vec<Vec<Glyph>> {
+    let mut lines: Vec<Vec<Glyph>> = Vec::new();
+    let mut line: Vec<Glyph> = Vec::new();
+    for word in encode(s).split(|g| *g == SPACE).filter(|w| !w.is_empty()) {
         let mut word = word.to_vec();
         loop {
             let sep = if line.is_empty() {
                 0.0
             } else {
-                glyph_w(b' ', bold) * size
+                glyph_w(SPACE, bold) * size
             };
             if text_w(&line, size, bold) + sep + text_w(&word, size, bold) <= max {
                 if !line.is_empty() {
-                    line.push(b' ');
+                    line.push(SPACE);
                 }
                 line.extend_from_slice(&word);
                 break;
@@ -162,7 +221,7 @@ struct Run {
     size: f32,
     bold: bool,
     gray: f32,
-    text: Vec<u8>,
+    text: Vec<Glyph>,
 }
 
 #[derive(Default)]
@@ -214,7 +273,7 @@ impl Layout {
         self.done
     }
 
-    fn run(&mut self, x: f32, size: f32, bold: bool, gray: f32, text: Vec<u8>) {
+    fn run(&mut self, x: f32, size: f32, bold: bool, gray: f32, text: Vec<Glyph>) {
         let y = self.y;
         self.cur.runs.push(Run {
             x,
@@ -455,6 +514,26 @@ pub fn render(
     write(title, created, l.pages())
 }
 
+/// Shows `text` from the current text position: each stretch in its font.
+fn show(c: &mut Content, text: &[Glyph], bold: bool, size: f32, subset: &Subset) {
+    let latin = Name(if bold { b"F2" } else { b"F1" });
+    for stretch in text.chunk_by(|a, b| matches!(a, Glyph::Wide(_)) == matches!(b, Glyph::Wide(_)))
+    {
+        let mut bytes = Vec::with_capacity(stretch.len());
+        let mut font = latin;
+        for g in stretch {
+            match g {
+                Glyph::Latin(b) => bytes.push(*b),
+                Glyph::Wide(w) => {
+                    font = Name(b"F3");
+                    bytes.extend(subset.code(*w));
+                }
+            }
+        }
+        c.set_font(font, size).show(Str(&bytes));
+    }
+}
+
 fn write(title: &str, created: Option<Timestamp>, pages: Vec<Page>) -> Vec<u8> {
     let catalog = Ref::new(1);
     let tree = Ref::new(2);
@@ -462,8 +541,8 @@ fn write(title: &str, created: Option<Timestamp>, pages: Vec<Page>) -> Vec<u8> {
     let bold = Ref::new(4);
     let info = Ref::new(5);
     let count = pages.len().min(MAX_PAGES);
-    let page_ref = |i: usize| Ref::new(i32::try_from(6 + 2 * i).unwrap_or(i32::MAX - 1));
-    let content_ref = |i: usize| Ref::new(i32::try_from(7 + 2 * i).unwrap_or(i32::MAX));
+    let page_ref = |i: usize| Ref::new(i32::try_from(11 + 2 * i).unwrap_or(i32::MAX - 1));
+    let content_ref = |i: usize| Ref::new(i32::try_from(12 + 2 * i).unwrap_or(i32::MAX));
     let mut pdf = Pdf::new();
     pdf.catalog(catalog).pages(tree);
     pdf.pages(tree)
@@ -476,15 +555,46 @@ fn write(title: &str, created: Option<Timestamp>, pages: Vec<Page>) -> Vec<u8> {
         .base_font(Name(b"Helvetica-Bold"))
         .encoding_predefined(Name(b"WinAnsiEncoding"));
     let footer_title = fit(&encode(title), WIDTH - 90.0, 7.5, false);
+    // The embedded font, with the glyphs the pages show.
+    let mut subset = Subset::new();
+    for g in pages
+        .iter()
+        .take(count)
+        .flat_map(|p| p.runs.iter().flat_map(|r| r.text.iter()))
+        .chain(&footer_title)
+    {
+        if let Glyph::Wide(w) = g {
+            subset.add(*w);
+        }
+    }
+    let fallback = FontRefs {
+        font: Ref::new(6),
+        descendant: Ref::new(7),
+        descriptor: Ref::new(8),
+        to_unicode: Ref::new(9),
+        file: Ref::new(10),
+    };
+    let embedded = !subset.is_empty()
+        && match subset.write(&mut pdf, &fallback) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!(error = %e, "report font not embedded");
+                false
+            }
+        };
     for (i, p) in pages.into_iter().take(count).enumerate() {
         let mut page = pdf.page(page_ref(i));
         page.media_box(Rect::new(0.0, 0.0, PAGE_W, PAGE_H));
         page.parent(tree);
         page.contents(content_ref(i));
-        page.resources()
-            .fonts()
-            .pair(Name(b"F1"), regular)
-            .pair(Name(b"F2"), bold);
+        {
+            let mut resources = page.resources();
+            let mut fonts = resources.fonts();
+            fonts.pair(Name(b"F1"), regular).pair(Name(b"F2"), bold);
+            if embedded {
+                fonts.pair(Name(b"F3"), fallback.font);
+            }
+        }
         page.finish();
         let mut c = Content::new();
         c.set_line_width(0.5).set_stroke_gray(0.6);
@@ -495,17 +605,15 @@ fn write(title: &str, created: Option<Timestamp>, pages: Vec<Page>) -> Vec<u8> {
         c.begin_text();
         for r in &p.runs {
             c.set_fill_gray(r.gray)
-                .set_font(Name(if r.bold { b"F2" } else { b"F1" }), r.size)
-                .set_text_matrix([1.0, 0.0, 0.0, 1.0, r.x, r.y])
-                .show(Str(&r.text));
+                .set_text_matrix([1.0, 0.0, 0.0, 1.0, r.x, r.y]);
+            show(&mut c, &r.text, r.bold, r.size, &subset);
         }
         let num = encode(&format!("Page {} of {count}", i + 1));
         c.set_fill_gray(0.35)
-            .set_font(Name(b"F1"), 7.5)
-            .set_text_matrix([1.0, 0.0, 0.0, 1.0, LEFT, 32.0])
-            .show(Str(&footer_title))
-            .set_text_matrix([1.0, 0.0, 0.0, 1.0, RIGHT - text_w(&num, 7.5, false), 32.0])
-            .show(Str(&num));
+            .set_text_matrix([1.0, 0.0, 0.0, 1.0, LEFT, 32.0]);
+        show(&mut c, &footer_title, false, 7.5, &subset);
+        c.set_text_matrix([1.0, 0.0, 0.0, 1.0, RIGHT - text_w(&num, 7.5, false), 32.0]);
+        show(&mut c, &num, false, 7.5, &subset);
         c.end_text();
         let bytes = c.finish();
         pdf.stream(content_ref(i), &bytes);
@@ -526,4 +634,119 @@ fn write(title: &str, created: Option<Timestamp>, pages: Vec<Page>) -> Vec<u8> {
     }
     doc.finish();
     pdf.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::modules::reports::content::{Fact, ReportSection};
+
+    /// What the glyphs spell: the WinAnsi byte's character, or the embedded glyph's.
+    fn spelled(glyphs: &[Glyph]) -> String {
+        glyphs
+            .iter()
+            .map(|g| match g {
+                Glyph::Wide(w) => w.c,
+                Glyph::Latin(b) => match b {
+                    0x80 => '\u{20ac}',
+                    0x85 => '\u{2026}',
+                    0x91 => '\u{2018}',
+                    0x92 => '\u{2019}',
+                    0x93 => '\u{201c}',
+                    0x94 => '\u{201d}',
+                    0x95 => '\u{2022}',
+                    0x96 => '\u{2013}',
+                    0x97 => '\u{2014}',
+                    b => char::from(*b),
+                },
+            })
+            .collect()
+    }
+
+    fn report(value: &str) -> Vec<u8> {
+        let content = ReportContent {
+            generated_at: None,
+            sections: vec![ReportSection {
+                title: value.to_owned(),
+                facts: vec![Fact {
+                    label: "Value".into(),
+                    value: value.to_owned(),
+                }],
+                notes: vec![value.to_owned()],
+                tables: vec![Table {
+                    caption: value.to_owned(),
+                    columns: vec![value.to_owned()],
+                    rows: vec![vec![value.to_owned()]],
+                    omitted: 0,
+                }],
+            }],
+            unavailable: vec![],
+            truncated: false,
+        };
+        render(
+            value,
+            &[("Subject".into(), value.to_owned())],
+            &content,
+            None,
+        )
+    }
+
+    fn holds(pdf: &[u8], part: &[u8]) -> bool {
+        pdf.windows(part.len()).any(|w| w == part)
+    }
+
+    #[test]
+    fn characters_beyond_win_ansi_are_set_in_the_embedded_font() {
+        // The last one lies beyond the Basic Multilingual Plane.
+        let text = "Łódź Привет Ωμέγα ← \u{1f600}";
+        assert_eq!(spelled(&encode(text)), text);
+        assert!(encode(text).iter().any(|g| matches!(g, Glyph::Wide(_))));
+        let pdf = report(text);
+        for part in [&b"/RSHAAA+DejaVuSans"[..], b"/FontFile2", b"/Identity-H"] {
+            assert!(holds(&pdf, part), "{}", String::from_utf8_lossy(part));
+        }
+        // The ToUnicode map names the characters, so the text copies and searches.
+        for c in ['Ł', 'П', 'Ω', '←'] {
+            let entry = format!("> <{:04X}>", u32::from(c));
+            assert!(holds(&pdf, entry.as_bytes()), "{c}");
+        }
+        assert!(
+            pdf.len() < 200_000,
+            "only a subset is embedded: {}",
+            pdf.len()
+        );
+        // A Latin report embeds nothing.
+        let plain = report("Café “quoted” – 5 € … ?");
+        assert!(!holds(&plain, b"DejaVu") && !holds(&plain, b"/FontFile2"));
+    }
+
+    #[test]
+    fn what_the_font_cannot_show_is_spelled_by_code_point() {
+        assert_eq!(
+            spelled(&encode("中\u{202e}txt.exe\u{200b}\u{7}")),
+            "<U+4E2D><U+202E>txt.exe<U+200B><U+0007>"
+        );
+        assert_eq!(spelled(&encode("a\tb\r\nc\u{3000}d")), "a b  c d");
+        assert_eq!(spelled(&encode("why?")), "why?");
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+
+        #[test]
+        fn no_character_becomes_a_question_mark_or_a_missing_glyph(s in "\\PC{0,200}|.{0,200}") {
+            let glyphs = encode(&s);
+            let out = spelled(&glyphs);
+            prop_assert_eq!(out.matches('?').count(), s.matches('?').count());
+            for g in &glyphs {
+                if let Glyph::Wide(w) = g {
+                    prop_assert!(w.id != 0 && w.advance >= 0.0);
+                }
+            }
+            let pdf = report(&s);
+            prop_assert!(pdf.starts_with(b"%PDF-"));
+        }
+    }
 }

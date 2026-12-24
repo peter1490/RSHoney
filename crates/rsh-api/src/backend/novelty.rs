@@ -702,9 +702,11 @@ impl StoreNoveltyQueue {
         rebuild_request(&ev, MAX_EXAMPLE_BYTES).map(|(raw, cut)| (raw, cut, holds))
     }
 
-    /// Every candidate of the scanned findings.
-    async fn candidates(&self) -> Result<Vec<Assembled>, StoreError> {
+    /// Every candidate of the scanned findings, and whether the scan or the candidates reached
+    /// their bound (there may be more).
+    async fn candidates(&self) -> Result<(Vec<Assembled>, bool), StoreError> {
         let rows = stage_rows(self.state.as_ref(), STAGE, KINDS, self.max_scan).await?;
+        let scanned = rows.len();
         let reports: Vec<Report> = rows.iter().filter_map(report_of).collect();
         let mut by_engine: BTreeMap<&str, Vec<&Report>> = BTreeMap::new();
         for r in &reports {
@@ -717,13 +719,15 @@ impl StoreNoveltyQueue {
         let sessions = session_rows(self.state.as_ref(), &ids).await?;
         let mut docs: HashMap<String, Versioned<TriageDoc>> =
             self.docs.scan(MAX_CANDIDATES).await?.into_iter().collect();
-        Ok(by_engine
+        let bounded = scanned >= self.max_scan || by_engine.len() >= MAX_CANDIDATES;
+        let found = by_engine
             .iter()
             .filter_map(|(engine, reps)| {
                 let id = candidate_id(engine)?;
                 assemble(engine, reps, &sessions, docs.remove(&id.to_string()))
             })
-            .collect())
+            .collect();
+        Ok((found, bounded))
     }
 
     async fn write_doc(
@@ -754,14 +758,17 @@ impl NoveltyQueue for StoreNoveltyQueue {
         include_closed: bool,
     ) -> BoxFuture<'a, Result<PageOut<CandidateSummary>, StoreError>> {
         Box::pin(async move {
-            let rows = self
-                .candidates()
-                .await?
+            let (candidates, bounded) = self.candidates().await?;
+            let rows = candidates
                 .iter()
                 .filter(|a| include_closed || a.seed.state.is_open())
                 .map(|a| (a.id.to_string(), summary(a)))
                 .collect();
-            Ok(select_rows(rows, query))
+            let mut page = select_rows(rows, query);
+            if bounded {
+                page.total = None;
+            }
+            Ok(page)
         })
     }
 
@@ -770,7 +777,7 @@ impl NoveltyQueue for StoreNoveltyQueue {
         id: NoveltyCandidateId,
     ) -> BoxFuture<'a, Result<Option<CandidateDetail>, StoreError>> {
         Box::pin(async move {
-            let Some(a) = self.candidates().await?.into_iter().find(|a| a.id == id) else {
+            let Some(a) = self.candidates().await?.0.into_iter().find(|a| a.id == id) else {
                 return Ok(None);
             };
             let example = self.example(&a).await;
@@ -784,7 +791,7 @@ impl NoveltyQueue for StoreNoveltyQueue {
     ) -> BoxFuture<'a, Result<TriageOutcome, NoveltyError>> {
         Box::pin(async move {
             let now = Timestamp::now(self.env.as_ref());
-            let all = self.candidates().await?;
+            let (all, _) = self.candidates().await?;
             let rec = all
                 .iter()
                 .find(|a| a.id == cmd.candidate)
@@ -864,6 +871,7 @@ impl NoveltyQueue for StoreNoveltyQueue {
             let after = self
                 .candidates()
                 .await?
+                .0
                 .into_iter()
                 .find(|a| a.id == cmd.candidate)
                 .ok_or(NoveltyError::NotFound)?;

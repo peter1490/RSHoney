@@ -23,6 +23,7 @@ Captured credential attempts, credential-intelligence patterns, attempted names 
   - **Off** unless `ValiditySettings { enabled: true, approval: Some(..) }` is injected (decision D7).
   - Each check needs a named grant and a human.
   - A **second person** holding the grant must approve before the request expires. The requester cannot decide their own request.
+  - A request rejected or withdrawn through `/api/v1/approvals` reads `rejected` or `cancelled` from the next read on (settled once, audited by `system:approvals`), and cannot be approved.
   - Approval claims the request with compare-and-swap, so it runs at most once.
   - The default `RefusingValidityChecker` refuses every check: "nothing was checked". No real check exists in this crate.
   - The secret is never opened here. The checker receives an order without it.

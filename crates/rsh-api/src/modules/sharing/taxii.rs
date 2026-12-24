@@ -52,8 +52,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::model::{Feed, FeedFormat, FeedOrigin, PublicationState};
-use super::serve::{MAX_SERVED, Suppression, stix_objects};
-use super::{engine, feeds, pipeline, pipeline_feeds, port_down};
+use super::serve::{MAX_SERVED, Rendering, Suppression, stix_objects};
+use super::{engine, feeds, names, pipeline, port_down};
 use crate::app::{Ctx, Registrar};
 use crate::audit::AuditEvent;
 use crate::authz::{Access, Permission};
@@ -125,6 +125,10 @@ pub struct TaxiiMount {
     config: Option<TaxiiConfig>,
     write: TaxiiWriteConfig,
     permissions: Vec<CollectionPermission>,
+    /// The deployment's object type of client fingerprints ([`names`]).
+    fingerprint_type: Option<String>,
+    /// The deployment's marking definition of TLP:AMBER+STRICT.
+    amber_strict_marking: Option<String>,
 }
 
 impl Default for TaxiiMount {
@@ -145,7 +149,42 @@ impl TaxiiMount {
             config: None,
             write: TaxiiWriteConfig::default(),
             permissions: Vec::new(),
+            fingerprint_type: None,
+            amber_strict_marking: None,
         }
+    }
+
+    /// Sets the names and markings the deployment chooses: the STIX object type of client
+    /// fingerprints (`x-…`) and the marking definition of TLP:AMBER+STRICT.
+    pub fn with_partner_names(
+        mut self,
+        fingerprint_type: Option<String>,
+        amber_strict_marking: Option<String>,
+    ) -> Result<Self, TaxiiConfigError> {
+        if let Some(t) = &fingerprint_type
+            && !names::valid_object_type(t)
+        {
+            return Err(TaxiiConfigError(format!(
+                "taxii.fingerprint_object_type: `x-` and lowercase letters, digits and hyphens, \
+                 not {:?}",
+                crate::error::clip(t, 64)
+            )));
+        }
+        if let Some(id) = &amber_strict_marking
+            && !rsh_publish::format::stix::valid_stix_id(id, Some("marking-definition"))
+        {
+            return Err(TaxiiConfigError(
+                "taxii.amber_strict_marking: a marking-definition identifier".to_owned(),
+            ));
+        }
+        self.fingerprint_type = fingerprint_type;
+        self.amber_strict_marking = amber_strict_marking;
+        Ok(self)
+    }
+
+    /// The object type of client fingerprints the deployment sets.
+    pub fn fingerprint_type(&self) -> Option<&str> {
+        self.fingerprint_type.as_deref()
     }
 
     /// The server of `config`. The discovery path becomes [`MOUNT`]`/` and API
@@ -229,6 +268,8 @@ impl TaxiiMount {
             config: Some(config),
             write,
             permissions,
+            fingerprint_type: None,
+            amber_strict_marking: None,
         })
     }
 
@@ -536,7 +577,7 @@ impl TaxiiWriteStore for Recording {
     }
 }
 
-/// The published feeds of format `stix`, the API's first.
+/// The published feeds of format `stix`, the API's first, then those the pipeline publishes.
 async fn stix_feeds(ctx: &Ctx) -> Result<Vec<Feed>, ApiError> {
     let now = ctx.now();
     let mut all: Vec<Feed> = feeds(ctx)?
@@ -545,7 +586,9 @@ async fn stix_feeds(ctx: &Ctx) -> Result<Vec<Feed>, ApiError> {
         .into_iter()
         .map(|(_, v)| v.value)
         .collect();
-    all.extend(pipeline_feeds(ctx).await?);
+    if let Some(p) = pipeline(ctx) {
+        all.extend(p.collections().await.map_err(port_down)?);
+    }
     all.retain(|f| {
         f.format == FeedFormat::Stix && f.effective_publication(now) == PublicationState::Active
     });
@@ -585,7 +628,7 @@ async fn fill_from_feed(
     store: &mut MemoryStore,
     root: &str,
     feed: &Feed,
-    producer: &str,
+    rendering: &Rendering<'_>,
 ) -> Result<(), ApiError> {
     let now = ctx.now();
     let (entries, tombstones) = match (feed.origin, pipeline(ctx)) {
@@ -609,7 +652,7 @@ async fn fill_from_feed(
     let suppression = Suppression::load(ctx).await?;
     let at = |t: rsh_core::Timestamp| PublishTime::from_unix_millis(t.unix_millis());
     let mut objects = Vec::new();
-    for (added, object) in stix_objects(feed, producer, &entries, &tombstones, &suppression, now) {
+    for (added, object) in stix_objects(feed, rendering, &entries, &tombstones, &suppression, now) {
         let text = |k: &str| {
             object
                 .get(k)
@@ -617,11 +660,16 @@ async fn fill_from_feed(
                 .unwrap_or_default()
                 .to_owned()
         };
+        // A marking definition is never changed: its version is its creation.
+        let version = match text("modified") {
+            v if v.is_empty() => text("created"),
+            v => v,
+        };
         objects.push(StoredObject {
             date_added: at(added),
             id: text("id"),
             stix_type: text("type"),
-            version: text("modified"),
+            version,
             object,
         });
     }
@@ -791,7 +839,14 @@ async fn serve_taxii(
                 .held
                 .contains(&mount.read_permission(root, &feed.id.uuid()))
             {
-                fill_from_feed(ctx, &mut recording.store, root, feed, &config.title).await?;
+                let fingerprint_type =
+                    names::fingerprint_type(ctx, mount.fingerprint_type.as_deref()).await?;
+                let rendering = Rendering {
+                    producer: &config.title,
+                    fingerprint_type: &fingerprint_type,
+                    amber_strict_marking: mount.amber_strict_marking.as_deref(),
+                };
+                fill_from_feed(ctx, &mut recording.store, root, feed, &rendering).await?;
             }
         }
         (None, Some((root, coll))) => {

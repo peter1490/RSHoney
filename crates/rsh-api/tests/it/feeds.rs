@@ -10,8 +10,12 @@ use common::{Harness, Resp, relaxed};
 use http::{Method, StatusCode};
 use rsh_api::backend::StoreBackend;
 use rsh_api::ids::FeedId;
+use rsh_api::list::{ListQuery, PageOut};
+use rsh_api::modules::reports::schedule::ReportScheduler;
+use rsh_api::modules::sharing::model::{Feed, PublishedEntry};
+use rsh_api::modules::sharing::ports::PipelineFeeds;
 use rsh_api::modules::sharing::taxii::{CollectionPermission, TaxiiMount};
-use rsh_base::TestEnv;
+use rsh_base::{BoxFuture, TestEnv};
 use rsh_publish::taxii::{TAXII_MEDIA_TYPE, TaxiiConfig, TaxiiWriteConfig};
 use serde_json::{Value, json};
 
@@ -838,4 +842,216 @@ async fn refusals_on_partner_routes_do_not_name_the_product() {
     );
     let r = h.call(Method::GET, "/api/v1/feeds", None, None).await;
     assert_eq!(r.headers["www-authenticate"], "Bearer realm=\"api\"");
+}
+
+/// The pipeline's feeds as the port gives them: every feed, and those it publishes.
+#[derive(Default)]
+struct Pipeline {
+    feeds: parking_lot::Mutex<Vec<Feed>>,
+    unpublished: parking_lot::Mutex<Vec<Feed>>,
+    entries: Vec<PublishedEntry>,
+}
+
+impl Pipeline {
+    fn feed(name: &str, tlp: &str) -> Feed {
+        serde_json::from_value(json!({
+            "id": FeedId::generate(&TestEnv::new(common::START, name.len() as u64)),
+            "name": name, "purpose": "indicator_set",
+            "kinds": ["address", "client_fingerprint"], "format": "stix", "audience": "internal",
+            "min_confidence": 0, "max_ttl_secs": 604800, "max_entries": 100,
+            "publication": "active", "created_by": "system:workers",
+            "created_at": "2025-12-31T00:00:00Z", "tlp": tlp, "origin": "pipeline",
+        }))
+        .unwrap()
+    }
+
+    fn entry(feed: &Feed, kind: &str, value: &str, tlp: Option<&str>) -> PublishedEntry {
+        let mut v = json!({
+            "feed_id": feed.id, "key": format!("{kind}:{value}"), "kind": kind, "value": value,
+            "confidence": 90, "first_seen": "2025-12-31T22:00:00Z",
+            "last_seen": "2025-12-31T23:00:00Z", "expires": "2026-01-05T00:00:00Z",
+            "source_class": "exploit_sprayer", "honey_credential": false, "tags": [],
+            "vulns": [], "sessions": [], "session_count": 1,
+            "published_at": "2025-12-31T23:00:00Z", "published_by": "system:workers",
+            "updated_at": "2025-12-31T23:00:00Z",
+        });
+        if kind == "client_fingerprint" {
+            v["method"] = json!("ja4");
+        }
+        if let Some(t) = tlp {
+            v["tlp"] = json!(t);
+        }
+        serde_json::from_value(v).unwrap()
+    }
+}
+
+impl PipelineFeeds for Pipeline {
+    fn feeds(&self) -> BoxFuture<'_, Result<Vec<Feed>, String>> {
+        Box::pin(async move {
+            let mut all = self.feeds.lock().clone();
+            all.extend(self.unpublished.lock().clone());
+            Ok(all)
+        })
+    }
+
+    fn collections(&self) -> BoxFuture<'_, Result<Vec<Feed>, String>> {
+        Box::pin(async move { Ok(self.feeds.lock().clone()) })
+    }
+
+    fn entries<'a>(
+        &'a self,
+        _: FeedId,
+        _: &'a ListQuery,
+    ) -> BoxFuture<'a, Result<PageOut<PublishedEntry>, String>> {
+        Box::pin(async { Err("not listed in this test".to_owned()) })
+    }
+
+    fn count(&self, feed: FeedId) -> BoxFuture<'_, Result<u64, String>> {
+        Box::pin(
+            async move { Ok(self.entries.iter().filter(|e| e.feed_id == feed).count() as u64) },
+        )
+    }
+
+    fn all(
+        &self,
+        feed: FeedId,
+        _: usize,
+    ) -> BoxFuture<'_, Result<Option<Vec<PublishedEntry>>, String>> {
+        Box::pin(async move {
+            Ok(Some(
+                self.entries
+                    .iter()
+                    .filter(|e| e.feed_id == feed)
+                    .cloned()
+                    .collect(),
+            ))
+        })
+    }
+}
+
+/// The server's start: its report scheduler makes one pass, which settles the partner names.
+async fn start_up(h: &Harness) {
+    Arc::new(ReportScheduler)
+        .run(
+            h.app.state().clone(),
+            Duration::from_secs(3600),
+            tokio::time::sleep(Duration::from_millis(200)),
+        )
+        .await;
+}
+
+/// What partners read: the pipeline's published feeds are collections, every indicator carries
+/// the TLP marking definition of the STIX specification (AMBER+STRICT, which it lacks, is
+/// marked RED), and a new installation names nothing after the platform, while one that
+/// already had feeds keeps the name its partners matched on.
+#[tokio::test]
+async fn partner_collections_are_marked_and_named_neutrally() {
+    const WHITE: &str = "marking-definition--613f2e26-407d-48c7-9eca-b8e91df99dc9";
+    const RED: &str = "marking-definition--5e57c739-391a-4eb3-b6be-7d15ca92d5ed";
+    const AMBER: &str = "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82";
+    for old in [false, true] {
+        let feed = Pipeline::feed("Sprayers", "amber");
+        let off = Pipeline::feed("Kept inside", "amber");
+        let pipeline = Arc::new(Pipeline {
+            entries: vec![
+                Pipeline::entry(&feed, "address", ONE, None),
+                Pipeline::entry(
+                    &feed,
+                    "client_fingerprint",
+                    "t13d1516h2_8daaf6152771",
+                    Some("amber_strict"),
+                ),
+                Pipeline::entry(&feed, "address", TWO, Some("clear")),
+            ],
+            ..Pipeline::default()
+        });
+        if old {
+            pipeline.feeds.lock().push(feed.clone());
+        }
+        let p = pipeline.clone();
+        let h = Harness::build(relaxed(), move |b| {
+            b.with_port::<TaxiiMount>(taxii_mount())
+                .with_port::<dyn PipelineFeeds>(p)
+        })
+        .await;
+        start_up(&h).await;
+        // Feeds written later do not make a new installation an old one.
+        pipeline.unpublished.lock().push(off.clone());
+        if !old {
+            pipeline.feeds.lock().push(feed.clone());
+        }
+        let vic = h.token("vic", &["viewer"]);
+        let r = taxii(&h, &vic, "collections/").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let ids: Vec<&Value> = r.json["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| &c["id"])
+            .collect();
+        let uuid = feed.id.uuid().to_string();
+        assert!(ids.contains(&&json!(uuid)), "{}", r.text());
+        assert!(
+            !ids.contains(&&json!(off.id.uuid().to_string())),
+            "{}",
+            r.text()
+        );
+
+        let r = taxii(&h, &vic, &format!("collections/{uuid}/objects/")).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        // rsh-publish's validator reads the objects its own feeds render, which carry
+        // markings by reference only: the definitions are checked here.
+        let (definitions, rest): (Vec<Value>, Vec<Value>) = r.json["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .cloned()
+            .partition(|o| o["type"] == "marking-definition");
+        valid_bundle(&json!(rest));
+        let served = indicators_of(&r);
+        assert_eq!(served.len(), 3, "{}", r.text());
+        let marked = |value: &str| {
+            served
+                .iter()
+                .find(|o| o["pattern"].as_str().unwrap().contains(value))
+                .unwrap()["object_marking_refs"]
+                .clone()
+        };
+        assert_eq!(marked(ONE), json!([AMBER]));
+        assert_eq!(marked("t13d1516h2"), json!([RED]));
+        assert_eq!(marked(TWO), json!([WHITE]));
+        for (id, level) in [(WHITE, "white"), (AMBER, "amber"), (RED, "red")] {
+            // As the STIX 2.1 specification defines them (section 7.2.1.4).
+            let definition = json!({
+                "type": "marking-definition", "spec_version": "2.1", "id": id,
+                "created": "2017-01-20T00:00:00.000Z", "definition_type": "tlp",
+                "name": format!("TLP:{}", level.to_ascii_uppercase()),
+                "definition": {"tlp": level},
+            });
+            assert!(
+                definitions.contains(&definition),
+                "{level}: {definitions:?}"
+            );
+        }
+        assert_eq!(definitions.len(), 3, "{definitions:?}");
+        let fingerprint = served
+            .iter()
+            .find(|o| o["pattern"].as_str().unwrap().contains("t13d1516h2"))
+            .unwrap()["pattern"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if old {
+            assert!(
+                fingerprint.starts_with("[x-rshoney-client-fingerprint:"),
+                "{fingerprint}"
+            );
+        } else {
+            assert!(
+                fingerprint.starts_with("[x-client-fingerprint:"),
+                "{fingerprint}"
+            );
+            assert!(!r.text().to_lowercase().contains("rshoney"), "{}", r.text());
+        }
+    }
 }

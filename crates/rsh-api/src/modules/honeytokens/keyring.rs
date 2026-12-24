@@ -21,7 +21,10 @@ use rsh_honeytoken::{
     Discriminator, KeyEntry, Keyring, KindClass, KindSpec, Minter, MinterConfig, PlacementId,
 };
 
-use super::model::{MintError, MintRequest, Minted, TokenClass, TokenDescriptor, TokenMinter};
+use super::model::{
+    KeyStanding, MintError, MintRequest, Minted, Recognised, TokenClass, TokenDescriptor,
+    TokenMinter,
+};
 
 /// Largest keyring or kinds file read, bytes.
 const MAX_FILE_BYTES: u64 = 1 << 20;
@@ -60,6 +63,14 @@ fn api_kind(class: KindClass) -> Option<(HoneytokenKind, TokenClass)> {
         KindClass::Custom => (HoneytokenKind::Document, TokenClass::Custom),
         KindClass::Username | KindClass::Email => return None,
     })
+}
+
+fn standing(s: rsh_honeytoken::KeyStanding) -> KeyStanding {
+    match s {
+        rsh_honeytoken::KeyStanding::Current => KeyStanding::Current,
+        rsh_honeytoken::KeyStanding::Expired => KeyStanding::Expired,
+        rsh_honeytoken::KeyStanding::Revoked => KeyStanding::Revoked,
+    }
 }
 
 fn read(path: &Path, what: &str) -> Result<String, String> {
@@ -149,6 +160,28 @@ impl KeyringMinter {
 impl TokenMinter for KeyringMinter {
     fn descriptors(&self) -> Vec<TokenDescriptor> {
         self.descriptors.clone()
+    }
+
+    fn recognise(&self, text: &[u8]) -> Option<Vec<Recognised>> {
+        let report = self.minter.scanner(self.env.clone()).scan(text);
+        Some(
+            report
+                .trips
+                .into_iter()
+                .map(|t| Recognised {
+                    descriptor: t.kind,
+                    minter_placement: t.placement.0,
+                    key_standing: t.key_standing.map(standing),
+                    transformations: t
+                        .transformations
+                        .iter()
+                        .filter_map(|x| serde_json::to_value(x).ok())
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect(),
+                    context: Some(t.context).filter(|c| !c.is_empty()),
+                })
+                .collect(),
+        )
     }
 
     fn mint<'a>(&'a self, request: &'a MintRequest) -> BoxFuture<'a, Result<Minted, MintError>> {
@@ -277,6 +310,21 @@ mod tests {
         let report = scanner.scan(line.as_bytes());
         assert_eq!(report.trips.len(), 1, "{:?}", report.trips);
         assert_eq!(report.trips[0].placement.0, minted.minter_placement);
+
+        // The intake finds it in a log line the same way, and says nothing of its value.
+        let found = api.recognise(line.as_bytes()).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].descriptor, minted.descriptor);
+        assert_eq!(found[0].minter_placement, minted.minter_placement);
+        assert_eq!(found[0].key_standing, Some(KeyStanding::Current));
+        assert!(
+            !found[0]
+                .context
+                .as_deref()
+                .unwrap_or("")
+                .contains(&minted.value)
+        );
+        assert_eq!(api.recognise(b"nothing here"), Some(Vec::new()));
 
         // A value from the development minter is not recognised: no trip ever.
         let dev = super::super::model::DevMinter::new(env.clone());

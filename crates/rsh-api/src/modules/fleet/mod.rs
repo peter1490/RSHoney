@@ -12,6 +12,7 @@ pub mod model;
 pub mod ranges;
 mod retire;
 pub mod state;
+pub mod tags;
 pub mod templates;
 
 use std::sync::Arc;
@@ -51,7 +52,8 @@ use holds::Holds;
 use model::FarmLeaving;
 use model::{
     InternalRanges, KeepPaused, KillSwitch, KillSwitchNotifier, LocalSigner, MemoryNotifier,
-    NodeKillReport, PendingPublication, ProfileVersion, Published, Signer, kill_switch_fields,
+    NodeKillReport, NodeRuntimeReport, PendingPublication, ProfileVersion, Published, Signer,
+    kill_switch_fields,
 };
 use state::{EngageKillSwitch, FleetFinding, PENDING_COLLECTION, PublicationSummary};
 
@@ -80,6 +82,8 @@ pub fn register(r: &mut Registrar) {
     r.repository::<PendingPublication>(PENDING_COLLECTION, 4);
     r.repository::<KillSwitch>("kill_switch", 100_000);
     r.repository::<NodeKillReport>("kill_node_report", 10_000);
+    r.repository::<NodeRuntimeReport>("node_runtime_report", 10_000);
+    r.repository::<tags::HoneypotTag>("honeypot_tag", 10_000);
     r.repository::<FarmLeaving>(leaving::COLLECTION, 10_000);
     r.repository::<delivery::BundleRelease>("bundle_release", 100_000);
     r.repository::<delivery::NodeContent>("node_release_report", 10_000);
@@ -238,6 +242,7 @@ pub fn register(r: &mut Registrar) {
             .ok::<health::FleetHealth>(200, "Health."),
         health::health,
     );
+    honeypot_tag_routes(r);
     r.add(
         Op::post("/api/v1/decoys/{id}/rotate", "rotateDecoy", DEPLOY)
             .summary("Rotate a burned decoy to new addresses")
@@ -1542,6 +1547,64 @@ fn delivery_routes(r: &mut Registrar) {
     );
 }
 
+fn honeypot_tag_routes(r: &mut Registrar) {
+    /// Recording what was seen: analysts and those who run the decoys.
+    const RECORD: Access = Access::AnyOf(&[Permission::CasesWrite, Permission::DeployInternal]);
+    r.add(
+        Op::get("/api/v1/fleet/honeypot-tags", "listHoneypotTags", READ)
+            .summary("Findings that a decoy is publicly tagged as a honeypot")
+            .list::<tags::HoneypotTagView, NoParams>(ListSpec {
+                fields: tags::fields,
+                default_sort: "-observed_at",
+            }),
+        tags::list,
+    );
+    r.add(
+        Op::post("/api/v1/fleet/honeypot-tags", "recordHoneypotTag", RECORD)
+            .summary("Record that a decoy is publicly tagged as a honeypot")
+            .describe(
+                "What an analyst saw: who calls the decoy a honeypot and when. The fleet health \
+                 marks the decoy `burned` and advises to rotate it while the finding stands, \
+                 which is while the decoy still has the address and nobody cleared it. Nothing \
+                 is looked up anywhere: the platform sends no address of a decoy to an outside \
+                 service. A standing finding that says the same is refreshed, not doubled.",
+            )
+            .body::<tags::RecordHoneypotTag>()
+            .ok::<tags::HoneypotTagView>(201, "The finding.")
+            .error(ErrorCode::NotFound),
+        tags::record,
+    );
+    r.add(
+        Op::post(
+            "/api/v1/fleet/honeypot-tags/import",
+            "importHoneypotTags",
+            RECORD,
+        )
+        .summary("Import findings by address")
+        .describe(
+            "What a tool saw elsewhere (a search of its own, a shared list): at most 1000 \
+             findings, each recorded for the decoys that have the address now. Addresses no \
+             decoy has are listed back.",
+        )
+        .body::<tags::ImportHoneypotTags>()
+        .ok::<tags::HoneypotTagImport>(200, "What was recorded."),
+        tags::import,
+    );
+    r.add(
+        Op::post(
+            "/api/v1/fleet/honeypot-tags/{id}/clear",
+            "clearHoneypotTag",
+            RECORD,
+        )
+        .summary("Set a finding aside")
+        .path_param::<tags::HoneypotTagId>("id", "Finding identifier.")
+        .body::<tags::ClearHoneypotTag>()
+        .ok::<tags::HoneypotTagView>(200, "The finding, cleared.")
+        .errors(&[ErrorCode::NotFound, ErrorCode::Conflict]),
+        tags::clear,
+    );
+}
+
 fn desired_state_routes(r: &mut Registrar) {
     r.add(
         Op::get("/api/v1/desired-state/preview", "previewDesiredState", READ)
@@ -1585,7 +1648,10 @@ fn desired_state_routes(r: &mut Registrar) {
             "A farm node's document names it in `audience`. A deleted or retired farm node \
              that has not stopped gets one with itself `down` and nothing to serve; a retired \
              or deleted sensor, one that stops it. Supports `If-None-Match` with the returned \
-             `ETag` (304 when unchanged).",
+             `ETag` (304 when unchanged). A node may say what it runs in two request headers, \
+             also taken on `pullKillSwitches`, which `getFleetHealth` shows and judges: \
+             `Rsh-Desired-Generation` (generation of the desired state it applies, 0 for none) \
+             and `Rsh-Active-Sessions` (sessions in progress).",
         )
         .header_param::<String>("If-None-Match", false, "ETag of the copy the node holds.")
         .ok::<mirror::SignedDocument>(200, "The signed document (`rshoney.desired-state.v1`).")
@@ -1610,7 +1676,8 @@ fn desired_state_routes(r: &mut Registrar) {
              when the published list is older than 30 s. A node says what it \
              applies in two request headers, which the kill switches report per node: \
              `Rsh-Kill-Generation` (generation of the list it applies, 0 for none) and \
-             `Rsh-Kill-Status` (`applied`, `stale`, `refused`, `unreachable` or `missing`).",
+             `Rsh-Kill-Status` (`applied`, `stale`, `refused`, `unreachable` or `missing`). The \
+             headers of `pullDesiredState` that say what the node runs are taken here too.",
         )
         .header_param::<String>("If-None-Match", false, "ETag of the copy the node holds.")
         .ok::<mirror::SignedDocument>(200, "The signed document (`rshoney.kill-switches.v1`).")
@@ -1701,6 +1768,32 @@ async fn sensor_document(
     Ok(doc)
 }
 
+/// The request headers in which a node says what it runs: the generation of the desired state
+/// it applies (0 for none) and its sessions in progress.
+const DESIRED_GENERATION_HEADER: &str = "rsh-desired-generation";
+const ACTIVE_SESSIONS_HEADER: &str = "rsh-active-sessions";
+/// The most sessions a node is believed to say.
+const MAX_SESSIONS_SAID: u64 = 1_000_000_000;
+
+/// Records what the node says it runs. A header that is not a plain number of a believable
+/// size says nothing.
+async fn note_runtime(ctx: &Ctx, headers: &HeaderMap) {
+    let number = |name: &str, max: u64| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| *n <= max)
+    };
+    state::note_node_runtime(
+        ctx,
+        number(DESIRED_GENERATION_HEADER, i64::MAX.unsigned_abs()),
+        number(ACTIVE_SESSIONS_HEADER, MAX_SESSIONS_SAID),
+    )
+    .await;
+}
+
 async fn pull_desired(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError> {
     // What could not be published goes out before a node is answered.
     if ctx.principal().node.is_some() {
@@ -1723,6 +1816,7 @@ async fn pull_desired(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError
         }
         None => return Err(ApiError::new(ErrorCode::Forbidden)),
     };
+    note_runtime(&ctx, &headers).await;
     Ok(doc_response(&headers, &doc))
 }
 
@@ -1761,6 +1855,9 @@ async fn pull_kill(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError> {
         && let Err(e) = delivery::record_overdue(&ctx, name).await
     {
         tracing::warn!(node = %name, error = %e, "report change not recorded yet");
+    }
+    if leaving.is_none() {
+        note_runtime(&ctx, &headers).await;
     }
     let doc = state::kill_list_document(&ctx).await?;
     Ok(doc_response(&headers, &doc))

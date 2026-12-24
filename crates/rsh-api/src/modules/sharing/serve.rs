@@ -13,6 +13,7 @@
 use std::collections::BTreeSet;
 
 use rsh_core::Timestamp;
+use rsh_publish::escape::stix_string;
 use rsh_publish::format::stix::pattern_for;
 use rsh_publish::indicator::{HashAlgorithm as PublishHash, IndicatorValue};
 use serde_json::{Value, json};
@@ -166,6 +167,92 @@ fn indicator_value(e: &PublishedEntry) -> Option<IndicatorValue> {
     })
 }
 
+/// How a feed's objects are written for whoever reads them.
+#[derive(Clone, Copy, Debug)]
+pub struct Rendering<'a> {
+    /// Name of the producing identity.
+    pub producer: &'a str,
+    /// Custom STIX object type of client fingerprints ([`super::names`]).
+    pub fingerprint_type: &'a str,
+    /// Marking definition of TLP:AMBER+STRICT, which the specification's four do not have;
+    /// without one such an entry is marked TLP:RED, never less strictly than asked.
+    pub amber_strict_marking: Option<&'a str>,
+}
+
+/// A TLP marking definition of the STIX 2.1 specification (§7.2.1.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct StandardMarking {
+    uuid: &'static str,
+    level: &'static str,
+}
+
+const TLP_WHITE: StandardMarking = StandardMarking {
+    uuid: "613f2e26-407d-48c7-9eca-b8e91df99dc9",
+    level: "white",
+};
+const TLP_GREEN: StandardMarking = StandardMarking {
+    uuid: "34098fce-860f-48ae-8e50-ebd3cc5e41da",
+    level: "green",
+};
+const TLP_AMBER: StandardMarking = StandardMarking {
+    uuid: "f88d31f6-486f-44da-b317-01333bde0b82",
+    level: "amber",
+};
+const TLP_RED: StandardMarking = StandardMarking {
+    uuid: "5e57c739-391a-4eb3-b6be-7d15ca92d5ed",
+    level: "red",
+};
+const TLP_CREATED: &str = "2017-01-20T00:00:00.000Z";
+
+impl StandardMarking {
+    fn id(self) -> String {
+        format!("marking-definition--{}", self.uuid)
+    }
+
+    fn object(self) -> Value {
+        json!({
+            "type": "marking-definition",
+            "spec_version": "2.1",
+            "id": self.id(),
+            "created": TLP_CREATED,
+            "definition_type": "tlp",
+            "name": format!("TLP:{}", self.level.to_ascii_uppercase()),
+            "definition": {"tlp": self.level},
+        })
+    }
+}
+
+/// The marking of `tlp`: the identifier to refer to and, for a standard one, its definition
+/// (a configured AMBER+STRICT definition is the reader's to know).
+fn marking_of(tlp: Tlp, rendering: &Rendering<'_>) -> (String, Option<StandardMarking>) {
+    let standard = match tlp {
+        Tlp::Clear => TLP_WHITE,
+        Tlp::Green => TLP_GREEN,
+        Tlp::Amber => TLP_AMBER,
+        Tlp::Red => TLP_RED,
+        Tlp::AmberStrict => match rendering.amber_strict_marking {
+            Some(id) => return (id.to_owned(), None),
+            None => TLP_RED,
+        },
+    };
+    (standard.id(), Some(standard))
+}
+
+/// The pattern of `value`; a client fingerprint under the installation's own object type.
+fn pattern(value: &IndicatorValue, rendering: &Rendering<'_>) -> String {
+    match value {
+        IndicatorValue::ClientFingerprint { method, value } => {
+            let t = rendering.fingerprint_type;
+            format!(
+                "[{t}:method = {} AND {t}:value = {}]",
+                stix_string(method),
+                stix_string(value)
+            )
+        }
+        other => pattern_for(other),
+    }
+}
+
 fn identity_id(producer: &str) -> String {
     format!(
         "identity--{}",
@@ -179,18 +266,23 @@ fn identity_id(producer: &str) -> String {
 fn indicator(
     feed: &Feed,
     e: &PublishedEntry,
-    producer: &str,
+    rendering: &Rendering<'_>,
+    used: &mut BTreeSet<StandardMarking>,
     revoked_at: Option<Timestamp>,
 ) -> Option<Value> {
+    let producer = rendering.producer;
     let value = indicator_value(e)?;
     let id = Uuid::new_v5(
         &STIX_NAMESPACE,
         format!("{}|{}|{}", feed.id, e.key, e.published_at.unix_millis()).as_bytes(),
     );
     let mut labels: Vec<String> = e.tags.iter().cloned().collect();
-    if let Some(tlp) = e.tlp.or(feed.tlp) {
+    let marked = e.tlp.or(feed.tlp).map(|tlp| {
         labels.push(format!("tlp:{}", tlp_name(tlp)));
-    }
+        let (id, standard) = marking_of(tlp, rendering);
+        used.extend(standard);
+        id
+    });
     let modified = revoked_at.unwrap_or_else(|| e.updated_at.max(e.published_at));
     let mut o = json!({
         "type": "indicator",
@@ -201,7 +293,7 @@ fn indicator(
         "modified": modified,
         "name": crate::error::clip(&format!("{} {}", e.kind.as_str(), e.value), 512),
         "indicator_types": ["malicious-activity"],
-        "pattern": pattern_for(&value),
+        "pattern": pattern(&value, rendering),
         "pattern_type": "stix",
         "pattern_version": "2.1",
         "valid_from": e.first_seen.min(e.published_at),
@@ -209,6 +301,9 @@ fn indicator(
         "confidence": e.confidence.min(100),
     });
     if let Some(map) = o.as_object_mut() {
+        if let Some(marking) = marked {
+            map.insert("object_marking_refs".into(), json!([marking]));
+        }
         if !labels.is_empty() {
             map.insert("labels".into(), json!(labels));
         }
@@ -239,16 +334,19 @@ fn tlp_name(t: Tlp) -> &'static str {
 }
 
 /// The STIX objects of a feed, each with the time it was added or changed (what TAXII's
-/// `added_after` compares): the producer's identity, one indicator per entry served now, and a
-/// revoked one per entry withdrawn or since allow-listed.
+/// `added_after` compares): the producer's identity, one indicator per entry served now, a
+/// revoked one per entry withdrawn or since allow-listed, and the TLP marking definitions the
+/// indicators refer to.
 pub fn stix_objects(
     feed: &Feed,
-    producer: &str,
+    rendering: &Rendering<'_>,
     entries: &[PublishedEntry],
     tombstones: &[Tombstone],
     suppression: &Suppression,
     now: Timestamp,
 ) -> Vec<(Timestamp, Value)> {
+    let producer = rendering.producer;
+    let mut used = BTreeSet::new();
     let mut out = vec![(
         feed.created_at,
         json!({
@@ -280,7 +378,7 @@ pub fn stix_objects(
             }
             Some(Suppressed::Invalid | Suppressed::Protected) => continue,
         };
-        if let Some(o) = indicator(feed, e, producer, revoked) {
+        if let Some(o) = indicator(feed, e, rendering, &mut used, revoked) {
             out.push((at, o));
         }
     }
@@ -289,9 +387,10 @@ pub fn stix_objects(
         if e.expires <= now || live.contains(&(e.key.as_str(), e.published_at.unix_millis())) {
             continue;
         }
-        if let Some(o) = indicator(feed, e, producer, Some(t.withdrawn_at)) {
+        if let Some(o) = indicator(feed, e, rendering, &mut used, Some(t.withdrawn_at)) {
             out.push((t.withdrawn_at, o));
         }
     }
+    out.extend(used.into_iter().map(|m| (feed.created_at, m.object())));
     out
 }

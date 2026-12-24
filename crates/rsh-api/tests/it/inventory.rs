@@ -440,10 +440,17 @@ async fn detection_and_analysis_capabilities_answer_not_configured() {
         .as_str()
         .unwrap_or_else(|| panic!("no exploit: {}", exploits.text()))
         .to_owned();
+    // Nothing imported: the report answers, and says that no asset source does.
     let r = h
         .get(&format!("/api/v1/exploits/{vuln}/exposure"), &ann)
         .await;
-    refused(h, "getExposure", "exposure_correlation", &r);
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    h.contract().check("getExposure", &r);
+    assert_eq!(r.json["assets"], json!([]), "{}", r.text());
+    for source in r.json["sources"].as_array().unwrap() {
+        assert_eq!(source["available"], false, "{}", r.text());
+        assert!(source.get("as_of").is_none(), "{}", r.text());
+    }
 
     let bundle = estate()["bundles"][0].clone();
     let name = bundle["profile"]["name"]
@@ -625,6 +632,8 @@ const OWN: &[&str] = &[
     "api_key",
     "approval",
     "archive_job",
+    "asset_inventory",
+    "asset_inventory_chunk",
     "audit_cursor",
     "backtest_run",
     "backup_record",
@@ -650,6 +659,7 @@ const OWN: &[&str] = &[
     "feed_tombstone",
     "grant",
     "honey_credentials",
+    "honeypot_tag",
     "corpus_set",
     "gate_override",
     "internal_ranges",
@@ -666,10 +676,13 @@ const OWN: &[&str] = &[
     "miss",
     "node_credential",
     "node_release_report",
+    "node_runtime_report",
     "novelty_triage",
     "outbox",
+    "partner_names",
     "pending_publication",
     "pin",
+    "profile_record",
     "recording_object",
     "report",
     "report_job",

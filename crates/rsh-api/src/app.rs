@@ -176,6 +176,7 @@ struct Inner {
     contract: OnceLock<Value>,
     principal_limiter: RateLimiter,
     address_limiter: RateLimiter,
+    intake_limiter: RateLimiter,
     inflight: Arc<Semaphore>,
     metrics: Arc<crate::metrics::ApiMetrics>,
     refusals: Refusals,
@@ -653,6 +654,11 @@ impl ApiBuilder {
                 config.anonymous_burst,
                 config.rate_max_keys,
             ),
+            intake_limiter: RateLimiter::new(
+                config.intake_rate,
+                config.intake_burst,
+                config.rate_max_keys,
+            ),
             inflight: Arc::new(Semaphore::new(config.max_concurrent_requests.max(1))),
             metrics: Arc::new(crate::metrics::ApiMetrics::default()),
             refusals: Refusals::default(),
@@ -882,6 +888,20 @@ impl Ctx {
                 self.principal().kind,
                 PrincipalKind::User | PrincipalKind::ApiKey
             )
+    }
+
+    /// Takes `n` reports of the caller's honeytoken intake budget; `rate_limited` when it has
+    /// not that many left (what was taken stays taken).
+    pub(crate) fn take_intake(&self, n: usize) -> Result<(), ApiError> {
+        let key = self.principal().id.clone();
+        for _ in 0..n {
+            self.state
+                .0
+                .intake_limiter
+                .take(&key, self.env())
+                .map_err(rate_limited)?;
+        }
+        Ok(())
     }
 
     /// Names `decision` in the audit records of this request, when the route's own decision

@@ -19,9 +19,10 @@ use crate::etag::ViewMeta;
 use crate::ids::{IntegrationId, KnownScannerId, MaintenanceWindowId, NotificationRouteId};
 use crate::list::{FieldSet, ListQuery};
 use crate::macros::api_enum;
-use crate::modules::shared::{Resource, repo_of};
+use crate::modules::shared::{Resource, Stored, repo_of};
+use crate::store::Versioned;
 
-use super::live::{LiveAlertConfig, refusal};
+use super::live::{LiveAlertConfig, enforced_of, refusal};
 use super::rules::parse_duration;
 use rsh_alert::console::values;
 
@@ -194,6 +195,9 @@ pub struct NotificationRouteView {
     pub spec: NotificationRoute,
     /// Revision, entity tag, creation and change.
     pub meta: ViewMeta,
+    /// Whether the running engines act on this route as stored: they have confirmed it since
+    /// it was last written and, when it is enabled, they have a destination of its name.
+    pub enforced: bool,
     /// Why the running engines refuse what the console holds, naming the record at fault
     /// (not necessarily this one). Until that record is fixed or deleted, nothing written
     /// since the last configuration they took is in force. Absent when they take it, or when
@@ -318,6 +322,21 @@ const MAX_ROUTES: usize = 1000;
 
 impl Resource for NotificationRoute {
     const KIND: &'static str = "notification_route";
+    fn enforced<'a>(
+        ctx: &'a Ctx,
+        items: &'a [(String, Versioned<Stored<Self>>)],
+    ) -> BoxFuture<'a, Option<Vec<bool>>> {
+        // A disabled route silences its destination, which needs no destination to work; an
+        // enabled one notifies only through a destination the engines have.
+        Box::pin(async move {
+            Some(
+                enforced_of(ctx, items, |l, r| {
+                    !r.enabled || l.channels.contains_key(&r.name)
+                })
+                .await,
+            )
+        })
+    }
     fn refused(ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
         Box::pin(refusal(ctx))
     }
@@ -599,6 +618,12 @@ impl MaintenanceWindow {
 
 impl Resource for MaintenanceWindow {
     const KIND: &'static str = "maintenance_window";
+    fn enforced<'a>(
+        ctx: &'a Ctx,
+        items: &'a [(String, Versioned<Stored<Self>>)],
+    ) -> BoxFuture<'a, Option<Vec<bool>>> {
+        Box::pin(async move { Some(enforced_of(ctx, items, |_, _| true).await) })
+    }
     fn refused(ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
         Box::pin(refusal(ctx))
     }
@@ -810,6 +835,26 @@ impl Resource for KnownScanner {
         their alerts up to `high`, and none of their addresses is published to a blocking \
         feed. `block_source` refuses the source.";
     const KIND: &'static str = "known_scanner";
+    fn enforced<'a>(
+        ctx: &'a Ctx,
+        items: &'a [(String, Versioned<Stored<Self>>)],
+    ) -> BoxFuture<'a, Option<Vec<bool>>> {
+        Box::pin(async move {
+            let now = ctx.now();
+            Some(
+                enforced_of(ctx, items, |l, s| {
+                    // The workers keep the scanners they had when they cannot read the list.
+                    !s.unreadable()
+                        && s.expires_at.is_none_or(|t| t > now)
+                        && !l
+                            .lists_refused
+                            .as_deref()
+                            .is_some_and(|why| why.contains(Self::KIND))
+                })
+                .await,
+            )
+        })
+    }
     const LIMIT: Option<usize> = Some(values::MAX_LIST_ENTRIES);
     fn canonicalise(&mut self) {
         for n in &mut self.networks {

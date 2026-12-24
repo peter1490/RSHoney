@@ -15,7 +15,7 @@ Attribution clusters ("actors") and campaigns (docs/05 §2.4). Status: `complete
 | `GET /api/v1/actors/{id}/operations` | `listActorOperations` | `data.read` | **new**; the operation log touching the actor; default sort `-at` |
 | `POST /api/v1/actor-operations/{op}/undo` | `undoActorOperation` | `intel.write` | **new**; restores what the operation changed |
 | `GET /api/v1/campaigns` | `listCampaigns` | `data.read` | `ListSpec`; default sort `-last_seen` |
-| `GET /api/v1/campaigns/{id}` | `getCampaign` | `data.read` | participants mapped to current actors |
+| `GET /api/v1/campaigns/{id}` | `getCampaign` | `data.read` | participants mapped to current actors; an absorbed campaign carries `merged_into` (read from the tag `merged_into:<survivor campaign name>`, followed through later merges, at most 32 hops) |
 
 Every analyst operation carries its author (the principal) and a reason (1–1000
 characters), is audited (object `actor`, before = actor summary, after = planned actions and

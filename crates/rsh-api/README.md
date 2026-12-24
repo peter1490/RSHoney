@@ -50,7 +50,7 @@ built.
 | `StorePatternStore`, `FindingsDirectoryIndex`, `StoreHoneyCredentials` (`credintel.rs`) | `findings` (stage `credentials`) | Spraying and stuffing patterns, directory matches and honey-credential uses, as rsh-credintel reported them. |
 | `StorePipelineFeeds` (`feeds.rs`) | `feeds`, `published_indicators` | The publish stage's feeds and entries, listed beside the API's own (`origin: pipeline`, read-only). |
 | `EventCredentialStore` (`credentials.rs`) | `EventStore`, dataset `rshoney.credential` | Credential attempts (keyed hashes only; clear text never leaves the events). Ids derived from the event time and id. At most 30 days without a range, 10 000 candidates. |
-| `StoreArtifactCatalog` (`artifacts.rs`) | `objects` (kind artifact), `findings` (`malware_analysis`), `sessions`, the artifacts bucket | Artifacts, analysis, sightings, whether the sample is held. |
+| `StoreArtifactCatalog` (`artifacts.rs`) | `objects` (kind artifact), `findings` (`malware_analysis`), `sessions`, events (names and channels), the artifacts bucket | Artifacts, analysis, sightings, whether the sample is held. A list counts sightings as the artifact's page does (at most 20 000 session rows) and reads file events from a day before the first sighting on. |
 | `StoreTripStore` (`trips.rs`) | `honeytoken_trips` | Token trips, pushed down. `HoneytokenProjection` keeps the `honeytokens` row in step with the API's document (fingerprint only). |
 | `StoreActivity`, `StoreSignals` (`overview.rs`) | `sessions`, `honeytoken_trips`, `alerts` | The overview's figures, each one `aggregate_rows` query (count, distinct, top 1000); no row is read into the API. Decoy health and fidelity answer "unknown". |
 | `LiveTail` (`live.rs`) | `EventStore::tail` | Follows the events store (session column only, bounded batch and window) and publishes each touched session to the `LiveHub` and the live pins. The server runs `LiveTail::run`. |
@@ -98,6 +98,17 @@ A miss is read as its record with its counters (`profiles::counted::CountedMisse
 changes only `miss_tally`, so the entity tag an analyst holds stays valid while the request keeps
 arriving. Rules for what counts, limits and the closed case: rsh-workers README, "Miss records".
 
+A kept request says how it was kept (`request.form`: `exact`, or `rebuilt` for HTTP/2 which has no
+such bytes on the wire; `request.truncated`), and a miss says why it cannot be replayed
+(`not_replayable`: `rebuilt`, `cut`, `not_kept`). Replaying one whose request holds a credential
+(`request.access: "credential"`) also needs `credentials.cleartext` and is recorded as a reveal.
+A server that applies retention removes, hourly, misses not seen for longer than the events are
+kept (`events_total_days`), those being replayed excepted, after writing the audit record.
+
+A campaign the clustering engine absorbed into another carries `merged_into` (the survivor's
+identifier, followed through later merges) and reads as not ongoing. It is read from the tag
+`merged_into:<survivor campaign name>` on the absorbed row, as for actors.
+
 **API-owned entities** (written only by the API, stored as documents, see rsh-store's
 "API-owned configuration" decision): rules and drafts, routes, maintenance windows,
 suppressions, known scanners, cases and items, evidence exports, saved searches, pins, reports
@@ -128,7 +139,8 @@ rsh-api [--config FILE] [--check] [--migrate] [--dev-memory-stores] [--dev-api-k
 
 The configuration comes from a TOML file (`--config` or `RSH_API_CONFIG`; at most 1 MiB, unknown
 keys refused), then the environment, then flags. Variables: `RSH_API_LISTEN` (default
-`127.0.0.1:8081`), `RSH_API_CORS_ORIGINS`, `RSH_API_HSTS`, `RSH_API_MAX_BODY_BYTES`,
+`127.0.0.1:8081`), `RSH_API_CORS_ORIGINS`, `RSH_API_HSTS`, `RSH_API_NEUTRAL_PUBLIC`,
+`RSH_API_MAX_BODY_BYTES`,
 `RSH_API_REQUEST_TIMEOUT_SECS`, `RSH_LOG_FORMAT`, `RSH_OIDC_ISSUER`, `RSH_OIDC_AUDIENCE`,
 `RSH_OIDC_GROUPS_CLAIM`, `RSH_OIDC_ROLE_MAP`, `RSH_API_DEV_MEMORY_STORES`, and the store
 variables of `deploy/dev/README.md` (`RSH_DATABASE_URL`, `RSH_CLICKHOUSE_URL`,
@@ -219,12 +231,13 @@ builds with a strict `StandInPolicy` unless it runs on `--dev-memory-stores` or 
   (`backups`, `case_sync`, `session_control`, `lab_replay`, `fidelity_lab`, `retention`,
   `single_sign_on`, `audit_forwarding`, `webhooks`, `notifications`,
   `kill_switch_notification`, `rule_export`, `honeytoken_minting`, `world_content`,
-  `exposure_correlation`, `cti_sharing`, `credential_validity`, `report_schedules`,
+  `cti_sharing`, `credential_validity`, `report_schedules`,
   `report_delivery`, `live_alert_config`);
 - outside development it does not start without a required adapter (the stores, the sealing
   and signing keys).
 
-`getRetention` says `enforced: false` while nothing applies the settings.
+`getRetention` says `enforced: false` while nothing applies the settings, and `not_enforced`
+says why.
 
 **Capability list** (`listCapabilities`, `GET /api/v1/capabilities`, any signed-in role), so that a
 console can disable an action before the first try. One entry per capability: `id` (the
@@ -395,7 +408,10 @@ is set.
 - `enforced: true` only when no store has a rule that deletes by itself, the tier move and the
   bucket rules read back as these settings, and the last pass ran with them, deleted (not only
   counted), found no problem, left nothing over and is not older than two intervals plus an hour.
-  Otherwise the reasons are logged (not in the answer: the contract has no field for them).
+  Otherwise `not_enforced` lists the reasons, each with a machine-readable `reason`
+  (`not_applied`, `not_started`, `stores_unreadable`, `store_rules`, `no_pass`, `counted_only`,
+  `settings_not_passed`, `pass_overdue`, `work_left`, `pass_problem`) and a `detail` in words,
+  from which the credentials of URLs are removed.
 - Settings in force before the first change are those of `[stores.retention]`.
 - **Grants of the ClickHouse user** (on its database `<db>`): `SELECT, INSERT, ALTER, CREATE
   TABLE, CREATE VIEW ON <db>.*`, `SELECT ON system.mutations`, `system.merges`,
@@ -438,6 +454,30 @@ Only addresses outbound delivery may reach are used (`allow_networks`, `deny_net
 integration without an endpoint is refused.
 
 Verified against local TLS receivers (HTTPS and syslog) in tests, not against a SIEM product.
+
+**Profile registry** (`modules::profiles::registry`). The registry is derived from the latest
+uploaded release of each profile (at most 2000 files, 64 MiB), verified against the release keys
+the deployment trusts (`BundleTrust`; with none, a signature reads `unverified`), and kept in
+the state store, so it answers after a restart. Titles, affected ranges, vuln packs and the lab
+pages of a profile come from it. A server without an uploaded release knows nothing.
+
+**Stored asset inventory** (no `[inventory]`; `modules::exploits::imports`). Administrators upload
+an export under a source name (`PUT /api/v1/asset-inventory/imports/{name}`, JSON as below, or
+`…/{name}/csv`, RFC 4180 with one row per asset and software; `asset_id` is required, the other
+columns are `source`, `hostname`, `addresses`, `owner`, `business_unit`, `internet_facing`,
+`last_seen`, `decoy`, `software`, `vendor`, `version` and `vuln` for a scanner finding). At most
+32 MiB and 100 000 assets an upload, 200 000 in all, 16 imports; an import older than 14 days no
+longer counts. The product mapping is stored too (`GET`/`PUT
+/api/v1/asset-inventory/product-mapping`, `If-Match`); names it does not list never match and are
+returned by the upload. With nothing current, the exposure report names no asset and no source.
+A server with `[inventory]` answers `409` to uploads. Unlike `[inventory]`, uploads do not publish
+`estate_exposure` for the alert stage.
+
+**Why a version could not be compared** (`version_unknown_reason`): `not_reported`,
+`no_affected_range`, `unreadable`, `less_precise` (`9.4` against a bound `9.4.2`),
+`unknown_suffix` (a build or distribution suffix whose order is not known),
+`different_scheme` (a date against a release number, or an epoch on one side only). An asset
+whose version is certainly outside every range is left out.
 
 **Exposure correlation** (`[inventory]`; `connectors::inventory`, `backend::estate`). The server
 imports an export of the organisation's assets from a file (`path`) or an HTTPS endpoint (`url`,
@@ -680,6 +720,49 @@ so long, or writers whose clocks disagree by that much) is not announced. The ma
 write to the store therefore need synchronised clocks (NTP). A row dated ahead does not move
 the mark past the rows of the present, and a row that cannot be read is logged and passed over.
 
+**Given up, and kill switches.** A delivery that becomes a dead letter raises an alert (rule
+`delivery.dead_letter`: high, critical when it was a kill switch), one per destination and UTC
+day. It is listed and announced to `alert.raised` subscribers like any alert; when that
+announcement is itself given up, nothing further is raised. A kill switch carries
+`notification`: `of` (`engaged` or `released`), `state` (`queued`; `delivered`, the receiver
+accepted it; `given_up`, with the last error; `not_queued`), and when.
+
+## Fleet health, honeypot tags and production sightings
+
+- **What a node says it runs.** A node may send `rsh-desired-generation` (the desired state it
+  applies, `0` for none) and `rsh-active-sessions` with its pulls. A sensor that says its
+  generation is `lagging` while it is behind a generation published at least two minutes ago.
+  What was said more than `node_stale_after_minutes` ago is not used. `rsh-edge` and
+  `rsh-farm` do not send these headers yet; a farm node's generation also comes from its content
+  report. On the stores, sessions in progress are otherwise counted from the events: sessions
+  opened in the last hour with no `close` event, our own tooling aside.
+- **Honeypot tags** (`/api/v1/fleet/honeypot-tags`): a finding that a decoy is publicly called a
+  honeypot, with who says so and when, recorded by an analyst or imported by address (at most
+  1000 at a time). The platform looks nothing up: no decoy address leaves it this way. A
+  finding stands while the decoy keeps the address and nobody cleared it; while it stands the
+  decoy is `burned` and fleet health carries the rotation advice of docs/03 §12.
+- **Production sightings** (`POST /api/v1/honeytokens/trips`, permission `detection.write`, so a
+  SIEM's API key has the `detection` role): a token by identifier, by value, or in a log line
+  (only with a keyring minter, which recognises its own values). Values and lines are used to
+  find the token and are not stored, logged or audited. A sighting is recorded once (by the
+  SIEM's `reference`, else by token, system, source, field and time) and raises one critical
+  alert (`honeytoken.production`) per token, system and day. Its own rate limit:
+  `[api] intake_reports_per_second` (20) and `intake_burst` (500), counted in reports.
+
+## What partners and strangers see
+
+- **STIX and TAXII.** Every indicator of a TAXII collection carries a TLP marking definition of
+  STIX 2.1; AMBER+STRICT, which the specification lacks, is `[taxii] amber_strict_marking` or
+  else RED. The pipeline's published STIX feeds are collections too.
+- **Names.** Client fingerprints use a custom object type: `x-client-fingerprint` for a new
+  installation, `x-rshoney-client-fingerprint` for one that already had feeds (its partners
+  match on it), or `[taxii] fingerprint_object_type`. The choice is recorded as the server
+  starts and kept.
+- **Public routes.** `[api] neutral_public` (`RSH_API_NEUTRAL_PUBLIC=1`, off by default):
+  `/healthz` and a ready `/readyz` answer with an empty body, `openapi.json` answers `404`, and
+  every problem has `type` `about:blank` (as the partners' feed routes always do).
+  `getAuthConfig` still describes sign-in.
+
 ## Public API
 
 ```rust
@@ -744,9 +827,12 @@ feeds run once). `store::adapters` holds the adapter-only
 tests (search equals the in-memory evaluator, hostile fields, values and cursors, transactional
 audit, secrets at rest, the download rule on buckets, readiness). `store::docker` runs against
 real PostgreSQL and RustFS (local images by digest, ephemeral ports, containers removed; skipped
-without Docker, without the image, or with `RSH_API_SKIP_DOCKER`); the ClickHouse test is
-opt-in (`RSH_API_DOCKER_CLICKHOUSE=1`, about 1 GB). Docker tests hold one lock: one stack at
-a time. `rules_lint` gives the exported detection rules to Suricata and YARA, each in a
+without Docker, without the image, or with `RSH_API_SKIP_DOCKER`); the ClickHouse tests are
+opt-in (`RSH_API_DOCKER_CLICKHOUSE=1`, about 1 GB; the server takes the Docker daemon's limit
+of open files when it may not have 262144). Docker tests hold one lock: one stack at
+a time. `persistence_docker` uploads a signed release and an inventory import to one server
+and reads them from a second one with its own connections, on PostgreSQL and RustFS.
+`rules_lint` gives the exported detection rules to Suricata and YARA, each in a
 container without network, under the same skip rules (what it shows: the detection module's
 README).
 
@@ -775,6 +861,19 @@ Ran on real servers on 2026-12-16: the end-to-end proof on NATS 2.12 JetStream (
 `nats:2.12-alpine`; the dev pin 2.15.3 is not present), ClickHouse 26.8, PostgreSQL 18.7 and
 RustFS 1.0.7 (images by digest), and the opt-in ClickHouse session search (24 sessions, every
 query of the list language, two sorts: same ids as the in-memory evaluator).
+`tests/it/persistence_docker.rs` (2026-12-23, PostgreSQL 18.7 and RustFS 1.0.7): the profile
+registry and the stored asset inventory are read back by a second server; the release is
+`rsh-profile`'s fictional fixture, the inventory invented.
+Operations (2026-12-24, ClickHouse 26.8, PostgreSQL 18.7, RustFS 1.0.7; synthetic events):
+fleet health over ClickHouse, decoy and sensor sessions in progress included
+(`clickhouse_health_is_what_the_sessions_and_node_reports_say`), and `SIGTERM` to the server
+binary with a retention delete under way (`sigterm_during_a_retention_pass_on_real_stores`).
+PDF reports with characters beyond WinAnsi were read with Poppler 24 (`pdffonts`,
+`pdftotext`, `pdftoppm`): the subset is embedded with a Unicode map and the text extracts as
+written. The honeypot tags, the SIEM intake, the delivery alerts and what TAXII serves are
+tested on the doubles and local receivers only: no SIEM, scanner feed or third-party TAXII
+client.
+
 The miss queue (`tests/it/miss_queue.rs`, 2026-12-23): farm events through the workers to
 `listMisses`, `replayMiss` and `closeMiss`, on the double and on PostgreSQL 18.7. No lab worker
 ran the queued replay.
@@ -786,40 +885,43 @@ cluster descriptor (fixtures written from memory) in the proof.
 ## Known gaps
 
 - Exploits: titles and affected version ranges come from the vulnerability packs of the profile
-  registry, which is in memory and empty unless something fills it. Detection rules of a
-  vulnerability come from rule drafts only, not from a deployed rule repository.
+  registry, which holds what the latest uploaded releases declare. Detection rules of a
+  vulnerability come from rule drafts only, not from a deployed rule repository. The server has
+  no setting for the release keys it trusts, so a signature reads `unverified` unless the
+  embedding program gives a `BundleTrust`.
 - Novelty: verdicts are written for the engine to the `novelty_verdicts` actor-state namespace
   in `rsh_novelty::Verdict` form (PostgreSQL stores only); the workers' novelty stage reads it.
   Example bytes are rebuilt from the highest-scoring report's event (bounded to 64 KiB).
-- Exposure correlation: versions are compared as dotted numbers and letters, so a vendor's
-  own build notation may sort wrongly. The alert stage does not read `estate_exposure` yet.
-- Still on in-memory ports, answering `not_configured` or "unknown": asset inventory and
-  exposure correlation without `[inventory]`, the profile registry, fleet telemetry without the stores,
-  honeytoken intake from production, and every capability listed above without a setting.
+- Exposure correlation: versions are compared part by part; a vendor's own build notation
+  that the parser does not know reads `unknown_suffix` rather than being guessed, and backported
+  fixes of a distribution are not detected. The alert stage does not read `estate_exposure` yet,
+  and uploaded inventories do not publish it.
+- Still on in-memory ports, answering `not_configured` or "unknown": fleet telemetry without the
+  stores, and every capability listed above without a setting.
 - Fleet health on the stores (`backend::fleet_telemetry`): the counts of a decoy are those of
   the hourly roll-up over the last 24 hours, to the hour, our own tooling left out;
   `degraded_answers_24h` counts events answered by a class rule; the last session is looked for
   over 90 days. A sensor shows its last kill-list report as an error unless it is `applied`;
   what a farm node said of its kill list is shown while it is less than 20 minutes old.
-  Nothing says whether a decoy is publicly tagged as a honeypot, which desired-state generation
-  a sensor applied (no sensor is judged `lagging` for it; a farm node says so in its content
-  report) or its sessions in progress. Tested on the in-memory doubles of the stores, not on
-  ClickHouse.
+  A sensor's applied generation and sessions in progress are known only when it sends the
+  headers above, which no service of this repository does yet. More than 100 000 open and close
+  events in an hour are not counted, and the view then says nothing of sessions.
+- Honeypot tags come from people and imports only: no search engine or scanner is asked.
+- Production sightings need `detection.write`: there is no narrower credential for a SIEM.
 - Retention: the bucket rules, the delete statements, the references table and the removal of
   old TTL rules are tested in `rsh-store` against RustFS 1.0.7 and ClickHouse 26.8.
   Recordings are tested on the doubles; their tables and the re-upload marker on PostgreSQL
   and RustFS in `rsh-store`. Farm, workers and API have not been run together. The API's
-  adapter is tested on the in-memory doubles (shutdown in the middle of a pass included; the
-  server binary with a `SIGTERM` during a pass on real stores is not), and three tests on
+  adapter is tested on the in-memory doubles (shutdown in the middle of a pass included), the
+  server binary with a `SIGTERM` during a pass on PostgreSQL, ClickHouse and RustFS (it stops
+  the delete, records and audits what went, and exits within 10 s), and three tests on
   ClickHouse 26.8
   (`RSH_API_DOCKER_CLICKHOUSE=1`): an upgrade with rules and a delete under way lose nothing
   held, a paused server makes a hold answer 503, and a shorter period is counted first. Not
   tried: AWS S3, a replicated ClickHouse (`system.mutations` and `system.merges` are read on one
   server). A pass gives up on a delete it cannot stop only when ClickHouse has not answered for a
-  whole lease; the next protection stops it before it answers. The answer of `getRetention` does
-  not say why it is not enforced (add `not_enforced` to the contract when the console and CLI
-  copies are regenerated). The events a shorter period deletes go with the second pass after the
-  change.
+  whole lease; the next protection stops it before it answers. The events a shorter period
+  deletes go with the second pass after the change.
 - Farm nodes get personas and uploaded profile releases (`canary` and `fleet` versions)
   through the signed node catalogue (`fleet` module), with the generated worlds those personas
   take content from, which no farm service reads yet. TLS personas, certificates and service descriptors stay the nodes' own
@@ -829,33 +931,35 @@ cluster descriptor (fixtures written from memory) in the proof.
   signed documents of a farm node name it: **upgrade farm nodes before the control plane**,
   set each node's `node.name` to its name here, then look at fleet health for nodes that
   refuse their documents (`fleet` module README).
-- An alert rule list filter on `exclusive` does not match the object form of the field.
-- `enforced` exists for alert rules only: routes, windows, suppressions and known scanners do
-  not say whether the engines run them, only why the set is refused (`refused`).
-- A kill switch says whether its notification was queued, not whether it arrived: a receiver
-  that never accepts it shows as a dead letter in `/api/v1/deliveries`.
-- A delivery given up is seen in `/api/v1/deliveries` and in the log only: nothing announces it.
+- `enforced` of routes, windows, suppressions and known scanners rests on the time the engines
+  last confirmed that what they run is what the store holds (their report carries no per-record
+  revision), not on each record being named. A suppression whose filter covers no rule of the
+  engines' packs still reads enforced.
+- A kill switch notification is `delivered` when the receiver accepted it: nothing says that
+  anyone read it.
 - `include_internals` of a disclosure is authorised when it is asked for, and not again. A
   report schedule is checked at every run, against what its author's token last showed on a
   reports route (no directory of people exists; reports module README).
 - The opsec filter reads defanged, escaped (three levels), UTF-16LE, reverse-DNS and numeric
-  spellings, base64 and hexadecimal text (once); it does not read line-broken or URL-alphabet
-  base64, double encodings or compressed bodies, and it does not join a value split over two
-  fields. With a protected network wider than `/24`, an address of it written as one number or
-  with fewer than four stays (rsh-publish README, "Wide networks").
-- STIX patterns for client fingerprints use the object type `x-rshoney-client-fingerprint`, and
-  MISP events are titled `RSHoney feed` unless configured: partners see both. The problem types
-  `urn:rshoney:…` are absent from the feed routes only; other routes, `/healthz` and the public
-  `openapi.json` still say what answers.
+  spellings; base64 (both alphabets, broken over lines) and hexadecimal, three deep; gzip
+  bodies, bounded (8 MiB decoded in all, 1 MiB per body, and what exceeds them is withheld);
+  and a declared string or decoy address split over two strings of one object or array. It does
+  not read deflate or chunked gzip bodies, a value split over three fields or over two objects,
+  or a password-protected archive. With a protected network wider than `/24`, an address of it
+  written as one number or with fewer than four stays (rsh-publish README, "Wide networks").
+- MISP events are titled `RSHoney feed` unless configured (the workers' `rsh-publish`
+  configuration, not this crate's). `getAuthConfig` shows the prefixes of the platform's
+  credentials whatever `neutral_public` says.
 - Back-tests: see the detection module (the alert stage's derived view is not rebuilt).
 - Lab: the store adapters hold the job queue and results (`backend/lab.rs`, module
   `profiles::lab`); they need `rsh-lab serve` with a lab worker key. The server sweeps the
   queue every 30 s.
-- Misses: only HTTP requests become miss records. A record whose request was stored rebuilt
-  (HTTP/2) or cut has no `request_sha256` and cannot be replayed. `replayMiss` asks for
-  `deception.manage` only, also when the stored request carries the `credential` mark
-  (`request.access`); the bytes go to the lab worker, not to the caller. Old miss records are
-  never purged.
+- Misses: only HTTP requests become miss records, and the workers do not yet fill
+  `request.form` and `request.truncated` (the API then reads an `HTTP/2` or `HTTP/3` request with
+  no digest as rebuilt). A purge needs a server that applies retention.
+- Campaigns: `merged_into` is read from the tag the workers write on the absorbed row; a
+  campaign absorbed before they wrote it, or never written as a row, has none. The shapes were
+  compared by reading the two crates, not by running workers and API together.
 - Sessions: custody records verify seals only against the keys of `[evidence]
   recorder_keys_file`.
 - Actor merge, split and pins are queued for the clustering engine (`cluster_ops`, `202` and
@@ -864,21 +968,27 @@ cluster descriptor (fixtures written from memory) in the proof.
   carries a `cluster_revision:<n>` tag (written by the workers' store sink; `null` until then).
   The engine's operation id (`engine_operation`) and the undo of a queued request depend on the
   workers reporting the applied operation in the request's `detail`.
-- Artifacts: names and channels are read from `rshoney.file` events in a ± 1 day window around
-  the sightings (at most 500 events for a page, 20 000 for a list); the honeytoken row has no
-  decoy.
-- Lists pushed down to the store report `total` only when cheap (otherwise `null`). Session
+- Artifacts: names and channels are read from `rshoney.file` events from a day before the first
+  sighting on (at most 500 events for a page, 20 000 for a list; with no sighting after the first,
+  looked for over two years). A list matches events on `file.hash.sha256` only. A list counts
+  sightings from at most 20 000 session rows.
+- A list gives no `total` (`null`) when its scan stopped at its bound.
+- Actor, campaign and alert lists pushed down to the store count their matches for `total`.
+  Session and trip lists answered by the store's own page give `total: null`. Session
   lists read the ClickHouse roll-up first when the query is a newest-first page over the window
   with at most an address and a time range; anything else, an empty roll-up or a roll-up error
   falls back to the rows and then the events.
 - Reports: the content is gathered when the report is requested (the overview's computation,
   the clustering engine, the exploit statistics and exposure correlation, the trip store, the
-  feeds) and laid out as HTML, Markdown, JSON or PDF (`pdf-writer`, standard Helvetica,
-  WinAnsi: other characters print as `?`; at most 500 pages). The
+  feeds) and laid out as HTML, Markdown, JSON or PDF (`pdf-writer`, at most 500 pages:
+  standard Helvetica for WinAnsi, and for other characters an embedded subset of DejaVu Sans,
+  `src/modules/reports/fonts/`, with its licence; what that font lacks, CJK and emoji among
+  them, and invisible characters print as their code point, `<U+4E2D>`; right-to-left and
+  shaped scripts are set left to right, unshaped). The
   stored output is classified `recording` by the object catalogue (it lives in the captures
   bucket), not `package`; the in-memory renderer keeps its output out of the object store.
-- TAXII: the pipeline's feeds (`origin: pipeline`) are not compiled into TAXII collections;
-  only the API's STIX feeds are. No TLP marking definitions are served.
+- TAXII was tested with this repository's validator and server code, not with a third-party
+  client.
 - Delivery was tested against local receivers only: no chat, mail or ticketing product.
 - `/metrics` needs `admin.manage` (the binary has a single listener); it serves the API's
   counters, and the bus section appears only when a `rsh_bus::BusMetrics` is injected.
@@ -888,8 +998,9 @@ cluster descriptor (fixtures written from memory) in the proof.
   CTI connector is the disabled one.
 - Artifact sharing through `shareArtifact` stays one-person (an established partner is its own
   approval); a two-person share goes through `createApproval` (`artifact.sharing`). A request
-  rejected through the generic approval routes leaves the module record pending until it
-  expires (validity checks, feeds, disclosures).
+  rejected through the generic approval routes closes a validity check or a gate override the
+  first time it is read (`system:approvals` in the audit trail); feeds and disclosures stay
+  pending until they expire.
 - Disclosure packages: `rsh-publish`'s own `manifest.json` inside the archive marks no file
   `redacted` (the API's manifest does, as the API scrubbed the texts before packaging).
 - The world engine regenerates the world to check it (deterministic, bounded by the

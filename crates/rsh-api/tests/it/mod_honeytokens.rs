@@ -18,6 +18,8 @@ use rsh_api::modules::honeytokens::{
 use rsh_base::Env;
 use rsh_core::event::HoneytokenKind;
 use rsh_core::{HoneytokenId, Timestamp};
+use rsh_store::state::Entity as _;
+use rsh_store::state::ListQuery as StateQuery;
 use serde_json::{Value, json};
 
 struct Fx {
@@ -618,4 +620,218 @@ fn arbitrary_inputs_never_fail_inside_or_leak_values() {
     if let Err(e) = result {
         panic!("{e}");
     }
+}
+
+/// A draft decoy to plant on: a persona, a profile version and the decoy record.
+async fn draft_decoy(h: &Harness, token: &str) -> String {
+    let r = h
+        .post(
+            "/api/v1/personas",
+            token,
+            json!({"persona": "files-01",
+                   "host": {"hostname": "files-01", "fqdn": "files-01.corp.example", "dns_domain": "corp.example"},
+                   "os": {"family": "linux", "name": "ExampleOS", "version": "1.0"},
+                   "timezone": "UTC", "install_date": "2025-01-01T00:00:00Z",
+                   "last_boot": "2025-12-01T00:00:00Z", "accounts": []}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let persona = r.json["id"].as_str().unwrap().to_owned();
+    let r = h
+        .post(
+            "/api/v1/profile-versions",
+            token,
+            json!({"profile": "example-files@1.0.0", "bundle_sha256": "cd".repeat(32), "channel": "development"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let id = rsh_core::DecoyId::generate(h.env.as_ref()).to_string();
+    let r = h
+        .post(
+            "/api/v1/decoys",
+            token,
+            json!({"id": id, "persona": persona,
+                   "profiles": [{"profile": "example-files@1.0.0", "surfaces": [{"port": 445, "protocol": "smb"}]}],
+                   "addresses": ["198.51.100.20"], "sensor_group": "eu", "exposure": "internal",
+                   "lifecycle": "draft"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    id
+}
+
+/// A SIEM reports what it saw in production logs: by token identifier, by value, or something
+/// that is no token. Each sighting is recorded once and raises one critical alert per token,
+/// system and day; neither the value nor a line is kept. On the stores the token's row names
+/// the decoy it is planted on.
+#[tokio::test]
+async fn production_sightings_are_recorded_once_and_alerted() {
+    let h = Harness::build(relaxed(), |b| b).await;
+    let c = h.contract();
+    let dee = h.token("dee", &["deception"]);
+    let sam = h.token("sam", &["detection"]);
+    let vic = h.token("vic", &["viewer"]);
+    let decoy = draft_decoy(&h, &dee).await;
+    let r = create(
+        &h,
+        &dee,
+        json!({"name": "Backup key", "kind": "api_key",
+               "placements": [{"location": "/etc/backup.env", "decoy_id": decoy}]}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let value = r.json["value"].as_str().unwrap().to_owned();
+    let id = r.json["id"].as_str().unwrap().to_owned();
+    h.env.advance(Duration::from_secs(600));
+    let path = "/api/v1/honeytokens/trips";
+    let report = json!({"reports": [
+        {"token_id": id, "system": "vpn-gw-1", "at": "2026-01-01T00:01:00Z",
+         "source_ip": "203.0.113.9", "field": "authorization"},
+        {"value": value, "system": "mail-1", "reference": "siem-77"},
+        {"value": "not one of ours", "system": "mail-1"},
+    ]});
+    for t in [&dee, &vic] {
+        let r = h.post(path, t, report.clone()).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+        c.check("reportTokenTrips", &r);
+    }
+    let r = h.post(path, &sam, report.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    c.check("reportTokenTrips", &r);
+    assert_eq!(r.json["recorded"], 2, "{}", r.text());
+    assert_eq!(r.json["unrecognised"], 1);
+    assert!(!r.text().contains(&value));
+    let results = r.json["results"].as_array().unwrap().clone();
+    assert_eq!(results[2]["outcome"], "unrecognised");
+
+    // Sent again, later: the same sightings, the same alerts.
+    h.env.advance(Duration::from_secs(90_000));
+    let sam = h.token("sam", &["detection"]);
+    let vic = h.token("vic", &["viewer"]);
+    let r = h.post(path, &sam, report).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json["duplicates"], 2, "{}", r.text());
+    assert_eq!(r.json["recorded"], 0);
+    for (i, again) in r.json["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(2)
+        .enumerate()
+    {
+        assert_eq!(again["trip_id"], results[i]["trip_id"]);
+        assert_eq!(again["alert_id"], results[i]["alert_id"]);
+    }
+
+    let r = h.get("/api/v1/honeytokens/trips", &vic).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    c.check("listTokenTrips", &r);
+    let trips = r.json["items"].as_array().unwrap();
+    assert_eq!(trips.len(), 2, "{}", r.text());
+    assert!(trips.iter().all(|t| t["observed_on"] == "production"));
+    assert!(!r.text().contains(&value));
+    let r = h.get("/api/v1/alerts", &vic).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let alerts: Vec<&Value> = r.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["rule"] == "honeytoken.production")
+        .collect();
+    assert_eq!(alerts.len(), 2, "{}", r.text());
+    assert!(alerts.iter().all(|a| a["severity"] == "critical"));
+    let r = h.get(&format!("/api/v1/honeytokens/{id}"), &vic).await;
+    assert_eq!(r.json["trip_count"], 2, "{}", r.text());
+    for rec in h.audit.records() {
+        let text = serde_json::to_string(&rec).unwrap();
+        assert!(
+            !text.contains(&value) && !text.contains("not one of ours"),
+            "{text}"
+        );
+    }
+
+    // What no token may be found in, or is not a report, is refused.
+    for bad in [
+        json!({"reports": []}),
+        json!({"reports": [{"system": "x"}]}),
+        json!({"reports": [{"token_id": id, "value": "v", "system": "x"}]}),
+        json!({"reports": [{"token_id": id, "system": "a\nb"}]}),
+        json!({"reports": [{"token_id": id, "system": "x", "at": "2099-01-01T00:00:00Z"}]}),
+        json!({"reports": [{"line": "GET /?k=abc", "system": "x"}]}),
+    ] {
+        let r = h.post(path, &sam, bad.clone()).await;
+        assert_eq!(r.code(), "validation_failed", "{bad}: {}", r.text());
+        c.check("reportTokenTrips", &r);
+    }
+
+    // On the stores, the token's row names its decoy.
+    if let Some(backend) = h.backend() {
+        let page = backend
+            .shared()
+            .state()
+            .list_rows(
+                rsh_store::state::model::Honeytoken::TABLE,
+                &StateQuery::new(10),
+            )
+            .await
+            .unwrap();
+        let rows: Vec<rsh_store::state::model::Honeytoken> = page
+            .rows
+            .into_iter()
+            .map(|r| {
+                rsh_store::state::model::Honeytoken::from_row(
+                    rsh_core::ids::Id::from_uuid(r.id).unwrap(),
+                    r.values,
+                )
+                .unwrap()
+            })
+            .collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            rows[0].decoy_id.map(|d| d.to_string()),
+            Some(decoy),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows[0].state,
+            rsh_store::state::model::TokenState::Tripped,
+            "{rows:?}"
+        );
+    }
+}
+
+/// The intake has a rate of its own, per caller, counted in reports.
+#[tokio::test]
+async fn the_intake_is_rate_limited() {
+    let config = rsh_api::ApiConfig {
+        intake_rate: 1.0,
+        intake_burst: 100,
+        ..relaxed()
+    };
+    let h = Harness::build(config, |b| b).await;
+    let sam = h.token("sam", &["detection"]);
+    let path = "/api/v1/honeytokens/trips";
+    let many: Vec<Value> = (0..100)
+        .map(|i| json!({"value": format!("v{i}"), "system": "x"}))
+        .collect();
+    let r = h.post(path, &sam, json!({"reports": many})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = h
+        .post(
+            path,
+            &sam,
+            json!({"reports": [{"value": "v", "system": "x"}]}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text());
+    h.contract().check("reportTokenTrips", &r);
+    h.env.advance(Duration::from_secs(5));
+    let r = h
+        .post(
+            path,
+            &sam,
+            json!({"reports": [{"value": "v", "system": "x"}]}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }

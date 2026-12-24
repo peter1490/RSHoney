@@ -623,6 +623,29 @@ api_enum! {
     }
 }
 
+api_enum! {
+    /// How the bytes of a miss's example request were kept.
+    pub enum RequestForm {
+        /// As the client sent them.
+        Exact => "exact",
+        /// Rebuilt from the parsed request (HTTP/2 has no such bytes on the wire).
+        Rebuilt => "rebuilt",
+    }
+}
+
+api_enum! {
+    /// Why a miss has no request a replay can send again.
+    pub enum NotReplayable {
+        /// The kept request was rebuilt (HTTP/2): it is not the client's.
+        Rebuilt => "rebuilt",
+        /// The kept request was cut.
+        Cut => "cut",
+        /// No complete request was kept (the recording's limit, no room, a failed store, or a
+        /// record written before this was noted).
+        NotKept => "not_kept",
+    }
+}
+
 /// The request that missed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -644,6 +667,33 @@ pub struct MissRequest {
     /// The access mark of those bytes (`credential`: they may hold one), when they have one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<String>,
+    /// How the example's bytes were kept, when the record says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<RequestForm>,
+    /// Whether the example was cut, when the record says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+}
+
+impl MissRequest {
+    /// Why the example cannot be replayed; `None` when it can.
+    pub fn not_replayable(&self) -> Option<NotReplayable> {
+        // Records written before `form` was kept name the protocol version in the excerpt.
+        let version = self.excerpt.rsplit(' ').next().unwrap_or_default();
+        let rebuilt = self.form == Some(RequestForm::Rebuilt)
+            || (self.form.is_none()
+                && self.request_sha256.is_none()
+                && (version.starts_with("HTTP/2") || version.starts_with("HTTP/3")));
+        if rebuilt {
+            Some(NotReplayable::Rebuilt)
+        } else if self.truncated == Some(true) {
+            Some(NotReplayable::Cut)
+        } else if self.request_sha256.is_none() {
+            Some(NotReplayable::NotKept)
+        } else {
+            None
+        }
+    }
 }
 
 /// A route the compiler proposes after a replay.
@@ -777,6 +827,9 @@ pub struct MissView {
     pub revision: u64,
     /// Entity tag (send it in `If-Match` to close the miss).
     pub etag: String,
+    /// Why it cannot be replayed (absent: it can).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_replayable: Option<NotReplayable>,
 }
 
 /// Filterable fields of misses.
@@ -898,6 +951,10 @@ api_enum! {
         Executed => "executed",
         /// Execution failed (the version changed).
         Failed => "failed",
+        /// Rejected by a second person (through `/api/v1/approvals`).
+        Rejected => "rejected",
+        /// Withdrawn by the requester (through `/api/v1/approvals`).
+        Cancelled => "cancelled",
     }
 }
 

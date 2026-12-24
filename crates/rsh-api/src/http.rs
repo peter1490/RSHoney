@@ -75,7 +75,7 @@ pub async fn edge(State(state): State<AppState>, req: Request, next: Next) -> Re
         .map(|(k, v)| k.as_str().len().saturating_add(v.len()).saturating_add(4))
         .fold(0usize, usize::saturating_add);
     let rid = id.clone();
-    let neutral = partner_path(req.uri().path());
+    let neutral = cfg.neutral_public || partner_path(req.uri().path());
     let served = NEUTRAL_PROBLEM.scope(neutral, async move {
         if uri_len > cfg.max_uri_bytes {
             return ApiError::new(ErrorCode::UriTooLong).into_response();

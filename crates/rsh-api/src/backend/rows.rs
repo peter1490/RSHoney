@@ -18,6 +18,7 @@
 use std::net::IpAddr;
 
 use ipnet::IpNet;
+use rsh_store::state::query::{AggregateValue, RowAggregate};
 use rsh_store::state::{
     Cond, RowCursor, RowFilter, RowQuery, RowSort, SortOrder, SqlType, SqlValue, StateStore,
     StoredRow, TableSpec, TextOp,
@@ -411,6 +412,30 @@ pub(crate) fn plan(
         include_deleted: false,
         limit,
     }))
+}
+
+/// How many live rows match `query`: `None` when it does not map onto the table or the store
+/// does not count. For tables small enough that counting is cheap.
+pub(crate) async fn total(
+    state: &dyn StateStore,
+    map: &RowMap,
+    query: &ListQuery,
+    extra: RowFilter,
+) -> Result<Option<u64>, StoreError> {
+    let Some(q) = plan(map, query, extra, state.limits().max_list_rows)? else {
+        return Ok(None);
+    };
+    match state
+        .aggregate_rows(map.table, &q.filter, false, &RowAggregate::Count)
+        .await
+    {
+        Ok(AggregateValue::Count(n)) => Ok(Some(n)),
+        Ok(_) => Ok(None),
+        Err(e) => {
+            tracing::warn!(error = %e, table = map.table.name, "rows not counted");
+            Ok(None)
+        }
+    }
 }
 
 /// One page of rows for `query`, or `None` when it does not map onto the table.

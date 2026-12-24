@@ -27,7 +27,7 @@ use crate::modules::cases::{cover, kept_evidence, session_coverage, shield};
 use crate::modules::shared::{Resource, Stored, repo_source};
 use crate::store::{Repository, Versioned};
 
-use super::live::{LiveAlertConfig, refusal};
+use super::live::{LiveAlertConfig, enforced_of, refusal};
 
 api_enum! {
     /// Triage state of an alert.
@@ -442,6 +442,16 @@ fn yes() -> bool {
 
 impl Resource for Suppression {
     const KIND: &'static str = "suppression";
+    fn enforced<'a>(
+        ctx: &'a Ctx,
+        items: &'a [(String, Versioned<Stored<Self>>)],
+    ) -> BoxFuture<'a, Option<Vec<bool>>> {
+        Box::pin(async move {
+            let now = ctx.now();
+            // The engines leave out what is disabled or expired.
+            Some(enforced_of(ctx, items, |_, s| s.enabled && s.expires_at > now).await)
+        })
+    }
     fn refused(ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
         Box::pin(refusal(ctx))
     }
