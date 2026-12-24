@@ -80,6 +80,36 @@ async fn the_lease_of_an_assigned_twin_that_ends_is_revoked_at_once() {
 }
 
 #[tokio::test]
+async fn a_twin_that_ends_while_it_is_made_fails_without_waiting_for_the_ready_deadline() {
+    let mut config = pool_config(vec![kind_config("web", 1, 1)], 1);
+    // Far longer than the test waits: only the end of the twin can finish the creation.
+    config.timeouts.ready_ms = 3_600_000;
+    let h = harness(config);
+    h.driver.set_all_unhealthy(true);
+    let pool = h.pool.clone();
+    let making = tokio::spawn(async move { pool.maintain().await });
+    until("the twin exists", || !h.driver.live_twins().is_empty()).await;
+    let twin = h.driver.live_twins().pop().expect("twin");
+    h.driver.end_twin(&twin, "the twin ended");
+    let report = tokio::time::timeout(std::time::Duration::from_secs(5), making)
+        .await
+        .expect("the creation ends with the twin")
+        .expect("maintain");
+    assert_eq!(report.created, 0);
+    let detail = h.obs.events().into_iter().find_map(|r| match r.event {
+        TwinEvent::TwinCreateFailed { detail, .. } => Some(detail),
+        _ => None,
+    });
+    let detail = detail.expect("a failed creation");
+    assert!(
+        detail.starts_with("the twin ended before it was ready"),
+        "{detail}"
+    );
+    assert!(h.driver.live_twins().is_empty(), "the remains are removed");
+    assert_eq!(destroyed(&h), vec![DestroyReason::PrepareFailed]);
+}
+
+#[tokio::test]
 async fn a_frozen_twin_stays_paused_when_it_ends() {
     let h = harness(pool_config(vec![kind_config("web", 1, 2)], 2));
     h.pool.maintain().await;

@@ -33,11 +33,11 @@
       image: rsh-twin-wordpress:7.2
       read_only_root: true
       tmpfs:
-        - { path: /var/www/html, size_mib: 384 }
+        - { path: /var/www/html, size_mib: 384, exec: true }
         - { path: /var/lib/mysql, size_mib: 256 }
         - { path: /var/log, size_mib: 64 }
         - { path: /tmp, size_mib: 64, exec: true }
-        - { path: /var/tmp, size_mib: 16 }
+        - { path: /var/tmp, size_mib: 16, exec: true }
         - { path: /run, size_mib: 16 }
         - { path: /var/lib/php/sessions, size_mib: 16 }
         - { path: /etc/apache2/sites-enabled, size_mib: 1 }
@@ -56,6 +56,7 @@
             "time_format": "g:i a",
             "week_starts": 1,
             "installed": "2019-03-12 08:10:00",
+            "update_delay_days": 3,
             "plugins": ["contact-form-7", "wordpress-seo", "classic-editor"],
             "admin": {"login": "nwt_admin", "name": "Northwind Web Team", "password": "Northwind-WP-2026!",
                       "email": "webmaster@northwind-trading.example"},

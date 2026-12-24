@@ -23,6 +23,7 @@ or salt.
 | `kind.yaml` | the twin kind: limits, tmpfs mounts, capabilities, persona, vuln switch |
 | `image/start-web`, `run-web` | PID 1: cleans the environment, seeds the site, runs MariaDB and Apache, ends when either ends |
 | `image/prepare.php`, `seed.php` | check the persona; write `wp-config.php`, the database user and Apache sites; seed through WordPress's functions |
+| `image/unpack.php` | build time: unpacks a release and gives its files the time of the archive's newest entry, the release's |
 | `image/healthz.php`, `site-health` | the health endpoint and the image's `HEALTHCHECK` |
 
 ## Use
@@ -49,20 +50,39 @@ twins:
 
 Everything an intruder sees of the site. Unknown keys are ignored; a missing or malformed value
 ends the twin at start with a message that names the field and never its value. At most 32 KiB
-(the driver's bound on a variable).
+(the driver's bound on a variable). Text reaches the site as written, quotes and backslashes
+included.
+
+Under the driver that message is lost (a twin has no log): the creation fails with `the twin
+ended before it was ready`. To see the field, check the persona by hand:
+
+```sh
+docker run --name persona-check --network none -e SITE="$(cat site.json)" -e SITE_VULNS="" \
+  rsh-twin-wordpress:7.2      # a refused persona ends with `site: ...`; else it serves: docker stop it
+```
 
 | Key | Meaning |
 |---|---|
 | `url` (required) | `http(s)://host[:port]`, the site's address; `front_tls` (default: the scheme is https) says TLS ends in front, so port 80 answers as https |
 | `title` (required), `tagline`, `timezone`, `date_format`, `time_format`, `week_starts` | general settings |
-| `table_prefix` (`wp_`), `installed` (date) | database prefix; when the site was installed |
-| `admin` | `login`, `password`, `email`, `name` |
+| `table_prefix` (`wp_`) | database prefix |
+| `installed` (date), `update_delay_days` (3) | when the site was installed, and how long after a release it installs it (see below) |
+| `admin` | `login`, `password` (no leading or trailing white space: WordPress trims what is typed), `email`, `name` |
 | `users` | `login`, `password`, `email`, `role`, `name`, `registered` |
 | `categories`, `posts`, `pages`, `comments` | content; a post names its `author`, `category` and `slug`; `@CF7@` in content is the Contact Form 7 form |
 | `uploads` | `path` under `wp-content/uploads` (no scripts) with `text` or `base64`, `date`, `title` |
 | `plugins` | any of `classic-editor`, `contact-form-7`, `wordpress-seo` |
 | `account_page` | slug and title of the login page of the Essential Addons pack |
 | `tls` | `certificate`, `key` (PEM); else a self-signed certificate is made at start |
+
+Dates are `YYYY-MM-DD HH:MM:SS` of the site's time zone and must exist.
+
+**File times.** A web server shows when a file was put there (`Last-Modified`, `ETag`, the
+listing of uploads). The files of each plugin and of the theme are dated `update_delay_days`
+after their release appeared (the newest entry of the pinned archive), and not before
+`installed`, each at its own hour within half a day: the same in every twin of a site. Uploads,
+the sizes made from them and their directories carry the upload's date. WordPress core keeps the
+times of its release tarball.
 
 **Passwords are bait.** They are meant to be guessed and used, so they open nothing else and must
 not be a password of anyone or anything real. They are in the kind spec and visible in the
@@ -94,11 +114,11 @@ the official repository does not offer.
 
 ## Inside the twin
 
-- Read-only root; `/var/www/html`, `/var/lib/mysql`, `/var/log`, `/run`, `/tmp` (programs run
-  from it, as on a server), `/var/tmp`, the PHP sessions, Apache's `sites-enabled` and
-  `/etc/ssl/private` are tmpfs. The document root is copied from the image at start, so an
-  intruder's changes to core, themes and plugins, and their uploads and users, are real and end
-  with the twin.
+- Read-only root; `/var/www/html`, `/var/lib/mysql`, `/var/log`, `/run`, `/tmp`, `/var/tmp`,
+  the PHP sessions, Apache's `sites-enabled` and `/etc/ssl/private` are tmpfs. Programs run from
+  the document root, `/tmp` and `/var/tmp`, as on a server. The document root is copied from the
+  image at start, so an intruder's changes to core, themes and plugins, and their uploads and
+  users, are real and end with the twin.
 - MariaDB listens on loopback only, with a database password made at start. WordPress's cron and
   automatic updates are off (their traffic would look like an intruder's in the fake internet);
   update checks are marked done for half a day.
@@ -116,12 +136,17 @@ Run on Docker 29.10.1, Linux x86_64 (cgroup v1), against the image built by `bui
 `kind.yaml` as shipped:
 
 - `crates/rsh-twin/tests/docker_wordpress.rs`: the site of the persona is served; the honey
-  passwords log in and others do not; an upload is served; a session's new user, upload,
+  passwords log in and others do not; an upload is served; quotes and backslashes in the title,
+  tagline, date and time formats, a name and a password come out as written; release files are
+  dated `update_delay_days` after their release, the same in the next twin, and uploads at their
+  date; a media item's GUID is its address; a refused persona fails the creation when the twin
+  ends; a session's new user, upload,
   changed plugin, new plugin, deactivated plugin and file in `/tmp` are gone in the next twin;
   traffic to any address or name ends in a stand-in fake internet; processors, memory, processes,
   read-only root and a full tmpfs behave as the kind says; a broken application does not end the
   twin, a dead egress agent or web server does at once; each pack's check is positive with the
-  pack on and negative with it off; the image holds no `wp-config.php`, private key or persona word.
+  pack on and negative with it off (all four on, or none; not each alone); the image holds no
+  `wp-config.php`, private key, persona word or database.
 - Same file, against what the lab reference's README records for the same versions (not against
   the reference running): the `Server` header, generator, REST user list, `?author=2` redirect,
   XML-RPC with 80 methods, `admin-ajax.php` 400 `0`, `setup-config.php` 409, a direct
@@ -139,6 +164,11 @@ image on arm64; bandwidth shaping (needs a kernel with `act_police`); any flaw b
 - Every visitor reaches the twin from the forwarder's address: WordPress records it, not the
   attacker's, in comments, sessions and Apache logs.
 - Salts are new in every twin, so a session cookie does not survive the replacement of a twin.
+- `/dev/shm` is mounted `noexec` (Docker's default), where an ordinary server runs programs
+  from it too.
+- File times: WordPress core keeps its tarball's (as a site unpacked from it, not one updated in
+  place); directories that plugins make under `uploads`, and `.htaccess`, carry the twin's start;
+  a release younger than `update_delay_days` is dated at the start of the twin.
 - Memory: the whole document root (about 260 MiB with every pack) and database are in tmpfs, so a
   twin holds about 600 MiB idle. A smaller footprint needs a copy-on-write root for the twin.
 - A persona beyond 32 KiB (large uploads) needs another way in than the environment.

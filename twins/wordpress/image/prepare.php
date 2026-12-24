@@ -41,6 +41,17 @@ function matching(array $a, string $key, string $where, string $pattern, ?string
     return $v;
 }
 
+/** A time of the calendar, as `2019-03-12 08:10:00`. */
+function moment(array $a, string $key, string $where, ?string $default = null): string
+{
+    $v = field($a, $key, $where, 19, $default);
+    $t = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $v, new DateTimeZone('UTC'));
+    if ($t === false || $t->format('Y-m-d H:i:s') !== $v) {
+        fail("$where.$key: not a date and time as YYYY-MM-DD HH:MM:SS");
+    }
+    return $v;
+}
+
 function items(array $a, string $key, int $max): array
 {
     $v = $a[$key] ?? [];
@@ -56,7 +67,6 @@ function items(array $a, string $key, int $max): array
 }
 
 const SLUG = '/^[a-z0-9][a-z0-9-]{0,99}$/';
-const DATE = '/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/';
 const LOGIN = '/^[A-Za-z0-9_.@-]{1,60}$/';
 
 function person(array $u, string $where, string $since): array
@@ -66,13 +76,18 @@ function person(array $u, string $where, string $since): array
         fail("$where.email: not an address");
     }
     $login = matching($u, 'login', $where, LOGIN);
+    $password = field($u, 'password', $where, 200);
+    // WordPress trims what is typed at its login form: such a password would open nothing.
+    if ($password !== trim($password)) {
+        fail("$where.password: begins or ends with white space");
+    }
     return [
         'login' => $login,
-        'password' => field($u, 'password', $where, 200),
+        'password' => $password,
         'email' => $email,
         'name' => field($u, 'name', $where, 100, $login),
         'role' => matching($u, 'role', $where, '/^(administrator|editor|author|contributor|subscriber)$/', 'subscriber'),
-        'registered' => matching($u, 'registered', $where, DATE, $since),
+        'registered' => moment($u, 'registered', $where, $since),
     ];
 }
 
@@ -87,7 +102,7 @@ function post(array $p, string $where, array $logins): array
         fail("$where.tags: expected a list of names");
     }
     return [
-        'date' => matching($p, 'date', $where, DATE),
+        'date' => moment($p, 'date', $where),
         'author' => $author,
         'slug' => matching($p, 'slug', $where, SLUG),
         'title' => field($p, 'title', $where, 200),
@@ -118,7 +133,11 @@ if (!is_array($in)) {
 $url = matching($in, 'url', 'SITE', '#^https?://[a-z0-9]([a-z0-9-]{0,62})(\.[a-z0-9-]{1,63}){0,10}(:\d{1,5})?$#');
 $parts = parse_url($url);
 $host = $parts['host'];
-$installed = matching($in, 'installed', 'SITE', DATE, '2020-01-06 09:00:00');
+$installed = moment($in, 'installed', 'SITE', '2020-01-06 09:00:00');
+$delay = $in['update_delay_days'] ?? 3;
+if (!is_int($delay) || $delay < 0 || $delay > 3650) {
+    fail('SITE.update_delay_days: expected a number from 0 to 3650');
+}
 $timezone = field($in, 'timezone', 'SITE', 64, 'UTC');
 if (!in_array($timezone, DateTimeZone::listIdentifiers(), true)) {
     fail('SITE.timezone: unknown');
@@ -170,7 +189,7 @@ $site['comments'] = [];
 foreach (items($in, 'comments', 500) as $i => $c) {
     $site['comments'][] = [
         'post' => matching($c, 'post', "comments[$i]", SLUG),
-        'date' => matching($c, 'date', "comments[$i]", DATE),
+        'date' => moment($c, 'date', "comments[$i]"),
         'author' => field($c, 'author', "comments[$i]", 100),
         'email' => field($c, 'email', "comments[$i]", 100, ''),
         'content' => field($c, 'content', "comments[$i]", 4096),
@@ -194,7 +213,7 @@ foreach (items($in, 'uploads', 100) as $i => $u) {
     $site['uploads'][] = [
         'path' => $path,
         'title' => field($u, 'title', "uploads[$i]", 200, pathinfo($path, PATHINFO_FILENAME)),
-        'date' => matching($u, 'date', "uploads[$i]", DATE, $installed),
+        'date' => moment($u, 'date', "uploads[$i]", $installed),
         'base64' => base64_encode($content),
     ];
 }
@@ -228,10 +247,24 @@ if ($tls !== null) {
     file_put_contents("$state/tls.key", $tls['key']);
 }
 
+// --- when the site installed each release ---------------------------------------------------
+// What a server shows of a plugin's or theme's files is when they were put there: days after
+// the release appeared, and not before the site itself. It follows from the release (the time
+// the build gave its files) and the description alone, so every twin of a site shows the same.
+$since = (new DateTimeImmutable($installed, new DateTimeZone($timezone)))->getTimestamp();
+$times = '';
+foreach ([...array_map(fn ($p) => "plugins/$p", $site['plugins']), 'themes/astra'] as $path) {
+    $released = filemtime(DIST . "/$path") ?: fail("$path is not in the image");
+    // Each at its own hour, within half a day.
+    $spread = hexdec(substr(hash('sha256', "$host/$path"), 0, 7)) % 43200;
+    $at = max($released, min(time(), max($released + $delay * 86400, $since) + $spread));
+    $times .= "$at $path\n";
+}
+
 // --- what the start reads -----------------------------------------------------------------
 file_put_contents("$state/persona.json", json_encode($site, JSON_THROW_ON_ERROR));
 file_put_contents("$state/host", $host);
-file_put_contents("$state/installed", $installed);
+file_put_contents("$state/times", $times);
 file_put_contents("$state/plugins", implode('', array_map(fn ($p) => "$p\n", $site['plugins'])));
 
 $password = bin2hex(random_bytes(20));

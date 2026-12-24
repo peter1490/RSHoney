@@ -36,15 +36,16 @@ RUN set -eux; \
     ln -sf /dev/stderr /var/log/apache2/error.log; \
     ln -sf /dev/stdout /var/log/apache2/other_vhosts_access.log
 
-# Unpack the pinned releases, outside the final image's build layers.
+# Unpack the pinned releases, outside the final image's build layers. Each plugin and theme
+# keeps, as the time of its files, the release's own (image/unpack.php).
 FROM base AS unpack
 COPY artifacts/ /build/artifacts/
-COPY artifacts.sha256 /build/
+COPY artifacts.sha256 image/unpack.php /build/
 RUN set -eux; \
     cd /build/artifacts; sha256sum -c --strict ../artifacts.sha256; \
     dist=/usr/share/wordpress-dist; mkdir -p "$dist/plugins" "$dist/themes" /build/core; \
     tar -xzf wordpress-7.2.tar.gz -C /build/core; mv /build/core/wordpress "$dist/core"; \
-    unzip() { php -r '$z = new ZipArchive(); if ($z->open($argv[1]) !== true || !$z->extractTo($argv[2])) { exit(1); }' -- "$1" "$2"; }; \
+    unzip() { php /build/unpack.php "$1" "$2"; }; \
     unzip astra.4.14.4.zip "$dist/themes"; \
     for z in contact-form-7.6.2.6.zip wordpress-seo.29.1.zip classic-editor.1.7.0.zip \
              elementor.3.13.4.zip essential-addons-for-elementor-lite.5.7.1.zip \
@@ -70,6 +71,9 @@ RUN set -eux; \
     mariadb-install-db --user=mysql --datadir=/tmp/db --skip-test-db \
         --auth-root-authentication-method=socket >/dev/null; \
     mv /tmp/db /usr/share/wordpress-dist/db; \
+    # The package's own database stays behind in the image otherwise, and the start would copy
+    # the fresh one over it wherever /var/lib/mysql is not an empty tmpfs.
+    find /var/lib/mysql -mindepth 1 -delete; \
     rm -rf /tmp/* /var/tmp/*; \
     # Only root (the start script) reads these: the web server's user, and so an intruder
     # through it, cannot list the unpacked releases or read how the site is set up.

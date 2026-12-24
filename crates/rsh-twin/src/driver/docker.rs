@@ -37,8 +37,8 @@
 //! * **Health**: a twin's containers running, the egress filter in place and each published
 //!   port answering. An image's `HEALTHCHECK` gates readiness only: once it said `healthy`, a
 //!   later `unhealthy` (an intruder can break the application at will) does not end the twin.
-//! * **Several pools** ([`DockerDriverConfig::owner_dir`]): the orphan sweep leaves alone the
-//!   twins of a driver that is still alive.
+//! * **Several pools** ([`DockerDriverConfig::owner_dir`]), each with a driver of its own:
+//!   the orphan sweep leaves alone the twins of another driver that is still alive.
 //! * **Bandwidth** (optional, [`DockerDriverConfig::shape_bandwidth`]): `tc` limits on the
 //!   twin's interfaces, applied from a helper sharing its network namespace.
 //!
@@ -355,10 +355,10 @@ pub struct DockerDriverConfig {
     pub shape_bandwidth: bool,
     /// Directory in which every driver of this `instance` holds a lock file for as long as it
     /// lives, naming itself on each object it makes. The orphan sweep then leaves alone the
-    /// twins of another driver that is alive (several pools, or processes, of one instance)
-    /// and removes those of dead ones. Without it, every object of the instance that this
-    /// driver does not hold is an orphan: one pool per instance. Local to the host, like the
-    /// daemon.
+    /// twins of another driver that is alive (several pools, or processes, of one instance,
+    /// each with its own driver) and removes those of dead ones. Without it, every object of
+    /// the instance that the pool does not know is an orphan: one pool per instance. Local to
+    /// the host, like the daemon.
     #[serde(default)]
     pub owner_dir: Option<PathBuf>,
 }
@@ -1950,13 +1950,13 @@ impl TwinDriver for DockerDriver {
 
     fn owned_twins(&self) -> BoxFuture<'_, Result<Option<Vec<TwinId>>, TwinError>> {
         Box::pin(async move {
-            let found = self.instance_objects().await?;
-            // What this driver holds is nobody's orphan, whichever pool asked for it.
-            let mine = self.twins.lock();
-            let mut ids: Vec<TwinId> = found
+            // What this driver itself holds is listed too: the pool knows which of it is its
+            // own, and the rest (of a pool dropped without a shutdown) is orphaned.
+            let mut ids: Vec<TwinId> = self
+                .instance_objects()
+                .await?
                 .into_iter()
                 .filter_map(|(_, _, twin)| TwinId::parse(&twin).ok())
-                .filter(|id| !mine.contains_key(id))
                 .collect();
             ids.sort();
             ids.dedup();
@@ -2527,6 +2527,46 @@ mod tests {
             .await
             .expect("told");
         assert_eq!(reason, "the network namespace holder ended");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_twins_of_the_driver_itself_are_listed_and_those_of_a_living_other_are_not() {
+        let dir = tempfile::tempdir().expect("dir");
+        let owners = dir.path().join("owners");
+        let mine = TwinId::parse("twn0123456789abcdef").expect("id");
+        let theirs = TwinId::parse("twn00000000000000ff").expect("id");
+        let other = Owner::claim(&owners, "unit").expect("claim");
+        let path = dir.path().join("docker");
+        let listing = dir.path().join("ps");
+        crate::driver::write_stub(
+            &path,
+            &format!(
+                "case \"$1\" in\n\
+                 ps) while read -r line; do echo \"$line\"; done < '{}' ;;\n\
+                 network) exit 0 ;;\n\
+                 *) exit 1 ;;\n\
+                 esac\n",
+                listing.display()
+            ),
+        );
+        let mut c = DockerDriverConfig::new("unit");
+        c.docker_binary = path;
+        c.owner_dir = Some(owners);
+        let d = DockerDriver::new(c).expect("driver");
+        let me = d.owner.as_ref().expect("owner").name.clone();
+        std::fs::write(
+            &listing,
+            format!("aa11|{mine}|{me}\nbb22|{theirs}|{}\n", other.name),
+        )
+        .expect("listing");
+        hold(&d, &mine, SocketAddr::from(([127, 0, 0, 1], 9)), false);
+        let owned = d.owned_twins().await.expect("list").expect("supported");
+        assert_eq!(owned, std::slice::from_ref(&mine));
+        // Once the other one is gone, its twin is an orphan too.
+        drop(other);
+        let owned = d.owned_twins().await.expect("list").expect("supported");
+        assert_eq!(owned, [theirs, mine]);
     }
 
     #[cfg(unix)]

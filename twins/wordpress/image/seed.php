@@ -32,11 +32,6 @@ function stop(string $what, $error = null): never
     exit(1);
 }
 
-function set_option(string $name, $value): void
-{
-    update_option($name, wp_slash($value));
-}
-
 /** No update check for half a day, more than a twin lives. */
 function quiet_update_checks(): void
 {
@@ -55,18 +50,20 @@ if ($phase === 'install') {
         'display_name' => $admin['name'],
         'user_registered' => $site['installed'],
     ]));
-    set_option('siteurl', $site['url']);
-    set_option('home', $site['url']);
-    set_option('blogdescription', $site['tagline']);
-    set_option('timezone_string', $site['timezone']);
-    set_option('date_format', $site['date_format']);
-    set_option('time_format', $site['time_format']);
-    set_option('start_of_week', $site['week_starts']);
+    // update_option() takes a value as it is; what takes posts, users, terms, comments and
+    // metadata takes it slashed, as from a form (hence the wp_slash() calls elsewhere).
+    update_option('siteurl', $site['url']);
+    update_option('home', $site['url']);
+    update_option('blogdescription', $site['tagline']);
+    update_option('timezone_string', $site['timezone']);
+    update_option('date_format', $site['date_format']);
+    update_option('time_format', $site['time_format']);
+    update_option('start_of_week', $site['week_starts']);
     // The sample post, page, privacy draft and comment.
     foreach (get_posts(['post_type' => ['post', 'page'], 'post_status' => 'any', 'numberposts' => -1, 'fields' => 'ids']) as $id) {
         wp_delete_post($id, true);
     }
-    set_option('wp_page_for_privacy_policy', 0);
+    update_option('wp_page_for_privacy_policy', 0);
     switch_theme('astra');
     global $wp_rewrite;
     $wp_rewrite->set_permalink_structure('/%year%/%monthnum%/%postname%/');
@@ -173,7 +170,8 @@ foreach ($site['comments'] as $c) {
     ]));
 }
 
-$base = wp_upload_dir(null, false)['basedir'];
+['basedir' => $base, 'baseurl' => $url] = wp_upload_dir(null, false);
+$directories = [];
 foreach ($site['uploads'] as $u) {
     $path = "$base/{$u['path']}";
     wp_mkdir_p(dirname($path));
@@ -187,11 +185,27 @@ foreach ($site['uploads'] as $u) {
         'post_status' => 'inherit',
         'post_date' => $u['date'],
         'post_author' => $ids[$site['admin']['login']],
+        // As after an upload through WordPress: the file's address. Left out, it becomes the
+        // address of the attachment's page, which the REST API shows to anybody.
+        'guid' => "$url/{$u['path']}",
     ]), $path, 0, true);
     is_wp_error($id) && stop('cannot register an upload', $id);
     if (str_starts_with($type, 'image/')) {
-        wp_update_attachment_metadata($id, wp_generate_attachment_metadata($id, $path));
+        $meta = wp_generate_attachment_metadata($id, $path);
+        wp_update_attachment_metadata($id, $meta);
+        // What WordPress made from the picture is as old as the upload.
+        foreach ($meta['sizes'] ?? [] as $size) {
+            touch(dirname($path) . "/{$size['file']}", $time);
+        }
+        touch(get_attached_file($id), $time);
     }
+    for ($d = dirname($u['path']); $d !== '.'; $d = dirname($d)) {
+        $directories[$d] = max($directories[$d] ?? 0, $time);
+    }
+}
+// The listing of the uploads shows when a directory last got a file.
+foreach ($directories as $d => $time) {
+    touch("$base/$d", $time);
 }
 
 // --- what the vuln packs need to be reachable, as a site using the plugin would have it ------
@@ -219,7 +233,7 @@ if (in_array('CVE-2024-10924', $site['packs'], true)) {
     $options = get_option('rsssl_options', []);
     $options = is_array($options) ? $options : [];
     $options['login_protection_enabled'] = 1;
-    set_option('rsssl_options', $options);
+    update_option('rsssl_options', $options);
 }
 
 if (in_array('CVE-2024-28000', $site['packs'], true)) {
@@ -234,11 +248,11 @@ foreach (['elementor_activation_redirect', 'eael_do_activation_redirect', 'wpcf7
     delete_transient($transient);
 }
 if (in_array('elementor', $site['plugins'], true)) {
-    set_option('elementor_onboarded', 1);
+    update_option('elementor_onboarded', 1);
 }
 if (in_array('wordpress-seo', $site['plugins'], true)) {
     $seo = get_option('wpseo', []);
     $seo['should_redirect_after_install_free'] = false;
-    set_option('wpseo', $seo);
+    update_option('wpseo', $seo);
 }
 quiet_update_checks();

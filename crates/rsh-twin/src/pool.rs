@@ -1418,6 +1418,9 @@ impl TwinPool {
             .await
             .map_err(|e| e.to_string())?;
         let deadline = tokio::time::Instant::now() + self.t(t.ready_ms);
+        // A twin that has ended will never be ready: its watch says so and spares the rest of
+        // `ready_ms`. It is polled between the health checks, never in place of one.
+        let mut ended = d.watch(id);
         loop {
             wanted()?;
             let last = match self.bounded("health", t.health_ms, d.health(id)).await {
@@ -1430,6 +1433,7 @@ impl TwinPool {
             }
             tokio::select! {
                 () = cancel.cancelled() => {}
+                reason = &mut ended => return Err(format!("{reason} before it was ready: {last}")),
                 () = tokio::time::sleep(self.t(t.ready_poll_ms)) => {}
             }
         }
@@ -2092,8 +2096,10 @@ impl TwinPool {
     /// of an earlier run of this driver instance, or of a destroy that was interrupted. Runs
     /// on its own during the first [`maintain`](Self::maintain) rounds until it completes;
     /// call it again at any time. An orphan that cannot be destroyed freezes the pool (fail
-    /// closed). Assumes one pool per driver instance: a second pool on the same instance
-    /// would see the first one's twins as orphans.
+    /// closed). Assumes one pool per driver: a second pool on the same one would see the
+    /// first one's twins as orphans. Pools with a driver each, in one process or several, may
+    /// share a Docker instance through `DockerDriverConfig::owner_dir`, with which a driver
+    /// does not list the twins of another that is alive.
     pub async fn sweep_orphans(&self) -> Result<OrphanSweepReport, TwinError> {
         let ms = self.inner.config.timeouts.destroy_ms;
         let mut report = OrphanSweepReport::default();

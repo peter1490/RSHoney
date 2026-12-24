@@ -101,6 +101,7 @@ is pure; `TwinPool::qualify_and_acquire` evaluates, emits `QualificationDecided`
 - **A twin that ends by itself** (Docker driver: a container of it dies) is seen at once
   through `TwinDriver::watch`, without waiting for a health check: its lease is revoked, a
   `HealthFailure` is emitted and it is destroyed. A twin paused for forensics stays paused.
+  One that ends while it is being made fails its creation at once, not after `ready_ms`.
 - **Pinning**: a session asking again for the same kind gets the same twin, also while it
   is still being created: there is one creation per session and kind, and every request
   waits for it. It is abandoned when the last request waiting for it goes away.
@@ -346,10 +347,12 @@ at once. An image's own `HEALTHCHECK` only gates readiness: once it said `health
 `unhealthy` is ignored, since an intruder can break the application at will. The published
 ports and the filter are still checked.
 
-**Several pools.** With `owner_dir` every driver of an instance holds a lock file there for as
-long as it lives and names itself on each object (label `rsh-twin.owner`). The orphan sweep
-leaves alone the objects of another driver whose lock is held and removes those of dead ones.
-The locks are the host's, like the daemon; without `owner_dir` keep one pool per instance.
+**Several pools**, each with a driver of its own, in one process or several. With `owner_dir`
+every driver of an instance holds a lock file there for as long as it lives and names itself on
+each object (label `rsh-twin.owner`). The orphan sweep leaves alone the objects of another
+driver whose lock is held and removes those of dead ones. The locks are the host's, like the
+daemon; without `owner_dir` keep one pool per instance. One driver serves one pool: two pools on
+the same driver would take each other's twins for orphans.
 
 Driver commands are argument vectors built from validated, typed configuration. There is no
 shell, and identifiers come from `Env` randomness. Image references, paths (absolute, no
@@ -378,10 +381,6 @@ shell, and identifiers come from `Env` randomness. Image references, paths (abso
   every object within seconds; two drivers with `owner_dir` leave each other's twins alone and
   the survivor sweeps those of the dead one; the twin's `/etc/hosts`, `hostname` and
   `resolv.conf` stay read-only with the holder.
-- `tests/docker_wordpress.rs` (`twins/wordpress`, see its README): the shipped kind serves its
-  site, reverts between sessions, contains outbound traffic, keeps its limits, and the death of
-  its web server or egress agent revokes the lease at once.
-
 - Same file, on a kernel with `act_police`: bandwidth shaping (by the agent and by the
   one-shot helper) is present in the twin's namespace as `tc` reports it (the rate itself was not measured); a new pool finds
   and removes the twins and stray objects an earlier one left; `resize` grows and shrinks and
@@ -399,6 +398,10 @@ shell, and identifiers come from `Env` randomness. Image references, paths (abso
   from the forwarder and gets nothing from the twin; nothing inside the twin names the
   platform; flushing the egress filter makes `health` fail. An image with a `VOLUME` is
   refused with nothing created, and with a tmpfs on it gets no volume.
+- `tests/docker_wordpress.rs` (`twins/wordpress`, see its README): the shipped kind serves its
+  site, reverts between sessions, contains outbound traffic, keeps its limits, and the death of
+  its web server or egress agent revokes the lease at once; a twin that exits while it is made
+  fails its creation at once.
 
 The helper image's inputs are fixed in `gateway/Dockerfile` (base by digest, tools by
 release; the versions it was built with are written there) and the relay is built with
@@ -459,8 +462,8 @@ Not verified against a real system:
 - **Resize** changes a kind's warm target and cap on the running pool and drains surplus
   unreserved warm twins only, so a lower cap is reached as sessions end. The sizes are kept
   across restarts only with `state_file`.
-- **Orphan sweep** tells pools of one instance apart only with `owner_dir` (Docker driver;
-  one host). It runs by itself until one round completes; later leftovers need an explicit
+- **Orphan sweep** tells pools of one instance apart only with `owner_dir` and a driver per
+  pool (Docker driver; one host). It runs by itself until one round completes; later leftovers need an explicit
   `sweep_orphans` call. An orphan that cannot be destroyed freezes the pool.
 - **Health checks** open TCP connections to the twin's services, which are visible inside
   the twin. `health_hold_ms` controls how long they stay open.

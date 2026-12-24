@@ -27,9 +27,6 @@ cp -a "$dist/themes/astra" "$root/wp-content/themes/"
 while IFS= read -r plugin; do
     cp -a "$dist/plugins/$plugin" "$root/wp-content/plugins/" || fail "plugin $plugin"
 done < "$state/plugins"
-# Releases are unpacked when the image is built; a site shows when it installed them.
-installed=$(cat "$state/installed")
-find "$root/wp-content/plugins" "$root/wp-content/themes/astra" -exec touch -h -d "$installed" {} +
 install -m 0640 "$state/wp-config.php" "$root/wp-config.php"
 chown -R www-data:www-data "$root"
 chmod 0755 "$root"
@@ -54,6 +51,11 @@ mariadb < "$state/db.sql"
 php /usr/local/lib/site/seed.php "$state" install
 php /usr/local/lib/site/seed.php "$state" plugins
 php /usr/local/lib/site/seed.php "$state" content
+# The times of what was installed, as this site did it (prepare.php): neither the release's
+# own, which is all the image knows, nor that of this start. After the seeding, which adds files.
+while read -r at path; do
+    find "$root/wp-content/$path" -exec touch -h -d "@$at" {} +
+done < "$state/times"
 chown -R www-data:www-data "$root"
 
 # --- Apache -----------------------------------------------------------------------------------
