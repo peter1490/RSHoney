@@ -1,0 +1,353 @@
+# Signatures of client tools, derived from captured traffic.
+#
+# Every value below was read from traffic these tools sent to the lab rig of `capture/`
+# (2026-12-24 UTC). `version` names the versions that were captured; other versions may
+# differ. `references` names the capture runs of `capture/capture.sh`.
+#
+# Weights: a tool is reported at a combined confidence of 0.5 or more. A string the tool
+# puts in its own name (user agent, SSH banner) is weighted high: anyone can send it, so it
+# says what the client claims to be. Header layouts, TLS (JA4) and SSH (HASSH)
+# fingerprints identify the HTTP or TLS library and its configuration more than the tool,
+# and depend on library versions.
+version: 1
+tools:
+  - id: curl
+    name: curl / libcurl
+    kind: client
+    version: "8.5.0, 8.14.1"
+    references: ["capture:curl-a", "capture:curl-b", "capture:curl-spoof"]
+    indicators:
+      - id: user-agent
+        weight: 0.9
+        when: { field: http.header.user-agent, prefix: "curl/" }
+      # Accept */* and no Accept-Encoding: what curl sends unless asked to decompress.
+      - id: header-layout
+        weight: 0.55
+        protocol: http
+        when:
+          all:
+            - { field: http.header_order, regex: "^Host,(Authorization,)?User-Agent,Accept(,|$)" }
+            - { field: http.header.accept, equals: "*/*" }
+            - not: { field: http.header.accept-encoding, exists: true }
+            - not: { field: http.header.connection, exists: true }
+
+  - id: wget
+    name: GNU Wget
+    kind: client
+    version: "1.21.4, 1.25.0"
+    references: ["capture:wget-a", "capture:wget-b"]
+    indicators:
+      - id: user-agent
+        weight: 0.9
+        when: { field: http.header.user-agent, prefix: "Wget/" }
+      - id: header-layout
+        weight: 0.6
+        protocol: http
+        when:
+          all:
+            - { field: http.header_order, regex: "^Host,User-Agent,Accept,Accept-Encoding,Connection(,|$)" }
+            - { field: http.header.accept-encoding, equals: "identity" }
+            - { field: http.header.connection, equals: "Keep-Alive" }
+
+  - id: python-requests
+    name: Python Requests
+    kind: library
+    version: "2.32.3, 2.34.2"
+    references: ["capture:requests-a", "capture:requests-b", "capture:requests-spoof"]
+    indicators:
+      - id: user-agent
+        weight: 0.9
+        when: { field: http.header.user-agent, prefix: "python-requests/" }
+      - id: header-layout
+        weight: 0.65
+        protocol: http
+        when:
+          all:
+            - { field: http.header_order, regex: "^Host,User-Agent,Accept-Encoding,Accept,Connection(,|$)" }
+            - { field: http.header.accept, equals: "*/*" }
+            - { field: http.header.accept-encoding, prefix: "gzip, deflate" }
+            - { field: http.header.connection, equals: "keep-alive" }
+
+  # Go's net/http. Other Go tools use it too (ffuf, zgrab2 and some nuclei requests did).
+  - id: go-http
+    name: Go net/http
+    kind: library
+    version: "go1.27.5"
+    references: ["capture:go-a", "capture:go-b"]
+    indicators:
+      - id: user-agent
+        weight: 0.9
+        when: { field: http.header.user-agent, prefix: "Go-http-client/" }
+      - id: header-layout
+        weight: 0.55
+        protocol: http
+        when:
+          all:
+            - { field: http.header_order, regex: "^Host,User-Agent,(Content-Length,)?(Content-Type,)?(Accept,)?Accept-Encoding$" }
+            - { field: http.header.accept-encoding, equals: "gzip" }
+            - { field: http.version, equals: "HTTP/1.1" }
+      - id: tls
+        weight: 0.3
+        when: { field: fingerprint.ja4, suffix: "_f57a46bbacb6_a089bac06eae" }
+
+  # Go's golang.org/x/crypto/ssh with its default version string (zgrab2 sends it).
+  - id: go-ssh
+    name: Go x/crypto/ssh
+    kind: library
+    version: "as linked into zgrab2 v1.0.0"
+    references: ["capture:zgrab2-a", "capture:zgrab2-b"]
+    indicators:
+      - id: banner
+        weight: 0.55
+        when: { field: banner, equals: "SSH-2.0-Go" }
+      - id: hassh
+        weight: 0.4
+        when: { field: fingerprint.hassh, equals: "e54ef3ec27fe1fea7ab64d3fa05359fd" }
+
+  - id: zgrab2
+    name: ZGrab2
+    kind: scanner
+    version: "1.0.0"
+    references: ["capture:zgrab2-a", "capture:zgrab2-b"]
+    indicators:
+      - id: user-agent
+        weight: 0.95
+        when: { field: http.header.user-agent, contains: " zgrab/" }
+      - id: tls
+        weight: 0.4
+        when: { field: fingerprint.ja4, suffix: "_9dc949149365_97f8aa674fd9" }
+
+  - id: nmap
+    name: Nmap
+    kind: scanner
+    version: "7.94SVN, 7.98"
+    references: ["capture:nmap-a", "capture:nmap-b"]
+    indicators:
+      - id: nse-user-agent
+        weight: 0.95
+        when: { field: http.header.user-agent, contains: "Nmap Scripting Engine" }
+      # SSH-2.0-Nmap-SSH2-Hostkey, SSH-2.0-Nmap_SSH2_Enum_Algos, SSH-1.5-NmapNSE_1.0...
+      - id: ssh-banner
+        weight: 0.95
+        when: { field: banner, regex: "^SSH-[0-9.]+-Nmap" }
+      - id: http-probe-path
+        weight: 0.9
+        when: { field: http.path, prefix: "/nmaplowercheck" }
+      # The anonymous-login password of the ftp-anon script; other FTP clients have used it.
+      - id: ftp-anonymous
+        weight: 0.5
+        when: { field: command, equals: "PASS IEUser@" }
+      - id: tls
+        weight: 0.5
+        when:
+          any:
+            - { field: fingerprint.ja4, suffix: "_ab95583b6d39_d41ae481755e" }
+            - { field: fingerprint.ja4, suffix: "_13e0e9e1c501_8e6e362c5eac" }
+      - id: ssh-algorithms
+        weight: 0.3
+        when:
+          field: fingerprint.hassh
+          in: ["e788c657d1a22971d5026526ffd2e918", "a20aced7c9824fd804f59e68dd801ad3"]
+
+  - id: masscan
+    name: masscan
+    kind: scanner
+    version: "1.3.2"
+    references: ["capture:masscan-a", "capture:masscan-b"]
+    indicators:
+      - id: user-agent
+        weight: 0.95
+        when: { field: http.header.user-agent, prefix: "masscan/" }
+      # HTTP/1.0 without a Host header, in this order: kept when the user agent is changed.
+      - id: banner-request
+        weight: 0.6
+        protocol: http
+        when:
+          all:
+            - { field: http.version, equals: "HTTP/1.0" }
+            - { field: http.header_order, equals: "User-Agent,Accept" }
+            - { field: http.header.accept, equals: "*/*" }
+      - id: tls
+        weight: 0.6
+        when: { field: fingerprint.ja4, suffix: "_0bf03fa604e3_c3f51f8b1329" }
+
+  - id: nuclei
+    name: Nuclei
+    kind: scanner
+    version: "3.11.1"
+    references: ["capture:nuclei-a", "capture:nuclei-b", "capture:nuclei-c"]
+    indicators:
+      # Nuclei sends a random browser user agent; the Accept headers around it are fixed.
+      - id: header-layout
+        weight: 0.7
+        protocol: http
+        when:
+          all:
+            - { field: http.header_order, regex: "^Host,User-Agent,(Content-Length,)?Accept,Accept-Language,(.*,)?Accept-Encoding$" }
+            - { field: http.header.accept, equals: "*/*" }
+            - { field: http.header.accept-language, equals: "en" }
+            - { field: http.header.accept-encoding, equals: "gzip" }
+      - id: tls
+        weight: 0.5
+        when: { field: fingerprint.ja4, suffix: "_b78ed14e2fd0_ab7e3b40a677" }
+
+  - id: ffuf
+    name: ffuf
+    kind: fuzzer
+    version: "2.1.0"
+    references: ["capture:ffuf-a", "capture:ffuf-b", "capture:ffuf-spoof"]
+    indicators:
+      - id: user-agent
+        weight: 0.95
+        when: { field: http.header.user-agent, prefix: "Fuzz Faster U Fool" }
+      - id: tls
+        weight: 0.4
+        when: { field: fingerprint.ja4, suffix: "_9dc949149365_e7c285222651" }
+
+  - id: whatweb
+    name: WhatWeb
+    kind: scanner
+    version: "0.6.4"
+    references: ["capture:whatweb-a", "capture:whatweb-b"]
+    indicators:
+      - id: user-agent
+        weight: 0.95
+        when: { field: http.header.user-agent, prefix: "WhatWeb/" }
+      # The default Accept-Encoding of Ruby's HTTP client, in WhatWeb's header order.
+      - id: header-layout
+        weight: 0.55
+        protocol: http
+        when:
+          all:
+            - { field: http.header_order, equals: "User-Agent,Accept-Encoding,Accept,Connection,Host" }
+            - { field: http.header.accept-encoding, equals: "gzip;q=1.0,deflate;q=0.6,identity;q=0.3" }
+
+  - id: wpscan
+    name: WPScan
+    kind: scanner
+    version: "4.2.1"
+    references: ["capture:wpscan-a", "capture:wpscan-b"]
+    indicators:
+      - id: user-agent
+        weight: 0.95
+        when: { field: http.header.user-agent, prefix: "WPScan v" }
+      # Kept with --random-user-agent.
+      - id: header-layout
+        weight: 0.6
+        protocol: http
+        when:
+          all:
+            - { field: http.header_order, regex: "^Host,Accept,Accept-Encoding,User-Agent,Referer(,|$)" }
+            - { field: http.header.accept, equals: "*/*" }
+            - { field: http.header.accept-encoding, equals: "gzip, deflate" }
+            - { field: http.header.referer, suffix: "/" }
+
+  - id: nikto
+    name: Nikto
+    kind: scanner
+    version: "2.1.5, 2.5.0"
+    references: ["capture:nikto-a", "capture:nikto-b"]
+    indicators:
+      # 2.1.5 names itself; 2.5.0 sends a browser user agent.
+      - id: user-agent
+        weight: 0.95
+        when: { field: http.header.user-agent, contains: "(Nikto/" }
+      - id: test-file
+        weight: 0.9
+        when: { field: http.path, prefix: "/nikto-test-" }
+      - id: test-origin
+        weight: 0.9
+        when: { field: http.header.origin, equals: "nikto.example.com" }
+      # 2.5.0 writes Host, User-Agent and Connection in an order that changes per request.
+      - id: shuffled-headers
+        weight: 0.6
+        protocol: http
+        sequence:
+          ordered: false
+          steps:
+            - when:
+                all:
+                  - { field: http.header_order, equals: "Connection,Host,User-Agent" }
+                  - { field: http.header.connection, equals: "Keep-Alive" }
+            - when:
+                all:
+                  - { field: http.header_order, equals: "User-Agent,Connection,Host" }
+                  - { field: http.header.connection, equals: "Keep-Alive" }
+      - id: dated-user-agent
+        weight: 0.2
+        when: { field: http.header.user-agent, contains: "Chrome/74.0.3729.169" }
+
+  - id: sqlmap
+    name: sqlmap
+    kind: exploitation
+    version: "1.8.4, 1.9.6"
+    references: ["capture:sqlmap-a", "capture:sqlmap-b", "capture:sqlmap-spoof"]
+    indicators:
+      - id: user-agent
+        weight: 0.95
+        when: { field: http.header.user-agent, prefix: "sqlmap/" }
+      # Kept with --random-agent.
+      - id: header-layout
+        weight: 0.7
+        protocol: http
+        when:
+          all:
+            - { field: http.header_order, regex: "^(Content-Length,)?Cache-Control,User-Agent,Host,Accept,Accept-Encoding,(.*,)?Connection$" }
+            - { field: http.header.cache-control, equals: "no-cache" }
+            - { field: http.header.accept, equals: "*/*" }
+      - id: tls
+        weight: 0.4
+        when: { field: fingerprint.ja4, suffix: "_c66346c74e42_d91a2f47e14e" }
+
+  - id: hydra
+    name: THC Hydra
+    kind: brute-force
+    version: "9.5"
+    references: ["capture:hydra-a", "capture:hydra-b"]
+    indicators:
+      - id: user-agent
+        weight: 0.95
+        when: { field: http.header.user-agent, contains: "(Hydra)" }
+      - id: basic-auth-layout
+        weight: 0.4
+        protocol: http
+        when: { field: http.header_order, equals: "Host,Connection,Authorization,User-Agent" }
+
+  # Hydra's SSH module links libssh, as many programs do.
+  - id: libssh
+    name: libssh
+    kind: library
+    version: "0.10.6, 0.11.5"
+    references: ["capture:hydra-a", "capture:hydra-b"]
+    indicators:
+      - id: banner
+        weight: 0.7
+        when: { field: banner, prefix: "SSH-2.0-libssh_" }
+      - id: hassh
+        weight: 0.4
+        when:
+          field: fingerprint.hassh
+          in: ["aea19894d9676c47f88d67c2ba3ac281", "742b4fd5532ca4f243aae081017fe8c5"]
+
+  - id: openssh
+    name: OpenSSH client
+    kind: client
+    version: "9.6p1"
+    references: ["capture:openssh-a"]
+    indicators:
+      - id: banner
+        weight: 0.9
+        when: { field: banner, prefix: "SSH-2.0-OpenSSH_" }
+      - id: hassh
+        weight: 0.3
+        when: { field: fingerprint.hassh, equals: "1bda9bb41df7e766f69a0cd565cc14cb" }
+
+  - id: headless-chrome
+    name: Headless Chrome
+    kind: browser-automation
+    version: "156"
+    references: ["capture:chromium-a", "capture:chromium-b"]
+    indicators:
+      - id: user-agent
+        weight: 0.9
+        when: { field: http.header.user-agent, contains: "HeadlessChrome/" }

@@ -6,17 +6,26 @@
 //! * identifiers: `id`, `info.name`, `info.severity`, `info.reference`, `info.tags`,
 //!   `info.classification.cve-id` / `cwe-id`, `info.metadata.vendor` / `product`;
 //! * request shapes: for `http` (or legacy `requests`) blocks, the method and path of each
-//!   `path` entry or `raw` request, with `{{…}}` placeholders turned into wildcards (inline
-//!   `variables` substituted, inline `payloads` lists expanded), plus distinctive header and
-//!   body markers; for `network` / `tcp` blocks, literal markers of each input's `data`.
+//!   `path` entry or `raw` request, for `headless` blocks the URL of each `navigate` step,
+//!   with `{{…}}` placeholders turned into literals where they are constant (`variables`,
+//!   `payloads` lists and files, and the helper functions of [`crate`]'s small expression
+//!   evaluator) and into wildcards otherwise, plus distinctive header and body markers; for
+//!   `network` / `tcp` blocks, literal markers of each input's `data`.
 //!
 //! An observation matching a shape is labelled with the template's identifiers and stage
 //! `check`. A shape whose path is too generic (fewer than `strong_path_literal` letters and
 //! digits) only matches when at least one of its markers also matches; a generic shape
-//! without markers is not indexed.
+//! without markers is not indexed. Response matchers (`matchers`, `matchers-condition`,
+//! `extractors`) judge the answer, not the request, and are not read: two templates that send
+//! the same request cannot be told apart from the request.
+//!
+//! Payload files are read only from under the root set with
+//! [`TemplateIndexBuilder::set_root`] ([`TemplateIndexBuilder::add_dir`] sets it to the
+//! directory it was given), with bounded size.
 
-use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use memchr::memmem;
@@ -24,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
 use crate::combine::{Contribution, SourceKind};
+use crate::dsl;
 use crate::field::origin_form;
 use crate::library::{is_cve, normalize_vuln_id, valid_technique};
 use crate::limits::Limits;
@@ -41,6 +51,13 @@ pub struct TemplateConfig {
     pub marker_bonus: f64,
     /// Ceiling for template matches.
     pub max_confidence: f64,
+    /// A match counts only when the literal bytes it matched are at least this share of those
+    /// of the most specific match of the same observation: `…/plugins/x/readme.txt` wins over
+    /// `…/wp-content/…`. In `0.0..=1.0`; 0 keeps every match.
+    pub min_specificity: f64,
+    /// An observation that still matches more templates than this is a request that many
+    /// checks send (a login, a favicon): it names none of them.
+    pub max_labels: usize,
     /// Letters and digits a path needs to match without a marker.
     pub strong_path_literal: usize,
     /// Shortest body literal used as a marker.
@@ -60,6 +77,8 @@ impl Default for TemplateConfig {
             base_confidence: crate::defaults::TEMPLATE_BASE_CONFIDENCE,
             marker_bonus: crate::defaults::TEMPLATE_MARKER_BONUS,
             max_confidence: crate::defaults::TEMPLATE_MAX_CONFIDENCE,
+            min_specificity: crate::defaults::TEMPLATE_MIN_SPECIFICITY,
+            max_labels: crate::defaults::TEMPLATE_MAX_LABELS,
             strong_path_literal: 8,
             min_body_marker: 8,
             min_payload_marker: 6,
@@ -118,6 +137,67 @@ pub struct TemplateInfo {
 enum Tok {
     Lit(Vec<u8>),
     Wild,
+    /// One of a payload list that is too long to expand into separate shapes.
+    OneOf(Arc<Alt>),
+}
+
+/// The items of a long payload list, with an automaton to find them.
+#[derive(Debug)]
+struct Alt {
+    /// Sorted, distinct, non-empty.
+    items: Vec<Vec<u8>>,
+    /// The distinct lengths of the items.
+    lens: Vec<usize>,
+    ac: AhoCorasick,
+}
+
+impl PartialEq for Alt {
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items
+    }
+}
+
+/// Most items and total bytes of one list kept as [`Tok::OneOf`]; a longer one becomes a
+/// wildcard, so that a list is never silently cut.
+const MAX_ALT_ITEMS: usize = 4096;
+const MAX_ALT_BYTES: usize = 128 * 1024;
+/// Most tokens of a partly constant variable.
+const MAX_PARTIAL_TOKS: usize = 16;
+/// Most positions the matcher follows through one shape.
+const MAX_REACH: usize = 128;
+/// Largest payload file read, and most payload files cached.
+const MAX_PAYLOAD_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_PAYLOAD_FILES: usize = 2048;
+
+impl Alt {
+    fn new(mut items: Vec<Vec<u8>>) -> Option<Arc<Self>> {
+        items.retain(|i| !i.is_empty());
+        items.sort();
+        items.dedup();
+        let bytes: usize = items.iter().map(Vec::len).sum();
+        if items.is_empty() || items.len() > MAX_ALT_ITEMS || bytes > MAX_ALT_BYTES {
+            return None;
+        }
+        let ac = AhoCorasickBuilder::new()
+            .match_kind(MatchKind::Standard)
+            .build(&items)
+            .ok()?;
+        let mut lens: Vec<usize> = items.iter().map(Vec::len).collect();
+        lens.sort_unstable();
+        lens.dedup();
+        Some(Arc::new(Self { items, lens, ac }))
+    }
+
+    /// The ends (relative to `s`) of the items that `s` starts with.
+    fn prefixes<'a>(&'a self, s: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+        self.lens.iter().copied().filter(move |&n| {
+            s.get(..n).is_some_and(|head| {
+                self.items
+                    .binary_search_by(|i| i.as_slice().cmp(head))
+                    .is_ok()
+            })
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -165,6 +245,8 @@ pub struct TemplateLoadReport {
 pub struct TemplateIndexBuilder {
     cfg: TemplateConfig,
     limits: Limits,
+    root: Option<PathBuf>,
+    payload_files: HashMap<PathBuf, Option<Arc<Vec<Vec<u8>>>>>,
     templates: Vec<TemplateInfo>,
     ids: HashSet<String>,
     http: Vec<HttpShape>,
@@ -178,6 +260,7 @@ pub struct TemplateIndexBuilder {
 pub struct TemplateIndex {
     cfg: TemplateConfig,
     max_body_bytes: usize,
+    max_target_bytes: usize,
     templates: Vec<TemplateInfo>,
     http: Vec<HttpShape>,
     http_ac: Option<AhoCorasick>,
@@ -221,6 +304,15 @@ fn str_list(v: Option<&Value>, max: usize) -> Vec<String> {
     }
 }
 
+/// Like [`str_list`], for values in which a comma is data (request paths).
+fn str_list_whole(v: Option<&Value>, max: usize) -> Vec<String> {
+    match v {
+        Some(Value::Sequence(seq)) => seq.iter().take(max).filter_map(|x| s(Some(x))).collect(),
+        Some(other) => s(Some(other)).into_iter().collect(),
+        None => Vec::new(),
+    }
+}
+
 const CONTEXT_PLACEHOLDERS: &[&str] = &[
     "BaseURL",
     "RootURL",
@@ -238,40 +330,128 @@ const CONTEXT_PLACEHOLDERS: &[&str] = &[
     "interactsh-url",
 ];
 
+/// A payload list: its items, in order.
+type Payloads = BTreeMap<String, Arc<Vec<Vec<u8>>>>;
+
+/// Partly constant variables, by name.
+type Partial = BTreeMap<String, Vec<Tok>>;
+static NO_PARTIAL: Partial = BTreeMap::new();
+
 struct Subst<'a> {
-    vars: &'a BTreeMap<String, String>,
-    payloads: &'a BTreeMap<String, Vec<String>>,
+    vars: &'a dsl::Vars,
+    /// Variables that are only partly constant (`{{randstr}}.php`): their tokens.
+    partial: &'a Partial,
+    payloads: &'a Payloads,
+    /// Most separate variants payload expansion may produce.
     max: usize,
+}
+
+fn push_tok(variants: &mut [Vec<Tok>], t: &Tok) {
+    for v in variants.iter_mut() {
+        match (t, v.last_mut()) {
+            (Tok::Wild, Some(Tok::Wild)) => {}
+            (Tok::Lit(l), Some(Tok::Lit(prev))) => prev.extend_from_slice(l),
+            _ => v.push(t.clone()),
+        }
+    }
+}
+
+/// The names of the payload lists an expression refers to.
+fn referenced<'a>(expr: &str, payloads: &'a Payloads) -> Vec<&'a str> {
+    let words: HashSet<&str> = expr
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .collect();
+    payloads
+        .keys()
+        .map(String::as_str)
+        .filter(|k| words.contains(k))
+        .collect()
+}
+
+/// The values a placeholder stands for: one literal, a payload list, or nothing known.
+enum Resolved {
+    One(Vec<u8>),
+    Many(Vec<Vec<u8>>),
+    Unknown,
+}
+
+fn resolve(expr: &str, sub: &Subst<'_>) -> Resolved {
+    // An inner placeholder (`url_encode('{{x}}')`) is expanded by the engine first: not here.
+    if expr.contains("{{") {
+        return Resolved::Unknown;
+    }
+    if let Some(list) = sub.payloads.get(expr) {
+        return Resolved::Many(list.as_ref().clone());
+    }
+    if let Some(v) = sub.vars.get(expr) {
+        return Resolved::One(v.clone());
+    }
+    if let Some(v) = dsl::eval(expr, sub.vars) {
+        return Resolved::One(v);
+    }
+    // A helper applied to one payload list: `url_encode(path)`.
+    if let [name] = referenced(expr, sub.payloads).as_slice()
+        && let Some(list) = sub.payloads.get(*name)
+        && list.len() <= MAX_ALT_ITEMS
+    {
+        let mut vars = sub.vars.clone();
+        let mut out = Vec::with_capacity(list.len());
+        for item in list.iter() {
+            vars.insert((*name).to_owned(), item.clone());
+            match dsl::eval(expr, &vars) {
+                Some(v) => out.push(v),
+                None => return Resolved::Unknown,
+            }
+        }
+        return Resolved::Many(out);
+    }
+    Resolved::Unknown
+}
+
+/// A payload item as a literal: a leading context placeholder is dropped, constant
+/// placeholders are evaluated; `None` when the item still depends on something else.
+fn item_literal(item: &[u8], vars: &dsl::Vars) -> Option<Vec<u8>> {
+    let Ok(text) = std::str::from_utf8(item) else {
+        return Some(item.to_vec());
+    };
+    if !text.contains("{{") {
+        return Some(item.to_vec());
+    }
+    let toks = tokenize(
+        text,
+        &Subst {
+            vars,
+            partial: &NO_PARTIAL,
+            payloads: &Payloads::new(),
+            max: 1,
+        },
+    );
+    match toks.into_iter().next().unwrap_or_default().as_slice() {
+        [Tok::Lit(l)] => Some(l.clone()),
+        [Tok::Wild, Tok::Lit(l)] if text.starts_with("{{BaseURL}}") => Some(l.clone()),
+        _ => None,
+    }
 }
 
 /// Tokenises a template string into one or more token lists (payload expansion).
 fn tokenize(text: &str, sub: &Subst<'_>) -> Vec<Vec<Tok>> {
     let mut variants: Vec<Vec<Tok>> = vec![Vec::new()];
-    let push = |variants: &mut Vec<Vec<Tok>>, t: Tok| {
-        for v in variants.iter_mut() {
-            match (&t, v.last_mut()) {
-                (Tok::Wild, Some(Tok::Wild)) => {}
-                (Tok::Lit(l), Some(Tok::Lit(prev))) => prev.extend_from_slice(l),
-                _ => v.push(t.clone()),
-            }
-        }
-    };
     let mut rest = text;
     let mut first = true;
     while !rest.is_empty() {
         let Some(open) = rest.find("{{") else {
-            push(&mut variants, Tok::Lit(rest.as_bytes().to_vec()));
+            push_tok(&mut variants, &Tok::Lit(rest.as_bytes().to_vec()));
             break;
         };
         let (before, after_open) = rest.split_at(open);
         if !before.is_empty() {
-            push(&mut variants, Tok::Lit(before.as_bytes().to_vec()));
+            push_tok(&mut variants, &Tok::Lit(before.as_bytes().to_vec()));
         }
         let after_open = after_open.get(2..).unwrap_or("");
-        let Some(close) = after_open.find("}}") else {
-            push(
+        let Some(close) = dsl::closing(after_open) else {
+            push_tok(
                 &mut variants,
-                Tok::Lit(format!("{{{{{after_open}").into_bytes()),
+                &Tok::Lit(format!("{{{{{after_open}").into_bytes()),
             );
             break;
         };
@@ -283,35 +463,85 @@ fn tokenize(text: &str, sub: &Subst<'_>) -> Vec<Vec<Tok>> {
             continue;
         }
         if CONTEXT_PLACEHOLDERS.contains(&name) {
-            push(&mut variants, Tok::Wild);
+            push_tok(&mut variants, &Tok::Wild);
             continue;
         }
-        if let Some(v) = sub.vars.get(name) {
-            push(&mut variants, Tok::Lit(v.as_bytes().to_vec()));
+        if let Some(toks) = sub.partial.get(name) {
+            for t in toks {
+                push_tok(&mut variants, t);
+            }
             continue;
         }
-        if let Some(list) = sub.payloads.get(name)
-            && !list.is_empty()
-            && variants.len().saturating_mul(list.len()) <= sub.max
-        {
-            let mut next = Vec::with_capacity(variants.len() * list.len());
-            for v in &variants {
-                for item in list {
-                    let mut nv = vec![v.clone()];
-                    if item.contains("{{") {
-                        push(&mut nv, Tok::Wild);
-                    } else {
-                        push(&mut nv, Tok::Lit(item.as_bytes().to_vec()));
+        match resolve(name, sub) {
+            Resolved::One(v) => push_tok(&mut variants, &Tok::Lit(v)),
+            Resolved::Unknown => push_tok(&mut variants, &Tok::Wild),
+            Resolved::Many(list) => {
+                let literals: Vec<Option<Vec<u8>>> =
+                    list.iter().map(|i| item_literal(i, sub.vars)).collect();
+                if !list.is_empty() && variants.len().saturating_mul(list.len()) <= sub.max {
+                    let mut next = Vec::with_capacity(variants.len() * list.len());
+                    for v in &variants {
+                        for item in &literals {
+                            let mut nv = vec![v.clone()];
+                            match item {
+                                Some(l) => push_tok(&mut nv, &Tok::Lit(l.clone())),
+                                None => push_tok(&mut nv, &Tok::Wild),
+                            }
+                            next.extend(nv);
+                        }
                     }
-                    next.extend(nv);
+                    variants = next;
+                } else {
+                    match Alt::new(literals.into_iter().flatten().collect()) {
+                        Some(alt) => push_tok(&mut variants, &Tok::OneOf(alt)),
+                        None => push_tok(&mut variants, &Tok::Wild),
+                    }
                 }
             }
-            variants = next;
-            continue;
         }
-        push(&mut variants, Tok::Wild);
     }
     variants
+}
+
+/// Drops the `=` of a parameter with an empty value: `?a=&b=1` and `?a&b=1` are one query,
+/// and at least one common scanner rewrites the first as the second.
+fn drop_empty_equals(query_like: &[u8], at_end: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(query_like.len());
+    let mut in_query = false;
+    for (i, &b) in query_like.iter().enumerate() {
+        in_query |= b == b'?' || b == b'&';
+        let next = query_like.get(i + 1);
+        if in_query && b == b'=' && (next == Some(&b'&') || (at_end && next.is_none())) {
+            continue;
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// [`drop_empty_equals`] over a token list: a literal's last `=` is kept when something else
+/// follows it, because that may be the value.
+fn canonical_query(toks: Vec<Tok>) -> Vec<Tok> {
+    let mut query = false;
+    let n = toks.len();
+    toks.into_iter()
+        .enumerate()
+        .map(|(i, t)| match t {
+            Tok::Lit(l) => {
+                // A literal after the `?` starts inside the query.
+                let lit = if query {
+                    let mut marked = vec![b'&'];
+                    marked.extend_from_slice(&l);
+                    drop_empty_equals(&marked, i + 1 == n).split_off(1)
+                } else {
+                    drop_empty_equals(&l, i + 1 == n)
+                };
+                query |= l.contains(&b'?');
+                Tok::Lit(lit)
+            }
+            other => other,
+        })
+        .collect()
 }
 
 fn decode_toks(toks: &[Tok]) -> Vec<Tok> {
@@ -319,6 +549,14 @@ fn decode_toks(toks: &[Tok]) -> Vec<Tok> {
         .map(|t| match t {
             Tok::Lit(l) => Tok::Lit(url_decode(l, usize::MAX)),
             Tok::Wild => Tok::Wild,
+            Tok::OneOf(alt) => {
+                let decoded = alt
+                    .items
+                    .iter()
+                    .map(|i| url_decode(i, usize::MAX))
+                    .collect();
+                Alt::new(decoded).map_or(Tok::Wild, Tok::OneOf)
+            }
         })
         .collect()
 }
@@ -327,18 +565,54 @@ fn longest_lit(toks: &[Tok]) -> Option<&[u8]> {
     toks.iter()
         .filter_map(|t| match t {
             Tok::Lit(l) => Some(l.as_slice()),
-            Tok::Wild => None,
+            Tok::Wild | Tok::OneOf(_) => None,
         })
         .max_by_key(|l| l.len())
 }
 
+fn alnum(l: &[u8]) -> usize {
+    l.iter().filter(|b| b.is_ascii_alphanumeric()).count()
+}
+
+/// Letters and digits every match of the shape contains.
 fn alnum_count(toks: &[Tok]) -> usize {
     toks.iter()
         .map(|t| match t {
-            Tok::Lit(l) => l.iter().filter(|b| b.is_ascii_alphanumeric()).count(),
+            Tok::Lit(l) => alnum(l),
             Tok::Wild => 0,
+            Tok::OneOf(alt) => alt.items.iter().map(|i| alnum(i)).min().unwrap_or(0),
         })
         .sum()
+}
+
+/// Drops list items that would leave the shape too generic to match on its own; `false` when
+/// nothing distinctive is left.
+fn keep_strong_items(toks: &mut [Tok], min: usize) -> bool {
+    let fixed: usize = toks
+        .iter()
+        .filter_map(|t| match t {
+            Tok::Lit(l) => Some(alnum(l)),
+            _ => None,
+        })
+        .sum();
+    if fixed >= min {
+        return true;
+    }
+    for t in toks.iter_mut() {
+        if let Tok::OneOf(alt) = t {
+            let kept: Vec<Vec<u8>> = alt
+                .items
+                .iter()
+                .filter(|i| fixed + alnum(i) >= min)
+                .cloned()
+                .collect();
+            match Alt::new(kept) {
+                Some(a) => *t = Tok::OneOf(a),
+                None => return false,
+            }
+        }
+    }
+    alnum_count(toks) >= min
 }
 
 fn toks_to_string(toks: &[Tok]) -> String {
@@ -346,49 +620,116 @@ fn toks_to_string(toks: &[Tok]) -> String {
         .map(|t| match t {
             Tok::Lit(l) => String::from_utf8_lossy(l).into_owned(),
             Tok::Wild => "*".to_owned(),
+            Tok::OneOf(alt) => format!("<one of {}>", alt.items.len()),
         })
         .collect()
 }
 
-/// Whole-string glob match where `Wild` matches any bytes (greedy leftmost is exact for
-/// single-kind wildcards).
-fn glob_match(toks: &[Tok], s: &[u8]) -> bool {
-    let leading = matches!(toks.first(), Some(Tok::Wild));
-    let trailing = matches!(toks.last(), Some(Tok::Wild));
-    let lits: Vec<&[u8]> = toks
-        .iter()
-        .filter_map(|t| match t {
-            Tok::Lit(l) => Some(l.as_slice()),
-            Tok::Wild => None,
+/// Literal bytes every match of the shape has: how specific it is.
+fn literal_len(toks: &[Tok]) -> usize {
+    toks.iter()
+        .map(|t| match t {
+            Tok::Lit(l) => l.len(),
+            Tok::Wild => 0,
+            Tok::OneOf(alt) => alt.lens.first().copied().unwrap_or(0),
         })
-        .collect();
-    if lits.is_empty() {
-        return leading || trailing || s.is_empty();
-    }
-    let n = lits.len();
-    let mut pos = 0usize;
-    for (i, lit) in lits.iter().enumerate() {
-        let first = i == 0;
-        let last = i + 1 == n;
-        if first && !leading {
-            if !s.starts_with(lit) {
-                return false;
-            }
-            pos = lit.len();
-            if last {
-                return trailing || pos == s.len();
-            }
-            continue;
+        .fold(0, usize::saturating_add)
+}
+
+/// One template's best match of an observation.
+struct Hit {
+    confidence: f64,
+    /// Literal bytes of the shape and of the markers that matched.
+    specificity: usize,
+    why: String,
+}
+
+/// Records a match, keeping the most specific (then most confident) one per template.
+fn record(best: &mut BTreeMap<u32, Hit>, template: u32, hit: Hit) {
+    match best.entry(template) {
+        std::collections::btree_map::Entry::Vacant(e) => {
+            e.insert(hit);
         }
-        if last && !trailing {
-            return s.len() >= pos.saturating_add(lit.len()) && s.ends_with(lit);
-        }
-        match s.get(pos..).and_then(|rest| memmem::find(rest, lit)) {
-            Some(f) => pos = pos.saturating_add(f).saturating_add(lit.len()),
-            None => return false,
+        std::collections::btree_map::Entry::Occupied(mut e) => {
+            let old = e.get();
+            if (hit.specificity, hit.confidence) > (old.specificity, old.confidence) {
+                e.insert(hit);
+            }
         }
     }
-    true
+}
+
+/// Where the next token may start.
+enum Reach {
+    /// At any position from this one on (after a wildcard).
+    From(usize),
+    /// At one of these positions.
+    At(Vec<usize>),
+}
+
+/// Keeps the reachable positions sorted and bounded; the largest is always kept, so that a
+/// shape ending in a literal still matches at the end of a long target.
+fn bounded(mut at: Vec<usize>) -> Vec<usize> {
+    at.sort_unstable();
+    at.dedup();
+    if at.len() > MAX_REACH
+        && let Some(&last) = at.last()
+    {
+        at.truncate(MAX_REACH - 1);
+        at.push(last);
+    }
+    at
+}
+
+/// Whole-string match of the token list: `Wild` matches any bytes, `OneOf` one of its items.
+fn glob_match(toks: &[Tok], s: &[u8]) -> bool {
+    let mut reach = Reach::At(vec![0]);
+    for t in toks {
+        reach = match t {
+            Tok::Wild => match reach {
+                Reach::From(m) => Reach::From(m),
+                Reach::At(at) => match at.first() {
+                    Some(&m) => Reach::From(m),
+                    None => return false,
+                },
+            },
+            Tok::Lit(l) => match reach {
+                Reach::At(at) => Reach::At(
+                    at.into_iter()
+                        .filter(|&p| s.get(p..).is_some_and(|r| r.starts_with(l)))
+                        .map(|p| p.saturating_add(l.len()))
+                        .collect(),
+                ),
+                Reach::From(m) => {
+                    let rest = s.get(m..).unwrap_or_default();
+                    Reach::At(bounded(
+                        memmem::find_iter(rest, l)
+                            .map(|f| m.saturating_add(f).saturating_add(l.len()))
+                            .collect(),
+                    ))
+                }
+            },
+            Tok::OneOf(alt) => Reach::At(bounded(match reach {
+                Reach::At(at) => at
+                    .into_iter()
+                    .filter_map(|p| s.get(p..).map(|rest| (p, rest)))
+                    .flat_map(|(p, rest)| alt.prefixes(rest).map(move |n| p.saturating_add(n)))
+                    .collect(),
+                Reach::From(m) => alt
+                    .ac
+                    .find_overlapping_iter(s.get(m..).unwrap_or_default())
+                    .map(|f| m.saturating_add(f.end()))
+                    .collect(),
+            })),
+        };
+        if matches!(&reach, Reach::At(at) if at.is_empty()) {
+            return false;
+        }
+    }
+    match reach {
+        Reach::From(m) => m <= s.len(),
+        Reach::At(at) => at.binary_search(&s.len()).is_ok() || at.contains(&s.len()),
+    }
 }
 
 struct RawReq {
@@ -398,9 +739,22 @@ struct RawReq {
     body: String,
 }
 
+/// Splits a request line into method and target. The target may hold spaces (inside a
+/// placeholder, or in a request the engine sends unescaped): it ends at the last ` HTTP/`.
+fn request_line(line: &str) -> Option<(String, String)> {
+    let (method, rest) = line.trim().split_once(char::is_whitespace)?;
+    let rest = rest.trim_start();
+    let target = match rest.rsplit_once(" HTTP/") {
+        Some((t, _)) => t.trim_end(),
+        None => rest.split_whitespace().next()?,
+    };
+    (!method.is_empty() && !target.is_empty()).then(|| (method.to_owned(), target.to_owned()))
+}
+
 fn parse_raw_request(raw: &str) -> Option<RawReq> {
     let text = raw.replace("\r\n", "\n");
     let mut lines = text.split('\n').peekable();
+    // Engine annotations (`@timeout: 10s`, `@Host: …`) and blank lines precede the request.
     while let Some(l) = lines.peek() {
         if l.trim().is_empty() || l.trim_start().starts_with('@') {
             lines.next();
@@ -408,10 +762,7 @@ fn parse_raw_request(raw: &str) -> Option<RawReq> {
             break;
         }
     }
-    let first = lines.next()?;
-    let mut parts = first.split_whitespace();
-    let method = parts.next()?.to_owned();
-    let target = parts.next()?.to_owned();
+    let (method, target) = request_line(lines.next()?)?;
     let mut headers = Vec::new();
     for l in lines.by_ref() {
         if l.trim().is_empty() {
@@ -433,12 +784,115 @@ fn parse_raw_request(raw: &str) -> Option<RawReq> {
     })
 }
 
+/// Whether a target names a fixed host of its own (`https://api.example.com/…`), as the
+/// self-contained templates that check third-party tokens do: such a request never reaches
+/// the scanned system.
+fn fixed_host(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .is_some_and(|rest| !rest.starts_with("{{"))
+}
+
+/// Byte literals of a text network input: the constant segments of at least `min` bytes.
+fn text_markers(data: &str, vars: &dsl::Vars, min: usize) -> Vec<Vec<u8>> {
+    let unescaped = data.replace("\\r", "\r").replace("\\n", "\n");
+    tokenize(
+        &unescaped,
+        &Subst {
+            vars,
+            partial: &NO_PARTIAL,
+            payloads: &Payloads::new(),
+            max: 1,
+        },
+    )
+    .into_iter()
+    .next()
+    .unwrap_or_default()
+    .into_iter()
+    .filter_map(|t| match t {
+        Tok::Lit(l) if l.len() >= min => Some(l),
+        _ => None,
+    })
+    .take(4)
+    .collect()
+}
+
+/// The template's constant `variables`, later ones allowed to use earlier ones.
+fn variables(v: &Value) -> (dsl::Vars, Partial) {
+    let mut vars = dsl::Vars::new();
+    let mut partial = Partial::new();
+    let Some(Value::Mapping(m)) = v.get("variables") else {
+        return (vars, partial);
+    };
+    // Twice, so that a variable may also use one defined after it.
+    for _ in 0..2 {
+        for (k, val) in m.iter().take(64) {
+            let (Some(k), Some(val)) = (s(Some(k)), s(Some(val))) else {
+                continue;
+            };
+            let toks = tokenize(
+                &val,
+                &Subst {
+                    vars: &vars,
+                    partial: &partial,
+                    payloads: &Payloads::new(),
+                    max: 1,
+                },
+            );
+            let toks = toks.into_iter().next().unwrap_or_default();
+            match toks.as_slice() {
+                [] => {
+                    vars.insert(k, Vec::new());
+                }
+                [Tok::Lit(l)] => {
+                    vars.insert(k, l.clone());
+                }
+                _ if toks.len() <= MAX_PARTIAL_TOKS
+                    && literal_len(&toks) <= dsl::MAX_LEN
+                    && toks.iter().any(|t| matches!(t, Tok::Lit(_))) =>
+                {
+                    partial.insert(k, toks);
+                }
+                _ => {}
+            }
+        }
+    }
+    (vars, partial)
+}
+
+/// The shapes of one template while it is read.
+struct Shapes {
+    http: Vec<HttpShape>,
+    net: Vec<NetShape>,
+    generic: usize,
+    max: usize,
+}
+
+impl Shapes {
+    fn full(&self) -> bool {
+        self.http.len() + self.net.len() >= self.max
+    }
+}
+
+impl HttpShape {
+    fn same(&self, o: &HttpShape) -> bool {
+        self.method == o.method
+            && self.raw == o.raw
+            && self.header_markers == o.header_markers
+            && self.body_markers == o.body_markers
+    }
+}
+
 impl TemplateIndexBuilder {
     /// A builder with the given settings.
     pub fn new(cfg: TemplateConfig, limits: Limits) -> Self {
         Self {
             cfg,
             limits,
+            root: None,
+            payload_files: HashMap::new(),
             templates: Vec::new(),
             ids: HashSet::new(),
             http: Vec::new(),
@@ -446,6 +900,91 @@ impl TemplateIndexBuilder {
             report: TemplateLoadReport::default(),
             files_read: 0,
         }
+    }
+
+    /// Sets the directory that payload files named by templates are relative to (the root of
+    /// the template tree). Without it, payload files are not read and their placeholders are
+    /// wildcards.
+    pub fn set_root(&mut self, root: &Path) {
+        self.root = Some(root.to_path_buf());
+    }
+
+    /// The lines of a payload file under the root: `None` when there is no root, the name
+    /// leaves it, the file is missing or too large, or it holds more items than a list keeps.
+    fn payload_file(&mut self, name: &str) -> Option<Arc<Vec<Vec<u8>>>> {
+        let root = self.root.as_ref()?;
+        let rel = Path::new(name);
+        if name.is_empty()
+            || rel
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return None;
+        }
+        let path = root.join(rel);
+        if let Some(cached) = self.payload_files.get(&path) {
+            return cached.clone();
+        }
+        if self.payload_files.len() >= MAX_PAYLOAD_FILES {
+            return None;
+        }
+        let read = || -> Option<Arc<Vec<Vec<u8>>>> {
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if !meta.is_file() || meta.len() > MAX_PAYLOAD_FILE_BYTES {
+                return None;
+            }
+            let data = std::fs::read(&path).ok()?;
+            let items: Vec<Vec<u8>> = data
+                .split(|b| *b == b'\n')
+                .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+                .filter(|l| !l.is_empty())
+                .take(MAX_ALT_ITEMS + 1)
+                .map(<[u8]>::to_vec)
+                .collect();
+            (items.len() <= MAX_ALT_ITEMS).then(|| Arc::new(items))
+        };
+        let out = read();
+        self.payload_files.insert(path, out.clone());
+        out
+    }
+
+    /// The payload lists of one request block: inline lists, files, or a single value.
+    fn payloads(&mut self, req: &Value) -> Payloads {
+        let mut payloads = Payloads::new();
+        let Some(Value::Mapping(m)) = req.get("payloads") else {
+            return payloads;
+        };
+        for (k, val) in m.iter().take(16) {
+            let Some(k) = s(Some(k)) else {
+                continue;
+            };
+            let list = match val {
+                Value::Sequence(items) if items.len() <= MAX_ALT_ITEMS => Some(Arc::new(
+                    items
+                        .iter()
+                        .filter_map(|x| s(Some(x)))
+                        .map(String::into_bytes)
+                        .collect(),
+                )),
+                // A string is a file name, or the items themselves, one per line. A list
+                // that is too long is not cut: its placeholder stays a wildcard.
+                Value::String(text) if text.contains('\n') => {
+                    let items: Vec<Vec<u8>> = text
+                        .lines()
+                        .filter(|l| !l.is_empty())
+                        .take(MAX_ALT_ITEMS + 1)
+                        .map(|l| l.as_bytes().to_vec())
+                        .collect();
+                    (items.len() <= MAX_ALT_ITEMS).then(|| Arc::new(items))
+                }
+                Value::String(name) => self.payload_file(name),
+                _ => None,
+            };
+            if let Some(list) = list {
+                payloads.insert(k, list);
+            }
+        }
+        payloads
     }
 
     fn skip(&mut self, origin: &str, reason: impl Into<String>) {
@@ -514,43 +1053,26 @@ impl TemplateIndexBuilder {
             tags: str_list(info.and_then(|i| i.get("tags")), 64),
             origin: origin.to_owned(),
         };
-        let mut vars = BTreeMap::new();
-        if let Some(Value::Mapping(m)) = v.get("variables") {
-            for (k, val) in m.iter().take(64) {
-                if let (Some(k), Some(val)) = (s(Some(k)), s(Some(val)))
-                    && !val.contains("{{")
-                {
-                    vars.insert(k, val);
-                }
-            }
-        }
+        let (vars, partial) = variables(&v);
         let max_shapes = self.limits.max_shapes_per_template.max(1);
-        let mut http_shapes: Vec<HttpShape> = Vec::new();
-        let mut net_shapes: Vec<NetShape> = Vec::new();
-        let mut generic_dropped = 0usize;
+        let mut shapes = Shapes {
+            http: Vec::new(),
+            net: Vec::new(),
+            generic: 0,
+            max: max_shapes,
+        };
+        let self_contained = s(v.get("self-contained")).is_some_and(|b| b == "true");
+        let mut fixed_hosts = 0usize;
         let blocks = [v.get("http"), v.get("requests")];
         for block in blocks.into_iter().flatten() {
             let Value::Sequence(reqs) = block else {
                 continue;
             };
             for req in reqs.iter().take(64) {
-                let mut payloads = BTreeMap::new();
-                if let Some(Value::Mapping(m)) = req.get("payloads") {
-                    for (k, val) in m.iter().take(16) {
-                        if let (Some(k), Value::Sequence(items)) = (s(Some(k)), val) {
-                            payloads.insert(
-                                k,
-                                items
-                                    .iter()
-                                    .take(max_shapes)
-                                    .filter_map(|x| s(Some(x)))
-                                    .collect(),
-                            );
-                        }
-                    }
-                }
+                let payloads = self.payloads(req);
                 let sub = Subst {
                     vars: &vars,
+                    partial: &partial,
                     payloads: &payloads,
                     max: max_shapes,
                 };
@@ -572,7 +1094,7 @@ impl TemplateIndexBuilder {
                         }
                     }
                     let body = s(req.get("body")).unwrap_or_default();
-                    for p in str_list(req.get("path"), 64) {
+                    for p in str_list_whole(req.get("path"), 64) {
                         reqs_here.push(RawReq {
                             method: method.clone(),
                             target: p,
@@ -582,83 +1104,38 @@ impl TemplateIndexBuilder {
                     }
                 }
                 for rr in reqs_here {
-                    for shape in self.http_shapes_for(&rr, &sub, template_no) {
-                        if http_shapes.len() + net_shapes.len() >= max_shapes {
-                            break;
-                        }
-                        match shape {
-                            Some(sh) => http_shapes.push(sh),
-                            None => generic_dropped += 1,
-                        }
+                    if self_contained && fixed_host(&rr.target) {
+                        fixed_hosts += 1;
+                        continue;
                     }
+                    self.http_shapes_for(&rr, &sub, template_no, &mut shapes);
                 }
             }
+        }
+        if let Some(Value::Sequence(blocks)) = v.get("headless") {
+            self.headless_shapes(blocks, (&vars, &partial), template_no, &mut shapes);
         }
         for key in ["network", "tcp"] {
             let Some(Value::Sequence(blocks)) = v.get(key) else {
                 continue;
             };
             for b in blocks.iter().take(32) {
-                let Some(Value::Sequence(inputs)) = b.get("inputs") else {
-                    continue;
-                };
-                for inp in inputs.iter().take(32) {
-                    let Some(data) = s(inp.get("data")) else {
-                        continue;
-                    };
-                    let is_hex = s(inp.get("type")).is_some_and(|t| t.eq_ignore_ascii_case("hex"));
-                    let markers: Vec<Vec<u8>> = if is_hex {
-                        if data.contains("{{") {
-                            continue;
-                        }
-                        let compact: String = data.chars().filter(|c| !c.is_whitespace()).collect();
-                        let bytes = crate::transform::apply_chain(
-                            vec![crate::transform::Val::Bytes(std::borrow::Cow::Owned(
-                                compact.into_bytes(),
-                            ))],
-                            &[crate::transform::Transform::HexDecode],
-                            &self.limits,
-                        );
-                        bytes
-                            .into_iter()
-                            .map(|v| v.bytes().into_owned())
-                            .filter(|b| b.len() >= self.cfg.min_payload_marker)
-                            .collect()
-                    } else {
-                        let unescaped = data.replace("\\r", "\r").replace("\\n", "\n");
-                        tokenize(
-                            &unescaped,
-                            &Subst {
-                                vars: &vars,
-                                payloads: &BTreeMap::new(),
-                                max: 1,
-                            },
-                        )
-                        .into_iter()
-                        .next()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter_map(|t| match t {
-                            Tok::Lit(l) if l.len() >= self.cfg.min_payload_marker => Some(l),
-                            _ => None,
-                        })
-                        .take(4)
-                        .collect()
-                    };
-                    if !markers.is_empty() && http_shapes.len() + net_shapes.len() < max_shapes {
-                        net_shapes.push(NetShape {
-                            template: template_no,
-                            markers,
-                        });
-                    }
-                }
+                self.network_shapes(b, &vars, template_no, &mut shapes);
             }
         }
+        let Shapes {
+            http: http_shapes,
+            net: net_shapes,
+            generic: generic_dropped,
+            ..
+        } = shapes;
         if http_shapes.is_empty() && net_shapes.is_empty() {
             return Err(if generic_dropped > 0 {
                 format!("no distinctive request shape ({generic_dropped} generic shapes dropped)")
+            } else if fixed_hosts > 0 {
+                "self-contained requests to a fixed third-party host".to_owned()
             } else {
-                "no supported request (http, requests, network or tcp)".to_owned()
+                "no supported request (http, requests, headless, network or tcp)".to_owned()
             });
         }
         let n = http_shapes.len() + net_shapes.len();
@@ -672,12 +1149,17 @@ impl TemplateIndexBuilder {
         Ok(n)
     }
 
-    fn http_shapes_for(
-        &self,
-        rr: &RawReq,
-        sub: &Subst<'_>,
-        template: u32,
-    ) -> Vec<Option<HttpShape>> {
+    /// Shapes of one request: its target variants combined with its body variants (a login
+    /// sent with each pair of a credential list), within the template's shape budget.
+    fn http_shapes_for(&self, rr: &RawReq, sub: &Subst<'_>, template: u32, out: &mut Shapes) {
+        // Header markers are what is constant whatever the payloads.
+        let none = Payloads::new();
+        let literal = Subst {
+            vars: sub.vars,
+            partial: sub.partial,
+            payloads: &none,
+            max: 1,
+        };
         let mut header_markers = Vec::new();
         for (name, value) in &rr.headers {
             let lower = name.to_ascii_lowercase();
@@ -689,40 +1171,76 @@ impl TemplateIndexBuilder {
             {
                 continue;
             }
-            let toks = tokenize(value, sub).into_iter().next().unwrap_or_default();
+            let toks = tokenize(value, &literal)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
             let lit = longest_lit(&toks)
                 .filter(|l| l.len() >= 3)
                 .map(<[u8]>::to_vec);
             header_markers.push((lower, lit));
         }
-        let mut body_markers: Vec<Vec<u8>> = tokenize(&rr.body, sub)
-            .into_iter()
-            .next()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|t| match t {
-                Tok::Lit(l) if l.len() >= self.cfg.min_body_marker => Some(l),
-                _ => None,
-            })
-            .collect();
-        body_markers.sort_by_key(|b| std::cmp::Reverse(b.len()));
-        body_markers.truncate(3);
         let method = rr.method.to_ascii_uppercase();
-        tokenize(&rr.target, sub)
-            .into_iter()
-            .map(|mut raw| {
-                // Targets written without a leading placeholder are origin-form: anchored.
-                if let Some(Tok::Lit(l)) = raw.first_mut() {
-                    let stripped = origin_form(l).to_vec();
-                    *l = stripped;
+        let targets = tokenize(&rr.target, sub);
+        let markers_of = |toks: Vec<Tok>| -> Vec<Vec<u8>> {
+            let mut m: Vec<Vec<u8>> = toks
+                .into_iter()
+                .filter_map(|t| match t {
+                    Tok::Lit(l) if l.len() >= self.cfg.min_body_marker => Some(l),
+                    _ => None,
+                })
+                .collect();
+            m.sort_by_key(|b| std::cmp::Reverse(b.len()));
+            m.truncate(3);
+            m
+        };
+        let expanded = tokenize(
+            &rr.body,
+            &Subst {
+                vars: sub.vars,
+                partial: sub.partial,
+                payloads: sub.payloads,
+                max: out.max,
+            },
+        );
+        // A list too long to expand leaves `OneOf`, which no marker is taken from: then, and
+        // when the combinations exceed the budget, only the constant parts are markers.
+        let mut bodies: Vec<Vec<Vec<u8>>> =
+            if targets.len().saturating_mul(expanded.len()) <= out.max {
+                expanded.into_iter().map(markers_of).collect()
+            } else {
+                tokenize(&rr.body, &literal)
+                    .into_iter()
+                    .map(markers_of)
+                    .collect()
+            };
+        bodies.sort();
+        bodies.dedup();
+        for mut raw in targets {
+            // Targets written without a leading placeholder are origin-form: anchored.
+            if let Some(Tok::Lit(l)) = raw.first_mut() {
+                let stripped = origin_form(l).to_vec();
+                *l = stripped;
+            }
+            for body_markers in &bodies {
+                if out.full() {
+                    return;
                 }
-                let strong = alnum_count(&raw) >= self.cfg.strong_path_literal;
-                if !strong && header_markers.is_empty() && body_markers.is_empty() {
-                    return None;
+                let marked = !header_markers.is_empty() || !body_markers.is_empty();
+                let mut raw = raw.clone();
+                let strong = if marked {
+                    alnum_count(&raw) >= self.cfg.strong_path_literal
+                } else {
+                    keep_strong_items(&mut raw, self.cfg.strong_path_literal)
+                };
+                if !strong && !marked {
+                    out.generic += 1;
+                    continue;
                 }
-                let decoded = decode_toks(&raw);
+                let decoded = canonical_query(decode_toks(&raw));
+                let raw = canonical_query(raw);
                 let describe = format!("{method} {}", toks_to_string(&raw));
-                Some(HttpShape {
+                let shape = HttpShape {
                     template,
                     method: method.clone(),
                     raw,
@@ -731,14 +1249,103 @@ impl TemplateIndexBuilder {
                     header_markers: header_markers.clone(),
                     body_markers: body_markers.clone(),
                     describe,
-                })
-            })
-            .collect()
+                };
+                if !out.http.iter().any(|h| h.same(&shape)) {
+                    out.http.push(shape);
+                }
+            }
+        }
+    }
+
+    /// The pages a browser template opens (`navigate` steps), as `GET` shapes.
+    fn headless_shapes(
+        &self,
+        blocks: &[Value],
+        (vars, partial): (&dsl::Vars, &Partial),
+        template: u32,
+        out: &mut Shapes,
+    ) {
+        let none = Payloads::new();
+        let sub = Subst {
+            vars,
+            partial,
+            payloads: &none,
+            max: 1,
+        };
+        for b in blocks.iter().take(32) {
+            let Some(Value::Sequence(steps)) = b.get("steps") else {
+                continue;
+            };
+            for step in steps.iter().take(64) {
+                if s(step.get("action")).as_deref() != Some("navigate") {
+                    continue;
+                }
+                let Some(url) = s(step.get("args").and_then(|a| a.get("url"))) else {
+                    continue;
+                };
+                let rr = RawReq {
+                    method: "GET".into(),
+                    target: url,
+                    headers: Vec::new(),
+                    body: String::new(),
+                };
+                self.http_shapes_for(&rr, &sub, template, out);
+            }
+        }
+    }
+
+    /// Markers of the inputs of one network block.
+    fn network_shapes(&self, b: &Value, vars: &dsl::Vars, template: u32, out: &mut Shapes) {
+        let Some(Value::Sequence(inputs)) = b.get("inputs") else {
+            return;
+        };
+        for inp in inputs.iter().take(32) {
+            let Some(data) = s(inp.get("data")) else {
+                continue;
+            };
+            let is_hex = s(inp.get("type")).is_some_and(|t| t.eq_ignore_ascii_case("hex"));
+            let markers: Vec<Vec<u8>> = if is_hex {
+                let hex = if data.contains("{{") {
+                    let toks = tokenize(
+                        &data,
+                        &Subst {
+                            vars,
+                            partial: &NO_PARTIAL,
+                            payloads: &Payloads::new(),
+                            max: 1,
+                        },
+                    );
+                    match toks.into_iter().next().unwrap_or_default().as_slice() {
+                        [Tok::Lit(l)] => l.clone(),
+                        _ => continue,
+                    }
+                } else {
+                    data.into_bytes()
+                };
+                dsl::unhex(&hex)
+                    .into_iter()
+                    .filter(|b| b.len() >= self.cfg.min_payload_marker)
+                    .collect()
+            } else {
+                text_markers(&data, vars, self.cfg.min_payload_marker)
+            };
+            // Markers of one byte value (padding) identify nothing.
+            let markers: Vec<Vec<u8>> = markers
+                .into_iter()
+                .filter(|m| m.iter().any(|b| Some(b) != m.first()))
+                .collect();
+            if !markers.is_empty() && !out.full() {
+                out.net.push(NetShape { template, markers });
+            }
+        }
     }
 
     /// Reads every `.yaml` / `.yml` file under `dir` (recursively, symlinks not followed,
     /// bounded by the limits). Unusable files are recorded in the report.
     pub fn add_dir(&mut self, dir: &Path) -> std::io::Result<()> {
+        if self.root.is_none() {
+            self.root = Some(dir.to_path_buf());
+        }
         self.walk(dir, 0)
     }
 
@@ -811,16 +1418,34 @@ impl TemplateIndexBuilder {
             let i = u32::try_from(i).unwrap_or(u32::MAX);
             let a = longest_lit(&sh.raw).filter(|l| l.len() >= 3);
             let b = longest_lit(&sh.decoded).filter(|l| l.len() >= 3);
-            match (a, b) {
-                (Some(a), Some(b)) => {
-                    for l in [a, b] {
+            let anchors: Option<Vec<&[u8]>> = match (a, b) {
+                (Some(a), Some(b)) => Some(vec![a, b]),
+                // Only a payload list is distinctive: any of its items anchors the shape.
+                _ => sh.raw.iter().chain(&sh.decoded).find_map(|t| match t {
+                    Tok::OneOf(alt) if alt.items.iter().all(|i| i.len() >= 3) => Some(
+                        sh.raw
+                            .iter()
+                            .chain(&sh.decoded)
+                            .filter_map(|t| match t {
+                                Tok::OneOf(a) => Some(a.items.iter().map(Vec::as_slice)),
+                                _ => None,
+                            })
+                            .flatten()
+                            .collect(),
+                    ),
+                    _ => None,
+                }),
+            };
+            match anchors {
+                Some(anchors) => {
+                    for l in anchors {
                         let e = lits.entry(l.to_ascii_lowercase()).or_default();
                         if e.last() != Some(&i) {
                             e.push(i);
                         }
                     }
                 }
-                _ => unanchored.push(i),
+                None => unanchored.push(i),
             }
         }
         let (pats, shapes): (Vec<Vec<u8>>, Vec<Vec<u32>>) = lits.into_iter().unzip();
@@ -840,6 +1465,7 @@ impl TemplateIndexBuilder {
             net_pattern_shapes: net_shapes,
             cfg: self.cfg,
             max_body_bytes: self.limits.max_body_bytes,
+            max_target_bytes: self.limits.max_value_len,
             templates: self.templates,
             http: self.http,
             net: self.net,
@@ -864,14 +1490,20 @@ impl TemplateIndex {
     /// Contributions for every template whose request shape the observation matches (one
     /// per template, best shape).
     pub fn match_observation(&self, obs: &Observation) -> Vec<Contribution> {
-        let mut best: BTreeMap<u32, (f64, String)> = BTreeMap::new();
+        let mut best: BTreeMap<u32, Hit> = BTreeMap::new();
         if let Some(http) = &obs.http {
             let body = http
                 .body_prefix
                 .get(..http.body_prefix.len().min(self.max_body_bytes))
                 .unwrap_or_default();
-            let raw = origin_form(&http.target);
-            let decoded = url_decode(raw, usize::MAX);
+            // The work per shape grows with the target, which the sender chooses.
+            let target = origin_form(&http.target);
+            let target = target
+                .get(..target.len().min(self.max_target_bytes))
+                .unwrap_or_default();
+            let decoded = drop_empty_equals(&url_decode(target, usize::MAX), true);
+            let raw = drop_empty_equals(target, true);
+            let raw = raw.as_slice();
             let mut cands: Vec<u32> = self.http_unanchored.clone();
             if let Some(ac) = &self.http_ac {
                 for hay in [raw, decoded.as_slice()] {
@@ -891,9 +1523,13 @@ impl TemplateIndex {
                 if !sh.method.eq_ignore_ascii_case(&http.method) {
                     continue;
                 }
-                if !(glob_match(&sh.raw, raw) || glob_match(&sh.decoded, &decoded)) {
+                let mut specificity = if glob_match(&sh.raw, raw) {
+                    literal_len(&sh.raw)
+                } else if glob_match(&sh.decoded, &decoded) {
+                    literal_len(&sh.decoded)
+                } else {
                     continue;
-                }
+                };
                 let mut matched: Vec<String> = Vec::new();
                 for (name, lit) in &sh.header_markers {
                     let hit = http.headers.iter().any(|h| {
@@ -904,11 +1540,15 @@ impl TemplateIndex {
                     });
                     if hit {
                         matched.push(format!("header {name}"));
+                        specificity = specificity
+                            .saturating_add(name.len())
+                            .saturating_add(lit.as_ref().map_or(0, Vec::len));
                     }
                 }
                 for m in &sh.body_markers {
                     if memmem::find(body, m).is_some() {
                         matched.push(format!("body \"{}\"", String::from_utf8_lossy(m)));
+                        specificity = specificity.saturating_add(m.len());
                     }
                 }
                 if !sh.strong && matched.is_empty() {
@@ -928,17 +1568,26 @@ impl TemplateIndex {
                         matched.join(", ")
                     )
                 };
-                let e = best.entry(sh.template).or_insert((0.0, String::new()));
-                if conf > e.0 {
-                    *e = (conf, why);
-                }
+                record(
+                    &mut best,
+                    sh.template,
+                    Hit {
+                        confidence: conf,
+                        specificity,
+                        why,
+                    },
+                );
             }
         }
-        if !obs.payload.is_empty()
+        let payload = obs
+            .payload
+            .get(..obs.payload.len().min(self.max_body_bytes))
+            .unwrap_or_default();
+        if !payload.is_empty()
             && let Some(ac) = &self.net_ac
         {
             let mut cands: Vec<u32> = Vec::new();
-            for m in ac.find_overlapping_iter(&obs.payload) {
+            for m in ac.find_overlapping_iter(payload) {
                 if let Some(list) = self.net_pattern_shapes.get(m.pattern().as_usize()) {
                     cands.extend_from_slice(list);
                 }
@@ -952,19 +1601,31 @@ impl TemplateIndex {
                 if sh
                     .markers
                     .iter()
-                    .all(|m| memmem::find(&obs.payload, m).is_some())
+                    .all(|m| memmem::find(payload, m).is_some())
                 {
                     let conf = (self.cfg.base_confidence + self.cfg.marker_bonus)
                         .min(self.cfg.max_confidence);
-                    let e = best.entry(sh.template).or_insert((0.0, String::new()));
-                    if conf > e.0 {
-                        *e = (conf, "network payload markers matched".to_owned());
-                    }
+                    record(
+                        &mut best,
+                        sh.template,
+                        Hit {
+                            confidence: conf,
+                            specificity: sh.markers.iter().map(Vec::len).sum(),
+                            why: "network payload markers matched".to_owned(),
+                        },
+                    );
                 }
             }
         }
+        let top = best.values().map(|h| h.specificity).max().unwrap_or(0);
+        let ratio = self.cfg.min_specificity.clamp(0.0, 1.0);
+        best.retain(|_, h| h.specificity as f64 >= top as f64 * ratio);
+        if best.len() > self.cfg.max_labels {
+            best.clear();
+        }
         best.into_iter()
-            .filter_map(|(t, (conf, why))| {
+            .filter_map(|(t, hit)| {
+                let (conf, why) = (hit.confidence, hit.why);
                 let info = self.templates.get(t as usize)?;
                 let mut c = Contribution::new(SourceKind::ScannerTemplate, &info.id, conf);
                 c.title.clone_from(&info.name);
@@ -994,12 +1655,23 @@ mod tests {
         tokenize(
             s,
             &Subst {
-                vars: &BTreeMap::new(),
-                payloads: &BTreeMap::new(),
+                vars: &dsl::Vars::new(),
+                partial: &NO_PARTIAL,
+                payloads: &Payloads::new(),
                 max: 8,
             },
         )
         .remove(0)
+    }
+
+    fn lists(items: &[(&str, &[&str])]) -> Payloads {
+        items
+            .iter()
+            .map(|(k, v)| {
+                let v = v.iter().map(|i| i.as_bytes().to_vec()).collect();
+                ((*k).to_owned(), Arc::new(v))
+            })
+            .collect()
     }
 
     #[test]
@@ -1019,21 +1691,148 @@ mod tests {
 
     #[test]
     fn payload_expansion_is_bounded() {
-        let mut payloads = BTreeMap::new();
-        payloads.insert("p".to_owned(), vec!["/a".to_owned(), "/b".to_owned()]);
+        let payloads = lists(&[("p", &["/a", "/b"])]);
         let sub = Subst {
-            vars: &BTreeMap::new(),
+            vars: &dsl::Vars::new(),
+            partial: &NO_PARTIAL,
             payloads: &payloads,
             max: 8,
         };
         let v = tokenize("{{BaseURL}}{{p}}/x{{p}}", &sub);
         assert_eq!(v.len(), 4);
         let sub = Subst {
-            vars: &BTreeMap::new(),
+            vars: &dsl::Vars::new(),
+            partial: &NO_PARTIAL,
             payloads: &payloads,
             max: 3,
         };
-        assert_eq!(tokenize("{{p}}{{p}}", &sub).len(), 2);
+        // Past the budget the list stays one token that matches any of its items.
+        let v = tokenize("/{{p}}{{p}}", &sub);
+        assert_eq!(v.len(), 2);
+        assert!(v.iter().all(|t| matches!(t.last(), Some(Tok::OneOf(_)))));
+        assert!(glob_match(&v[0], b"//a/b"));
+        assert!(!glob_match(&v[0], b"//c/b"));
+    }
+
+    #[test]
+    fn helpers_are_evaluated_over_payloads() {
+        let payloads = lists(&[("p", &["a b", "c"])]);
+        let sub = Subst {
+            vars: &dsl::Vars::new(),
+            partial: &NO_PARTIAL,
+            payloads: &payloads,
+            max: 8,
+        };
+        let v = tokenize("/q={{url_encode(p)}}&x={{rand_int(1,2)}}", &sub);
+        assert_eq!(v.len(), 2);
+        assert!(glob_match(&v[0], b"/q=a+b&x=17"));
+        assert!(glob_match(&v[1], b"/q=c&x="));
+        // A nested placeholder is not evaluated here.
+        assert_eq!(
+            toks("/{{url_encode('{{interactsh-url}}')}}"),
+            vec![Tok::Lit(b"/".to_vec()), Tok::Wild]
+        );
+    }
+
+    #[test]
+    fn long_lists_are_never_cut() {
+        assert!(
+            Alt::new(
+                (0..MAX_ALT_ITEMS + 1)
+                    .map(|i| format!("{i}").into_bytes())
+                    .collect()
+            )
+            .is_none()
+        );
+        assert!(Alt::new(vec![vec![b'a'; MAX_ALT_BYTES + 1]]).is_none());
+        assert!(Alt::new(vec![Vec::new()]).is_none());
+    }
+
+    #[test]
+    fn one_of_matching() {
+        let alt = Tok::OneOf(Alt::new(vec![b"/ab".to_vec(), b"/abc".to_vec()]).unwrap());
+        let t = vec![alt.clone(), Tok::Lit(b"/z".to_vec())];
+        assert!(glob_match(&t, b"/abc/z"));
+        assert!(glob_match(&t, b"/ab/z"));
+        assert!(!glob_match(&t, b"/x/ab/z"));
+        let t = vec![Tok::Wild, alt, Tok::Wild, Tok::Lit(b"z".to_vec())];
+        assert!(glob_match(&t, b"/pre/abc??z"));
+        assert!(!glob_match(&t, b"/pre/abc??y"));
+        // Many candidate positions stay bounded and the end of a long target is kept.
+        let long = [b"/a".repeat(10_000), b"/abend".to_vec()].concat();
+        assert!(glob_match(
+            &[
+                Tok::Wild,
+                Tok::Lit(b"/a".to_vec()),
+                Tok::Lit(b"bend".to_vec())
+            ],
+            &long
+        ));
+    }
+
+    #[test]
+    fn empty_query_values() {
+        assert_eq!(drop_empty_equals(b"/a?x=&y=1&z=", true), b"/a?x&y=1&z");
+        assert_eq!(drop_empty_equals(b"/a=/b", true), b"/a=/b");
+        assert_eq!(drop_empty_equals(b"/a?x=", false), b"/a?x=");
+        let t = canonical_query(vec![
+            Tok::Lit(b"/a?m=&id=".to_vec()),
+            Tok::Wild,
+            Tok::Lit(b"&q=".to_vec()),
+        ]);
+        assert_eq!(
+            t,
+            vec![
+                Tok::Lit(b"/a?m&id=".to_vec()),
+                Tok::Wild,
+                Tok::Lit(b"&q".to_vec())
+            ]
+        );
+    }
+
+    #[test]
+    fn partly_constant_variables_keep_their_constant_parts() {
+        let v: Value = serde_yaml_ng::from_str(
+            "variables:\n  name: \"{{rand_base(8)}}.php\"\n  whole: \"{{randstr}}\"\n",
+        )
+        .unwrap();
+        let (vars, partial) = variables(&v);
+        assert!(vars.is_empty());
+        assert!(!partial.contains_key("whole"));
+        let toks = tokenize(
+            "/uploads/{{name}}",
+            &Subst {
+                vars: &vars,
+                partial: &partial,
+                payloads: &Payloads::new(),
+                max: 1,
+            },
+        );
+        assert_eq!(
+            toks,
+            vec![vec![
+                Tok::Lit(b"/uploads/".to_vec()),
+                Tok::Wild,
+                Tok::Lit(b".php".to_vec())
+            ]]
+        );
+    }
+
+    #[test]
+    fn request_lines() {
+        assert_eq!(
+            request_line("GET /a?q={{url_encode('x y')}} HTTP/1.1"),
+            Some(("GET".into(), "/a?q={{url_encode('x y')}}".into()))
+        );
+        assert_eq!(
+            request_line("GET /x' OR 1=1 HTTP/1.0"),
+            Some(("GET".into(), "/x' OR 1=1".into()))
+        );
+        assert_eq!(request_line("POST /p"), Some(("POST".into(), "/p".into())));
+        assert_eq!(request_line("GET"), None);
+        assert!(fixed_host("https://api.example.com/user"));
+        assert!(!fixed_host("http://{{Hostname}}/x"));
+        assert!(!fixed_host("{{BaseURL}}/x"));
     }
 
     #[test]

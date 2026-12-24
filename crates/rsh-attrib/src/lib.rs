@@ -49,6 +49,7 @@ mod classify;
 mod combine;
 mod condition;
 pub mod defaults;
+mod dsl;
 mod error;
 mod features;
 mod field;

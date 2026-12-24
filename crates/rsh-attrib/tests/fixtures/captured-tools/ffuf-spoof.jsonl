@@ -1,0 +1,1 @@
+{"body": "", "head": "GET /admin HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\nAccept-Encoding: gzip\r\n\r\n", "kind": "http", "run": "ffuf-spoof", "t_ms": 0}

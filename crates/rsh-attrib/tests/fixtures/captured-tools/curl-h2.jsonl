@@ -1,0 +1,4 @@
+{"body": "", "head": "GET / HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (Macintosh)\r\nAccept: */*\r\n\r\n", "kind": "http", "run": "curl-h2", "t_ms": 0}
+{"body": "", "head": "OPTIONS / HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (Macintosh)\r\nAccept: */*\r\n\r\n", "kind": "http", "run": "curl-h2", "t_ms": 11}
+{"body": "", "head": "GET /item?id=4 HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (Macintosh)\r\nAccept: */*\r\nReferer: http://10.237.77.10/\r\n\r\n", "kind": "http", "run": "curl-h2", "t_ms": 37}
+{"body": "", "head": "GET /robots.txt HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (Macintosh)\r\nAccept: */*\r\nAccept-Encoding: deflate, gzip, br, zstd\r\n\r\n", "kind": "http", "run": "curl-h2", "t_ms": 51}

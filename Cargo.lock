@@ -5003,6 +5003,7 @@ version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
+ "md-5 0.11.0",
  "memchr",
  "proptest",
  "regex",
@@ -5641,6 +5642,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2 0.11.3",
+ "socket2",
  "suppaftp",
  "tempfile",
  "thiserror 2.0.21",

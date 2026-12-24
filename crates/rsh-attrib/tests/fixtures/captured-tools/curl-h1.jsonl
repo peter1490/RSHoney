@@ -1,0 +1,4 @@
+{"body": "", "head": "GET / HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: curl/8.5.0\r\nAccept: */*\r\nAccept-Encoding: deflate, gzip, br, zstd\r\n\r\n", "kind": "http", "run": "curl-h1", "t_ms": 0}
+{"body": "", "head": "GET / HTTP/1.0\r\nHost: 10.237.77.10\r\nUser-Agent: curl/8.5.0\r\nAccept: */*\r\n\r\n", "kind": "http", "run": "curl-h1", "t_ms": 21}
+{"body": "", "head": "GET /admin HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: curl/8.5.0\r\nAccept: */*\r\nCookie: sid=1\r\n\r\n", "kind": "http", "run": "curl-h1", "t_ms": 41}
+{"ja4": "t13i3011h2_1d37bd780c83_4a92b58058e9", "kind": "tls", "run": "curl-h1", "t_ms": 54}

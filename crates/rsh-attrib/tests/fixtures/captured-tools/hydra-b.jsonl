@@ -1,0 +1,3 @@
+{"body": "", "head": "GET /login HTTP/1.0\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (Hydra)\r\n\r\n", "kind": "http", "run": "hydra-b", "t_ms": 0}
+{"body": "757365723d61646d696e26706173733d70617373776f7264", "head": "POST /login HTTP/1.0\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (Hydra)\r\nContent-Length: 24\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n", "kind": "http", "run": "hydra-b", "t_ms": 116}
+{"hassh": "742b4fd5532ca4f243aae081017fe8c5", "ident": "SSH-2.0-libssh_0.11.5", "kind": "ssh", "run": "hydra-b", "t_ms": 1734}

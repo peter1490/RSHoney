@@ -1,0 +1,1 @@
+{"kind": "line", "lines": ["USER admin", "PASS wrong"], "run": "pyftp-h1", "t_ms": 0}

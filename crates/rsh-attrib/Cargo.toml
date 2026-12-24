@@ -11,6 +11,7 @@ publish.workspace = true
 rsh-base = { workspace = true }
 aho-corasick = "1.1.5"
 base64 = { workspace = true }
+md-5 = { workspace = true }
 memchr = "2.8.4"
 regex = { workspace = true }
 regex-syntax = "0.8.12"

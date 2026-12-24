@@ -1,0 +1,5 @@
+{"body": "", "head": "GET /private/ HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: python-requests/2.32.3\r\nAccept-Encoding: gzip, deflate\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n", "kind": "http", "run": "requests-b", "t_ms": 0}
+{"body": "7b2275736572223a2022726f6f74222c202270617373223a202278227d", "head": "POST /login HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: python-requests/2.32.3\r\nAccept-Encoding: gzip, deflate\r\nAccept: */*\r\nConnection: keep-alive\r\nContent-Length: 29\r\nContent-Type: application/json\r\n\r\n", "kind": "http", "run": "requests-b", "t_ms": 0}
+{"body": "", "head": "HEAD / HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: python-requests/2.32.3\r\nAccept-Encoding: gzip, deflate\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n", "kind": "http", "run": "requests-b", "t_ms": 0}
+{"ja4": "t13i3012h1_1d37bd780c83_8537cf56674e", "kind": "tls", "run": "requests-b", "t_ms": 43}
+{"body": "", "head": "GET /item?id=7 HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: python-requests/2.32.3\r\nAccept-Encoding: gzip, deflate\r\nAccept: */*\r\nConnection: keep-alive\r\nX-Api-Key: abc\r\n\r\n", "kind": "http", "run": "requests-b", "t_ms": 121}

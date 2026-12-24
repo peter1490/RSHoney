@@ -1,0 +1,3 @@
+{"ja4": "t13i3011h2_1d37bd780c83_882d495ac381", "kind": "tls", "run": "wpscan-b", "t_ms": 0}
+{"body": "", "head": "GET / HTTP/1.1\r\nHost: 10.237.77.13\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate\r\nUser-Agent: Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 6.1; Trident/4.0)\r\nReferer: https://10.237.77.13/\r\n\r\n", "kind": "http", "run": "wpscan-b", "t_ms": 23}
+{"body": "", "head": "HEAD / HTTP/1.1\r\nHost: 10.237.77.13\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate\r\nUser-Agent: Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 6.1; Trident/4.0)\r\nReferer: https://10.237.77.13/\r\n\r\n", "kind": "http", "run": "wpscan-b", "t_ms": 23}

@@ -9,7 +9,8 @@ When nothing is known it says nothing rather than guess.
 
 It is a synchronous library with no I/O. Attribution itself does not allocate unboundedly,
 has no lock and no `async`. Everything an attacker could influence is bounded by `Limits`.
-The only file access is loading rule and template directories that the operator names.
+The only file access is loading rule and template directories that the operator names, and the
+payload files that templates under them refer to.
 
 The rule language and the other source formats are specified in
 [`SIGNATURES.md`](SIGNATURES.md).
@@ -38,6 +39,10 @@ The rule language and the other source formats are specified in
 * **Tool library**: tools are described by weighted indicators (user agents, header order,
   TLS/HTTP2 fingerprints given as strings, payload markers, request sequences, timing
   cadence). Indicators are sticky within a session and combine as `1 − Π(1 − w)`.
+  [`rules/tools.yaml`](rules/tools.yaml) describes 18 tools from recorded runs: curl, wget,
+  python-requests, Go `net/http`, Go `x/crypto/ssh`, zgrab2, nmap, masscan, nuclei, ffuf,
+  WhatWeb, WPScan, Nikto, sqlmap, hydra, libssh, OpenSSH and headless Chromium. Load it with
+  `Library::add_dir` like any rule directory.
 * **Source classification**: research scanner, own tooling, commodity bot, exploit sprayer,
   hands-on operator, targeted, or unknown. It works over session features and CIDR / ASN /
   forward-confirmed reverse-DNS / user-agent lists, and returns the class, the deciding
@@ -67,6 +72,7 @@ lib.add_yaml("pack-x.yaml", &text, &limits)?;
 // Scanner templates (lenient; skipped templates are reported, not fatal).
 let mut tb = TemplateIndexBuilder::new(TemplateConfig::default(), limits.clone());
 tb.add_dir(Path::new("/srv/templates"))?;                            // -> std::io::Result<()>
+// (`add_dir` sets the root that payload files are read from; with `add_yaml`, call set_root.)
 let (templates, report): (TemplateIndex, TemplateLoadReport) = tb.build();
 
 // Compile once, share as Arc<Attributor>.
@@ -117,6 +123,7 @@ evidence), `notes` and `session_furthest_stage`.
 | descriptor | type | where |
 |---|---|---|
 | signature / tool files | YAML, `version: 1` | SIGNATURES.md §1–5 |
+| shipped tool signatures | the same | `rules/tools.yaml` |
 | IDS records | EVE JSON lines | SIGNATURES.md §6, mapping `IdsMapping` |
 | scanner templates | community YAML format | SIGNATURES.md §7, `TemplateConfig` |
 | combination | `CombineConfig` (`max_uncertain_confidence`, `min_report_confidence`, `pack_route_confidence`) | SIGNATURES.md §8 |
@@ -128,44 +135,202 @@ evidence), `notes` and `session_furthest_stage`.
 
 Every configuration struct is serde-deserialisable with defaults and `deny_unknown_fields`.
 
-## Verified vs. not verified
+## Measured
 
-The crate ships **no real exploit or tool signatures** (rule R1). The only rules are the
-fictional `tests/fixtures/illustrative-*.yaml` (ExampleGate, `CVE-2099-*`,
-"Illustrative Scanner"), marked `UNVERIFIED — not captured from a reference system`.
+All numbers below come from the programs in `examples/`, run on 2026-12-24 (UTC) over traffic
+recorded on the rig of `capture/` (an internal Docker network without egress). They say what
+this crate does on that traffic; traffic from the internet will differ.
+
+### Scanner templates: what can be indexed
+
+`cargo run --release --example template_coverage -- <templates>` over nuclei-templates
+v10.5.4, the release `lab/tools` pins (MIT): 14 632 templates read, **8 688 (59.4 %)** give at
+least one request shape (15 207 HTTP and 187 network shapes).
+
+| block | templates | usable |
+|---|---|---|
+| `http` | 12 500 | 8 562 (68.5 %) |
+| `network` / `tcp` | 302 | 117 (38.7 %) |
+| `javascript` | 199 | 19 (9.5 %) |
+| `headless` | 224 | 15 (6.7 %) |
+| `code` | 961 | 12 (1.2 %) |
+| `ssl` | 42 | 1 |
+| `dns`, `file`, `websocket`, `workflow` | 34, 448, 1, 207 | 0 |
+
+The largest reasons for the rest: 2 771 HTTP templates send only generic requests (what tells
+them apart is the response matcher, which a request does not show); 909 are self-contained
+checks of a third-party host; `code`, `file` and `workflow` blocks send no request that could
+be matched. No template text is in the repository except the eight MIT templates of
+`tests/fixtures/captured-nuclei-3.11.1`, with their licence.
+
+### Scanner templates: how often a label is right
+
+`cargo run --release --example template_eval -- <templates> <labelled.jsonl> [<other.jsonl>…]`.
+The labelled requests are what nuclei 3.11.1 printed (`-debug-req`) when run one template at a
+time; `capture/nuclei_debug.py` labels each with its template. A label counts as right when
+that template sent a request with the same method, target and body.
+
+| | set A: every HTTP template | set B: CVE and vulnerability templates, a separate run |
+|---|---|---|
+| requests (of indexed templates) | 34 493 (33 784) | 8 786 (8 613) |
+| sender among the labels, by request | 23 117 (68.4 %) | 7 226 (83.9 %) |
+| sender among the labels, by template | 6 351 of 7 230 (87.8 %) | 4 006 of 4 677 (85.7 %) |
+| labels that are right | 24 393 of 25 078 (97.3 %) | 7 604 of 8 134 (93.5 %) |
+| right without / with a marker | 97.5 % / 95.5 % | 93.4 % / 93.8 % |
+| requests of unindexed templates that got a label | 90 of 709 | 22 of 173 |
+
+Recording set A again gave 34 520 requests, 68.5 % and 97.3 %: the engine's random values
+move single requests.
+
+Both sets come from templates that are in the index: they measure how well the reader
+reproduces what the engine sends, not how often another sender's request is mislabelled. For
+that there are only the small runs of other clients: curl, python-requests, Go, wget,
+Chromium and Firefox got no label; two of the three ffuf runs got labels on 4 of 15 requests
+(its word list holds paths that checks request, such as `server-status`).
+
+`min_specificity` and `max_labels` were chosen on set A
+(`MIN_SPECIFICITY=… MAX_LABELS=… template_eval …`); set B's templates are among set A's.
+
+| `min_specificity` | `max_labels` | sender among the labels | labels that are right |
+|---|---|---|---|
+| 0 | unlimited | 70.5 % | 15.1 % |
+| 0.9 | unlimited | 70.3 % | 70.8 % |
+| 0 | 5 | 61.7 % | 84.4 % |
+| **0.9** | **5** | **68.4 %** | **97.3 %** |
+| 0.9 | 10 | 69.6 % | 91.4 % |
+| 0.7 | 5 | 68.4 % | 95.3 % |
+
+### IDS records
+
+Suricata 7.0.10 and 8.0.8 with all 53 296 Emerging Threats open rules (all load) and the five
+rules of `capture/suricata/local.rules`, on the pcap of the CVE and vulnerability templates.
+`cargo run --release --example ids_eval -- <templates> <labelled.jsonl> <eve.json>…` joins
+each alert to the request that raised it:
+
+| the alert names a CVE from | Suricata 7.0.10 | Suricata 8.0.8 | default confidence |
+|---|---|---|---|
+| metadata or references: names the CVE sent for | 1 590 of 1 929 (82.4 %) | 1 605 of 1 938 (82.8 %) | 0.8 |
+| message text only | 16 of 18 | 12 of 14 | 0.6 |
+| nothing | 3 340 alerts | 3 324 alerts | 0.3 (no CVE) |
+
+Of 5 367 alerts, 41 (v7) and 52 (v8) could not be joined to a printed request; 39 named a CVE
+on a request of a template that is for none. The ET Open distribution is under the GPLv2 and
+BSD licences, which allow running it; of its rules, the captured records name only ones with
+sids in the BSD range 2000000–2799999 (licence beside the fixtures). The rule files are not
+in the repository.
+
+### Tool signatures
+
+`cargo run --release --example tool_eval -- rules <records.jsonl>…`, records made by
+`capture/extract.py`. A run is everything recorded under one label of `capture/capture.sh`
+(one or a few invocations of one tool), attributed as one session; the most confident tool is
+its answer.
+
+| runs | tool runs | named right | named wrong | unnamed | runs of no listed tool that got a tool |
+|---|---|---|---|---|---|
+| used to write the rules (other versions and options of each tool, and runs hiding the user agent) | 36 | 35 | 1 | 0 | 0 of 3 |
+| held out: recorded after `rules/tools.yaml` was frozen | 17 | 15 | 0 | 2 | 0 of 4 |
+
+* The wrong one is ffuf with a browser's user agent, named `go-http`: ffuf's requests are
+  those of Go's library.
+* The unnamed held-out runs are ffuf with `HEAD`, an extra header and a browser user agent,
+  and sqlmap with `--random-agent` and a cookie.
+* Below the right tool, a run may list others. The library a tool is built on is expected
+  (`go-http` for ffuf and nuclei, `libssh` for hydra, `go-ssh` for zgrab2). Two runs also
+  list `curl` (0.55, on its header layout) below the right tool: that is wrong.
+* The threshold `tool_min_confidence` gives the same result from 0.2 to 0.5; at 0.6 the
+  held-out result is 13 named and 4 unnamed.
+* Per single request the result is weaker (`tool_eval` prints both matrices): a request that
+  carries no trace of its sender is left unnamed.
+
+Confusion matrix. "Runs" lists the answer per run; "requests" counts each request or
+connection attributed alone, as right / named as another / unnamed.
+
+| actual | runs for the rules | held-out runs | requests for the rules | held-out requests |
+|---|---|---|---|---|
+| curl | curl 3 | curl 2 | 13 / 0 / 3 | 8 / 0 / 2 |
+| wget | wget 2 | wget 1 | 5 / 0 / 2 | 3 / 0 / 0 |
+| python-requests | python-requests 3 | python-requests 1 | 13 / 0 / 3 | 4 / 0 / 1 |
+| go-http | go-http 2 | go-http 1 | 8 / 0 / 2 | 3 / 0 / 0 |
+| zgrab2 | zgrab2 2 | zgrab2 1 | 3 / 2 go-ssh / 3 | 1 / 1 go-ssh, 1 go-http / 1 |
+| nmap | nmap 2 | nmap 1 | 3428 / 0 / 115 | 7 / 0 / 5 |
+| masscan | masscan 2 | masscan 1 | 4 / 0 / 0 | 1 / 0 / 0 |
+| nuclei | nuclei 3 | nuclei 1 | 5034 / 159 go-http, 1 curl / 229 | 762 / 353 go-http / 228 |
+| ffuf | ffuf 2, go-http 1 | unnamed 1 | 30 / 15 go-http / 5 | 0 / 0 / 15 |
+| whatweb | whatweb 2 | whatweb 1 | 2 / 0 / 1 | 851 / 0 / 1 |
+| wpscan | wpscan 2 | wpscan 1 | 1715 / 0 / 3 | 755 / 0 / 0 |
+| nikto | nikto 2 | nikto 1 | 6298 / 0 / 664 | 384 / 0 / 382 |
+| sqlmap | sqlmap 3 | unnamed 1 | 129 / 0 / 42 | 0 / 0 / 24 |
+| hydra | hydra 2 | hydra 1 | 90 / 10 libssh / 4 | 30 / 0 / 32 |
+| openssh | openssh 1 | openssh 1 | 1 / 0 / 0 | 1 / 0 / 0 |
+| headless-chrome | headless-chrome 2 | headless-chrome 1 | 11 / 0 / 4 | 3 / 0 / 0 |
+| no listed tool: Chromium with a normal user agent, Firefox, an FTP client, urllib | unnamed 3 | unnamed 4 | all 15 unnamed | all 9 unnamed |
+
+The held-out runs were recorded by the person who wrote the rules, on the same rig, with the
+same tool builds. They test that the rules do not depend on the recorded options, not that
+they hold for other versions.
+
+## Verified vs. not verified
 
 Verified by tests: the language semantics (every operator, transform and field, error
 messages and locations), obfuscation variants and near misses, sequences, windows, session
-bounds, combination arithmetic, classifier decisions on synthetic sessions, and no-panic / bounded-time properties on arbitrary observations,
-rule files, IDS records and templates. A throughput test with 5 000 generated rules
-(`tests/bench.rs`) exists and is left out of the normal run.
+bounds, combination arithmetic, classifier decisions on synthetic sessions, and no-panic /
+bounded-time properties on arbitrary observations, rule files, IDS records, templates and
+template expressions. `tests/bench.rs` loads 5 000 generated rules and prints the times.
+
+Compared with real systems:
+
+| what | against | test |
+|---|---|---|
+| EVE alert reader, default metadata keys and reference URLs | records of Suricata 7.0.10 and 8.0.8 | `tests/captured_suricata.rs` |
+| template reader on the requests the engine sends | 15 requests of nuclei 3.11.1 from 8 templates | `tests/captured_templates.rs` |
+| `rules/tools.yaml` | 60 recorded runs, sampled to a few records each | `tests/captured_tools.rs` |
 
 **Not verified against a real system:**
 
-* The EVE alert layout and the default metadata keys (`cve`, `mitre_technique_id`,
-  `cve,…` references) were written from the format's public documentation. They were not
-  captured from a running sensor.
-* The scanner-template reader follows the community format as publicly documented. It was
-  not run against the real template corpus, so the share of templates that yield a usable
-  shape is unknown. The `generic_headers` list and the marker thresholds are judgement
-  calls.
-* Every confidence default (0.3 / 0.4 / 0.5 / 0.6 / 0.7, marker bonus, classifier weights
-  and thresholds) is a starting point to be calibrated on labelled lab traffic (docs/06
-  §4.5). None was measured. They are named constants in `rsh_attrib::defaults`, each the
-  default of one documented configuration field.
+* No vulnerability signature ships: the only signature rules besides `rules/tools.yaml` are
+  the fictional `tests/fixtures/illustrative-*.yaml` (`CVE-2099-*`), marked `UNVERIFIED`.
+* The classifier weights and thresholds, the pack-route confidence, `unlabelled_confidence`,
+  the marker thresholds and the `generic_headers` list were not measured. All defaults are
+  named constants in `rsh_attrib::defaults`.
+* Template attribution was measured on nuclei only, and only over HTTP. Network and headless
+  shapes were not measured on traffic.
+* The tool signatures cover one build of each tool per variant, listed in
+  `tests/fixtures/captured-tools/PROVENANCE.md`. A tool that sends the same bytes as another
+  program cannot be told apart from it.
 * The feature definitions (adaptation = reuse of a token a response disclosed; organisation
   names = configured terms, domains and user names not disclosed by the decoy; interactive
   commands = commands on `interactive_protocols` or at the interactive stage; automatic
   follow-up = payload or execution stage within `follow_up_window_ms` of a trigger) are
   judgement calls, not measured on real sessions.
 
+## Capture rig
+
+```
+export WORK=<scratch directory> NUCLEI_TEMPLATES=<lab/out/cache/tools/nuclei-templates-10.5.4>
+capture/up.sh                     # nginx, OpenSSH, vsftpd and a TLS terminator, no egress
+capture/capture.sh                # the runs the rules were written from
+capture/capture.sh held-out       # the held-out runs
+capture/capture.sh nuclei-http nuclei-cves nuclei-fixtures     # labelled template requests
+python3 -I capture/extract.py "$WORK/pcap" records.jsonl     # pcaps to records (needs tshark)
+capture/suricata/run.sh <image> <rules> <out> <pcap>…         # EVE records of a pcap
+capture/down.sh
+```
+
+It needs root (tcpdump on the Docker bridge), Docker, tshark, the tools installed on the host
+(nmap, masscan, hydra, ffuf, sqlmap, Nikto, curl) and the variables at the top of
+`capture/capture.sh`.
+
 ## Known gaps
 
-* No real signatures, tool descriptors or calibrated confidences: these come from the lab
-  pipeline and vuln packs.
-* Template support covers `http` / `requests` (`path`, `raw`) and `network` / `tcp` inputs.
-  DSL matchers, multi-step flows, `headless`, `dns`, `file`, `code` and fuzzing blocks are
-  ignored. Wildcards are coarse (`{{…}}` → any bytes).
+* No vulnerability signatures: these come from the lab pipeline and vuln packs.
+* Tool signatures were not recorded for browsers other than headless Chromium, for Burp,
+  ZAP, Metasploit, gobuster, feroxbuster or dirsearch.
+* Template support covers `http` / `requests`, `headless` navigation and `network` / `tcp`
+  inputs. Response matchers, multi-step flows and dynamic values, `dns`, `file`, `code`,
+  `ssl` and `websocket` blocks are not read. Wildcards are coarse (any bytes).
+* The work of template matching grows with the length of the request target; only its first
+  `max_value_len` (64 KiB) bytes are matched.
 * A regex with no literal that every match must contain (`\d+x?`, or one whose only letters
   have non-ASCII case forms under `(?i)`) is verified on every observation of its protocol
   (counted in `MatcherStats::unfiltered_units`).

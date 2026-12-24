@@ -1,0 +1,230 @@
+//! Measures template attribution on requests whose sender is known.
+//!
+//! ```text
+//! cargo run --release --example template_eval -- <templates dir> <labelled.jsonl> [<other.jsonl>…]
+//! ```
+//!
+//! `labelled.jsonl` holds requests labelled with the template that sent them (see
+//! `capture/nuclei_debug.py`); the other files hold requests of other clients (the records of
+//! `capture/extract.py`), where any template label is counted. Only counts and template ids
+//! are printed.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use rsh_attrib::{
+    HttpHeader, HttpObservation, Limits, Observation, TemplateConfig, TemplateIndex,
+    TemplateIndexBuilder,
+};
+use serde_json::Value;
+
+fn unhex(s: &str) -> Vec<u8> {
+    s.as_bytes()
+        .chunks_exact(2)
+        .filter_map(|p| u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok())
+        .collect()
+}
+
+fn latin1(s: &str) -> Vec<u8> {
+    s.chars()
+        .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
+        .collect()
+}
+
+/// Method, target, headers and body of one record of either format.
+fn request(v: &Value) -> Option<HttpObservation> {
+    let mut http = HttpObservation {
+        body_prefix: unhex(v.get("body").and_then(Value::as_str).unwrap_or_default()),
+        ..HttpObservation::default()
+    };
+    if let Some(head) = v.get("head").and_then(Value::as_str) {
+        let mut lines = head.split("\r\n");
+        let mut first = lines.next()?.split(' ');
+        http.method = first.next()?.to_owned();
+        http.target = latin1(first.next()?);
+        for l in lines {
+            if let Some((n, val)) = l.split_once(':') {
+                http.headers.push(HttpHeader::new(n, latin1(val.trim())));
+            }
+        }
+    } else {
+        http.method = v.get("method")?.as_str()?.to_owned();
+        http.target = latin1(v.get("target")?.as_str()?);
+        for h in v.get("headers")?.as_array()? {
+            let name = h.get(0)?.as_str()?;
+            let value = h.get(1)?.as_str()?;
+            http.headers.push(HttpHeader::new(name, latin1(value)));
+        }
+    }
+    Some(http)
+}
+
+fn load(path: &str) -> Vec<(String, HttpObservation)> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+        eprintln!("{path}: {e}");
+        std::process::exit(2);
+    });
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|v| {
+            let label = v
+                .get("template")
+                .or_else(|| v.get("run"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            request(&v).map(|r| (label, r))
+        })
+        .collect()
+}
+
+/// Template ids labelling the request, with the confidence of each label.
+fn matched(index: &TemplateIndex, http: &HttpObservation) -> BTreeMap<String, f64> {
+    let obs = Observation {
+        protocol: "http".into(),
+        http: Some(http.clone()),
+        ..Observation::default()
+    };
+    index
+        .match_observation(&obs)
+        .into_iter()
+        .map(|c| (c.id, c.confidence))
+        .collect()
+}
+
+fn percent(a: usize, b: usize) -> f64 {
+    if b == 0 {
+        0.0
+    } else {
+        a as f64 * 100.0 / b as f64
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [dir, labelled, others @ ..] = args.as_slice() else {
+        eprintln!("usage: template_eval <templates dir> <labelled.jsonl> [<other.jsonl>…]");
+        std::process::exit(2);
+    };
+    let limits = Limits {
+        max_template_files: usize::MAX,
+        ..Limits::default()
+    };
+    let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse().ok());
+    let mut cfg = TemplateConfig::default();
+    if let Some(v) = env("MIN_SPECIFICITY") {
+        cfg.min_specificity = v;
+    }
+    if let Some(v) = env("MAX_LABELS") {
+        cfg.max_labels = v as usize;
+    }
+    let mut builder = TemplateIndexBuilder::new(cfg, limits);
+    if let Err(e) = builder.add_dir(Path::new(dir)) {
+        eprintln!("{dir}: {e}");
+        std::process::exit(2);
+    }
+    let (index, report) = builder.build();
+    println!(
+        "index: {} templates, {} HTTP shapes",
+        index.templates().len(),
+        report.http_shapes
+    );
+    let indexed: BTreeSet<&str> = index.templates().iter().map(|t| t.id.as_str()).collect();
+
+    let requests = load(labelled);
+    // Templates that send byte-identical requests cannot be told apart.
+    let key = |h: &HttpObservation| (h.method.clone(), h.target.clone(), h.body_prefix.clone());
+    let mut senders: BTreeMap<_, BTreeSet<String>> = BTreeMap::new();
+    for (t, h) in &requests {
+        senders.entry(key(h)).or_default().insert(t.clone());
+    }
+    let mut total_indexed = 0usize;
+    let mut hit = 0usize;
+    let mut any = 0usize;
+    let mut labels = 0usize;
+    let mut own_labels = 0usize;
+    // (right, all) labels without and with a matched marker.
+    let mut by_marker = [(0usize, 0usize); 2];
+    let mut sizes = [0usize; 4];
+    let mut unindexed_labelled = 0usize;
+    let mut templates_seen: BTreeSet<&str> = BTreeSet::new();
+    let mut templates_hit: BTreeSet<&str> = BTreeSet::new();
+    for (t, h) in &requests {
+        let m = matched(&index, h);
+        let group = senders.get(&key(h));
+        labels += m.len();
+        for (x, confidence) in &m {
+            let own = group.is_some_and(|g| g.contains(x));
+            own_labels += usize::from(own);
+            let marked = usize::from(*confidence > TemplateConfig::default().base_confidence);
+            by_marker[marked].0 += usize::from(own);
+            by_marker[marked].1 += 1;
+        }
+        if indexed.contains(t.as_str()) {
+            total_indexed += 1;
+            templates_seen.insert(t);
+            any += usize::from(!m.is_empty());
+            if m.contains_key(t) {
+                hit += 1;
+                templates_hit.insert(t);
+                let bucket = match m.len() {
+                    1 => 0,
+                    2..=5 => 1,
+                    6..=20 => 2,
+                    _ => 3,
+                };
+                sizes[bucket] += 1;
+            }
+        } else {
+            unindexed_labelled += usize::from(!m.is_empty());
+        }
+    }
+    let unindexed = requests.len() - total_indexed;
+    println!(
+        "requests: {} ({total_indexed} from indexed templates, {unindexed} from others)",
+        requests.len()
+    );
+    println!(
+        "sender among the labels: {hit} of {total_indexed} requests ({:.1}%), {} of {} templates ({:.1}%)",
+        percent(hit, total_indexed),
+        templates_hit.len(),
+        templates_seen.len(),
+        percent(templates_hit.len(), templates_seen.len())
+    );
+    println!("any label: {any} of {total_indexed} requests of indexed templates");
+    println!(
+        "labels of templates that send this very request: {own_labels} of {labels} ({:.1}%)",
+        percent(own_labels, labels)
+    );
+    for (what, (right, all)) in ["without a marker", "with a marker"].iter().zip(by_marker) {
+        println!("  {what}: {right} of {all} ({:.1}%)", percent(right, all));
+    }
+    println!(
+        "labels per request when the sender is among them: 1: {}, 2-5: {}, 6-20: {}, >20: {}",
+        sizes[0], sizes[1], sizes[2], sizes[3]
+    );
+    println!(
+        "requests of unindexed templates that got a label: {unindexed_labelled} of {unindexed}"
+    );
+
+    for path in others {
+        let reqs = load(path);
+        let mut runs: BTreeMap<String, (usize, usize, BTreeSet<String>)> = BTreeMap::new();
+        for (run, h) in &reqs {
+            let m = matched(&index, h);
+            let e = runs.entry(run.clone()).or_default();
+            e.0 += 1;
+            e.1 += usize::from(!m.is_empty());
+            e.2.extend(m.into_keys());
+        }
+        println!("{path}:");
+        for (run, (n, with, ids)) in runs {
+            let shown: Vec<&str> = ids.iter().map(String::as_str).take(5).collect();
+            println!(
+                "  {run:<16} {with:>5} of {n:>5} requests labelled, {} distinct templates {}",
+                ids.len(),
+                shown.join(",")
+            );
+        }
+    }
+}

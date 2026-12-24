@@ -1,0 +1,5 @@
+[
+  {"mtu": 1500, "label": "Ethernet"},
+  {"mtu": 1450, "label": "VXLAN over Ethernet (IPv4)"},
+  {"mtu": 65535, "label": "Linux loopback"}
+]

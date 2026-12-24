@@ -1,0 +1,5 @@
+{"body": "", "head": "GET / HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: curl/8.5.0\r\nAccept: */*\r\n\r\n", "kind": "http", "run": "curl-a", "t_ms": 0}
+{"body": "757365723d61646d696e26706173733d61646d696e", "head": "POST /login HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: curl/8.5.0\r\nAccept: */*\r\nContent-Length: 21\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n", "kind": "http", "run": "curl-a", "t_ms": 73}
+{"body": "", "head": "HEAD / HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: curl/8.5.0\r\nAccept: */*\r\n\r\n", "kind": "http", "run": "curl-a", "t_ms": 97}
+{"ja4": "t13i3011h2_1d37bd780c83_4a92b58058e9", "kind": "tls", "run": "curl-a", "t_ms": 117}
+{"body": "", "head": "GET /admin HTTP/1.1\r\nHost: 10.237.77.10\r\nAuthorization: Basic YWRtaW46d3Jvbmc=\r\nUser-Agent: curl/8.5.0\r\nAccept: */*\r\n\r\n", "kind": "http", "run": "curl-a", "t_ms": 148}

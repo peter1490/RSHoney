@@ -1,0 +1,4 @@
+{"ja4": "t13d301200_1d37bd780c83_ecd0401ec68b", "kind": "tls", "run": "hydra-h1", "t_ms": 0}
+{"body": "", "head": "HEAD /admin HTTP/1.1\r\nHost: 10.237.77.13\r\nConnection: close\r\nAuthorization: Basic YWRtaW46MTIzNDU2\r\nUser-Agent: Mozilla/4.0 (Hydra)\r\n\r\n", "kind": "http", "run": "hydra-h1", "t_ms": 39}
+{"kind": "line", "lines": ["USER guest", "PASS password", "USER guest", "PASS admin", "USER guest", "PASS changeme"], "run": "hydra-h1", "t_ms": 2616}
+{"kind": "line", "lines": ["USER guest", "PASS 123456", "USER guest", "PASS letmein", "USER guest", "PASS qwerty"], "run": "hydra-h1", "t_ms": 2616}

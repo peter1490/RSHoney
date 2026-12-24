@@ -1,16 +1,22 @@
 //! Every default confidence, weight and threshold of the crate, by name.
 //!
 //! Each constant is the default of one configuration field (named in its documentation), so
-//! a deployment can override any of them and a reader can find them all in one place. None
-//! was measured: they are starting points to calibrate on labelled lab traffic (docs/06
-//! §4.5).
+//! a deployment can override any of them and a reader can find them all in one place.
+//!
+//! The template and IDS constants were set from labelled lab traffic (docs/06 §4.5): requests
+//! of nuclei 3.11.1 labelled with the template that sent them, and the alerts Suricata raised
+//! on them (`README.md`, "Measured"). The tool threshold was checked against the captured
+//! tool runs. The classifier weights and the other constants were not measured: they are
+//! starting points.
 
 // ---------------------------------------------------------------------------------------------
 // Attributor (`AttributorConfig`)
 // ---------------------------------------------------------------------------------------------
 
 /// `AttributorConfig::tool_min_confidence`: smallest combined confidence for a tool to be
-/// reported (a tool's own `min_confidence` overrides it).
+/// reported (a tool's own `min_confidence` overrides it). With `rules/tools.yaml`, every
+/// value from 0.2 to 0.5 gave the same result on the recorded runs; 0.6 lost tools whose
+/// user agent was changed.
 pub const TOOL_MIN_CONFIDENCE: f64 = 0.5;
 /// `AttributorConfig::stage_min_confidence`: smallest finding confidence that may advance a
 /// session's furthest stage.
@@ -37,11 +43,13 @@ pub const PACK_ROUTE_CONFIDENCE: f64 = 0.3;
 // ---------------------------------------------------------------------------------------------
 
 /// `IdsMapping::structured_confidence`: an IDS alert whose vulnerability comes from metadata
-/// or references.
-pub const IDS_STRUCTURED_CONFIDENCE: f64 = 0.6;
+/// or references. Measured: 1605 of 1938 such alerts (82.8 %) named the CVE the request was
+/// sent for.
+pub const IDS_STRUCTURED_CONFIDENCE: f64 = 0.8;
 /// `IdsMapping::message_confidence`: an IDS alert whose vulnerability comes only from the
-/// message text.
-pub const IDS_MESSAGE_CONFIDENCE: f64 = 0.4;
+/// message text. Measured: 12 of 14 (85.7 %), too few alerts to trust, so set below the
+/// structured value.
+pub const IDS_MESSAGE_CONFIDENCE: f64 = 0.6;
 /// `IdsMapping::unlabelled_confidence`: an IDS alert naming no vulnerability.
 pub const IDS_UNLABELLED_CONFIDENCE: f64 = 0.3;
 
@@ -49,12 +57,19 @@ pub const IDS_UNLABELLED_CONFIDENCE: f64 = 0.3;
 // Scanner templates (`TemplateConfig`)
 // ---------------------------------------------------------------------------------------------
 
-/// `TemplateConfig::base_confidence`: a request-shape match.
-pub const TEMPLATE_BASE_CONFIDENCE: f64 = 0.5;
-/// `TemplateConfig::marker_bonus`: added when a header or body marker also matched.
-pub const TEMPLATE_MARKER_BONUS: f64 = 0.15;
+/// `TemplateConfig::base_confidence`: a request-shape match. Measured precision of a label
+/// is 93 % to 97 %, on requests produced by the indexed templates themselves; set well below
+/// that, since other senders were not measured.
+pub const TEMPLATE_BASE_CONFIDENCE: f64 = 0.7;
+/// `TemplateConfig::marker_bonus`: added when a header or body marker also matched. Labels
+/// with a marker were not measurably more often right, so it is small.
+pub const TEMPLATE_MARKER_BONUS: f64 = 0.05;
 /// `TemplateConfig::max_confidence`: ceiling of template matches.
-pub const TEMPLATE_MAX_CONFIDENCE: f64 = 0.7;
+pub const TEMPLATE_MAX_CONFIDENCE: f64 = 0.8;
+/// `TemplateConfig::min_specificity`: share of the most specific match a match needs.
+pub const TEMPLATE_MIN_SPECIFICITY: f64 = 0.9;
+/// `TemplateConfig::max_labels`: more matching templates than this name none of them.
+pub const TEMPLATE_MAX_LABELS: usize = 5;
 
 // ---------------------------------------------------------------------------------------------
 // Source classifier (`ClassifierConfig`)

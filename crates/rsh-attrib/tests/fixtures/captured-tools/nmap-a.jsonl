@@ -1,0 +1,16 @@
+{"body": "", "head": "GET / HTTP/1.0\r\n\r\n", "kind": "http", "run": "nmap-a", "t_ms": 158}
+{"ja4": "ts3i200000_1a40976cc687_e3b0c44298fc", "kind": "tls", "run": "nmap-a", "t_ms": 158}
+{"ja4": "t13i781000_ab95583b6d39_d41ae481755e", "kind": "tls", "run": "nmap-a", "t_ms": 6164}
+{"body": "", "head": "GET /.git/HEAD HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (compatible; Nmap Scripting Engine; https://nmap.org/book/nse.html)\r\nConnection: close\r\n\r\n", "kind": "http", "run": "nmap-a", "t_ms": 12182}
+{"body": "", "head": "OPTIONS / HTTP/1.1\r\nAccess-Control-Request-Method: HEAD\r\nHost: 10.237.77.10\r\nOrigin: example.com\r\nUser-Agent: Mozilla/5.0 (compatible; Nmap Scripting Engine; https://nmap.org/book/nse.html)\r\nConnection: close\r\n\r\n", "kind": "http", "run": "nmap-a", "t_ms": 12188}
+{"kind": "line", "lines": ["SYST", "USER anonymous", "PASS IEUser@", "STAT", "QUIT"], "run": "nmap-a", "t_ms": 12188}
+{"body": "", "head": "OPTIONS / HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (compatible; Nmap Scripting Engine; https://nmap.org/book/nse.html)\r\nConnection: close\r\n\r\n", "kind": "http", "run": "nmap-a", "t_ms": 12189}
+{"body": "", "head": "PROPFIND / HTTP/1.1\r\nDepth: 0\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (compatible; Nmap Scripting Engine; https://nmap.org/book/nse.html)\r\nConnection: close\r\n\r\n", "kind": "http", "run": "nmap-a", "t_ms": 12192}
+{"ident": "SSH-1.5-NmapNSE_1.0", "kind": "ssh", "run": "nmap-a", "t_ms": 12193}
+{"body": "", "head": "MOFP / HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (compatible; Nmap Scripting Engine; https://nmap.org/book/nse.html)\r\nConnection: close\r\n\r\n", "kind": "http", "run": "nmap-a", "t_ms": 12283}
+{"kind": "line", "lines": ["USER anonymous", "PASS IEUser@", "QUIT"], "run": "nmap-a", "t_ms": 12289}
+{"ident": "SSH-1.5-Nmap-SSH1-Hostkey", "kind": "ssh", "run": "nmap-a", "t_ms": 12289}
+{"kind": "line", "lines": ["USER anonymous", "PASS IEUser@"], "run": "nmap-a", "t_ms": 12405}
+{"hassh": "e788c657d1a22971d5026526ffd2e918", "ident": "SSH-2.0-Nmap-SSH2-Hostkey", "kind": "ssh", "run": "nmap-a", "t_ms": 12456}
+{"ja4": "t12i0502h9_7f27215065b1_e5744cedd59f", "kind": "tls", "run": "nmap-a", "t_ms": 15826}
+{"ja4": "t13i080400_29ed02898241_7ec14cb91cd4", "kind": "tls", "run": "nmap-a", "t_ms": 15826}

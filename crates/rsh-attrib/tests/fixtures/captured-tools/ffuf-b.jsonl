@@ -1,0 +1,2 @@
+{"ja4": "t13i190900_9dc949149365_e7c285222651", "kind": "tls", "run": "ffuf-b", "t_ms": 0}
+{"body": "783d31", "head": "POST /item?.git/config=1 HTTP/1.1\r\nHost: 10.237.77.13\r\nUser-Agent: Fuzz Faster U Fool v2.1.0-dev\r\nContent-Length: 3\r\nAccept-Encoding: gzip\r\n\r\n", "kind": "http", "run": "ffuf-b", "t_ms": 40}

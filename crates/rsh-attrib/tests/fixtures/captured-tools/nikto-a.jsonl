@@ -1,0 +1,6 @@
+{"body": "", "head": "HEAD / HTTP/1.1\r\nHost: 10.237.77.10\r\nConnection: Keep-Alive\r\nUser-Agent: Mozilla/5.00 (Nikto/2.1.5) (Evasions:None) (Test:Port Check)\r\n\r\n", "kind": "http", "run": "nikto-a", "t_ms": 0}
+{"body": "", "head": "GET / HTTP/1.1\r\nUser-Agent: Mozilla/5.00 (Nikto/2.1.5) (Evasions:None) (Test:getinfo)\r\nHost: 10.237.77.10\r\nConnection: Keep-Alive\r\n\r\n", "kind": "http", "run": "nikto-a", "t_ms": 0}
+{"body": "", "head": "GET / HTTP/1.1\r\nHost: 10.237.77.10\r\nConnection: Keep-Alive\r\nUser-Agent: Mozilla/5.00 (Nikto/2.1.5) (Evasions:None) (Test:map_codes)\r\n\r\n", "kind": "http", "run": "nikto-a", "t_ms": 0}
+{"body": "", "head": "GET / HTTP/1.1\r\nUser-Agent: Mozilla/5.00 (Nikto/2.1.5) (Evasions:None) (Test:robots)\r\nHost: 10.237.77.10\r\nConnection: Keep-Alive\r\n\r\n", "kind": "http", "run": "nikto-a", "t_ms": 0}
+{"body": "", "head": "GET /robots.txt HTTP/1.1\r\nUser-Agent: Mozilla/5.00 (Nikto/2.1.5) (Evasions:None) (Test:robots)\r\nConnection: Keep-Alive\r\nHost: 10.237.77.10\r\n\r\n", "kind": "http", "run": "nikto-a", "t_ms": 0}
+{"body": "", "head": "GET /private/ HTTP/1.1\r\nUser-Agent: Mozilla/5.00 (Nikto/2.1.5) (Evasions:None) (Test:)\r\nHost: 10.237.77.10\r\nConnection: Keep-Alive\r\n\r\n", "kind": "http", "run": "nikto-a", "t_ms": 0}

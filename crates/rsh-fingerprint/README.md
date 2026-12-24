@@ -85,7 +85,8 @@ server_string(&ParsedHttp2Server);  http2_server_fingerprint(bytes, &Http2Limits
 parse_packet(bytes) -> TcpPacket;  signature(&p) -> TcpSignature;  tcp_fingerprint(bytes)
 signature_with_peer_mss(&p, Option<u16>);  window_form(..) -> WindowForm
 syn_ack_fingerprint(syn_ack, Option<syn>) -> Fingerprint   // lab role; errors on anything else
-inferred_mtu(mss, ip_version);  link_type(mtu, &[MtuLabel]);  parse_udp_packet(bytes) -> UdpPacket
+inferred_mtu(mss, ip_version);  link_type(mtu, &[MtuLabel]);  measured_mtu_labels() -> Vec<MtuLabel>
+parse_udp_packet(bytes) -> UdpPacket
 [ja4plus] ja4t(&p), ja4t_fingerprint(bytes)
 // JA4+ connection and protocol fingerprints (ja4plus::, feature ja4plus)
 Ja4Ssh::new(Ja4SshConfig).push(&TcpPacket) -> Option<String>;  ja4ssh(&[TcpPacket], cfg)
@@ -198,7 +199,8 @@ decoded against the table the earlier ones, PUSH_PROMISE included, built.
   `mss*N`. Otherwise the decimal window is written. `raw_window_signature()` (detail
   `raw_window`) keeps the decimal form.
 * MTU inference follows `fp_mtu.c`: MSS + 40 (IPv4) or + 60 (IPv6), exact-match lookup in a
-  caller-supplied `[MtuLabel]` table. No table is shipped.
+  `[MtuLabel]` table. The shipped one (`data/mtu-linux.json`, `measured_mtu_labels()`) holds
+  only what was measured: Ethernet 1500, VXLAN over Ethernet 1450, Linux loopback 65535.
 * `olayout` uses `eol+N`, `nop`, `mss`, `ws`, `sok`, `sack`, `ts`, and `?K` for any other
   kind K.
 * Quirks are written in this order: `df,id+,id-,ecn,0+,flow,seq-,ack+,ack-,uptr+,urgf+,pushf+,ts1-,ts2+,opt+,exws,bad`.
@@ -219,22 +221,22 @@ decoys.** It never takes a target from attacker input.
 
 | Fingerprint | Status | Evidence |
 |---|---|---|
-| JA3 | **Published vectors** | Both salesforce/ja3 README strings and MD5s, from strings and from ClientHello bytes |
-| JA3S | **Published vectors** | Both JA3S MD5s in the ja3 README (`623de93d…`, `80b3a14b…`). The README publishes no input strings; they were recovered by MD5 pre-image search (`769,49172,65281-11`, `771,60,65281`) and rebuilt as ServerHello bytes. A third case is hand-derived |
-| JA4 | **Published vectors** | JA4.md example: `ja4`, `ja4_r`, `ja4_o`, `ja4_ro`, the no-signature-algorithm hash `6d807ffa2a79`, and the spec's ALPN examples |
-| HASSH | **Published vector** | Cyberduck `8a8ae540…` (hassh README), from payload, packet and stream |
-| hasshServer | Hand-derived | The README publishes hashes only. Same code path as HASSH apart from the direction |
+| JA3 | **Published vectors, reference-checked** | Both salesforce/ja3 README strings and MD5s, from strings and from ClientHello bytes; 23 recorded hellos equal tshark 4.2.2 (`tests/captured_vectors.rs`) |
+| JA3S | **Published vectors** | Both JA3S MD5s in the ja3 README (`623de93d…`, `80b3a14b…`). The README publishes no input strings; they were recovered by MD5 pre-image search (`769,49172,65281-11`, `771,60,65281`) and rebuilt as ServerHello bytes. A third case is hand-derived. The 20 recorded ServerHellos of the lab TLS terminator (socat, OpenSSL) equal tshark 4.2.2 |
+| JA4 | **Published vectors, reference-checked** | JA4.md example: `ja4`, `ja4_r`, `ja4_o`, `ja4_ro`, the no-signature-algorithm hash `6d807ffa2a79`, and the spec's ALPN examples. 23 recorded hellos of 15 programs against tshark 4.2.2: equal except in the two cases where tshark departs from JA4.md (GREASE signature algorithms of Chromium; `JA4_c` of hellos without extensions) |
+| HASSH | **Published vector, reference-checked** | Cyberduck `8a8ae540…` (hassh README), from payload, packet and stream; recorded KEXINITs of OpenSSH, libssh, nmap and Go equal tshark 4.2.2 |
+| hasshServer | **Reference-checked** | The KEXINITs an OpenSSH server sent in 7 recorded exchanges equal tshark 4.2.2 (`671c5858369db8e0a60108d866bbf8ec`). The README publishes hashes only |
 | JARM | **Reference-checked** | Probes are byte-for-byte equal to `jarm.py`'s functions, run with fixed randomness (SHA-256 of every probe, plus one full probe in hex). The offline hash equals the reference's `jarm_hash` on recorded answers. The scanner is tested against a local rustls server, a closed port and a silent server |
 | Favicon mmh3 | **Published vectors, reference-checked** | SMHasher's verification value for MurmurHash3 x86_32 (`0xB0F57EE3`) and published test vectors; favicon values from the Python `mmh3` package and `base64.encodebytes` (multi-line, exact 57-byte, and empty inputs) |
 | X.509 shape | Spec only | Checked on rcgen certificates and hand-assembled DER. The canonical form is our own design: there is no external reference |
-| HTTP header order | Spec only | Our own definition. Hand-derived tests |
+| HTTP header order | Our own definition; digests checked on recorded heads | 36 request heads of 15 programs and 2 nginx response heads: names and digests equal a Python (hashlib) rendering of the definition. Hand-derived tests besides |
 | HTTP/2 Akamai | Reader checked against real clients; notation spec only | The `h2` 0.4.21 client with chosen settings is read back value for value; a curl 8.5.0 / nghttp2 preface gives the header fields in the order curl reports them (`3:100;4:10485760;2:0\|1048510465\|0\|m,s,a,p`). No browser preface was captured |
 | HTTP/2 server | Reader checked against a real server | The `h2` 0.4.21 server with chosen settings is read back value for value; two runs give one fingerprint. The notation is our own |
-| TCP p0f layout | **Checked against p0f 3.09b** (IPv4) | 23 packets with p0f's own `raw_sig`: a SYN of Linux 7.2 and 22 SYN-ACKs reaching each quirk and window form (`tests/tcp_p0f_vectors.rs`, captured in the `rsh-netstack` lab). IPv6 and the MTU table were not compared |
+| TCP p0f layout | **Checked against p0f 3.09b** (IPv4) | 23 packets with p0f's own `raw_sig`: a SYN of Linux 7.2 and 22 SYN-ACKs reaching each quirk and window form (`tests/tcp_p0f_vectors.rs`, captured in the `rsh-netstack` lab). IPv6 was not compared. The MTU table holds three measured Linux links, each recognised again from its recorded SYN |
 | JA4S (`ja4plus`) | **Published value** | JA4+ README: `t130200_1301_a56c5b993250` (Sliver/SoftEther). Part c was confirmed by pre-image (`002b,0033`) |
 | JA4X (`ja4plus`) | **Published values** | JA4+ README: Cobalt Strike, Pikabot, SoftEther, Qakbot. The OID lists were recovered by SHA-256 pre-image search, and the certificates were assembled from them |
 | JA4H (`ja4plus`) | **Published a+b sections** | IcedID, Cobalt Strike and LummaC2 examples (header lists recovered by pre-image). The cookie sections c and d are hand-derived |
-| JA4T/JA4TS (`ja4plus`) | Hand-derived | Format from FoxIO's Wireshark `ja4t()`. No published vector reproduced |
+| JA4T/JA4TS (`ja4plus`) | Fields reference-checked; notation from source | Format from FoxIO's Wireshark `ja4t()`. On recorded SYNs and SYN-ACKs (Linux, nmap, masscan) window, option kinds, MSS and window scale equal tshark's TCP dissector, and the value is those four in that order. No value computed by a FoxIO tool was compared |
 | JA4SSH (`ja4plus`) | Implemented from source, tested on built traces | FoxIO Wireshark plugin: 200-packet windows, mode ties to the smallest length, pure-ACK counting, FIN+ACK emission. No captured vector reproduced. The server port is a parameter, not hard-coded to 22 |
 | JA4L/JA4LS (`ja4plus`) | Implemented from source, tested on built traces | FoxIO Wireshark plugin: TCP points A–F and the HTTP short form, QUIC on port 443, µs halves truncated, deltas rounded to 0.1. "HTTP" is a server payload starting with `HTTP/`, where the plugin asks Wireshark's HTTP dissector |
 | JA4D (`ja4plus`) | Implemented from source; **published value** reproduced | FoxIO Wireshark plugin (type table, exclusions 0/50/53/81). The published examples show no `255`, so End is excluded too. The JA4+ README's Windows 11 value `disco0000in_61-12-60-55_1-3-6-15-…-252` comes out of a discover built with those options (the captured packet was not available). DHCPv6 is not implemented |
@@ -257,7 +259,9 @@ the exact pre-image format, but the full captured packet was never available.
   highest `supported_versions` value, otherwise `legacy_version`. Counts are capped at 99.
   The ALPN code uses the first and last characters when both are alphanumeric, otherwise the
   hex rule of the specification. Empty lists hash to `000000000000`. DTLS uses `d`, and its
-  version codes are `d1`/`d2`/`d3`.
+  version codes are `d1`/`d2`/`d3`. tshark 4.2.2 keeps GREASE signature algorithms (so its
+  value for one Chromium changes from connection to connection) and hashes an empty
+  extension list instead of writing zeros.
 * **JARM**: Python crashes in the reference become `|||` (a Python `IndexError` becomes `|`)
   exactly where `jarm.py` catches them. A version digit outside `0`–`5`, which makes the
   reference abort, gives `x`. The scanner reads until the first TLS record is complete,
@@ -301,6 +305,9 @@ cargo clippy --all-targets -- -D warnings   (and with --features ja4plus)
 cargo fmt --check
 ```
 
+`tests/captured_vectors.rs` reads `tests/fixtures/captured-rig/vectors.json`, compiled from
+recorded traffic by `capture/vectors.py` (provenance beside the file).
+
 The JARM scanner tests start a rustls server on `127.0.0.1:0` (dev-dependencies `rustls` and
 `tokio-rustls` with ring, and `rcgen`). They need no internet and no Docker.
 
@@ -310,13 +317,15 @@ The JARM scanner tests start a rustls server on `127.0.0.1:0` (dev-dependencies 
   the plugin's DHCPv6 fields (`dhcpv6.iata`, `dhcpv6.client_domain`) could not be mapped to
   wire options with confidence. JA4SSH and JA4L/JA4LS were not compared with a capture that
   FoxIO's tools fingerprinted.
-* hasshServer and JA4T/JA4TS have no externally published vector reproduced here. Header
-  order was not compared with a live capture; TCP over IPv6 was not compared with p0f.
+* JA4T/JA4TS were not compared with a value computed by a FoxIO tool; TCP over IPv6 was
+  not compared with p0f, and no IPv6 SYN was recorded.
+* Retransmissions and timing (the fifth part FoxIO's tools can add to JA4TS) are not
+  computed: JA4T and JA4TS are computed from one packet.
 * The HTTP/2 client reader stops at the first header block and the server reader at the end
   of the first response. Neither follows the other direction's SETTINGS (a header table
   larger than the default is a limit to set in `HpackLimits`).
-* No MTU-to-link table is shipped. It must be compiled from a reference database such as
-  p0f's `[mtu]` section.
+* The MTU table has three links. Tunnels other than VXLAN (GRE, IPIP, WireGuard, PPPoE,
+  IPsec) could not be measured on the kernel at hand and are absent.
 * The X.509 shape compares single certificates. Statistical traits of a generator, such as
   how often its serial needs sign padding, would need many samples. A random serial whose
   top octet is zero (1 in 256) also encodes one octet shorter.

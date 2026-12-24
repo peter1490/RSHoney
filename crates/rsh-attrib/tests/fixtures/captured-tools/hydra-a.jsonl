@@ -1,0 +1,6 @@
+{"body": "", "head": "GET /admin HTTP/1.1\r\nHost: 10.237.77.10\r\nConnection: close\r\nAuthorization: Basic YWRtaW46MTIzNDU2\r\nUser-Agent: Mozilla/4.0 (Hydra)\r\n\r\n", "kind": "http", "run": "hydra-a", "t_ms": 0}
+{"hassh": "aea19894d9676c47f88d67c2ba3ac281", "ident": "SSH-2.0-libssh_0.10.6", "kind": "ssh", "run": "hydra-a", "t_ms": 845}
+{"kind": "line", "lines": ["USER admin", "PASS 123456", "USER admin", "PASS changeme"], "run": "hydra-a", "t_ms": 5854}
+{"kind": "line", "lines": ["USER admin", "PASS password", "USER admin", "PASS qwerty"], "run": "hydra-a", "t_ms": 5855}
+{"kind": "line", "lines": ["USER admin", "PASS admin"], "run": "hydra-a", "t_ms": 5855}
+{"kind": "line", "lines": ["USER admin", "PASS letmein"], "run": "hydra-a", "t_ms": 5855}

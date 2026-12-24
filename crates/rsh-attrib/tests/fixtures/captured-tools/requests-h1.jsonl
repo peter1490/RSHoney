@@ -1,0 +1,4 @@
+{"body": "78", "head": "PUT /upload HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: python-requests/2.32.3\r\nAccept-Encoding: gzip, deflate\r\nAccept: */*\r\nConnection: keep-alive\r\nContent-Length: 1\r\nAuthorization: Basic YWRtaW46eA==\r\n\r\n", "kind": "http", "run": "requests-h1", "t_ms": 0}
+{"body": "", "head": "OPTIONS / HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: python-requests/2.32.3\r\nAccept-Encoding: gzip, deflate\r\nAccept: */*\r\nConnection: keep-alive\r\nCookie: sid=1\r\nContent-Length: 0\r\n\r\n", "kind": "http", "run": "requests-h1", "t_ms": 0}
+{"ja4": "t13i3012h1_1d37bd780c83_8537cf56674e", "kind": "tls", "run": "requests-h1", "t_ms": 9}
+{"body": "", "head": "DELETE /item?id=2 HTTP/1.1\r\nHost: 10.237.77.13\r\nUser-Agent: python-requests/2.32.3\r\nAccept-Encoding: gzip, deflate\r\nAccept: */*\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n", "kind": "http", "run": "requests-h1", "t_ms": 59}

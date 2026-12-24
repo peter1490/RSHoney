@@ -1,0 +1,5 @@
+{"body": "", "head": "GET /private/ HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: curl/8.14.1\r\nAccept: */*\r\n\r\n", "kind": "http", "run": "curl-b", "t_ms": 0}
+{"body": "7b2261223a317d", "head": "POST /item HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: curl/8.14.1\r\nAccept: */*\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n", "kind": "http", "run": "curl-b", "t_ms": 51}
+{"body": "", "head": "GET /item?id=2 HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: curl/8.14.1\r\nAccept: */*\r\nX-Request-Id: 12345\r\n\r\n", "kind": "http", "run": "curl-b", "t_ms": 90}
+{"ja4": "t13i3012h2_1d37bd780c83_8537cf56674e", "kind": "tls", "run": "curl-b", "t_ms": 136}
+{"body": "78", "head": "PUT /upload HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: curl/8.14.1\r\nAccept: */*\r\nContent-Length: 1\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n", "kind": "http", "run": "curl-b", "t_ms": 283}

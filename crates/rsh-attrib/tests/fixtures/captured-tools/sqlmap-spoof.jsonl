@@ -1,0 +1,1 @@
+{"body": "", "head": "GET /item?id=2 HTTP/1.1\r\nCache-Control: no-cache\r\nUser-Agent: Opera/9.52 (Macintosh; PPC Mac OS X; U; ja)\r\nHost: 10.237.77.10\r\nAccept: */*\r\nAccept-Encoding: gzip,deflate\r\nConnection: close\r\n\r\n", "kind": "http", "run": "sqlmap-spoof", "t_ms": 0}

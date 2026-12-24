@@ -1,0 +1,4 @@
+{"body": "", "head": "GET / HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64)\r\nAccept-Encoding: gzip\r\n\r\n", "kind": "http", "run": "go-b", "t_ms": 0}
+{"body": "706173733d61646d696e26757365723d61646d696e", "head": "POST /login HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64)\r\nContent-Length: 21\r\nContent-Type: application/x-www-form-urlencoded\r\nAccept-Encoding: gzip\r\n\r\n", "kind": "http", "run": "go-b", "t_ms": 0}
+{"body": "", "head": "GET /item?id=1 HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64)\r\nAccept: application/json\r\nAccept-Encoding: gzip\r\n\r\n", "kind": "http", "run": "go-b", "t_ms": 0}
+{"ja4": "t13i131000_f57a46bbacb6_a089bac06eae", "kind": "tls", "run": "go-b", "t_ms": 1}
