@@ -95,8 +95,9 @@ the identity only.
 rsh-profile FORMAT.md §3), bound to the SHA-256 of the content. Every bundle here carries it.
 `rsh-lab verdict --bundle <dir>` reads it back.
 
-**The results below are those of 2026-12-23, with the TLS personas of that day.** The personas
-in `tls/` were taken again on 2026-12-24 and the gate was not run with them. A farm says so
+**The results below are those of 2026-12-23, with the TLS personas observed on 2026-12-22**
+(their SHA-256 is in each bundle's `fidelity_gate.measured.tls_personas`). The personas in
+`tls/` were taken again on 2026-12-24 and the gate was not run with them. A farm says so
 when the TLS persona it serves is not the document a bundle's gate was measured with (a
 warning, or a refusal where the gate is required).
 
