@@ -16,6 +16,7 @@
 //! answer in turn, derives it from the others and compares.
 
 mod ranges;
+mod vars;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -149,8 +150,9 @@ struct Variant {
     vars: IndexMap<String, VariableSpec>,
 }
 
-/// The canonical text of a template: every `${var}` replaced by the variable's definition, so
-/// that two routes that generate the same bytes read the same.
+/// The canonical text of a template: every `${var}` replaced by the variable's definition, what
+/// it reads through written the same way, so that two routes that generate the same bytes read
+/// the same whatever their variables are called.
 fn canon(t: &TemplateSource, vars: &IndexMap<String, VariableSpec>, depth: u8) -> String {
     match t {
         TemplateSource::Bytes(b) => escape_bytes(b, usize::MAX),
@@ -175,8 +177,8 @@ fn canon(t: &TemplateSource, vars: &IndexMap<String, VariableSpec>, depth: u8) -
                 let (name, filters) = expr.split_once('|').unwrap_or((expr, ""));
                 match vars.get(name.trim()).filter(|_| depth < 4) {
                     Some(v) => {
-                        let mut def = serde_yaml_ng::to_string(v).unwrap_or_default();
-                        if let Some(inner) = &v.template {
+                        let mut def = serde_yaml_ng::to_string(&vars::bare(v)).unwrap_or_default();
+                        for inner in vars::nested(v) {
                             def.push_str(&canon(inner, vars, depth.saturating_add(1)));
                         }
                         out.push_str("${");
@@ -455,9 +457,8 @@ impl Variant {
                     || hay.contains(&format!("${{{name}|"))
             };
             let nested = self.vars.values().any(|o| {
-                o.template
-                    .as_ref()
-                    .is_some_and(|t| referenced(&serde_yaml_ng::to_string(t).unwrap_or_default()))
+                vars::nested(o)
+                    .any(|t| referenced(&serde_yaml_ng::to_string(t).unwrap_or_default()))
             });
             if referenced(&text) || nested {
                 used.insert(name.clone(), v.clone());
@@ -630,18 +631,50 @@ impl Delta {
                 String::from_utf8_lossy(&h.name)
             ));
         }
+        // The variables of both answers name different things. What the source keeps is looked at
+        // first: where both generate the same there, the taken parts read the source's value.
+        let mut merge = vars::Merge::new(&source.vars, &b.vars);
+        if self.status == Slot::Keep {
+            merge.kept(&source.status.spec, &b.status.spec);
+        }
+        for (k, op) in self.headers.iter().enumerate() {
+            if let HeaderOp::Copy(name, nth) = op
+                && let (Some(kept), Some(there)) = (source.header(name, *nth), b.headers.get(k))
+            {
+                merge.kept(&kept.spec, &there.spec);
+            }
+        }
+        if self.body != BodyOp::Take
+            && let (Some(kept), Some(there)) = (&source.body, &b.body)
+        {
+            let (kept, there) = (body_templates(&kept.spec), body_templates(&there.spec));
+            if kept.len() == there.len() {
+                for (a, c) in kept.into_iter().zip(there) {
+                    merge.kept(a, c);
+                }
+            }
+        }
+        let status = match self.status {
+            Slot::Keep => source.status.clone(),
+            Slot::Take => taken_line(&mut merge, &b.status, &b.vars)?,
+        };
         let mut headers = Vec::with_capacity(self.headers.len());
         for op in &self.headers {
-            let line = match op {
-                HeaderOp::Copy(name, nth) => source.header(name, *nth).ok_or_else(|| {
-                    format!(
-                        "the source has no {} header to keep",
-                        String::from_utf8_lossy(name)
-                    )
-                })?,
-                HeaderOp::Take(k) => b.headers.get(*k).ok_or("no such header")?,
-            };
-            headers.push(line.clone());
+            headers.push(match op {
+                HeaderOp::Copy(name, nth) => source
+                    .header(name, *nth)
+                    .ok_or_else(|| {
+                        format!(
+                            "the source has no {} header to keep",
+                            String::from_utf8_lossy(name)
+                        )
+                    })?
+                    .clone(),
+                HeaderOp::Take(k) => {
+                    let line = b.headers.get(*k).ok_or("no such header")?;
+                    taken_line(&mut merge, line, &b.vars)?
+                }
+            });
         }
         let (body, send_body) = match self.body {
             BodyOp::Keep => {
@@ -651,15 +684,17 @@ impl Delta {
                 (source.body.clone(), true)
             }
             BodyOp::Drop => (source.body.clone(), false),
-            BodyOp::Take => (b.body.clone(), b.send_body),
+            BodyOp::Take => {
+                let body = match &b.body {
+                    Some(part) => Some(taken_body(&mut merge, part, &b.vars)?),
+                    None => None,
+                };
+                (body, b.send_body)
+            }
         };
         let pick = |s: Slot| if s == Slot::Keep { source } else { b };
-        let mut vars = source.vars.clone();
-        for (k, v) in &b.vars {
-            vars.entry(k.clone()).or_insert_with(|| v.clone());
-        }
         let out = Variant {
-            status: pick(self.status).status.clone(),
+            status,
             headers,
             body,
             eoh: source.eoh.clone(),
@@ -668,13 +703,57 @@ impl Delta {
             connection: pick(self.connection).connection.clone(),
             line_ending: pick(self.line_ending).line_ending,
             before_body: pick(self.before_body).before_body,
-            vars,
+            vars: merge.vars,
         };
         if out.length_contradicts() {
             return Err("the announced length would not be that of the body".into());
         }
         Ok(out)
     }
+}
+
+/// The templates of a body: its text, or what is inserted into its blob.
+fn body_templates(b: &BodySpec) -> Vec<&TemplateSource> {
+    b.text
+        .iter()
+        .chain(b.splices.iter().map(|s| &s.value))
+        .collect()
+}
+
+/// A header or status line taken from the other answer, its variables renamed for the merged
+/// one. `from` are the variables it was captured with.
+fn taken_line(
+    merge: &mut vars::Merge<'_>,
+    line: &Line,
+    from: &IndexMap<String, VariableSpec>,
+) -> Result<Line, String> {
+    let mut out = line.clone();
+    out.spec = merge.take(&line.spec);
+    merge.spans(&mut out.seg.spans);
+    if canon(&out.spec, &merge.vars, 0) != canon(&line.spec, from, 0) {
+        return Err("a taken value would not be generated as it was captured".into());
+    }
+    Ok(out)
+}
+
+/// As [`taken_line`], for a body.
+fn taken_body(
+    merge: &mut vars::Merge<'_>,
+    part: &BodyPart,
+    from: &IndexMap<String, VariableSpec>,
+) -> Result<BodyPart, String> {
+    let mut out = part.clone();
+    if let Some(text) = &part.spec.text {
+        out.spec.text = Some(merge.take(text));
+    }
+    for splice in &mut out.spec.splices {
+        splice.value = merge.take(&splice.value);
+    }
+    merge.spans(&mut out.seg.spans);
+    if body_canon(&out.spec, &merge.vars) != body_canon(&part.spec, from) {
+        return Err("a taken value would not be generated as it was captured".into());
+    }
+    Ok(out)
 }
 
 /// A form of request: method and request form.
@@ -1954,6 +2033,8 @@ pub(crate) fn derive(input: &Input<'_>) -> Derived {
         out.report.notes.extend(learned.notes);
     }
     let two_surfaces = surfaces.len() > 1;
+    // Per surface, the paths a rule for missing ones must leave alone.
+    let mut elsewhere: BTreeMap<bool, BTreeSet<Vec<u8>>> = BTreeMap::new();
     let answered = Answered::of(input.routes);
     let mut pending: Vec<Pending> = Vec::new();
     let mut methods: Vec<MethodSeen> = Vec::new();
@@ -1993,6 +2074,8 @@ pub(crate) fn derive(input: &Input<'_>) -> Derived {
             let dirs = directories(&resources, &classes, &surfaces);
             let mut n = 0usize;
             let mut shown: BTreeSet<String> = BTreeSet::new();
+            // Redirects to a directory no request with its slash answers.
+            let mut unanswered: BTreeSet<String> = BTreeSet::new();
             for form in &forms {
                 let rule = match dir_rule(&resources, &dirs, form, None, cfg) {
                     Ok(r) => r,
@@ -2035,6 +2118,9 @@ pub(crate) fn derive(input: &Input<'_>) -> Derived {
                         target: ByteLit(q.to_vec()),
                     });
                     shown.insert(escape_bytes(q, 60));
+                    if !answered.targets.contains(d) {
+                        unanswered.insert(escape_bytes(d, 60));
+                    }
                     bump(&mut out.report.derived, "directory redirect");
                     synthetic
                         .entry(q.to_vec())
@@ -2074,6 +2160,15 @@ pub(crate) fn derive(input: &Input<'_>) -> Derived {
                     if surface { "TLS" } else { "clear" },
                     shown.len(),
                     shown.into_iter().collect::<Vec<_>>().join(" ")
+                ));
+            }
+            if !unanswered.is_empty() {
+                out.report.notes.push(format!(
+                    "{}: {} of these redirects lead to a directory no capture asked with its \
+                     slash, which the replica answers as a missing path: {}",
+                    if surface { "TLS" } else { "clear" },
+                    unanswered.len(),
+                    unanswered.into_iter().collect::<Vec<_>>().join(" ")
                 ));
             }
         }
@@ -2172,9 +2267,7 @@ pub(crate) fn derive(input: &Input<'_>) -> Derived {
             &mut pending,
             &mut out.report,
         );
-        if two_surfaces {
-            derive_queries(input, surface, &existing, &mut pending, &mut out.report);
-        }
+        elsewhere.insert(surface, existing);
 
         methods.extend(methods_seen(input, surface, &resources, &classes, &unknown));
 
@@ -2182,6 +2275,10 @@ pub(crate) fn derive(input: &Input<'_>) -> Derived {
         if cfg.directories {
             held_out_directories(&resources, &classes, &surfaces, cfg, &mut out.report);
         }
+    }
+    // A query on the other surface's missing paths: once every surface has its own rules.
+    if two_surfaces {
+        derive_queries(input, &elsewhere, &mut pending, &mut out.report);
     }
     derive_methods(&methods, &mut pending, &mut out.report);
     if !surfaces.is_empty() {
@@ -2624,16 +2721,100 @@ fn derive_classes(
     }
 }
 
-/// A captured class rule for missing paths.
+/// A rule for missing paths, captured or derived, in one form.
 struct Missing {
+    /// The surface whose captures show it.
     surface: bool,
-    route: RouteSpec,
+    /// The one surface it answers on; `None`: both.
+    only: Option<bool>,
     method: Vec<u8>,
-    /// Whether it asks that there be no query (`Some(true)`), says nothing of the query
-    /// (`Some(false)`) or asks for one (`None`).
-    without_query: Option<bool>,
+    form: FormSpec,
+    matcher: MatchSpec,
+    /// Everything the rule asks, the surface apart.
+    when: Vec<ConditionSpec>,
+    priority: i32,
+    latency: Option<String>,
     variant: Variant,
     member: (usize, usize),
+    /// The captured rule, or what derived it.
+    name: String,
+    pairs: Vec<((usize, usize), (usize, usize))>,
+    interim_from: Vec<(usize, usize)>,
+}
+
+impl Missing {
+    /// Whether the rule asks that there be no query (`Some(true)`), says nothing of the query
+    /// (`Some(false)`) or asks for one (`None`).
+    fn without_query(&self) -> Option<bool> {
+        takes_query(&self.when)
+    }
+
+    /// What the rule asks besides its method, version and query.
+    fn asks_besides_query(&self) -> String {
+        self.when
+            .iter()
+            .filter(|c| {
+                !matches!(
+                    c,
+                    ConditionSpec::Method(_)
+                        | ConditionSpec::Version(_)
+                        | ConditionSpec::QueryPresent(_)
+                        | ConditionSpec::Not(_)
+                )
+            })
+            .map(|c| format!("{c:?};"))
+            .collect()
+    }
+
+    /// Whether `self` and `other` send the same, as far as one request on a new connection
+    /// shows.
+    fn answers_like(&self, other: &Missing) -> bool {
+        at_first_request(&self.variant.meaning()) == at_first_request(&other.variant.meaning())
+    }
+
+    /// Whether `self` and `other` answer the same requests but for the query, differently.
+    fn contradicts(&self, other: &Missing) -> bool {
+        self.method == other.method
+            && self.form == other.form
+            && self.asks_besides_query() == other.asks_besides_query()
+            && !self.answers_like(other)
+    }
+}
+
+/// `meaning` with every count of the requests of a session written as the first request gets
+/// it. A rule captured from one request writes that value as it is (`Keep-Alive: max=100`),
+/// a rule learned where the position was seen to count writes the count: the two do not
+/// disagree.
+fn at_first_request(meaning: &str) -> String {
+    let mut out = String::new();
+    let mut rest = meaning;
+    while let Some((before, after)) = rest.split_once("${request_count(") {
+        let Some((args, behind)) = after.split_once(")}") else {
+            break;
+        };
+        let (mut offset, mut floor, mut counted) = (Some(1i64), None, true);
+        for arg in args.split(',').filter(|a| !a.trim().is_empty()) {
+            match arg.split_once('=').map(|(n, v)| (n.trim(), v.trim())) {
+                Some(("offset", v)) => offset = v.parse().ok(),
+                Some(("floor", v)) => floor = v.parse().ok(),
+                Some(("step", _) | ("scope", "session")) => {}
+                // A count over more than one session does not start anew with it.
+                _ => counted = false,
+            }
+        }
+        out.push_str(before);
+        match offset.filter(|_| counted) {
+            Some(o) => out.push_str(&floor.map_or(o, |f: i64| o.max(f)).to_string()),
+            None => {
+                out.push_str("${request_count(");
+                out.push_str(args);
+                out.push_str(")}");
+            }
+        }
+        rest = behind;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn conditions(when: Option<&ConditionSpec>) -> &[ConditionSpec] {
@@ -2654,11 +2835,11 @@ fn takes_query(when: &[ConditionSpec]) -> Option<bool> {
     (!asks).then_some(false)
 }
 
+/// The captured class rules for missing paths, on every surface they answer.
 fn missing_rules(input: &Input<'_>) -> Vec<Missing> {
-    input
-        .classes
-        .iter()
-        .filter_map(|(rid, ci, emitted)| {
+    let mut out = Vec::new();
+    for (rid, ci, emitted) in input.classes {
+        let found = || {
             let route = input
                 .routes
                 .iter()
@@ -2672,144 +2853,183 @@ fn missing_rules(input: &Input<'_>) -> Vec<Missing> {
                 run: run.run.run.clone(),
             };
             let variant = Variant::of(emitted, &c.vars, c.before_body, *ci, &run_ref)?;
-            if status_code(&variant) != Some(404) {
-                return None;
-            }
-            Some(Missing {
-                surface: surface_condition(route.when.as_ref()).unwrap_or(!run.run.tls.is_empty()),
-                method: named(route.when.as_ref()).0?,
-                without_query: takes_query(conditions(route.when.as_ref())),
+            (status_code(&variant) == Some(404)).then_some((
+                route,
+                c,
                 variant,
+                named(route.when.as_ref()).0?,
+            ))
+        };
+        let Some((route, c, variant, method)) = found() else {
+            continue;
+        };
+        let only = surface_condition(route.when.as_ref());
+        let captured_on_tls = input
+            .probes
+            .get(c.probe)
+            .and_then(|p| p.runs.first())
+            .is_some_and(|r| !r.run.tls.is_empty());
+        for form in &route.forms {
+            out.push(Missing {
+                surface: only.unwrap_or(captured_on_tls),
+                only,
+                method: method.clone(),
+                form: form.clone(),
+                matcher: route.matcher.clone(),
+                when: conditions(route.when.as_ref())
+                    .iter()
+                    .filter(|c| !matches!(c, ConditionSpec::Tls(_)))
+                    .cloned()
+                    .collect(),
+                priority: route.priority,
+                latency: route.latency.clone(),
+                variant: variant.clone(),
                 member: (c.probe, c.exchange),
-                route: route.clone(),
+                name: route.id.clone(),
+                pairs: Vec::new(),
+                interim_from: vec![(c.probe, c.exchange)],
+            });
+        }
+    }
+    out
+}
+
+/// The class rules for missing paths derived so far.
+fn derived_missing(pending: &[Pending]) -> Vec<Missing> {
+    pending
+        .iter()
+        .filter(|p| p.class_rule && status_code(&p.variant) == Some(404))
+        .filter_map(|p| {
+            let method = p.when.iter().find_map(|c| match c {
+                ConditionSpec::Method(m) => m.equals.as_ref().map(|b| b.0.clone()),
+                _ => None,
+            })?;
+            Some(Missing {
+                surface: p.surface,
+                only: Some(p.surface),
+                method,
+                form: p.form.clone(),
+                matcher: p.matcher.clone(),
+                when: p.when.clone(),
+                priority: p.priority,
+                latency: p.latency.clone(),
+                variant: p.variant.clone(),
+                member: p.source,
+                name: p.rule.clone(),
+                pairs: p.pairs.clone(),
+                interim_from: p.interim_from.clone(),
             })
         })
         .collect()
 }
 
-/// Missing paths asked with a query, on a surface where no capture asked that. When a captured
-/// rule of the other surface takes any query and sends exactly what its rule without one sends,
-/// the query changes nothing there: this surface's own rules without a query are then given the
-/// requests with one.
+/// The methods a capture asked of a missing path with a query, and on which surface.
+fn queries_asked(input: &Input<'_>) -> BTreeSet<(bool, Vec<u8>)> {
+    let mut out = BTreeSet::new();
+    for p in input.probes {
+        let Some(run) = p.runs.first() else {
+            continue;
+        };
+        for (e, msg) in p.exchanges.first().into_iter().flatten().zip(&p.msgs) {
+            let missing = run
+                .rx
+                .get(msg.range.clone())
+                .and_then(|answer| answer.split(|&c| c == b' ').nth(1))
+                .is_some_and(|code| code.starts_with(b"404"));
+            if missing && e.view.target.contains(&b'?') {
+                out.insert((!run.run.tls.is_empty(), e.view.method.to_vec()));
+            }
+        }
+    }
+    out
+}
+
+/// Missing paths asked with a query, on a surface where no capture asked that. When the rules of
+/// the other surface (captured or derived) that take any query send exactly what its rules
+/// without one send, and none of the same requests sends something else, the query changes
+/// nothing there: this surface's own rules without a query are then given the requests with one.
 fn derive_queries(
     input: &Input<'_>,
-    surface: bool,
-    existing: &BTreeSet<Vec<u8>>,
+    existing: &BTreeMap<bool, BTreeSet<Vec<u8>>>,
     pending: &mut Vec<Pending>,
     report: &mut DerivationReport,
 ) {
-    let rules = missing_rules(input);
-    // Methods whose queries this surface was asked itself, and those the other one shows to
-    // change nothing.
-    let own: BTreeSet<&[u8]> = rules
-        .iter()
-        .filter(|r| r.surface == surface && r.without_query != Some(true))
-        .map(|r| r.method.as_slice())
-        .collect();
+    let mut rules = missing_rules(input);
+    rules.extend(derived_missing(pending));
+    let asked = queries_asked(input);
     type Pair = ((usize, usize), (usize, usize));
-    let mut ignored: BTreeMap<&[u8], Pair> = BTreeMap::new();
-    for any in rules
-        .iter()
-        .filter(|r| r.surface != surface && r.without_query == Some(false))
-    {
-        let same = rules.iter().find(|r| {
-            r.surface != surface
-                && r.without_query == Some(true)
-                && r.method == any.method
-                && r.route.forms.iter().any(|f| any.route.forms.contains(f))
-                && r.variant.meaning() == any.variant.meaning()
-        });
-        if let Some(same) = same {
-            ignored
-                .entry(any.method.as_slice())
-                .or_insert((same.member, any.member));
-        }
-    }
-    ignored.retain(|method, _| !own.contains(method));
-    if ignored.is_empty() {
-        return;
-    }
-    let with_query = |when: &[ConditionSpec]| -> Vec<ConditionSpec> {
-        let mut out: Vec<ConditionSpec> = when
-            .iter()
-            .filter(|c| !matches!(c, ConditionSpec::Tls(_)))
-            .map(|c| match c {
-                ConditionSpec::QueryPresent(false) => ConditionSpec::QueryPresent(true),
-                other => other.clone(),
-            })
-            .collect();
-        let elsewhere = ConditionSpec::Not(Box::new(ConditionSpec::Path(BytesMatchSpec {
-            one_of: Some(existing.iter().map(|p| ByteLit(p.clone())).collect()),
-            ..BytesMatchSpec::default()
-        })));
-        if !existing.is_empty() && !out.contains(&elsewhere) {
-            out.push(elsewhere);
-        }
-        out
-    };
-    // The rules this surface has without a query: captured, and derived for other forms.
     let mut added = Vec::new();
-    for p in pending
-        .iter()
-        .filter(|p| p.class_rule && p.surface == surface && status_code(&p.variant) == Some(404))
-    {
-        let method = p.when.iter().find_map(|c| match c {
-            ConditionSpec::Method(m) => m.equals.as_ref().map(|b| b.0.as_slice()),
-            _ => None,
-        });
-        let Some(pair) = method.and_then(|m| ignored.get(m)) else {
-            continue;
-        };
-        if takes_query(&p.when) != Some(true) {
-            continue;
+    for (&surface, existing) in existing {
+        let methods: BTreeSet<&[u8]> = rules.iter().map(|r| r.method.as_slice()).collect();
+        for method in methods {
+            // This surface was asked a query itself: its own rules say what one gets.
+            if asked.contains(&(surface, method.to_vec())) {
+                continue;
+            }
+            // What the other surface's captures show, directly or derived.
+            let other = || {
+                rules
+                    .iter()
+                    .filter(|r| r.surface != surface && r.method == method)
+            };
+            let mut ignored: Option<Pair> = None;
+            let mut contradicted = false;
+            for any in other().filter(|r| r.without_query() == Some(false)) {
+                for plain in other().filter(|r| r.without_query() == Some(true)) {
+                    contradicted |= any.contradicts(plain);
+                    if any.form == plain.form && any.answers_like(plain) {
+                        ignored.get_or_insert((plain.member, any.member));
+                    }
+                }
+            }
+            let name = format!("missing path: query ({})", escape_bytes(method, 16));
+            let Some(pair) = ignored.filter(|_| !contradicted) else {
+                if contradicted {
+                    bump(
+                        &mut report.refused,
+                        &format!("{name}: a query changes the answer of the other surface"),
+                    );
+                }
+                continue;
+            };
+            // This surface's own rules without a query, for the requests with one.
+            for r in rules.iter().filter(|r| {
+                r.method == method
+                    && r.only.is_none_or(|s| s == surface)
+                    && r.without_query() == Some(true)
+            }) {
+                let mut when: Vec<ConditionSpec> = r
+                    .when
+                    .iter()
+                    .map(|c| match c {
+                        ConditionSpec::QueryPresent(false) => ConditionSpec::QueryPresent(true),
+                        other => other.clone(),
+                    })
+                    .collect();
+                let elsewhere = ConditionSpec::Not(Box::new(ConditionSpec::Path(BytesMatchSpec {
+                    one_of: Some(existing.iter().map(|p| ByteLit(p.clone())).collect()),
+                    ..BytesMatchSpec::default()
+                })));
+                if !existing.is_empty() && !when.contains(&elsewhere) {
+                    when.push(elsewhere);
+                }
+                bump(&mut report.derived, &name);
+                added.push(Pending {
+                    matcher: r.matcher.clone(),
+                    when,
+                    priority: r.priority.saturating_add(1),
+                    form: r.form.clone(),
+                    surface,
+                    variant: r.variant.clone(),
+                    latency: r.latency.clone(),
+                    source: r.member,
+                    rule: format!("{}, with a query", r.name),
+                    pairs: r.pairs.iter().copied().chain([pair]).collect(),
+                    interim_from: r.interim_from.clone(),
+                    class_rule: true,
+                });
+            }
         }
-        added.push(Pending {
-            matcher: p.matcher.clone(),
-            when: with_query(&p.when),
-            priority: p.priority.saturating_add(1),
-            form: p.form.clone(),
-            surface,
-            variant: p.variant.clone(),
-            latency: p.latency.clone(),
-            source: p.source,
-            rule: format!("{}, with a query", p.rule),
-            pairs: p.pairs.iter().copied().chain([*pair]).collect(),
-            interim_from: p.interim_from.clone(),
-            class_rule: true,
-        });
-    }
-    for r in rules
-        .iter()
-        .filter(|r| r.surface == surface && r.without_query == Some(true))
-    {
-        let Some(pair) = ignored.get(r.method.as_slice()) else {
-            continue;
-        };
-        for form in &r.route.forms {
-            added.push(Pending {
-                matcher: r.route.matcher.clone(),
-                when: with_query(conditions(r.route.when.as_ref())),
-                priority: r.route.priority.saturating_add(1),
-                form: form.clone(),
-                surface,
-                variant: r.variant.clone(),
-                latency: r.route.latency.clone(),
-                source: r.member,
-                rule: format!("{}: with a query", r.route.id),
-                pairs: vec![*pair],
-                interim_from: vec![r.member],
-                class_rule: true,
-            });
-        }
-    }
-    for p in &added {
-        bump(
-            &mut report.derived,
-            &format!(
-                "missing path: query ({})",
-                escape_bytes(&p.form.version, 16)
-            ),
-        );
     }
     pending.append(&mut added);
 }
@@ -3229,6 +3449,34 @@ mod tests {
         let conn = format!("Connection: {connection}");
         let etag = format!("ETag: \"{body}\"");
         variant("HTTP/1.1 200 OK", &[&len, &etag, &conn], Some(body), true)
+    }
+
+    #[test]
+    fn a_count_and_its_first_value_are_one_answer_to_a_first_request() {
+        let missing = |keep_alive: &str| Missing {
+            surface: false,
+            only: None,
+            method: b"GET".to_vec(),
+            form: form(Some("keep-alive")),
+            matcher: MatchSpec::Class(rsh_profile::spec::ClassMatchSpec::default()),
+            when: Vec::new(),
+            priority: 0,
+            latency: None,
+            variant: variant("HTTP/1.1 404 Not Found", &[keep_alive], Some("no"), true),
+            member: (0, 0),
+            name: "made-up".into(),
+            pairs: Vec::new(),
+            interim_from: Vec::new(),
+        };
+        let counted = missing("Keep-Alive: max=${request_count(offset=100, step=-1)}");
+        assert!(!counted.contradicts(&missing("Keep-Alive: max=100")));
+        assert!(counted.contradicts(&missing("Keep-Alive: max=99")));
+        assert_eq!(at_first_request("a ${request_count()} b"), "a 1 b");
+        assert_eq!(at_first_request("${request_count(offset=2, floor=5)}"), "5");
+        // Counted over more than the connection: its first value is not the offset.
+        let across = "${request_count(scope=actor, offset=100, step=-1)}";
+        assert_eq!(at_first_request(across), across);
+        assert_eq!(at_first_request("${request_count("), "${request_count(");
     }
 
     #[test]

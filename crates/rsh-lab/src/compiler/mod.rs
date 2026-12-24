@@ -1778,23 +1778,44 @@ pub async fn compile(
             "tiers": probe_reports.iter().map(|p| (format!("{}/{}", p.set, p.probe), p.tier.clone())).collect::<BTreeMap<_, _>>(),
         }));
         if let Some(answer) = &cfg.miss.answer {
-            let route = probes
+            let first_route = |pi: usize| {
+                route_members
+                    .iter()
+                    .find(|(_, members, _)| members.contains(&(pi, 0)))
+                    .map(|(rid, _, _)| rid.clone())
+            };
+            let probe = probes
                 .iter()
                 .position(|p| answer.split_once('/') == Some((&p.set, &p.model.probe)))
-                .filter(|pi| !failed_probes.contains(pi))
-                .and_then(|pi| {
-                    route_members
-                        .iter()
-                        .find(|(_, members, _)| members.contains(&(pi, 0)))
-                });
-            match route {
-                Some((rid, _, _)) => asm.profile.miss.fallback = Some(rid.clone()),
-                None => {
-                    return Err(CompileError::Invalid(format!(
-                        "miss.answer: probe {answer} has no compiled route"
-                    )));
+                .filter(|pi| !failed_probes.contains(pi));
+            let Some((pi, rid)) = probe.and_then(|pi| Some((pi, first_route(pi)?))) else {
+                return Err(CompileError::Invalid(format!(
+                    "miss.answer: probe {answer} has no compiled route"
+                )));
+            };
+            // The same request over TLS may get another page (one that names its port).
+            let over_tls = surface::over_tls(&probes, pi, |i| {
+                !failed_probes.contains(&i) && first_route(i).is_some()
+            });
+            match over_tls.and_then(first_route) {
+                Some(tls) => {
+                    asm.profile.miss.tls_fallback = Some(tls).filter(|t| *t != rid);
                 }
+                None if probes
+                    .iter()
+                    .any(|p| p.runs.first().is_some_and(|r| !r.run.tls.is_empty())) =>
+                {
+                    flow_report.push(FlowReport {
+                        kind: "miss".into(),
+                        detail: format!(
+                            "the request of {answer} was not captured over TLS: a miss there \
+                             is answered with the page captured in clear"
+                        ),
+                    });
+                }
+                None => {}
             }
+            asm.profile.miss.fallback = Some(rid);
         }
         let files = asm.files()?;
         Bundle::from_files(files.clone(), &LoadOptions::default())

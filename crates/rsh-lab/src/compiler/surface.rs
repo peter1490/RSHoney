@@ -19,6 +19,27 @@ const DEFAULT_PORTS: [u16; 2] = [80, 443];
 /// A request, byte for byte.
 type Request<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [(Bytes, Bytes)], &'a [u8]);
 
+/// The probe sent over TLS whose first request is, byte for byte, the first request of probe
+/// `pi` sent in clear: what the server says to it there. `None` for a probe over TLS.
+pub(crate) fn over_tls(
+    probes: &[ProbeIr<'_>],
+    pi: usize,
+    usable: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let tls = |p: &ProbeIr<'_>| p.runs.first().map(|r| !r.run.tls.is_empty());
+    let clear = probes.get(pi).filter(|p| tls(p) == Some(false))?;
+    let (request, _) = exchange(clear, 0)?;
+    probes
+        .iter()
+        .enumerate()
+        .find(|(i, p)| {
+            tls(p) == Some(true)
+                && usable(*i)
+                && exchange(p, 0).is_some_and(|(sent, _)| sent == request)
+        })
+        .map(|(i, _)| i)
+}
+
 /// The request of exchange `k` of `p` and the status code it was answered with.
 fn exchange<'a>(p: &'a ProbeIr<'_>, k: usize) -> Option<(Request<'a>, &'a [u8])> {
     let view = &p.exchanges.first()?.get(k)?.view;
@@ -47,13 +68,26 @@ fn asked(route: &RouteSpec) -> Vec<&ConditionSpec> {
     .collect()
 }
 
-/// Whether two class rules take the same requests and give them different pages of one status.
+/// Whether class rule `a` takes the requests of class rule `b` and gives them another page of
+/// one status.
 fn other_page(a: &RouteSpec, b: &RouteSpec) -> bool {
     matches!(a.matcher, MatchSpec::Class(_))
         && matches!(b.matcher, MatchSpec::Class(_))
         && a.response.status == b.response.status
         && a.response.body != b.response.body
-        && asked(a) == asked(b)
+        && takes(&asked(a), &asked(b))
+}
+
+/// Whether the requests under `b` are asked as those under `a` are: the same conditions, or,
+/// where `a` says nothing of the query, those and that there be none.
+fn takes(a: &[&ConditionSpec], b: &[&ConditionSpec]) -> bool {
+    let any_query = !a
+        .iter()
+        .any(|c| matches!(c, ConditionSpec::QueryPresent(_) | ConditionSpec::Query(_)));
+    a.iter().copied().eq(b
+        .iter()
+        .copied()
+        .filter(|c| !(any_query && **c == ConditionSpec::QueryPresent(false))))
 }
 
 /// Holds to their surface the class rules that the rules of the other surface show to be
@@ -259,6 +293,38 @@ mod tests {
 
     fn hosts() -> Vec<Vec<u8>> {
         vec![b"www.example.test".to_vec()]
+    }
+
+    #[test]
+    fn a_page_for_any_query_is_compared_with_the_page_without_one() {
+        let route = |when: Vec<ConditionSpec>, page: &str| -> RouteSpec {
+            let mut route: RouteSpec = serde_json::from_value(serde_json::json!({
+                "id": "made-up",
+                "match": {"class": {"validated": true}},
+                "response": {"status": "HTTP/1.1 404 Not Found", "body": {"text": page}},
+            }))
+            .unwrap();
+            route.when = Some(ConditionSpec::All(when));
+            route
+        };
+        let version: ConditionSpec =
+            serde_json::from_value(serde_json::json!({"version": {"equals": "HTTP/1.1"}})).unwrap();
+        let clear = route(vec![version.clone()], "Port 80");
+        let none = ConditionSpec::QueryPresent(false);
+        let tls = route(
+            vec![version.clone(), none.clone(), ConditionSpec::Tls(true)],
+            "Port 443",
+        );
+        assert!(other_page(&clear, &tls));
+        // Not the other way: the rule without a query takes none of the requests with one.
+        assert!(!other_page(&tls, &clear));
+        assert!(!other_page(
+            &clear,
+            &route(vec![version.clone(), none], "Port 80")
+        ));
+        // A rule that asks for a query is not the one without.
+        let with = route(vec![version, ConditionSpec::QueryPresent(true)], "Port 80");
+        assert!(!other_page(&with, &tls));
     }
 
     #[test]

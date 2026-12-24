@@ -1683,6 +1683,42 @@ async fn the_degraded_answer_to_a_head_has_no_body() {
     assert_eq!(wire.len(), head_end + 4, "{}", text(&wire));
 }
 
+#[tokio::test]
+async fn a_miss_over_tls_takes_the_fallback_of_that_surface() {
+    // As in `no_layer_miss`: no layer claims the path, so the profile's fallback applies.
+    let narrowed = replace_in(
+        "profile.yaml",
+        "  - id: framework\n    description: Application framework behind the web server.\n",
+        "  - id: framework\n    description: Application framework behind the web server.\n    answers_when: { path: { prefix: /api/v2/ } }\n",
+    );
+    let both = "miss:\n  fallback: not-found\n";
+    assert!(narrowed.contains(both));
+    let split = |tls: &str| narrowed.replacen(both, &format!("{both}  tls_fallback: {tls}\n"), 1);
+    let degraded = |o: &Outcome| {
+        let plan = miss(o).degraded.as_ref().expect("degraded");
+        plan.annotations.route_id.clone()
+    };
+    let request = get("/api/status");
+    let mut conn = ConnInfo::for_test();
+    conn.tls = Some(rsh_base::TlsSummary::default());
+
+    let profile = split("kernel-bad-request");
+    let h = Harness::build(load_edited(&[("profile.yaml", Some(&profile))]), &[], 7);
+    assert_eq!(degraded(&h.send(&request).await), "not-found");
+    let over_tls = h.send_as(&request, &conn, "actor").await;
+    assert_eq!(degraded(&over_tls), "kernel-bad-request");
+
+    // Without the second rule, one answer on both.
+    let h = Harness::build(load_edited(&[("profile.yaml", Some(&narrowed))]), &[], 7);
+    let over_tls = h.send_as(&request, &conn, "actor").await;
+    assert_eq!(degraded(&over_tls), "not-found");
+
+    // A route the profile does not have is refused.
+    let unknown = split("nowhere");
+    let e = load_error(&[("profile.yaml", Some(&unknown))]);
+    assert!(e.to_string().contains("nowhere"), "{e}");
+}
+
 // --- Spellings treated as one (`canonical`) ----------------------------------------------------
 
 const CANONICAL: &str = "canonical:\n  path: [percent_decode_unreserved, merge_slashes, dot_segments]\n  absolute_form: true\nformat:";
@@ -1815,7 +1851,7 @@ async fn an_element_of_an_xml_body_is_echoed() {
         // The first element of the name that holds no element.
         (
             "<methodName><x/></methodName><methodName>y</methodName>",
-            "",
+            "y",
         ),
         ("<methodName>unclosed", ""),
         ("not xml at all", ""),

@@ -2544,6 +2544,10 @@ pub(crate) fn compile(
         Some(fb) => resolve_fallback(fb, root.child("miss").child("fallback"), &mut cx.diags),
         None => None,
     };
+    let miss_tls_fallback = match &p.miss.tls_fallback {
+        Some(fb) => resolve_fallback(fb, root.child("miss").child("tls_fallback"), &mut cx.diags),
+        None => None,
+    };
 
     // --- Texts ---------------------------------------------------------------------------------
     let mut texts_raw: IndexMap<String, Template> = IndexMap::new();
@@ -2840,6 +2844,7 @@ pub(crate) fn compile(
             default_latency,
             texts,
             miss_fallback,
+            miss_tls_fallback,
             head_as_get: p.head_as_get,
             canonical: p.canonical.clone(),
             fact_refs,

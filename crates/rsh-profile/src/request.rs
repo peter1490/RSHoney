@@ -479,16 +479,20 @@ fn position(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Text of the first leaf element called `name` in `body`.
+/// Text of the first leaf element called `name` in `body`: one of that name that holds another
+/// element is passed over. One pass over the body.
 pub(crate) fn element_text<'b>(body: &'b [u8], name: &[u8]) -> Option<&'b [u8]> {
     let open = [b"<", name, b">"].concat();
-    let start = position(body, &open)?.checked_add(open.len())?;
-    let rest = body.get(start..)?;
-    let end = rest.iter().position(|&c| c == b'<')?;
     let close = [b"</", name, b">"].concat();
-    rest.get(end..)?
-        .starts_with(&close)
-        .then(|| rest.get(..end))?
+    let mut rest = body;
+    loop {
+        let start = position(rest, &open)?.checked_add(open.len())?;
+        rest = rest.get(start..)?;
+        let end = rest.iter().position(|&c| c == b'<')?;
+        if rest.get(end..)?.starts_with(&close) {
+            return rest.get(..end);
+        }
+    }
 }
 
 /// Parses `Cookie` header values (`a=b; c=d`). Values are kept raw. At most `max` pairs.
@@ -662,6 +666,32 @@ mod tests {
         ] {
             assert_eq!(host_name(host.as_bytes()), name.as_bytes(), "{host}");
         }
+    }
+
+    #[test]
+    fn an_element_is_the_first_leaf_of_its_name() {
+        for (body, want) in [
+            ("<r><name>a</name><name>b</name></r>", Some("a")),
+            (
+                "<r><name><first>q</first></name><name>v</name></r>",
+                Some("v"),
+            ),
+            ("<name><name>inner</name></name>", Some("inner")),
+            ("<r><name></name></r>", Some("")),
+            ("<name><first>q</first></name>", None),
+            ("<name>unclosed", None),
+            ("<name>a</other>", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                element_text(body.as_bytes(), b"name"),
+                want.map(str::as_bytes),
+                "{body}"
+            );
+        }
+        // Many openings that lead nowhere, at the size of an inspected body.
+        let hostile = "<name><x>".repeat(8192);
+        assert_eq!(element_text(hostile.as_bytes(), b"name"), None);
     }
 
     #[test]

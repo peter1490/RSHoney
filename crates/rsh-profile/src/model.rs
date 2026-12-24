@@ -519,6 +519,7 @@ pub(crate) struct CompiledProfile {
     /// Name → (template, stateful vars).
     pub texts: IndexMap<String, (Template, Vec<VarId>)>,
     pub miss_fallback: Option<usize>,
+    pub miss_tls_fallback: Option<usize>,
     pub head_as_get: bool,
     pub canonical: CanonicalSpec,
     pub fact_refs: Vec<FactRef>,

@@ -1618,7 +1618,7 @@ impl Runtime {
                             .and_then(|l| l.fallback)
                     })
                     .or(layer.fallback)
-                    .or(c.miss_fallback),
+                    .or_else(|| self.miss_fallback(input.conn)),
                 near,
             };
         }
@@ -1641,9 +1641,17 @@ impl Runtime {
                         .and_then(|f| c.layers.get(f))
                         .and_then(|l| l.fallback)
                 })
-                .or(c.miss_fallback),
+                .or_else(|| self.miss_fallback(input.conn)),
             near,
         }
+    }
+
+    /// The profile's degraded answer to a miss on this connection.
+    fn miss_fallback(&self, conn: &ConnInfo) -> Option<usize> {
+        let c = self.compiled();
+        c.miss_tls_fallback
+            .filter(|_| conn.tls.is_some())
+            .or(c.miss_fallback)
     }
 
     fn parts<'r>(&self, request: &'r HttpRequestView) -> RequestParts<'r> {
@@ -2024,7 +2032,7 @@ impl Runtime {
                         let fallback = layer
                             .and_then(|l| c.layers.get(l))
                             .and_then(|l| l.fallback)
-                            .or(c.miss_fallback)
+                            .or_else(|| self.miss_fallback(ctx.conn))
                             .filter(|&f| f != route);
                         let degraded = match fallback {
                             Some(f) => self

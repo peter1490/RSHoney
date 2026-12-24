@@ -865,15 +865,20 @@ If it is lost, or the machine is not trusted any more:
   of its bytes vary.
 - A drift check by `serve` compares a new server instance with captures of others. What differs
   between instances but not within one (Apache 2.4.72's order of `Allow` and its multipart
-  boundary) shows as drift. The compiler has no form for a value chosen once per instance.
+  boundary) shows as drift. A value chosen once per instance is compiled only as a reordered comma list or
+  a repeated hex delimiter in a header, and needs captures of a second instance
+  (`compiler/instances.rs`).
 - The `drift` command writes a file and posts nothing; only a drift job of `serve` reaches the
   console.
-- Echoes are looked for in urlencoded form fields only. A literal header or cookie value that
-  an answer repeats is not detected; XML bodies are told apart by their method name alone, so
-  what an XML-RPC answer says about its parameters is that of the captured parameters.
-- A route asked with one `Connection` form is not answered in another: nothing merges the two,
-  because the answers differ in their `Connection` header. A corpus has to ask each resource
-  in the three forms.
+- Echoes are looked for in urlencoded form fields and in the text of XML leaf elements
+  (`req.xml.<name>`). A literal header or cookie value that an answer repeats is not detected;
+  XML bodies are told apart by their method name alone, so what an XML-RPC answer says about its
+  parameters otherwise is that of the captured parameters.
+- A form no probe asked is answered only where at least two resources show what it changes
+  (derived routes, `FORMATS.md` section 6); otherwise it is a miss. The present corpora give no
+  Range part, no conditional but an exact `If-None-Match`, and nothing for a directory with a
+  query. `held_out` does not measure conditionals, parts, class rules for missing paths, methods
+  that ignore the path, or spellings. The published bundles were compiled before these rules.
 - Redirects are followed for one request per member and two uncaptured paths. A loop that
   needs another request (a query, a header) is not looked for.
 - A parametric route is named after its set and pattern. A second rule of one set with the
@@ -939,8 +944,8 @@ If it is lost, or the machine is not trusted any more:
   keep both probes and drops `post-expect-100` (needs an `InterimPolicy` option in rsh-http).
 - The TLS persona's handshake timeout is not observed (engine default, 15 s): Apache keeps a
   silent TLS connection open longer than the probe waits (`tls-idle`).
-- A value echoed from inside a request part (the method name of an XML-RPC call) has no
-  expression: WordPress `xmlrpc-unknown` is dropped.
+- The method name of an XML-RPC call has an expression now (`req.xml.<name>`), but the published
+  WordPress bundle was compiled before it: `xmlrpc-unknown` is still dropped there.
 - `fresh_server` probes: `capture` runs the target's `product.deployment.restart`; `build`
   gives its replica a fresh runtime instead (sessions, request counts, flows and token
   exchanges are gone) and never runs that command. The compile self-check keeps one runtime

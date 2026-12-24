@@ -790,6 +790,10 @@ pub struct MissSpec {
     /// Route used as the degraded answer when no layer-level fallback applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
+    /// Route used in place of `fallback` over TLS, for a server whose page differs there (one
+    /// that names its port or scheme). Absent: `fallback` on both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fallback: Option<String>,
 }
 
 /// Runtime limits. Every field is optional; defaults are in [`crate::Limits`].

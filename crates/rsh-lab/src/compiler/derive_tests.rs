@@ -9,7 +9,7 @@ use rsh_base::{Env, TestEnv};
 use rsh_profile::{HttpRequestView, Outcome, RequestContext, Runtime};
 
 use super::*;
-use crate::analysis::tests::{T0, meta, run};
+use crate::analysis::tests::{T0, http_date, meta, run};
 use crate::analysis::{AnalyzeOptions, analyze};
 use crate::capture::model::{ConditionKind, OutcomeKind, Party, ProbeInfo, TlsRecord};
 use crate::capture::view::Captures;
@@ -222,6 +222,32 @@ fn answer(req: &Sent, tls: bool) -> Vec<u8> {
     message("200 OK", &headers, content, send, connection)
 }
 
+/// The tagging server's own values, after `Server`: a file says when it was sent and until
+/// when it holds, a refused method says when and names the request.
+fn tag(answer: Vec<u8>, at_ms: i64, serial: u64) -> Vec<u8> {
+    let extra = if answer.starts_with(b"HTTP/1.1 200 ") {
+        format!(
+            "Date: {}\r\nExpires: {}\r\n",
+            http_date(at_ms),
+            http_date(at_ms + 3_600_000)
+        )
+    } else if answer.starts_with(b"HTTP/1.1 405 ") {
+        let id = crate::util::sha256_hex(format!("request {serial}").as_bytes());
+        format!(
+            "Date: {}\r\nX-Request-Id: {}\r\n",
+            http_date(at_ms),
+            &id[..32]
+        )
+    } else {
+        return answer;
+    };
+    let after = b"Server: demo\r\n";
+    let at = crate::util::find(&answer, after).expect("Server header") + after.len();
+    let mut out = answer;
+    out.splice(at..at, extra.into_bytes());
+    out
+}
+
 /// One probe: its class, whether over TLS, and its requests.
 struct Probe {
     class: String,
@@ -235,6 +261,12 @@ struct Corpus {
     /// The server closes after a `412` although its header says `keep-alive`, and the
     /// capture sees it close.
     closes_after_412: bool,
+    /// Runs taken of every probe (none set: one).
+    reps: usize,
+    /// The server puts values that change from run to run into some answers ([`tag`]).
+    tagged: bool,
+    /// The probe whose answer a miss gets (`miss.answer`).
+    miss: Option<usize>,
 }
 
 impl Corpus {
@@ -311,39 +343,53 @@ impl Corpus {
                 service: if p.tls { "https" } else { "http" }.to_owned(),
                 recv_steps: (0..p.requests.len()).map(|k| 2 * k + 1).collect(),
             });
-            let exchanges: Vec<(Vec<u8>, Vec<u8>)> = p
-                .requests
-                .iter()
-                .map(|r| (r.bytes(), answer(r, p.tls)))
-                .collect();
-            let mut view = run(0, i as u64, &id, T0 + i as i64, &exchanges, &[]);
-            view.run.started_at = "2026-12-14T18:39:00Z".to_owned();
-            let closes = self.closes_after_412
-                && exchanges.iter().any(|(q, a)| {
-                    a.starts_with(b"HTTP/1.1 412 ")
-                        || crate::util::find(q, b"Connection: close").is_some()
-                });
-            if closes {
-                view.run.outcome.kind = OutcomeKind::Fin;
-                view.run.outcome.by = Party::Server;
-                view.run.outcome.t_us = 1;
+            for rep in 0..self.reps.max(1) {
+                let seq = rep * self.probes.len() + i;
+                let at_ms = T0 + 1000 * seq as i64;
+                let exchanges: Vec<(Vec<u8>, Vec<u8>)> = p
+                    .requests
+                    .iter()
+                    .map(|r| {
+                        let sent = answer(r, p.tls);
+                        let sent = if self.tagged {
+                            tag(sent, at_ms, seq as u64)
+                        } else {
+                            sent
+                        };
+                        (r.bytes(), sent)
+                    })
+                    .collect();
+                let t_ms = if self.tagged { at_ms } else { T0 + i as i64 };
+                let mut view = run(0, seq as u64, &id, t_ms, &exchanges, &[]);
+                view.run.rep = u32::try_from(rep).expect("few");
+                view.run.started_at = "2026-12-14T18:39:00Z".to_owned();
+                let closes = self.closes_after_412
+                    && exchanges.iter().any(|(q, a)| {
+                        a.starts_with(b"HTTP/1.1 412 ")
+                            || crate::util::find(q, b"Connection: close").is_some()
+                    });
+                if closes {
+                    view.run.outcome.kind = OutcomeKind::Fin;
+                    view.run.outcome.by = Party::Server;
+                    view.run.outcome.t_us = 1;
+                }
+                if p.tls {
+                    view.run.transport = TransportKind::Tls;
+                    view.run.target.service = "https".to_owned();
+                    view.run.target.port = 443;
+                    view.run.target.sni = Some(NAME.to_owned());
+                    view.run.tls.push(TlsRecord {
+                        at_step: None,
+                        t_us: 0,
+                        version: "TLSv1.3".to_owned(),
+                        cipher_suite: "TLS13_AES_128_GCM_SHA256".to_owned(),
+                        alpn: None,
+                        sni: Some(NAME.to_owned()),
+                        certs: Vec::new(),
+                    });
+                }
+                captures.runs.push(view);
             }
-            if p.tls {
-                view.run.transport = TransportKind::Tls;
-                view.run.target.service = "https".to_owned();
-                view.run.target.port = 443;
-                view.run.target.sni = Some(NAME.to_owned());
-                view.run.tls.push(TlsRecord {
-                    at_step: None,
-                    t_us: 0,
-                    version: "TLSv1.3".to_owned(),
-                    cipher_suite: "TLS13_AES_128_GCM_SHA256".to_owned(),
-                    alpn: None,
-                    sni: Some(NAME.to_owned()),
-                    certs: Vec::new(),
-                });
-            }
-            captures.runs.push(view);
         }
         captures.meta.push(m);
         let source = Source {
@@ -358,6 +404,7 @@ impl Corpus {
         cfg.profile.version = Some("0".into());
         cfg.profile.build = Some("test".into());
         cfg.partial = true;
+        cfg.miss.answer = self.miss.map(|i| format!("s/p{i:03}"));
         let env: Arc<dyn Env> = Arc::new(TestEnv::new(1_797_273_540, 7));
         let compiled = match compile(std::slice::from_ref(&source), &cfg, env.clone()).await {
             Ok(c) => c,
@@ -411,6 +458,35 @@ impl Replica {
         }
     }
 
+    /// What the replica sends for a miss, in its degraded way.
+    async fn send_degraded(&self, req: &Sent, tls: bool) -> String {
+        let mut conn = rsh_base::ConnInfo::for_test();
+        if tls {
+            conn.tls = Some(rsh_base::TlsSummary {
+                sni: Some(NAME.to_owned()),
+                ..Default::default()
+            });
+        }
+        let outcome = self
+            .runtime
+            .respond(
+                &req.view(),
+                &RequestContext {
+                    conn: &conn,
+                    actor: None,
+                },
+            )
+            .await;
+        match outcome {
+            Outcome::Miss(miss) => miss.degraded.map_or_else(String::new, |plan| {
+                String::from_utf8_lossy(&plan.wire_bytes()).into_owned()
+            }),
+            Outcome::Answer(plan) => {
+                panic!("answered: {}", String::from_utf8_lossy(&plan.wire_bytes()))
+            }
+        }
+    }
+
     /// The status line's code and whether the replica closes after it.
     async fn outcome(&self, req: &Sent) -> (String, bool) {
         let conn = rsh_base::ConnInfo::for_test();
@@ -457,6 +533,14 @@ async fn a_path_the_site_denies_is_not_redirected_as_a_directory() {
         .await;
     assert!(!got.contains(" 301 "), "{got}");
     assert!(!got.contains("Location:"), "{got}");
+    // Nothing was asked of `/assets/`: the report says where its redirect leads.
+    let notes = &replica.compiled.report.derivation.notes;
+    assert!(
+        notes.iter().any(
+            |n| n.contains("lead to a directory no capture asked") && n.ends_with(": /assets/")
+        ),
+        "{notes:#?}"
+    );
 }
 
 /// Each captured directory redirect is predicted from the others and counted.
@@ -937,4 +1021,104 @@ async fn a_refused_host_does_not_hide_what_the_resource_answers() {
             false,
         )
         .await;
+}
+
+/// A header taken from the changed answer of a pair reads its own variable there, not the one
+/// the source's answer happens to call by the same name.
+#[tokio::test]
+async fn a_taken_value_keeps_the_generator_it_was_captured_with() {
+    let mut corpus = Corpus::site();
+    corpus.tagged = true;
+    corpus.reps = 4;
+    for path in ["/robots.txt", "/about.html", "/docs/guide.html"] {
+        corpus.add("post", Sent::new("POST", path).connection(Some("close")));
+    }
+    let replica = corpus.replica().await;
+    let got = replica
+        .send(
+            &Sent::new("POST", "/images/logo.svg").connection(Some("close")),
+            false,
+        )
+        .await;
+    assert!(
+        got.starts_with("HTTP/1.1 405"),
+        "{got}\n{:#?}",
+        replica.compiled.report.derivation
+    );
+    let value = |name: &str| {
+        got.split("\r\n")
+            .find_map(|l| l.strip_prefix(name))
+            .unwrap_or_else(|| panic!("no {name}in {got}"))
+    };
+    let id = value("X-Request-Id: ");
+    assert!(
+        id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()),
+        "{got}"
+    );
+    assert!(value("Date: ").ends_with(" GMT"), "{got}");
+    assert!(!got.contains("Expires:"), "{got}");
+}
+
+/// A query that changes nothing for `GET` in clear changes nothing there for `HEAD` and `POST`
+/// either, as derived from them; over TLS those methods, asked without a query only, get their
+/// own page with one.
+#[tokio::test]
+async fn a_query_changes_nothing_for_other_methods_on_the_other_surface_either() {
+    let mut corpus = Corpus::site().redirects();
+    for connection in [Some("close"), Some("keep-alive"), None] {
+        for method in ["GET", "HEAD", "POST"] {
+            for path in MISSING.iter().chain(&["/eeee.html", "/ffff.html"]) {
+                corpus.add("notfound", Sent::new(method, path).connection(connection));
+            }
+            // Its own class and other paths, so that TLS has a rule of its own.
+            for path in [
+                "/g.html", "/h.html", "/i.html", "/j.html", "/k.html", "/l.html",
+            ] {
+                corpus.add_tls(
+                    "notfound-tls",
+                    Sent::new(method, path).connection(connection),
+                );
+            }
+        }
+        for (path, ..) in FILES {
+            corpus.add("file", Sent::new("GET", path).connection(connection));
+            corpus.add_tls("file", Sent::new("GET", path).connection(connection));
+        }
+    }
+    // Only `GET`, in clear, was ever asked with a query.
+    for path in ["/a.php?x=1", "/b.php?y=2", "/c?z=3", "/d.cgi?w=4"] {
+        corpus.add("lookup", Sent::new("GET", path).connection(Some("close")));
+    }
+    let replica = corpus.replica().await;
+    for connection in [Some("close"), Some("keep-alive"), None] {
+        for method in ["GET", "HEAD", "POST"] {
+            for tls in [true, false] {
+                replica
+                    .same(
+                        Sent::new(method, "/index.php?s=captcha").connection(connection),
+                        tls,
+                    )
+                    .await;
+            }
+        }
+    }
+}
+
+/// The degraded answer to a miss is the page its own surface gave the same request.
+#[tokio::test]
+async fn a_miss_over_tls_gets_the_page_that_surface_gave() {
+    let mut corpus = Corpus::site();
+    let asked = Sent::new("GET", "/no-such-page.html").connection(Some("close"));
+    corpus.miss = Some(corpus.probes.len());
+    corpus.add("notfound", asked.clone());
+    corpus.add_tls("notfound", asked.clone());
+    let replica = corpus.replica().await;
+    let page = |tls: bool| String::from_utf8_lossy(&answer(&asked, tls)).into_owned();
+    // A method nobody sent: a miss, answered in a degraded way.
+    for tls in [false, true] {
+        let got = replica
+            .send_degraded(&Sent::new("PUT", "/about.html"), tls)
+            .await;
+        assert_eq!(got, page(tls), "tls={tls}");
+    }
 }

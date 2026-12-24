@@ -1237,5 +1237,16 @@ mod xml_tests {
         let other = HttpRequestView::new("POST", bytes::Bytes::from_static(b"/"))
             .with_body(bytes::Bytes::from_static(b"log=<a>b</a>"));
         assert!(xml_parts(&other).is_empty());
+        // The name of an outer element is not the text of the leaf of that name.
+        let nested = HttpRequestView::new("POST", bytes::Bytes::from_static(b"/")).with_body(
+            bytes::Bytes::from_static(b"<r><name><first>q</first></name><name>VALUE</name></r>"),
+        );
+        assert_eq!(
+            xml_parts(&nested),
+            vec![
+                ("req.xml.first".to_owned(), b"q".to_vec()),
+                ("req.xml.name".to_owned(), b"VALUE".to_vec()),
+            ]
+        );
     }
 }

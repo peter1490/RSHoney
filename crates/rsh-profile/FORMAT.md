@@ -106,7 +106,7 @@ latency: { default: <class>, classes: { <class>: Distribution } }   # §7.6
 layers: [ LayerSpec ]                        # §7.1
 credentials: [ CredentialSpec ]              # §7.5
 honeytokens: [ { id, kind, description? } ]  # §8.3
-miss: { fallback: <route-id> }               # §7.4
+miss: { fallback: <route-id>, tls_fallback: <route-id> }   # §7.4; `tls_fallback` optional
 canonical: CanonicalSpec                     # optional: spellings of one target, §7.2.1
 head_as_get: false                           # true: a HEAD no route answers is answered by the
                                              # route a GET selects, and no HEAD answer has a body
@@ -527,7 +527,9 @@ first layer that answered, else the `fallback` of the layer where the search sto
 `miss.fallback`. `uncaptured_form` names a route that would have answered had the request been
 of one of its forms. The degraded answer to a `HEAD` is its head alone, whatever it was made
 from. When the selected route fails (handler, render, state), the degraded answer is
-its layer's `fallback`, else `miss.fallback`. Fallbacks must be profile routes. A degraded
+its layer's `fallback`, else `miss.fallback`. Over TLS `miss.tls_fallback`, when set, stands
+in for `miss.fallback`: a server whose error page names its port or scheme has one page per
+surface. Fallbacks must be profile routes. A degraded
 answer applies its flow events like any answer.
 
 ### 7.5 Credentials
