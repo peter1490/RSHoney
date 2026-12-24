@@ -56,6 +56,10 @@ pub struct Entry {
     /// `FILE_ATTRIBUTE_*` of a file; `None` keeps the engine's default (archive).
     #[serde(default)]
     pub attributes: Option<u32>,
+    /// The self-relative security descriptor, in hexadecimal, of an entry that did not get
+    /// the one the share gives what is made on it.
+    #[serde(default)]
+    pub security_descriptor: Option<String>,
 }
 
 /// One share's content.
@@ -158,14 +162,21 @@ pub fn handler_with(
             fs = fs.with_writes(64 * 1024 * 1024);
         }
         for e in &share.entries {
+            let descriptor = e
+                .security_descriptor
+                .as_deref()
+                .map(hex::decode)
+                .transpose()
+                .map_err(|err| format!("{}/{}: {err}", share.name, e.path))?;
             let r = if e.dir {
-                fs.add_dir(&e.path, times)
+                fs.add_dir_with(&e.path, times, |m| m.security_descriptor = descriptor)
             } else {
                 let attributes = e.attributes;
                 fs.add_file_with(&e.path, e.content.clone().unwrap_or_default(), times, |m| {
                     if let Some(a) = attributes {
                         m.attributes = a;
                     }
+                    m.security_descriptor = descriptor;
                 })
             };
             r.map_err(|err| format!("{}/{}: {err:?}", share.name, e.path))?;

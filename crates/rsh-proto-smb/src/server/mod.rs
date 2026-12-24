@@ -203,6 +203,12 @@ pub async fn serve_connection(
     // and durable opens are kept for the client to take up again.
     c.close_delete_on_close().await;
     c.keep_durables();
+    // The others are closed with it, and reported closed.
+    let mut left: Vec<u64> = c.opens.keys().copied().collect();
+    left.sort_unstable();
+    for volatile in left {
+        c.drop_open(volatile);
+    }
     if c.persona.transport.drain_before_close && matches!(end, EndReason::ServerClosed { .. }) {
         drain_pending(&mut io).await;
     }
@@ -552,13 +558,16 @@ pub(crate) struct Open {
     pub(crate) bytes_written: u64,
     /// Written since the write time was last told to watchers.
     pub(crate) unreported_write: bool,
-    /// Closing deletes the file: by the `CREATE` option, or by a mark.
-    pub(crate) delete_on_close: bool,
-    /// The `CREATE` asked for deletion on close; a rename does not take that back.
+    /// The `CREATE` asked for deletion on close: closing this open marks the name, whatever
+    /// marks were set or cleared before.
     pub(crate) delete_option: bool,
-    /// The file was marked for deletion through this open (`FileDispositionInformation`),
-    /// which other opens see at once.
+    /// The name is marked for deletion through this open (`FileDispositionInformation`),
+    /// which other opens see at once. Clearing the mark through any open clears it here.
     pub(crate) disposed: bool,
+    /// A `WRITE` has been made through this open.
+    pub(crate) has_written: bool,
+    /// The `AllocationSize` the `CREATE` asked for, reported while the file needs no more.
+    pub(crate) reserved: u64,
     /// Oplock level held (0 when none or when the open holds a lease).
     pub(crate) oplock: u8,
     /// Level an oplock break notification asked for, until acknowledged.
@@ -639,6 +648,8 @@ pub(crate) fn file_key(
 pub(crate) struct Lease {
     /// [`Open::file_key`] of the file it caches.
     pub(crate) file: String,
+    /// [`Open::name_key`] of the name it was asked with: a lease is tied to it.
+    pub(crate) name: String,
     /// Granted state (bits read 0x1, handle 0x2, write 0x4).
     pub(crate) state: u32,
     /// State a break notification asked for, until acknowledged.
@@ -1663,6 +1674,15 @@ impl Conn {
             let reply = self.fit(&req, reply, &mut total, &mut full);
             chain_session = reply.session_id.unwrap_or(req.session_id);
             chain_tree = reply.tree_id.unwrap_or(req.tree_id);
+            // Whether a command that needs no tree leaves one to relate to.
+            if self.persona.compound.only_tree_commands_carry_the_tree
+                && matches!(
+                    req.hdr.command,
+                    cmd::NEGOTIATE | cmd::SESSION_SETUP | cmd::LOGOFF | cmd::ECHO | cmd::CANCEL
+                )
+            {
+                chain_tree = 0;
+            }
             if reply.file_id.is_some() {
                 chain_file = reply.file_id;
             } else if !related {
@@ -1784,7 +1804,11 @@ impl Conn {
             None => self.grant(&req.hdr, reply.status),
         };
         let mut f = flags::SERVER_TO_REDIR | (req.hdr.flags & self.persona.echo_request_flags);
-        if related {
+        // A first request that claims to be related is answered as it came, where the persona
+        // says so.
+        let claimed =
+            self.persona.compound.related_flag_echoed && req.hdr.flags & flags::RELATED != 0;
+        if related || claimed {
             f |= flags::RELATED;
         }
         if reply.async_id.is_some() {
@@ -1807,7 +1831,13 @@ impl Conn {
             message_id: req.hdr.message_id,
             async_id: reply.async_id.unwrap_or(0),
             process_id: req.hdr.process_id,
-            tree_id: reply.tree_id.unwrap_or(req.tree_id),
+            tree_id: reply.tree_id.unwrap_or_else(|| {
+                // A related request that found no tree to relate to keeps its own.
+                let lost = related
+                    && req.tree_id == 0
+                    && self.persona.compound.only_tree_commands_carry_the_tree;
+                if lost { req.hdr.tree_id } else { req.tree_id }
+            }),
             session_id: reply.session_id.unwrap_or(req.session_id),
             signature: reply.signature.unwrap_or_default(),
         };
@@ -1834,11 +1864,14 @@ impl Conn {
         }
         let seal = built.first().and_then(|b| b.seal);
         let n = built.len();
+        let pads_last = n > 1 && self.persona.compound.pads_last_response;
         for (i, b) in built.iter_mut().enumerate() {
-            if i + 1 < n {
+            if i + 1 < n || pads_last {
                 while b.bytes.len() % 8 != 0 {
                     b.bytes.push(0);
                 }
+            }
+            if i + 1 < n {
                 let next = u32::try_from(b.bytes.len()).unwrap_or(0);
                 crate::wire::patch(&mut b.bytes, 20, &next.to_le_bytes());
             }

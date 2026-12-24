@@ -203,6 +203,41 @@ started afresh for `rpc_admin.json`.
 Values that are one instance's, which the replay gives the engine: the account domain SID and
 the times in `rpc.directory`; the modification count is the clock of the answer.
 
+## The fourth behaviour session (captured 2026-12-24)
+
+Same reference and client image as the second. The reference was started afresh and given the
+persona's account domain SID (`net setlocalsid`, then a restart); tree paths name the server
+`fs01`. Two cases were captured again on the same reference directly after the run, and their
+records replaced: `notify_sizes` (the first change after the first watch of the freshly started
+server had not been reported; three later runs reported it) and `reconnect_volatile_ignored`
+(`probe.py` then learned to record where a request names an open by the persistent half of its
+identifier alone).
+
+| file | made with | cases | replayed by |
+|---|---|---|---|
+| `session4.json` | `PROBE_CASES=cases5 python3 probe.py fs01 445 OUT.json [prefixes]` | 168 | `captured_behaviour.rs` |
+
+| persona values | cases |
+|---|---|
+| `compound` | `compound_replies` |
+| `homes.section_name`, bare share names `homes` and `printers` | `homes5_section`, `trees5_paths` |
+| `files.durable.other_user_status`, `drops_locked_opens`, what a reconnect has to repeat | `reconnect_*` |
+| `files.flush_needs_write`, `pipe_flush_status`, `directory_write_status` | `flush_*` |
+| `files.security.empty_dacl_keeps`, the accounts' `uid` | `sd5_*` |
+| `files.create.allocation_size_reported`, `replace_applies_eas`, `type_before_collision`, `share_access_after_lookup`, `supersede_replaces_attributes`, `dot_files_hidden` | `attr_*`, `ctx5_*`, `ea5_overwrite`, `alloc5_kept`, `public_*`, `writable_missing`, `targets_*` |
+| `files.set_info` (the fields after `high_byte_sort_length`) | `pending_*`, `dirren_*`, `rename_*`, `attr_*`, `times5_*` |
+| `files.search.pattern_per_request`, `nul_status` | `search5_*` |
+| `files.notify.unchanged_silent`, `sparse_changed`, `allocation_set`, `allocation_shrunk`, `creation_time_set`, `basic_below`, `file_overwritten`, `file_truncated` | `notify_*`, `bits_*`, `modify_*` |
+| `ioctl.validate_negotiate_errors`, `ioctl.files.ranges_answer_empty`, `access_checked_first`, `read_only_sparse_status`, DFS referral statuses | `vni_*`, `ioctl5_*`, `dfs5_three` |
+
+`content.yaml` gives `finance`'s `2026` and `2026/revenue.csv` their own descriptors: the image
+made them as root, so they differ from what a client makes there. Each was read on the freshly
+started reference with `QUERY_INFO` (security, OWNER, GROUP and DACL, as `jsmith`).
+
+Not in the persona: the lease-key rules across hard links and renames (`lease5_*`) are the
+engine's. Values that are one instance's, which the replay gives the engine: the total size of
+the volume `homes5_section` reports (the disk of that host).
+
 ## What real tools printed (2026-12-24, not kept)
 
 The same commands were run against the reference and against the engine
@@ -213,6 +248,13 @@ the repository. After `ntlm.yaml` gained its `strictness`, `smbclient`, the impa
 and the `smb-*` scripts of nmap 7.95 were run again: the same differences as below and no other,
 beside the symbolic link `smbclient` makes (`Ar` from `smbd`, `A` from the engine). enum4linux-ng and NetExec were not run again
 after the changes of the third session: their rows below are from before them.
+
+After the changes of the fourth session, `smbclient`, `smbcacls` and `rpcclient` (host
+packages), nmap 7.94's `smb-*` scripts (anonymous and as `jsmith`) and enum4linux-ng 1.3.4
+(`-A`, anonymous and as `jsmith`; `rsh-proto-smb-admin:1` with Debian's `python3-yaml` and
+`python3-ldap3`) were run again against a freshly started reference and the engine. They differ
+in the random user name enum4linux-ng tries, the order of nmap's script results, transfer
+rates, the modification count and the print share. NetExec was not run again.
 
 | tool | run | differences seen |
 |---|---|---|

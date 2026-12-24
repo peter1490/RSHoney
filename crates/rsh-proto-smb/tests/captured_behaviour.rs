@@ -1,8 +1,8 @@
 //! Replays the behaviour probes of the lab reference `samba-4.22.11` against the engine.
 //!
 //! `tests/fixtures/captured-samba-4.22.11/behaviour/reference.json`, `session2.json`,
-//! `session3.json` and `homes.json` hold, for every case of `behaviour/cases.py` to
-//! `cases4.py`, the request bytes the probe sent and what `smbd` answered (see
+//! `session3.json`, `session4.json` and `homes.json` hold, for every case of
+//! `behaviour/cases.py` to `cases5.py`, the request bytes the probe sent and what `smbd` answered (see
 //! `PROVENANCE.md`). Each case runs here against the captured persona and share content, with
 //! its own filesystem and caching scope: the same bytes go in, with this engine's FileIds put
 //! where the reference's were, and the status of every answer, and its body outside the times
@@ -38,6 +38,9 @@ const UNSOLICITED: u64 = u64::MAX;
 const PAUSES: &[(&str, &str, u64)] = &[
     // The write time told again two seconds after the first write of a handle.
     ("notify_write_steps", "write_empty", 2100),
+    // The second round of watches began about two seconds after the write (the probe waits
+    // out each silent watch), when its write time was told.
+    ("bits_write", "v0", 2100),
 ];
 
 /// Steps whose answer differs from the reference, with why: (case, step label or number). The
@@ -51,6 +54,16 @@ const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = &[
     ("sd_directory", "inherit_only_after", "default ACLs"),
     ("sd_directory", "inherit_only_child_file", "default ACLs"),
     ("sd_directory", "inherit_only_child_dir", "default ACLs"),
+    // `[printers]` is a print share; only disk shares and IPC$ are served.
+    (
+        "trees5_paths",
+        "tc_\\\\fs01\\printers",
+        "print share not served",
+    ),
+    // The home directory of the reference holds the three skeleton files of its `bash`
+    // package, which the persona's filesystem does not copy.
+    ("homes5_section", "list_homes", "skeleton files"),
+    ("homes5_section", "list_jsmith", "skeleton files"),
 ];
 
 #[derive(Deserialize)]
@@ -84,7 +97,7 @@ struct Step {
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
-    fids: Vec<(usize, usize)>,
+    fids: Vec<Vec<usize>>,
     #[serde(default)]
     label: Option<String>,
     #[serde(default)]
@@ -97,6 +110,36 @@ struct Step {
     of: Option<usize>,
     #[serde(default)]
     tid: Option<u32>,
+    /// The requests of a `compound` step.
+    #[serde(default)]
+    parts: Vec<Part>,
+    /// The frames a `compound` step was answered with.
+    #[serde(default)]
+    frames: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Part {
+    cmd: u16,
+    body: String,
+    related: bool,
+    #[serde(default)]
+    fids: Vec<Vec<usize>>,
+}
+
+/// Puts the engine's identifiers where a captured request names an open: `[offset, handle]`,
+/// or `[offset, handle, 8]` where it names only the persistent half of the identifier.
+fn patch(body: &mut [u8], fids: &[Vec<usize>], handles: &HashMap<usize, [u8; 16]>) {
+    for entry in fids {
+        let [at, handle, ref rest @ ..] = entry[..] else {
+            continue;
+        };
+        let len = rest.first().copied().unwrap_or(16);
+        let to = at.checked_add(len).and_then(|end| body.get_mut(at..end));
+        if let (Some(fid), Some(to)) = (handles.get(&handle).and_then(|f| f.get(..len)), to) {
+            to.copy_from_slice(fid);
+        }
+    }
 }
 
 /// Accepts any `user:NAME:PASSWORD` token as NAME.
@@ -417,6 +460,80 @@ fn sorted_names(body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// What is compared of one response of a compound: its command, status, the direction and
+/// related flags, its length with padding, whether it names the tree and the session of the
+/// first response of its frame, and its masked body.
+type Compounded = (u16, u32, u32, usize, bool, bool, Vec<u8>);
+
+/// The responses of `frames`, each frame apart, for the requests `parts`.
+fn compounded(frames: &[Vec<u8>], parts: &[Part]) -> Vec<Vec<Compounded>> {
+    let mut at = 0;
+    frames
+        .iter()
+        .map(|frame| {
+            let responses = common::split_compound(frame);
+            let first = responses
+                .first()
+                .map_or((0, 0), |r| (r.tree_id(), r.session_id()));
+            responses
+                .iter()
+                .map(|r| {
+                    let asked = parts.get(at).map_or_else(Vec::new, |p| unhex(&p.body));
+                    at += 1;
+                    let body = same_domain(r.body().to_vec());
+                    (
+                        r.command(),
+                        r.status(),
+                        r.flags() & 0x5,
+                        r.raw.len(),
+                        r.tree_id() == first.0,
+                        r.session_id() == first.1,
+                        masked(r.command(), &asked, r.status(), &body),
+                    )
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Sends the requests of a `compound` step in one frame, and collects the frames that answer
+/// them all.
+async fn compound(
+    conn: &mut Connection,
+    step: &Step,
+    handles: &HashMap<usize, [u8; 16]>,
+) -> Vec<Vec<u8>> {
+    let mut chain = Vec::new();
+    let mut waiting = HashSet::new();
+    for (i, part) in step.parts.iter().enumerate() {
+        let mut body = unhex(&part.body);
+        patch(&mut body, &part.fids, handles);
+        waiting.insert(conn.client.message_id);
+        let mut m = conn.client.message(part.cmd, &body, part.related);
+        if i + 1 < step.parts.len() {
+            m.resize(m.len().next_multiple_of(8), 0);
+            let next = u32::try_from(m.len()).unwrap_or(0);
+            m[20..24].copy_from_slice(&next.to_le_bytes());
+        }
+        chain.extend(m);
+    }
+    conn.client.send_frame(&chain).await;
+    let mut frames = Vec::new();
+    while !waiting.is_empty() {
+        let got = tokio::time::timeout(PATIENCE, conn.client.recv_frame()).await;
+        let Ok(Some((_, payload))) = got else {
+            break;
+        };
+        for r in common::split_compound(&payload) {
+            if r.status() != 0x0103 {
+                waiting.remove(&r.message_id());
+            }
+        }
+        frames.push(payload);
+    }
+    frames
+}
+
 /// The status as the probe writes it, or what came instead of one.
 fn status_text(a: Option<&Answer>, closed: bool) -> String {
     match a {
@@ -493,13 +610,30 @@ async fn run_case(case: &Case, persona: Arc<SmbPersona>) -> Outcome {
         }
         let body = step.body.as_deref().map(|h| {
             let mut b = same_domain(unhex(h));
-            for (at, handle) in &step.fids {
-                if let (Some(fid), Some(part)) = (handles.get(handle), b.get_mut(*at..at + 16)) {
-                    part.copy_from_slice(fid);
-                }
-            }
+            patch(&mut b, &step.fids, &handles);
             b
         });
+        if step.op == "compound" {
+            let conn = live(&mut conns, step.conn);
+            let frames = compound(conn, step, &handles).await;
+            let theirs: Vec<Vec<u8>> = step.frames.iter().map(|f| unhex(f)).collect();
+            let want = compounded(&theirs, &step.parts);
+            let have = compounded(&frames, &step.parts);
+            out.checked += 1;
+            let entry = KNOWN_DIFFERENCES
+                .iter()
+                .position(|(c, s, _)| *c == case.case && *s == name);
+            out.met.extend(entry);
+            match (want != have, entry.is_some()) {
+                (true, false) => out.failures.push(format!(
+                    "{} {name}: compound:\n      smbd   {want:?}\n      engine {have:?}",
+                    case.case
+                )),
+                (false, true) => out.matched_known.push(format!("{} {name}", case.case)),
+                _ => {}
+            }
+            continue;
+        }
         let (command, answer, closed) = match step.op.as_str() {
             "call" | "send" => {
                 let command = step.cmd.expect("cmd");
@@ -513,7 +647,10 @@ async fn run_case(case: &Case, persona: Arc<SmbPersona>) -> Outcome {
                     .client
                     .message(command, &body.unwrap_or_default(), false);
                 conn.client.tree_id = tree;
-                conn.client.send_frame(&m).await;
+                // What the probe sent after the server had hung up got nothing.
+                if !conn.closed {
+                    conn.client.send_frame(&m).await;
+                }
                 let wait = if step.status.as_deref() == Some("silent") {
                     SILENCE
                 } else {
@@ -638,6 +775,7 @@ fn fixture() -> Fixture {
         "behaviour/reference.json",
         "behaviour/session2.json",
         "behaviour/session3.json",
+        "behaviour/session4.json",
         "behaviour/homes.json",
     ] {
         let p = captured::fixture_dir().join(name);
@@ -662,25 +800,49 @@ async fn the_engine_answers_the_probes_as_smbd_did() {
         }
         Arc::new(p)
     };
+    // `homes5_section` was taken on a host whose disk, which the volume queries report, is
+    // of another size: that one value is the instance's, not the persona's.
+    let other_disk = {
+        let mut p = (*persona).clone();
+        if let Some(h) = p.homes.as_mut() {
+            h.volume.total_allocation_units = 264_212_084;
+        }
+        Arc::new(p)
+    };
     let filter = std::env::var("RSH_SMB_CASE").unwrap_or_default();
     let mut tasks = Vec::new();
+    // Cases that hang on what happens within two seconds of a write run one at a time, once
+    // the others are done: beside hundreds of them a loaded machine can take longer.
+    let mut timed = Vec::new();
     for case in fixture().cases {
         if !case.case.starts_with(&filter) {
             continue;
         }
         let persona = if case.case.ends_with("_timeout") {
             impatient.clone()
+        } else if case.case == "homes5_section" {
+            other_disk.clone()
         } else {
             persona.clone()
         };
-        tasks.push(tokio::spawn(async move { run_case(&case, persona).await }));
+        if case.case.starts_with("notify_write_time") {
+            timed.push((case, persona));
+        } else {
+            tasks.push(tokio::spawn(async move { run_case(&case, persona).await }));
+        }
     }
-    let cases = tasks.len();
+    let cases = tasks.len() + timed.len();
+    let mut outcomes = Vec::new();
+    for t in tasks {
+        outcomes.push(t.await.unwrap_or_else(|e| panic!("{e}")));
+    }
+    for (case, persona) in timed {
+        outcomes.push(run_case(&case, persona).await);
+    }
     let mut failures = Vec::new();
     let mut checked = 0;
     let mut met = HashSet::new();
-    for t in tasks {
-        let o = t.await.unwrap_or_else(|e| panic!("{e}"));
+    for o in outcomes {
         checked += o.checked;
         met.extend(o.met);
         failures.extend(o.failures);

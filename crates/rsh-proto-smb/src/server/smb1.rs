@@ -1033,7 +1033,6 @@ impl Conn {
     }
 }
 
-/// A response to `req` with `status` and no words or bytes.
 /// Writes the `AndXOffset` of the last `AndX` block of `m`, which names no command after it.
 fn patch_andx_end(m: &mut [u8], at: usize, l: &Smb1Legacy) {
     let end = if l.andx_offset_zero {
@@ -1044,6 +1043,7 @@ fn patch_andx_end(m: &mut [u8], at: usize, l: &Smb1Legacy) {
     crate::wire::patch(m, at, &end.to_le_bytes());
 }
 
+/// A response to `req` with `status` and no words or bytes.
 fn error_reply(req: &[u8], command: u8, status: u32, l: &Smb1Legacy) -> Vec<u8> {
     let uid = le_u16(req, 28).unwrap_or(0);
     let mut m = smb1_header(req, command, status, l.flags, l.flags2, uid);

@@ -48,9 +48,10 @@ impl Conn {
             (Reply::err(st.not_supported), None)
         } else {
             match io.ctl_code {
-                FSCTL_VALIDATE_NEGOTIATE_INFO => {
-                    (self.validate_negotiate(&io.input, io.file_id), None)
-                }
+                FSCTL_VALIDATE_NEGOTIATE_INFO => (
+                    self.validate_negotiate(&io.input, io.file_id, io.max_output),
+                    None,
+                ),
                 FSCTL_PIPE_TRANSCEIVE => {
                     self.transceive(req, file_id, &io.input, io.max_output)
                         .await
@@ -72,10 +73,10 @@ impl Conn {
                     {
                         served
                     } else {
-                        // A DFS referral that names no path asks for nothing.
+                        // A DFS referral too short to hold a level and a name asks for
+                        // nothing.
                         let no_input = io.input.is_empty()
-                            || (code == FSCTL_DFS_GET_REFERRALS
-                                && io.input.get(2..).is_none_or(|n| n.starts_with(&[0, 0])));
+                            || (code == FSCTL_DFS_GET_REFERRALS && io.input.len() < 4);
                         let status = self.ioctl_status(code, target, no_input);
                         (Reply::err(status), None)
                     }
@@ -124,7 +125,7 @@ impl Conn {
             };
         };
         let other = match target {
-            IoctlTarget::None => s.no_file,
+            IoctlTarget::None => s.no_input.filter(|_| no_input).or(s.no_file),
             IoctlTarget::Pipe => s.pipe,
             IoctlTarget::Directory => s.directory,
             IoctlTarget::File => None,
@@ -141,7 +142,7 @@ impl Conn {
         if io.flags != IOCTL_IS_FSCTL || io.ctl_code != FSCTL_VALIDATE_NEGOTIATE_INFO {
             return None;
         }
-        let reply = self.validate_negotiate(&io.input, io.file_id);
+        let reply = self.validate_negotiate(&io.input, io.file_id, io.max_output);
         self.emit(SmbEvent::Ioctl {
             session_id: req.session_id,
             ctl_code: io.ctl_code,
@@ -151,7 +152,7 @@ impl Conn {
         Some(reply)
     }
 
-    fn validate_negotiate(&mut self, input: &[u8], file_id: FileId) -> Reply {
+    fn validate_negotiate(&mut self, input: &[u8], file_id: FileId, max_output: u32) -> Reply {
         let st = self.persona.status;
         let Some(neg) = self.neg.clone() else {
             return Reply::err(st.invalid_parameter);
@@ -185,6 +186,19 @@ impl Conn {
             }
             Some((caps, guid, mode, dialects))
         })();
+        // What is wrong with the request itself is answered, not punished.
+        if let Some(errors) = self.persona.ioctl.validate_negotiate_errors {
+            let status = if file_id.persistent != u64::MAX || file_id.volatile != u64::MAX {
+                Some(errors.file_id)
+            } else if parsed.is_none() {
+                Some(errors.malformed)
+            } else {
+                (max_output < 24).then_some(errors.output_too_small)
+            };
+            if let Some(status) = status {
+                return Reply::err(status);
+            }
+        }
         let matches = parsed.as_ref().is_some_and(|(caps, guid, mode, dialects)| {
             *caps == neg.client_capabilities
                 && *guid == neg.client_guid

@@ -884,7 +884,8 @@ impl Conn {
             .strip_prefix("\\\\")
             .and_then(|rest| rest.split_once('\\'))
             .filter(|(server, share)| {
-                !server.is_empty() && !share.is_empty() && !share.contains('\\')
+                // A server that takes bare share names takes a path with no server too.
+                (bare || !server.is_empty()) && !share.is_empty() && !share.contains('\\')
             })
             .or_else(|| {
                 (bare && !path.is_empty() && !path.contains('\\')).then_some(("", path.as_str()))
@@ -949,9 +950,12 @@ impl Conn {
             return Err(st.user_session_deleted);
         };
         let home = self.home_share(&session.principal);
+        let section = p.homes.as_ref().and_then(|h| h.section_name.as_deref());
+        let by_section = section.is_some_and(|n| n.eq_ignore_ascii_case(share))
+            && session.kind == SessionKind::Authenticated;
         let (index, sp) = match p.share(share) {
             Some((i, sp)) => (i, std::borrow::Cow::Borrowed(sp)),
-            None => match home.filter(|h| h.name.eq_ignore_ascii_case(share)) {
+            None => match home.filter(|h| by_section || h.name.eq_ignore_ascii_case(share)) {
                 Some(h) => (p.shares.len(), std::borrow::Cow::Owned(h)),
                 None => return Err(self.no_share_status(share)),
             },

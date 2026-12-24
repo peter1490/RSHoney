@@ -196,6 +196,18 @@ impl Conn {
         let Some(report) = persona.files.notify.as_ref().map(&pick) else {
             return;
         };
+        self.publish_report(share, path, renamed, report, temporary);
+    }
+
+    /// [`Self::report_as`] with what to tell already chosen.
+    pub(crate) fn publish_report(
+        &mut self,
+        share: &str,
+        path: &SmbPath,
+        renamed: &SmbPath,
+        report: &ChangeReport,
+        temporary: bool,
+    ) {
         // What a stream changes is not captured: nothing is told.
         if names_stream(renamed) || renamed.is_root() {
             return;

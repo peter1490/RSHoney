@@ -430,10 +430,11 @@ impl Conn {
         fs: &Arc<dyn SmbFilesystem>,
         path: &SmbPath,
     ) -> Vec<u8> {
-        let meta = match fs.stat(path).await {
+        let mut meta = match fs.stat(path).await {
             Ok(m) => m,
             Err(e) => return error_reply(p, SMB1_QUERY_INFORMATION, self.fs_status(&e), l),
         };
+        self.dot_hidden(&mut meta);
         // UTIME: seconds since 1970 in the server's local time.
         let unix = meta.last_write_time.saturating_sub(filetime_from_unix(0)) / 10_000_000;
         let local = i64::try_from(unix)
@@ -512,10 +513,12 @@ impl Conn {
                     st.directory_not_empty
                 } else {
                     if let Some(o) = self.opens.get_mut(&v) {
-                        // Pending for every open and name, as after SMB2's SET_INFO.
-                        o.delete_on_close = delete;
+                        // Pending for every open of the name, as after SMB2's SET_INFO.
                         o.disposed = delete;
                         self.scope_dirty = true;
+                    }
+                    if !delete {
+                        self.unmark(&name_key(&share, &path));
                     }
                     if delete && is_dir {
                         self.report_gone(&share, &path);
@@ -685,7 +688,7 @@ impl Conn {
         is_dir: bool,
     ) -> u32 {
         let st = self.persona.status;
-        match parse_basic_info(data, is_dir) {
+        match parse_basic_info(data, is_dir, self.persona.files.set_info.as_ref()) {
             Err(BasicError::Length) => st.info_length_mismatch,
             Err(BasicError::Invalid) => st.invalid_parameter,
             Ok(b) => {

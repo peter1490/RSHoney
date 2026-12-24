@@ -182,6 +182,8 @@ class Probe:
 
     # -- recording -------------------------------------------------------------------------------
     def _patches(self, body):
+        """Where the body names an open: `[offset, handle]`, or `[offset, handle, 8]` where it
+        names only the persistent half of the identifier."""
         out = []
         for h, fid in enumerate(self.handles):
             if not fid or fid == b"\xff" * 16:
@@ -190,6 +192,16 @@ class Probe:
             while at >= 0:
                 out.append([at, h])
                 at = body.find(fid, at + 16)
+        taken = [(at, at + 16) for at, _ in out]
+        for h, fid in enumerate(self.handles):
+            if not fid or fid == b"\xff" * 16:
+                continue
+            at = body.find(fid[:8])
+            while at >= 0:
+                if not any(a <= at < b for a, b in taken):
+                    out.append([at, h, 8])
+                    taken.append((at, at + 8))
+                at = body.find(fid[:8], at + 8)
         return out
 
     def _record(self, c, cmd, body, extra):
@@ -268,6 +280,47 @@ class Probe:
         """The client goes away: its socket is closed with no LOGOFF."""
         c.close_socket()
         self.steps.append({"conn": c.index, "op": "drop"})
+
+    def compound(self, c, parts, label=None):
+        """Several requests in one message: `parts` is (command, body, related). Records every
+        response, by the transport frame it came in."""
+        chain, mids, sent = b"", [], []
+        for i, (cmd, body, related) in enumerate(parts):
+            mid = c.mid
+            c.mid += 1
+            mids.append(mid)
+            size = 64 + len(body)
+            padded = (size + 7) & ~7 if i < len(parts) - 1 else size
+            flags = 0x4 if related else 0
+            hdr = struct.pack("<4sHHIHHIIQII", b"\xfeSMB", 64, 1, 0, cmd, 31, flags,
+                              padded if i < len(parts) - 1 else 0, mid, 0xFEFF, c.tid)
+            hdr += struct.pack("<Q16s", c.sid, b"\0" * 16)
+            chain += hdr + body + b"\0" * (padded - size)
+            sent.append({"cmd": cmd, "body": body.hex(), "related": related,
+                         "fids": self._patches(body)})
+        c.sock.sendall(struct.pack(">I", len(chain)) + chain)
+        frames, open_mids = [], set(mids)
+        while open_mids:
+            try:
+                head = c._read(4, 5.0)
+                msg = c._read(int.from_bytes(head[1:4], "big"), 5.0)
+            except (socket.timeout, TimeoutError, ConnectionError, OSError):
+                break
+            frames.append(msg.hex())
+            at = 0
+            while True:
+                status = struct.unpack_from("<I", msg, at + 8)[0]
+                next_at, mid = struct.unpack_from("<IQ", msg, at + 20)
+                if status != STATUS_PENDING:
+                    open_mids.discard(mid)
+                if not next_at:
+                    break
+                at += next_at
+        step = {"conn": c.index, "op": "compound", "parts": sent, "frames": frames}
+        if label:
+            step["label"] = label
+        self.steps.append(step)
+        return frames
 
     # -- commands ----------------------------------------------------------------------------------
     def create(self, c, name, access=RW, share=ALL_SHARE, disp=OPEN_IF, options=NON_DIR_FILE,

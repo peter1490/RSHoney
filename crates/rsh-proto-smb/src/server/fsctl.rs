@@ -110,12 +110,28 @@ impl Conn {
         if !wanted {
             return None;
         }
+        let access_first = served.access_checked_first;
         if let Some(reply) = self.pipe_code(req, file_id, code, max_output) {
             return Some(reply);
         }
         let at = self.file_open(req, file_id)?;
         let path = at.path.to_string();
         let st = self.persona.status;
+        // Codes that change the file look at the access of the open before they look at what
+        // they were given.
+        let denied = match code {
+            FSCTL_SET_COMPRESSION => Some(access::FILE_WRITE_DATA),
+            FSCTL_SET_REPARSE_POINT | FSCTL_DELETE_REPARSE_POINT => {
+                Some(access::FILE_WRITE_DATA | access::FILE_WRITE_ATTRIBUTES)
+            }
+            _ => None,
+        }
+        .filter(|wanted| access_first && at.granted & wanted == 0)
+        .map(|_| st.access_denied);
+        if let Some(status) = denied {
+            self.modified(&at, "fsctl", None, status);
+            return Some((Reply::err(status), Some(path)));
+        }
         let reply = match code {
             FSCTL_OBJECT_ID => self.object_id(&at, file_id, max_output).await,
             FSCTL_SET_SPARSE => self.set_sparse(&at, file_id, input).await,
@@ -394,9 +410,17 @@ impl Conn {
         if at.directory {
             return Reply::err(st.invalid_parameter);
         }
-        let status = match self
-            .change_refused(at, access::FILE_WRITE_DATA | access::FILE_WRITE_ATTRIBUTES)
-        {
+        // On a share nobody may write to, this can be said whatever the access.
+        let read_only = self
+            .persona
+            .ioctl
+            .files
+            .as_ref()
+            .and_then(|f| f.read_only_sparse_status)
+            .filter(|_| !self.share_writable(at.share_index, &at.fs));
+        let status = match read_only.or_else(|| {
+            self.change_refused(at, access::FILE_WRITE_DATA | access::FILE_WRITE_ATTRIBUTES)
+        }) {
             Some(status) => status,
             None => {
                 let meta = match at.meta().await {
@@ -422,7 +446,12 @@ impl Conn {
                 };
                 let now = self.now_filetime();
                 match at.fs.set_basic_open(at.open, &at.path, info, now).await {
-                    Ok(()) => nt::SUCCESS,
+                    Ok(()) => {
+                        if (meta.attributes ^ attributes) & ATTRIBUTE_SPARSE != 0 {
+                            self.report(&at.share, &at.path, None, |n| &n.sparse_changed);
+                        }
+                        nt::SUCCESS
+                    }
                     Err(e) => self.fs_status(&e),
                 }
             }
@@ -446,11 +475,21 @@ impl Conn {
         let (Some(offset), Some(length)) = (r.u64(), r.u64()) else {
             return Reply::err(st.invalid_parameter);
         };
-        if at.directory {
+        let answers_empty = self
+            .persona
+            .ioctl
+            .files
+            .as_ref()
+            .is_some_and(|f| f.ranges_answer_empty);
+        if at.directory && !answers_empty {
             return Reply::err(st.invalid_parameter);
         }
         if at.granted & access::FILE_READ_DATA == 0 {
             return Reply::err(st.access_denied);
+        }
+        // Nothing is allocated in a directory, or before the start of a file.
+        if answers_empty && (at.directory || offset > i64::MAX.unsigned_abs()) {
+            return self.ioctl_ok(FSCTL_QUERY_ALLOCATED_RANGES, file_id, &[]);
         }
         let Some(end) = offset.checked_add(length) else {
             return Reply::err(st.invalid_parameter);

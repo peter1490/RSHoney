@@ -7,7 +7,9 @@ use super::Conn;
 use super::file::access;
 use crate::ea::{self, EaError};
 use crate::events::SessionKind;
-use crate::fs::{ATTR_READONLY, FileMeta, FsError, OpenId, SmbFilesystem, SmbPath};
+use crate::fs::{
+    ATTR_HIDDEN, ATTR_NORMAL, ATTR_READONLY, FileMeta, FsError, OpenId, SmbFilesystem, SmbPath,
+};
 use crate::kept::Kept;
 use crate::secdesc::{self, Change, Descriptor, PosixAcl, StoreError, Token};
 use crate::smb2::info::secinfo;
@@ -61,6 +63,16 @@ pub(super) fn with_eas(allocation: u64, kept: &Kept, meta: &mut FileMeta) {
     if !meta.is_directory && !kept.eas.is_empty() {
         meta.allocation_size = meta.allocation_size.max(allocation);
     }
+}
+
+/// Whether the list of `new` is one that leaves what the object has.
+fn keeps_list(rules: &crate::persona::SecurityPersona, new: &Descriptor) -> bool {
+    rules.empty_dacl_keeps && new.dacl.as_ref().is_some_and(Vec::is_empty)
+}
+
+/// Gives `meta` the hidden attribute.
+pub(super) fn hide(meta: &mut FileMeta) {
+    meta.attributes = (meta.attributes & !ATTR_NORMAL) | ATTR_HIDDEN;
 }
 
 /// The object of an open: what is needed to keep and to ask about it.
@@ -291,6 +303,19 @@ impl Conn {
             .ok_or(rules.none_status)
     }
 
+    /// Adds the hidden attribute a name that begins with `.` has, where the persona says so.
+    pub(super) fn dot_hidden(&self, meta: &mut FileMeta) {
+        if self
+            .persona
+            .files
+            .create
+            .is_some_and(|r| r.dot_files_hidden)
+            && meta.name.starts_with('.')
+        {
+            hide(meta);
+        }
+    }
+
     /// Puts the size of what is kept for the file into its metadata.
     pub(super) fn with_kept(&self, share: &str, meta: &mut FileMeta) {
         if let Some(rules) = &self.persona.files.extended_attributes
@@ -354,7 +379,7 @@ impl Conn {
         let Some(rules) = self.persona.files.security.clone() else {
             return super::nt::SUCCESS;
         };
-        if new.control & DACL_PRESENT == 0 || new.dacl.is_none() {
+        if new.control & DACL_PRESENT == 0 || new.dacl.is_none() || keeps_list(&rules, new) {
             return super::nt::SUCCESS;
         }
         let default = self.default_descriptor(object.share, object.share_index, object.path, meta);
@@ -458,6 +483,11 @@ impl Conn {
         if addl & secinfo::DACL == 0 || new.control & DACL_PRESENT == 0 {
             return super::nt::SUCCESS;
         }
+        // Nothing is stored, so the object goes on showing the list it has.
+        if keeps_list(&rules, &new) {
+            self.report(object.share, object.path, None, |r| &r.security_changed);
+            return super::nt::SUCCESS;
+        }
         let Some(mut acl) = kept.or_else(|| PosixAcl::of(&current)) else {
             return st.access_denied;
         };
@@ -492,7 +522,17 @@ impl Conn {
         directory: bool,
         pending: bool,
     ) -> u32 {
-        if directory || !fs.has_hard_links() {
+        if directory {
+            let none = pending
+                && self
+                    .persona
+                    .files
+                    .set_info
+                    .as_ref()
+                    .is_some_and(|r| r.pending_directory_has_no_links);
+            return u32::from(!none);
+        }
+        if !fs.has_hard_links() {
             return 1;
         }
         let n = fs.link_count(path).await.unwrap_or(1);

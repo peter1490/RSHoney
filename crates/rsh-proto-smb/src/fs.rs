@@ -778,14 +778,32 @@ impl MemFs {
 
     /// Adds a directory (and missing parents) at `path` (`a\b` or `a/b`).
     pub fn add_dir(&self, path: &str, times: FileTimes) -> Result<(), FsError> {
+        self.add_dir_with(path, times, |_| {})
+    }
+
+    /// Like [`add_dir`](Self::add_dir), letting `edit` adjust the metadata of the directory
+    /// that `path` names, when it did not exist.
+    pub fn add_dir_with(
+        &self,
+        path: &str,
+        times: FileTimes,
+        edit: impl FnOnce(&mut FileMeta),
+    ) -> Result<(), FsError> {
         let p = SmbPath::parse(path);
+        let mut edit = Some(edit);
+        let last = p.components().len();
         let mut root = self.root.write();
         let mut node = &mut *root;
-        for c in p.components() {
+        for (at, c) in p.components().iter().enumerate() {
             if !node.is_directory() {
                 return Err(FsError::NotADirectory);
             }
-            let meta = self.new_meta(c, true, 0, times);
+            let mut meta = self.new_meta(c, true, 0, times);
+            if at + 1 == last
+                && let Some(edit) = edit.take()
+            {
+                edit(&mut meta);
+            }
             let seq = self.seq();
             node = node
                 .children

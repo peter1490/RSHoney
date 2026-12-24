@@ -1303,6 +1303,11 @@ impl Conn {
             entries.push(("..".to_owned(), parent));
         }
         entries.extend(listed.into_iter().map(|m| (m.name.clone(), m)));
+        for (name, m) in &mut entries {
+            if name != "." && name != ".." {
+                self.dot_hidden(m);
+            }
+        }
         let wanted = Pattern::new(&pattern);
         entries.retain(|(n, m)| {
             wanted.matches(n)
@@ -1649,7 +1654,8 @@ impl Conn {
         {
             return Err(status);
         }
-        let meta = fs.stat(&path).await.map_err(|e| self.fs_status(&e))?;
+        let mut meta = fs.stat(&path).await.map_err(|e| self.fs_status(&e))?;
+        self.dot_hidden(&mut meta);
         let mut streams = Vec::new();
         if level.class() == file_class::STREAM && fs.has_streams() {
             let limit = self.persona.limits.max_directory_entries as usize;
@@ -1697,7 +1703,8 @@ impl Conn {
                 ..
             } => {
                 let (path, meta, fs) = (path.clone(), meta.clone(), fs.clone());
-                let fresh = fs.stat_open(handle.id, &path).await.unwrap_or(meta);
+                let mut fresh = fs.stat_open(handle.id, &path).await.unwrap_or(meta);
+                self.dot_hidden(&mut fresh);
                 filesystem = Some(fs);
                 (path, fresh)
             }

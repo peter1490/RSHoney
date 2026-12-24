@@ -102,6 +102,11 @@ tree:
   bare_share_names: true
 
 echo_request_flags: 0x00000070
+# session4.json compound_replies.
+compound:
+  pads_last_response: true
+  related_flag_echoed: true
+  only_tree_commands_carry_the_tree: true
 
 shares:
   - name: print$
@@ -222,6 +227,8 @@ homes:
   access: { anonymous: null, guest: null, authenticated: 0x001F00A9 }
   share_security_descriptor: *share_sd
   # smbd refuses (valid users = %S) the home of any other account of the server's passwd file.
+  # session4.json homes5_section: the [homes] section itself connects the session's home.
+  section_name: homes
   other_accounts:
     status: 0xC0000022
     names: [root, daemon, bin, sys, sync, games, man, lp, mail, news, uucp, proxy, www-data,
@@ -268,6 +275,11 @@ files:
   mode: 0
   pipe_open: { allocation_size: 0, end_of_file: 0, attributes: 0x00000080, time: 116444736000000000 }
   pipe_maximal_access: 0x0012019F
+  # session4.json flush_*, attr_* and lock cases: a FLUSH wants write access, is not served
+  # on a pipe, and a WRITE to a directory by a writer is an invalid handle.
+  flush_needs_write: true
+  pipe_flush_status: 0xC0000002
+  directory_write_status: 0xC0000008
   # behaviour/session2.json, cases oplock_*, lease_*: every level and every lease state is
   # granted, directory leases without the capability being announced, breaks are acknowledged
   # within 35 s (case oplock_timeout measured 35.04 s).
@@ -288,7 +300,9 @@ files:
   # behaviour/session2.json, cases durable_*: DH2Q of 0 is answered 60 s, at most 300 s.
   # session3.json durable_same_guid: a CreateGuid in use by an open of the same client is
   # STATUS_DUPLICATE_OBJECTID.
-  durable: { v1: true, v2: true, default_timeout_ms: 60000, max_timeout_ms: 300000, reconnect: true, duplicate_create_guid_status: 0xC000022A }
+  # session4.json reconnect_*: another user is told the name is not there, and an open that
+  # holds a byte-range lock is not kept.
+  durable: { v1: true, v2: true, default_timeout_ms: 60000, max_timeout_ms: 300000, reconnect: true, duplicate_create_guid_status: 0xC000022A, other_user_status: 0xC0000034, drops_locked_opens: true }
   # session3.json ctx_orders: the response lists the contexts in this order whatever order
   # the request had them in, and answers a repeated one once.
   create_context_order: [MxAc, DHnQ, DH2Q, QFid, RqLs]
@@ -328,9 +342,11 @@ files:
       jsmith:
         sid: S-1-5-21-2414724833-879807123-4113273901-1000
         groups: [S-1-22-2-1001, S-1-22-2-1000]
+        uid: 1000
       mlopez:
         sid: S-1-5-21-2414724833-879807123-4113273901-1001
         groups: [S-1-22-2-1002]
+        uid: 1001
     malformed_descriptor_status: 0xC0000023
     # session3.json secd_create: the SecD context sets the list of a new file; three bytes or
     # none are refused, on an existing file too.
@@ -339,6 +355,8 @@ files:
     directory_read_attributes: true
     read_only_share_strips: 0x00130156
     read_only_attribute_strips: 0x00130116
+    # session4.json sd5_empty.
+    empty_dacl_keeps: true
   # behaviour/: CREATE without contexts is 88 bytes, a WRITE response 16, a READ of nothing 16.
   trim_empty_buffers: true
   # behaviour/ case path_limits: a name of 256 bytes and a parent path of 4096 are refused.
@@ -397,6 +415,16 @@ files:
     directory_refused_attributes: 0x100
     trailing_separator_status: 0xC0000033
     echoed_attributes: 0x1000
+    # session4.json ctx5_*, alloc5_*, ea5_*, attr_*, public_*, writable_missing: what AlSi set
+    # aside is reported, a replacing CREATE applies its ExtA list, a directory asked for as a
+    # file is called that before it collides, a share that gives less than asked says so only
+    # after the name, SUPERSEDE takes the attributes it is given, and dot files are hidden.
+    allocation_size_reported: true
+    replace_applies_eas: true
+    type_before_collision: true
+    share_access_after_lookup: true
+    supersede_replaces_attributes: true
+    dot_files_hidden: true
   # behaviour/ cases lock_*: statuses, the access a lock needs (shared: read or execute data;
   # exclusive: read, write, append or execute) and that CLOSE does not wake a waiting lock.
   byte_range_locks:
@@ -415,6 +443,10 @@ files:
     dot_patterns_match_nothing: true
     # `x y.doc` is found by `*h*`, and `.hidden` by `<`, through their mangled names.
     short_names_match: true
+    # session4.json search5_*: a search holds one name or, with a wildcard, the directory, and
+    # every request filters what is left by its own pattern.
+    pattern_per_request: true
+    nul_status: 0xC0000033
   # behaviour/ cases setinfo_*: bad buffers, classes smbd does not set, other types.
   set_info:
     bad_buffer_status: 0xC000000D
@@ -425,6 +457,16 @@ files:
     keeps_position: true
     file_system_status: 0xC0000003
     other_type_status: 0xC000000D
+    # session4.json pending_*, rename_*, targets_*, public_set_info, times5_*, attr_*.
+    unmark_without_delete: true
+    pending_directory_has_no_links: true
+    rename_checks_names_first: true
+    read_only_rename_status: 0xC00000A2
+    rename_onto_directory: { not_empty: 0xC0000101, kind_mismatch: 0xC0000035 }
+    first_write_adds_attributes: 0x20
+    rename_adds_attributes: 0x20
+    negative_times_are_latest: true
+    directory_bit_on_file_ignored: true
   # behaviour/ cases notify_*: [action, filter] records by step, to watches of the directory
   # that holds the name (here) and of a tree above it (below). STATUS_NOTIFY_ENUM_DIR,
   # STATUS_DELETE_PENDING.
@@ -443,8 +485,9 @@ files:
     # session2.json notify_write_time, reference.json notify_write_steps.
     delayed_write_ms: 2000
     file_write_closed: { here: [[[3, 0x1B4]]] }
-    file_overwritten: { here: [[[3, 0x4]], [[3, 0x1BC]]], below: [[[3, 0x1BC]]] }
-    file_truncated: { here: [[[3, 0x4]], [[3, 0x1BC]]], below: [[[3, 0x1BC]]] }
+    # session4.json bits_*: a tree above hears less than the directory itself.
+    file_overwritten: { here: [[[3, 0x4]], [[3, 0x1BC]]], below: [[[3, 0xC]]] }
+    file_truncated: { here: [[[3, 0x4]], [[3, 0x1BC]]], below: [[[3, 0xC]]] }
     attributes_set: { here: [[[3, 0x1B4]]], below: [[[3, 0x1B4]]] }
     # session3.json notify_eas, notify_descriptors: told to the watch of the directory only.
     ea_changed: { here: [[[3, 0x1B4]]] }
@@ -461,6 +504,13 @@ files:
     directory_moved_to: { here: [[[1, 0x6]]], below: [[[1, 0x6]]] }
     file_deleted: { here: [[[2, 0x1]]], below: [[[2, 0x1]]] }
     directory_deleted: { here: [[[2, 0x2]]], below: [[[2, 0x2]]] }
+    # session4.json notify_*, bits_*.
+    unchanged_silent: true
+    sparse_changed: { here: [[[3, 0x1B4]]], below: [[[3, 0x4]]] }
+    allocation_set: { here: [[[3, 0x1B4]]] }
+    allocation_shrunk: { here: [[[3, 0x4]], [[3, 0x1B4]]] }
+    creation_time_set: { here: [[[3, 0x40]]] }
+    basic_below: { attributes: 0x4, creation_time: 0x44, last_access_time: 0x20, last_write_time: 0x10 }
 
 rpc:
   # Account database behind lsarpc and samr, from behaviour/rpc.json (PROVENANCE.md). The
@@ -983,11 +1033,14 @@ rpc:
 ioctl:
   validate_negotiate: { action: respond }
   validate_negotiate_311: { action: respond }
+  # session4.json vni_*: a request that is wrong in itself is answered, one that contradicts
+  # the NEGOTIATE ends the connection.
+  validate_negotiate_errors: { file_id: 0xC000000D, malformed: 0xC000000D, output_too_small: 0xC0000023 }
   # behaviour/ cases ioctl_*, among them ioctl_sweep_*: each code on a file, a directory, a
   # named pipe and with no file.
   statuses:
     # FSCTL_DFS_GET_REFERRALS with a path, and without input.
-    - { ctl_code: 0x00060194, status: 0xC0000225, no_input: 0xC000000D }
+    - { ctl_code: 0x00060194, status: 0xC000000D, no_file: 0xC0000225, no_input: 0xC000000D }
     - { ctl_code: 0x000601B0, status: 0xC000000D, no_file: 0xC0000010 }   # DFS_GET_REFERRALS_EX
     - { ctl_code: 0x00110018, status: 0xC000000D, no_file: 0xC0000010 }   # PIPE_WAIT
     - { ctl_code: 0x001401FC, status: 0xC000000D }   # QUERY_NETWORK_INTERFACE_INFO with a file
@@ -1024,6 +1077,10 @@ ioctl:
     # The volume object id IPC$ answers a pipe's object id with.
     on_pipes: "b0f1971d32a21bf405f55123dfce35c6"
     copy_chunk: { max_chunks: 256, max_chunk_bytes: 1048576, max_total_bytes: 16777216 }
+    # session4.json ioctl5_*, public_set_info.
+    ranges_answer_empty: true
+    access_checked_first: true
+    read_only_sparse_status: 0xC00000A2
   network_interface: { interface_index: 11, capability: 0, link_speed: 10000000000 }
 
 credits:

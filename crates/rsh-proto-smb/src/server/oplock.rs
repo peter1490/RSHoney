@@ -165,8 +165,6 @@ fn later(now: Instant, ms: u64) -> Instant {
 /// What a durable open remembers.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DurableInfo {
-    /// Granted through `DH2Q`.
-    version2: bool,
     create_guid: [u8; 16],
     timeout_ms: u32,
 }
@@ -181,6 +179,9 @@ pub(crate) struct Durable {
     info: DurableInfo,
     open: Open,
     lease: Option<([u8; 16], Lease)>,
+    /// The `ClientGuid` of the connection that opened it, which a leased open must come back
+    /// from.
+    client_guid: [u8; 16],
     /// Where its connection reported to, for the `FileClose` of an open nobody takes up.
     handler: Arc<dyn SmbHandler>,
     conn: ConnInfo,
@@ -219,12 +220,10 @@ impl Durable {
         if let super::Target::File { path, .. } = &mut self.open.target {
             *path = to.clone();
         }
-        if self.open.disposed {
-            self.open.disposed = false;
-            self.open.delete_on_close = self.open.delete_option;
-        }
+        self.open.disposed = false;
         if let Some((_, lease)) = &mut self.lease {
             to_file.clone_into(&mut lease.file);
+            lease.name = super::name_key(&self.open.share_name, to);
         }
     }
 }
@@ -353,8 +352,9 @@ impl Conn {
             _ => None,
         };
         let own_key = lease.map(|l| l.key);
-        if own_key.is_some_and(|k| self.leases.get(&k).is_some_and(|e| e.file != new.file)) {
-            // MS-SMB2 3.3.5.9.8: a lease key names one file.
+        let taken = |e: &Lease| e.file != new.file || e.name != new.name;
+        if own_key.is_some_and(|k| self.leases.get(&k).is_some_and(taken)) {
+            // MS-SMB2 3.3.5.9.8: a lease key names one file, by the name it was opened with.
             return Arbitration::Refused(p.status.invalid_parameter);
         }
         let lease_id = own_key.and_then(|key| self.lease_id(key));
@@ -457,6 +457,7 @@ impl Conn {
     pub(crate) fn grant_caching(
         &mut self,
         file: &str,
+        name: &str,
         is_directory: bool,
         requested: u8,
         contexts: &[(Vec<u8>, Vec<u8>)],
@@ -526,6 +527,7 @@ impl Conn {
             let (parent, epoch) = v2.unwrap_or((None, 0));
             let entry = self.leases.entry(l.key).or_insert_with(|| Lease {
                 file: file.to_owned(),
+                name: name.to_owned(),
                 state: 0,
                 breaking_to: None,
                 read_break_due: false,
@@ -1150,6 +1152,14 @@ impl Conn {
             // Not a matter of caching: the opens of the name follow it.
             self.orphans.remove(from);
             self.follow_rename(from, to);
+        } else if let Conflict::Unmarked { name } = &conflict {
+            for o in self.opens.values_mut() {
+                if o.disposed && o.name_key().as_ref() == Some(name) {
+                    o.disposed = false;
+                    self.scope_dirty = true;
+                }
+            }
+            self.orphans.remove(name);
         } else if let Some(op) = self.persona.files.oplocks
             && op.send_breaks
         {
@@ -1174,7 +1184,7 @@ impl Conn {
                     }
                     awaited = waits.then_some(file);
                 }
-                Conflict::Renamed { .. } => {}
+                Conflict::Renamed { .. } | Conflict::Unmarked { .. } => {}
                 Conflict::Written { file, lease } => {
                     self.break_readers_of(&file, own(lease));
                 }
@@ -1509,8 +1519,13 @@ impl Conn {
                 .any(|(n, _)| matches!(n.as_slice(), b"DHnC" | b"DH2C"))
     }
 
-    /// Takes up the durable open a `DHnC` or `DH2C` names (MS-SMB2 3.3.5.9.7, 3.3.5.9.12): the
-    /// name, the requested access and oplock level of the request are not looked at.
+    /// Takes up the durable open a `DHnC` or `DH2C` names (MS-SMB2 3.3.5.9.7, 3.3.5.9.12). A
+    /// `DHnC` takes up an open made by either request context; a `DH2C` one whose
+    /// `CreateGuid` it repeats (all zeros for a `DHnQ`). An open under a lease needs the lease
+    /// context with its key, from the same `ClientGuid`, and the name it is open under; an
+    /// open without a lease takes no lease context, and the name is not looked at. The
+    /// requested access and oplock level of the request are never looked at. A refused
+    /// reconnect leaves the open to be taken up later.
     /// `taken` is set to the number and the present path of the open that was taken up.
     pub(crate) async fn reconnect(
         &mut self,
@@ -1518,6 +1533,7 @@ impl Conn {
         contexts: &[(Vec<u8>, Vec<u8>)],
         share_name: &str,
         share_index: usize,
+        path: &SmbPath,
         taken: &mut Option<(OpenId, String)>,
     ) -> Reply {
         let p = self.persona.clone();
@@ -1546,19 +1562,34 @@ impl Conn {
             scope.reclaim(|d| {
                 d.open.file_id.persistent == persistent
                     && d.open.share_name.to_uppercase() == share
-                    && d.info.version2 == guid.is_some()
                     && guid.is_none_or(|g| g == d.info.create_guid)
             })
         });
         let Some(durable) = kept else {
             return Reply::err(gone);
         };
-        if durable.user != user {
-            // Somebody else's: it stays for its owner.
+        let asked_lease = find_context(contexts, b"RqLs").and_then(parse_lease);
+        let client = self.neg.as_ref().map_or([0; 16], |n| n.client_guid);
+        let refused = if durable.user != user {
+            let status = p.files.durable.and_then(|d| d.other_user_status);
+            Some(status.unwrap_or(st.access_denied))
+        } else if let Some(key) = durable.open.lease_key {
+            let same = asked_lease.is_some_and(|l| l.key == key) && client == durable.client_guid;
+            if !same {
+                Some(gone)
+            } else {
+                let name = name_key(&durable.open.share_name, path);
+                (durable.open.name_key() != Some(name)).then_some(st.invalid_parameter)
+            }
+        } else {
+            find_context(contexts, b"RqLs").map(|_| gone)
+        };
+        if let Some(status) = refused {
+            // It stays for a request that names it rightly.
             if let Some(scope) = &self.scope {
                 scope.keep(durable, p.limits.max_durable_opens as usize);
             }
-            return Reply::err(st.access_denied);
+            return Reply::err(status);
         }
         let Durable {
             mut open, lease, ..
@@ -1643,7 +1674,7 @@ impl Conn {
         let mut held: Vec<u64> = self
             .opens
             .iter()
-            .filter(|(_, o)| o.durable.is_some() && !o.delete_on_close && !o.disposed)
+            .filter(|(_, o)| o.durable.is_some() && !o.delete_option && !o.disposed)
             .map(|(v, _)| *v)
             .collect();
         held.sort_unstable();
@@ -1661,7 +1692,19 @@ impl Conn {
             let lease = open
                 .lease_key
                 .and_then(|k| self.leases.get(&k).map(|l| (k, l.clone())));
+            let locked = self
+                .persona
+                .files
+                .durable
+                .is_some_and(|d| d.drops_locked_opens)
+                && self.locks.holds(v);
             self.release_locks(v);
+            if locked {
+                // Closed like any open of the ending connection.
+                self.opens.insert(v, open);
+                continue;
+            }
+            let client_guid = self.neg.as_ref().map_or([0; 16], |n| n.client_guid);
             let expires = later(Instant::now(), info.timeout_ms.into());
             if let Some(scope) = &self.scope {
                 scope.keep(
@@ -1672,6 +1715,7 @@ impl Conn {
                         info,
                         open,
                         lease,
+                        client_guid,
                         handler: self.handler.clone(),
                         conn: self.conn.clone(),
                     },
@@ -1681,8 +1725,6 @@ impl Conn {
         }
     }
 
-    /// The answer to a durable-handle request context `name` (`DHnQ` or `DH2Q`), if granted,
-    /// and what the open remembers of it.
     /// The `CreateGuid` of the `DH2Q` context of a `CREATE`, where it counts.
     pub(crate) fn asked_create_guid(&self, contexts: &[(Vec<u8>, Vec<u8>)]) -> Option<[u8; 16]> {
         let d = self.persona.files.durable?;
@@ -1708,6 +1750,8 @@ impl Conn {
         (here || elsewhere()).then_some(status)
     }
 
+    /// The answer to a durable-handle request context `name` (`DHnQ` or `DH2Q`), if granted,
+    /// and what the open remembers of it.
     pub(crate) fn durable_answer(
         &self,
         name: &[u8],
@@ -1723,7 +1767,6 @@ impl Conn {
             b"DHnQ" if d.v1 => Some((
                 vec![0u8; 8],
                 DurableInfo {
-                    version2: false,
                     create_guid: [0; 16],
                     timeout_ms: d.default_timeout_ms,
                 },
@@ -1745,7 +1788,6 @@ impl Conn {
                 Some((
                     b,
                     DurableInfo {
-                        version2: true,
                         create_guid,
                         timeout_ms: timeout,
                     },

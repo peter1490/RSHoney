@@ -420,6 +420,18 @@ impl PosixAcl {
             self.groups.clear();
             return Ok(());
         };
+        if dacl.is_empty() && p.empty_dacl_keeps {
+            return Ok(());
+        }
+        // An entry that names the Unix id of a known account speaks of the account.
+        let dacl: Vec<Ace> = dacl
+            .iter()
+            .map(|a| Ace {
+                sid: account_of(p, &a.sid).unwrap_or_else(|| a.sid.clone()),
+                ..a.clone()
+            })
+            .collect();
+        let dacl = dacl.as_slice();
         let all = everyone();
         let allow_first = dacl.iter().skip_while(|a| a.kind != 0).any(|a| a.kind != 0);
         let unknown_domain = dacl.iter().any(|a| {
@@ -644,6 +656,15 @@ fn groups_of(p: &SecurityPersona, sid: &Sid) -> Vec<Sid> {
         .collect()
 }
 
+/// The SID of the account whose Unix id the `S-1-22-1-<uid>` `sid` names.
+fn account_of(p: &SecurityPersona, sid: &Sid) -> Option<Sid> {
+    if sid.unix() != Some(false) {
+        return None;
+    }
+    let account = p.accounts.values().find(|a| a.uid == Some(sid.id()))?;
+    Sid::parse_text(&account.sid)
+}
+
 fn mappable(p: &SecurityPersona, sid: &Sid) -> bool {
     sid.unix().is_some()
         || p.accounts.values().any(|a| {
@@ -712,6 +733,7 @@ mod tests {
         let account = |rid: u32, group: u32| SecurityAccount {
             sid: format!("S-1-5-21-1-2-3-{rid}"),
             groups: vec![format!("S-1-22-2-{group}")],
+            uid: Some(rid),
         };
         SecurityPersona {
             accounts: [
@@ -725,6 +747,7 @@ mod tests {
             directory_read_attributes: true,
             read_only_share_strips: 0x0013_0156,
             read_only_attribute_strips: 0x0013_0116,
+            empty_dacl_keeps: false,
         }
     }
 
@@ -765,6 +788,22 @@ mod tests {
             .into_iter()
             .map(|a| (a.mask, a.sid))
             .collect()
+    }
+
+    #[test]
+    fn an_empty_list_keeps_and_unix_ids_name_their_accounts() {
+        let mut p = persona();
+        let (mut acl, owner, _) = start();
+        let before = masks(&acl);
+        p.empty_dacl_keeps = true;
+        acl.set(&p, Some(&[]), false, 64).unwrap();
+        assert_eq!(masks(&acl), before);
+        let other = allow(0x0012_00A9, &sid("S-1-22-1-1001"));
+        acl.set(&p, Some(&[allow(FILE_ALL, &owner), other]), false, 64)
+            .unwrap();
+        let named = sid("S-1-5-21-1-2-3-1001");
+        assert!(masks(&acl).iter().any(|(_, s)| *s == named));
+        assert!(masks(&acl).iter().all(|(_, s)| s.unix() != Some(false)));
     }
 
     #[test]

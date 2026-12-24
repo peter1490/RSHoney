@@ -155,6 +155,8 @@ pub(crate) enum Conflict {
         file: String,
         lease: Option<LeaseId>,
     },
+    /// The mark for deletion of the name `name` was cleared through another connection.
+    Unmarked { name: String },
     /// Renamed or marked for deletion by an open outside `lease`: handle caching must go,
     /// and the request waits for the acknowledgements.
     Handles {
@@ -641,15 +643,48 @@ impl Membership {
         told
     }
 
-    /// Whether any other connection has a file under the directory `file` open.
-    pub(crate) fn open_below(&self, file: &str) -> bool {
-        let below = format!("{file}\\");
+    /// Whether any other connection has a file under the directory named `name` open.
+    pub(crate) fn open_below(&self, name: &str) -> bool {
+        let below = format!("{name}\\");
         let s = self.scope.state.lock();
         s.members
             .iter()
             .filter(|(id, _)| **id != self.id)
             .flat_map(|(_, m)| &m.holdings)
-            .any(|h| h.file.starts_with(&below))
+            .any(|h| h.name.starts_with(&below))
+    }
+
+    /// The mark for deletion of the name `name` is cleared: what an open that has closed left
+    /// is forgotten, and the other connections that hold the name are told to clear theirs.
+    /// Returns what to wait for.
+    pub(crate) fn unmark(&self, name: &str) -> Vec<Delivery> {
+        self.scope.orphans.lock().remove(name);
+        let mut told = Vec::new();
+        let mut s = self.scope.state.lock();
+        for (id, m) in s.members.iter_mut().filter(|(id, _)| **id != self.id) {
+            let mut marked = false;
+            for h in &mut m.holdings {
+                if h.name == name && h.delete_pending {
+                    h.delete_pending = false;
+                    marked = true;
+                }
+            }
+            if !marked {
+                continue;
+            }
+            let (answer, done) = oneshot::channel();
+            let notice = Done {
+                answer: Some(answer),
+                wake: self.wake.clone(),
+            };
+            let unmarked = Conflict::Unmarked {
+                name: name.to_owned(),
+            };
+            if m.conflicts.try_send((unmarked, notice)).is_ok() && !m.stalled {
+                told.push(Delivery { member: *id, done });
+            }
+        }
+        told
     }
 
     /// Whether an open of `file` elsewhere does not let it be deleted or renamed.
