@@ -417,15 +417,44 @@ impl Context<'_> {
     }
 }
 
-/// A value as a finding quotes it: clipped, and never the value of a password or a secret.
-fn quote(path: &str, value: Option<&Value>) -> String {
-    if path
-        .split('.')
-        .any(|s| s.contains("password") || s.contains("secret") || s.contains("key"))
-    {
-        return "(not shown)".into();
+/// Said instead of a value a finding does not quote.
+const NOT_SHOWN: &str = "(not shown)";
+
+/// Whether the name of a field says that it holds a password or a secret.
+fn secret_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["password", "passwd", "secret", "key"]
+        .iter()
+        .any(|word| name.contains(word))
+}
+
+/// `v` with the value of every field of a password or a secret replaced, however deep.
+fn masked(v: &Value) -> Value {
+    match v {
+        Value::Array(items) => Value::Array(items.iter().map(masked).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(name, v)| {
+                    let v = if secret_name(name) {
+                        Value::String(NOT_SHOWN.into())
+                    } else {
+                        masked(v)
+                    };
+                    (name.clone(), v)
+                })
+                .collect(),
+        ),
+        other => other.clone(),
     }
-    value.map_or_else(|| "nothing".into(), |v| clip(&v.to_string()))
+}
+
+/// A value as a finding quotes it: clipped, and never the value of a password or a secret,
+/// whether the path names that field or a part of the persona around it.
+fn quote(path: &str, value: Option<&Value>) -> String {
+    if path.split('.').any(secret_name) {
+        return NOT_SHOWN.into();
+    }
+    value.map_or_else(|| "nothing".into(), |v| clip(&masked(v).to_string()))
 }
 
 fn clip(s: &str) -> String {
@@ -492,6 +521,22 @@ mod tests {
         assert!(version_cmp(&v("7.2"), &v("7.2.0")).is_eq());
         assert!(version_cmp(&v("10.0.19041"), &v("10.0.17763")).is_gt());
         assert!(version_cmp(&v("v1 build 2"), &v("1.3")).is_lt());
+    }
+
+    #[test]
+    fn a_finding_never_quotes_a_password_or_a_secret() {
+        let value = serde_json::json!([
+            { "username": "admin", "password": "Northwind2023!", "honey": true },
+            { "extra": { "Secret_Token": "tok-9137", "apikey": "k-5521" } }
+        ]);
+        for path in ["accounts", "accounts.*", "accounts.0"] {
+            let said = quote(path, Some(&value));
+            for hidden in ["Northwind2023!", "tok-9137", "k-5521"] {
+                assert!(!said.contains(hidden), "{path}: {said}");
+            }
+            assert!(said.contains("admin"), "{said}");
+        }
+        assert_eq!(quote("accounts.0.password", Some(&value)), NOT_SHOWN);
     }
 
     proptest! {

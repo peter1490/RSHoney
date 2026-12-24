@@ -1705,7 +1705,53 @@ async fn large_reference_sets(c: &Container) -> R<()> {
     if again.is_ok() || rows != "10" {
         return Err(format!("{again:?} with a part missing, {rows} rows left"));
     }
-    store.drop_references(&scope).await.map_err(err("drop"))
+    store.drop_references(&scope).await.map_err(err("drop"))?;
+
+    // What was protected long ago is dropped also when the retention pass writes its set in
+    // parts.
+    let protected = "SELECT count() FROM rsh.large_refs_refs WHERE scope = 'protected'";
+    store
+        .add_protected(&References {
+            event_ids: ["protected-now".to_owned()].into(),
+            ..References::default()
+        })
+        .await
+        .map_err(err("protect"))?;
+    // As if written two days ago.
+    client(
+        c,
+        "INSERT INTO rsh.large_refs_refs (scope, kind, value, generation) \
+         SELECT 'protected', 'event', 'protected-long-ago', \
+         toUInt64(toUnixTimestamp64Micro(now64(6)) - 172800000000)",
+    )?;
+    if client(c, protected)? != "2" {
+        return Err(format!("{} protected rows", client(c, protected)?));
+    }
+    let retention = RefScope::Retention;
+    let set = store
+        .open_references(&retention)
+        .await
+        .map_err(err("open"))?;
+    let part = References {
+        event_ids: ["kept".to_owned()].into(),
+        ..References::default()
+    };
+    store
+        .append_references(&retention, set, &part)
+        .await
+        .map_err(err("append"))?;
+    store
+        .seal_references(&retention, set, 1)
+        .await
+        .map_err(err("seal"))?;
+    let left = client(
+        c,
+        "SELECT value FROM rsh.large_refs_refs WHERE scope = 'protected'",
+    )?;
+    if left != "protected-now" {
+        return Err(format!("protected after the pass: {left:?}"));
+    }
+    Ok(())
 }
 
 /// Runs `query` with the server's own client inside the container.

@@ -16,8 +16,8 @@ use rsh_store::state::misses::{
 use rsh_store::state::model::Setting;
 use rsh_store::state::{
     Applied, AuditRecord, ChangeSet, Cond, Entity, HistoryEntry, ListQuery, Op, OutboxMessage,
-    RowPage, SqlValue, StateLimits, StateStore, StoredRow, TableSpec, api_collection_range,
-    api_record_id, api_record_row, api_records,
+    OutboxRewrite, RowPage, SqlValue, StateLimits, StateStore, StoredRow, TableSpec,
+    api_collection_range, api_record_id, api_record_row, api_records,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -610,6 +610,15 @@ impl StateStore for Recording {
         seqs: &'a [i64],
     ) -> BoxFuture<'a, StoreResult<u64>> {
         self.inner.ack_outbox(consumer, seqs)
+    }
+
+    fn rewrite_outbox<'a>(
+        &'a self,
+        after: i64,
+        limit: u32,
+        rewrite: &'a (dyn Fn(&mut OutboxMessage) -> bool + Send + Sync),
+    ) -> BoxFuture<'a, StoreResult<OutboxRewrite>> {
+        self.inner.rewrite_outbox(after, limit, rewrite)
     }
 
     fn schema_version(&self) -> BoxFuture<'_, StoreResult<Option<SchemaVersion>>> {

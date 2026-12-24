@@ -25,8 +25,8 @@ use crate::error::{StoreError, StoreResult};
 use crate::state::model::{ActorLink, Alert};
 use crate::state::table::snapshot;
 use crate::state::{
-    AlertDetails, AuditInput, ChangeSet, Cond, Entity, ListQuery, Op, RowCursor, RowFilter,
-    RowQuery, SourceLinkRow, SqlValue, StateStoreExt, StoredRow, TextOp, Versioned,
+    AlertDetails, AuditInput, ChangeSet, Cond, Entity, ListQuery, Op, OutboxMessage, RowCursor,
+    RowFilter, RowQuery, SourceLinkRow, SqlValue, StateStoreExt, StoredRow, TextOp, Versioned,
 };
 
 /// Most addresses enumerated to probe text columns by exact value (a network above this size
@@ -73,6 +73,18 @@ pub struct Resume {
     pub enrichment_updates: RowPosition,
     /// The documents, by table (`probe` 1: that table is done).
     pub documents: BTreeMap<String, PassPosition>,
+    /// The queued messages.
+    pub outbox: OutboxPosition,
+}
+
+/// Where the pass over the outbox stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutboxPosition {
+    /// The last message examined.
+    pub after: i64,
+    /// The pass reached the end.
+    pub done: bool,
 }
 
 /// Where the pass over the rows of one table stands. A later run goes on behind the last row
@@ -477,6 +489,36 @@ impl Jobs<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// Rewrites the queued messages (the outbox) that name an address of `net`, delivered or
+    /// not, going on from `at` and examining about `bound` of them; returns how many changed
+    /// and whether there are more.
+    pub(super) async fn erase_outbox(
+        &self,
+        net: &IpNet,
+        (at, bound): (&mut OutboxPosition, usize),
+    ) -> StoreResult<(u64, bool)> {
+        let page = self.state.limits().max_list_rows.clamp(1, 500);
+        let rewrite = |m: &mut OutboxMessage| {
+            let key = redact_string(&mut m.key, net);
+            redact_json(&mut m.payload, net) || key
+        };
+        let mut changed = 0u64;
+        let mut examined = 0usize;
+        while !at.done {
+            if examined >= bound {
+                return Ok((changed, true));
+            }
+            let done = self.state.rewrite_outbox(at.after, page, &rewrite).await?;
+            changed += done.changed;
+            examined = examined.saturating_add(page as usize);
+            match done.last {
+                Some(last) => at.after = last,
+                None => at.done = true,
+            }
+        }
+        Ok((changed, false))
     }
 
     /// Rewrites one row and its history in one change set (retried when an analyst changes

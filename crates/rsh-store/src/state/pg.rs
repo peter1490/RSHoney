@@ -17,8 +17,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::api::{
-    Applied, ChangeSet, Cond, ListQuery, Op, OutboxMessage, RCond, RowPage, StateLimits,
-    StateStore, validate_changes, validate_conditions, validate_list,
+    Applied, ChangeSet, Cond, ListQuery, Op, OutboxMessage, OutboxRewrite, RCond, RowPage,
+    StateLimits, StateStore, validate_changes, validate_conditions, validate_list,
 };
 use super::audit::{self, AuditRecord};
 use super::migrations::{self, MIGRATION_LOCK_KEY, MIGRATIONS, MIGRATIONS_TABLE};
@@ -1393,6 +1393,51 @@ impl StateStore for PgStateStore {
             .await
             .map_err(map_err)?;
             Ok(r.rows_affected())
+        })
+    }
+
+    fn rewrite_outbox<'a>(
+        &'a self,
+        after: i64,
+        limit: u32,
+        rewrite: &'a (dyn Fn(&mut OutboxMessage) -> bool + Send + Sync),
+    ) -> BoxFuture<'a, StoreResult<OutboxRewrite>> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(map_err)?;
+            // Locked, so that a claim made meanwhile takes the rewritten message.
+            let rows = sqlx::query(
+                "SELECT seq, topic, key, payload, created_at, attempts FROM outbox \
+                 WHERE seq > $1 ORDER BY seq LIMIT $2 FOR UPDATE",
+            )
+            .bind(after)
+            .bind(i64::from(limit.clamp(1, 10_000)))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_err)?;
+            let mut out = OutboxRewrite::default();
+            for r in &rows {
+                let mut message = OutboxMessage {
+                    seq: r.try_get(0).map_err(map_err)?,
+                    topic: r.try_get(1).map_err(map_err)?,
+                    key: r.try_get(2).map_err(map_err)?,
+                    payload: r.try_get(3).map_err(map_err)?,
+                    created_at: from_odt(r.try_get(4).map_err(map_err)?)?,
+                    attempts: r.try_get(5).map_err(map_err)?,
+                };
+                out.last = Some(message.seq);
+                if rewrite(&mut message) {
+                    sqlx::query("UPDATE outbox SET key = $1, payload = $2 WHERE seq = $3")
+                        .bind(message.key)
+                        .bind(message.payload)
+                        .bind(message.seq)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(map_err)?;
+                    out.changed += 1;
+                }
+            }
+            tx.commit().await.map_err(map_err)?;
+            Ok(out)
         })
     }
 

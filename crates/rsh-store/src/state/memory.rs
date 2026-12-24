@@ -13,8 +13,9 @@ use rsh_core::Timestamp;
 use uuid::Uuid;
 
 use super::api::{
-    Applied, ChangeSet, CmpOp, Cond, ListQuery, Op, OutboxMessage, RCond, RowPage, StateLimits,
-    StateStore, fkey_name, unique_name, validate_changes, validate_conditions, validate_list,
+    Applied, ChangeSet, CmpOp, Cond, ListQuery, Op, OutboxMessage, OutboxRewrite, RCond, RowPage,
+    StateLimits, StateStore, fkey_name, unique_name, validate_changes, validate_conditions,
+    validate_list,
 };
 use super::audit::{self, AuditRecord};
 use super::migrations;
@@ -889,6 +890,30 @@ impl StateStore for MemoryStateStore {
                 }
             }
             Ok(n)
+        })
+    }
+
+    fn rewrite_outbox<'a>(
+        &'a self,
+        after: i64,
+        limit: u32,
+        rewrite: &'a (dyn Fn(&mut OutboxMessage) -> bool + Send + Sync),
+    ) -> BoxFuture<'a, StoreResult<OutboxRewrite>> {
+        Box::pin(async move {
+            let limit = usize::try_from(limit.clamp(1, 10_000)).unwrap_or(10_000);
+            let mut inner = self.inner.lock();
+            let mut out = OutboxRewrite::default();
+            let rows = inner.outbox.iter_mut().filter(|r| r.msg.seq > after);
+            for row in rows.take(limit) {
+                out.last = Some(row.msg.seq);
+                let mut message = row.msg.clone();
+                if rewrite(&mut message) {
+                    row.msg.key = message.key;
+                    row.msg.payload = message.payload;
+                    out.changed += 1;
+                }
+            }
+            Ok(out)
         })
     }
 

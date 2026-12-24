@@ -35,7 +35,7 @@
 //! | [`Jobs::expire_captures`] | deletes captures older than `captures_days` unless flagged, on legal hold, referred to by a case or above low severity |
 //! | [`Jobs::expiry_preview`] | counts what the three jobs above would delete now |
 //! | [`Jobs::protect_case`] | protects what a case refers to from the deletes under way |
-//! | [`Jobs::erase_source`] | executes an [`ErasureRequest`]: events, source roll-ups, objects, honeytoken trips, the pipeline and intake rows (sessions, visits, findings, source links, cluster memberships, credential records, enrichment updates) of an address block, except case evidence under legal hold; rewrites alert rows, alert details and their history snapshots so they no longer name an erased address |
+//! | [`Jobs::erase_source`] | executes an [`ErasureRequest`]: events, source roll-ups, objects, honeytoken trips, the pipeline and intake rows (sessions, visits, findings, source links, cluster memberships, credential records, enrichment updates) of an address block, except case evidence under legal hold; rewrites alert rows, alert details and their history snapshots so they no longer name an erased address; rewrites the prose of documents and the queued messages, and lists what a person has to decide |
 //! | [`Jobs::set_case_legal_hold`] | sets or releases a case's legal hold and propagates it to the objects it references (state flag and S3 object lock) |
 //!
 //! The first three are also available one step at a time ([`Jobs::expired_days`],
@@ -94,7 +94,7 @@ pub use recordings::{
 pub use sessions::{AlertSessions, MAX_ALERT_SESSIONS, UNRECORDED_CUT, alert_key_digest};
 
 pub use documents::{ListedReference, ListedWhy, MAX_LISTED};
-pub use erasure::{PassPosition, Resume, RowPosition};
+pub use erasure::{OutboxPosition, PassPosition, Resume, RowPosition};
 pub use notation::{ERASED, in_network, names_network, redact_addresses, redact_json};
 
 /// Most records one job run lists from a table (bounds memory and run time; a later run
@@ -316,6 +316,8 @@ pub struct ErasureReport {
     pub documents_listed: Vec<ListedReference>,
     /// How many places there are, also past [`MAX_LISTED`].
     pub documents_listed_total: u64,
+    /// Queued messages (the outbox) rewritten to stop naming the network.
+    pub outbox_rewritten: u64,
     /// The per-run limit stopped one of the table passes; run the request again.
     pub more: bool,
     /// Where the passes that examine rows go on, when `more`.
@@ -1093,9 +1095,16 @@ impl Jobs<'_> {
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
         listed.extend(found.listed);
-        report.documents_listed_total =
-            total.saturating_add(listed.len().saturating_sub(earlier) as u64);
+        report.documents_listed_total = total
+            .saturating_add(listed.len().saturating_sub(earlier) as u64)
+            .saturating_add(found.over);
         report.documents_listed = listed.into_iter().take(MAX_LISTED).collect();
+
+        let (rewritten, more) = self
+            .erase_outbox(&subject, (&mut resume.outbox, bound))
+            .await?;
+        report.outbox_rewritten = rewritten;
+        report.more |= more;
 
         report.addresses_truncated |= known.truncated;
         report.resume = report.more.then_some(resume);

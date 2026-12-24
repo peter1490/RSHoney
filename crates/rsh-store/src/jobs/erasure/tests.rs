@@ -427,6 +427,74 @@ fn what_is_not_the_address_stays() {
     }
 }
 
+/// Several addresses joined by colons in one run (`ip:port:ip:port`, `ip:ip`): all of them go.
+#[test]
+fn every_address_of_a_colon_joined_run_is_erased() {
+    for (text, expected) in [
+        (
+            "flow 203.0.113.5:43210:203.0.113.5:22 and 203.0.113.5:203.0.113.5",
+            "flow [erased]:43210:[erased]:22 and [erased]:[erased]",
+        ),
+        (
+            "203.0.113.5:203.0.113.5:203.0.113.5",
+            "[erased]:[erased]:[erased]",
+        ),
+        ("203.0.113.5:203.000.113.005:80", "[erased]:[erased]:80"),
+    ] {
+        assert_eq!(redacted(text, "203.0.113.5/32"), expected, "{text}");
+    }
+    assert_eq!(
+        redacted("peers 203.0.113.7:203.0.113.8 seen", "203.0.113.0/24"),
+        "peers [erased]:[erased] seen"
+    );
+    for (text, expected) in [
+        ("2001:db8::5:2001:db8::7", "[erased]:2001:db8::7"),
+        ("2001:db8::7:2001:db8::5", "2001:db8::7:[erased]"),
+        ("2001:db8::5:2001:db8::5", "[erased]:[erased]"),
+        ("src:2001:db8::5:43210", "src:[erased]:43210"),
+        // One address, which begins like the erased one: left as it is.
+        ("src:2001:db8::5:1", "src:2001:db8::5:1"),
+        ("2001:db8::5:1", "2001:db8::5:1"),
+    ] {
+        assert_eq!(redacted(text, "2001:db8::5/128"), expected, "{text}");
+    }
+    // A run far longer than any one address, with the erased one at both ends.
+    let long = format!("203.0.113.5{}:203.0.113.5", ":ab".repeat(100));
+    let out = redacted(&long, "203.0.113.5/32");
+    assert!(!out.contains("203.0.113.5"), "{out}");
+    let long = format!("2001:db8::5{}:2001:db8::5", ":abcd".repeat(100));
+    let out = redacted(&long, "2001:db8::5/128");
+    assert!(!out.contains("2001:db8::5:"), "{out}");
+    assert!(!out.ends_with("2001:db8::5"), "{out}");
+}
+
+/// Taking an address away can leave the one glued behind it readable: it goes too.
+#[test]
+fn an_address_uncovered_by_the_rewrite_goes_too() {
+    assert_eq!(
+        redacted("::ffff:203.0.113.5.3405803781", "203.0.113.5/32"),
+        "[erased].[erased]"
+    );
+}
+
+/// Inside a text a zero-padded number is read both as decimal and as octal; a whole value is
+/// read as decimal where that makes an address. Dots escaped as in a regular expression are
+/// read.
+#[test]
+fn padded_numbers_and_escaped_dots_are_read() {
+    for n in ["8.0.0.0/24", "10.0.0.0/24"] {
+        assert_eq!(redacted("010.0.0.5", n), ERASED, "{n}");
+    }
+    assert!(names_network(&net("10.0.0.0/24"), "010.0.0.5"));
+    assert!(!names_network(&net("8.0.0.0/24"), "010.0.0.5"));
+    assert_eq!(
+        redacted(r"curl .*203\.0\.113\.5", "203.0.113.5/32"),
+        "curl .*[erased]"
+    );
+    assert!(names_network(&net("203.0.113.5/32"), r"203\.0\.113\.5"));
+    assert!(probed_by_any("203.0.113.5", r"203\.0\.113\.5"));
+}
+
 /// Octal, hexadecimal, integer and short forms, addresses inside IPv6 ones, defanged ones.
 #[test]
 fn numbers_and_embedded_forms_are_erased() {
@@ -710,6 +778,37 @@ proptest! {
         let out = redact_addresses(&text, &n);
         prop_assert_eq!(out, Some(format!("<{label}[erased]>")), "{}", text);
         prop_assert!(probed(&v6.to_string(), &text), "{}", text);
+    }
+
+    /// What is left after a rewrite names the network no more.
+    #[test]
+    fn a_rewrite_leaves_nothing_to_rewrite(
+        pieces in prop::collection::vec(
+            prop_oneof![
+                Just("203.0.113.5".to_owned()),
+                Just("203.000.113.005".to_owned()),
+                Just("3405803781".to_owned()),
+                Just("2001:db8::5".to_owned()),
+                Just("::ffff:203.0.113.5".to_owned()),
+                Just("203[.]0.113.5".to_owned()),
+                Just("43210".to_owned()),
+                Just("22".to_owned()),
+                Just("cafe".to_owned()),
+                Just("source".to_owned()),
+                Just("%3A".to_owned()),
+                Just("::".to_owned()),
+                prop::sample::select(vec![":", ".", " ", "-", "_", "x", "a", "/", "(", "["])
+                    .prop_map(str::to_owned),
+            ],
+            0..10,
+        ),
+        which in 0usize..4,
+    ) {
+        let n = net(["203.0.113.5/32", "203.0.113.0/24", "2001:db8::5/128", "2001:db8::/32"][which]);
+        let text = pieces.concat();
+        if let Some(out) = redact_addresses(&text, &n) {
+            prop_assert_eq!(redact_addresses(&out, &n), None, "{} -> {}", text, out);
+        }
     }
 
     #[test]

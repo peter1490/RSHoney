@@ -118,8 +118,10 @@ captures.remove_delete_rules(&policy).await?;    // the capture expiry rule of o
 captures.apply_retention(&policy).await?;        // the bucket's lifecycle rules
 captures.retention_drift(&policy).await?;        // [] when the bucket reads as that
 jobs.erase_source(request_id).await?; jobs.set_case_legal_hold(case_id, true).await?;
-redact_addresses(text, &network, &known); names_network(text, &network, &known);  // Option / bool
-redact_json(&mut value, &network, &known); in_network(&network, ip);
+redact_addresses(text, &network);          // Some(text with `[erased]`) / None
+names_network(&network, text);             // bool: the text as a whole
+redact_json(&mut value, &network);         // bool: whether anything changed
+in_network(&network, ip);
 
 // Conformance suites for other crates' doubles and backends
 conformance::{events, state, query, objects, actor_state}::run(...)
@@ -487,30 +489,46 @@ These are the interpretations, and they are assumptions:
   trips are still listed whole, so a network with more of them than one run takes (100,000)
   ends in an error.
 - **Notations** (`jobs/notation.rs`, public `redact_addresses`, `names_network`,
-  `redact_json`). Text is matched after reading zero-padded IPv4 numbers as decimal and
-  undoing up to two rounds of percent-encoding. Also found: "defanged" forms (`203[.]0..`),
-  an IPv6 address behind a label that reads as hexadecimal (`source:…`), `inet_aton` forms
+  `redact_json`). Text is matched after undoing up to two rounds of percent-encoding and after
+  reading "defanged" dots (`203[.]0..`) and dots escaped as in a regular expression
+  (`203\.0\.113\.5`) as dots. Found: IPv4 as four decimals, also zero-padded (read both as
+  decimal and as octal), IPv6, several addresses joined by colons (`ip:port:ip:port`), an IPv6
+  address behind a label that reads as hexadecimal (`source:…`), `inet_aton` forms
   (hexadecimal, octal, two or three parts, one number), and an IPv4 address inside an IPv6 one
   (compatible, translated, NAT64, 6to4, Teredo, ISATAP: the whole address goes; a dotted tail
   under any other prefix goes alone). A single number or a short form counts only when the
-  network is a /24 or longer, a short form of plain decimals only when its last number is
-  above 255 (version strings and numbers are common). Not read: reverse-DNS names, Unicode
-  digits, base64 and other encodings, addresses written as JSON numbers. A zero-padded
-  address is read as decimal, never octal.
+  network is a /24 or longer, a short form of plain decimals only when its last number is above
+  255 (version strings and numbers are common). `names_network` reads a whole value, and reads a
+  zero-padded address as decimal when that is a valid address. Not read: an IPv4 address in
+  hexadecimal groups under an ordinary IPv6 prefix (`2001:db8::cb00:7105`), reverse-DNS names
+  and host names made of the numbers (`203-0-113-5.example.net`), bare hexadecimal
+  (`cb007105`), numbers separated by spaces or commas, a number glued to other characters
+  (`ip_3405803781`), an address inside a longer chain of dotted numbers (`203.0.113.5.80`, the
+  port as `tcpdump` writes it, or `203.0.113.5.1.2`), Unicode digits, base64 and other
+  encodings, addresses written as JSON numbers.
 - **Documents** (`jobs/documents.rs`). After the alerts, erasure reads the tables of
   `cases`, `case_items`, `approvals`, `actors`, `campaigns`, `decoy_links`, `honeytokens`,
   `suppression_rules`, `saved_searches`, `published_indicators`, `integrations`,
-  `actor_links`, `honeytoken_trips` and `settings` (rsh-api's cases, reports and the like).
-  Free text (a string with a space in it, or one under `text`, `note`, `summary`,
-  `description`, `reason`, `title`, `message`…) is rewritten, history snapshots included.
-  Everything else that names the network is **listed** in the report
-  (`documents_listed`: table, row, field and why, never the address; at most 1,000 places,
-  `documents_listed_total` counts past that): values a program reads (an address alone, a
-  query, a matcher, a key), what a case under legal hold or a seal keeps, soft-deleted rows,
-  and a report's rendered files (textual ones of at most 16 MiB are read; others are listed
-  as not read). Counts are in `documents_rewritten` and `document_history_rewritten`.
-  Nothing else acts on the list yet. The audit log is not rewritten (it is append-only and
-  chained), nor are documents outside the state store.
+  `actor_links`, `honeytoken_trips`, `personas`, `profile_versions` and `settings` (rsh-api's
+  cases, reports, rules and the like). Rewritten, history snapshots included: the text fields
+  of the typed rows and, in a JSON document, the strings under a key that holds prose (`text`,
+  `note`, `description`, `title`, `detail`, `comment`, `reason`…). Everything else that names
+  the network is **listed** in the report (`documents_listed`: table, row, field and why, never
+  the address): what a program reads or may (an address alone, a query, a matcher, a string
+  under any other key, a key), a detection rule or rule draft with all its text (an object
+  holding `when`, `conditions`, `sequence`, `threshold` or `absence`), what a case under legal
+  hold keeps, what a digest beside it covers (`change` beside `change_digest`), soft-deleted
+  rows, and a report's rendered files (textual ones of at most 16 MiB are read; others are
+  listed as not read, as are the files past the 64th of one document). At most 1,000 places are
+  kept in the report and 64 of one row; `documents_listed_total` counts the rest. Counts are in
+  `documents_rewritten` and `document_history_rewritten`. History snapshots are rewritten in
+  full, also where the row itself keeps a value. Nothing else acts on the list yet.
+- **The outbox.** Queued messages, delivered or not, that name the network are rewritten in key
+  and payload (`StateStore::rewrite_outbox`; `outbox_rewritten` counts them).
+- **Not looked at** by an erasure: the audit log (append-only and chained), events and pipeline
+  rows of other sources that mention the address, the other tables of the state store (users,
+  sensors, decoys, vulnerability packs, feeds, API keys, desired-state documents, quarantine
+  details, the requests to erase themselves), and documents outside the state store.
 
 ## Verified against real systems (in throwaway containers, same images as compose.yaml)
 - **ClickHouse 26.8.**
@@ -537,6 +555,7 @@ These are the interpretations, and they are assumptions:
     document read and filter it, those without (and one with a broken document) read null.
     Columns added bare, with a merge since, read their values after `ensure_schema`, which
     clears them once.
+  - What was protected long ago is dropped when the retention pass writes its set in parts.
   - 1,000,010 references written in 20 parts and sealed, counted and deleted against; with a
     part removed afterwards the delete takes nothing. Two runs on a development machine:
     written in 5 to 7 s, counted in 0.4 to 0.9 s, deleted in 1.1 to 1.6 s, the largest query
@@ -555,7 +574,8 @@ These are the interpretations, and they are assumptions:
   - Tail, export, delete.
   - The conformance suite.
   - A load test of 300 000 events on a fresh server: 12.8k events/s in 10 000-event batches,
-    console queries 4–46 ms, and no failed background merge.
+    console queries 4–46 ms, and no failed background merge. Run again on a heavily loaded
+    machine: 5.4k events/s, queries 15–156 ms, 5 merges and none failed.
 - **PostgreSQL 18.7.**
   - The init SQL applies twice and the migrator recognises it.
   - Migrations from empty, run twice; a database at migration 4 gains the three indexes of
@@ -574,8 +594,9 @@ These are the interpretations, and they are assumptions:
   - Miss records (`miss_records`): the same suite as on the double, four concurrent writers
     included.
   - An erasure request run as `rsh_app` (`erasure_documents`): the address is rewritten in a
-    case (history included), a note, a rule and an API document, the held case is left and
-    listed with the values, and the audit chain verifies.
+    case (history included), a note, a rule, an API document and a queued message, the held
+    case is left and listed with the values, a stored alert rule comes out as it went in, and
+    the audit chain verifies.
   - Audit tamper detection.
   - A read-only database and a missing table answer `Unavailable` through the port. A real
     failover between two servers was not staged.
@@ -623,7 +644,9 @@ might carry the old rules into the parts it has not reached yet: not tried.
   link and actor link is read once (in runs of bounded size). The notations listed above as
   not read stay. Text rows the probes list but do not change count towards a run's row limit.
   A row written behind a run's cursor while the request is being carried out is not read again
-  by it. The document pass reads its tables whole (in pages); no index narrows it.
+  by it. The document pass reads its tables whole (in pages); no index narrows it. It knows a
+  rule by the keys it holds: a program's text under an unknown key is listed, not rewritten,
+  but a prose key inside one (a `title` a program compares) is rewritten.
 - A large reference set no longer loads in the job, but ClickHouse still builds the set in
   memory when a count or a delete reads it: about 275 MiB for a million event ids in the one
   measurement above, so size the server for the largest cases. The sessions and file digests

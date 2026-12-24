@@ -351,7 +351,9 @@ hold for each) and one or more tests, which must all hold: `exists`, `equals`, `
 `version_at_most` (runs of digits compared in turn), `not_before`, `not_after` (an RFC 3339
 time, `now` or `@path`). A value that is not there fails every test but `exists: false`; a
 `*` path over an empty array holds. The tree is
-`Persona::facts()`, derived values such as `host.fqdn` included. A finding quotes the offending value, except under a path naming a password, secret or key.
+`Persona::facts()`, derived values such as `host.fqdn` included. A finding quotes the offending
+value, never a password, a secret or a key: a path naming one, and any field so named inside a
+quoted object or list (a rule on `accounts`, say), read `(not shown)`.
 `ConsistencyRules::from_yaml_str` refuses a document it cannot apply (bounded: 1 MiB, 2 000
 rules, 64 conditions a list). `tests/fixtures/illustrative-consistency-rules.yaml` shows every
 test; its product facts are invented, not captured.

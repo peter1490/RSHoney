@@ -1,8 +1,10 @@
 //! The ways a text can write an address of a network, and taking them out of it.
 //!
 //! Read and replaced by [`ERASED`]:
-//! - IPv4 as four decimal numbers, also zero-padded, and IPv6 in any form the standard
-//!   parser reads (compressed, upper case, IPv4-mapped), with a port behind either;
+//! - IPv4 as four decimal numbers, also zero-padded (read both as decimal and as the octal a
+//!   program that honours leading zeros would reach), and IPv6 in any form the standard parser
+//!   reads (compressed, upper case, IPv4-mapped), with a port behind either;
+//! - several addresses joined by colons in one run (`ip:port:ip:port`, `ip:ip`), all of them;
 //! - IPv4 as `inet_aton` reads it: hexadecimal or octal numbers (`0xcb.0.0161.5`), two or
 //!   three parts (`203.0.28933`), one number (`3405803781`, `0xcb007105`, octal). A single
 //!   number or a short form counts only for a network of 24 bits or longer, and a short form
@@ -13,11 +15,17 @@
 //!   whole address goes, and a dotted tail under any other prefix (`2001:db8::203.0.113.5`),
 //!   which goes alone;
 //! - percent-encoded once or twice, behind a label that reads as hexadecimal
-//!   (`source:2001:db8::5`), and "defanged" (`203[.]0[.]113[.]5`).
+//!   (`source:2001:db8::5`), "defanged" (`203[.]0[.]113[.]5`) and with the dots escaped as in
+//!   a regular expression (`203\.0\.113\.5`).
 //!
-//! Not read: reverse-DNS names (`5.113.0.203.in-addr.arpa`), full-width or other Unicode
-//! digits, base64 or other encodings of a text that holds an address, and an address written
-//! as a number in a JSON document.
+//! Not read: an IPv4 address written as hexadecimal groups under an ordinary IPv6 prefix
+//! (`2001:db8::cb00:7105`), reverse-DNS names (`5.113.0.203.in-addr.arpa`) and host names made
+//! of the numbers (`203-0-113-5.example.net`), bare hexadecimal (`cb007105`), numbers
+//! separated by spaces or commas, a number glued to other characters (`ip_3405803781`), an
+//! address inside a longer chain of dotted numbers (`203.0.113.5.80`, the port as `tcpdump`
+//! writes it, or `203.0.113.5.1.2`), full-width or other Unicode digits, base64 or other
+//! encodings of a text that holds an address, and an address written as a number in a JSON
+//! document.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -28,12 +36,16 @@ use serde_json::Value;
 /// What replaces an erased address inside text.
 pub const ERASED: &str = "[erased]";
 
+/// Most readings of a text while each one uncovers another address.
+const REWRITE_ROUNDS: usize = 8;
 /// Percent-decoding rounds tried on a text.
 const DECODE_ROUNDS: usize = 2;
 /// Deepest JSON level a rewrite visits.
 pub(super) const MAX_JSON_DEPTH: usize = 64;
 /// Longest address notation looked for inside a longer run of address characters.
 const MAX_NOTATION_BYTES: usize = 64;
+/// Most places where a piece of a run may end that are read from one place where it begins.
+const MAX_ADDRESS_PIECES: usize = 12;
 /// Longest word read as a number of an address.
 const MAX_ATON_BYTES: usize = 64;
 /// Longest single number of an `inet_aton` form (zero padding included).
@@ -261,10 +273,12 @@ fn percent_decode(t: &[Token]) -> Option<Vec<Token>> {
     changed.then_some(out)
 }
 
-/// The spellings that keep an address from being a link (`[.]`, `[dot]`, `[:]`) read as
-/// what they stand for; `None` when there is none.
+/// The spellings that keep an address from being a link (`[.]`, `[dot]`, `[:]`), and a dot
+/// escaped as in a regular expression (`\.`), read as what they stand for; `None` when there
+/// is none.
 fn refang(t: &[Token]) -> Option<Vec<Token>> {
-    const SPELLINGS: [(&[u8], u8); 6] = [
+    const SPELLINGS: [(&[u8], u8); 7] = [
+        (b"\\.", b'.'),
         (b"[.]", b'.'),
         (b"(.)", b'.'),
         (b"{.}", b'.'),
@@ -337,6 +351,11 @@ enum Seen {
 
 /// `c` read as an address, an `address:port` or an IPv6 `address.port`.
 fn read_address(net: &IpNet, c: &str) -> Seen {
+    // No address, with its port, is longer (and reading a long run again and again would be
+    // quadratic).
+    if c.len() > MAX_NOTATION_BYTES {
+        return Seen::Nothing;
+    }
     let port = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
     let found = parse_address(c)
         .map(|ip| (ip, c.len()))
@@ -349,6 +368,15 @@ fn read_address(net: &IpNet, c: &str) -> Seen {
             let (host, p) = c.rsplit_once('.')?;
             let ip = host.parse::<Ipv6Addr>().ok().filter(|_| port(p))?;
             Some((IpAddr::V6(ip), host.len()))
+        })
+        .or_else(|| {
+            // `v6:port`: five digits are too many for a group of the address.
+            let (host, p) = c.rsplit_once(':')?;
+            let ip = host
+                .parse::<Ipv6Addr>()
+                .ok()
+                .filter(|_| port(p) && p.len() == 5)?;
+            Some((IpAddr::V6(ip), host.len()))
         });
     match found {
         Some((ip, len)) if names(net, ip) => Seen::Inside(len),
@@ -357,71 +385,104 @@ fn read_address(net: &IpNet, c: &str) -> Seen {
     }
 }
 
-/// The dotted tail of an IPv6 address of another network that writes an IPv4 address of
-/// `net`: its byte range in `c`.
-fn dotted_tail(net: &IpNet, c: &str) -> Option<(usize, usize)> {
-    c.parse::<Ipv6Addr>().ok()?;
-    let start = c.rfind(':')?.checked_add(1)?;
-    let tail = parse_padded_v4(c.get(start..)?)?;
-    net.contains(&IpAddr::V4(tail)).then_some((start, c.len()))
-}
-
 /// The byte ranges inside `run` (a maximal run of address characters) of addresses in `net`.
 /// `word_before`: a letter, a digit, `_` or `-` stands right before the run.
 fn addresses_in_run(net: &IpNet, run: &str, word_before: bool, out: &mut Vec<(usize, usize)>) {
     let core = run.trim_end_matches(['.', ':']);
     // A trailing `::` is part of the address (`2002:cb00:7105::`), a colon or a full stop
     // after it is not.
-    if run
+    let text = if run
         .get(core.len()..)
         .is_some_and(|rest| rest.starts_with("::"))
-        && let Some(compressed) = run.get(..core.len().saturating_add(2))
-        && let Seen::Inside(len) = read_address(net, compressed)
     {
-        return out.push((0, len));
-    }
-    let whole = read_address(net, core);
+        run.get(..core.len().saturating_add(2)).unwrap_or(core)
+    } else {
+        core
+    };
+    let whole = match read_address(net, text) {
+        Seen::Nothing if text.len() != core.len() => read_address(net, core),
+        seen => seen,
+    };
     match whole {
-        Seen::Inside(len) => return out.push((0, len)),
-        // A whole address of another network, unless its start may be the end of a label
-        // (`src:2001:db8::5` reads as `c:2001:db8::5`; `feed:` is all hexadecimal).
+        Seen::Inside(len) => out.push((0, len)),
         Seen::Outside => {
+            // One address of another network, unless its start may be the end of a label
+            // (`src:2001:db8::5` reads as `c:2001:db8::5`; `feed:` is all hexadecimal).
             let label = core.split(':').next().unwrap_or("");
             let letters = !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphabetic());
-            if !(word_before || letters) {
-                return out.extend(dotted_tail(net, core));
+            if word_before || letters {
+                addresses_between(net, text, false, out);
             }
         }
-        Seen::Nothing => {}
+        Seen::Nothing => addresses_between(net, text, true, out),
     }
-    // What follows each colon, longest first.
-    let shortest = core.len().saturating_sub(MAX_NOTATION_BYTES);
-    for (i, _) in core.match_indices(':') {
-        // `::` belongs to the address behind a label, a single colon does not.
-        for start in [i, i.saturating_add(1)] {
-            let Some(rest) = core.get(start..).filter(|_| start >= shortest.max(1)) else {
-                continue;
-            };
-            if start == i && !rest.starts_with("::") {
-                continue;
+    // An IPv4 address between hexadecimal letters and colons (`cafe203.0.113.5`) or written as
+    // the tail of an IPv6 address of another network (`2001:db8::203.0.113.5`).
+    dotted_addresses(net, run, out);
+}
+
+/// The addresses that stand between colons of a run that is not one address
+/// (`ip:port:ip:port`), or behind its label. `from_the_start`: the run does not read as an
+/// address as a whole, so its first piece may be one.
+///
+/// Where the rest of the run reads as an address of another network its beginnings are not
+/// taken for addresses of their own (`2001:db8::5:1` is not `2001:db8::5`).
+fn addresses_between(net: &IpNet, text: &str, from_the_start: bool, out: &mut Vec<(usize, usize)>) {
+    let bytes = text.as_bytes();
+    let colon = |i: usize| bytes.get(i) == Some(&b':');
+    // Where an address may begin: the start, behind a colon, at a `::`.
+    let begins = |i: usize| {
+        (i == 0 && from_the_start) || (i > 0 && (colon(i - 1) || (colon(i) && colon(i + 1))))
+    };
+    // Where it may end: the end, before a colon, behind a `::`.
+    let ends = |i: usize| i == bytes.len() || colon(i) || (i >= 2 && colon(i - 1) && colon(i - 2));
+    let mut taken = 0usize;
+    for from in 0..bytes.len() {
+        if from < taken || !begins(from) {
+            continue;
+        }
+        let Some(rest) = text.get(from..).filter(|r| *r != "::") else {
+            continue;
+        };
+        match read_address(net, rest) {
+            Seen::Inside(len) => {
+                taken = from.saturating_add(len);
+                out.push((from, taken));
             }
-            match read_address(net, rest) {
-                Seen::Inside(len) => return out.push((start, start.saturating_add(len))),
-                // `via:2001:db8::203.0.113.5`: the tail goes, not the `::` before it.
-                Seen::Outside => {
-                    if let Some((a, b)) = dotted_tail(net, rest) {
-                        return out.push((start.saturating_add(a), start.saturating_add(b)));
-                    }
+            // An IPv6 address of another network that ends in four numbers: only that tail can
+            // name the network, and [`dotted_addresses`] takes it.
+            Seen::Outside
+                if rest
+                    .rsplit_once(':')
+                    .is_some_and(|(_, tail)| parse_padded_v4(tail).is_some()) =>
+            {
+                taken = bytes.len();
+            }
+            Seen::Outside => {}
+            Seen::Nothing => {
+                // The longest piece that is an address of the network. An address has no more
+                // than eight colons, so no more pieces than that are read.
+                let last = bytes.len().min(from.saturating_add(MAX_NOTATION_BYTES));
+                let found = (from.saturating_add(1)..=last)
+                    .filter(|to| ends(*to))
+                    .take(MAX_ADDRESS_PIECES)
+                    .filter(|to| {
+                        text.get(from..*to)
+                            .and_then(parse_address)
+                            .is_some_and(|ip| names(net, ip))
+                    })
+                    .last();
+                if let Some(to) = found {
+                    taken = to;
+                    out.push((from, to));
                 }
-                Seen::Nothing => {}
             }
         }
     }
-    if matches!(whole, Seen::Outside) {
-        return out.extend(dotted_tail(net, core));
-    }
-    // Not one address: an IPv4 address may still stand between hex letters and colons
-    // (`cafe203.0.113.5`).
+}
+
+/// The IPv4 addresses written as four numbers anywhere in a run.
+fn dotted_addresses(net: &IpNet, run: &str, out: &mut Vec<(usize, usize)>) {
     let mut at = 0usize;
     for part in run.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
         let trimmed = part.trim_start_matches('.');
@@ -487,8 +548,24 @@ fn find_addresses(net: &IpNet, tokens: &[Token], out: &mut Vec<(usize, usize)>) 
     find_numbers(net, tokens, out);
 }
 
-/// `s` with every address of `net` replaced by [`ERASED`]; `None` when there is none.
+/// `s` with every address of `net` replaced by [`ERASED`]; `None` when there is none. What is
+/// returned names no address of `net` this function reads.
 pub fn redact_addresses(s: &str, net: &IpNet) -> Option<String> {
+    let mut out = replace_addresses(s, net)?;
+    // Taking one address away can leave another one readable (`…5.3405803781`, a number
+    // glued to the address before it): read again, a bounded number of times.
+    for _ in 1..REWRITE_ROUNDS {
+        match replace_addresses(&out, net) {
+            Some(next) => out = next,
+            None => return Some(out),
+        }
+    }
+    // Addresses glued to one another beyond that: nothing of the text is kept.
+    Some(ERASED.to_owned())
+}
+
+/// One reading of `s`: every address found in it replaced.
+fn replace_addresses(s: &str, net: &IpNet) -> Option<String> {
     let mut ranges = Vec::new();
     for tokens in readings(s) {
         find_addresses(net, &tokens, &mut ranges);
@@ -666,8 +743,8 @@ pub(super) fn rare_probes(addresses: &[String]) -> Vec<Vec<String>> {
         .filter(|f| !f.is_empty())
         .collect();
     if !addresses.is_empty() {
-        // Defanged spellings.
-        for spelling in ["[.", "(.", "{.", "[dot", "(dot", "[:"] {
+        // Defanged spellings and escaped dots.
+        for spelling in ["[.", "(.", "{.", "[dot", "(dot", "[:", "\\."] {
             out.insert(vec![spelling.to_owned()]);
         }
     }

@@ -1,16 +1,21 @@
 //! References to an erased network in the documents people write and the ones the platform
 //! keeps for them: the free text of cases, case notes, approvals and the other analysts'
-//! records, and the API's documents in the `settings` table (its cases, reports and the
-//! files a report rendered).
+//! records, personas and profile versions, and the API's documents in the `settings` table (its
+//! cases, reports and the files a report rendered).
 //!
-//! What is free text is rewritten, with its history. What a program reads (an identifier, an
-//! address standing alone as a value, a query, a matcher), what a legal hold or a seal keeps,
-//! and what cannot be rewritten (a rendered file, a soft-deleted row) is **listed** in the
-//! request's report for a person to decide. The list names rows and fields, never the
-//! address.
+//! **What is rewritten** (with its history): the text fields of the typed rows, and, inside a
+//! JSON document, the strings under a key that holds prose (`text`, `note`, `description`,
+//! `title`, …). Everything else is **listed** in the request's report for a person to decide:
+//! whatever a program may read (an identifier, an address standing alone as a value, a query, a
+//! matcher, a match value, a detection rule or a rule draft with all its text), whatever a legal
+//! hold or a seal keeps (a document a digest beside it covers: `change` beside `change_digest`),
+//! and what cannot be rewritten (a rendered file, a soft-deleted row). The list names rows and
+//! fields, never the address.
 //!
 //! Not looked at: the audit log (append-only and chained), events and pipeline rows of other
-//! sources that mention the address (a command line, say), and documents outside the state
+//! sources that mention the address (a command line, say), the other tables of the state store
+//! (users, sensors, decoys, vulnerability packs, feeds, API keys, desired-state documents,
+//! quarantine details, the requests to erase themselves), and documents outside the state
 //! store.
 
 use std::collections::BTreeSet;
@@ -27,45 +32,87 @@ use crate::error::{StoreError, StoreResult};
 use crate::objects::{ObjectKind, ObjectStoreExt};
 use crate::state::model::{
     Actor, ActorLink, Approval, Campaign, Case, CaseItem, CaseItemKind, DecoyLink, Honeytoken,
-    Indicator, Integration, SavedSearch, Setting, SuppressionRule, TokenTrip,
+    Indicator, Integration, Persona, ProfileVersion, SavedSearch, Setting, SuppressionRule,
+    TokenTrip,
 };
 use crate::state::{Entity, RowCursor, RowFilter, RowQuery, StateStoreExt, Versioned};
 
 /// Most places kept in a request's report (the total counts past it).
 pub const MAX_LISTED: usize = 1_000;
-/// Most places noted for one row.
+/// Most places of one row that are kept (the total counts past them).
 const MAX_PLACES_PER_ROW: usize = 64;
+/// Most rendered files of one document that are read.
+const MAX_FILES_PER_ROW: usize = 64;
 /// Largest rendered file read to see whether it names the network.
 const MAX_FILE_BYTES: u64 = 16 << 20;
 
-/// Keys whose strings are free text even when they hold no space.
-const PROSE_KEYS: [&str; 9] = [
-    "text",
+/// The keys of a JSON document whose strings are prose: rewritten (unless a program reads the
+/// whole part they are in).
+const PROSE_KEYS: [&str; 24] = [
+    "advice",
+    "caption",
+    "close_comment",
+    "comment",
+    "comments",
+    "decision_comment",
+    "description",
+    "detail",
+    "error",
+    "explanation",
+    "justification",
+    "last_error",
+    "message",
     "note",
     "notes",
-    "comment",
-    "summary",
-    "description",
+    "notice",
+    "problem",
+    "rationale",
     "reason",
+    "resolution",
+    "summary",
+    "text",
     "title",
-    "message",
+    "warning",
 ];
-/// Keys under which every string is read by a program.
-const PROGRAM_KEYS: [&str; 7] = [
+/// Keys under which every string is read by a program, prose keys included.
+const PROGRAM_KEYS: [&str; 26] = [
+    "absence",
+    "compiled",
+    "condition",
+    "conditions",
+    "contains",
+    "eq",
+    "expression",
+    "filter",
+    "in",
+    "match",
+    "matcher",
+    "matchers",
+    "ne",
+    "not_in",
+    "pattern",
+    "prefix",
     "q",
     "query",
-    "filter",
-    "matcher",
-    "compiled",
-    "pattern",
-    "expression",
+    "regex",
+    "sequence",
+    "suffix",
+    "threshold",
+    "value",
+    "value_hex",
+    "values",
+    "when",
 ];
+/// An object holding one of these (as an object or a list) is a detection rule: a program reads
+/// the whole of it, so none of it is rewritten.
+const RULE_KEYS: [&str; 5] = ["absence", "conditions", "sequence", "threshold", "when"];
 
 /// Why a place that names the network was not rewritten.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ListedWhy {
-    /// A program reads it (an identifier, an address as a value, a query, a matcher).
+    /// A program reads it, or may (an identifier, an address as a value, a query, a matcher,
+    /// a rule, a string under a key that does not hold prose).
     Value,
     /// It belongs to a case under legal hold.
     LegalHold,
@@ -75,7 +122,8 @@ pub enum ListedWhy {
     Deleted,
     /// A rendered file the document refers to names the network.
     RenderedFile,
-    /// A rendered file the document refers to was not read (missing, too large or binary).
+    /// A rendered file the document refers to was not read (missing, too large, binary, or
+    /// past the files read of one document).
     FileNotRead,
 }
 
@@ -92,53 +140,80 @@ pub struct ListedReference {
     pub why: ListedWhy,
 }
 
-/// What one row names.
+/// What a part of a JSON document is, as far as rewriting goes.
+#[derive(Clone, Copy, Debug, Default)]
+struct Part {
+    /// A program reads it.
+    program: bool,
+    /// A digest covers it.
+    sealed: bool,
+}
+
+/// What one row names. Only the first places are kept; the rest are counted.
 #[derive(Debug, Default)]
 struct Found {
     /// Free text that was rewritten, by place.
     rewritten: Vec<String>,
-    /// Places a program reads: not rewritten.
-    listed: Vec<String>,
+    /// Rewritten places past those kept.
+    rewritten_over: u64,
+    /// Places that are not rewritten, and why.
+    listed: Vec<(String, ListedWhy)>,
+    /// Places not rewritten past those kept.
+    listed_over: u64,
 }
 
 impl Found {
-    fn note(list: &mut Vec<String>, place: &str) {
-        if list.len() < MAX_PLACES_PER_ROW {
-            list.push(place.to_owned());
+    fn changed(&mut self, place: &str) {
+        if self.rewritten.len() < MAX_PLACES_PER_ROW {
+            self.rewritten.push(place.to_owned());
+        } else {
+            self.rewritten_over += 1;
+        }
+    }
+
+    fn left(&mut self, place: &str, why: ListedWhy) {
+        if self.listed.len() < MAX_PLACES_PER_ROW {
+            self.listed.push((place.to_owned(), why));
+        } else {
+            self.listed_over += 1;
         }
     }
 
     /// Free text.
     fn text(&mut self, field: &str, s: &mut String, net: &IpNet) {
         if redact_string(s, net) {
-            Self::note(&mut self.rewritten, field);
+            self.changed(field);
         }
     }
 
     fn optional(&mut self, field: &str, s: &mut Option<String>, net: &IpNet) {
         if redact_opt(s, net) {
-            Self::note(&mut self.rewritten, field);
+            self.changed(field);
         }
     }
 
     /// A value a program reads.
     fn value(&mut self, field: &str, s: &str, net: &IpNet) {
         if names_network(net, s) || redact_addresses(s, net).is_some() {
-            Self::note(&mut self.listed, field);
+            self.left(field, ListedWhy::Value);
         }
     }
 
-    /// A JSON document: its free text is rewritten, the rest listed.
+    /// A JSON document: its prose is rewritten, the rest listed.
     fn document(&mut self, field: &str, v: &mut Value, net: &IpNet) {
         let mut pointer = field.to_owned();
-        self.walk(v, net, &mut pointer, None, false, 0);
+        self.walk(v, net, &mut pointer, None, Part::default(), 0);
     }
 
     /// A JSON document a program reads: everything is listed.
     fn program(&mut self, field: &str, v: &Value, net: &IpNet) {
         let mut pointer = field.to_owned();
         let mut copy = v.clone();
-        self.walk(&mut copy, net, &mut pointer, None, true, 0);
+        let part = Part {
+            program: true,
+            sealed: false,
+        };
+        self.walk(&mut copy, net, &mut pointer, None, part, 0);
     }
 
     fn walk(
@@ -147,30 +222,34 @@ impl Found {
         net: &IpNet,
         pointer: &mut String,
         key: Option<&str>,
-        program: bool,
+        part: Part,
         depth: usize,
     ) {
+        let why = if part.sealed {
+            ListedWhy::Sealed
+        } else {
+            ListedWhy::Value
+        };
         if depth > MAX_JSON_DEPTH {
             // Not read further: somebody has to look.
-            Self::note(&mut self.listed, pointer);
+            self.left(pointer, why);
             return;
         }
         match v {
             Value::String(s) => {
                 let Some(redacted) = redact_addresses(s, net) else {
                     if names_network(net, s) {
-                        Self::note(&mut self.listed, pointer);
+                        self.left(pointer, why);
                     }
                     return;
                 };
-                let free = !program
-                    && (key.is_some_and(|k| PROSE_KEYS.contains(&k))
-                        || s.trim().contains(char::is_whitespace));
-                if free {
+                let prose =
+                    !part.program && !part.sealed && key.is_some_and(|k| PROSE_KEYS.contains(&k));
+                if prose {
                     *s = redacted;
-                    Self::note(&mut self.rewritten, pointer);
+                    self.changed(pointer);
                 } else {
-                    Self::note(&mut self.listed, pointer);
+                    self.left(pointer, why);
                 }
             }
             Value::Array(items) => {
@@ -178,11 +257,25 @@ impl Found {
                     let end = pointer.len();
                     pointer.push('/');
                     pointer.push_str(&i.to_string());
-                    self.walk(item, net, pointer, key, program, depth + 1);
+                    self.walk(item, net, pointer, key, part, depth + 1);
                     pointer.truncate(end);
                 }
             }
             Value::Object(object) => {
+                let rule = RULE_KEYS.iter().any(|k| {
+                    object
+                        .get(*k)
+                        .is_some_and(|v| v.is_object() || v.is_array())
+                });
+                // What another field of the object is the digest of.
+                let sealed: Vec<String> = object
+                    .keys()
+                    .filter(|k| {
+                        object.contains_key(&format!("{k}_digest"))
+                            || object.contains_key(&format!("{k}_sha256"))
+                    })
+                    .cloned()
+                    .collect();
                 for (k, item) in object.iter_mut() {
                     let shown = redact_addresses(k, net);
                     let end = pointer.len();
@@ -196,10 +289,13 @@ impl Found {
                     );
                     if shown.is_some() {
                         // A key is how the value is found: it is not renamed.
-                        Self::note(&mut self.listed, pointer);
+                        self.left(pointer, why);
                     }
-                    let program = program || PROGRAM_KEYS.contains(&k.as_str());
-                    self.walk(item, net, pointer, Some(k), program, depth + 1);
+                    let part = Part {
+                        program: part.program || rule || PROGRAM_KEYS.contains(&k.as_str()),
+                        sealed: part.sealed || sealed.contains(k),
+                    };
+                    self.walk(item, net, pointer, Some(k), part, depth + 1);
                     pointer.truncate(end);
                 }
             }
@@ -397,6 +493,28 @@ impl Document for TokenTrip {
     }
 }
 
+impl Document for Persona {
+    fn redact(&mut self, net: &IpNet) -> Found {
+        let mut f = Found::default();
+        // Unique: two names could become one.
+        f.value("name", &self.name, net);
+        f.optional("description", &mut self.description, net);
+        f.program("descriptor", &self.descriptor, net);
+        f
+    }
+}
+
+impl Document for ProfileVersion {
+    fn redact(&mut self, net: &IpNet) -> Found {
+        let mut f = Found::default();
+        f.value("profile", &self.profile, net);
+        f.value("version", &self.version, net);
+        f.optional("verified_against", &mut self.verified_against, net);
+        f.optional("notes", &mut self.notes, net);
+        f
+    }
+}
+
 impl Document for Setting {
     fn redact(&mut self, net: &IpNet) -> Found {
         let mut f = Found::default();
@@ -420,7 +538,7 @@ impl Document for Setting {
 }
 
 /// The tables of the document pass, in order: the key of each one's position.
-pub(super) const DOCUMENT_TABLES: [&str; 14] = [
+pub(super) const DOCUMENT_TABLES: [&str; 16] = [
     "cases",
     "case_items",
     "approvals",
@@ -434,6 +552,8 @@ pub(super) const DOCUMENT_TABLES: [&str; 14] = [
     "integrations",
     "actor_links",
     "honeytoken_trips",
+    "personas",
+    "profile_versions",
     "settings",
 ];
 
@@ -443,6 +563,8 @@ pub(super) struct DocumentErasure {
     pub rewritten: u64,
     pub history: u64,
     pub listed: BTreeSet<ListedReference>,
+    /// Places of single rows past those kept: only counted.
+    pub over: u64,
     pub more: bool,
 }
 
@@ -453,17 +575,22 @@ struct FileRef {
     text: bool,
 }
 
-/// The objects of the form `{ "sha256": …, "media_type": … }` inside a document.
-fn file_refs(v: &Value, pointer: &mut String, depth: usize, out: &mut Vec<FileRef>) {
-    if depth > MAX_JSON_DEPTH || out.len() >= MAX_PLACES_PER_ROW {
-        return;
+/// The objects of the form `{ "sha256": …, "media_type": … }` inside a document, at most
+/// [`MAX_FILES_PER_ROW`]; returns whether there are more, or parts too deep to look in.
+fn file_refs(v: &Value, pointer: &mut String, depth: usize, out: &mut Vec<FileRef>) -> bool {
+    if depth > MAX_JSON_DEPTH {
+        return true;
     }
+    let mut more = false;
     match v {
         Value::Object(o) => {
             if let (Some(Value::String(sha)), Some(Value::String(media))) =
                 (o.get("sha256"), o.get("media_type"))
                 && let Ok(sha256) = Sha256Digest::parse(sha)
             {
+                if out.len() >= MAX_FILES_PER_ROW {
+                    return true;
+                }
                 let media = media.to_ascii_lowercase();
                 let text = media.starts_with("text/")
                     || ["json", "xml", "csv", "html", "markdown", "yaml"]
@@ -479,7 +606,7 @@ fn file_refs(v: &Value, pointer: &mut String, depth: usize, out: &mut Vec<FileRe
                 let end = pointer.len();
                 pointer.push('/');
                 pointer.push_str(&k.replace('~', "~0").replace('/', "~1"));
-                file_refs(item, pointer, depth + 1, out);
+                more |= file_refs(item, pointer, depth + 1, out);
                 pointer.truncate(end);
             }
         }
@@ -488,12 +615,13 @@ fn file_refs(v: &Value, pointer: &mut String, depth: usize, out: &mut Vec<FileRe
                 let end = pointer.len();
                 pointer.push('/');
                 pointer.push_str(&i.to_string());
-                file_refs(item, pointer, depth + 1, out);
+                more |= file_refs(item, pointer, depth + 1, out);
                 pointer.truncate(end);
             }
         }
         _ => {}
     }
+    more
 }
 
 impl Jobs<'_> {
@@ -529,6 +657,8 @@ impl Jobs<'_> {
                 "integrations" => self.document_table::<Integration>(pass).await?,
                 "actor_links" => self.document_table::<ActorLink>(pass).await?,
                 "honeytoken_trips" => self.document_table::<TokenTrip>(pass).await?,
+                "personas" => self.document_table::<Persona>(pass).await?,
+                "profile_versions" => self.document_table::<ProfileVersion>(pass).await?,
                 "settings" => {
                     self.document_table::<Setting>(pass).await?;
                 }
@@ -601,20 +731,24 @@ impl Jobs<'_> {
         let mut copy = row.record.clone();
         let found = copy.redact(net);
         if let Some(why) = row.record.kept_whole(holds) {
-            for place in found.rewritten.into_iter().chain(found.listed) {
+            let listed = found.listed.into_iter().map(|(place, _)| place);
+            for place in found.rewritten.into_iter().chain(listed) {
                 add(place, why);
             }
+            out.over += found.rewritten_over + found.listed_over;
             return self
                 .document_files(row.record.files_in(), net, &mut add)
                 .await;
         }
-        for place in found.listed {
-            add(place, ListedWhy::Value);
+        for (place, why) in found.listed {
+            add(place, why);
         }
+        out.over += found.listed_over;
         if row.meta.deleted_at.is_some() {
             for place in found.rewritten {
                 add(place, ListedWhy::Deleted);
             }
+            out.over += found.rewritten_over;
         }
         self.document_files(row.record.files_in(), net, &mut add)
             .await?;
@@ -636,7 +770,9 @@ impl Jobs<'_> {
             return Ok(());
         };
         let mut files = Vec::new();
-        file_refs(value, &mut "value".to_owned(), 0, &mut files);
+        if file_refs(value, &mut "value".to_owned(), 0, &mut files) {
+            add("value".to_owned(), ListedWhy::FileNotRead);
+        }
         for file in files {
             match self.file_names(&file, net).await? {
                 Some(false) => {}

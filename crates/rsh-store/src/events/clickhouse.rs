@@ -836,20 +836,27 @@ impl ClickHouseEventStore {
             );
         }
         if *scope == RefScope::Retention {
-            let stale = self
-                .server_order()
-                .await?
-                .saturating_sub(PROTECTED_KEPT_MICROS);
-            let mut b = Builder::new();
-            let protected = b.string(PROTECTED);
-            let stale_param = b.param("UInt64", stale.to_string());
-            let sql = b.finish(format!(
-                "SELECT count() FROM {} WHERE `scope` = {protected} AND `generation` < {stale_param}",
-                self.references()
-            ));
-            if first_count(&self.select(&sql, &self.cfg.limits, 1, "references").await?) > 0 {
-                self.delete_references(PROTECTED, stale).await?;
-            }
+            self.prune_protected().await?;
+        }
+        Ok(())
+    }
+
+    /// Drops what was protected too long ago to matter to a delete still under way. Done as
+    /// the set of the retention pass is written, whole or in parts.
+    async fn prune_protected(&self) -> StoreResult<()> {
+        let stale = self
+            .server_order()
+            .await?
+            .saturating_sub(PROTECTED_KEPT_MICROS);
+        let mut b = Builder::new();
+        let protected = b.string(PROTECTED);
+        let stale_param = b.param("UInt64", stale.to_string());
+        let sql = b.finish(format!(
+            "SELECT count() FROM {} WHERE `scope` = {protected} AND `generation` < {stale_param}",
+            self.references()
+        ));
+        if first_count(&self.select(&sql, &self.cfg.limits, 1, "references").await?) > 0 {
+            self.delete_references(PROTECTED, stale).await?;
         }
         Ok(())
     }
@@ -875,7 +882,11 @@ impl ClickHouseEventStore {
         // What was written last is not this set: the next set of this scope is written anew.
         written.remove(&name);
         self.insert_seal(&name, count, set.0).await?;
-        self.delete_references(&name, set.0).await
+        self.delete_references(&name, set.0).await?;
+        if *scope == RefScope::Retention {
+            self.prune_protected().await?;
+        }
+        Ok(())
     }
 
     /// The condition under which `spare` names a row in none of the four ways. It is read when
