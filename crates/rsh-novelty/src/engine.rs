@@ -18,6 +18,7 @@ use crate::followup::{
     FollowUpConfig, FollowUpEvidence, FollowUpLink, FollowUpSnapshot, FollowUpTracker,
     LaterRequest, Reference, Token, introduced_tokens, references,
 };
+use crate::hashing::hash64;
 use crate::http::HttpLimits;
 use crate::lab::{ReplayRequest, replay_request};
 use crate::observation::{Millis, Observation};
@@ -687,7 +688,7 @@ impl Engine {
 
     fn new_candidate(&self, template: &Template, example: Example, at: Millis) -> Candidate {
         let cluster = self.queue.next_cluster(&template.id);
-        let id = format!("c1-{}-{}", template.id.trim_start_matches("t1-"), cluster);
+        let id = self.candidate_id(template);
         let ctx = &example.obs.context;
         let mut sources = crate::sketch::DistinctCounter::default();
         let src = ctx.source.to_string();
@@ -740,6 +741,30 @@ impl Engine {
         }
     }
 
+    /// `c1-<template>-<payload>`: the template and the payload cluster's first payload, so
+    /// that two engines (lanes) give one identifier to the same cluster and different ones to
+    /// different clusters. Never the identifier of a candidate this engine holds.
+    fn candidate_id(&self, template: &Template) -> String {
+        let mins: Vec<u8> = template
+            .sketch
+            .mins
+            .iter()
+            .flat_map(|m| m.to_le_bytes())
+            .collect();
+        let payload = hash64(&mins, 0xCA4D) & 0xffff_ffff_ffff;
+        let base = format!(
+            "c1-{}-{payload:012x}",
+            template.id.trim_start_matches("t1-")
+        );
+        let mut id = base.clone();
+        let mut n = 1u32;
+        while self.queue.get(&id).is_some() {
+            n = n.saturating_add(1);
+            id = format!("{base}.{n}");
+        }
+        id
+    }
+
     fn create(
         &mut self,
         template: &Template,
@@ -754,6 +779,10 @@ impl Engine {
         c.follow_ups = follow_ups;
         c.score = self.compute_score(&c);
         let id = c.id.clone();
+        // A candidate merged away earlier and seen again is itself again.
+        if self.merged.remove(&id).is_some() {
+            self.merged_order.retain(|m| *m != id);
+        }
         match self.queue.insert(c) {
             Ok(evicted) => {
                 for e in evicted {
@@ -1259,7 +1288,11 @@ impl Engine {
         if let Some(sid) = &e.suppression {
             self.lift_suppression(sid, at, &mut updates);
         }
-        if let Some(c) = self.queue.get_mut(&e.verdict.candidate)
+        let target = self
+            .resolve_candidate(&e.verdict.candidate)
+            .unwrap_or(&e.verdict.candidate)
+            .to_owned();
+        if let Some(c) = self.queue.get_mut(&target)
             && c.state == e.new_state
         {
             let from = c.state;
@@ -1394,6 +1427,12 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// The logged verdict of this identifier, if the log still holds it
+    /// (`reverted_at` says whether it was reverted).
+    pub fn verdict(&self, id: &str) -> Option<&FeedbackEntry> {
+        self.feedback.log.iter().find(|e| e.verdict.id == id)
     }
 
     /// The id a candidate is known by now: `id` itself when it exists, the surviving

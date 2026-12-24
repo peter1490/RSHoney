@@ -252,6 +252,7 @@ fn record_key(sid: &str, epoch: i64, version: u64) -> String {
 fn record(summary: &mut SessionSummary, epoch: i64, phase: SessionPhase) -> Derived {
     summary.version = summary.version.saturating_add(1);
     Derived {
+        revision: None,
         key: record_key(&summary.session_id, epoch, summary.version),
         publish: true,
         record: DerivedRecord::Session(Box::new(SessionRecord {

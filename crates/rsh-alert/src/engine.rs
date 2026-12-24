@@ -115,8 +115,45 @@ pub struct EngineStats {
     /// Digests released to destinations.
     #[serde(default)]
     pub digests: u64,
+    /// Firings merged into an alert whose `Updated` action was held back
+    /// (`update_burst`): sent later, on `tick`, or covered by a re-notification or closing.
+    #[serde(default)]
+    pub updates_coalesced: u64,
     /// Per-rule counters.
     pub rules: BTreeMap<String, RuleStats>,
+}
+
+/// How many `Updated` actions one open alert may still send
+/// ([`EngineConfig::update_burst`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct UpdateGate {
+    /// Actions left.
+    tokens: u32,
+    /// Where the next refill counts from.
+    since: Timestamp,
+    /// A firing was folded in without an action: it goes out when one is free.
+    owed: bool,
+}
+
+impl UpdateGate {
+    /// Adds what `now` has earned: one action per `every`, up to `burst`.
+    fn refill(&mut self, burst: u32, every: Millis, now: Timestamp) {
+        let earned = now.since(self.since).0.max(0) / every.0.max(1);
+        if earned > 0 {
+            self.tokens = self
+                .tokens
+                .saturating_add(u32::try_from(earned).unwrap_or(u32::MAX));
+            self.since = Timestamp(
+                self.since
+                    .0
+                    .saturating_add(earned.saturating_mul(every.0.max(1))),
+            );
+        }
+        if self.tokens >= burst {
+            self.tokens = burst;
+            self.since = now;
+        }
+    }
 }
 
 /// Per-rule evaluation state.
@@ -168,6 +205,9 @@ pub struct EngineSnapshot {
     state_store: Option<crate::state::MemoryStateExport>,
     #[serde(default)]
     throttle: Throttle,
+    /// Held-back updates, by deduplication key (absent in snapshots of earlier versions).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    update_gates: BTreeMap<String, UpdateGate>,
 }
 
 impl EngineSnapshot {
@@ -293,6 +333,7 @@ pub struct Engine {
     /// Open alerts per exclusive activity (`group \u{1f} activity` → dedup keys).
     exclusive_index: BTreeMap<String, BTreeSet<String>>,
     throttle: Throttle,
+    update_gates: BTreeMap<String, UpdateGate>,
     stats: EngineStats,
     seq: u64,
 }
@@ -354,6 +395,7 @@ impl Engine {
             closed_index: LruMap::new(crate::config::Limits::default().max_closed_index),
             exclusive_index: BTreeMap::new(),
             throttle: Throttle::default(),
+            update_gates: BTreeMap::new(),
             stats: EngineStats::default(),
             seq: 0,
         }
@@ -426,6 +468,7 @@ impl Engine {
             closed_index: LruMap::new(lim.max_closed_index),
             exclusive_index: BTreeMap::new(),
             throttle: Throttle::default(),
+            update_gates: BTreeMap::new(),
             stats: EngineStats::default(),
             seq: 0,
             pack: RulePack::default(),
@@ -628,6 +671,64 @@ impl Engine {
         self.router.route(alert, reason, &self.ctx(Timestamp(0)))
     }
 
+    /// Whether an `Updated` action of the alert under `key` may go out now. If it may, one is
+    /// taken from its allowance; if not, the update is owed ([`Self::send_owed_updates`]).
+    fn take_update(&mut self, key: &str, now: Timestamp) -> bool {
+        let (burst, every) = (self.config.update_burst, self.config.update_interval);
+        if burst == 0 || every.0 <= 0 {
+            return true;
+        }
+        if !self.update_gates.contains_key(key) {
+            self.update_gates.insert(
+                key.to_owned(),
+                UpdateGate {
+                    tokens: burst,
+                    since: now,
+                    owed: false,
+                },
+            );
+        }
+        let Some(gate) = self.update_gates.get_mut(key) else {
+            return true;
+        };
+        gate.refill(burst, every, now);
+        let allowed = gate.tokens > 0;
+        if allowed {
+            gate.tokens -= 1;
+        }
+        gate.owed = !allowed;
+        allowed
+    }
+
+    /// The updates held back that may go out now, one per alert, with the alert as it is.
+    fn send_owed_updates(&mut self, now: Timestamp) -> Vec<AlertAction> {
+        let owed: Vec<String> = self
+            .update_gates
+            .iter()
+            .filter(|(_, g)| g.owed)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut out = Vec::new();
+        for key in owed {
+            if !self.take_update(&key, now) {
+                continue;
+            }
+            let Some(alert) = self.open.peek(&key).cloned() else {
+                self.update_gates.remove(&key);
+                continue;
+            };
+            let routes = self.deliver(&alert, NotifyReason::Updated, now);
+            if self.config.emit_silent_updates || !routes.is_empty() {
+                out.push(AlertAction::Updated {
+                    alert,
+                    renotified: false,
+                    routes,
+                });
+            }
+        }
+        out
+    }
+
     /// Routes, then applies each destination's digest schedule and rate limit.
     fn deliver(&mut self, alert: &Alert, reason: NotifyReason, now: Timestamp) -> Vec<RoutedAlert> {
         if alert.silenced {
@@ -774,6 +875,7 @@ impl Engine {
         let mut alert = self.open.remove(&key.to_owned())?;
         self.ids.remove(&alert.id);
         self.index_remove(&alert);
+        self.update_gates.remove(key);
         alert.status = AlertStatus::Closed;
         alert.closed_at = Some(now);
         alert.close_reason = Some(reason);
@@ -1246,6 +1348,9 @@ impl Engine {
             alert.notify_pending = false;
             alert.silenced = false;
             let alert = alert.clone();
+            if let Some(gate) = self.update_gates.get_mut(&key) {
+                gate.owed = false;
+            }
             self.stats.renotified += 1;
             let routes = self.deliver(&alert, NotifyReason::Renotified, now);
             actions.push(AlertAction::Updated {
@@ -1254,6 +1359,7 @@ impl Engine {
                 routes,
             });
         }
+        actions.extend(self.send_owed_updates(now));
         let router = &self.router;
         let digests = self.throttle.flush_due(|n| router.spec(n), now);
         self.stats.digests = self.stats.digests.saturating_add(digests.len() as u64);
@@ -1506,9 +1612,21 @@ impl Engine {
                 alert.pending_firings = 0;
                 alert.notify_pending = false;
             }
-            let alert = alert.clone();
-            self.open.set_rank(&key, alert.severity as u8);
+            let rank = alert.severity as u8;
+            self.open.set_rank(&key, rank);
             self.stats.updated += 1;
+            if due {
+                // It carries the alert as it is: nothing is owed any more.
+                if let Some(gate) = self.update_gates.get_mut(&key) {
+                    gate.owed = false;
+                }
+            } else if !self.take_update(&key, now) {
+                self.stats.updates_coalesced += 1;
+                return out;
+            }
+            let Some(alert) = self.open.peek(&key).cloned() else {
+                return out;
+            };
             if due {
                 self.stats.renotified += 1;
                 let reason = if first {
@@ -1582,6 +1700,7 @@ impl Engine {
         self.stats.opened += 1;
         self.ids.insert(alert.id.clone(), key.clone());
         self.index_add(&alert);
+        self.update_gates.remove(&key);
         let evicted = self
             .open
             .insert_ranked(key, alert.clone(), alert.severity as u8);
@@ -1598,6 +1717,7 @@ impl Engine {
         if let Some((old_key, mut old)) = evicted {
             self.ids.remove(&old.id);
             self.index_remove(&old);
+            self.update_gates.remove(&old_key);
             old.status = AlertStatus::Closed;
             old.closed_at = Some(now);
             old.close_reason = Some(CloseReason::Evicted);
@@ -1651,6 +1771,7 @@ impl Engine {
             config_version: self.active_version.clone(),
             state_store: self.store.snapshot_entries(),
             throttle: self.throttle.clone(),
+            update_gates: self.update_gates.clone(),
         }
     }
 
@@ -1718,6 +1839,9 @@ impl Engine {
             .any(|(_, a)| !self.rule_index.contains_key(&a.rule_id));
         self.rebuild_index();
         self.throttle = snap.throttle;
+        let mut gates = snap.update_gates;
+        gates.retain(|k, _| self.open.peek(k).is_some());
+        self.update_gates = gates;
         let mut closed = snap.closed_index;
         closed.set_cap(lim.max_closed_index);
         self.closed_index = closed;

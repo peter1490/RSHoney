@@ -287,6 +287,22 @@ impl Actors {
         }
     }
 
+    /// Drops the oldest retired actors and lineage records beyond the caps.
+    pub(crate) fn trim(&mut self, max_retired: usize, max_lineage: usize) {
+        while self.retired_order.len() > max_retired {
+            let Some(old) = self.retired_order.pop_front() else {
+                break;
+            };
+            if self.records.get(&old).is_some_and(|r| !r.is_live()) {
+                self.records.remove(&old);
+                self.retired_index.retain(|_, v| v != &old);
+            }
+        }
+        while self.lineage.len() > max_lineage {
+            self.lineage.pop_front();
+        }
+    }
+
     /// Forgets `sources` (retention): each leaves its actor, and an actor left with no
     /// source is retired as expired. Returns, per affected actor, the sources it lost and
     /// whether it was retired, plus the changes. The actors' remaining members must be

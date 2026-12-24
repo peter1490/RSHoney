@@ -17,6 +17,7 @@ mod e2e;
 mod functional;
 mod jetstream;
 mod misses;
+mod previous_checkpoint;
 mod props;
 mod resilience;
 mod session_clock;

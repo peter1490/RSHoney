@@ -1097,6 +1097,7 @@ async fn bus_to_store_on_real_backends() {
     let test_xml = format!(
         "{manifest}/tests/fixtures/e2e/clickhouse-test-memory.xml:/etc/clickhouse-server/config.d/zz-rsh-workers-test.xml:ro"
     );
+    let nofile = docker::nofile_ulimit(262_144);
     let Some(ch) = docker::Container::start(
         "ch",
         docker::CLICKHOUSE_IMAGE,
@@ -1107,14 +1108,7 @@ async fn bus_to_store_on_real_backends() {
             ("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1"),
         ],
         &[
-            "--memory",
-            "768m",
-            "--ulimit",
-            "nofile=262144:262144",
-            "-v",
-            &dev_xml,
-            "-v",
-            &test_xml,
+            "--memory", "768m", "--ulimit", &nofile, "-v", &dev_xml, "-v", &test_xml,
         ],
         8123,
     ) else {

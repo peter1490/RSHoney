@@ -664,3 +664,40 @@ fn engine_config_round_trips_and_validates() {
     bad.queue.cluster_similarity = 2.0;
     assert!(Engine::new(bad, &markers()).is_err());
 }
+
+/// `fixtures/snapshot-v1.json` was written before candidate identifiers were derived from the
+/// payload: what it holds keeps its identifiers, its verdict can still be taken back, and the
+/// candidate goes on collecting.
+#[test]
+fn a_snapshot_of_the_previous_version_is_read() {
+    let snapshot: rsh_novelty::EngineSnapshot =
+        serde_json::from_str(include_str!("fixtures/snapshot-v1.json")).unwrap();
+    let mut cfg = EngineConfig::default();
+    cfg.state.cms_width = 64;
+    cfg.state.cms_depth = 2;
+    let mut engine = Engine::restore(cfg, &markers(), snapshot).unwrap();
+    let old = "c1-6812bca02aae5ecc-0";
+    let held = engine.candidate(old).unwrap();
+    assert_eq!(
+        (held.state, held.count),
+        (CandidateState::ConfirmedNew, 2),
+        "{held:?}"
+    );
+    assert_eq!(
+        engine.candidate("c1-6812bca02aae5ecc-1").unwrap().state,
+        CandidateState::New
+    );
+    assert_eq!(engine.verdict("v1").unwrap().reverted_at, None);
+    engine.revert_verdict("v1", Millis(6_000)).unwrap();
+    assert_eq!(
+        engine.verdict("v1").unwrap().reverted_at,
+        Some(Millis(6_000))
+    );
+    assert_eq!(engine.candidate(old).unwrap().state, CandidateState::New);
+    // The same request again joins the restored candidate.
+    let ctx = Ctx::new("example-app", "203.0.113.1").pre_auth();
+    let again = operator_request("abc123xyz9", 1);
+    let ups = engine.observe(&http("again", 7_000, &again, &ctx));
+    assert_eq!(created(&ups), None, "{ups:?}");
+    assert_eq!(engine.candidate(old).unwrap().count, 3);
+}

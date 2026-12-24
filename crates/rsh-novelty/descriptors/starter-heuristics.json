@@ -481,6 +481,9 @@
   "control_share": 0.05,
   "high_share": 0.3,
   "entropy_bits": 7.0,
+  "window_bytes": 64,
+  "window_min_hits": 4,
+  "entropy_window_bytes": 256,
   "text_protocols": [
    "http",
    "smtp",

@@ -154,6 +154,20 @@ pub fn image_present(image: &str) -> bool {
     docker(&["image", "inspect", "--format", "{{.Id}}", image]).is_some()
 }
 
+/// The `--ulimit` value for `wanted` open files, lowered to the hard limit of this process:
+/// Docker refuses to raise a container above what the daemon may set, and a host with a
+/// lower limit would otherwise start no container.
+pub fn nofile_ulimit(wanted: u64) -> String {
+    let n = std::fs::read_to_string("/proc/self/limits")
+        .ok()
+        .and_then(|limits| {
+            let line = limits.lines().find(|l| l.starts_with("Max open files"))?;
+            line.split_whitespace().nth(4)?.parse::<u64>().ok()
+        })
+        .map_or(wanted, |hard| hard.min(wanted));
+    format!("nofile={n}:{n}")
+}
+
 /// Whether the Docker daemon answers.
 pub fn docker_available() -> bool {
     docker(&["info", "--format", "{{.ServerVersion}}"]).is_some()

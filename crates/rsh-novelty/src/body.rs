@@ -145,46 +145,11 @@ pub fn decode_body(
     out.truncated |= chain.len() > MAX_CODING_TOKENS;
     chain.truncate(MAX_CODING_TOKENS);
     chain.extend(te);
-    let mut undone = 0usize;
-    for t in chain.iter().rev() {
-        if t == "identity" {
-            continue;
-        }
-        let gzip = body.gzip.iter().any(|g| g == t);
-        let deflate = body.deflate.iter().any(|d| d == t);
-        let brotli = body.brotli.iter().any(|b| b == t);
-        let zstd = body.zstd.iter().any(|z| z == t);
-        if !gzip && !deflate && !brotli && !zstd {
-            // An unknown coding: what is underneath cannot be reached.
-            break;
-        }
-        if undone >= body.max_codings {
-            out.truncated = true;
-            break;
-        }
-        undone += 1;
-        let step = if gzip {
-            gunzip(&out.view, body.max_output).map(|r| (r, BodyCoding::Gzip))
-        } else if deflate {
-            undeflate(&out.view, body.max_output)
-        } else if brotli {
-            unbrotli(&out.view, body.max_output).map(|r| (r, BodyCoding::Brotli))
-        } else {
-            unzstd(&out.view, body.max_output, body.zstd_max_window).map(|r| (r, BodyCoding::Zstd))
-        };
-        match step {
-            Some((r, coding)) => {
-                out.truncated |= r.truncated;
-                out.malformed |= r.malformed;
-                out.view = r.view;
-                out.codings.push(coding);
-            }
-            None => {
-                out.malformed = true;
-                break;
-            }
-        }
-    }
+    let d = undo_codings(&mut out.view, &chain, body, body.max_output);
+    out.truncated |= d.truncated;
+    out.malformed |= d.malformed;
+    let undone = d.undone;
+    out.codings.extend(d.codings);
     if undone == 0
         && body.sniff_gzip
         && out.view.bytes.starts_with(&GZIP_MAGIC)
@@ -197,6 +162,85 @@ pub fn decode_body(
     }
     // Also when nothing was undone but coding names were left unread, so that the caller sees it.
     (!out.codings.is_empty() || out.truncated).then_some(out)
+}
+
+/// What [`undo_codings`] did.
+#[derive(Default)]
+pub(crate) struct Undone {
+    /// Codings undone, in the order they were undone.
+    pub codings: Vec<BodyCoding>,
+    /// Codings attempted.
+    pub undone: usize,
+    /// A cap cut the decoding short.
+    pub truncated: bool,
+    /// Compressed data was invalid or incomplete.
+    pub malformed: bool,
+}
+
+/// Undoes the content codings named by `chain` (in the order they were applied), at most
+/// `max_codings` of them, each producing at most `cap` bytes. Stops at a coding it does not
+/// know: what is underneath cannot be reached.
+pub(crate) fn undo_codings(
+    view: &mut View,
+    chain: &[String],
+    body: &BodyMarkers,
+    cap: usize,
+) -> Undone {
+    let mut out = Undone::default();
+    for t in chain.iter().rev() {
+        if t == "identity" {
+            continue;
+        }
+        let gzip = body.gzip.iter().any(|g| g == t);
+        let deflate = body.deflate.iter().any(|d| d == t);
+        let brotli = body.brotli.iter().any(|b| b == t);
+        let zstd = body.zstd.iter().any(|z| z == t);
+        if !gzip && !deflate && !brotli && !zstd {
+            break;
+        }
+        if out.undone >= body.max_codings {
+            out.truncated = true;
+            break;
+        }
+        out.undone += 1;
+        let step = if gzip {
+            gunzip(view, cap).map(|r| (r, BodyCoding::Gzip))
+        } else if deflate {
+            undeflate(view, cap)
+        } else if brotli {
+            unbrotli(view, cap).map(|r| (r, BodyCoding::Brotli))
+        } else {
+            unzstd(view, cap, body.zstd_max_window).map(|r| (r, BodyCoding::Zstd))
+        };
+        match step {
+            Some((r, coding)) => {
+                out.truncated |= r.truncated;
+                out.malformed |= r.malformed;
+                *view = r.view;
+                out.codings.push(coding);
+            }
+            None => {
+                out.malformed = true;
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The coding names of one header value, lower-case, at most [`MAX_CODING_TOKENS`].
+pub(crate) fn coding_names(value: &[u8]) -> Vec<String> {
+    value
+        .split(|&b| b == b',')
+        .filter_map(|t| {
+            let t = t.trim_ascii();
+            let t = t.split(|&b| b == b';').next().unwrap_or(t).trim_ascii();
+            (!t.is_empty()).then(|| {
+                String::from_utf8_lossy(t.get(..t.len().min(64)).unwrap_or(t)).to_ascii_lowercase()
+            })
+        })
+        .take(MAX_CODING_TOKENS)
+        .collect()
 }
 
 /// Result of [`dechunk`].

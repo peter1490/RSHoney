@@ -29,8 +29,12 @@ deduplicated on that session takes its id from a digest of its dedup key. A sess
 second time after a crash is then the same alert, not a new one. Such an alert has no
 `previous_alert` line.
 
-`AlertRecord` has no identifier or status field: the first reason line is `alert_id: alr_…`,
-the second `action: opened|renotified|updated|closed`, then `rule`, `count`, `seen`, `summary`,
+`AlertRecord` carries `alert_id`, `action`, `status`, `count`, `first_seen`, `last_seen`,
+`sources` and `summary` as fields. Once the pipeline has taken up replayed messages, its
+records are written with `Derived::revision` (when this run's lane stage was built, Unix ms):
+the store sink then lets this run's title, summary, severity and reasons replace those of a
+record that says as much. The reason lines repeat the identifier and action:
+`alert_id: alr_…`, `action: opened|renotified|updated|closed`, then `rule`, `count`, `seen`, `summary`,
 entity lists (`sources`, `decoys`, `vulnerabilities`, `tokens`, `users`, `artifacts`, `sensors`),
 `previous_alert`, `evidence` (event ids or digests). `sessions` and `actors` carry the alert's
 entities; `dedup_key` is rsh-alert's (`<rule>/<hash>`).
@@ -40,6 +44,34 @@ at least, and `sessions_cut` that the list does not hold every one (also when th
 bounded sets overflowed). The alert rows keep both, so that the API can say the list is cut and
 look the others up (rsh-store `Jobs::alert_sessions`, by the grouping the `dedup_key` stands
 for; `stage_alert` checks that both compute the same digest).
+
+## What we run (`estate_exposure`)
+
+docs/05 and docs/06 §4.4 rate an exploit attempt by whether the organisation runs the product.
+rsh-api keeps one document per vulnerability in rsh-store's keyed documents: namespace
+`estate_exposure`, key the upper-case identifier, value `{"product_run": bool,
+"exposed_assets": n, "internet_facing_assets": n}`. A flaw the inventory cannot answer for has
+no document. For every document of an item that names flaws (`rshoney.attribution.vuln`, a
+string or a list; at most 16 per document, 64 per item) the stage reads them and writes,
+replacing anything a producer sent:
+
+| Field | Meaning |
+|---|---|
+| `rshoney.estate.correlation` | `run`, `not_run` or `unknown` |
+| `rshoney.estate.product_run` | only when known: `true` if any named flaw's product is run, `false` only if every one has a document saying no |
+| `rshoney.estate.exposed_assets`, `internet_facing_assets` | only with `product_run`: the largest count among the flaws that are run (0 when none is) |
+
+So a rule tells "not run" (`product_run: false`) from "unknown" (`product_run` absent,
+`correlation: unknown`). Without the store, with `exposure.enabled: false`, or when a read fails
+or takes over `timeout_ms` (counted `exposure_lookup_failed`; the store is then left alone for
+5 s), a flaw is unknown. A document that does not parse counts `exposure_record_invalid` and is
+unknown. Answers are cached per lane for `cache_ttl_secs`, so a changed import reaches alerts
+that late. rsh-alert's shipped pack uses these fields (`high.exploit-exposed-assets`,
+`med.known-exploit-product-run`, `med.known-exploit-exposure-unknown`,
+`low.known-exploit-product-not-run`); the illustrative pack here does not. The lookup runs before the
+engine, so what the alert's severity was decided on is in the documents it evaluated; a replay
+after a changed import can rate the same event differently. The store is the binary's
+(`EstateExposureStore`, `app.rs`); tests give their own through `Services`.
 
 ## Partition: `Single`
 
@@ -81,6 +113,7 @@ every error below (registration is side-effect free, so `check_only` changes not
 | `inputs.max_documents_per_item` | 64 | Documents per item (the rest are counted and skipped). 1..=4096. |
 | `text.max_title_chars` / `max_reason_chars` / `max_reasons` / `max_listed` | 256 / 512 / 16 / 32 | Record text bounds. |
 | `tick_lag_secs` | 60 | On a tick the lane clock advances to at least the tick floor less this. |
+| `exposure.enabled` / `cache_ttl_secs` / `max_cached` / `timeout_ms` | true / 30 / 4096 / 250 | The organisation's exposure (below). |
 
 Registration errors: unreadable files, rule packs or engine configurations rsh-alert rejects
 (parse and semantic checks: windows, mutes, suppression lists, destinations), out-of-range caps
@@ -124,8 +157,7 @@ no value can contain the separator rsh-alert puts between key parts.
 
 **Fields nobody produces yet** (rules on them never fire): `rshoney.source.declared_scanner`,
 `rshoney.triage.{id, status}`, `rshoney.containment.*`, `rshoney.artifact.family` (the malware
-stage runs after this one), `rshoney.estate.{product_run, exposed_assets}`,
-`rshoney.sensor.group`.
+stage runs after this one), `rshoney.sensor.group`.
 
 ## Deduplication keys and crafted input
 
@@ -214,8 +246,6 @@ than `no_match`; the tick lag (60 s) as a sensible bound on how far event time m
 
 ## Gaps
 
-* `AlertRecord` has no `id`/`status` field (carried in reasons); a typed field would help
-  consumers (cross-crate request).
 * Malware findings and `rshoney.artifact.family` do not reach this stage (malware runs after
   `alert`); ordering malware before alert would make them usable.
 * rsh-alert's key rendering (`(none)`, `,` joins, long-value cut) is ambiguous by design; only

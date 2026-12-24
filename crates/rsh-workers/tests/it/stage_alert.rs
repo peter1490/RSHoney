@@ -29,7 +29,7 @@ use rsh_workers::registry::StageSelection;
 use rsh_workers::sinks::{MemoryDerivedStore, MemoryEventStore, MemoryPublisher, Sinks};
 use rsh_workers::source::BusSource;
 use rsh_workers::stage::Services;
-use rsh_workers::stages::alert::AlertStateStore;
+use rsh_workers::stages::alert::{AlertStateStore, ESTATE_NAMESPACE, EstateExposureStore};
 use rsh_workers::state::{MemoryStateBackend, StateBackend};
 use serde_json::{Value, json};
 
@@ -1661,4 +1661,97 @@ async fn bad_configuration_is_rejected_at_registration() {
         .pipeline_builder()
         .check()
         .unwrap();
+}
+
+/// docs/05 and docs/06: an exploit's severity follows what the organisation runs, with the
+/// shipped rule pack, and not knowing is told apart from not running it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exploits_severity_follows_the_organisations_exposure() {
+    let env = support::test_env(77);
+    let docs: Arc<dyn ActorStateStore> = Arc::new(MemoryCasActorStateStore::new(env.clone()));
+    for (flaw, product_run, exposed) in [
+        ("CVE-2026-0001", true, 0),
+        ("CVE-2026-0002", false, 0),
+        ("CVE-2026-0003", true, 3),
+    ] {
+        let doc = json!({"product_run": product_run, "exposed_assets": exposed,
+                         "internet_facing_assets": 0});
+        docs.put(
+            ESTATE_NAMESPACE,
+            flaw,
+            serde_json::to_vec(&doc).unwrap().into(),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let pack = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rsh-alert/rules/default.yaml"
+    );
+    let mut h = sa::builder(env.clone(), json!({ "rules_file": pack }))
+        .services(Services::new().with(EstateExposureStore(docs)))
+        .start()
+        .await
+        .unwrap();
+    let decoy = support::decoy_id(&env);
+    // The last one has no document: the inventory cannot answer for it.
+    for n in 1..=4_u64 {
+        let mut ev = sa::event(
+            Dataset::Http,
+            &support::session_id(&env),
+            &format!("192.0.2.{n}"),
+            &decoy,
+            i64::try_from(n).unwrap(),
+            n,
+        );
+        ev.attribution_mut().vuln = Some(vec![format!("CVE-2026-000{n}")]);
+        ev.attribution_mut().stage = Some(Some(AttackStage::Execution));
+        h.send_event(&ev, FARM).await.unwrap();
+    }
+    h.settle().await.unwrap();
+    let records = h_alerts(&h.derived());
+    h.finish().await.unwrap();
+
+    let exploit: BTreeMap<String, (String, Severity)> = records
+        .into_iter()
+        .filter(|(rule, _, _)| rule.contains("exploit"))
+        .map(|(rule, severity, title)| {
+            let flaw = (1..=4)
+                .map(|n| format!("CVE-2026-000{n}"))
+                .find(|f| title.contains(f))
+                .unwrap_or_else(|| panic!("{title}"));
+            (flaw, (rule, severity))
+        })
+        .collect();
+    let want = |rule: &str, severity| (rule.to_owned(), severity);
+    assert_eq!(
+        exploit,
+        BTreeMap::from([
+            (
+                "CVE-2026-0001".to_owned(),
+                want("med.known-exploit-product-run", Severity::Medium)
+            ),
+            (
+                "CVE-2026-0002".to_owned(),
+                want("low.known-exploit-product-not-run", Severity::Low)
+            ),
+            (
+                "CVE-2026-0003".to_owned(),
+                want("high.exploit-exposed-assets", Severity::High)
+            ),
+            (
+                "CVE-2026-0004".to_owned(),
+                want("med.known-exploit-exposure-unknown", Severity::Medium)
+            ),
+        ])
+    );
+}
+
+/// Rule, severity and title of every alert record.
+fn h_alerts(records: &[(String, DerivedRecord)]) -> Vec<(String, Severity, String)> {
+    sa::alerts(records)
+        .into_iter()
+        .map(|(_, a)| (a.rule, a.severity, a.title))
+        .collect()
 }

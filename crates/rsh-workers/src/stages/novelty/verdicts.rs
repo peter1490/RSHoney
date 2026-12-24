@@ -15,8 +15,10 @@
 //! store call and per poll. A namespace holding more than one poll covers is walked in key
 //! order, each poll going on where the last one stopped. A verdict is applied by every lane whose engine holds its
 //! candidate ([`Engine::resolve_candidate`], which follows family merges): lanes partition by
-//! source and each engine numbers its own candidates, while the API groups the lanes' findings
-//! by that number, so one API candidate may be several lanes' candidates. A lane whose engine
+//! source, and candidate identifiers come from the payload's content, so lanes that saw the
+//! same payload cluster share one and the verdict reaches each of them, never a different
+//! cluster. (Candidates of an older checkpoint are numbered per engine and two lanes may
+//! share a number for different clusters.) A lane whose engine
 //! does not hold the candidate keeps the verdict for `unknown_retry_secs` (after a restart the
 //! candidate may come back with the replay), then settles it as not held. What a verdict does
 //! is rsh-novelty's: the candidate moves to the label's state; the label's prior steps
@@ -25,6 +27,15 @@
 //! template and `confirmed_new` raises them; a suppression request discounts matching
 //! observations and closes matching `new` candidates; every candidate is rescored. A verdict
 //! the engine refuses (state change not allowed, invalid suppression) is skipped.
+//!
+//! **Reverting.** A second namespace, `novelty_reverts` (configurable), takes a verdict back:
+//! key the verdict's identifier, value `{"verdict": "<the same id>", "analyst": "…", "at":
+//! <Unix ms>}`, written once. A lane whose engine logged the verdict calls
+//! [`Engine::revert_verdict`] (its prior steps and suppression are taken away, the candidate
+//! returns to its previous state if nothing changed it since); a revert of a verdict this lane
+//! has read and not applied drops both; one of a verdict the engine never logs is settled as
+//! not held after `unknown_retry_secs`. A verdict older than the engine's log
+//! (`engine.priors.max_log`) can no longer be reverted.
 //!
 //! **Once.** The keys a lane settled (applied, already in the engine, refused, malformed, not
 //! held) are kept in its snapshot, next to the engine state that holds their effect, so both
@@ -39,7 +50,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rsh_core::ports::PortError;
-use rsh_novelty::{CandidateUpdate, Engine, NoveltyError, Verdict, VerdictLabel};
+use rsh_novelty::{CandidateUpdate, Engine, Millis, NoveltyError, Verdict, VerdictLabel};
 use rsh_store::actor_state::CasActorStateStore;
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +60,9 @@ use crate::stage::StageContext;
 
 /// Default namespace of the verdict documents (rsh-api's `NOVELTY_VERDICTS_NAMESPACE`).
 pub const VERDICTS_NAMESPACE: &str = "novelty_verdicts";
+
+/// Default namespace of the documents that take a verdict back.
+pub const REVERTS_NAMESPACE: &str = "novelty_reverts";
 
 /// Longest document key (and verdict id) accepted, bytes.
 const MAX_KEY_BYTES: usize = 256;
@@ -82,6 +96,8 @@ pub struct VerdictFeedConfig {
     pub enabled: bool,
     /// Namespace of the verdict documents.
     pub namespace: String,
+    /// Namespace of the documents that take a verdict back (another than `namespace`).
+    pub revert_namespace: String,
     /// Time between two polls of a lane (ticks in between do nothing), milliseconds.
     pub poll_interval_ms: u64,
     /// Keys listed per poll, in key order; the next poll goes on after them.
@@ -110,6 +126,7 @@ impl Default for VerdictFeedConfig {
         Self {
             enabled: true,
             namespace: VERDICTS_NAMESPACE.to_owned(),
+            revert_namespace: REVERTS_NAMESPACE.to_owned(),
             poll_interval_ms: 10_000,
             // rsh-store's default cap on a namespace's entries.
             max_keys_per_poll: 100_000,
@@ -128,8 +145,16 @@ impl Default for VerdictFeedConfig {
 impl VerdictFeedConfig {
     /// Checks the ranges.
     pub fn validate(&self) -> Result<(), String> {
-        if self.namespace.is_empty() || self.namespace.len() > 128 {
-            return Err("verdicts.namespace must be 1 to 128 bytes".into());
+        for (name, ns) in [
+            ("namespace", &self.namespace),
+            ("revert_namespace", &self.revert_namespace),
+        ] {
+            if ns.is_empty() || ns.len() > 128 {
+                return Err(format!("verdicts.{name} must be 1 to 128 bytes"));
+            }
+        }
+        if self.namespace == self.revert_namespace {
+            return Err("verdicts.revert_namespace must differ from verdicts.namespace".into());
         }
         let ranges: [(&str, u64, u64, u64); 10] = [
             ("poll_interval_ms", self.poll_interval_ms, 100, 3_600_000),
@@ -195,6 +220,11 @@ pub(super) struct SettledVerdicts {
     /// Settled keys above the floor.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     keys: BTreeSet<String>,
+    /// Settled revert documents. No floor: reverts come long after their verdict, so their
+    /// keys are not in the order they are written; beyond the bound the lowest is read again
+    /// (and settled again: the engine reverts a verdict once).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    reverts: BTreeSet<String>,
 }
 
 impl SettledVerdicts {
@@ -208,6 +238,13 @@ impl SettledVerdicts {
         }
         self.keys.insert(key.to_owned());
         self.trim(max);
+    }
+
+    fn settle_revert(&mut self, key: &str, max: usize) {
+        self.reverts.insert(key.to_owned());
+        while self.reverts.len() > max.max(1) {
+            self.reverts.pop_first();
+        }
     }
 
     /// Moves the lowest keys under the floor until at most `max` remain.
@@ -226,6 +263,9 @@ impl SettledVerdicts {
             self.keys.retain(|k| *k > f);
         }
         self.trim(max);
+        while self.reverts.len() > max.max(1) {
+            self.reverts.pop_first();
+        }
         self
     }
 }
@@ -237,11 +277,30 @@ struct Held {
     since_ms: i64,
 }
 
+/// A revert read and not applied yet.
+struct HeldRevert {
+    /// The analyst's time, Unix milliseconds.
+    at: u64,
+    /// Pipeline time it was read, milliseconds.
+    since_ms: i64,
+}
+
+/// A revert document.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevertDoc {
+    verdict: String,
+    analyst: String,
+    at: u64,
+}
+
 /// Counters of one poll, reported as the stage's counters.
 #[derive(Default, Debug)]
 pub(super) struct VerdictTally {
     /// Applied to this lane's engine.
     pub applied: u64,
+    /// Verdicts taken back.
+    pub reverted: u64,
     /// Not applied: malformed, or refused by the engine.
     pub skipped: u64,
     /// The malformed part of `skipped`.
@@ -259,13 +318,18 @@ pub(super) struct VerdictTally {
 impl VerdictTally {
     /// Whether the settled set changed.
     pub fn settled_any(&self) -> bool {
-        self.applied > 0 || self.skipped > 0 || self.duplicate > 0 || self.not_held > 0
+        self.applied > 0
+            || self.reverted > 0
+            || self.skipped > 0
+            || self.duplicate > 0
+            || self.not_held > 0
     }
 
     /// Adds the counters to the stage's metrics.
     pub fn report(&self, cx: &StageContext<'_>) {
         for (name, n) in [
             ("verdicts_applied", self.applied),
+            ("verdicts_reverted", self.reverted),
             ("verdicts_skipped", self.skipped),
             ("verdicts_malformed", self.malformed),
             ("verdicts_duplicate", self.duplicate),
@@ -291,8 +355,12 @@ pub(super) struct VerdictFeed {
     settled: SettledVerdicts,
     /// Read and not applied yet, by key (not persisted: read again after a restart).
     held: BTreeMap<String, Held>,
+    /// Reverts read and not applied yet, by the verdict's identifier.
+    held_reverts: BTreeMap<String, HeldRevert>,
     /// Where the next poll lists from (`None`: the first key above the floor).
     cursor: Option<String>,
+    /// The same for reverts.
+    revert_cursor: Option<String>,
     last_poll_ms: Option<i64>,
 }
 
@@ -304,7 +372,9 @@ impl VerdictFeed {
             store,
             settled: SettledVerdicts::default(),
             held: BTreeMap::new(),
+            held_reverts: BTreeMap::new(),
             cursor: None,
+            revert_cursor: None,
             last_poll_ms: None,
         }
     }
@@ -323,7 +393,9 @@ impl VerdictFeed {
     pub(super) fn restore(&mut self, settled: SettledVerdicts) {
         self.settled = settled.normalised(self.cfg.max_tracked);
         self.held.clear();
+        self.held_reverts.clear();
         self.cursor = None;
+        self.revert_cursor = None;
         self.last_poll_ms = None;
     }
 
@@ -453,6 +525,161 @@ impl VerdictFeed {
         if !stopped && !t.listing_truncated {
             self.cursor = None;
         }
+        self.poll_reverts(now_ms, t).await;
+    }
+
+    /// The same walk over the revert documents.
+    async fn poll_reverts(&mut self, now_ms: i64, t: &mut VerdictTally) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let ns = self.cfg.revert_namespace.clone();
+        let keys = match tokio::time::timeout(
+            self.store_timeout(),
+            store.keys_after(
+                &ns,
+                self.revert_cursor.as_deref(),
+                self.cfg.max_keys_per_poll,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(k)) => k,
+            Ok(Err(e)) => {
+                t.store_errors = t.store_errors.saturating_add(1);
+                tracing::warn!(stage = NAME, error = %e, "novelty reverts: listing failed");
+                return;
+            }
+            Err(_) => {
+                t.store_errors = t.store_errors.saturating_add(1);
+                tracing::warn!(stage = NAME, "novelty reverts: listing timed out");
+                return;
+            }
+        };
+        let page = self.cfg.max_keys_per_poll.min(store.limits().max_entries);
+        let truncated = keys.len() >= page;
+        let mut reads = 0usize;
+        let mut stopped = false;
+        for key in keys {
+            if reads >= self.cfg.max_reads_per_poll || self.held_reverts.len() >= self.cfg.max_held
+            {
+                stopped = true;
+                break;
+            }
+            let before = self.revert_cursor.replace(key.clone());
+            if self.settled.reverts.contains(&key) || self.held_reverts.contains_key(&key) {
+                continue;
+            }
+            if key.is_empty() || key.len() > MAX_KEY_BYTES {
+                self.skip_malformed_revert(&key, "key empty or longer than 256 bytes", t);
+                continue;
+            }
+            reads = reads.saturating_add(1);
+            match tokio::time::timeout(self.store_timeout(), store.get(&ns, &key)).await {
+                Ok(Ok(Some(doc))) => match revert_of(&key, &doc, self.cfg.max_doc_bytes) {
+                    Ok(at) => {
+                        self.held_reverts.insert(
+                            key,
+                            HeldRevert {
+                                at,
+                                since_ms: now_ms,
+                            },
+                        );
+                    }
+                    Err(reason) => self.skip_malformed_revert(&key, &reason, t),
+                },
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => {
+                    t.store_errors = t.store_errors.saturating_add(1);
+                    tracing::warn!(stage = NAME, error = %e, "novelty reverts: read failed");
+                    if matches!(e, PortError::Unavailable(_)) {
+                        self.revert_cursor = before;
+                        stopped = true;
+                        break;
+                    }
+                }
+                Err(_) => {
+                    t.store_errors = t.store_errors.saturating_add(1);
+                    tracing::warn!(stage = NAME, "novelty reverts: read timed out");
+                    self.revert_cursor = before;
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        if !stopped && !truncated {
+            self.revert_cursor = None;
+        }
+    }
+
+    fn skip_malformed_revert(&mut self, key: &str, reason: &str, t: &mut VerdictTally) {
+        tracing::warn!(
+            stage = NAME,
+            key = %sanitize_detail(key),
+            reason = %sanitize_detail(reason),
+            "novelty revert document malformed; skipped"
+        );
+        t.malformed = t.malformed.saturating_add(1);
+        t.skipped = t.skipped.saturating_add(1);
+        self.settled.settle_revert(key, self.cfg.max_tracked);
+    }
+
+    /// Takes back the verdicts the held reverts name, after the verdicts of this poll.
+    fn apply_reverts(
+        &mut self,
+        engine: &mut Engine,
+        now_ms: i64,
+        t: &mut VerdictTally,
+        updates: &mut Vec<CandidateUpdate>,
+    ) {
+        let retry_ms =
+            i64::try_from(self.cfg.unknown_retry_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+        let ids: Vec<String> = self.held_reverts.keys().cloned().collect();
+        let mut attempts = 0usize;
+        for id in ids {
+            if attempts >= self.cfg.max_applies_per_poll {
+                break;
+            }
+            let Some(h) = self.held_reverts.get(&id) else {
+                continue;
+            };
+            let at = Millis(h.at);
+            match engine.verdict(&id).map(|e| e.reverted_at.is_some()) {
+                Some(true) => t.duplicate = t.duplicate.saturating_add(1),
+                Some(false) => {
+                    attempts = attempts.saturating_add(1);
+                    match engine.revert_verdict(&id, at) {
+                        Ok(u) => {
+                            t.reverted = t.reverted.saturating_add(1);
+                            updates.extend(u);
+                        }
+                        Err(e) => {
+                            t.skipped = t.skipped.saturating_add(1);
+                            tracing::warn!(
+                                stage = NAME,
+                                key = %sanitize_detail(&id),
+                                error = %sanitize_detail(&e.to_string()),
+                                "novelty revert refused by the engine; skipped"
+                            );
+                        }
+                    }
+                }
+                None => {
+                    let since = h.since_ms;
+                    if self.held.remove(&id).is_some() {
+                        // Read and not applied: taken back before it did anything.
+                        self.settle(&id);
+                        t.reverted = t.reverted.saturating_add(1);
+                    } else if now_ms.saturating_sub(since) < retry_ms {
+                        continue;
+                    } else {
+                        t.not_held = t.not_held.saturating_add(1);
+                    }
+                }
+            }
+            self.held_reverts.remove(&id);
+            self.settled.settle_revert(&id, self.cfg.max_tracked);
+        }
     }
 
     /// Hands the held verdicts whose candidate the engine holds to the engine, oldest verdict
@@ -466,6 +693,7 @@ impl VerdictFeed {
     ) -> Vec<CandidateUpdate> {
         let mut updates = Vec::new();
         if self.held.is_empty() {
+            self.apply_reverts(engine, now_ms, t, &mut updates);
             return updates;
         }
         // Analyst time, then key: of two verdicts on one candidate, the later one wins.
@@ -517,6 +745,7 @@ impl VerdictFeed {
             }
             self.settle(&key);
         }
+        self.apply_reverts(engine, now_ms, t, &mut updates);
         updates
     }
 }
@@ -528,6 +757,29 @@ fn bounded(name: &str, s: &str, max: usize, empty_ok: bool) -> Result<(), String
         return Err(format!("`{name}` must be {lo} to {max} bytes"));
     }
     Ok(())
+}
+
+/// Parses and checks a revert document stored under `key`; returns the analyst's time.
+fn revert_of(key: &str, doc: &[u8], max_doc_bytes: usize) -> Result<u64, String> {
+    if doc.len() > max_doc_bytes {
+        return Err(format!(
+            "document of {} bytes, the limit is {max_doc_bytes}",
+            doc.len()
+        ));
+    }
+    let r: RevertDoc = serde_json::from_slice(doc).map_err(|e| {
+        format!(
+            "not a revert ({:?} error at line {}, column {})",
+            e.classify(),
+            e.line(),
+            e.column()
+        )
+    })?;
+    if r.verdict != key {
+        return Err("`verdict` differs from the document key".into());
+    }
+    bounded("analyst", &r.analyst, MAX_LABEL_BYTES, true)?;
+    Ok(r.at)
 }
 
 /// Parses and checks a verdict document stored under `key`.

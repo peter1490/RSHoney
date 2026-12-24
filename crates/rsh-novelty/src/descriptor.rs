@@ -94,6 +94,10 @@ pub struct BodyMarkers {
     pub split_multipart: bool,
     /// Parts split; whatever follows them is scanned as one field.
     pub max_parts: usize,
+    /// Levels of multipart taken apart (1: the body's parts only; a part that is itself
+    /// `multipart/*` beyond this is scanned as one field). `max_parts` counts all levels
+    /// together.
+    pub max_multipart_depth: usize,
     /// Name of the header of a part that declares its transfer encoding (lower case).
     pub part_encoding: String,
     /// Values of that header meaning base64 (lower case).
@@ -118,6 +122,7 @@ impl Default for BodyMarkers {
             max_codings: 2,
             split_multipart: true,
             max_parts: 64,
+            max_multipart_depth: 3,
             part_encoding: "content-transfer-encoding".into(),
             part_base64: vec!["base64".into()],
             part_quoted_printable: vec!["quoted-printable".into()],
@@ -416,6 +421,15 @@ pub struct BinaryMarkers {
     pub high_share: f64,
     /// Entropy in bits per byte that counts as binary (fields of at least 256 bytes).
     pub entropy_bits: f64,
+    /// The two shares are also judged over every run of this many bytes, so that filler in
+    /// the same field cannot dilute a binary run (0: over the whole field only).
+    pub window_bytes: usize,
+    /// Bytes of a kind a run must hold before its share counts (and, for high bytes,
+    /// bytes that are not valid UTF-8).
+    pub window_min_hits: usize,
+    /// Entropy is also judged over every run of this many bytes (at least 256; 0: over the
+    /// whole field only).
+    pub entropy_window_bytes: usize,
     /// Non-HTTP protocols whose units are text.
     pub text_protocols: Vec<String>,
 }
@@ -427,6 +441,9 @@ impl Default for BinaryMarkers {
             control_share: 0.05,
             high_share: 0.3,
             entropy_bits: 7.0,
+            window_bytes: 64,
+            window_min_hits: 4,
+            entropy_window_bytes: 256,
             text_protocols: Vec::new(),
         }
     }
@@ -512,10 +529,26 @@ impl MarkerDescriptor {
                 "limits out of range (max_decode_layers <= 16, max_wrap_depth <= 8, max_field_scan > 0)".into(),
             ));
         }
-        let b = &self.body;
-        if b.max_output > 64 * 1024 * 1024 || b.max_codings > 8 || b.max_chunks > 1 << 20 {
+        let bin = &self.binary;
+        if bin.window_bytes > 4096
+            || bin.entropy_window_bytes > 4096
+            || (bin.entropy_window_bytes > 0 && bin.entropy_window_bytes < 256)
+        {
             return Err(NoveltyError::Descriptor(
-                "body limits out of range (max_output <= 64 MiB, max_codings <= 8, max_chunks <= 2^20)"
+                "binary windows out of range (window_bytes <= 4096; entropy_window_bytes 0 or \
+                 256..=4096)"
+                    .into(),
+            ));
+        }
+        let b = &self.body;
+        if b.max_output > 64 * 1024 * 1024
+            || b.max_codings > 8
+            || b.max_chunks > 1 << 20
+            || b.max_multipart_depth > 8
+        {
+            return Err(NoveltyError::Descriptor(
+                "body limits out of range (max_output <= 64 MiB, max_codings <= 8, max_chunks <= \
+                 2^20, max_multipart_depth <= 8)"
                     .into(),
             ));
         }

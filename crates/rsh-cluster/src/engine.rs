@@ -25,7 +25,9 @@ use crate::link::{
     trim_contributions,
 };
 use crate::partition::{Edge, PartitionInput, partition};
+use crate::seed::PopulationSeed;
 use crate::source::{EvidenceEntry, SourceState, StoredSketch, bounded_insert};
+use crate::strands::Withdrawal;
 
 /// Snapshot format understood by this crate.
 pub const SNAPSHOT_FORMAT: u32 = 1;
@@ -286,6 +288,13 @@ pub(crate) struct State {
     #[serde(with = "set_vec")]
     pub dirty_values: BTreeSet<IndexKey>,
     pub counters: Counters,
+    /// Values whose population shrank (expiry, a seed taken away): what their holders share
+    /// may weigh more than when their links were last scored.
+    #[serde(default, with = "set_vec", skip_serializing_if = "BTreeSet::is_empty")]
+    pub loosened: BTreeSet<IndexKey>,
+    /// Sources among `dirty_sources` whose links are to be scored anew before re-clustering.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub relink: BTreeSet<SourceId>,
 }
 
 mod set_vec {
@@ -382,6 +391,11 @@ pub enum Command {
         /// Time.
         at: Timestamp,
     },
+    /// Seed value populations ([`Clusterer::seed_populations`]).
+    Seed {
+        /// The seeds.
+        seeds: Vec<PopulationSeed>,
+    },
 }
 
 /// Why a command failed.
@@ -417,6 +431,9 @@ pub struct Clusterer {
     pub(crate) weak: BTreeMap<SourceId, BTreeSet<(u32, SourceId)>>,
     /// Processing time pinned for the command being executed (journal replay).
     clock: Option<Timestamp>,
+    /// Changes made while restoring (trimming to smaller caps), reported by the next
+    /// `settle` or `tick`.
+    pub(crate) pending: Vec<Change>,
 }
 
 fn build_weak(
@@ -449,7 +466,7 @@ fn usize_of(v: u32) -> usize {
 }
 
 /// A value a source forgets to make room for a new one.
-enum Victim {
+pub(crate) enum Victim {
     /// An evidence entry.
     Evidence(IndexKey),
     /// A behaviour sketch, by position.
@@ -477,7 +494,7 @@ fn identifying_tool(cfg: &ClusterConfig, index: &Index, tool: &str) -> bool {
 /// (infrastructure, fingerprint or behaviour, sketches included), else the least recently
 /// seen value no other source shares. Ties break on the value's key. `None` when every value
 /// held is strong and shared.
-fn eviction_victim(st: &SourceState, index: &Index) -> Option<Victim> {
+pub(crate) fn eviction_victim(st: &SourceState, index: &Index) -> Option<Victim> {
     let weak_evidence = st
         .evidence
         .iter()
@@ -507,7 +524,12 @@ fn eviction_victim(st: &SourceState, index: &Index) -> Option<Victim> {
 
 /// Removes sketch `i` of `src`, and the postings of the keys no other sketch of the source
 /// still derives. Returns false when there is no such sketch.
-fn forget_sketch(st: &mut SourceState, i: usize, src: &SourceId, index: &mut Index) -> bool {
+pub(crate) fn forget_sketch(
+    st: &mut SourceState,
+    i: usize,
+    src: &SourceId,
+    index: &mut Index,
+) -> bool {
     if i >= st.sketches.len() {
         return false;
     }
@@ -592,6 +614,8 @@ impl Clusterer {
                 campaigns: Campaigns::default(),
                 dirty_sources: BTreeSet::new(),
                 dirty_values: BTreeSet::new(),
+                loosened: BTreeSet::new(),
+                relink: BTreeSet::new(),
                 counters: Counters::default(),
             },
             cfg,
@@ -599,6 +623,7 @@ impl Clusterer {
             cx: ConstraintIndex::default(),
             weak: BTreeMap::new(),
             clock: None,
+            pending: Vec::new(),
         })
     }
 
@@ -1106,7 +1131,7 @@ impl Clusterer {
         }
     }
 
-    fn remove_link(&mut self, pair: &PairKey) {
+    pub(crate) fn remove_link(&mut self, pair: &PairKey) {
         if let Some(l) = self.st.links.remove(pair) {
             self.unweak(pair, l.last_strength);
         }
@@ -1524,16 +1549,27 @@ impl Clusterer {
             let holders: Vec<SourceId> = self.st.index.postings(&k).to_vec();
             self.st.dirty_sources.extend(holders);
         }
+        let loosened = std::mem::take(&mut self.st.loosened);
+        self.relist(&loosened);
+        for k in loosened {
+            let holders: Vec<SourceId> = self.st.index.postings(&k).to_vec();
+            self.st.relink.extend(holders.iter().cloned());
+            self.st.dirty_sources.extend(holders);
+        }
         let mut report = SettleReport::default();
-        let mut changes = Vec::new();
+        let mut changes = std::mem::take(&mut self.pending);
         let mut processed = 0usize;
         while let Some(s) = self.st.dirty_sources.first().cloned() {
             if budget.is_some_and(|b| processed >= b) {
                 break;
             }
             self.st.dirty_sources.remove(&s);
+            let relink = self.st.relink.remove(&s);
             if !self.st.sources.contains_key(&s) {
                 continue;
+            }
+            if relink {
+                self.relink(&s, &mut changes);
             }
             let r = self.recluster(&BTreeSet::from([s]), None, &Cause::Settle, &Hint::default());
             processed = processed.saturating_add(r.sources.max(1));
@@ -1544,6 +1580,69 @@ impl Clusterer {
         report.remaining = self.st.dirty_sources.len();
         report.changes = self.emit(changes);
         report
+    }
+
+    /// A saturated value lists nobody. One whose population fell under its posting cap is
+    /// listed again (one pass over the sources for all of them).
+    fn relist(&mut self, keys: &BTreeSet<IndexKey>) {
+        let wanted: BTreeSet<IndexKey> = keys
+            .iter()
+            .filter(|k| {
+                self.st
+                    .index
+                    .entries
+                    .get(k)
+                    .is_some_and(|e| e.saturated && e.df < self.cfg.posting_cap(k.kind))
+            })
+            .copied()
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let mut found: BTreeMap<IndexKey, BTreeSet<SourceId>> = BTreeMap::new();
+        for (id, s) in &self.st.sources {
+            let derived = s.sketches.iter().flat_map(StoredSketch::derived_keys);
+            for k in s.evidence.keys().copied().chain(derived) {
+                if wanted.contains(&k) {
+                    found.entry(k).or_default().insert(id.clone());
+                }
+            }
+        }
+        for k in wanted {
+            let cap = usize_of(self.cfg.posting_cap(k.kind));
+            let holders = found.remove(&k).unwrap_or_default();
+            if holders.len() >= cap {
+                continue;
+            }
+            if let Some(e) = self.st.index.entries.get_mut(&k) {
+                e.saturated = false;
+                e.df = e.df.max(u32::try_from(holders.len()).unwrap_or(u32::MAX));
+                e.postings = holders.into_iter().collect();
+            }
+        }
+    }
+
+    /// Scores the links of `src` anew (a stored strength is only a lower bound once a
+    /// population has shrunk) and forms those it can now have. Bounded like an ingest.
+    fn relink(&mut self, src: &SourceId, changes: &mut Vec<Change>) {
+        let linked: Vec<PairKey> = self
+            .st
+            .adjacency
+            .get(src)
+            .map(|adj| adj.iter().filter_map(|t| PairKey::new(src, t)).collect())
+            .unwrap_or_default();
+        for pair in linked {
+            if let Some(fixed) = self.st.links.get(&pair).map(|l| self.score(l).fixed) {
+                self.set_last_strength(&pair, fixed);
+            }
+        }
+        let at = self.now();
+        for t in self.candidates(src).0 {
+            let eligible = self.evaluate_pair(src, &t, at, changes);
+            if eligible {
+                self.st.dirty_sources.insert(t);
+            }
+        }
     }
 
     /// Re-clusters everything (for example after restoring with a new configuration).
@@ -1560,7 +1659,9 @@ impl Clusterer {
     }
 
     fn tick_at(&mut self, at: Timestamp) -> Vec<ChangeEvent> {
-        let mut split = self.unmerge_campaigns(&Cause::Settle);
+        let mut split = std::mem::take(&mut self.pending);
+        split.extend(self.unmerge_campaigns(&Cause::Settle));
+        split.extend(self.withdraw_from_campaigns(&Cause::Settle));
         let actors = &self.st.actors;
         let index = &self.st.index;
         let cfg = &self.cfg;
@@ -1578,6 +1679,44 @@ impl Clusterer {
         ch.extend(self.st.campaigns.tick(at, &self.cfg.campaign));
         split.append(&mut ch);
         self.emit(split)
+    }
+
+    /// Activity whose tie to its campaign was withdrawn leaves it (and goes back when the
+    /// tie does). Not while re-clustering is owed: actors may not be what they will be.
+    fn withdraw_from_campaigns(&mut self, cause: &Cause) -> Vec<Change> {
+        if !self.st.dirty_sources.is_empty()
+            || !self.st.dirty_values.is_empty()
+            || !self.st.loosened.is_empty()
+        {
+            return Vec::new();
+        }
+        let actors = &self.st.actors;
+        let index = &self.st.index;
+        let sources = &self.st.sources;
+        let cfg = &self.cfg;
+        let cx = &self.cx;
+        let actor_of = |s: &SourceId| actors.of_source.get(s).cloned();
+        let identifying = |tool: &str| identifying_tool(cfg, index, tool);
+        let known = |s: &SourceId| sources.contains_key(s) && actors.of_source.contains_key(s);
+        let exempt = |rec: &crate::campaign::CampaignRecord| {
+            cx.campaigns_pinned
+                .iter()
+                .any(|(a, b)| *a == rec.id || *b == rec.id)
+                || cx.campaigns_apart.iter().any(|(_, left, right)| {
+                    rec.participants
+                        .keys()
+                        .any(|s| left.contains(s) || right.contains(s))
+                })
+        };
+        self.st.campaigns.withdraw_unsupported(&Withdrawal {
+            rule: &cfg.campaign,
+            actor_of: &actor_of,
+            identifying_tool: &identifying,
+            known: &known,
+            exempt: &exempt,
+            prefix: &cfg.output.campaign_prefix,
+            cause,
+        })
     }
 
     /// Takes apart merged campaigns that the evidence no longer ties together.
@@ -1837,7 +1976,7 @@ impl Clusterer {
     }
 
     /// Sources an analyst operation in force names.
-    fn constrained_sources(&self) -> BTreeSet<SourceId> {
+    pub(crate) fn constrained_sources(&self) -> BTreeSet<SourceId> {
         let mut out = BTreeSet::new();
         for o in self.st.ops.iter().filter(|o| o.is_active()) {
             match &o.effect {
@@ -1864,8 +2003,10 @@ impl Clusterer {
         out
     }
 
-    /// Removes one source's evidence, links and state.
-    fn forget_source(&mut self, s: &SourceId) {
+    /// Removes one source's evidence, links and state, and takes it out of the populations
+    /// of the values it holds. A value that is rarer now weighs more in the links of those
+    /// that still hold it: `settle` re-clusters them.
+    pub(crate) fn forget_source(&mut self, s: &SourceId) {
         let Some(state) = self.st.sources.remove(s) else {
             return;
         };
@@ -1874,7 +2015,12 @@ impl Clusterer {
             keys.extend(sk.derived_keys());
         }
         for k in keys {
-            self.st.index.remove_posting(&k, s);
+            if let Some((before, _)) = self.st.index.forget(&k, s)
+                && (self.cfg.discount_for(k.kind).changes_at(before)
+                    || self.st.index.entries.get(&k).is_some_and(|e| e.saturated))
+            {
+                self.st.loosened.insert(k);
+            }
         }
         let neighbours: Vec<SourceId> = self
             .st
@@ -1890,6 +2036,7 @@ impl Clusterer {
         self.st.adjacency.remove(s);
         self.weak.remove(s);
         self.st.dirty_sources.remove(s);
+        self.st.relink.remove(s);
     }
 
     fn expire_at(&mut self, at: Timestamp) -> ExpireReport {
@@ -2617,6 +2764,10 @@ impl Clusterer {
                 Vec::new()
             }
             Command::Expire { at } => self.expire_at(at).changes,
+            Command::Seed { seeds } => {
+                self.seed_populations(&seeds);
+                Vec::new()
+            }
         })
     }
 
@@ -2632,7 +2783,9 @@ impl Clusterer {
     }
 
     /// Restores an engine from a snapshot. A different configuration is accepted (call
-    /// [`Clusterer::recluster_all`] to apply its thresholds everywhere).
+    /// [`Clusterer::recluster_all`] to apply its thresholds everywhere). What the snapshot
+    /// holds beyond the configured caps is trimmed, the oldest first; what that changes in
+    /// actors is reported by the next `settle` or `tick`.
     pub fn restore(
         cfg: ClusterConfig,
         env: Arc<dyn Env>,
@@ -2696,14 +2849,17 @@ impl Clusterer {
         let weak = build_weak(&st.links);
         let mut st = st;
         st.journal_seq = snapshot.journal_seq;
-        Ok(Self {
+        let mut out = Self {
             cfg,
             env,
             st,
             cx,
             weak,
             clock: None,
-        })
+            pending: Vec::new(),
+        };
+        out.trim_to_caps();
+        Ok(out)
     }
 
     pub(crate) fn set_journal_seq(&mut self, seq: u64) {

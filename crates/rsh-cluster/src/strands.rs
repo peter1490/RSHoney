@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::campaign::{CampaignRecord, Campaigns, Facts, MAX_MERGED_FROM, Participation};
+use crate::campaign::{CampaignRecord, Campaigns, Facts, Left, MAX_MERGED_FROM, Participation};
 use crate::config::CampaignRule;
 use crate::events::{Cause, Change};
 use crate::ids::{ActorId, CampaignId, SourceId, ValueDigest};
@@ -168,6 +168,7 @@ impl CampaignRecord {
             activities: 0,
             merged_from: BTreeSet::new(),
             strands: BTreeMap::new(),
+            left: None,
         }
     }
 
@@ -318,7 +319,7 @@ impl Campaigns {
         }
     }
 
-    fn index(&mut self, id: &CampaignId) {
+    pub(crate) fn index(&mut self, id: &CampaignId) {
         let Some(rec) = self.records.get(id) else {
             return;
         };
@@ -643,6 +644,259 @@ impl Campaigns {
                     split_off,
                     cause: cause.clone(),
                 });
+            }
+        }
+        changes
+    }
+}
+
+/// Groups of participants tied to each other, directly or through others, by an actor, an
+/// artifact or an identifying tool.
+fn tied_groups(
+    participants: &BTreeMap<SourceId, Participation>,
+    actor_of: ActorOf<'_>,
+    identifying_tool: &dyn Fn(&str) -> bool,
+) -> Vec<Vec<SourceId>> {
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Tie<'a> {
+        Actor(ActorId),
+        Artifact(ValueDigest),
+        Tool(&'a str),
+    }
+    let mut parent: Vec<usize> = (0..participants.len()).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while let Some(&p) = parent.get(i) {
+            if p == i {
+                break;
+            }
+            // Path halving.
+            let up = parent.get(p).copied().unwrap_or(p);
+            if let Some(slot) = parent.get_mut(i) {
+                *slot = up;
+            }
+            i = up;
+        }
+        i
+    }
+    let mut seen: BTreeMap<Tie<'_>, usize> = BTreeMap::new();
+    for (i, (source, p)) in participants.iter().enumerate() {
+        let ties = actor_of(source)
+            .map(Tie::Actor)
+            .into_iter()
+            .chain(p.facts.artifacts.iter().map(|a| Tie::Artifact(*a)))
+            .chain(
+                p.facts
+                    .tools
+                    .iter()
+                    .filter(|t| identifying_tool(t))
+                    .map(|t| Tie::Tool(t)),
+            );
+        for tie in ties {
+            match seen.get(&tie) {
+                Some(&j) => {
+                    let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                    if let Some(slot) = parent.get_mut(a.max(b)) {
+                        *slot = a.min(b);
+                    }
+                }
+                None => {
+                    seen.insert(tie, i);
+                }
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<SourceId>> = BTreeMap::new();
+    for (i, source) in participants.keys().enumerate() {
+        let r = root(&mut parent, i);
+        groups.entry(r).or_default().push(source.clone());
+    }
+    groups.into_values().collect()
+}
+
+/// What [`Campaigns::withdraw_unsupported`] asks of the engine.
+pub(crate) struct Withdrawal<'a> {
+    pub rule: &'a CampaignRule,
+    pub actor_of: ActorOf<'a>,
+    pub identifying_tool: &'a dyn Fn(&str) -> bool,
+    /// Whether a source is still known (not forgotten).
+    pub known: &'a dyn Fn(&SourceId) -> bool,
+    /// Whether an analyst's operations name the campaign or a source of it.
+    pub exempt: &'a dyn Fn(&CampaignRecord) -> bool,
+    /// Prefix of campaign identifiers.
+    pub prefix: &'a str,
+    pub cause: &'a Cause,
+}
+
+impl Campaigns {
+    /// Activity that joined a campaign on evidence that has been withdrawn since (an actor
+    /// was split, a link rejected, a tool turned out to be common) leaves it for a campaign
+    /// of its own; activity that left goes back when the evidence does. A campaign that holds
+    /// a forgotten source, a participant whose contributions are not all kept, or participants
+    /// beyond the cap is left alone (what is unknown is not withdrawn), as is one an analyst's
+    /// operations name.
+    pub(crate) fn withdraw_unsupported(&mut self, w: &Withdrawal<'_>) -> Vec<Change> {
+        let mut changes = self.return_supported(w);
+        let ids: Vec<CampaignId> = self.records.keys().cloned().collect();
+        for id in ids {
+            let Some(rec) = self.records.get(&id) else {
+                continue;
+            };
+            if rec.participants.len() < 2
+                || rec.participants_dropped > 0
+                || rec.over_cap > 0
+                || (w.exempt)(rec)
+                || rec
+                    .participants
+                    .iter()
+                    .chain(rec.strands.values().flatten())
+                    .any(|(s, p)| !(w.known)(s) || p.facts.partial)
+            {
+                continue;
+            }
+            let mut groups = tied_groups(&rec.participants, w.actor_of, w.identifying_tool);
+            if groups.len() < 2 {
+                continue;
+            }
+            // The originator's group keeps the campaign, else the one that started first.
+            let order = |g: &Vec<SourceId>| {
+                let first = g
+                    .iter()
+                    .filter_map(|s| rec.participants.get(s))
+                    .map(|p| p.first)
+                    .min();
+                let originator = rec.originator.as_ref().is_some_and(|o| g.contains(o));
+                (!originator, first, g.first().cloned())
+            };
+            groups.sort_by_cached_key(order);
+            let mut split_off = Vec::new();
+            for group in groups.into_iter().skip(1) {
+                if self.records.len() >= usize::try_from(w.rule.max_campaigns).unwrap_or(usize::MAX)
+                {
+                    break;
+                }
+                // A source that gave this campaign no theme of its own and takes part in
+                // another one is only taken out.
+                let only_a_guest = group.iter().all(|s| {
+                    let gave_nothing = self
+                        .records
+                        .get(&id)
+                        .and_then(|r| r.participants.get(s))
+                        .is_some_and(|p| p.facts.themes.is_empty());
+                    gave_nothing
+                        && self
+                            .records
+                            .values()
+                            .any(|r| r.id != id && r.participants.contains_key(s))
+                });
+                if only_a_guest {
+                    if !self.extract(&id, &group, w.rule, w.actor_of).is_empty() {
+                        changes.push(Change::CampaignSplit {
+                            campaign: id.clone(),
+                            split_off: Vec::new(),
+                            cause: w.cause.clone(),
+                        });
+                    }
+                    continue;
+                }
+                let number = self.next.saturating_add(1);
+                let Ok(new) = CampaignId::new(format!("{}{number:06}", w.prefix)) else {
+                    break;
+                };
+                if self
+                    .split_off(&id, &new, &group, w.rule, w.actor_of)
+                    .is_empty()
+                {
+                    continue;
+                }
+                self.next = number;
+                if let Some(r) = self.records.get_mut(&new) {
+                    r.left = Some(Left {
+                        from: id.clone(),
+                        sources: group.into_iter().collect(),
+                    });
+                }
+                split_off.push(new);
+            }
+            if !split_off.is_empty() {
+                changes.push(Change::CampaignSplit {
+                    campaign: id,
+                    split_off,
+                    cause: w.cause.clone(),
+                });
+            }
+        }
+        changes
+    }
+
+    /// Activity that had left a campaign and is tied to it again goes back.
+    fn return_supported(&mut self, w: &Withdrawal<'_>) -> Vec<Change> {
+        let mut changes = Vec::new();
+        let departed: Vec<CampaignId> = self
+            .records
+            .values()
+            .filter(|r| r.left.is_some())
+            .map(|r| r.id.clone())
+            .collect();
+        for id in departed {
+            let Some(rec) = self.records.get(&id) else {
+                continue;
+            };
+            let Some(left) = rec.left.clone() else {
+                continue;
+            };
+            let Some(home) = self.resolve(&left.from).filter(|h| *h != id) else {
+                continue;
+            };
+            let Some(host) = self.records.get(&home) else {
+                continue;
+            };
+            if (w.exempt)(rec) || (w.exempt)(host) {
+                continue;
+            }
+            let back: Vec<SourceId> = left
+                .sources
+                .iter()
+                .filter(|s| rec.participants.contains_key(*s))
+                .cloned()
+                .collect();
+            let hosts: BTreeSet<ActorId> = host
+                .participants
+                .keys()
+                .filter(|s| !back.contains(s))
+                .filter_map(|s| (w.actor_of)(s))
+                .collect();
+            let tied = back.iter().any(|s| {
+                (w.actor_of)(s).is_some_and(|a| hosts.contains(&a))
+                    || rec.participants.get(s).is_some_and(|p| {
+                        !p.facts.artifacts.is_disjoint(&host.artifacts)
+                            || p.facts
+                                .tools
+                                .iter()
+                                .any(|t| host.tools.contains(t) && (w.identifying_tool)(t))
+                    })
+            });
+            if !tied {
+                continue;
+            }
+            let mut taken = self.extract(&id, &back, w.rule, w.actor_of);
+            for (_, strand, _) in &mut taken {
+                strand.clone_from(&home);
+            }
+            self.insert(&home, taken, w.rule, w.actor_of);
+            match self.retire_if_empty(&id, &home) {
+                Some(ended) => changes.push(ended),
+                None => {
+                    if let Some(r) = self.records.get_mut(&id) {
+                        r.left = None;
+                    }
+                    for campaign in [id, home] {
+                        changes.push(Change::CampaignSplit {
+                            campaign,
+                            split_off: Vec::new(),
+                            cause: w.cause.clone(),
+                        });
+                    }
+                }
             }
         }
         changes

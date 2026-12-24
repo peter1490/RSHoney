@@ -254,6 +254,145 @@ fn what_is_outside_the_parts_or_cannot_be_split_is_still_scanned() {
     });
 }
 
+/// A `multipart/mixed` entity with the boundary `name`, one part per element (headers, content).
+fn entity(name: &str, parts: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (headers, content) in parts {
+        body.extend_from_slice(format!("--{name}\r\n{headers}\r\n\r\n").as_bytes());
+        body.extend_from_slice(content);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{name}--\r\n").as_bytes());
+    body
+}
+
+/// The headers of a form part named `name` that holds a `multipart/mixed` entity.
+fn wraps(name: &str, boundary: &str) -> String {
+    format!(
+        "Content-Disposition: form-data; name=\"{name}\"\r\nContent-Type: multipart/mixed; boundary={boundary}"
+    )
+}
+
+#[test]
+fn nested_multipart_is_opened_part_by_part() {
+    let inner = entity(
+        "IN",
+        &[(
+            "Content-Disposition: form-data; name=\"path\"",
+            b"../etc/hosts",
+        )],
+    );
+    let outer = entity("XY", &[(&wraps("files", "IN"), &inner)]);
+    let raw = request("multipart/form-data; boundary=XY", "", &outer);
+    with_prepared(&raw, |_, p| {
+        let got = value(&p, &param("files.path"));
+        assert_eq!(text(got[0]), "../etc/hosts");
+        assert_eq!(got[0].role, Role::BodyParam);
+        assert_eq!(got[0].span.slice(&raw), b"../etc/hosts");
+        assert_eq!(value(&p, &Field::BodyKey("files.path".to_owned())).len(), 1);
+        // The entity is not scanned a second time as one value.
+        assert!(value(&p, &param("files")).is_empty());
+        assert!(!p.truncated);
+    });
+    assert!(fired(&raw).iter().any(|f| f == "traversal"));
+}
+
+#[test]
+fn multipart_deeper_than_the_limit_is_scanned_as_one_value() {
+    let mut body = entity(
+        "B9",
+        &[("Content-Disposition: form-data; name=\"leaf\"", b"LEAF")],
+    );
+    for level in (1..=8).rev() {
+        let inner = format!("B{}", level + 1);
+        body = entity(
+            &format!("B{level}"),
+            &[(&wraps(&format!("l{level}"), &inner), &body)],
+        );
+    }
+    let raw = request("multipart/form-data; boundary=B1", "", &body);
+    let limit = compiled().desc.body.max_multipart_depth;
+    with_prepared(&raw, |_, p| {
+        let deepest = (1..=limit)
+            .map(|l| format!("l{l}"))
+            .collect::<Vec<_>>()
+            .join(".");
+        let whole = value(&p, &param(&deepest));
+        assert_eq!(
+            whole.len(),
+            1,
+            "{:?}",
+            p.fields.iter().map(|f| &f.field).collect::<Vec<_>>()
+        );
+        assert!(text(whole[0]).contains("LEAF"));
+        assert!(p.truncated, "what was not opened is reported");
+    });
+}
+
+#[test]
+fn a_parts_own_content_coding_is_undone() {
+    let br = include_bytes!("fixtures/bodies/illustrative-form.br");
+    let zlib = miniz_oxide::deflate::compress_to_vec_zlib(
+        &entity(
+            "IN",
+            &[(
+                "Content-Disposition: form-data; name=\"cmd\"",
+                b"../../bin/sh",
+            )],
+        ),
+        6,
+    );
+    let body = entity(
+        "XY",
+        &[
+            (
+                "Content-Disposition: form-data; name=\"a\"\r\nContent-Encoding: br",
+                br,
+            ),
+            (
+                &format!("{}\r\nContent-Encoding: deflate", wraps("z", "IN")),
+                &zlib,
+            ),
+        ],
+    );
+    let raw = request("multipart/form-data; boundary=XY", "", &body);
+    with_prepared(&raw, |_, p| {
+        assert_eq!(text(value(&p, &param("a"))[0]), FORM);
+        assert_eq!(text(value(&p, &param("z.cmd"))[0]), "../../bin/sh");
+        assert_eq!(p.body_codings, [BodyCoding::Brotli, BodyCoding::Deflate]);
+        for f in &p.fields {
+            assert!(f.span.end <= raw.len());
+        }
+    });
+}
+
+#[test]
+fn a_bomb_in_a_part_is_bounded_and_so_is_a_run_of_them() {
+    let zeros = vec![b'a'; 8 * 1024 * 1024];
+    let bomb = miniz_oxide::deflate::compress_to_vec_zlib(&zeros, 9);
+    let headers = "Content-Disposition: form-data; name=\"b\"\r\nContent-Encoding: deflate";
+    let parts: Vec<(&str, &[u8])> = std::iter::repeat_n((headers, &bomb[..]), 40).collect();
+    let raw = request(
+        "multipart/form-data; boundary=XY",
+        "",
+        &entity("XY", &parts),
+    );
+    let limit = compiled().desc.body.max_output;
+    let started = Instant::now();
+    with_prepared(&raw, |_, p| {
+        assert!(p.truncated);
+        let decoded: usize = p
+            .fields
+            .iter()
+            .filter(|f| f.field == param("b"))
+            .map(|f| f.first().bytes.len())
+            .sum();
+        // The budget is one for all parts; what is left over stays as sent.
+        assert!(decoded <= limit + bomb.len() * 40, "{decoded}");
+    });
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
 fn fragments() -> impl Strategy<Value = Vec<u8>> {
     let piece = prop_oneof![
         prop::sample::select(vec![
@@ -263,6 +402,10 @@ fn fragments() -> impl Strategy<Value = Vec<u8>> {
             "\n",
             "Content-Disposition:",
             "Content-Transfer-Encoding:",
+            "Content-Type: multipart/mixed; boundary=XY\r\n",
+            "Content-Encoding: gzip\r\n",
+            "Content-Encoding: deflate, br\r\n",
+            "--XY\r\nContent-Type: multipart/mixed; boundary=XY\r\n\r\n",
             " base64",
             " quoted-printable",
             ";",

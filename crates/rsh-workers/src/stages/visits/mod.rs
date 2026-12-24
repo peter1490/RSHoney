@@ -219,6 +219,7 @@ fn secs_ms(s: u64) -> i64 {
 fn record(v: &mut VisitSummary) -> Derived {
     v.version = v.version.saturating_add(1);
     Derived {
+        revision: None,
         key: format!("visit:{}:v{}", v.visit_id, v.version),
         publish: true,
         record: DerivedRecord::Visit(v.clone()),

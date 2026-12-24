@@ -241,3 +241,37 @@ fn journal_entries_and_events_are_json() {
     let back: JournalEntry = serde_json::from_str(&text).unwrap();
     assert_eq!(back, entry);
 }
+
+/// `tests/fixtures/snapshot-v1.json` was written by the previous version of this crate
+/// (default configuration with a 64 by 2 frequency sketch): seven campaigns' worth of
+/// invented activity, no seeds, no departed campaigns.
+#[test]
+fn a_snapshot_of_the_previous_version_is_read() {
+    let bytes = include_bytes!("fixtures/snapshot-v1.json");
+    let snapshot = Snapshot::from_bytes(bytes).unwrap();
+    assert_eq!(snapshot.format, SNAPSHOT_FORMAT);
+    let cfg = ClusterConfig {
+        sketch: FrequencySketchConfig {
+            width: 64,
+            depth: 2,
+        },
+        ..ClusterConfig::default()
+    };
+    let env = env();
+    env.advance(Duration::from_secs(20 * 86_400));
+    let mut c = Clusterer::restore(cfg.clone(), env.clone(), snapshot).unwrap();
+    check_invariants(&c);
+    let s = c.stats();
+    assert_eq!(s.campaigns, 3, "{s:?}");
+    assert_eq!(s.live_actors, 7, "{s:?}");
+    assert!(c.campaigns().iter().all(|v| !v.actors.is_empty()));
+    assert_eq!(c.actor_of(&src("f1")), c.actor_of(&src("f2")));
+    assert_eq!(c.actor_of(&src("t1")), c.actor_of(&src("t2")));
+    // It goes on working, and what it writes now is read again.
+    ingest(&mut c, fp_pair(obs("f3", 20 * 86_400), "rare"));
+    c.settle(None);
+    c.tick();
+    assert_eq!(c.actor_of(&src("f3")), c.actor_of(&src("f1")));
+    let again = Clusterer::restore(cfg, env, c.snapshot()).unwrap();
+    assert_eq!(again.stats(), c.stats());
+}

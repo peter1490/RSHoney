@@ -37,7 +37,9 @@ pub use self::job::{BaselineJob, BaselineJobSettings, BaselineJobStats, FlushRep
 pub use self::shared::{BaselineSlot, DeltaSink};
 /// The analysts' verdicts for the engine: the store, the configuration section and the
 /// default namespace.
-pub use self::verdicts::{NoveltyVerdictStore, VERDICTS_NAMESPACE, VerdictFeedConfig};
+pub use self::verdicts::{
+    NoveltyVerdictStore, REVERTS_NAMESPACE, VERDICTS_NAMESPACE, VerdictFeedConfig,
+};
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

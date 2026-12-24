@@ -77,10 +77,11 @@ fn cred(src: &str, user: &str, directory_match: bool) -> Value {
 fn pack_has_one_rule_per_bullet_of_section_6() {
     let p = RulePack::default_pack().unwrap();
     let count = |s: Severity| p.rules.iter().filter(|r| r.severity == s).count();
-    // docs/05 §6: 5 critical, 4 high, 3 medium, 2 low, 2 informational bullets.
+    // docs/05 §6: 5 critical, 4 high, 3 medium, 2 low, 2 informational bullets. One rule more
+    // at medium: an exploit whose exposure is unknown (neither the Medium nor the Low row).
     assert_eq!(count(Severity::Critical), 5);
     assert_eq!(count(Severity::High), 4);
-    assert_eq!(count(Severity::Medium), 3);
+    assert_eq!(count(Severity::Medium), 4);
     assert_eq!(count(Severity::Low), 2);
     assert_eq!(count(Severity::Informational), 2);
     assert!(
@@ -329,8 +330,8 @@ fn low_known_exploit_product_not_run() {
         )],
         1,
     );
-    // Unknown estate counts as "not run" (never silently dropped).
-    positive(r, &[exploit("CVE-2022-2222", "trigger", json!({}))], 1);
+    // An unknown exposure is not "not run": it has its own rule.
+    negative(r, &[exploit("CVE-2022-2222", "trigger", json!({}))], 1);
     negative(
         r,
         &[exploit(
@@ -340,6 +341,39 @@ fn low_known_exploit_product_not_run() {
         )],
         1,
     );
+}
+
+#[test]
+fn med_known_exploit_exposure_unknown() {
+    let r = "med.known-exploit-exposure-unknown";
+    positive(r, &[exploit("CVE-2022-2222", "trigger", json!({}))], 1);
+    // An estate block without an answer about the product is still no answer.
+    positive(
+        r,
+        &[exploit(
+            "CVE-2022-2222",
+            "check",
+            json!({"correlation": "unknown"}),
+        )],
+        1,
+    );
+    for known in [json!({"product_run": true}), json!({"product_run": false})] {
+        negative(r, &[exploit("CVE-2022-2222", "trigger", known)], 1);
+    }
+    // Medium, not low: nothing lowers the severity for want of an answer, and the title says
+    // that nothing is known.
+    let env: std::sync::Arc<TestEnv> = env();
+    let mut e = default_engine(env.clone());
+    let a = e.process(&ev(&env, exploit("CVE-2022-2222", "trigger", json!({}))));
+    assert_eq!(opened(&a)[0].severity, Severity::Medium);
+    assert!(
+        opened(&a)[0]
+            .title
+            .contains("whether we run the product is unknown"),
+        "{}",
+        opened(&a)[0].title
+    );
+    assert_eq!(destinations(&a[0]), vec!["siem"]);
 }
 
 #[test]
@@ -391,7 +425,10 @@ fn info_research_scanner() {
 fn informational_and_low_reach_no_destination() {
     let env: std::sync::Arc<TestEnv> = env();
     let mut e = default_engine(env.clone());
-    let a = e.process(&ev(&env, exploit("CVE-2022-2222", "trigger", json!({}))));
+    let a = e.process(&ev(
+        &env,
+        exploit("CVE-2022-2222", "trigger", json!({"product_run": false})),
+    ));
     assert_eq!(opened(&a)[0].severity, Severity::Low);
     assert!(
         a[0].routes().is_empty(),

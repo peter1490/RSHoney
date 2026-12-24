@@ -23,17 +23,21 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use rsh_core::ids::{Id, kind as core};
-use rsh_core::{ExposureClass, Severity};
-use rsh_store::StoreError;
-use rsh_store::state::misses::{MissLimits, MissSighting, purge_miss_marks, record_misses};
+use rsh_core::{ExposureClass, Severity, Timestamp};
+use rsh_store::state::misses::{
+    MISS_COLLECTION, MISS_TALLY_COLLECTION, MissLimits, MissSighting, purge_miss_marks,
+    record_misses,
+};
 use rsh_store::state::model::{
     Actor, ActorLink, Alert, AlertStatus, Campaign, CampaignStatus, Feed, Honeytoken, Indicator,
     ObjectKind, ObjectRecord, Setting, Tlp, TokenState, TokenTrip, kind as model,
 };
 use rsh_store::state::{
-    AlertDetails, Cond, Entity, FindingRow, ListQuery, SessionRow, SourceLinkRow, SqlValue,
-    StateStore, StateStoreExt, Versioned, VisitRow,
+    AlertDetails, ApiRecord, ChangeSet, Cond, Entity, FindingRow, ListQuery, Op, SessionRow,
+    SourceLinkRow, SqlValue, StateStore, StateStoreExt, Versioned, VisitRow, api_record_id,
+    api_records,
 };
+use rsh_store::{RetentionPolicy, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -41,8 +45,10 @@ use super::docs::{DocKind, DocMode, DocOutcome, DocStore};
 use super::ids::{derived_id, micros};
 use super::mapping::{
     ActorSpec, AlertSpec, CLUSTER_REVISION_TAG, CampaignSpec, CampaignStateSpec, DocPut, FeedRef,
-    IndicatorSpec, LinkSpec, MAX_TAGS, ObjectSpec, Projection, TripSpec, doc_of, projections,
+    IndicatorSpec, LinkSpec, MAX_IDENT, MAX_TAGS, MERGED_INTO_TAG, ObjectSpec, Projection,
+    RETIRED_TAG, TripSpec, alias_note, bounded, doc_of, projections,
 };
+use crate::alias::{self, AliasKind, AliasNote};
 use crate::records::{Derived, DerivedRecord, PlacementInfo};
 use crate::sinks::{DerivedStore, SinkError, SinkPolicy};
 
@@ -122,6 +128,10 @@ pub struct DerivedMappingConfig {
 /// Seconds between two removals of old miss marks, and how many rows one pass looks for.
 const PURGE_EVERY_SECS: i64 = 600;
 const PURGE_MOST: usize = 100_000;
+/// Miss records removed in one transaction.
+const PURGE_RECORDS_AT_ONCE: usize = 50;
+/// Most products whose left-out sightings are told apart; beyond, they count as `other`.
+const MAX_PRODUCTS: usize = 256;
 
 /// Removes what is old in passes of at most `most` rows, until a pass finds less: the removal
 /// keeps up with the marks written, whatever their rate. It ends, since what is old does not
@@ -141,6 +151,76 @@ async fn purge_backlog(
     }
 }
 
+/// Removes the miss records not seen since `cutoff`, with their counters; answers how many.
+/// A record that changes while it is being removed (seen again, or decided on) stays for the
+/// next pass. `max` bounds the records looked at.
+async fn purge_miss_records(
+    state: &dyn StateStore,
+    max: usize,
+    cutoff: Timestamp,
+) -> Result<u64, StoreError> {
+    let mut tallies: HashMap<String, ApiRecord> = api_records(state, MISS_TALLY_COLLECTION, max)
+        .await?
+        .into_iter()
+        .map(|t| (t.key.clone(), t))
+        .collect();
+    let seen = |r: &ApiRecord| -> Option<Timestamp> {
+        serde_json::from_value(r.value.get("last_seen")?.clone()).ok()
+    };
+    // (collection, key, revision) of the rows of one miss.
+    let mut old: Vec<Vec<(&str, String, u64)>> = Vec::new();
+    for r in api_records(state, MISS_COLLECTION, max).await? {
+        let tally = tallies.remove(&r.key);
+        let last = tally
+            .as_ref()
+            .and_then(seen)
+            .or_else(|| seen(&r))
+            .unwrap_or(r.updated_at);
+        if last < cutoff {
+            let mut rows = vec![(MISS_COLLECTION, r.key, r.revision)];
+            rows.extend(tally.map(|t| (MISS_TALLY_COLLECTION, t.key, t.revision)));
+            old.push(rows);
+        }
+    }
+    // Counters whose record is gone.
+    old.extend(tallies.into_values().filter_map(|t| {
+        (seen(&t).unwrap_or(t.updated_at) < cutoff)
+            .then(|| vec![(MISS_TALLY_COLLECTION, t.key, t.revision)])
+    }));
+    let changes = |misses: &[Vec<(&str, String, u64)>]| {
+        let mut set = ChangeSet::new("system:rsh-workers");
+        for (collection, key, revision) in misses.iter().flatten() {
+            set = set.op(Op::Delete {
+                table: Setting::TABLE,
+                id: api_record_id(collection, key),
+                expected_revision: i64::try_from(*revision).unwrap_or(i64::MAX),
+            });
+        }
+        set
+    };
+    let raced =
+        |e: &StoreError| matches!(e, StoreError::Conflict { .. } | StoreError::NotFound { .. });
+    let mut removed = 0_u64;
+    let at_once = (state.limits().max_ops / 2).clamp(1, PURGE_RECORDS_AT_ONCE);
+    for chunk in old.chunks(at_once) {
+        match state.apply(&changes(chunk)).await {
+            Ok(_) => removed = removed.saturating_add(u64::try_from(chunk.len()).unwrap_or(0)),
+            // One of them changed: the others one by one.
+            Err(e) if raced(&e) => {
+                for one in chunk {
+                    match state.apply(&changes(std::slice::from_ref(one))).await {
+                        Ok(_) => removed = removed.saturating_add(1),
+                        Err(e) if raced(&e) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(removed)
+}
+
 /// The miss records (`rsh_store::state::misses`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -149,6 +229,9 @@ pub struct MissSettings {
     pub enabled: bool,
     /// Bounds on the records.
     pub limits: MissLimits,
+    /// Days a record is kept after it was last seen, closed ones included; 0 keeps them. The
+    /// default is the events' retention.
+    pub record_retention_days: u32,
 }
 
 impl Default for MissSettings {
@@ -156,6 +239,7 @@ impl Default for MissSettings {
         Self {
             enabled: true,
             limits: MissLimits::default(),
+            record_retention_days: RetentionPolicy::default().events_total_days,
         }
     }
 }
@@ -187,6 +271,9 @@ impl DerivedMappingConfig {
         }
         if self.concurrency == 0 || self.concurrency > 256 {
             return Err("concurrency: 1 to 256".into());
+        }
+        if self.misses.record_retention_days > 3650 {
+            return Err("misses.record_retention_days: 0 to 3650".into());
         }
         self.misses.limits.validate()
     }
@@ -221,6 +308,42 @@ pub struct DerivedSinkStats {
     pub misses_left_out_records: AtomicU64,
     /// Missed requests the state store refused to count (kept as events only).
     pub misses_failed: AtomicU64,
+    /// Miss records removed because they were not seen within the retention.
+    pub misses_purged: AtomicU64,
+    /// Left-out sightings by product (profile name), in the order of [`LEFT_OUT_LIMITS`].
+    misses_left_out_products: Mutex<BTreeMap<String, [u64; 3]>>,
+}
+
+/// The limits that leave a new shape out, in the order of the counts of
+/// [`DerivedSinkStats::left_out_by_product`].
+pub const LEFT_OUT_LIMITS: [&str; 3] = ["profile", "source", "records"];
+
+impl DerivedSinkStats {
+    /// Sightings of new shapes counted only on an overflow record, by product: one count for
+    /// each of [`LEFT_OUT_LIMITS`]. Products beyond the first 256 are under `other`.
+    pub fn left_out_by_product(&self) -> Vec<(String, [u64; 3])> {
+        self.misses_left_out_products
+            .lock()
+            .iter()
+            .map(|(p, n)| (p.clone(), *n))
+            .collect()
+    }
+
+    fn add_left_out(&self, product: &str, counts: [u64; 3]) {
+        if counts == [0; 3] {
+            return;
+        }
+        let mut all = self.misses_left_out_products.lock();
+        let product = if all.len() < MAX_PRODUCTS || all.contains_key(product) {
+            product
+        } else {
+            "other"
+        };
+        let held = all.entry(product.to_owned()).or_default();
+        for (h, n) in held.iter_mut().zip(counts) {
+            *h = h.saturating_add(n);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -296,32 +419,46 @@ impl StoreDerivedSink {
         if sightings.is_empty() {
             return Ok(());
         }
-        match record_misses(self.state.as_ref(), &sightings, &self.cfg.misses.limits).await {
-            Ok(r) => {
-                let s = &self.stats;
-                for (counter, n) in [
-                    (&s.misses_counted, r.counted),
-                    (&s.misses_created, r.created),
-                    (&s.misses_duplicate, r.duplicates),
-                    (&s.misses_left_out_profile, r.left_out_profile),
-                    (&s.misses_left_out_source, r.left_out_source),
-                    (&s.misses_left_out_records, r.left_out_records),
-                ] {
-                    counter.fetch_add(n, Ordering::Relaxed);
+        // One product at a time, so that what is left out is known by product.
+        let mut products: BTreeMap<String, Vec<MissSighting>> = BTreeMap::new();
+        for s in sightings {
+            products
+                .entry(s.profile.name().to_owned())
+                .or_default()
+                .push(s);
+        }
+        for (product, sightings) in products {
+            let limits = &self.cfg.misses.limits;
+            match record_misses(self.state.as_ref(), &sightings, limits).await {
+                Ok(r) => {
+                    let s = &self.stats;
+                    for (counter, n) in [
+                        (&s.misses_counted, r.counted),
+                        (&s.misses_created, r.created),
+                        (&s.misses_duplicate, r.duplicates),
+                        (&s.misses_left_out_profile, r.left_out_profile),
+                        (&s.misses_left_out_source, r.left_out_source),
+                        (&s.misses_left_out_records, r.left_out_records),
+                    ] {
+                        counter.fetch_add(n, Ordering::Relaxed);
+                    }
+                    s.add_left_out(
+                        &product,
+                        [r.left_out_profile, r.left_out_source, r.left_out_records],
+                    );
                 }
-                Ok(())
-            }
-            Err(e) if e.is_retryable() => Err(e),
-            Err(e) => {
-                let n = u64::try_from(sightings.len()).unwrap_or(u64::MAX);
-                self.stats.misses_failed.fetch_add(n, Ordering::Relaxed);
-                tracing::error!(error = %e, requests = n, "missed requests not counted");
-                Ok(())
+                Err(e) if e.is_retryable() => return Err(e),
+                Err(e) => {
+                    let n = u64::try_from(sightings.len()).unwrap_or(u64::MAX);
+                    self.stats.misses_failed.fetch_add(n, Ordering::Relaxed);
+                    tracing::error!(error = %e, requests = n, "missed requests not counted");
+                }
             }
         }
+        Ok(())
     }
 
-    /// Removes old miss marks beside the pipeline, now and then.
+    /// Removes old miss marks and records beside the pipeline, now and then.
     fn purge_when_due(&self) {
         if !self.cfg.misses.enabled {
             return;
@@ -338,9 +475,30 @@ impl StoreDerivedSink {
             self.cfg.misses.limits,
             self.purging.clone(),
         );
+        let days = i64::from(self.cfg.misses.record_retention_days);
+        let cutoff = (days > 0)
+            .then(|| {
+                let now = self.state.now().unix_millis();
+                Timestamp::from_unix_millis(now.saturating_sub(days.saturating_mul(86_400_000)))
+            })
+            .flatten();
+        let stats = self.stats.clone();
         tokio::spawn(async move {
             if let Err(e) = purge_backlog(state.as_ref(), &limits, PURGE_MOST).await {
                 tracing::warn!(error = %e, "old miss marks not removed: tried again later");
+            }
+            if let Some(cutoff) = cutoff {
+                let max = usize::try_from(limits.max_records)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(1_000);
+                match purge_miss_records(state.as_ref(), max, cutoff).await {
+                    Ok(n) => {
+                        stats.misses_purged.fetch_add(n, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "old miss records not removed: tried again later");
+                    }
+                }
             }
             running.store(false, Ordering::Release);
         });
@@ -406,6 +564,15 @@ impl StoreDerivedSink {
                 puts.push(p);
             }
         }
+        // Aliases before any row of the batch is written, so that they are followed.
+        for note in batch.iter().filter_map(alias_note) {
+            alias::store_alias(
+                self.docs.inner().as_ref(),
+                &note,
+                self.docs.ttl(DocKind::Alias),
+            )
+            .await?;
+        }
         let results: Vec<Result<DocOutcome, StoreError>> = futures::stream::iter(puts)
             .map(|p| async move {
                 self.docs
@@ -439,6 +606,11 @@ impl StoreDerivedSink {
     async fn project(&self, d: &Derived) -> Result<(), StoreError> {
         for (n, p) in projections(d).into_iter().enumerate() {
             let table = p.table();
+            // An error here is the store's: the batch is tried again.
+            let Some(p) = self.follow(p).await? else {
+                self.stats.rows_skipped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
             let res = match &p {
                 Projection::Alert(s) => self.alert(s).await,
                 Projection::Indicator(s) => self.indicator(s).await,
@@ -459,6 +631,7 @@ impl StoreDerivedSink {
                         })
                 }
                 Projection::ActorLink(s) => self.link(s).await,
+                Projection::Alias(n) => self.alias_rows(n).await,
                 Projection::Object(s) => self.object(s).await,
                 Projection::Session(r) => self.session_row(r).await,
                 Projection::Visit(r) => self.visit_row(r).await,
@@ -515,8 +688,30 @@ impl StoreDerivedSink {
         else {
             return Ok(RowOutcome::Skipped);
         };
-        let row = self.alert_row(s).await?;
-        let details = self.alert_details(id, s).await?;
+        // A record of a later run than the one that set the texts may replace them even
+        // when it says no more (a replay in another order).
+        let entity = format!("alert-revision:{id}");
+        let rewrites = s.revision > 0
+            && s.revision
+                > self
+                    .docs
+                    .get(DocKind::AlertRevision, &entity)
+                    .await?
+                    .and_then(|d| d.version)
+                    .unwrap_or(0);
+        let row = self.alert_row(s, rewrites).await?;
+        let details = self.alert_details(id, s, rewrites).await?;
+        if rewrites {
+            self.docs
+                .put(
+                    DocKind::AlertRevision,
+                    &entity,
+                    &format!("{entity}:{}", s.revision),
+                    DocMode::Versioned(s.revision),
+                    json!({ "revision": s.revision }),
+                )
+                .await?;
+        }
         self.session_severities(s).await?;
         Ok(match (row, details) {
             (RowOutcome::Unchanged, RowOutcome::Unchanged) => RowOutcome::Unchanged,
@@ -530,6 +725,7 @@ impl StoreDerivedSink {
         &self,
         id: Id<core::Alert>,
         s: &AlertSpec,
+        rewrites: bool,
     ) -> Result<RowOutcome, StoreError> {
         let first_seen = micros(s.first_seen);
         let last_seen = micros(s.last_seen);
@@ -599,7 +795,9 @@ impl StoreDerivedSink {
                 }
                 Some(cur) => {
                     let c = &cur.record;
-                    let newer = last_seen > c.last_seen || s.occurrences > c.occurrences;
+                    let newer = last_seen > c.last_seen
+                        || s.occurrences > c.occurrences
+                        || (rewrites && last_seen >= c.last_seen && s.occurrences >= c.occurrences);
                     let mut n = c.clone();
                     n.raised_at = n.raised_at.min(first_seen);
                     n.last_seen = n.last_seen.max(last_seen);
@@ -967,7 +1165,7 @@ impl StoreDerivedSink {
     }
 
     /// The `alerts` row.
-    async fn alert_row(&self, s: &AlertSpec) -> Result<RowOutcome, StoreError> {
+    async fn alert_row(&self, s: &AlertSpec, rewrites: bool) -> Result<RowOutcome, StoreError> {
         let first_seen = micros(s.first_seen);
         let last_seen = micros(s.last_seen);
         let Some(id) =
@@ -1017,7 +1215,9 @@ impl StoreDerivedSink {
                 }
                 Some(cur) => {
                     let c = &cur.record;
-                    let newer = last_seen > c.last_seen || s.occurrences > c.occurrences;
+                    let newer = last_seen > c.last_seen
+                        || s.occurrences > c.occurrences
+                        || (rewrites && last_seen >= c.last_seen && s.occurrences >= c.occurrences);
                     let mut n = c.clone();
                     n.first_seen = n.first_seen.min(first_seen);
                     n.last_seen = n.last_seen.max(last_seen);
@@ -1300,6 +1500,175 @@ impl StoreDerivedSink {
             }
         }
         Err(contention("honeytokens"))
+    }
+
+    async fn resolve(&self, kind: AliasKind, id: &str) -> Result<String, StoreError> {
+        alias::resolve_alias(self.docs.inner().as_ref(), kind, id).await
+    }
+
+    /// `p` with the identifiers it names replaced by those that took them in; `None` when
+    /// it describes something that is no longer there. What records a merge or a split
+    /// itself (the absorbed actor's row, `merged_into`, `split_from`) keeps its names.
+    async fn follow(&self, p: Projection) -> Result<Option<Projection>, StoreError> {
+        Ok(Some(match p {
+            Projection::Actor(mut s) => {
+                let records_merge = s
+                    .tags
+                    .iter()
+                    .any(|t| t.starts_with(MERGED_INTO_TAG) || t == RETIRED_TAG);
+                if !records_merge {
+                    s.cluster = self.resolve(AliasKind::Actor, &s.cluster).await?;
+                }
+                Projection::Actor(s)
+            }
+            Projection::ActorLink(mut s) => {
+                if s.relation != "merged_into" && s.relation != "split_from" {
+                    s.actor = self.resolve(AliasKind::Actor, &s.actor).await?;
+                    if s.target_kind == "campaign" {
+                        s.target = self.resolve(AliasKind::Campaign, &s.target).await?;
+                    }
+                }
+                Projection::ActorLink(s)
+            }
+            // `dormant` is how an absorbed campaign's own end is recorded: it stays.
+            Projection::Campaign(mut s) if s.status != Some(CampaignStatus::Dormant) => {
+                let name = self.resolve(AliasKind::Campaign, &s.name).await?;
+                if name != s.name {
+                    s.name = name;
+                    s.status = None;
+                }
+                Projection::Campaign(s)
+            }
+            Projection::CampaignState(mut s) => {
+                if self.resolve(AliasKind::Campaign, &s.name).await? != s.name {
+                    return Ok(None);
+                }
+                for (actor, _) in &mut s.members {
+                    *actor = self.resolve(AliasKind::Actor, actor).await?;
+                }
+                Projection::CampaignState(s)
+            }
+            // A campaign that was split out again since has its members back.
+            Projection::CampaignAbsorbed(name) => {
+                let kept =
+                    alias::read_alias(self.docs.inner().as_ref(), AliasKind::Campaign, &name)
+                        .await?;
+                if kept.is_some_and(|a| a.note.to.is_none()) {
+                    return Ok(None);
+                }
+                Projection::CampaignAbsorbed(name)
+            }
+            other => other,
+        }))
+    }
+
+    /// Brings the rows of an identifier in line with the latest word on it: tagged
+    /// `merged_into:<id>` once taken in; the tag (and, for a revived actor, the
+    /// `merged_into` link and the `retired` tag) removed when it is its own again. Rows that
+    /// were never written are not created.
+    async fn alias_rows(&self, n: &AliasNote) -> Result<RowOutcome, StoreError> {
+        let stored = alias::read_alias(self.docs.inner().as_ref(), n.kind, &n.from).await?;
+        // A later change of the same identifier decides.
+        if stored.is_none_or(|a| a.note != *n) {
+            return Ok(RowOutcome::Unchanged);
+        }
+        let tag =
+            n.to.as_ref()
+                .map(|to| bounded(&format!("{MERGED_INTO_TAG}{to}"), MAX_IDENT));
+        match n.kind {
+            AliasKind::Actor => self.actor_alias_rows(&n.from, tag).await,
+            AliasKind::Campaign => self.campaign_alias_rows(&n.from, tag).await,
+        }
+    }
+
+    async fn actor_alias_rows(
+        &self,
+        cluster: &str,
+        tag: Option<String>,
+    ) -> Result<RowOutcome, StoreError> {
+        let Some(id) = self.actor_of(cluster).await? else {
+            return Ok(RowOutcome::Unchanged);
+        };
+        let mut outcome = RowOutcome::Unchanged;
+        if tag.is_none() {
+            let query = ListQuery::new(self.state.limits().max_list_rows.max(1))
+                .when(Cond::Eq("actor_id".into(), SqlValue::Uuid(id.uuid())))
+                .when(Cond::Eq(
+                    "relation".into(),
+                    SqlValue::Text("merged_into".into()),
+                ));
+            for l in self.state.list::<ActorLink>(&query).await?.items {
+                match self
+                    .state
+                    .delete::<ActorLink>(self.actor_name(), l.record.id, l.meta.revision)
+                    .await
+                {
+                    Ok(_) | Err(StoreError::NotFound { .. }) => outcome = RowOutcome::Written,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        for _ in 0..ROW_ATTEMPTS {
+            let Some(cur) = self.state.get::<Actor>(id).await? else {
+                return Ok(RowOutcome::Skipped);
+            };
+            let mut n = cur.record.clone();
+            n.tags
+                .retain(|t| !t.starts_with(MERGED_INTO_TAG) && (tag.is_some() || t != RETIRED_TAG));
+            if let Some(tag) = &tag {
+                n.tags = merge_actor_tags(std::slice::from_ref(tag), &n.tags);
+            }
+            if same_tags(&n.tags, &cur.record.tags) {
+                return Ok(outcome);
+            }
+            match self
+                .state
+                .update(self.actor_name(), &n, cur.meta.revision)
+                .await
+            {
+                Ok(_) => return Ok(RowOutcome::Written),
+                Err(StoreError::Conflict { .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(contention("actors"))
+    }
+
+    async fn campaign_alias_rows(
+        &self,
+        name: &str,
+        tag: Option<String>,
+    ) -> Result<RowOutcome, StoreError> {
+        let by_name =
+            ListQuery::new(1).when(Cond::Eq("name".into(), SqlValue::Text(name.to_owned())));
+        for _ in 0..ROW_ATTEMPTS {
+            let found = self.state.list::<Campaign>(&by_name).await?;
+            let Some(cur) = found.items.into_iter().next() else {
+                return Ok(RowOutcome::Unchanged);
+            };
+            let mut n = cur.record.clone();
+            n.tags.retain(|t| !t.starts_with(MERGED_INTO_TAG));
+            if let Some(tag) = &tag {
+                n.tags = merge_tags(std::slice::from_ref(tag), &n.tags);
+                // It holds nobody now; an analyst's `closed` stands.
+                if n.status != CampaignStatus::Closed {
+                    n.status = CampaignStatus::Dormant;
+                }
+            }
+            if n.status == cur.record.status && same_tags(&n.tags, &cur.record.tags) {
+                return Ok(RowOutcome::Unchanged);
+            }
+            match self
+                .state
+                .update(self.actor_name(), &n, cur.meta.revision)
+                .await
+            {
+                Ok(_) => return Ok(RowOutcome::Written),
+                Err(StoreError::Conflict { .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(contention("campaigns"))
     }
 
     /// Creates or touches the actor row of a cluster actor; returns its identifier.
@@ -1811,6 +2180,11 @@ fn merge_list(a: &[String], b: &[String], max: usize) -> Vec<String> {
         }
     }
     out
+}
+
+/// Whether two tag lists hold the same tags, in any order.
+fn same_tags(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().all(|t| b.contains(t))
 }
 
 fn merge_tags(a: &[String], b: &[String]) -> Vec<String> {

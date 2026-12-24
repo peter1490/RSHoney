@@ -77,6 +77,8 @@ tempfile = { workspace = true }
 async-nats = { workspace = true }
 # Validates every output event against rsh-core's published JSON Schema (MIT).
 jsonschema = { version = "0.66.1", default-features = false }
+# Reads the compressed checkpoint fixture of the previous version (same crate as rsh-novelty).
+miniz_oxide = "0.9.1"
 
 [lints]
 workspace = true

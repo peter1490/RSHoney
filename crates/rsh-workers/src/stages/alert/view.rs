@@ -259,6 +259,8 @@ pub(super) fn event_doc(ev: &Event, item: &WorkItem, pipeline: &Value) -> Option
     credential_fields(&mut doc, item);
     sanitize_strings(&mut doc);
     let r = rshoney(&mut doc)?;
+    // What we run is ours to say: the stage writes it from the exposure documents.
+    r.remove("estate");
     r.insert("source".into(), source_block(&item.annotations));
     r.insert("pipeline".into(), pipeline.clone());
     Some(doc)

@@ -6,11 +6,16 @@
 # "Fields the default pack expects").
 #
 # Exclusive groups keep one alert per event where §6 splits one behaviour across rows:
-#   exploit    — exposed assets (high) > product we run (medium) > product we do not run (low)
+#   exploit    — exposed assets (high) > product we run (medium) > exposure unknown (medium)
+#                > product we do not run (low)
 #   credential — real user names (medium) > generic brute force (low)
+#
+# A missing exposure correlation is never read as "not run": the low rule needs
+# `rshoney.estate.product_run: false`, and an exploit for which nothing answered gets a rule of
+# its own, at medium, that says so.
 format: 1
 pack: rshoney-default
-version: 1
+version: 2
 description: "Severity model of docs/05 §6, one rule per bullet."
 rules:
   # ---------------------------------------------------------------------------------------
@@ -189,6 +194,27 @@ rules:
         - { field: rshoney.estate.product_run, eq: true } # EXPECTED (exposure correlation)
     dedup: { by: [rshoney.attribution.vuln] }
 
+  - id: med.known-exploit-exposure-unknown
+    version: 1
+    severity: medium
+    exclusive: exploit
+    title: "Known exploit {{rshoney.attribution.vuln}}: whether we run the product is unknown"
+    summary: >-
+      {{$count}} attempt(s) on {{rshoney.decoy.profile}}. No inventory answer for the flaw, so
+      it is not taken for a product we do not run. Sources: {{$entities.source}}. Decoys:
+      {{$entities.decoy}}.
+    description: >-
+      The exposure correlation could not say whether an affected product runs in the estate:
+      no import, a stale one, or a mapping that does not cover every affected product. Rated
+      as the product-we-run row, so that a missing answer never lowers the severity.
+    references: ["docs/05 §6 Medium 1", "docs/05 §6 Low 1"]
+    tags: [exploit, exposure-unknown]
+    when:
+      all:
+        - { field: rshoney.attribution.vuln, exists: true }
+        - { field: rshoney.estate.product_run, exists: false } # EXPECTED (exposure correlation)
+    dedup: { by: [rshoney.attribution.vuln] }
+
   - id: med.credential-real-usernames
     version: 1
     severity: medium
@@ -220,7 +246,7 @@ rules:
   # Low
   # ---------------------------------------------------------------------------------------
   - id: low.known-exploit-product-not-run
-    version: 1
+    version: 2
     severity: low
     exclusive: exploit
     title: "Known exploit {{rshoney.attribution.vuln}} against a product we do not run"
@@ -230,7 +256,7 @@ rules:
     when:
       all:
         - { field: rshoney.attribution.vuln, exists: true }
-        - not: { field: rshoney.estate.product_run, eq: true }
+        - { field: rshoney.estate.product_run, eq: false } # EXPECTED (exposure correlation)
     dedup: { by: [rshoney.attribution.vuln] }
 
   - id: low.bruteforce-generic
