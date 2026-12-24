@@ -1,5 +1,5 @@
 name: postfix-3.10.13
-description: Compiled by rsh-lab from the TLS behaviour observed for "mail.northwind-trading.example" on 2026-12-24T06:16:31Z.
+description: Compiled by rsh-lab from the TLS behaviour observed for "mail.northwind-trading.example" on 2026-12-24T14:54:08Z.
 versions:
 - TLSv1.3
 - TLSv1.2
@@ -107,6 +107,46 @@ dhe:
   on_no_common_ffdhe: skip_dhe
   pad_public_value: true
   exponent_bits: 0
+  anonymous:
+  - max_key_bits: 128
+    params:
+      mode: explicit
+      p: ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece65381ffffffffffffffff
+      g: '02'
+  - params:
+      mode: explicit
+      p: ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507a33a85521abdf1cba64ecfb850458dbef0a8aea71575d060c7db3970f85a6e1e4c7abf5ae8cdb0933d71e8c94e04a25619dcee3d2261ad2ee6bf12ffa06d98a0864d87602733ec86a64521f2b18177b200cbbe117577a615d6c770988c0bad946e208e24fa074e5ab3143db5bfce0fd108e4b82d120a93ad2caffffffffffffffff
+      g: '02'
+recognised_extensions:
+- server_name
+- max_fragment_length
+- status_request
+- supported_groups
+- ec_point_formats
+- '0x000c'
+- signature_algorithms
+- application_layer_protocol_negotiation
+- signed_certificate_timestamp
+- '0x0013'
+- '0x0014'
+- padding
+- encrypt_then_mac
+- extended_master_secret
+- compress_certificate
+- session_ticket
+- pre_shared_key
+- early_data
+- supported_versions
+- cookie
+- psk_key_exchange_modes
+- certificate_authorities
+- post_handshake_auth
+- signature_algorithms_cert
+- key_share
+- next_protocol_negotiation
+- renegotiation_info
+refused_extensions:
+- '0x000e'
 server_hello:
   tls12_extensions:
   - type: renegotiation_info
@@ -117,6 +157,8 @@ server_hello:
     when: if_offered
     data: '03000102'
   - type: session_ticket
+    when: if_offered
+  - type: encrypt_then_mac
     when: if_offered
   - type: extended_master_secret
     when: if_offered
@@ -134,7 +176,15 @@ server_hello:
   session_id_with_ticket:
     mode: empty
   empty_extensions_block: omit
-  tls12_resumption_extensions: null
+  tls12_resumption_extensions:
+  - type: renegotiation_info
+    when: if_offered
+  - type: max_fragment_length
+    when: if_offered
+  - type: encrypt_then_mac
+    when: if_offered
+  - type: extended_master_secret
+    when: if_offered
 encrypted_extensions:
 - type: max_fragment_length
   when: if_offered
@@ -318,6 +368,11 @@ reactions:
     level: 2
     description: unexpected_message
     linger_ms: 0
+  unanswered_heartbeat:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
   tls13_repeated_ccs:
     action: continue
   tls13_plaintext_alert:
@@ -344,6 +399,41 @@ reactions:
     linger_ms: 0
   duplicate_unknown_extension:
     action: continue
+  refused_extension:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  empty_server_name:
+    action: alert
+    level: 2
+    description: decode_error
+    linger_ms: 0
+  malformed_status_request:
+    action: alert
+    level: 2
+    description: decode_error
+    linger_ms: 0
+  tls12_pre_shared_key:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+  rsa_premaster_length:
+    action: alert
+    level: 2
+    description: decrypt_error
+    linger_ms: 0
+  second_hello_violation:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  second_hello_without_versions:
+    action: alert
+    level: 2
+    description: protocol_version
+    linger_ms: 0
   trailing_hello_bytes:
     action: alert
     level: 2

@@ -19,14 +19,15 @@ use tokio::net::TcpListener;
 use super::certificate;
 use super::compile_strict;
 use super::{
-    Difference, Extension, ObserveOptions, Order, Patience, Reply, SessionId, Timeouts,
-    TlsObservation, compare, observe,
+    AnonymousDh, Dh, Difference, Extension, ObserveOptions, Order, Patience, Reply, SessionId,
+    Timeouts, TlsObservation, compare, observe,
 };
 use crate::error::LabError;
 
 /// Extensions whose body the server computes; the others are sent as observed.
 const COMPUTED: &[u16] = &[0, 1, 5, 16, 23, 35, 41, 43, 44, 51, 0xff01];
-/// `encrypt_then_mac`, which a persona cannot claim.
+const MAX_FRAGMENT_LENGTH: u16 = 1;
+/// Acknowledged only where the suite is a CBC suite, which most probes do not negotiate.
 const ENCRYPT_THEN_MAC: u16 = 22;
 const PRE_SHARED_KEY: u16 = 41;
 
@@ -82,16 +83,9 @@ impl Build {
         }
     }
 
-    fn rules(&mut self, name: &str, list: &[Extension]) -> Vec<Value> {
+    fn rules(list: &[Extension]) -> Vec<Value> {
         let mut out = Vec::new();
         for e in list {
-            if e.ext_type == ENCRYPT_THEN_MAC {
-                self.unknown.push(format!(
-                    "{name}: the reference acknowledged encrypt_then_mac, which the engine \
-                     does not implement"
-                ));
-                continue;
-            }
             let mut rule = Map::new();
             rule.insert("type".into(), json!(e.ext_type));
             if let Some(data) = &e.data
@@ -277,7 +271,9 @@ fn plain_bytes(b: &mut Build, obs: &TlsObservation) -> BTreeSet<&'static str> {
 /// The reactions the probes of broken input, and of hellos a server may or may not take, show.
 fn probe_reactions(b: &mut Build, obs: &TlsObservation, plain: &BTreeSet<&'static str>) {
     for (name, reply) in &obs.reactions {
-        if name == "inappropriate_fallback"
+        // A server that writes a line after its alerts does so after this one too.
+        let trailed = name == "inappropriate_fallback" && b.trailers.contains_key(name);
+        if (name == "inappropriate_fallback" && !trailed)
             || name.starts_with("not_tls_")
             || plain.contains(name.as_str())
         {
@@ -612,19 +608,58 @@ pub fn compile(obs: &TlsObservation, name: &str) -> Result<CompiledTls, LabError
         );
         b.unknown
             .push("dhe.exponent_bits, dhe.on_no_common_ffdhe: not observable".into());
+        if let Some(entries) = anonymous_groups(dh) {
+            b.put(
+                "dhe",
+                "anonymous",
+                json!(entries),
+                "the ServerKeyExchange of anonymous suites, asked for one cipher strength at a \
+                 time",
+            );
+        }
     }
 
     // ServerHello.
     let legacy = &obs.legacy_hello;
-    let tls12 = b.rules("server_hello.tls12_extensions", &legacy.extensions);
+    // What a CBC suite adds is placed where the server put it among the others.
+    let full = merged(
+        &legacy.extensions,
+        legacy.cbc_extensions.as_deref().unwrap_or_default(),
+        &[ENCRYPT_THEN_MAC],
+    );
+    let tls12 = Build::rules(&full);
     b.put(
         "server_hello",
         "tls12_extensions",
         json!(tls12),
-        "the ServerHello of TLS 1.2 or below, to a hello offering the usual extensions",
+        if full.len() == legacy.extensions.len() {
+            "the ServerHello of TLS 1.2 or below, to a hello offering the usual extensions"
+        } else {
+            "the ServerHello of TLS 1.2 or below, to a hello offering the usual extensions; \
+             encrypt_then_mac from the one to CBC suites alone"
+        },
     );
+    if let Some(resumed) = &obs.sessions.tls12_resumption_extensions {
+        // The resumption asked about offers no max_fragment_length (the session was made
+        // without it) and resumes an AEAD suite where the server has one: both are taken
+        // from the full handshake, as OpenSSL repeats them.
+        let list = merged(resumed, &full, &[MAX_FRAGMENT_LENGTH, ENCRYPT_THEN_MAC]);
+        let rules = Build::rules(&list);
+        b.put(
+            "server_hello",
+            "tls12_resumption_extensions",
+            json!(rules),
+            if list.len() == resumed.len() {
+                "the ServerHello resuming a TLS 1.2 session, to the same offer"
+            } else {
+                "the ServerHello resuming a TLS 1.2 session, to the same offer; \
+                 max_fragment_length and encrypt_then_mac, which that could not show, as in the \
+                 full handshake"
+            },
+        );
+    }
     if !obs.tls13_hello.is_empty() {
-        let mut tls13 = b.rules("server_hello.tls13_extensions", &obs.tls13_hello);
+        let mut tls13 = Build::rules(&obs.tls13_hello);
         if obs.sessions.tls13_resumption == Some(true) {
             tls13.push(json!({"type": PRE_SHARED_KEY}));
             b.unknown.push(
@@ -672,7 +707,7 @@ pub fn compile(obs: &TlsObservation, name: &str) -> Result<CompiledTls, LabError
         "a hello without extensions",
     );
     if let Some(ee) = compile_strict::encrypted_extensions(obs) {
-        let rules = b.rules("encrypted_extensions", &ee);
+        let rules = Build::rules(&ee);
         b.put(
             "",
             "encrypted_extensions",
@@ -681,7 +716,7 @@ pub fn compile(obs: &TlsObservation, name: &str) -> Result<CompiledTls, LabError
         );
     }
     if let Some(retry) = &obs.retry {
-        let rules = b.rules("hello_retry.extensions", &retry.extensions);
+        let rules = Build::rules(&retry.extensions);
         b.put(
             "hello_retry",
             "extensions",
@@ -996,6 +1031,15 @@ fn sessions(b: &mut Build, obs: &TlsObservation) {
             "the ticket offered under another server name",
         );
     }
+    if s.tls13_resumption_lifetime_lowered == Some(true) {
+        b.put(
+            "sessions",
+            "tls13_resumption_lifetime_remaining",
+            json!(true),
+            "a ticket issued on resumption two seconds after the full handshake had a shorter \
+             lifetime than the first",
+        );
+    }
     if s.tls13_chain_bounded == Some(false) {
         b.put(
             "sessions",
@@ -1005,6 +1049,55 @@ fn sessions(b: &mut Build, obs: &TlsObservation) {
              handshake",
         );
     }
+}
+
+/// `base`, with each of `types` that only `other` has, after the extension that precedes it
+/// there.
+fn merged(base: &[Extension], other: &[Extension], types: &[u16]) -> Vec<Extension> {
+    let mut out = base.to_vec();
+    let mut after = 0;
+    for e in other {
+        match out.iter().position(|o| o.ext_type == e.ext_type) {
+            Some(at) => after = at + 1,
+            None if types.contains(&e.ext_type) => {
+                out.insert(after.min(out.len()), e.clone());
+                after += 1;
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+/// `dhe.anonymous`: one entry for each run of strengths with one group, the last without a
+/// bound. `None` when every anonymous suite takes the parameters of the others.
+fn anonymous_groups(dh: &Dh) -> Option<Vec<Value>> {
+    let mut sorted: Vec<&AnonymousDh> = dh.anonymous.iter().collect();
+    sorted.sort_by_key(|a| a.key_bits);
+    let mut runs: Vec<&AnonymousDh> = Vec::new();
+    for a in sorted {
+        match runs.last_mut() {
+            Some(last) if (&last.p, &last.g) == (&a.p, &a.g) => *last = a,
+            _ => runs.push(a),
+        }
+    }
+    if runs.iter().all(|a| (&a.p, &a.g) == (&dh.p, &dh.g)) {
+        return None;
+    }
+    let last = runs.len().saturating_sub(1);
+    Some(
+        runs.iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let params = json!({"mode": "explicit", "p": a.p, "g": a.g});
+                if i == last {
+                    json!({"params": params})
+                } else {
+                    json!({"max_key_bits": a.key_bits, "params": params})
+                }
+            })
+            .collect(),
+    )
 }
 
 /// An identity for serving a compiled persona: a chain of the observed one's shape with keys of

@@ -297,6 +297,14 @@ impl PrivateKey {
         }
     }
 
+    /// Length in bytes of an RSA key's modulus.
+    pub(crate) fn rsa_modulus_len(&self) -> Option<usize> {
+        match self {
+            PrivateKey::Rsa(k) => Some(k.size()),
+            _ => None,
+        }
+    }
+
     /// RSAES-PKCS1-v1_5 decryption of a static-RSA `ClientKeyExchange`. `None` on any failure;
     /// the caller substitutes a random premaster secret (RFC 5246 §7.4.7.1).
     pub(crate) fn decrypt_premaster(&self, ciphertext: &[u8]) -> Option<Vec<u8>> {

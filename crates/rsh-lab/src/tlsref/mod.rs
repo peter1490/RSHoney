@@ -12,6 +12,8 @@ mod compile_strict;
 mod extras;
 mod full;
 #[cfg(test)]
+mod observer_tests;
+#[cfg(test)]
 mod replay_tests;
 mod strict;
 mod wire;
@@ -61,6 +63,20 @@ const LEGACY_SUITES: &[u16] = &[
     0xc018, 0xc019,
 ];
 const MAX_FRAGMENT_LENGTH: u16 = 1;
+/// How long after a full TLS 1.3 handshake the session is resumed.
+const LIFETIME_SHOWS_AFTER: Duration = Duration::from_millis(2100);
+/// The suites of [`LEGACY_SUITES`] that encrypt in CBC mode.
+const CBC_SUITES: &[u16] = &[
+    0xc009, 0xc013, 0xc00a, 0xc014, 0xc023, 0xc027, 0xc024, 0xc028, 0xc008, 0xc012, 0x0033, 0x0039,
+    0x0067, 0x006b, 0x0016, 0x002f, 0x0035, 0x003c, 0x003d, 0x000a, 0x0041, 0x0084, 0x0096, 0xc072,
+    0xc073, 0xc076, 0xc077, 0x0045, 0x0088, 0x00ba, 0x00be, 0x00c0, 0x00c4,
+];
+/// Anonymous finite-field suites by the strength of their cipher.
+const ANONYMOUS_DHE: &[(u16, &[u16])] = &[
+    (112, &[0x001b]),
+    (128, &[0x0034, 0x006c, 0x00a6, 0x0046, 0x00bf]),
+    (256, &[0x003a, 0x006d, 0x00a7, 0x0089, 0x00c5]),
+];
 const GROUPS: &[u16] = &[
     0x001d, 0x0017, 0x0018, 0x0019, 0x001e, 0x0100, 0x0101, 0x0102, 0x0103, 0x0104, 0x11ec, 0x11eb,
     0x11ed,
@@ -206,6 +222,10 @@ pub struct LegacyHello {
     /// one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_extensions_hello: Option<Reply>,
+    /// Extensions of the ServerHello when only CBC suites are offered: encrypt_then_mac is
+    /// acknowledged for those alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cbc_extensions: Option<Vec<Extension>>,
 }
 
 /// HelloRetryRequest.
@@ -227,6 +247,18 @@ pub struct Dh {
     pub public_is_full_length: bool,
     /// A client naming an FFDHE group gets that group (RFC 7919).
     pub negotiates_ffdhe: Option<bool>,
+    /// The groups of anonymous suites, asked for one cipher strength at a time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anonymous: Vec<AnonymousDh>,
+}
+
+/// The finite-field group of anonymous suites of one cipher strength.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnonymousDh {
+    /// Strength of the suites asked for, in bits (112 for 3DES).
+    pub key_bits: u16,
+    pub p: String,
+    pub g: String,
 }
 
 /// ALPN.
@@ -265,6 +297,9 @@ pub struct Sessions {
     pub tls12_session_id_resumption: Option<bool>,
     pub tls12_renews_ticket: Option<bool>,
     pub tls12_other_name: Option<bool>,
+    /// Extensions of a ServerHello that resumes, to a hello offering what the full one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls12_resumption_extensions: Option<Vec<Extension>>,
     pub tls13_tickets: Option<u8>,
     pub tls13_ticket_lifetime: Option<u32>,
     pub tls13_ticket_nonce_len: Option<u8>,
@@ -275,6 +310,10 @@ pub struct Sessions {
     /// The chain of tickets ends with the lifetime of the first, counted from the full
     /// handshake (only with `lifetime_wait`).
     pub tls13_chain_bounded: Option<bool>,
+    /// A ticket issued on a resumption, two seconds after the full handshake, had a shorter
+    /// lifetime than the first: what is left of the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls13_resumption_lifetime_lowered: Option<bool>,
     /// Bytes at the start of every ticket that were the same in tickets of separate
     /// handshakes (an OpenSSL ticket's key name), when at least 8 were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -496,6 +535,38 @@ impl Prober {
             _ => None,
         })
     }
+}
+
+/// The extensions of a ServerHello that resumes the session `made` produced, to a hello
+/// offering what [`Prober::legacy`] offers. `None` when the server did not resume it.
+async fn resumed_hello(
+    p: &Prober,
+    made: &full::Handshake,
+    by_ticket: bool,
+) -> Result<Option<Vec<Extension>>, LabError> {
+    let mut suites = vec![made.suite];
+    suites.extend(LEGACY_SUITES.iter().filter(|s| **s != made.suite));
+    let mut h = p.legacy(0x0303, &suites);
+    if by_ticket {
+        h.set(35, made.tls12_ticket.clone());
+    }
+    let mut message = h.message(p.env.as_ref());
+    if !by_ticket {
+        // The session id follows the header, the version and the random.
+        let Some(id) = message
+            .get_mut(39..39 + h.session_id_len)
+            .filter(|at| at.len() == made.session_id.len())
+        else {
+            return Ok(None);
+        };
+        id.copy_from_slice(&made.session_id);
+    }
+    let a = p
+        .raw(&wire::record(wire::HANDSHAKE, h.record_version, &message))
+        .await?;
+    // Resumed: ChangeCipherSpec follows the ServerHello, with no Certificate before it.
+    let resumed = a.flight.ccs && a.message(11).is_none();
+    Ok(a.hello("tls1.2").filter(|_| resumed).map(kept))
 }
 
 /// The named curve and signature scheme of a TLS 1.2 ECDHE ServerKeyExchange.
@@ -775,36 +846,80 @@ pub async fn observe(
         })
         .collect();
     let mut dhe = None;
-    if let Some((code, name)) = legacy
-        && !dhe_suites.is_empty()
-    {
-        let parameters =
-            async |groups: &[u16]| -> Result<Option<(String, String, bool)>, LabError> {
-                let mut h = p.legacy(code, &dhe_suites);
-                h.set(10, list16(groups));
-                let a = p.send(&h).await?;
-                Ok(a.hello(name)
-                    .and_then(|_| a.message(12))
-                    .and_then(dh_parameters)
-                    .map(|(prime, g, public)| {
-                        (
-                            hex::encode(prime),
-                            hex::encode(g),
-                            prime.len() == public.len(),
-                        )
-                    }))
-            };
-        if let Some((prime, g, full)) = parameters(&[0x001d, 0x0017]).await? {
-            // A client that names a large FFDHE group: does the prime follow?
-            let named = parameters(&[0x001d, 0x0017, 0x0104]).await?;
+    if let Some((code, name)) = legacy {
+        let parameters = async |suites: &[u16],
+                                groups: &[u16]|
+               -> Result<Option<(String, String, bool)>, LabError> {
+            let mut h = p.legacy(code, suites);
+            h.set(10, list16(groups));
+            let a = p.send(&h).await?;
+            Ok(a.hello(name)
+                .and_then(|_| a.message(12))
+                .and_then(dh_parameters)
+                .map(|(prime, g, public)| {
+                    (
+                        hex::encode(prime),
+                        hex::encode(g),
+                        prime.len() == public.len(),
+                    )
+                }))
+        };
+        if !dhe_suites.is_empty() {
+            if let Some((prime, g, full)) = parameters(&dhe_suites, &[0x001d, 0x0017]).await? {
+                // A client that names a large FFDHE group: does the prime follow?
+                let named = parameters(&dhe_suites, &[0x001d, 0x0017, 0x0104]).await?;
+                dhe = Some(Dh {
+                    p: prime.clone(),
+                    g,
+                    public_is_full_length: full,
+                    negotiates_ffdhe: named.map(|(other, ..)| other != prime),
+                    anonymous: Vec::new(),
+                });
+            } else {
+                unknown.push("dhe: a DHE suite was accepted but no parameters were read".into());
+            }
+        }
+        // Anonymous suites, one strength at a time: a server may choose the group by the
+        // cipher when there is no certificate key to match.
+        let mut anonymous = Vec::new();
+        for (key_bits, suites) in ANONYMOUS_DHE {
+            let accepted: Vec<u16> = suites
+                .iter()
+                .copied()
+                .filter(|s| legacy_suites.values.iter().any(|v| v.0 == *s))
+                .collect();
+            if accepted.is_empty() {
+                continue;
+            }
+            match parameters(&accepted, &[0x001d, 0x0017]).await? {
+                Some((prime, g, full)) => anonymous.push((
+                    AnonymousDh {
+                        key_bits: *key_bits,
+                        p: prime,
+                        g,
+                    },
+                    full,
+                )),
+                None => unknown.push(format!(
+                    "dhe.anonymous: a suite of {key_bits} bits was accepted but no parameters \
+                     were read"
+                )),
+            }
+        }
+        // A server with anonymous finite-field suites alone still has parameters.
+        if dhe.is_none()
+            && let Some((first, full)) = anonymous.first()
+        {
             dhe = Some(Dh {
-                p: prime.clone(),
-                g,
-                public_is_full_length: full,
-                negotiates_ffdhe: named.map(|(other, ..)| other != prime),
+                p: first.p.clone(),
+                g: first.g.clone(),
+                public_is_full_length: *full,
+                negotiates_ffdhe: None,
+                anonymous: Vec::new(),
             });
-        } else {
-            unknown.push("dhe: a DHE suite was accepted but no parameters were read".into());
+        }
+        if let Some(dhe) = dhe.as_mut() {
+            dhe.anonymous = anonymous.into_iter().map(|(a, _)| a).collect();
         }
     }
 
@@ -941,10 +1056,23 @@ pub async fn observe(
             .hello(name)
             .filter(|sh| sh.extensions.is_empty())
             .map(|sh| sh.has_extension_block);
-    }
-
-    if has13 {
-        unknown.push("encrypted_extensions: max_fragment_length is not probed over TLS 1.3".into());
+        // CBC suites alone: the ServerHello may say more (encrypt_then_mac).
+        let cbc: Vec<u16> = legacy_suites
+            .values
+            .iter()
+            .map(|s| s.0)
+            .filter(|s| CBC_SUITES.contains(s))
+            .collect();
+        if cbc.is_empty() {
+            unknown.push(
+                "server_hello.tls12_extensions: encrypt_then_mac was not asked about (no CBC \
+                 suite accepted)"
+                    .into(),
+            );
+        } else {
+            let a = p.send(&p.legacy(code, &cbc)).await?;
+            legacy_hello.cbc_extensions = a.hello(name).map(kept);
+        }
     }
 
     // TLS 1.3 ServerHello and the change-cipher-spec around it.
@@ -1030,6 +1158,7 @@ pub async fn observe(
                 description: 86, ..
             } => {
                 reactions.insert("inappropriate_fallback".to_owned(), a.reply.clone());
+                extras::note_trailer(&mut trailers, "inappropriate_fallback", &a.x);
                 Some(true)
             }
             Reply::Hello { .. } => Some(false),
@@ -1138,7 +1267,7 @@ pub async fn observe(
     if has13 {
         extras::key_shares(&p, &mut reactions, &mut trailers).await?;
     }
-    for r in ["bad_record_mac", "bad_key_exchange", "bad_finished"] {
+    for r in ["bad_record_mac", "bad_finished"] {
         unknown.push(format!("reactions.{r}: not probed"));
     }
 
@@ -1227,10 +1356,24 @@ pub async fn observe(
                         .collect::<Vec<_>>()
                 });
                 if !h.tickets.is_empty() {
+                    // Late enough for a lifetime counted from the full handshake to show,
+                    // where the ticket lasts long enough to be offered then.
+                    let waited = h.tickets.first().is_some_and(|t| {
+                        u64::from(t.lifetime) > 2 * LIFETIME_SHOWS_AFTER.as_secs()
+                    });
+                    if waited {
+                        tokio::time::sleep(LIFETIME_SHOWS_AFTER).await;
+                    }
                     let again = client
                         .handshake(addr, &opts.sni, env.clone(), waits)
                         .await?;
                     sessions.tls13_resumption = again.as_ref().map(|h| h.resumed);
+                    sessions.tls13_resumption_lifetime_lowered = again
+                        .as_ref()
+                        .filter(|h| waited && h.resumed)
+                        .and_then(|h| h.tickets.first())
+                        .zip(h.tickets.first())
+                        .map(|(after, before)| after.lifetime < before.lifetime);
                     sessions.tls13_tickets_on_resumption =
                         again.filter(|h| h.resumed).map(|h| small(h.tickets.len()));
                     if sessions.tls13_resumption == Some(true) {
@@ -1276,11 +1419,32 @@ pub async fn observe(
                     sessions.tls12_ticket_resumption = Some(false);
                 }
                 let ids = Client::new(&["1.2"], &one, true)?;
-                ids.handshake(addr, &opts.sni, env.clone(), waits).await?;
+                let by_id = ids.handshake(addr, &opts.sni, env.clone(), waits).await?;
                 sessions.tls12_session_id_resumption = ids
                     .handshake(addr, &opts.sni, env.clone(), waits)
                     .await?
                     .map(|h| h.resumed);
+                // The ServerHello of a resumption, to the hello the full one was read from:
+                // by ticket where that resumed, else by session id.
+                let offered = if sessions.tls12_ticket_resumption == Some(true) {
+                    Some(&h)
+                } else {
+                    by_id
+                        .as_ref()
+                        .filter(|_| sessions.tls12_session_id_resumption == Some(true))
+                };
+                if let Some(made) = offered {
+                    let by_ticket = sessions.tls12_ticket_resumption == Some(true);
+                    sessions.tls12_resumption_extensions =
+                        resumed_hello(&p, made, by_ticket).await?;
+                    if sessions.tls12_resumption_extensions.is_none() {
+                        unknown.push(
+                            "server_hello.tls12_resumption_extensions: the session was not \
+                             resumed for the hello that reads them"
+                                .into(),
+                        );
+                    }
+                }
                 if sessions.tls12_ticket_resumption == Some(true)
                     || sessions.tls12_session_id_resumption == Some(true)
                 {
@@ -1301,7 +1465,9 @@ pub async fn observe(
     if sessions.tls13_resumption == Some(true) {
         unknown.push("sessions.tls13_ticket_use: a ticket was not offered twice".into());
         unknown.push("sessions.tls13_ticket_age_tolerance_ms: not probed".into());
-        if sessions.tls13_chain_bounded.is_none() {
+        if sessions.tls13_chain_bounded.is_none()
+            && sessions.tls13_resumption_lifetime_lowered != Some(true)
+        {
             unknown.push(
                 "sessions.tls13_session_lifetime: learning it takes 1.5 ticket lifetimes \
                  (lifetime_wait)"
@@ -1310,7 +1476,11 @@ pub async fn observe(
         }
     }
     unknown.push("records.max_fragment: the flights seen were too small to show it".into());
-    unknown.push("post_handshake: renegotiation and heartbeats are not probed".into());
+    unknown.push(
+        "post_handshake: renegotiation and heartbeats are not asked about once a handshake is \
+         done"
+            .into(),
+    );
     let wait = opts.handshake_wait.unwrap_or(opts.lifetime_wait);
     let timeouts = if wait.is_zero() {
         unknown.push(
@@ -1338,9 +1508,18 @@ pub async fn observe(
             groups: &groups.values.iter().map(|g| g.0).collect::<Vec<_>>(),
             ecdhe: &ecdhe,
             static_rsa: &static_rsa,
+            retry_cookie: retry.as_ref().is_some_and(|r| r.cookie_len > 0),
         },
+        &mut unknown,
     )
     .await?;
+    unknown.push(if strict.replies.contains_key("bad_key_share") {
+        "reactions.bad_key_exchange: asked only with a TLS 1.3 key share that is no point of \
+         its curve; no bad TLS 1.2 ECDHE or DHE ClientKeyExchange was sent"
+            .into()
+    } else {
+        "reactions.bad_key_exchange: not probed".into()
+    });
 
     let engine = base64::engine::general_purpose::STANDARD;
     Ok(TlsObservation {
@@ -1529,6 +1708,25 @@ pub fn compare(reference: &TlsObservation, candidate: &TlsObservation) -> Vec<Di
         if skipped.contains(&"strict") {
             o.strict = None;
         }
+        // Questions an earlier observation did not ask.
+        if reference.legacy_hello.cbc_extensions.is_none() {
+            o.legacy_hello.cbc_extensions = None;
+        }
+        if reference.sessions.tls12_resumption_extensions.is_none() {
+            o.sessions.tls12_resumption_extensions = None;
+        }
+        if reference
+            .sessions
+            .tls13_resumption_lifetime_lowered
+            .is_none()
+        {
+            o.sessions.tls13_resumption_lifetime_lowered = None;
+        }
+        if let (Some(theirs), Some(dhe)) = (&reference.dhe, o.dhe.as_mut())
+            && theirs.anonymous.is_empty()
+        {
+            dhe.anonymous.clear();
+        }
         if let (Some(theirs), Some(s)) = (&reference.strict, o.strict.as_mut()) {
             for probe in unasked_probes(theirs, candidate.strict.as_ref().unwrap_or(theirs)) {
                 s.replies.shift_remove(&probe);
@@ -1546,6 +1744,9 @@ pub fn compare(reference: &TlsObservation, candidate: &TlsObservation) -> Vec<Di
             }
             if theirs.shares_over_list.is_none() {
                 s.shares_over_list = None;
+            }
+            if theirs.recognised_extensions.is_none() {
+                s.recognised_extensions = None;
             }
         }
         let strict = o.strict.iter_mut().flat_map(|s| s.replies.values_mut());

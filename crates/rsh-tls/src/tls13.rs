@@ -222,6 +222,24 @@ fn check_key_shares(persona: &TlsPersona, ch: &ClientHelloInfo) -> Result<(), Fa
     }
 }
 
+/// `reactions.second_hello_without_versions` and `reactions.second_hello_violation`.
+fn check_second_hello(persona: &TlsPersona, ch: &ClientHelloInfo) -> Result<(), Fail> {
+    let reactions = &persona.reactions;
+    let offers_tls13 = ch.supported_versions.iter().any(|v| v.0 == 0x0304);
+    let changed = ch.key_shares.len() != 1 || ch.has_extension(ext::EARLY_DATA);
+    for (broken, rule) in [
+        (!offers_tls13, &reactions.second_hello_without_versions),
+        (changed, &reactions.second_hello_violation),
+    ] {
+        if let (true, Some(reaction)) = (broken, rule)
+            && *reaction != Reaction::Continue
+        {
+            return Err(Fail::react(TlsErrorKind::BadKeyExchange, reaction));
+        }
+    }
+    Ok(())
+}
+
 fn want_compat_ccs(persona: &TlsPersona, ch: &ClientHelloInfo) -> bool {
     match persona.records.tls13_compat_ccs {
         CompatCcs::Never => false,
@@ -369,8 +387,12 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
             conn.client_hello = Some(Box::new(ch2.clone()));
             conn.client_hello_raw = Some(raw2.clone());
             ends_its_record(conn)?;
+            // What is refused of a first ClientHello is refused of the second.
+            crate::server::check_framing(persona, &ch2)?;
+            crate::server::check_oddities(conn, &ch2, 0x0304)?;
             check_hello(persona, &ch2)?;
             check_key_shares(persona, &ch2)?;
+            check_second_hello(persona, &ch2)?;
             let bad = || {
                 Fail::react(
                     TlsErrorKind::BadKeyExchange,
@@ -724,6 +746,12 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
         psk::resumption_master_secret(hash, &hs_secret, &conn.transcript_hash(hash));
     let issued_ms = psk::unix_millis(env);
     let origin_ms = resumption.as_ref().map_or(issued_ms, |r| r.origin_ms);
+    let lifetime = match resumption {
+        Some(_) if rules.tls13_resumption_lifetime_remaining => {
+            psk::remaining_lifetime(rules, origin_ms, issued_ms)
+        }
+        _ => rules.tls13_ticket_lifetime,
+    };
     for i in 0..ticket_count {
         let mut age_add = [0u8; 4];
         env.fill_random(&mut age_add);
@@ -739,8 +767,7 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
             *d = *s;
         }
         let mut w = Writer::new();
-        w.u32(persona.sessions.tls13_ticket_lifetime)
-            .bytes(&age_add);
+        w.u32(lifetime).bytes(&age_add);
         w.vec8(|w| {
             w.bytes(&nonce);
         });

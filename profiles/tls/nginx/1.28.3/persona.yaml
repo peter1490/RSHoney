@@ -1,5 +1,5 @@
 name: nginx-1.28.3
-description: Compiled by rsh-lab from the TLS behaviour observed for "www.northwind-trading.example" on 2026-12-24T06:10:26Z.
+description: Compiled by rsh-lab from the TLS behaviour observed for "www.northwind-trading.example" on 2026-12-24T14:48:03Z.
 versions:
 - TLSv1.3
 - TLSv1.2
@@ -68,6 +68,36 @@ signature_preference: client
 tls12_missing_signature_algorithms: refuse_handshake
 tls12_missing_supported_groups: no_ecdhe
 dhe: null
+recognised_extensions:
+- server_name
+- max_fragment_length
+- status_request
+- supported_groups
+- ec_point_formats
+- '0x000c'
+- signature_algorithms
+- application_layer_protocol_negotiation
+- signed_certificate_timestamp
+- '0x0013'
+- '0x0014'
+- padding
+- encrypt_then_mac
+- extended_master_secret
+- compress_certificate
+- session_ticket
+- pre_shared_key
+- early_data
+- supported_versions
+- cookie
+- psk_key_exchange_modes
+- certificate_authorities
+- post_handshake_auth
+- signature_algorithms_cert
+- key_share
+- next_protocol_negotiation
+- renegotiation_info
+refused_extensions:
+- '0x000e'
 server_hello:
   tls12_extensions:
   - type: renegotiation_info
@@ -82,6 +112,8 @@ server_hello:
   - type: session_ticket
     when: if_offered
   - type: application_layer_protocol_negotiation
+    when: if_offered
+  - type: encrypt_then_mac
     when: if_offered
   - type: extended_master_secret
     when: if_offered
@@ -99,7 +131,17 @@ server_hello:
   session_id_with_ticket:
     mode: empty
   empty_extensions_block: omit
-  tls12_resumption_extensions: null
+  tls12_resumption_extensions:
+  - type: renegotiation_info
+    when: if_offered
+  - type: max_fragment_length
+    when: if_offered
+  - type: application_layer_protocol_negotiation
+    when: if_offered
+  - type: encrypt_then_mac
+    when: if_offered
+  - type: extended_master_secret
+    when: if_offered
 encrypted_extensions:
 - type: server_name
   when: if_offered
@@ -158,6 +200,7 @@ sessions:
   tls13_ticket_age_tolerance_ms: null
   tls13_ticket_count_on_resumption: 1
   tls13_session_lifetime: null
+  tls13_resumption_lifetime_remaining: true
   tls12_resume_under_other_name: true
   tls13_resume_under_other_name: true
 records:
@@ -306,6 +349,11 @@ reactions:
     action: respond
     data: 485454502f312e31203430302042616420526571756573740d0a5365727665723a206e67696e782f312e32382e330d0a446174653a207b687474705f646174657d0d0a436f6e74656e742d547970653a20746578742f68746d6c0d0a436f6e74656e742d4c656e6774683a203135370d0a436f6e6e656374696f6e3a20636c6f73650d0a0d0a3c68746d6c3e0d0a3c686561643e3c7469746c653e3430302042616420526571756573743c2f7469746c653e3c2f686561643e0d0a3c626f64793e0d0a3c63656e7465723e3c68313e3430302042616420526571756573743c2f68313e3c2f63656e7465723e0d0a3c68723e3c63656e7465723e6e67696e782f312e32382e333c2f63656e7465723e0d0a3c2f626f64793e0d0a3c2f68746d6c3e0d0a
     linger_ms: 0
+  unanswered_heartbeat:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
   hello_without_extensions:
     action: alert
     level: 2
@@ -347,15 +395,15 @@ reactions:
       description: record_overflow
       linger_ms: 0
   http_methods:
-    prefixed:
-    - prefixes:
+    named:
+    - methods:
       - TRACE
       reaction:
         action: respond
         data: 485454502f312e3120343035204e6f7420416c6c6f7765640d0a5365727665723a206e67696e782f312e32382e330d0a446174653a207b687474705f646174657d0d0a436f6e74656e742d547970653a20746578742f68746d6c0d0a436f6e74656e742d4c656e6774683a203135370d0a436f6e6e656374696f6e3a20636c6f73650d0a0d0a3c68746d6c3e0d0a3c686561643e3c7469746c653e343035204e6f7420416c6c6f7765643c2f7469746c653e3c2f686561643e0d0a3c626f64793e0d0a3c63656e7465723e3c68313e343035204e6f7420416c6c6f7765643c2f68313e3c2f63656e7465723e0d0a3c68723e3c63656e7465723e6e67696e782f312e32382e333c2f63656e7465723e0d0a3c2f626f64793e0d0a3c2f68746d6c3e0d0a
         linger_ms: 0
-    - prefixes:
-      - CONNE
+    - methods:
+      - CONNECT
       reaction:
         action: respond
         data: 485454502f312e31203430302042616420526571756573740d0a5365727665723a206e67696e782f312e32382e330d0a446174653a207b687474705f646174657d0d0a436f6e74656e742d547970653a20746578742f68746d6c0d0a436f6e74656e742d4c656e6774683a203135370d0a436f6e6e656374696f6e3a20636c6f73650d0a0d0a3c68746d6c3e0d0a3c686561643e3c7469746c653e3430302042616420526571756573743c2f7469746c653e3c2f686561643e0d0a3c626f64793e0d0a3c63656e7465723e3c68313e3430302042616420526571756573743c2f68313e3c2f63656e7465723e0d0a3c68723e3c63656e7465723e6e67696e782f312e32382e333c2f63656e7465723e0d0a3c2f626f64793e0d0a3c2f68746d6c3e0d0a
@@ -371,6 +419,41 @@ reactions:
     linger_ms: 0
   duplicate_unknown_extension:
     action: continue
+  refused_extension:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  empty_server_name:
+    action: alert
+    level: 2
+    description: decode_error
+    linger_ms: 0
+  malformed_status_request:
+    action: alert
+    level: 2
+    description: decode_error
+    linger_ms: 0
+  tls12_pre_shared_key:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+  rsa_premaster_length:
+    action: alert
+    level: 2
+    description: decrypt_error
+    linger_ms: 0
+  second_hello_violation:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  second_hello_without_versions:
+    action: alert
+    level: 2
+    description: protocol_version
+    linger_ms: 0
   trailing_hello_bytes:
     action: alert
     level: 2

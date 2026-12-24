@@ -1731,7 +1731,7 @@ async fn malformed_tls13_key_shares_are_refused() {
 }
 
 /// Sends `hello`, reads the server's flight, answers with `body` as ClientKeyExchange.
-async fn bad_key_exchange(server: &Server, hello: &Hello, body: &[u8]) -> End {
+pub(crate) async fn bad_key_exchange(server: &Server, hello: &Hello, body: &[u8]) -> End {
     let (mut peer, task) = server.connect();
     peer.raw(&hello.record()).await.expect("send");
     within("flight", async {
@@ -1760,6 +1760,7 @@ fn dhe(params: DhParamsRule, negotiate_ffdhe: bool, on_none: NoCommonFfdhe) -> T
         on_no_common_ffdhe: on_none,
         pad_public_value: true,
         exponent_bits: 0,
+        anonymous: Vec::new(),
     });
     p
 }

@@ -86,6 +86,7 @@ fn personas() -> Vec<(String, TlsPersona)> {
         on_no_common_ffdhe: NoCommonFfdhe::SkipDhe,
         pad_public_value: true,
         exponent_bits: 0,
+        anonymous: Vec::new(),
     });
     resume.cipher_suites.extend([
         crate::CipherSuite(0x009e),

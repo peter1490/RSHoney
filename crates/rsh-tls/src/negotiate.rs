@@ -219,7 +219,11 @@ pub(crate) fn select_group_12(persona: &TlsPersona, ch: &ClientHelloInfo) -> Opt
 
 /// TLS ≤ 1.2 DHE parameters (RFC 7919 §4 when the persona negotiates finite-field groups).
 /// `None`: no DHE suite may be selected.
-pub(crate) fn select_dh_params(persona: &TlsPersona, ch: &ClientHelloInfo) -> Option<kx::DhParams> {
+pub(crate) fn select_dh_params(
+    persona: &TlsPersona,
+    ch: &ClientHelloInfo,
+    suite: &SuiteInfo,
+) -> Option<kx::DhParams> {
     let dhe = persona.dhe.as_ref()?;
     if dhe.negotiate_ffdhe {
         let client_ff = ch.supported_groups.iter().any(|g| kx::in_ffdhe_range(g.0));
@@ -233,7 +237,15 @@ pub(crate) fn select_dh_params(persona: &TlsPersona, ch: &ClientHelloInfo) -> Op
             }
         }
     }
-    dhe.params.resolve().ok()
+    let anonymous = (suite.auth == Auth::Anon)
+        .then(|| {
+            let bits = suite.bulk.strength_bits();
+            dhe.anonymous
+                .iter()
+                .find(|a| a.max_key_bits.is_none_or(|max| bits <= max))
+        })
+        .flatten();
+    anonymous.map_or(&dhe.params, |a| &a.params).resolve().ok()
 }
 
 /// How a TLS ≤ 1.2 `ServerKeyExchange` is signed.
@@ -344,7 +356,7 @@ pub(crate) fn select_suite_12<'i>(
                 });
             }
             Kx::Dhe => {
-                let Some(dh) = select_dh_params(persona, ch) else {
+                let Some(dh) = select_dh_params(persona, ch, suite) else {
                     continue;
                 };
                 let sig = select_sig_12(persona, ch, cert, version);

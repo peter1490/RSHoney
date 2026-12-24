@@ -25,6 +25,16 @@ const FFDHE: &[(u16, usize)] = &[
 ];
 /// Extension types a strict server might not know.
 const UNKNOWN_EXTENSION: u16 = 0x7777;
+/// Extension types asked about twice: those TLS and its companions define, and those servers
+/// are known to read. `pre_shared_key` is left out (it must come last).
+const CANDIDATE_EXTENSIONS: &[u16] = &[
+    0, 1, 5, 10, 11, 12, 13, 15, 16, 18, 19, 20, 21, 22, 23, 27, 28, 34, 35, 42, 43, 44, 45, 47,
+    49, 50, 51, 13172, 64768, 65037, 65281,
+];
+/// `use_srtp`, a DTLS extension, and an offer of one profile.
+const USE_SRTP: (u16, [u8; 5]) = (14, [0, 2, 0, 1, 0]);
+/// The heartbeat record type (RFC 6520).
+const HEARTBEAT: u8 = 24;
 const EXTENDED_MASTER_SECRET: u16 = 23;
 /// What a reply that begins with a protected record is written as: its bytes differ between
 /// any two connections.
@@ -44,6 +54,10 @@ pub struct Strict {
     /// A `server_name` whose host name is empty was acknowledged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty_name_acknowledged: Option<bool>,
+    /// The extension types a second copy of which was refused, asked only where a second copy
+    /// of an unknown type passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recognised_extensions: Option<Vec<u16>>,
     /// A CertificateRequest in the first flight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate_requested: Option<bool>,
@@ -91,6 +105,8 @@ pub(super) struct Seen<'a> {
     pub groups: &'a [u16],
     pub ecdhe: &'a [u16],
     pub static_rsa: &'a [u16],
+    /// The HelloRetryRequest holds a cookie.
+    pub retry_cookie: bool,
 }
 
 fn alert_version(x: &Exchange) -> Option<u16> {
@@ -167,8 +183,12 @@ impl Prober {
     }
 }
 
-/// Every probe of this module.
-pub(super) async fn observe(p: &Prober, seen: &Seen<'_>) -> Result<Strict, LabError> {
+/// Every probe of this module. What could not be asked is added to `unknown`.
+pub(super) async fn observe(
+    p: &Prober,
+    seen: &Seen<'_>,
+    unknown: &mut Vec<String>,
+) -> Result<Strict, LabError> {
     let mut out = Strict::default();
     plain(p, &mut out).await?;
     if let Some(code) = seen.legacy {
@@ -180,7 +200,22 @@ pub(super) async fn observe(p: &Prober, seen: &Seen<'_>) -> Result<Strict, LabEr
         after_flight(p, &mut out).await?;
     }
     if seen.has13 {
-        tls13(p, seen, &mut out).await?;
+        if seen.retry_cookie {
+            unknown.push(
+                "reactions.second_hello_violation: not asked of a server whose \
+                 HelloRetryRequest holds a cookie"
+                    .into(),
+            );
+        } else {
+            second_hello(p, seen, &mut out).await?;
+        }
+    }
+    if seen.has13 && !tls13(p, seen, &mut out).await? {
+        unknown.push(
+            "encrypted_extensions: max_fragment_length was not probed over TLS 1.3 (no flight \
+             could be read)"
+                .into(),
+        );
     }
     Ok(out)
 }
@@ -295,6 +330,49 @@ async fn hellos(p: &Prober, code: u16, out: &mut Strict) -> Result<(), LabError>
     ] {
         ask(p, out, probe, &hello.record(env)).await?;
     }
+    for (probe, extension, body) in [
+        ("server_name_empty", 0, Vec::new()),
+        // A status_request that ends before its two lists.
+        ("status_request_truncated", 5, vec![1, 0]),
+        // An identity of 16 bytes and a binder of 32.
+        ("tls12_pre_shared_key", 41, {
+            let mut offer = vec16(&[vec16(&[7; 16]), vec![0; 4]].concat());
+            offer.extend_from_slice(&vec16(&[&[32][..], &[9; 32]].concat()));
+            offer
+        }),
+    ] {
+        let mut h = base();
+        h.set(extension, body);
+        ask(p, out, probe, &h.record(env)).await?;
+    }
+    let mut srtp = base();
+    srtp.extensions.push((USE_SRTP.0, USE_SRTP.1.to_vec()));
+    ask(p, out, "use_srtp_over_tls", &srtp.record(env)).await?;
+    // Which types are read at all matters only where an unknown one may come twice.
+    if matches!(
+        out.replies.get("duplicate_unknown_extension"),
+        Some(Reply::Hello { .. })
+    ) {
+        // Only the alert a repeated extension draws counts: one empty copy of some types is
+        // already malformed.
+        let repeated = out.replies.get("duplicate_extension").cloned();
+        let mut refused = Vec::new();
+        for &t in CANDIDATE_EXTENSIONS {
+            let mut h = base();
+            match h.extensions.iter().find(|(x, _)| *x == t) {
+                Some((_, data)) => {
+                    let data = data.clone();
+                    h.extensions.push((t, data));
+                }
+                None => h.extensions.extend([(t, Vec::new()), (t, Vec::new())]),
+            }
+            let reply = p.send(&h).await?.reply;
+            if matches!(reply, Reply::Alert { .. }) && Some(&reply) == repeated.as_ref() {
+                refused.push(t);
+            }
+        }
+        out.recognised_extensions = Some(refused);
+    }
     let trailing = with_trailing(base().message(env), b"zz");
     ask(
         p,
@@ -329,6 +407,13 @@ async fn negotiation(
         let mut h = p.legacy(0x0303, seen.static_rsa);
         h.set(13, list16(&[0x0403, 0x0503]));
         ask(p, out, "no_usable_signature", &h.record(env)).await?;
+        // A ClientKeyExchange whose encrypted premaster secret is of no length.
+        let h = p.legacy(0x0303, seen.static_rsa);
+        let answered = |x: &Exchange| matches!(wire::reply(x), Reply::Hello { .. });
+        let cke = wire::record(wire::HANDSHAKE, 0x0303, &[16, 0, 0, 2, 0, 0]);
+        if let Some(x) = wire::exchange_if(p.addr, &h.record(env), answered, &cke, p.waits).await? {
+            note(out, "rsa_premaster_empty", &x, wire::reply(&x));
+        }
     }
     if !seen.ecdhe.is_empty() {
         let mut suites = seen.ecdhe.to_vec();
@@ -418,6 +503,12 @@ async fn after_flight(p: &Prober, out: &mut Strict) -> Result<(), LabError> {
             "record_version_change",
             wire::record(wire::HANDSHAKE, 0x0301, &[16, 0, 0, 1, 0]),
         ),
+        // A heartbeat request declaring far more payload than it carries. A server that
+        // speaks RFC 6520 discards it; one that does not may answer the record type.
+        (
+            "heartbeat",
+            wire::record(HEARTBEAT, 0x0303, &[1, 0x40, 0x00]),
+        ),
     ] {
         if let Some(a) = extras::after(p, &second).await? {
             note(out, name, &a.x, a.reply);
@@ -426,8 +517,63 @@ async fn after_flight(p: &Prober, out: &mut Strict) -> Result<(), LabError> {
     Ok(())
 }
 
-/// The protected flight and the groups of TLS 1.3.
-async fn tls13(p: &Prober, seen: &Seen<'_>, out: &mut Strict) -> Result<(), LabError> {
+/// What the hello after a HelloRetryRequest is held to: variants of it, each sent on a
+/// connection of its own.
+async fn second_hello(p: &Prober, seen: &Seen<'_>, out: &mut Strict) -> Result<(), LabError> {
+    let env = p.env.as_ref();
+    // The first two groups a share can be made for; the server asks for one of them.
+    let mut shares = seen
+        .groups
+        .iter()
+        .filter_map(|g| ClientShare::generate(*g, env));
+    let Some(first) = shares.next() else {
+        return Ok(());
+    };
+    let other = shares.next();
+    let groups: Vec<u16> = [Some(&first), other.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(ClientShare::group)
+        .collect();
+    let before = p.shares(&groups, &[]).message(env);
+    // The same random and session id as the first hello.
+    let again = |h: &Hello| {
+        let mut m = h.message(env);
+        if let (Some(to), Some(from)) = (m.get_mut(6..71), before.get(6..71)) {
+            to.copy_from_slice(from);
+        }
+        m
+    };
+    let one = entry(first.group(), first.public());
+    let plain = p.shares(&groups, std::slice::from_ref(&one));
+    let mut early = plain.clone();
+    early.set(42, Vec::new());
+    let mut no_versions = plain.clone();
+    no_versions.remove(43);
+    let mut variants = vec![
+        ("second_hello_early_data", again(&early)),
+        ("second_hello_no_versions", again(&no_versions)),
+        ("second_hello_trailing", with_trailing(again(&plain), b"zz")),
+    ];
+    if let Some(other) = &other {
+        let two = p.shares(&groups, &[one, entry(other.group(), other.public())]);
+        variants.insert(0, ("second_hello_two_shares", again(&two)));
+    }
+    let asked = wire::record(wire::HANDSHAKE, 0x0301, &before);
+    for (name, message) in variants {
+        let retried = |x: &Exchange| matches!(wire::reply(x), Reply::Retry { .. });
+        let second = wire::record(wire::HANDSHAKE, 0x0303, &message);
+        if let Some(x) = wire::exchange_if(p.addr, &asked, retried, &second, p.waits).await? {
+            note(out, name, &x, wire::reply(&x));
+        }
+    }
+    Ok(())
+}
+
+/// The protected flight and the groups of TLS 1.3. False: the flight after
+/// `max_fragment_length` could not be asked for.
+async fn tls13(p: &Prober, seen: &Seen<'_>, out: &mut Strict) -> Result<bool, LabError> {
+    let mut asked_fragment = false;
     let env = p.env.as_ref();
     let shareable = |g: &u16| ClientShare::generate(*g, env);
     let first = seen.groups.first().copied();
@@ -435,7 +581,9 @@ async fn tls13(p: &Prober, seen: &Seen<'_>, out: &mut Strict) -> Result<(), LabE
         let mut h = p.shares(&[share.group()], &[]);
         h.extensions
             .insert(1.min(h.extensions.len()), (MAX_FRAGMENT_LENGTH, vec![1]));
-        if let Some(f) = p.flight13(h, &share).await?
+        let flight = p.flight13(h, &share).await?;
+        asked_fragment = flight.is_some();
+        if let Some(f) = flight
             && f.encrypted_extensions
                 .iter()
                 .any(|e| e.0 == MAX_FRAGMENT_LENGTH)
@@ -468,7 +616,8 @@ async fn tls13(p: &Prober, seen: &Seen<'_>, out: &mut Strict) -> Result<(), LabE
     }
     protected_flight_records(p, seen, out).await?;
     bad_share(p, seen, out).await?;
-    tuples(p, seen.groups, out).await
+    tuples(p, seen.groups, out).await?;
+    Ok(asked_fragment)
 }
 
 /// Unprotected records after the TLS 1.3 flight: two compatibility ChangeCipherSpecs, and an

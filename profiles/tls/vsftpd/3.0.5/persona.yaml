@@ -1,5 +1,5 @@
 name: vsftpd-3.0.5
-description: Compiled by rsh-lab from the TLS behaviour observed for "ftp.northwind-trading.example" on 2026-12-24T06:14:03Z.
+description: Compiled by rsh-lab from the TLS behaviour observed for "ftp.northwind-trading.example" on 2026-12-24T14:51:38Z.
 versions:
 - TLSv1.3
 - TLSv1.2
@@ -25,6 +25,36 @@ signature_preference: client
 tls12_missing_signature_algorithms: refuse
 tls12_missing_supported_groups: no_ecdhe
 dhe: null
+recognised_extensions:
+- server_name
+- max_fragment_length
+- status_request
+- supported_groups
+- ec_point_formats
+- '0x000c'
+- signature_algorithms
+- application_layer_protocol_negotiation
+- signed_certificate_timestamp
+- '0x0013'
+- '0x0014'
+- padding
+- encrypt_then_mac
+- extended_master_secret
+- compress_certificate
+- session_ticket
+- pre_shared_key
+- early_data
+- supported_versions
+- cookie
+- psk_key_exchange_modes
+- certificate_authorities
+- post_handshake_auth
+- signature_algorithms_cert
+- key_share
+- next_protocol_negotiation
+- renegotiation_info
+refused_extensions:
+- '0x000e'
 server_hello:
   tls12_extensions:
   - type: renegotiation_info
@@ -56,7 +86,15 @@ server_hello:
   session_id_with_ticket:
     mode: empty
   empty_extensions_block: omit
-  tls12_resumption_extensions: null
+  tls12_resumption_extensions:
+  - type: renegotiation_info
+    when: if_offered
+  - type: max_fragment_length
+    when: if_offered
+  - type: application_layer_protocol_negotiation
+    when: if_offered
+  - type: extended_master_secret
+    when: if_offered
 encrypted_extensions:
 - type: server_name
   when: if_offered
@@ -184,6 +222,7 @@ reactions:
     level: 2
     description: inappropriate_fallback
     linger_ms: 0
+    then_text: "500 OOPS: error:0A000175:SSL routines::inappropriate fallback\r\n"
   missing_extension:
     action: alert
     level: 2
@@ -283,6 +322,12 @@ reactions:
     description: unexpected_message
     linger_ms: 0
     then_text: "500 OOPS: error:0A0000F4:SSL routines::unexpected message\r\n"
+  unanswered_heartbeat:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A0000F5:SSL routines::unexpected record\r\n"
   hello_without_extensions:
     action: alert
     level: 2
@@ -397,8 +442,8 @@ reactions:
     linger_ms: 0
     then_text: "500 OOPS: error:0A0000E8:SSL routines::ssl3 ext invalid max fragment length\r\n"
   http_methods:
-    prefixed:
-    - prefixes:
+    named:
+    - methods:
       - PATCH
       - TRACE
       reaction:
@@ -413,6 +458,42 @@ reactions:
     then_text: "500 OOPS: error:0A00006E:SSL routines::bad extension\r\n"
   duplicate_unknown_extension:
     action: continue
+  refused_extension:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A00006E:SSL routines::bad extension\r\n"
+  empty_server_name:
+    action: alert
+    level: 2
+    description: decode_error
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A00006E:SSL routines::bad extension\r\n"
+  malformed_status_request:
+    action: alert
+    level: 2
+    description: decode_error
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A00006E:SSL routines::bad extension\r\n"
+  tls12_pre_shared_key:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A000136:SSL routines::missing psk kex modes extension\r\n"
+  second_hello_violation:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A00006E:SSL routines::bad extension\r\n"
+  second_hello_without_versions:
+    action: alert
+    level: 2
+    description: protocol_version
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A000102:SSL routines::unsupported protocol\r\n"
   trailing_hello_bytes:
     action: alert
     level: 2

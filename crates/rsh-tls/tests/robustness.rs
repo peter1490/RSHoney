@@ -352,11 +352,22 @@ fn invalid_personas_are_refused() {
     let mut p = persona("illustrative-modern.yaml");
     p.server_hello
         .tls12_extensions
-        .push(rsh_tls::ExtensionRule::new(22)); // encrypt_then_mac
+        .push(rsh_tls::ExtensionRule::new(13172)); // next_protocol_negotiation
     assert!(
         p.validate().is_err(),
         "unimplemented behaviour must be refused, not faked"
     );
+    // encrypt_then_mac is implemented for TLS ≤ 1.2 alone and carries no data.
+    let mut p = persona("illustrative-modern.yaml");
+    p.server_hello
+        .tls13_extensions
+        .push(rsh_tls::ExtensionRule::new(22));
+    assert!(p.validate().is_err(), "encrypt_then_mac in TLS 1.3");
+    let mut p = persona("illustrative-modern.yaml");
+    let mut with_data = rsh_tls::ExtensionRule::new(22);
+    with_data.data = Some(vec![1]);
+    p.server_hello.tls12_extensions.push(with_data);
+    assert!(p.validate().is_err(), "encrypt_then_mac with data");
     let mut p = persona("illustrative-modern.yaml");
     p.cipher_suites.push(rsh_tls::codes::CipherSuite(0x009e)); // DHE: not implemented
     let w = p.validate().unwrap_or_default();

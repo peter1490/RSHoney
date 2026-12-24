@@ -78,6 +78,18 @@ pub struct TlsPersona {
     /// from the persona). TLS 1.3 `ffdhe*` groups only need to be listed in `groups`.
     #[serde(default)]
     pub dhe: Option<DheRules>,
+    /// Extension types the server reads in a ClientHello. A second copy of one is refused
+    /// also where `reactions.duplicate_unknown_extension` lets a second copy of a type the
+    /// server does not know pass.
+    #[serde(
+        default = "default_recognised_extensions",
+        skip_serializing_if = "are_default_recognised_extensions"
+    )]
+    pub recognised_extensions: Vec<ExtensionType>,
+    /// Extension types whose presence alone in a ClientHello draws
+    /// `reactions.refused_extension` (a type of another protocol, such as `use_srtp`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_extensions: Vec<ExtensionType>,
     /// ServerHello layout.
     pub server_hello: ServerHelloRules,
     /// TLS 1.3 `EncryptedExtensions`, in wire order.
@@ -210,6 +222,24 @@ pub struct DheRules {
     /// group size). Affects only timing.
     #[serde(default)]
     pub exponent_bits: u16,
+    /// Parameters of anonymous (`DH_anon`) suites, where they differ from `params`: a suite
+    /// takes the first entry whose `max_key_bits` is not below the strength of its cipher,
+    /// or which has none. No such entry: `params`. An RFC 7919 group negotiated with the
+    /// client comes first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anonymous: Vec<AnonymousDhParams>,
+}
+
+/// One entry of [`DheRules::anonymous`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnonymousDhParams {
+    /// Strongest cipher the entry is for, in bits: 112 for 3DES, else the key length. Unset:
+    /// every strength left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_key_bits: Option<u16>,
+    /// The group of those suites.
+    pub params: DhParamsRule,
 }
 
 /// Finite-field parameters. YAML: `{ mode: named, group: ffdhe2048 }` or
@@ -287,13 +317,16 @@ pub enum When {
 /// * `heartbeat`: body is `data` (default `01`).
 /// * `supported_versions`, `key_share`, `cookie`: TLS 1.3 ServerHello and HelloRetryRequest.
 /// * `supported_groups`: body is the persona group list.
+/// * `encrypt_then_mac`: acknowledged when the client offers it and the suite is a CBC suite,
+///   whose records are then protected as RFC 7366 says, in a full and in a resumed
+///   handshake. TLS ≤ 1.2 ServerHello lists only.
 /// * `signed_certificate_timestamp`: body is `data`, otherwise the certificate's SCT list
 ///   ([`crate::CertifiedKey::sct_list`]); omitted when there is neither. In
 ///   `encrypted_extensions` it means "in the leaf `CertificateEntry`" (RFC 8446 §4.4.2), like
 ///   `status_request`.
 /// * any other type: body is `data` (default empty).
 ///
-/// Types whose behaviour the engine does not implement (`encrypt_then_mac`, `early_data`,
+/// Types whose behaviour the engine does not implement (`early_data`,
 /// `next_protocol_negotiation`) are rejected by [`TlsPersona::validate`]. `pre_shared_key`
 /// is accepted only in `server_hello.tls13_extensions`, where
 /// `sessions.tls13_psk_resumption` requires it: it places the selected identity of a
@@ -464,6 +497,41 @@ fn default_hrr_extensions() -> Vec<ExtensionRule> {
     ]
 }
 
+/// The extension types [`TlsPersona::recognised_extensions`] holds unless a persona says
+/// otherwise.
+fn default_recognised_extensions() -> Vec<ExtensionType> {
+    [
+        ext::SERVER_NAME,
+        ext::MAX_FRAGMENT_LENGTH,
+        ext::STATUS_REQUEST,
+        ext::SUPPORTED_GROUPS,
+        ext::EC_POINT_FORMATS,
+        ext::SIGNATURE_ALGORITHMS,
+        ext::HEARTBEAT,
+        ext::ALPN,
+        ext::SCT,
+        21, // padding
+        ext::ENCRYPT_THEN_MAC,
+        ext::EXTENDED_MASTER_SECRET,
+        ext::RECORD_SIZE_LIMIT,
+        ext::SESSION_TICKET,
+        ext::PRE_SHARED_KEY,
+        ext::EARLY_DATA,
+        ext::SUPPORTED_VERSIONS,
+        ext::COOKIE,
+        ext::PSK_KEY_EXCHANGE_MODES,
+        ext::SIGNATURE_ALGORITHMS_CERT,
+        ext::KEY_SHARE,
+        ext::RENEGOTIATION_INFO,
+    ]
+    .map(ExtensionType)
+    .to_vec()
+}
+
+fn are_default_recognised_extensions(list: &[ExtensionType]) -> bool {
+    list == default_recognised_extensions()
+}
+
 fn yes() -> bool {
     true
 }
@@ -630,6 +698,11 @@ pub struct SessionRules {
     /// issue, as OpenSSL 3.0.13's server does.
     #[serde(default)]
     pub tls13_session_lifetime: Option<u32>,
+    /// The `ticket_lifetime` of a ticket issued on a TLS 1.3 resumption is what is left of
+    /// `tls13_session_lifetime` (never more than `tls13_ticket_lifetime`), as OpenSSL 3.5
+    /// does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tls13_resumption_lifetime_remaining: bool,
     /// TLS ≤ 1.2: resume a session the client offers under another server name than it was
     /// made for, or without one. RFC 6066 §3 forbids it; OpenSSL 3.0.13's `s_server` does it.
     #[serde(default)]
@@ -662,6 +735,7 @@ impl Default for SessionRules {
             tls13_ticket_age_tolerance_ms: None,
             tls13_ticket_count_on_resumption: None,
             tls13_session_lifetime: None,
+            tls13_resumption_lifetime_remaining: false,
             tls12_resume_under_other_name: false,
             tls13_resume_under_other_name: false,
         }
@@ -1004,6 +1078,10 @@ impl FirstByteRule {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpMethodRules {
+    /// Rules by the whole method name and the space after it (`"TRACE"`), tried first: a
+    /// longer word that begins the same way is not that method. First match wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named: Vec<NamedMethodReaction>,
     /// Rules by the beginning of the request (`"PUT "`, `"TRACE"`), first match wins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefixed: Vec<PrefixedReaction>,
@@ -1014,7 +1092,17 @@ pub struct HttpMethodRules {
     pub any: Option<Reaction>,
 }
 
-/// Longest HTTP method [`HttpMethodRules::any`] recognises.
+/// A reaction to requests of some methods.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedMethodReaction {
+    /// Method names, 1 to [`MAX_METHOD_LEN`] upper-case letters, `_` and `-` each.
+    pub methods: Vec<String>,
+    /// What the server then does.
+    pub reaction: Reaction,
+}
+
+/// Longest HTTP method [`HttpMethodRules`] recognises.
 pub const MAX_METHOD_LEN: usize = 32;
 
 /// What the server does after an alert of the client that ends the handshake.
@@ -1204,6 +1292,34 @@ pub struct Reactions {
     /// only checks the types it knows). Unset: as `duplicate_extension`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplicate_unknown_extension: Option<Reaction>,
+    /// A ClientHello carrying one of `refused_extensions`. Unset or `continue`: ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_extension: Option<Reaction>,
+    /// A `server_name` extension with no body in a ClientHello. Unset or `continue`: read as
+    /// no name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_server_name: Option<Reaction>,
+    /// A `status_request` that does not parse. Unset or `continue`: ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub malformed_status_request: Option<Reaction>,
+    /// `pre_shared_key` in a hello negotiating TLS 1.2 or below. Unset or `continue`:
+    /// ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls12_pre_shared_key: Option<Reaction>,
+    /// A static-RSA `ClientKeyExchange` whose encrypted premaster secret is empty or longer
+    /// than the modulus: its length alone shows it wrong, so refusing it tells nothing about
+    /// decryption. Unset or `continue`: treated as one that does not decrypt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rsa_premaster_length: Option<Reaction>,
+    /// TLS 1.3: the ClientHello after a HelloRetryRequest carries `early_data`, or other than
+    /// one key share (RFC 8446 §4.1.2). Unset or `continue`: accepted if the requested share
+    /// is among them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_hello_violation: Option<Reaction>,
+    /// TLS 1.3: the ClientHello after a HelloRetryRequest no longer offers TLS 1.3 in
+    /// `supported_versions`. Unset: `bad_key_exchange`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_hello_without_versions: Option<Reaction>,
     /// Bytes after the extensions block inside the ClientHello. Unset or `continue`: ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trailing_hello_bytes: Option<Reaction>,
@@ -1295,6 +1411,13 @@ impl Default for Reactions {
             http_methods: None,
             duplicate_extension: None,
             duplicate_unknown_extension: None,
+            refused_extension: None,
+            empty_server_name: None,
+            malformed_status_request: None,
+            tls12_pre_shared_key: None,
+            rsa_premaster_length: None,
+            second_hello_violation: None,
+            second_hello_without_versions: None,
             trailing_hello_bytes: None,
             empty_extension_list: None,
             server_name_list: None,
@@ -1482,8 +1605,13 @@ pub enum PersonaWarning {
     },
 }
 
+/// Most types `recognised_extensions` or `refused_extensions` can list.
+const MAX_EXTENSION_TYPES: usize = 256;
+
+/// Most entries of `dhe.anonymous`: one per cipher strength is at most this many.
+const MAX_ANONYMOUS_DH: usize = 8;
+
 const UNIMPLEMENTED_EXTENSIONS: &[u16] = &[
-    ext::ENCRYPT_THEN_MAC,
     ext::EARLY_DATA,
     ext::PRE_SHARED_KEY,
     13172, // next_protocol_negotiation
@@ -1533,9 +1661,29 @@ impl TlsPersona {
             if let Err(e) = dhe.params.resolve() {
                 problems.push(format!("dhe.params: {e}"));
             }
+            if dhe.anonymous.len() > MAX_ANONYMOUS_DH {
+                problems.push(format!(
+                    "dhe.anonymous: more than {MAX_ANONYMOUS_DH} entries"
+                ));
+            }
+            for (i, a) in dhe.anonymous.iter().enumerate() {
+                if let Err(e) = a.params.resolve() {
+                    problems.push(format!("dhe.anonymous[{i}].params: {e}"));
+                }
+            }
             if dhe.exponent_bits != 0 && !(160..=8192).contains(&dhe.exponent_bits) {
                 problems.push("dhe.exponent_bits must be 0 or within 160..=8192".to_owned());
             }
+        }
+        if self.recognised_extensions.len() > MAX_EXTENSION_TYPES
+            || self.refused_extensions.len() > MAX_EXTENSION_TYPES
+        {
+            problems.push(format!(
+                "recognised_extensions, refused_extensions: at most {MAX_EXTENSION_TYPES} types"
+            ));
+        }
+        if !self.refused_extensions.is_empty() && self.reactions.refused_extension.is_none() {
+            problems.push("refused_extensions needs reactions.refused_extension".to_owned());
         }
         if tls13 && !has13 {
             problems.push("TLS 1.3 enabled without an implemented TLS 1.3 cipher suite".to_owned());
@@ -1593,6 +1741,17 @@ impl TlsPersona {
                         "{name}: extension {} is not implemented by this engine",
                         rule.ext_type
                     ));
+                }
+                if rule.ext_type.0 == ext::ENCRYPT_THEN_MAC {
+                    // A TLS 1.0–1.2 ServerHello extension, and always empty (RFC 7366 §2).
+                    if !name.starts_with("server_hello.tls12_") {
+                        problems.push(format!(
+                            "{name}: encrypt_then_mac belongs in the TLS ≤ 1.2 ServerHello"
+                        ));
+                    }
+                    if rule.data.as_ref().is_some_and(|d| !d.is_empty()) {
+                        problems.push(format!("{name}: encrypt_then_mac has no data"));
+                    }
                 }
                 if rule.ext_type.0 == ext::RECORD_SIZE_LIMIT
                     && rule.data.as_ref().is_some_and(|d| d.len() != 2)
@@ -1860,6 +2019,19 @@ impl TlsPersona {
                     .as_ref()
                     .map(|r| ("reactions.http_methods.any", r)),
             );
+            for rule in &methods.named {
+                before_hello.push(("reactions.http_methods.named", &rule.reaction));
+                let method = |m: &String| {
+                    (1..=MAX_METHOD_LEN).contains(&m.len())
+                        && m.bytes()
+                            .all(|b| b.is_ascii_uppercase() || b == b'_' || b == b'-')
+                };
+                if rule.methods.is_empty() || !rule.methods.iter().all(method) {
+                    problems.push(
+                        "reactions.http_methods.named: methods must be upper-case names".to_owned(),
+                    );
+                }
+            }
             for rule in &methods.prefixed {
                 before_hello.push(("reactions.http_methods.prefixed", &rule.reaction));
                 if rule.prefixes.is_empty()
@@ -1929,6 +2101,22 @@ impl TlsPersona {
             [
                 ("reactions.unknown_record_type", &r.unknown_record_type),
                 ("reactions.unanswered_heartbeat", &r.unanswered_heartbeat),
+                ("reactions.refused_extension", &r.refused_extension),
+                (
+                    "reactions.malformed_status_request",
+                    &r.malformed_status_request,
+                ),
+                ("reactions.tls12_pre_shared_key", &r.tls12_pre_shared_key),
+                ("reactions.empty_server_name", &r.empty_server_name),
+                ("reactions.rsa_premaster_length", &r.rsa_premaster_length),
+                (
+                    "reactions.second_hello_violation",
+                    &r.second_hello_violation,
+                ),
+                (
+                    "reactions.second_hello_without_versions",
+                    &r.second_hello_without_versions,
+                ),
                 (
                     "reactions.hello_without_extensions",
                     &r.hello_without_extensions,
@@ -2008,6 +2196,8 @@ impl TlsPersona {
             tls12_missing_supported_groups: MissingSupportedGroups::default(),
             tls12_unoffered_ecdsa_curve: UnofferedCurve::default(),
             dhe: None,
+            recognised_extensions: default_recognised_extensions(),
+            refused_extensions: Vec::new(),
             server_hello: ServerHelloRules::default(),
             encrypted_extensions: Vec::new(),
             encrypted_extensions_resumption: None,

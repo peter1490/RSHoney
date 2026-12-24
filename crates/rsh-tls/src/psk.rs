@@ -11,7 +11,7 @@ use crate::conn::Fail;
 use crate::crypto::{HashAlg, ct_eq, derive_secret, hkdf_expand_label, hkdf_extract, hmac};
 use crate::error::TlsErrorKind;
 use crate::hello::ClientHelloInfo;
-use crate::persona::{TicketUse, TlsPersona};
+use crate::persona::{SessionRules, TicketUse, TlsPersona};
 use crate::session::{SessionCache, SessionKey};
 use crate::suites::{self, SuiteInfo};
 
@@ -106,6 +106,28 @@ pub(crate) fn binder(hash: HashAlg, psk: &[u8], truncated_hash: &[u8]) -> Vec<u8
     hmac(hash, &finished_key, &[truncated_hash])
 }
 
+/// Seconds a chain of resumptions may span, counted from its full handshake (0: no limit).
+fn chain_lifetime(rules: &SessionRules) -> u64 {
+    u64::from(
+        rules
+            .tls13_session_lifetime
+            .unwrap_or_else(|| rules.tls13_ticket_lifetime.min(MAX_LIFETIME_SECS)),
+    )
+}
+
+/// The `ticket_lifetime` of a ticket issued at `now_ms` in a chain begun at `origin_ms`: what
+/// is left of the chain, in whole seconds elapsed, never more than a first ticket gets.
+pub(crate) fn remaining_lifetime(rules: &SessionRules, origin_ms: u64, now_ms: u64) -> u32 {
+    let chain = chain_lifetime(rules);
+    if chain == 0 {
+        return rules.tls13_ticket_lifetime;
+    }
+    let left = chain.saturating_sub(now_ms.saturating_sub(origin_ms) / 1000);
+    u32::try_from(left)
+        .unwrap_or(u32::MAX)
+        .min(rules.tls13_ticket_lifetime)
+}
+
 /// Milliseconds since the Unix epoch as the environment sees it.
 pub(crate) fn unix_millis(env: &dyn Env) -> u64 {
     env.now()
@@ -186,12 +208,7 @@ pub(crate) fn select(offer: &Offer<'_>) -> Result<Option<Accepted>, Fail> {
     }
     let rules = &persona.sessions;
     let lifetime = u64::from(rules.tls13_ticket_lifetime.min(MAX_LIFETIME_SECS));
-    // What a chain of resumptions may span, counted from its full handshake (0: no limit).
-    let chain = u64::from(
-        rules
-            .tls13_session_lifetime
-            .unwrap_or_else(|| rules.tls13_ticket_lifetime.min(MAX_LIFETIME_SECS)),
-    );
+    let chain = chain_lifetime(rules);
     let now_ms = unix_millis(env);
     for (index, identity) in offered.identities.iter().enumerate() {
         let key = SessionKey::Ticket13(identity.identity);

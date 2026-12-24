@@ -121,33 +121,11 @@ pub(crate) struct Oddities {
     pub sni_value: bool,
     /// A host name entry of no bytes.
     pub sni_empty: bool,
+    /// A `server_name` extension with no body.
+    pub sni_no_body: bool,
+    /// A `status_request` body that does not parse as RFC 6066 §8 defines it.
+    pub bad_status_request: bool,
 }
-
-/// Extension types whose second occurrence OpenSSL refuses: the ones it reads.
-const KNOWN_EXTENSIONS: &[u16] = &[
-    ext::SERVER_NAME,
-    ext::MAX_FRAGMENT_LENGTH,
-    ext::STATUS_REQUEST,
-    ext::SUPPORTED_GROUPS,
-    ext::EC_POINT_FORMATS,
-    ext::SIGNATURE_ALGORITHMS,
-    ext::HEARTBEAT,
-    ext::ALPN,
-    ext::SCT,
-    21, // padding
-    ext::ENCRYPT_THEN_MAC,
-    ext::EXTENDED_MASTER_SECRET,
-    ext::RECORD_SIZE_LIMIT,
-    ext::SESSION_TICKET,
-    ext::PRE_SHARED_KEY,
-    ext::EARLY_DATA,
-    ext::SUPPORTED_VERSIONS,
-    ext::COOKIE,
-    ext::PSK_KEY_EXCHANGE_MODES,
-    ext::SIGNATURE_ALGORITHMS_CERT,
-    ext::KEY_SHARE,
-    ext::RENEGOTIATION_INFO,
-];
 
 /// Why a ClientHello was rejected as malformed.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
@@ -262,14 +240,15 @@ impl ClientHelloInfo {
 
     /// Parses a ClientHello body (the handshake message without its four-byte header).
     pub fn parse(body: &[u8], record_version: u16) -> Result<Self, HelloError> {
-        Self::parse_with(body, record_version, false)
+        Self::parse_with(body, record_version, None)
     }
 
-    /// [`Self::parse`], accepting a second occurrence of an extension type it does not read.
+    /// [`Self::parse`], accepting a second occurrence of an extension type that is not among
+    /// `recognised`, where that is given.
     pub(crate) fn parse_with(
         body: &[u8],
         record_version: u16,
-        tolerate_unknown_duplicates: bool,
+        recognised: Option<&[ExtensionType]>,
     ) -> Result<Self, HelloError> {
         let mut r = Reader::new(body);
         let legacy_version = r.u16().ok_or(HelloError::Truncated)?;
@@ -326,12 +305,15 @@ impl ClientHelloInfo {
                 count: r.remaining(),
             });
         }
+        // The whole block is taken apart before any body is read, as OpenSSL does: a type
+        // sent twice is found before what is wrong inside either copy.
         let mut er = Reader::new(exts);
+        let mut first_copies = Vec::new();
         while !er.is_empty() {
             let t = er.u16().ok_or(HelloError::Truncated)?;
             let data = er.vec16().ok_or(HelloError::Truncated)?;
             let repeated = hello.has_extension(t);
-            if repeated && !(tolerate_unknown_duplicates && !KNOWN_EXTENSIONS.contains(&t)) {
+            if repeated && recognised.is_none_or(|known| known.contains(&ExtensionType(t))) {
                 return Err(HelloError::DuplicateExtension {
                     ext_type: ExtensionType(t),
                 });
@@ -341,8 +323,11 @@ impl ClientHelloInfo {
                 data: data.to_vec(),
             });
             if !repeated {
-                hello.parse_extension(t, data)?;
+                first_copies.push((t, data));
             }
+        }
+        for (t, data) in first_copies {
+            hello.parse_extension(t, data)?;
         }
         if let Some(pos) = hello
             .extensions
@@ -363,7 +348,9 @@ impl ClientHelloInfo {
         match t {
             ext::SERVER_NAME => {
                 if data.is_empty() {
-                    // Allowed in a ServerHello; tolerated in a ClientHello as "no name".
+                    // Allowed in a ServerHello; tolerated in a ClientHello as "no name",
+                    // unless the persona refuses it.
+                    self.oddities.sni_no_body = true;
                     return Ok(());
                 }
                 let list = r.vec16().ok_or_else(bad)?;
@@ -500,6 +487,15 @@ impl ClientHelloInfo {
                 if !inner.is_empty() {
                     self.anomalies.push(HelloAnomaly::NonEmptyRenegotiationInfo);
                 }
+            }
+            ext::STATUS_REQUEST => {
+                // Only `ocsp` (1) is defined; a request of another type is left alone.
+                let well_formed = match r.u8() {
+                    Some(1) => r.vec16().is_some() && r.vec16().is_some() && r.is_empty(),
+                    Some(_) => true,
+                    None => false,
+                };
+                self.oddities.bad_status_request = !well_formed;
             }
             ext::EXTENDED_MASTER_SECRET if !data.is_empty() => return Err(bad()),
             _ => {}

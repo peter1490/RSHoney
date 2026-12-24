@@ -470,6 +470,7 @@ async fn the_first_byte_decides_between_a_plain_request_and_the_library() {
         high_bit: Some(respond("high")),
     });
     persona.reactions.http_methods = Some(HttpMethodRules {
+        named: Vec::new(),
         prefixed: vec![PrefixedReaction {
             prefixes: vec!["TRACE".to_owned()],
             reaction: respond("405"),

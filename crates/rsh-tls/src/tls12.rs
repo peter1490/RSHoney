@@ -101,6 +101,8 @@ struct Hello {
     /// When the resumed session was made (`None` for a full handshake).
     created: Option<u64>,
     ems: bool,
+    /// Encrypt-then-MAC (RFC 7366) was negotiated: a CBC suite and both sides' extension.
+    etm: bool,
     /// The opaque ticket issued in this handshake, if any.
     ticket: Option<Vec<u8>>,
     /// A NewSessionTicket is issued in a full handshake.
@@ -308,6 +310,12 @@ fn find_session(
     Ok(Some((sess, kind)))
 }
 
+/// Encrypt-then-MAC (RFC 7366 §2): the persona acknowledges it, the client offers it and
+/// the suite is a block cipher in CBC mode.
+fn negotiates_etm(listed: bool, ch: &ClientHelloInfo, suite: &SuiteInfo) -> bool {
+    listed && ch.has_extension(ext::ENCRYPT_THEN_MAC) && !suite.bulk.is_aead()
+}
+
 /// Records-size limits negotiated through the ServerHello list `rules`.
 fn fragment_limits(rules: &[ExtensionRule], ch: &ClientHelloInfo) -> (Option<u8>, Option<usize>) {
     let listed = |t: u16| rules.iter().any(|r| r.ext_type.0 == t);
@@ -340,6 +348,7 @@ struct ShFacts<'a> {
     sni_matched: bool,
     suite: &'static SuiteInfo,
     ems: bool,
+    etm: bool,
     ticket_ext: bool,
     staple: bool,
     alpn: Option<&'a [u8]>,
@@ -366,6 +375,7 @@ fn sh_extensions(
                 .then(|| data.unwrap_or_else(|| vec![1, 0])),
             ext::RENEGOTIATION_INFO => Some(f.renegotiation_info.clone()),
             ext::EXTENDED_MASTER_SECRET => f.ems.then(Vec::new),
+            ext::ENCRYPT_THEN_MAC => f.etm.then(Vec::new),
             ext::SESSION_TICKET => f.ticket_ext.then(Vec::new),
             ext::STATUS_REQUEST => f.staple.then(Vec::new),
             ext::ALPN => f.alpn.map(neg::alpn_body),
@@ -517,6 +527,7 @@ impl Server12 {
         let listed = |t: u16| rules.iter().any(|r| r.ext_type.0 == t);
         let ems =
             listed(ext::EXTENDED_MASTER_SECRET) && ch.has_extension(ext::EXTENDED_MASTER_SECRET);
+        let etm = negotiates_etm(listed(ext::ENCRYPT_THEN_MAC), ch, suite);
         let issue_ticket = persona.sessions.tls12_tickets
             && listed(ext::SESSION_TICKET)
             && ch.has_extension(ext::SESSION_TICKET);
@@ -549,6 +560,7 @@ impl Server12 {
             sni_matched,
             suite,
             ems,
+            etm,
             ticket_ext: issue_ticket,
             staple,
             alpn: alpn.as_deref(),
@@ -727,6 +739,7 @@ impl Server12 {
             cacheable_id,
             created: None,
             ems,
+            etm,
             ticket: None,
             issue_ticket,
             alpn,
@@ -781,6 +794,8 @@ impl Server12 {
             && listed(ext::SESSION_TICKET)
             && ch.has_extension(ext::SESSION_TICKET);
         let (mfl, rsl) = fragment_limits(rules, ch);
+        // Negotiated anew by each handshake (RFC 7366 §3), not part of the session.
+        let etm = negotiates_etm(listed(ext::ENCRYPT_THEN_MAC), ch, suite);
         // Session-ID resumption repeats the ID; ticket resumption echoes the client's
         // (RFC 5077 §3.4). Both are the client's value.
         let session_id = ch.session_id.clone();
@@ -788,6 +803,7 @@ impl Server12 {
             sni_matched,
             suite,
             ems: sess.ems,
+            etm,
             ticket_ext: renew,
             staple: false,
             alpn: alpn.as_deref(),
@@ -809,9 +825,16 @@ impl Server12 {
             outs.push(Out::Handshake(msg));
             ticket = Some(t);
         }
-        let (client_state, server_state) =
-            key_states(version, suite, &sess.master, &ch.random, &random, persona)
-                .ok_or_else(|| Fail::internal("key setup", persona))?;
+        let (client_state, server_state) = key_states(
+            version,
+            suite,
+            &sess.master,
+            &ch.random,
+            &random,
+            persona,
+            etm,
+        )
+        .ok_or_else(|| Fail::internal("key setup", persona))?;
         let th_alg = transcript_alg(version, suite);
         let verify = prf(
             version,
@@ -841,6 +864,7 @@ impl Server12 {
             cacheable_id: kind == ResumeKind::Id,
             created: Some(sess.created),
             ems: sess.ems,
+            etm,
             ticket,
             issue_ticket: false,
             alpn,
@@ -955,6 +979,12 @@ impl Server12 {
                 if !r.is_empty() {
                     return Err(bad_kx());
                 }
+                if let Some(reaction) = &persona.reactions.rsa_premaster_length
+                    && *reaction != crate::persona::Reaction::Continue
+                    && (ct.is_empty() || key.rsa_modulus_len().is_some_and(|n| ct.len() > n))
+                {
+                    return Err(Fail::react(TlsErrorKind::BadKeyExchange, reaction));
+                }
                 // RFC 5246 §7.4.7.1: never reveal whether decryption failed.
                 let mut fallback = vec![0u8; 48];
                 ctx.env.fill_random(&mut fallback);
@@ -992,6 +1022,7 @@ impl Server12 {
             &hello.client_random,
             &hello.server_random,
             persona,
+            hello.etm,
         )
         .ok_or_else(|| Fail::internal("key setup", persona))?;
         Ok(Keys {
@@ -1182,6 +1213,7 @@ pub(crate) fn key_states(
     client_random: &[u8],
     server_random: &[u8],
     persona: &crate::TlsPersona,
+    etm: bool,
 ) -> Option<(DirState, DirState)> {
     let mac_len = suite.mac.key_len();
     let key_len = suite.bulk.key_len();
@@ -1213,6 +1245,7 @@ pub(crate) fn key_states(
                 mac: suite.mac.hash()?,
                 mac_key,
                 chained_iv: if version <= 0x0301 { Some(iv) } else { None },
+                etm,
             }
         };
         Some(DirState { cipher, seq: 0 })

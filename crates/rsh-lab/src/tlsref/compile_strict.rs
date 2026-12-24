@@ -51,6 +51,9 @@ pub(super) fn strictness(b: &mut Build, obs: &TlsObservation) {
     record_versions(b, obs, s);
     versions(b, obs, s);
     hellos(b, s);
+    extension_types(b, s);
+    second_hello(b, s);
+    plain_faults(b, s);
     sslv2(b, obs, s);
     after_flight(b, s);
     negotiation(b, obs, s);
@@ -100,13 +103,13 @@ fn covered(b: &Build, head: &str) -> bool {
 fn methods(b: &mut Build, obs: &TlsObservation, s: &Strict) {
     let Some(other) = not_tls(b) else { return };
     let mut seen: Vec<(&'static str, Value)> = Vec::new();
-    for (name, head) in [
-        ("method_put", "PUT "),
-        ("method_delete", "DELET"),
+    for (name, method) in [
+        ("method_put", "PUT"),
+        ("method_delete", "DELETE"),
         ("method_patch", "PATCH"),
-        ("method_propfind", "PROPF"),
+        ("method_propfind", "PROPFIND"),
         ("method_trace", "TRACE"),
-        ("method_connect", "CONNE"),
+        ("method_connect", "CONNECT"),
     ] {
         let Some(reply) = s.replies.get(name) else {
             continue;
@@ -122,10 +125,10 @@ fn methods(b: &mut Build, obs: &TlsObservation, s: &Strict) {
             plain_reaction(b, name, reply)
         };
         if let Some(r) = reaction {
-            seen.push((head, r));
+            seen.push((method, r));
         }
     }
-    let unnamed = ["PUT ", "DELET", "PATCH", "PROPF"];
+    let unnamed = ["PUT", "DELETE", "PATCH", "PROPFIND"];
     let mut any = None;
     let mut given = seen
         .iter()
@@ -139,23 +142,23 @@ fn methods(b: &mut Build, obs: &TlsObservation, s: &Strict) {
     }
     let usual = any.clone().unwrap_or_else(|| other.clone());
     let mut rules: Vec<(Value, Vec<&str>)> = Vec::new();
-    let mut add = |head: &'static str, reaction: &Value| match rules
+    let mut add = |method: &'static str, reaction: &Value| match rules
         .iter_mut()
         .find(|(r, _)| r == reaction)
     {
-        Some((_, heads)) => heads.push(head),
-        None => rules.push((reaction.clone(), vec![head])),
+        Some((_, methods)) => methods.push(method),
+        None => rules.push((reaction.clone(), vec![method])),
     };
-    for &(head, ref reaction) in &seen {
-        if *reaction != usual && !covered(b, head) {
-            add(head, reaction);
+    for &(method, ref reaction) in &seen {
+        if *reaction != usual && !covered(b, &format!("{method} ")) {
+            add(method, reaction);
         }
     }
     // A method that is answered as other bytes are must not fall under `any`.
     if any.is_some() {
-        for head in ["GET ", "HEAD ", "POST ", "OPTIO"] {
-            if !covered(b, head) {
-                add(head, &other);
+        for method in ["GET", "HEAD", "POST", "OPTIONS"] {
+            if !covered(b, &format!("{method} ")) {
+                add(method, &other);
             }
         }
     }
@@ -166,9 +169,9 @@ fn methods(b: &mut Build, obs: &TlsObservation, s: &Strict) {
     if !rules.is_empty() {
         let rules: Vec<Value> = rules
             .into_iter()
-            .map(|(reaction, prefixes)| json!({"prefixes": prefixes, "reaction": reaction}))
+            .map(|(reaction, methods)| json!({"methods": methods, "reaction": reaction}))
             .collect();
-        value.insert("prefixed".into(), rules.into());
+        value.insert("named".into(), rules.into());
     }
     if let Some(any) = any {
         value.insert("any".into(), any);
@@ -336,6 +339,109 @@ fn went_on(s: &Strict, probe: &str) -> bool {
     )
 }
 
+/// `use_srtp`, the extension of DTLS the observer sends over TLS.
+const USE_SRTP: u16 = 14;
+/// Read by every server and not asked about twice (`pre_shared_key`, which must come last).
+const PRE_SHARED_KEY: u16 = 41;
+
+/// The extension types the server reads, and those it refuses outright.
+fn extension_types(b: &mut Build, s: &Strict) {
+    if let Some(reply @ (Reply::Alert { .. } | Reply::Closed)) = s.replies.get("use_srtp_over_tls")
+        && let Some(r) = b.reaction(
+            "reactions.refused_extension",
+            "use_srtp_over_tls",
+            reply,
+            false,
+        )
+    {
+        let from = "a hello offering use_srtp, an extension of DTLS";
+        b.put("", "refused_extensions", json!([USE_SRTP]), from);
+        b.put("reactions", "refused_extension", r, from);
+    }
+    if let Some(refused) = &s.recognised_extensions {
+        let mut types = refused.clone();
+        types.push(PRE_SHARED_KEY);
+        types.sort_unstable();
+        types.dedup();
+        b.put(
+            "",
+            "recognised_extensions",
+            json!(types),
+            "the types a second copy of which was refused; pre_shared_key was not asked",
+        );
+    }
+}
+
+/// Refusals of TLS 1.2 hellos and key exchanges by what they plainly hold.
+fn plain_faults(b: &mut Build, s: &Strict) {
+    for (field, probe, from) in [
+        (
+            "empty_server_name",
+            "server_name_empty",
+            "a hello whose server_name extension had no body",
+        ),
+        (
+            "malformed_status_request",
+            "status_request_truncated",
+            "a hello whose status_request ends before its lists",
+        ),
+        (
+            "tls12_pre_shared_key",
+            "tls12_pre_shared_key",
+            "a TLS 1.2 hello offering a pre-shared key",
+        ),
+        (
+            "rsa_premaster_length",
+            "rsa_premaster_empty",
+            "a ClientKeyExchange whose encrypted premaster secret was empty",
+        ),
+    ] {
+        refusal(b, s, field, probe, from);
+    }
+}
+
+/// What the hello after a HelloRetryRequest is held to.
+fn second_hello(b: &mut Build, s: &Strict) {
+    let [shares, early] = ["second_hello_two_shares", "second_hello_early_data"]
+        .map(|probe| s.replies.get(probe).map(|r| (probe, r)));
+    let refused = |r: &Reply| !matches!(r, Reply::Hello { .. } | Reply::Retry { .. });
+    let broken: Vec<_> = [shares, early].into_iter().flatten().collect();
+    if let Some((probe, reply)) = broken.iter().find(|(_, r)| refused(r)) {
+        refusal(
+            b,
+            s,
+            "second_hello_violation",
+            probe,
+            "a second hello with two key shares, and one with early_data",
+        );
+        if broken.iter().any(|(_, other)| other != reply) {
+            b.unknown.push(
+                "reactions.second_hello_violation: two key shares and early_data were answered \
+                 differently in the second hello; taken from the one refused"
+                    .into(),
+            );
+        }
+    }
+    refusal(
+        b,
+        s,
+        "second_hello_without_versions",
+        "second_hello_no_versions",
+        "a second hello without supported_versions",
+    );
+    if let (Some(second), Some(first)) = (
+        s.replies.get("second_hello_trailing"),
+        s.replies.get("trailing_hello_bytes"),
+    ) && second != first
+    {
+        b.unknown.push(
+            "reactions.trailing_hello_bytes: the hello after a HelloRetryRequest was answered \
+             otherwise than the first"
+                .into(),
+        );
+    }
+}
+
 /// Refusals of hellos with one thing wrong.
 fn hellos(b: &mut Build, s: &Strict) {
     refusal(
@@ -452,6 +558,12 @@ fn after_flight(b: &mut Build, s: &Strict) {
             "record_version_change",
             "record_version_change",
             "a handshake record of another version after the server's flight",
+        ),
+        (
+            "unanswered_heartbeat",
+            "heartbeat",
+            "a heartbeat record after the server's TLS 1.2 flight (the engine applies this \
+             after the handshake and in TLS 1.3 too, which is not asked)",
         ),
     ] {
         if !matches!(s.replies.get(probe), Some(Reply::Silent)) {

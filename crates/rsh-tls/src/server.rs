@@ -17,7 +17,9 @@ use crate::hello::{ClientHelloInfo, HelloAnomaly, HelloError};
 use crate::hexser;
 use crate::identity::ServerIdentity;
 use crate::negotiate as neg;
-use crate::persona::{MAX_METHOD_LEN, PrefixedReaction, Reaction, RenegotiationPolicy, TlsPersona};
+use crate::persona::{
+    FirstByteRule, MAX_METHOD_LEN, PrefixedReaction, Reaction, RenegotiationPolicy, TlsPersona,
+};
 use crate::session::SessionCache;
 use crate::stream::{DerivedEnv, RenegCtx, StreamCtx, TlsStream};
 use crate::suites::Bulk;
@@ -341,6 +343,15 @@ async fn plain_reaction<'p, S: rsh_base::Io>(conn: &mut Conn<'p, S>) -> Result<&
         return Ok(reaction);
     }
     if let Some(methods) = &reactions.http_methods {
+        if !methods.named.is_empty()
+            && let Some(method) = spaced_method(conn).await?
+            && let Some(rule) = methods
+                .named
+                .iter()
+                .find(|rule| rule.methods.iter().any(|m| m.as_bytes() == method))
+        {
+            return Ok(&rule.reaction);
+        }
         if let Some(reaction) = prefixed(&methods.prefixed, &conn.rbuf) {
             return Ok(reaction);
         }
@@ -353,25 +364,57 @@ async fn plain_reaction<'p, S: rsh_base::Io>(conn: &mut Conn<'p, S>) -> Result<&
     Ok(&reactions.not_tls)
 }
 
+/// The method token the connection begins with, when a space follows it.
+async fn spaced_method<S: rsh_base::Io>(conn: &mut Conn<'_, S>) -> Result<Option<Vec<u8>>, Fail> {
+    for at in 0..=MAX_METHOD_LEN {
+        if conn.need(at.saturating_add(1)).await.is_err() {
+            return Ok(None);
+        }
+        match conn.rbuf.get(at) {
+            Some(b' ') if at > 0 => return Ok(conn.rbuf.get(..at).map(<[u8]>::to_vec)),
+            Some(b) if b.is_ascii_uppercase() || *b == b'_' || *b == b'-' => {}
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
 /// Whether the connection begins with an HTTP request line: a method token, a space and an
 /// absolute path, or `CONNECT` and a space (its target is a host and port, RFC 9110 §9.3.6).
 async fn method_then_space<S: rsh_base::Io>(conn: &mut Conn<'_, S>) -> Result<bool, Fail> {
-    for at in 0..=MAX_METHOD_LEN {
+    let Some(method) = spaced_method(conn).await? else {
+        return Ok(false);
+    };
+    if method == b"CONNECT" {
+        return Ok(true);
+    }
+    if conn.need(method.len().saturating_add(2)).await.is_err() {
+        return Ok(false);
+    }
+    Ok(conn.rbuf.get(method.len().saturating_add(1)) == Some(&b'/'))
+}
+
+/// Whether the first bytes are plain (by `rule`) and already no request: something other than
+/// a method token, a space or the empty lines before one, within the five bytes a connection
+/// is otherwise judged by.
+async fn cannot_begin_a_request<S: rsh_base::Io>(
+    conn: &mut Conn<'_, S>,
+    rule: &FirstByteRule,
+) -> Result<bool, Fail> {
+    conn.need(1).await?;
+    if conn.rbuf.first().is_none_or(|b| rule.reads_as_tls(*b)) {
+        return Ok(false);
+    }
+    let mut in_method = false;
+    for at in 0_usize..5 {
         if conn.need(at.saturating_add(1)).await.is_err() {
             return Ok(false);
         }
         match conn.rbuf.get(at) {
-            Some(b' ') if at > 0 => {
-                if conn.rbuf.get(..at) == Some(&b"CONNECT"[..]) {
-                    return Ok(true);
-                }
-                if conn.need(at.saturating_add(2)).await.is_err() {
-                    return Ok(false);
-                }
-                return Ok(conn.rbuf.get(at.saturating_add(1)) == Some(&b'/'));
-            }
-            Some(b) if b.is_ascii_uppercase() || *b == b'_' || *b == b'-' => {}
-            _ => return Ok(false),
+            Some(b' ') if in_method => return Ok(false),
+            Some(b'\r' | b'\n') if !in_method => {}
+            Some(b) if b.is_ascii_uppercase() || *b == b'_' || *b == b'-' => in_method = true,
+            _ => return Ok(true),
         }
     }
     Ok(false)
@@ -383,6 +426,13 @@ async fn run<S: rsh_base::Io>(
     cache: Option<&SessionCache>,
 ) -> Result<Established, Fail> {
     let persona = conn.persona;
+    // A server that routes on the first byte reads a plain request as it arrives.
+    if let Some(rule) = persona.reactions.first_byte.as_ref()
+        && cannot_begin_a_request(conn, rule).await?
+    {
+        let reaction = plain_reaction(conn).await?;
+        return Err(Fail::react(TlsErrorKind::NotTls, reaction));
+    }
     // Classify the first bytes before treating them as TLS records.
     conn.need(5).await?;
     let b0 = conn.rbuf.first().copied().unwrap_or(0);
@@ -597,14 +647,31 @@ pub(crate) fn parse_hello(
     body: &[u8],
     record_version: u16,
 ) -> Result<ClientHelloInfo, Fail> {
-    let tolerate = persona.reactions.duplicate_unknown_extension == Some(Reaction::Continue);
-    ClientHelloInfo::parse_with(body, record_version, tolerate)
+    let recognised = (persona.reactions.duplicate_unknown_extension == Some(Reaction::Continue))
+        .then_some(persona.recognised_extensions.as_slice());
+    ClientHelloInfo::parse_with(body, record_version, recognised)
         .map_err(|reason| malformed(persona, reason, lists_no_suite(body)))
 }
 
-/// `reactions.trailing_hello_bytes`: what is wrong with the message itself, found before a
-/// version is chosen.
-fn check_framing(persona: &TlsPersona, ch: &ClientHelloInfo) -> Result<(), Fail> {
+/// `reactions.trailing_hello_bytes` and `reactions.refused_extension`: what is wrong with the
+/// message itself, found before a version is chosen.
+pub(crate) fn check_framing(persona: &TlsPersona, ch: &ClientHelloInfo) -> Result<(), Fail> {
+    if let Some(reaction) = &persona.reactions.refused_extension
+        && *reaction != Reaction::Continue
+        && let Some(found) = ch
+            .extensions
+            .iter()
+            .find(|e| persona.refused_extensions.contains(&e.ext_type))
+    {
+        return Err(Fail::react(
+            TlsErrorKind::MalformedHello {
+                reason: HelloError::MalformedExtension {
+                    ext_type: found.ext_type,
+                },
+            },
+            reaction,
+        ));
+    }
     let trailing = ch
         .anomalies
         .iter()
@@ -622,7 +689,7 @@ fn check_framing(persona: &TlsPersona, ch: &ClientHelloInfo) -> Result<(), Fail>
 
 /// The rules for what a strict server refuses in the body of an extension. They are read once
 /// the version is chosen, so their alerts carry it.
-fn check_oddities<S: rsh_base::Io>(
+pub(crate) fn check_oddities<S: rsh_base::Io>(
     conn: &mut Conn<'_, S>,
     ch: &ClientHelloInfo,
     version: u16,
@@ -636,6 +703,12 @@ fn check_oddities<S: rsh_base::Io>(
         (ch.oddities.empty_list, &r.empty_extension_list),
         (ch.oddities.sni_list, &r.server_name_list),
         (ch.oddities.sni_value, &r.server_name_value),
+        (ch.oddities.sni_no_body, &r.empty_server_name),
+        (ch.oddities.bad_status_request, &r.malformed_status_request),
+        (
+            version < 0x0304 && ch.has_extension(ext::PRE_SHARED_KEY),
+            &r.tls12_pre_shared_key,
+        ),
     ] {
         if let (true, Some(reaction)) = (found, rule)
             && *reaction != Reaction::Continue

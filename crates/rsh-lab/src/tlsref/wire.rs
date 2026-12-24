@@ -336,9 +336,20 @@ pub(crate) async fn exchange_after(
     second: &[u8],
     waits: Waits,
 ) -> Result<Option<Exchange>, LabError> {
+    exchange_if(addr, first, |_| true, second, waits).await
+}
+
+/// [`exchange_after`], sending `second` only when the answer to `first` satisfies `expected`.
+pub(crate) async fn exchange_if(
+    addr: SocketAddr,
+    first: &[u8],
+    expected: impl FnOnce(&Exchange) -> bool,
+    second: &[u8],
+    waits: Waits,
+) -> Result<Option<Exchange>, LabError> {
     let mut stream = connect(addr, waits).await?;
     let flight = send_and_read(&mut stream, first, waits).await;
-    if flight.data.is_empty() || flight.closed {
+    if flight.data.is_empty() || flight.closed || !expected(&flight) {
         return Ok(None);
     }
     Ok(Some(send_and_read(&mut stream, second, waits).await))

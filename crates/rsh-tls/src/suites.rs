@@ -54,6 +54,15 @@ pub(crate) enum Bulk {
 }
 
 impl Bulk {
+    /// Bits of strength, as a server choosing a key exchange to match the cipher counts
+    /// them: the key length, but 112 for three-key 3DES.
+    pub(crate) fn strength_bits(self) -> u16 {
+        match self {
+            Bulk::TripleDesCbc => 112,
+            other => u16::try_from(other.key_len().saturating_mul(8)).unwrap_or(u16::MAX),
+        }
+    }
+
     pub(crate) fn key_len(self) -> usize {
         match self {
             Bulk::Aes128Gcm

@@ -536,6 +536,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
                 &hello.random,
                 &sh.random,
                 &TlsPersona::minimal("client"),
+                sh.extension(ext::ENCRYPT_THEN_MAC).is_some(),
             )
             .ok_or_else(|| broken("keys"))
         };
