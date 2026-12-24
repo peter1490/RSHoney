@@ -11,6 +11,7 @@
 //! nothing more is given to the backend, and no timer of the dialogue runs. The same
 //! recording takes the input behind a dialogue the server ended itself.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -114,6 +115,8 @@ enum Held {
     Data(Vec<u8>, u64, u64),
     /// `IP`, `BRK`, `EC`, `EL` or `EOF`.
     Command(u8),
+    /// An `IAC` sequence that arrived behind a `CR` (`input.command_ends_cr_swallow`).
+    Boundary,
     /// A terminal notification for the backend (session stage only), kept in order with data.
     Notify(BackendInput),
 }
@@ -122,9 +125,23 @@ impl Held {
     fn len(&self) -> usize {
         match self {
             Self::Data(d, ..) => d.len(),
-            Self::Command(_) | Self::Notify(_) => 1,
+            Self::Command(_) | Self::Boundary | Self::Notify(_) => 1,
         }
     }
+}
+
+/// Lines typed while a program could not write that wait for it; more are recorded as
+/// thrown away.
+const TYPED_MAX: usize = 64;
+
+/// What becomes of lines typed while no program reads them.
+#[derive(Clone, Copy)]
+enum Typing {
+    /// A failure delay: they are thrown away. Input of the reads up to `silent` had arrived
+    /// before the delay and is not echoed.
+    Discard { silent: u64 },
+    /// A program is blocked writing to the stopped terminal: they wait for it.
+    Queue,
 }
 
 /// A client that takes nothing more. See the module documentation.
@@ -159,18 +176,28 @@ struct Counters {
     backend_in: u64,
 }
 
-/// Bare CR / LF conversion of backend output, across chunk boundaries.
+/// What the terminal does to the output of a program, across chunk boundaries: CR and LF
+/// conversion, and tab expansion.
 #[derive(Default)]
 struct OutConv {
     last_cr: bool,
     held_cr: bool,
+    /// `Some(raw)`: LF becomes CR LF unless `raw`, whatever `BINARY` says
+    /// (`output.binary_raw_newlines`).
+    raw_newlines: Option<bool>,
+    /// Tabs become spaces to the next multiple of eight; `column` is where the cursor is.
+    expand_tabs: bool,
+    column: u32,
 }
 
 impl OutConv {
     /// Converts `data`; `binary`: the server's `BINARY` is on and the persona sends binary
     /// output unconverted.
     fn push(&mut self, data: &[u8], rules: &OutputRules, binary: bool, out: &mut Vec<u8>) {
-        if binary {
+        let newlines_raw = self.raw_newlines.unwrap_or(binary);
+        let crlf = rules.bare_lf == BareLf::Crlf && !newlines_raw;
+        let crnul = rules.bare_cr == BareCr::CrNul && !binary;
+        if !crlf && !crnul && !self.expand_tabs {
             self.finish(out);
             escape_into(data, out);
             self.last_cr = data.last() == Some(&b'\r');
@@ -182,20 +209,35 @@ impl OutConv {
                 if b == b'\n' {
                     out.extend_from_slice(b"\r\n");
                     self.last_cr = false;
+                    self.column = 0;
                     continue;
                 }
                 out.extend_from_slice(b"\r\0");
             }
             match b {
-                b'\r' if rules.bare_cr == BareCr::CrNul => {
+                b'\r' if crnul => {
                     self.held_cr = true;
+                    self.column = 0;
                     continue;
                 }
-                b'\n' if rules.bare_lf == BareLf::Crlf && !self.last_cr => {
+                b'\n' if crlf && !self.last_cr => {
                     out.extend_from_slice(b"\r\n");
+                }
+                b'\t' if self.expand_tabs => {
+                    let n = 8 - self.column % 8;
+                    out.extend(std::iter::repeat_n(b' ', n as usize));
+                    self.column = self.column.wrapping_add(n);
+                    self.last_cr = false;
+                    continue;
                 }
                 o::IAC => out.extend_from_slice(&[o::IAC, o::IAC]),
                 _ => out.push(b),
+            }
+            match b {
+                b'\r' | b'\n' => self.column = 0,
+                0x08 => self.column = self.column.saturating_sub(1),
+                _ if b >= 0x20 && b != 0x7f => self.column = self.column.wrapping_add(1),
+                _ => {}
             }
             self.last_cr = b == b'\r';
         }
@@ -298,10 +340,30 @@ pub(crate) struct Engine<'a> {
     empty_usernames: u32,
     /// When the first prompt was written.
     prompted_at: Option<Instant>,
-    /// The read whose signal already had its flush mark.
     /// Where in `out` the echo of the pending line began, and the read it belongs to.
     echo_mark: Option<(u64, usize)>,
+    /// The read whose signal already had its flush mark.
     marked_read: Option<u64>,
+    /// Columns of the signal echo at `echo_mark`.
+    signal_columns: u32,
+    /// The server's `BINARY` as last seen, and whether the terminal adds no `CR` to `LF`
+    /// (`output.binary_raw_newlines`).
+    local_binary: bool,
+    raw_newlines: bool,
+    /// `raw_newlines` as the program that now reads a line saw it at its prompt.
+    saved_newlines: bool,
+    /// Options the server has asked the client to perform, and those the client offered
+    /// before it had.
+    asked: [bool; 256],
+    offered_first: [bool; 256],
+    /// The held `LINEMODE SLC` answer is no longer waited for.
+    slc_released: bool,
+    /// Lines typed while a program was blocked writing to the stopped terminal.
+    typed: VecDeque<Completed>,
+    /// `timeouts.login_secs` from its base, and whether it has passed while the program
+    /// could not write.
+    login_deadline: Option<Instant>,
+    login_expired: bool,
 }
 
 enum LoginNext {
@@ -319,6 +381,26 @@ fn io_end(e: &std::io::Error) -> EndReason {
             message: e.to_string(),
         },
     }
+}
+
+/// The part of a line before the first NUL, as a C program reads it.
+fn c_string(line: &[u8]) -> &[u8] {
+    line.split(|b| *b == 0).next().unwrap_or_default()
+}
+
+/// The inverse of [`escape_into`].
+fn unescape(wire: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(wire.len());
+    let mut iac = false;
+    for &b in wire {
+        if iac && b == o::IAC {
+            iac = false;
+            continue;
+        }
+        iac = b == o::IAC;
+        out.push(b);
+    }
+    out
 }
 
 /// The first word of a line: leading blanks and control bytes skipped, ended by the next one.
@@ -419,6 +501,16 @@ impl<'a> Engine<'a> {
             prompted_at: None,
             echo_mark: None,
             marked_read: None,
+            signal_columns: 0,
+            local_binary: false,
+            raw_newlines: false,
+            saved_newlines: false,
+            asked: [false; 256],
+            offered_first: [false; 256],
+            slc_released: false,
+            typed: VecDeque::new(),
+            login_deadline: None,
+            login_expired: false,
         }
     }
 
@@ -494,11 +586,87 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Echo, or what a program wrote, as the terminal sends it: while it adds no `CR` to `LF`,
+    /// the `CR` of the persona's line ends is left out.
+    fn terminal_out(&mut self, bytes: &[u8]) {
+        let bytes = self.terminal_newlines(bytes);
+        escape_into(&bytes, &mut self.out);
+    }
+
+    fn terminal_newlines<'b>(&self, bytes: &'b [u8]) -> Cow<'b, [u8]> {
+        if !self.raw_newlines {
+            return Cow::Borrowed(bytes);
+        }
+        Cow::Owned(
+            bytes
+                .iter()
+                .enumerate()
+                .filter(|(i, b)| **b != b'\r' || bytes.get(i.saturating_add(1)) != Some(&b'\n'))
+                .map(|(_, b)| *b)
+                .collect(),
+        )
+    }
+
+    /// Output of a program on the terminal (`login`, the shell): held while it is stopped.
+    fn program(&mut self, bytes: &[u8]) {
+        let bytes = self.terminal_newlines(bytes);
+        let mut now = Vec::new();
+        self.editor.write_program(&bytes, &mut now);
+        escape_into(&now, &mut self.out);
+    }
+
+    fn program_text(&mut self, t: &Template) {
+        let b = self.render(t);
+        self.program(&b);
+    }
+
+    fn program_opt_text(&mut self, t: Option<&Template>) {
+        if let Some(t) = t {
+            self.program_text(t);
+        }
+    }
+
+    /// Writes what the stopped terminal held for programs, once it runs again.
+    fn release_program(&mut self) {
+        let mut now = Vec::new();
+        self.editor.release_program(&mut now);
+        escape_into(&now, &mut self.out);
+    }
+
+    /// Follows the server's `BINARY`: the terminal is switched with it.
+    fn sync_binary(&mut self) {
+        let binary = self.table.enabled(Side::Local, 0);
+        if self.p.output.binary_raw_newlines && binary != self.local_binary {
+            self.local_binary = binary;
+            self.raw_newlines = binary;
+        }
+    }
+
+    /// A program that has read its line puts back the modes it saw at its prompt.
+    fn restore_modes(&mut self) {
+        if self.p.output.read_restores_modes {
+            self.raw_newlines = self.saved_newlines;
+        }
+    }
+
+    /// Writes what is queued if it is more than `limits.output_buffer_max`: no more input is
+    /// processed before the client has taken it.
+    async fn flush_if_full(&mut self) {
+        if self.out.len() >= self.p.limits.output_buffer_max {
+            self.flush().await;
+        }
+    }
+
     fn send_verb(&mut self, verb: Verb, opt: u8) {
         if self.gone.is_some() {
             return;
         }
         self.out.extend_from_slice(&[o::IAC, verb.byte(), opt]);
+        if verb == Verb::Do
+            && let Some(asked) = self.asked.get_mut(usize::from(opt))
+        {
+            *asked = true;
+        }
         self.emit(TelnetEventKind::Negotiation {
             direction: Direction::Sent,
             verb,
@@ -520,6 +688,7 @@ impl<'a> Engine<'a> {
                     if let Some(v) = self.table.request(side, opt.0, enable) {
                         self.send_verb(v, opt.0);
                     }
+                    self.sync_binary();
                 }
                 OutItem::Sb { option, hex } => {
                     if *option == TelnetOption::TTYPE && hex.0 == [1] {
@@ -546,6 +715,7 @@ impl<'a> Engine<'a> {
                     }
                 }
                 OutItem::DeferredSlc => {
+                    self.slc_released = true;
                     if let Some(payload) = self.deferred_slc.take() {
                         self.send_subneg(TelnetOption::LINEMODE, payload);
                     }
@@ -554,8 +724,6 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Writes what is queued. A failed write is not an error here: the client is then gone,
-    /// and what it had sent is still recorded.
     /// Whether every option of the condition is in the state it names.
     fn holds(&self, w: &When) -> bool {
         let on = |side, opts: &[TelnetOption], want: bool| {
@@ -565,8 +733,21 @@ impl<'a> Engine<'a> {
             && on(Side::Local, &w.not_local, false)
             && on(Side::Remote, &w.remote, true)
             && on(Side::Remote, &w.not_remote, false)
+            && self.unasked(&w.remote_unasked, true)
+            && self.unasked(&w.not_remote_unasked, false)
     }
 
+    /// Whether each option is (`want`) performed by a client that offered it unasked.
+    fn unasked(&self, opts: &[TelnetOption], want: bool) -> bool {
+        opts.iter().all(|x| {
+            (self.offered_first.get(usize::from(x.0)) == Some(&true)
+                && self.table.enabled(Side::Remote, x.0))
+                == want
+        })
+    }
+
+    /// Writes what is queued. A failed write is not an error here: the client is then gone,
+    /// and what it had sent is still recorded.
     async fn flush(&mut self) {
         if self.gone.is_some() {
             self.out.clear();
@@ -722,6 +903,15 @@ impl<'a> Engine<'a> {
         if trailing_nul {
             self.decoder.abandon_command();
         }
+        if self
+            .p
+            .negotiation
+            .framing
+            .as_ref()
+            .is_some_and(|f| f.drop_partial_at_read_end)
+        {
+            self.decoder.abandon_partial();
+        }
         if self.c.bytes_in > self.p.limits.max_input_bytes {
             self.anomaly(
                 AnomalyKind::InputLimit,
@@ -781,7 +971,25 @@ impl<'a> Engine<'a> {
         true
     }
 
+    /// Notes an `IAC` sequence right behind a `CR`, for `input.command_ends_cr_swallow`.
+    fn note_boundary(&mut self) {
+        if !self.p.input.command_ends_cr_swallow {
+            return;
+        }
+        let after_cr = match self.held.back() {
+            Some(Held::Data(d, ..)) => d.last() == Some(&b'\r'),
+            Some(_) => false,
+            None => self.editor.swallow_pending(),
+        };
+        if after_cr {
+            self.hold(Held::Boundary);
+        }
+    }
+
     fn on_token(&mut self, t: Token) {
+        if !matches!(t, Token::Data(_)) {
+            self.note_boundary();
+        }
         match t {
             Token::Data(d) => {
                 if !self.negotiated_any && self.c.bytes_in > 0 && !d.is_empty() {
@@ -897,6 +1105,11 @@ impl<'a> Engine<'a> {
             Verb::Do | Verb::Dont => self.table.state(Side::Local, opt),
         };
         let enabling = matches!(verb, Verb::Will | Verb::Do);
+        let unasked =
+            verb == Verb::Will && before == QState::No && self.asked.get(idx) == Some(&false);
+        if unasked && let Some(first) = self.offered_first.get_mut(idx) {
+            *first = true;
+        }
         if enabling && before == QState::No && matches!(answer, Answer::Always | Answer::Silent) {
             if answer == Answer::Always && !p.negotiation.silent {
                 let positive = if verb == Verb::Will {
@@ -925,9 +1138,15 @@ impl<'a> Engine<'a> {
         {
             self.send_verb(r, opt);
         }
+        self.sync_binary();
         if outcome.changed == Some(true) {
             match verb {
-                Verb::Will => self.send_items(&pol.on_remote_enabled),
+                Verb::Will => self.send_items(
+                    pol.on_remote_enabled_unasked
+                        .as_ref()
+                        .filter(|_| unasked)
+                        .unwrap_or(&pol.on_remote_enabled),
+                ),
                 Verb::Do => {
                     self.send_items(&pol.on_local_enabled);
                     self.close_requested |= pol.close_on_local_enabled;
@@ -944,8 +1163,26 @@ impl<'a> Engine<'a> {
         let opt = TelnetOption(option);
         let enabled =
             self.table.enabled(Side::Remote, option) || self.table.enabled(Side::Local, option);
-        if let Some(seen) = self.sb_seen.get_mut(usize::from(option)) {
+        let answers = self
+            .p
+            .negotiation
+            .answer_prefix
+            .get(&opt)
+            .is_none_or(|x| data.starts_with(&x.0));
+        if answers && let Some(seen) = self.sb_seen.get_mut(usize::from(option)) {
             *seen = true;
+        }
+        if opt == TelnetOption::TTYPE
+            && data.first() != Some(&0)
+            && self.ttype_sent > 0
+            && self
+                .p
+                .negotiation
+                .ttype_cycle
+                .as_ref()
+                .is_some_and(|c| c.other_answer_ends)
+        {
+            self.ttype_done = true;
         }
         let info = subneg::parse(opt, &data);
         if !self.fp.subnegotiated.contains(&opt)
@@ -1053,8 +1290,6 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Persona answers to a client subnegotiation: `subneg_replies`, `charset`, `linemode`,
-    /// and the `START_TLS` request.
     /// One `TERMINAL-TYPE IS` under `ttype_cycle`.
     fn cycle_ttype(&mut self, name: &str) {
         let p = self.p;
@@ -1087,11 +1322,21 @@ impl<'a> Engine<'a> {
     /// The `SB STATUS IS` payload.
     fn status_report(&self) -> Vec<u8> {
         let mut out = vec![0u8];
+        let pending = self
+            .p
+            .negotiation
+            .status
+            .as_ref()
+            .is_some_and(|x| x.pending);
+        let listed = |side, opt| {
+            self.table.enabled(side, opt)
+                || (pending && self.table.state(side, opt) == QState::WantYes)
+        };
         for opt in 0..=u8::MAX {
-            if self.table.enabled(Side::Local, opt) {
+            if listed(Side::Local, opt) {
                 out.extend_from_slice(&[Verb::Will.byte(), opt]);
             }
-            if self.table.enabled(Side::Remote, opt) {
+            if listed(Side::Remote, opt) {
                 out.extend_from_slice(&[Verb::Do.byte(), opt]);
             }
         }
@@ -1109,6 +1354,8 @@ impl<'a> Engine<'a> {
         out
     }
 
+    /// Persona answers to a client subnegotiation: `subneg_replies`, `charset`, `linemode`,
+    /// and the `START_TLS` request.
     fn answer_subneg(&mut self, option: u8, data: &[u8], malformed: bool) {
         let p = self.p;
         for (k, r) in p.negotiation.subneg_replies.iter().enumerate() {
@@ -1327,7 +1574,11 @@ impl<'a> Engine<'a> {
             _ => return,
         };
         self.linemode_answers = self.linemode_answers.saturating_add(1);
-        if rules.defer_slc && payload.first() == Some(&LM_SLC) {
+        if rules.defer_slc
+            && payload.first() == Some(&LM_SLC)
+            && !self.slc_released
+            && self.stage == Stage::Opening
+        {
             self.deferred_slc = Some(payload);
             return;
         }
@@ -1464,7 +1715,16 @@ impl<'a> Engine<'a> {
                 }
             }
             self.flush().await;
+            self.close_if_asked()?;
         }
+    }
+
+    /// The client has asked for the end (`close_on_local_enabled`) and has its answer.
+    fn close_if_asked(&self) -> Result<(), EndReason> {
+        if self.close_requested {
+            return Err(EndReason::ClientClosed);
+        }
+        Ok(())
     }
 
     // --------------------------------------------------------------------------------------
@@ -1501,9 +1761,10 @@ impl<'a> Engine<'a> {
     ) -> Result<(), EndReason> {
         let h = self.h;
         loop {
-            if self.gone.is_some() || self.close_requested {
+            if self.gone.is_some() {
                 return Ok(());
             }
+            self.close_if_asked()?;
             self.within_session().await?;
             if self.answered(answers, subnegotiations) {
                 return Ok(());
@@ -1527,6 +1788,7 @@ impl<'a> Engine<'a> {
     async fn opening(&mut self) -> Result<(), EndReason> {
         let p = self.p;
         for step in &p.negotiation.opening {
+            self.close_if_asked()?;
             match step {
                 crate::persona::OpeningStep::Send(items) => {
                     self.send_items(items);
@@ -1552,7 +1814,7 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        Ok(())
+        self.close_if_asked()
     }
 
     // --------------------------------------------------------------------------------------
@@ -1569,10 +1831,6 @@ impl<'a> Engine<'a> {
         } else {
             &p.input.line_endings
         };
-        let step_newline = (self.stage == Stage::Login)
-            .then(|| p.login.steps.get(self.step))
-            .flatten()
-            .and_then(|s| s.newline_without_echo);
         EditorConfig {
             input: &p.input,
             endings,
@@ -1583,8 +1841,11 @@ impl<'a> Engine<'a> {
                 &p.limits.over_long
             },
             max_gaps: p.limits.max_keystroke_gaps,
-            newline_without_echo: step_newline.unwrap_or(p.input.echo_newline_without_echo),
+            // In the login dialogue the newline of an unechoed line is written by the
+            // program, in `login_line`.
+            newline_without_echo: self.stage != Stage::Login && p.input.echo_newline_without_echo,
             binary: self.table.enabled(Side::Remote, 0),
+            reprint_max: p.limits.reprint_max_bytes,
         }
     }
 
@@ -1714,7 +1975,9 @@ impl<'a> Engine<'a> {
             .filter(|c| **c >= 0x20 && **c != 0x7f && (**c & 0xc0) != 0x80)
             .count();
         self.editor.set_column(u32::try_from(columns).unwrap_or(0));
-        escape_into(&b, &mut self.out);
+        // The program saves the terminal modes it sees when it asks.
+        self.saved_newlines = self.raw_newlines;
+        self.program(&b);
     }
 
     async fn login_line(&mut self, c: Completed) -> Result<LoginNext, EndReason> {
@@ -1725,11 +1988,21 @@ impl<'a> Engine<'a> {
         let step = self.step;
         let password = s.field == Field::Password;
         let echo = self.effective_echo(s.echo);
+        self.restore_modes();
+        // With echo off the newline of a line is written all the same, by the program.
+        let silent_newline = echo == Echo::None && self.newline_without_echo(step);
+        if silent_newline {
+            self.program(&p.input.echo_newline.0);
+        }
         // A discarded password was never offered to the policy, so it stays readable.
         self.line_event(Some(step), &c, password && c.fate != LineFate::Discarded);
         self.send_items(&s.after_line);
         if s.extra_newline_at.is_some_and(|n| c.edited.len() >= n) {
-            self.out.extend_from_slice(&p.input.echo_newline.0);
+            self.program(&p.input.echo_newline.0);
+        }
+        // On a stopped terminal the program is now blocked writing that newline.
+        if silent_newline {
+            self.wait_started(p.login.restart_from).await?;
         }
         if c.fate == LineFate::Discarded {
             if p.login.reprompt_after_discard {
@@ -1741,13 +2014,16 @@ impl<'a> Engine<'a> {
             // BusyBox takes the first character unchecked and reads the rest as a C string:
             // a leading NUL is an empty name, a later one ends the connection.
             let mut lead_nul = false;
+            // What `username_max` bounds: the name, or the line behind its leading blanks.
+            let mut measured = None;
             let name = if p.login.username_first_word {
                 let trimmed = c
                     .edited
                     .iter()
-                    .position(|b| !b.is_ascii_whitespace())
+                    .position(|b| !(b.is_ascii_whitespace() || *b == 0x0b))
                     .and_then(|i| c.edited.get(i..))
                     .unwrap_or_default();
+                measured = Some(trimmed.len());
                 if trimmed.iter().skip(1).any(|b| *b == 0) {
                     return Err(EndReason::Interrupted);
                 }
@@ -1757,6 +2033,8 @@ impl<'a> Engine<'a> {
                 } else {
                     first_word(&c.edited)
                 }
+            } else if p.login.c_strings {
+                c_string(&c.edited).to_vec()
             } else {
                 c.edited
             };
@@ -1772,7 +2050,8 @@ impl<'a> Engine<'a> {
                 self.reprompt();
                 return Ok(LoginNext::Continue);
             }
-            if p.login.username_max.is_some_and(|n| name.len() > n) {
+            let measured = measured.unwrap_or(name.len());
+            if p.login.username_max.is_some_and(|n| measured > n) {
                 self.flush().await;
                 return Err(EndReason::OverLongLine);
             }
@@ -1786,18 +2065,24 @@ impl<'a> Engine<'a> {
             self.username = Some(name);
             self.step = self.step.saturating_add(1);
             if p.login.discard_typeahead.username {
-                self.discard_typeahead(echo);
+                self.discard_typeahead(echo).await;
             }
             return Ok(match self.enter_step() {
                 Some(pr) => LoginNext::Done(pr),
                 None => LoginNext::Continue,
             });
         }
+        // What the login program compares ends at a NUL; the event keeps every byte.
+        let compared = p
+            .login
+            .c_strings
+            .then(|| self.credential_of(s.mechanism.as_deref(), c_string(&c.edited).to_vec()));
         let cred = self.credential_of(s.mechanism.as_deref(), c.edited);
         self.flush().await;
         // A policy is never waited for past the recording of a client that takes nothing
         // more; an answer it has at once still counts.
-        let policy = self.h.auth_policy().check(self.conn, crate::SERVICE, &cred);
+        let asked = compared.as_ref().unwrap_or(&cred);
+        let policy = self.h.auth_policy().check(self.conn, crate::SERVICE, asked);
         let decision = match self.gone.as_ref().map(|g| g.until) {
             Some(until) => tokio::time::timeout_at(until, policy)
                 .await
@@ -1831,32 +2116,265 @@ impl<'a> Engine<'a> {
         self.c.failed = self.c.failed.saturating_add(1);
         if delayed && p.login.failure_delay_ms > 0 {
             let until = Instant::now() + self.failure_delay();
-            self.wait_holding(until, None).await?;
+            self.wait_failure(until, self.attempts.saturating_add(1))
+                .await?;
         }
         let last = self.attempts.saturating_add(1) >= p.login.max_attempts;
         match &p.login.final_failure {
-            Some(t) if last => self.send_text(t),
-            _ => self.send_text(&p.login.failure),
+            Some(t) if last => self.program_text(t),
+            _ => self.program_text(&p.login.failure),
         }
         self.attempts = self.attempts.saturating_add(1);
         self.principal = None;
         self.step = p.login.restart_from;
         if self.attempts >= p.login.max_attempts {
-            self.send_opt_text(p.login.at_limit.as_ref());
+            self.program_opt_text(p.login.at_limit.as_ref());
             self.flush().await;
             if p.login.at_limit_delay_ms > 0 {
                 let until = Instant::now() + Duration::from_millis(p.login.at_limit_delay_ms);
-                self.wait_holding(until, None).await?;
+                self.wait_failure(until, self.attempts).await?;
             }
+            // The program does not end while its last words wait for the start character.
+            self.wait_started(self.step).await?;
             return Err(EndReason::LoginLimit);
         }
         if p.login.discard_typeahead.failure {
-            self.discard_typeahead(Echo::None);
+            self.discard_typed();
+            self.discard_typeahead(Echo::None).await;
         }
         Ok(match self.enter_step() {
             Some(pr) => LoginNext::Done(pr),
             None => LoginNext::Continue,
         })
+    }
+
+    /// The wait after a failure. A terminal (`input.tty`) whose input is flushed at the next
+    /// prompt takes what is typed meanwhile at once; otherwise it is held until the wait ends.
+    async fn wait_failure(&mut self, until: Instant, attempts: u32) -> Result<(), EndReason> {
+        let p = self.p;
+        if p.input.tty.is_none() || !p.login.discard_typeahead.failure {
+            return self.wait_holding(until, None).await;
+        }
+        // The script is followed from where it restarts, to tell passwords from user names.
+        let step = p.login.restart_from;
+        let saved = (self.step, self.username.clone(), self.attempts);
+        self.step = step;
+        self.attempts = attempts;
+        let silent = self.read_seq;
+        let r = self.typing(step, until, silent).await;
+        if let Some(c) = self.editor.flush_input(&p.limits.over_long) {
+            self.record_discarded(c);
+        }
+        (self.step, self.username, self.attempts) = saved;
+        r
+    }
+
+    /// Takes input until `until`: echoed with the line editing and the signals of `step`, and
+    /// thrown away. What had been read up to `silent` is not echoed.
+    async fn typing(&mut self, step: usize, until: Instant, silent: u64) -> Result<(), EndReason> {
+        let h = self.h;
+        loop {
+            // What a client that is gone had sent is recorded after the dialogue.
+            while self.gone.is_none()
+                && let Some(item) = self.pop_held()
+            {
+                self.type_item(step, item, Typing::Discard { silent })
+                    .await?;
+                self.flush_if_full().await;
+            }
+            self.flush().await;
+            self.close_if_asked()?;
+            if self.gone.is_some() {
+                return Ok(());
+            }
+            self.within_session().await?;
+            if Instant::now() >= until {
+                return Ok(());
+            }
+            let sd = self.session_deadline;
+            tokio::select! {
+                biased;
+                _ = h.shutdown_signal() => return Err(EndReason::Shutdown),
+                _ = sleep_until(sd) => return Err(EndReason::SessionLimit),
+                _ = sleep_until(until) => return Ok(()),
+                r = self.rd.read(&mut self.rbuf) => {
+                    self.take_input(r).await?;
+                    self.maybe_start_tls().await?;
+                }
+            }
+        }
+    }
+
+    /// Waits while a program is blocked writing to the stopped terminal. What is typed
+    /// meanwhile is taken with the echo and the signals of `step`; the lines wait for the
+    /// program.
+    async fn wait_started(&mut self, step: usize) -> Result<(), EndReason> {
+        let h = self.h;
+        let p = self.p;
+        let idle = Duration::from_secs(p.timeouts.idle_secs);
+        while self.editor.program_blocked() && self.gone.is_none() {
+            if let Some(item) = self.pop_held() {
+                self.type_item(step, item, Typing::Queue).await?;
+                self.flush_if_full().await;
+                continue;
+            }
+            self.flush().await;
+            self.close_if_asked()?;
+            self.within_session().await?;
+            let sd = self.session_deadline;
+            let ld = self.login_deadline.filter(|_| !self.login_expired);
+            let idle_at = self.last_input + idle;
+            tokio::select! {
+                biased;
+                _ = h.shutdown_signal() => return Err(EndReason::Shutdown),
+                _ = sleep_until(sd) => return Err(EndReason::SessionLimit),
+                _ = sleep_until(ld.unwrap_or(sd)), if ld.is_some() => self.login_timed_out(),
+                _ = sleep_until(idle_at) => {
+                    self.send_opt_text(p.timeouts.idle_text.as_ref());
+                    self.flush().await;
+                    return Err(EndReason::IdleTimeout);
+                }
+                r = self.rd.read(&mut self.rbuf) => {
+                    self.take_input(r).await?;
+                    self.maybe_start_tls().await?;
+                }
+            }
+        }
+        self.end_if_expired().await
+    }
+
+    /// The login time has passed: the program says so, and ends once it could.
+    fn login_timed_out(&mut self) {
+        let p = self.p;
+        self.program_opt_text(p.timeouts.login_text.as_ref());
+        self.login_expired = true;
+    }
+
+    async fn end_if_expired(&mut self) -> Result<(), EndReason> {
+        if self.login_expired && !self.editor.program_blocked() {
+            self.flush().await;
+            return Err(EndReason::LoginTimeout);
+        }
+        Ok(())
+    }
+
+    /// The step whose echo and signals the terminal has while the current prompt is blocked.
+    fn blocked_step(&self) -> usize {
+        match self.p.login.steps.get(self.step) {
+            Some(s) if s.prompt_before_setup => self
+                .step
+                .checked_sub(1)
+                .unwrap_or(self.p.login.restart_from),
+            _ => self.step,
+        }
+    }
+
+    fn step_echo(&self, step: usize) -> Echo {
+        self.p
+            .login
+            .steps
+            .get(step)
+            .map_or(Echo::None, |s| self.effective_echo(s.echo))
+    }
+
+    fn step_action(&self, step: usize, byte: u8) -> SignalAction {
+        self.p
+            .login
+            .steps
+            .get(step)
+            .and_then(|s| s.signals.iter().find(|x| x.byte == byte))
+            .map_or(SignalAction::Flush, |x| x.action)
+    }
+
+    /// Whether the newline of an unechoed line of `step` is written.
+    fn newline_without_echo(&self, step: usize) -> bool {
+        self.p
+            .login
+            .steps
+            .get(step)
+            .and_then(|s| s.newline_without_echo)
+            .unwrap_or(self.p.input.echo_newline_without_echo)
+    }
+
+    /// One piece of held input, taken by the terminal while no program reads it.
+    async fn type_item(&mut self, step: usize, item: Held, mode: Typing) -> Result<(), EndReason> {
+        match item {
+            Held::Data(d, read, ms) => {
+                let silent = matches!(mode, Typing::Discard { silent } if read <= silent);
+                let echo = if silent {
+                    Echo::None
+                } else {
+                    self.step_echo(step)
+                };
+                let cfg = self.editor_config(false);
+                let mut rest: &[u8] = &d;
+                while !rest.is_empty() {
+                    let mut echoed = Vec::new();
+                    let (used, stop) = self.editor.feed(rest, read, ms, echo, &cfg, &mut echoed);
+                    self.push_echo(read, &echoed);
+                    rest = rest.get(used..).unwrap_or(&[]);
+                    match stop {
+                        // No program reads the line, so a signal in the same read still
+                        // takes its echo back.
+                        Some(Stop::Line(c)) => match mode {
+                            Typing::Queue if self.typed.len() < TYPED_MAX => {
+                                self.typed.push_back(c);
+                            }
+                            Typing::Queue => {
+                                self.typed.push_back(c);
+                                self.discard_typed();
+                            }
+                            Typing::Discard { .. } => self.record_discarded(c),
+                        },
+                        Some(Stop::Signal(b)) => self.typed_signal(step, b, read).await?,
+                        Some(Stop::Overflow) => return Err(self.over_long_disconnect().await),
+                        Some(Stop::Eof { .. }) | None => {}
+                    }
+                    if used == 0 {
+                        break;
+                    }
+                }
+            }
+            Held::Command(c @ (o::IP | o::BRK)) => {
+                if self.interrupt_action(c) == InterruptAction::Disconnect {
+                    return Err(EndReason::Interrupted);
+                }
+                self.discard_typed();
+                self.editor.reset();
+            }
+            Held::Command(c) => self.login_command(c)?,
+            Held::Boundary => self.editor.cancel_swallow(),
+            Held::Notify(_) => {}
+        }
+        Ok(())
+    }
+
+    /// A signal character typed while no program reads.
+    async fn typed_signal(&mut self, step: usize, byte: u8, read: u64) -> Result<(), EndReason> {
+        let echo = self.step_echo(step);
+        self.flush_echo(read);
+        self.flush_mark(read);
+        self.signal_echo(read, byte, echo);
+        // The signal threw away what had been typed and not read.
+        self.discard_typed();
+        if self.step_action(step, byte) == SignalAction::Disconnect {
+            self.flush().await;
+            return Err(EndReason::Interrupted);
+        }
+        self.release_program();
+        Ok(())
+    }
+
+    /// Records the queued lines as thrown away, following the script without moving it.
+    fn discard_typed(&mut self) {
+        if self.typed.is_empty() {
+            return;
+        }
+        let saved = (self.step, self.username.clone(), self.attempts);
+        while let Some(c) = self.typed.pop_front() {
+            self.record_discarded(c);
+        }
+        (self.step, self.username, self.attempts) = saved;
     }
 
     /// `failure_delay_ms`, varied by `failure_delay_spread_pct`.
@@ -1885,7 +2403,7 @@ impl<'a> Engine<'a> {
 
     /// Input that was typed ahead and is flushed: echoed as the terminal would have, recorded,
     /// and never used to log in. The script is followed to tell a password from a user name.
-    fn discard_typeahead(&mut self, echo: Echo) {
+    async fn discard_typeahead(&mut self, echo: Echo) {
         if self.held.is_empty() {
             return;
         }
@@ -1896,8 +2414,18 @@ impl<'a> Engine<'a> {
         }
         let mut echoed = Vec::new();
         while let Some(item) = self.pop_held() {
-            let Held::Data(d, read, ms) = item else {
-                continue;
+            if echoed.len() >= self.p.limits.output_buffer_max {
+                self.terminal_out(&echoed);
+                echoed.clear();
+                self.flush().await;
+            }
+            let (d, read, ms) = match item {
+                Held::Data(d, read, ms) => (d, read, ms),
+                Held::Boundary => {
+                    self.editor.cancel_swallow();
+                    continue;
+                }
+                Held::Command(_) | Held::Notify(_) => continue,
             };
             let mut rest: &[u8] = &d;
             while !rest.is_empty() {
@@ -1915,7 +2443,7 @@ impl<'a> Engine<'a> {
             self.record_discarded(c);
         }
         self.editor.reset();
-        escape_into(&echoed, &mut self.out);
+        self.terminal_out(&echoed);
         self.step = step;
         self.username = username;
         self.attempts = attempts;
@@ -1977,10 +2505,23 @@ impl<'a> Engine<'a> {
 
     /// Writes the echo of input of read `read`, remembering where the pending line's began.
     fn push_echo(&mut self, read: u64, echoed: &[u8]) {
+        // What a start character released is on its way: no later signal takes it back.
+        let (released, echoed) = match self.editor.take_released() {
+            Some(at) => {
+                let (released, rest) = echoed.split_at_checked(at).unwrap_or((echoed, &[]));
+                (Some(released), rest)
+            }
+            None => (None, echoed),
+        };
+        if let Some(released) = released {
+            self.terminal_out(released);
+            self.echo_mark = None;
+        }
         if !matches!(self.echo_mark, Some((r, at)) if r == read && at <= self.out.len()) {
             self.echo_mark = Some((read, self.out.len()));
+            self.signal_columns = 0;
         }
-        escape_into(echoed, &mut self.out);
+        self.terminal_out(echoed);
     }
 
     /// A signal flushes the terminal's output: the echo not yet written is lost.
@@ -1993,6 +2534,8 @@ impl<'a> Engine<'a> {
         {
             self.out.truncate(at);
             self.echo_mark = None;
+            self.editor
+                .retreat_column(std::mem::take(&mut self.signal_columns));
         }
     }
 
@@ -2008,61 +2551,67 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// The echo of a signal character.
-    fn signal_echo(&mut self, byte: u8, echo: Echo) {
+    /// The echo of a signal character. A later signal in the same read throws it away again.
+    fn signal_echo(&mut self, read: u64, byte: u8, echo: Echo) {
         let p = self.p;
         if echo != Echo::None
             && let Some(tty) = &p.input.tty
             && let Some(sig) = tty.signals.iter().find(|x| x.byte == byte)
         {
-            escape_into(&sig.echo.0, &mut self.out);
+            let at = self.out.len();
+            self.terminal_out(&sig.echo.0);
             let columns = sig
                 .echo
                 .0
                 .iter()
                 .filter(|b| **b >= 0x20 && **b != 0x7f)
                 .count();
-            self.editor
-                .advance_column(u32::try_from(columns).unwrap_or(0));
+            let columns = u32::try_from(columns).unwrap_or(0);
+            self.editor.advance_column(columns);
+            self.echo_mark = Some((read, at));
+            self.signal_columns = columns;
         }
     }
 
     fn current_echo(&self) -> Echo {
-        self.p
-            .login
-            .steps
-            .get(self.step)
-            .map(|s| self.effective_echo(s.echo))
-            .unwrap_or(Echo::None)
+        self.step_echo(self.step)
     }
 
     async fn login_signal(&mut self, byte: u8, read: u64) -> Result<LoginNext, EndReason> {
-        let p = self.p;
         let echo = self.current_echo();
         self.flush_echo(read);
         self.flush_mark(read);
-        self.signal_echo(byte, echo);
-        let action = p
-            .login
-            .steps
-            .get(self.step)
-            .and_then(|s| s.signals.iter().find(|x| x.byte == byte))
-            .map_or(SignalAction::Flush, |x| x.action);
-        match action {
-            SignalAction::Flush => Ok(LoginNext::Continue),
+        self.signal_echo(read, byte, echo);
+        match self.step_action(self.step, byte) {
+            SignalAction::Flush => {
+                self.release_program();
+                Ok(LoginNext::Continue)
+            }
             SignalAction::Disconnect => {
                 self.flush().await;
                 Err(EndReason::Interrupted)
             }
             SignalAction::Fail => {
-                let cfg = self.editor_config(false);
-                let mut nl = Vec::new();
-                self.editor.newline(echo, &cfg, &mut nl);
-                escape_into(&nl, &mut self.out);
+                self.abandon_line(echo);
                 // The newline is on the wire before the program starts to wait.
                 self.flush().await;
                 self.reject(true).await
             }
+        }
+    }
+
+    /// The newline behind a line the program stops reading before its end.
+    fn abandon_line(&mut self, echo: Echo) {
+        let p = self.p;
+        if echo == Echo::None {
+            if self.newline_without_echo(self.step) {
+                self.program(&p.input.echo_newline.0);
+            }
+        } else {
+            let cfg = self.editor_config(false);
+            let mut nl = Vec::new();
+            self.editor.newline(echo, &cfg, &mut nl);
+            self.terminal_out(&nl);
         }
     }
 
@@ -2094,15 +2643,14 @@ impl<'a> Engine<'a> {
             }
             Some(EofEmpty::Submit) => {
                 let stop = self.editor.end_by_eof(echo, &cfg, &mut echoed);
-                escape_into(&echoed, &mut self.out);
+                self.terminal_out(&echoed);
                 match stop {
                     Stop::Line(c) => self.login_line(c).await,
                     _ => Ok(LoginNext::Continue),
                 }
             }
             Some(EofEmpty::FailNow) => {
-                self.editor.newline(echo, &cfg, &mut echoed);
-                escape_into(&echoed, &mut self.out);
+                self.abandon_line(echo);
                 self.editor.reset();
                 self.reject(false).await
             }
@@ -2130,6 +2678,18 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// What `IP` (or `BRK`) does during the login dialogue.
+    fn interrupt_action(&self, c: u8) -> InterruptAction {
+        let p = self.p;
+        match c {
+            o::BRK => p
+                .commands
+                .break_at_login
+                .unwrap_or(p.commands.interrupt_at_login),
+            _ => p.commands.interrupt_at_login,
+        }
+    }
+
     fn login_command(&mut self, c: u8) -> Result<(), EndReason> {
         let p = self.p;
         let echo = p
@@ -2139,13 +2699,7 @@ impl<'a> Engine<'a> {
             .map(|s| self.effective_echo(s.echo))
             .unwrap_or(Echo::None);
         let cfg = self.editor_config(false);
-        let action = match c {
-            o::BRK => p
-                .commands
-                .break_at_login
-                .unwrap_or(p.commands.interrupt_at_login),
-            _ => p.commands.interrupt_at_login,
-        };
+        let action = self.interrupt_action(c);
         match c {
             o::IP | o::BRK => match action {
                 InterruptAction::Ignore => {}
@@ -2158,12 +2712,12 @@ impl<'a> Engine<'a> {
             o::EC if p.commands.erase_commands => {
                 let mut echo_buf = Vec::new();
                 self.editor.erase_char(echo, &cfg, &mut echo_buf);
-                escape_into(&echo_buf, &mut self.out);
+                self.terminal_out(&echo_buf);
             }
             o::EL if p.commands.erase_commands => {
                 let mut echo_buf = Vec::new();
                 self.editor.kill_line(echo, &cfg, &mut echo_buf);
-                escape_into(&echo_buf, &mut self.out);
+                self.terminal_out(&echo_buf);
             }
             _ => {}
         }
@@ -2177,7 +2731,7 @@ impl<'a> Engine<'a> {
         }
         if p.login.discard_typeahead.first_prompt {
             let echo = self.current_echo();
-            self.discard_typeahead(echo);
+            self.discard_typeahead(echo).await;
         }
         self.send_items(&p.login.before_first_prompt);
         if let Some(pr) = self.enter_step() {
@@ -2189,7 +2743,7 @@ impl<'a> Engine<'a> {
         } else {
             self.start
         };
-        let login_deadline = p.timeouts.login_secs.map(|s| base + Duration::from_secs(s));
+        self.login_deadline = p.timeouts.login_secs.map(|s| base + Duration::from_secs(s));
         let idle = Duration::from_secs(p.timeouts.idle_secs);
         let h = self.h;
         loop {
@@ -2209,15 +2763,26 @@ impl<'a> Engine<'a> {
                     return Ok(pr);
                 }
             }
-            while let Some(item) = self.pop_held() {
+            loop {
+                // While a program is blocked writing, the terminal takes input by itself.
+                if self.editor.program_blocked() {
+                    let step = self.blocked_step();
+                    self.wait_started(step).await?;
+                    if self.editor.program_blocked() {
+                        break;
+                    }
+                }
+                // The lines it took are read in turn once the program runs again.
+                if let Some(c) = self.typed.pop_front() {
+                    if let LoginNext::Done(pr) = self.login_line(c).await? {
+                        return Ok(pr);
+                    }
+                    continue;
+                }
+                let Some(item) = self.pop_held() else { break };
                 match item {
                     Held::Data(d, read, ms) => {
-                        let echo = p
-                            .login
-                            .steps
-                            .get(self.step)
-                            .map(|s| self.effective_echo(s.echo))
-                            .unwrap_or(Echo::None);
+                        let echo = self.current_echo();
                         let cfg = self.editor_config(false);
                         let mut echo_buf = Vec::new();
                         let (used, stop) =
@@ -2245,31 +2810,32 @@ impl<'a> Engine<'a> {
                         }
                     }
                     Held::Command(c) => self.login_command(c)?,
+                    Held::Boundary => self.editor.cancel_swallow(),
                     Held::Notify(_) => {}
                 }
+                self.flush_if_full().await;
             }
+            self.end_if_expired().await?;
             self.flush().await;
-            if self.close_requested {
-                return Err(EndReason::ClientClosed);
-            }
+            self.close_if_asked()?;
             self.within_session().await?;
             if let Some(end) = self.gone.as_ref().map(|g| g.end.clone()) {
-                if !self.read_rest().await {
+                // A blocked program takes nothing more: what is left is only recorded.
+                if self.editor.program_blocked() || !self.read_rest().await {
                     return Err(end);
                 }
                 continue;
             }
             let sd = self.session_deadline;
-            let ld = login_deadline.unwrap_or(sd);
+            let ld = self.login_deadline.filter(|_| !self.login_expired);
             let idle_at = self.last_input + idle;
             tokio::select! {
                 biased;
                 _ = h.shutdown_signal() => return Err(EndReason::Shutdown),
                 _ = sleep_until(sd) => return Err(EndReason::SessionLimit),
-                _ = sleep_until(ld), if login_deadline.is_some() => {
-                    self.send_opt_text(p.timeouts.login_text.as_ref());
-                    self.flush().await;
-                    return Err(EndReason::LoginTimeout);
+                _ = sleep_until(ld.unwrap_or(sd)), if ld.is_some() => {
+                    self.login_timed_out();
+                    self.end_if_expired().await?;
                 }
                 _ = sleep_until(idle_at) => {
                     self.send_opt_text(p.timeouts.idle_text.as_ref());
@@ -2321,6 +2887,8 @@ impl<'a> Engine<'a> {
                                 break;
                             }
                         }
+                        // Flow control is the backend's own affair in this mode.
+                        self.editor.start_output(&mut sink);
                         // Reported with the last chunk: the one that ends them.
                         if let Some(last) = self.pending.back_mut() {
                             last.lines.append(&mut lines);
@@ -2343,13 +2911,17 @@ impl<'a> Engine<'a> {
                     {
                         self.unpop_held(Held::Data(rest.to_vec(), read, ms));
                     }
+                    if matches!(stop, Some(Stop::Line(_))) {
+                        self.restore_modes();
+                    }
                     match stop {
                         None => {}
                         Some(Stop::Overflow) => return Err(self.over_long_disconnect().await),
                         Some(Stop::Signal(b)) => {
                             self.flush_echo(read);
                             self.flush_mark(read);
-                            self.signal_echo(b, echo);
+                            self.signal_echo(read, b, echo);
+                            self.release_program();
                             self.give(BackendInput::Interrupt);
                         }
                         Some(Stop::Eof { empty: true, .. }) => {
@@ -2389,11 +2961,13 @@ impl<'a> Engine<'a> {
                         } else {
                             self.editor.kill_line(echo, &cfg, &mut echo_buf);
                         }
-                        escape_into(&echo_buf, &mut self.out);
+                        self.terminal_out(&echo_buf);
                     }
                     _ => {}
                 },
+                Held::Boundary => self.editor.cancel_swallow(),
             }
+            self.flush_if_full().await;
         }
         Ok(())
     }
@@ -2420,6 +2994,32 @@ impl<'a> Engine<'a> {
         self.p.output.binary_unconverted && self.table.enabled(Side::Local, 0)
     }
 
+    /// Writes what the backend wrote to the terminal: converted, and held while the terminal
+    /// is stopped (in `raw` input mode flow control is the backend's own affair).
+    fn backend_output(&mut self, conv: &mut OutConv, chunk: &[u8], raw: bool) {
+        let p = self.p;
+        self.c.backend_out = self.c.backend_out.saturating_add(chunk.len() as u64);
+        let binary = self.binary_output();
+        conv.raw_newlines = p.output.binary_raw_newlines.then_some(self.raw_newlines);
+        conv.expand_tabs = p.input.tty.as_ref().is_some_and(|t| t.expand_tabs);
+        if conv.expand_tabs {
+            conv.column = self.editor.cursor_column();
+        }
+        if !raw && self.editor.is_stopped() {
+            let mut wire = Vec::new();
+            conv.push(chunk, &p.output, binary, &mut wire);
+            self.editor.write_program(&unescape(&wire), &mut Vec::new());
+        } else {
+            self.release_program();
+            conv.push(chunk, &p.output, binary, &mut self.out);
+        }
+        if conv.expand_tabs && !self.editor.started() {
+            self.editor.set_column(conv.column);
+        }
+        // A shell saves the terminal modes with its prompt.
+        self.saved_newlines = self.raw_newlines;
+    }
+
     async fn session(&mut self, principal: String) -> Result<EndReason, EndReason> {
         let p = self.p;
         self.stage = Stage::Session;
@@ -2428,10 +3028,24 @@ impl<'a> Engine<'a> {
             principal: principal.clone(),
             username: self.username.as_deref().map(lossy),
         });
-        if !p.login.steps.is_empty() {
-            self.send_opt_text(p.login.success.as_ref());
+        let raw_mode = p.session.input_mode == InputMode::Raw;
+        if raw_mode {
+            let mut waiting = Vec::new();
+            self.editor.start_output(&mut waiting);
+            escape_into(&waiting, &mut self.out);
         }
-        self.send_opt_text(p.session.motd.as_ref());
+        // Lines typed while the login program could not write are the session's first.
+        while let Some(c) = self.typed.pop_front() {
+            self.pending.push_back(Pending {
+                input: BackendInput::Line(Bytes::copy_from_slice(&c.edited)),
+                lines: vec![c],
+            });
+        }
+        self.saved_newlines = self.raw_newlines;
+        if !p.login.steps.is_empty() {
+            self.program_opt_text(p.login.success.as_ref());
+        }
+        self.program_opt_text(p.session.motd.as_ref());
         self.flush().await;
         // Nothing is run for a client that is already gone.
         if let Some(g) = &self.gone {
@@ -2458,6 +3072,7 @@ impl<'a> Engine<'a> {
         );
         let mut out_open = true;
         let mut in_open = true;
+        let mut exited: Option<BackendExitReason> = None;
         let mut conv = OutConv::default();
         let idle = p.timeouts.session_idle_secs.map(Duration::from_secs);
         let h = self.h;
@@ -2470,7 +3085,15 @@ impl<'a> Engine<'a> {
             if self.gone.is_some() {
                 break;
             }
+            self.close_if_asked()?;
+            // A program that has ended is still writing while the terminal is stopped.
+            if !self.editor.program_blocked()
+                && let Some(reason) = exited.take()
+            {
+                return Ok(EndReason::BackendExit(reason));
+            }
             self.within_session().await?;
+            let room = self.editor.held_program_len() < p.limits.output_buffer_max;
             let can_read = self.held.is_empty() && self.pending.len() < cap;
             let has_pending = !self.pending.is_empty();
             let sd = self.session_deadline;
@@ -2484,13 +3107,15 @@ impl<'a> Engine<'a> {
                     self.flush().await;
                     return Err(EndReason::SessionIdleTimeout);
                 }
-                exit = &mut fut => {
+                exit = &mut fut, if exited.is_none() => {
                     while let Ok(chunk) = out_rx.try_recv() {
-                        self.c.backend_out = self.c.backend_out.saturating_add(chunk.len() as u64);
-                        let binary = self.binary_output();
-                        conv.push(&chunk, &p.output, binary, &mut self.out);
+                        self.backend_output(&mut conv, &chunk, raw_mode);
                     }
-                    conv.finish(&mut self.out);
+                    let mut tail = Vec::new();
+                    conv.finish(&mut tail);
+                    self.program(&unescape(&tail));
+                    in_open = false;
+                    out_open = false;
                     let reason = match exit {
                         BackendExit::Closed => BackendExitReason::Closed,
                         BackendExit::Refused => BackendExitReason::Refused,
@@ -2501,16 +3126,12 @@ impl<'a> Engine<'a> {
                         bytes_out: self.c.backend_out,
                         bytes_in: self.c.backend_in,
                     });
-                    self.send_opt_text(p.session.exit_text.as_ref());
+                    self.program_opt_text(p.session.exit_text.as_ref());
                     self.flush().await;
-                    return Ok(EndReason::BackendExit(reason));
+                    exited = Some(reason);
                 }
-                chunk = out_rx.recv(), if out_open => match chunk {
-                    Some(chunk) => {
-                        self.c.backend_out = self.c.backend_out.saturating_add(chunk.len() as u64);
-                        let binary = self.binary_output();
-                        conv.push(&chunk, &p.output, binary, &mut self.out);
-                    }
+                chunk = out_rx.recv(), if out_open && room => match chunk {
+                    Some(chunk) => self.backend_output(&mut conv, &chunk, raw_mode),
                     None => out_open = false,
                 },
                 permit = in_tx.reserve(), if has_pending && in_open => match permit {
@@ -2596,6 +3217,11 @@ impl<'a> Engine<'a> {
     async fn record_rest(&mut self, end: &EndReason) {
         // Held input is taken before each read, so that it never fills and is never dropped.
         let read_on = !matches!(end, EndReason::InputLimit | EndReason::Shutdown);
+        while let Some(c) = self.typed.pop_front() {
+            let reason = self.reason_for(end);
+            self.mark_unanswered(reason);
+            self.unserved_login_line(c);
+        }
         loop {
             self.record_held(end);
             if !(read_on && self.read_rest().await) {
@@ -2648,6 +3274,7 @@ impl<'a> Engine<'a> {
                         self.editor.kill_line(Echo::None, &cfg, &mut sink);
                     }
                 }
+                Held::Boundary => self.editor.cancel_swallow(),
                 Held::Command(_) | Held::Notify(_) => {}
             }
         }
@@ -2803,6 +3430,8 @@ mod tests {
             bare_cr: BareCr::CrNul,
             hold_cr_across_chunks: true,
             binary_unconverted: false,
+            binary_raw_newlines: false,
+            read_restores_modes: false,
         };
         let mut c = OutConv::default();
         let mut out = Vec::new();
@@ -2816,10 +3445,46 @@ mod tests {
             bare_cr: BareCr::AsIs,
             hold_cr_across_chunks: true,
             binary_unconverted: false,
+            binary_raw_newlines: false,
+            read_restores_modes: false,
         };
         let mut c = OutConv::default();
         let mut out = Vec::new();
         c.push(b"a\nb\r", &asis, false, &mut out);
         assert_eq!(out, b"a\nb\r");
+    }
+
+    #[test]
+    fn output_tabs_and_raw_newlines() {
+        let rules = OutputRules {
+            bare_lf: BareLf::Crlf,
+            bare_cr: BareCr::CrNul,
+            hold_cr_across_chunks: true,
+            binary_unconverted: true,
+            binary_raw_newlines: true,
+            read_restores_modes: true,
+        };
+        // Tabs run to the next multiple of eight from where the cursor is.
+        let mut c = OutConv {
+            expand_tabs: true,
+            column: 4,
+            ..OutConv::default()
+        };
+        let mut out = Vec::new();
+        c.push(b"a\tb\x08\tc\n\td", &rules, false, &mut out);
+        assert_eq!(out, b"a   b\x08        c\r\n        d");
+        // The server's `BINARY` drops the NUL behind a bare CR; LF follows the terminal mode.
+        let mut c = OutConv {
+            raw_newlines: Some(false),
+            ..OutConv::default()
+        };
+        let mut out = Vec::new();
+        c.push(b"a\rb\n\xff", &rules, true, &mut out);
+        assert_eq!(out, b"a\rb\r\n\xff\xff");
+        assert_eq!(unescape(&out), b"a\rb\r\n\xff");
+        c.raw_newlines = Some(true);
+        let mut out = Vec::new();
+        c.push(b"c\n", &rules, true, &mut out);
+        assert_eq!(out, b"c\n");
     }
 }

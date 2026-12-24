@@ -291,9 +291,14 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 96, ..ProptestConfig::default() })]
 
     #[test]
-    fn captured_personas_survive_terminal_noise(chunks in prop::collection::vec(terminal_noise(), 0..6), busybox in any::<bool>(), login in any::<bool>()) {
+    fn captured_personas_survive_terminal_noise(chunks in prop::collection::vec(terminal_noise(), 0..6), busybox in any::<bool>(), start in 0u8..3) {
         let p = captured(if busybox { "captured-busybox-telnetd-1.37.0" } else { "captured-inetutils-telnetd-2.6" });
-        let prefix: &[u8] = if login { b"jsmith\rNorthwind2026!\r" } else { b"" };
+        // At the first prompt, in the session, or in the wait after a wrong password.
+        let prefix: &[u8] = match start {
+            0 => b"",
+            1 => b"jsmith\rNorthwind2026!\r",
+            _ => b"jsmith\rwrong\r",
+        };
         let (s, events) = run_case(p.clone(), prefix, chunks);
         check_bounds(&p, &s, &events);
     }

@@ -70,8 +70,8 @@ impl AuthPolicy for LabAccounts {
     }
 }
 
-/// What the login shell of the captured account wrote: its prompt, and on `exit` the bytes
-/// its terminal carried before it closed.
+/// What the login shell of the captured account wrote: its prompt, on `exit` the bytes its
+/// terminal carried before it closed, and the output of the one other command replayed.
 #[derive(Clone)]
 struct LabShell {
     prompt: Bytes,
@@ -90,6 +90,10 @@ impl SessionBackend for LabShell {
                     }
                     return BackendExit::Closed;
                 }
+                if matches!(&input, BackendInput::Line(l) if l.as_ref() == br"printf 'a\tb\n'") {
+                    let _ = io.output.send(Bytes::from_static(b"a\tb\n")).await;
+                    let _ = io.output.send(shell.prompt.clone()).await;
+                }
             }
             BackendExit::Closed
         })
@@ -101,6 +105,10 @@ struct Reference {
     shell: LabShell,
     /// Transcripts whose outcome on the real server depends on a race; see PROVENANCE.md.
     races: &'static [&'static str],
+    /// Transcripts of which only the number of bytes the server sent is compared: several
+    /// reprints of a long line in one read, where the kernel's echo buffer had written part
+    /// of the typed line before it overflowed. See PROVENANCE.md.
+    lengths_only: &'static [&'static str],
     /// The range the real server drew its failure delay from, in ms (PAM adds +-50%).
     jitter: Option<(f64, f64)>,
 }
@@ -109,6 +117,7 @@ fn inetutils() -> Reference {
     Reference {
         dir: "captured-inetutils-telnetd-2.6",
         races: &[],
+        lengths_only: &["reprint-ring-four"],
         jitter: Some((900.0, 3100.0)),
         shell: LabShell {
             prompt: Bytes::from_static(
@@ -126,6 +135,7 @@ fn busybox() -> Reference {
         // BusyBox login flushes it. `data-only` recorded the input being used, `early-data`
         // recorded it being thrown away; the engine uses it.
         races: &["early-data"],
+        lengths_only: &["reprint-ring-four"],
         jitter: None,
         shell: LabShell {
             prompt: Bytes::from_static(b"~ $ "),
@@ -251,7 +261,7 @@ async fn replay(r: &Reference, t: &Transcript) -> Result<Vec<TelnetEvent>, Strin
                         Err(_) => return Err(fail("output missing", n, &want, &got)),
                     }
                 }
-                if got != want {
+                if got != want && !r.lengths_only.contains(&t.id.as_str()) {
                     return Err(fail("different output", n, &want, &got));
                 }
                 // The time to the first byte is not compared: it varied between 2 ms and 1 s
@@ -375,10 +385,12 @@ async fn nmap_service_scans_replay() {
 
 #[tokio::test(start_paused = true)]
 async fn real_telnet_client_sessions_replay() {
+    // One session with a client that waits for the server (not on port 23), and two with a
+    // client that speaks first (port 23, without and with `-8`).
     let n = replay_file(&inetutils(), "real-client.json").await;
-    assert_eq!(n, 1);
+    assert_eq!(n, 3);
     let n = replay_file(&busybox(), "real-client.json").await;
-    assert_eq!(n, 1);
+    assert_eq!(n, 3);
 }
 
 async fn events_of(r: &Reference, id: &str) -> Vec<TelnetEvent> {

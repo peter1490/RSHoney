@@ -48,6 +48,13 @@ python3 -I capture.py --show out.json ID...       # readable form
 observations the personas rest on. A full run of each scenario file takes several minutes
 (the login time limits are waited for).
 
+`realclient.py` records the GNU `telnet` client on a pseudo-terminal through a relay on port 23
+of its container (so that the client speaks first):
+
+```sh
+python3 -I realclient.py --target 10.231.20.10:23 --out out.json --id gnu-port-23 -- telnet 127.0.0.1
+```
+
 ## Probe set
 
 `lab/corpus/telnet/` (generator `lab/tools/corpus/sets_telnet.py`).

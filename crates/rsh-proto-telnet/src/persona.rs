@@ -168,6 +168,13 @@ pub struct When {
     /// Options the client does not perform.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_remote: Vec<TelnetOption>,
+    /// Options the client performs and had offered before the server asked for them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_unasked: Vec<TelnetOption>,
+    /// Options the client did not offer before the server asked for them (asked and agreed,
+    /// or not performed at all).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_remote_unasked: Vec<TelnetOption>,
     /// What is sent.
     pub send: Vec<OutItem>,
 }
@@ -383,6 +390,10 @@ pub struct OptionPolicy {
     /// Sent once the client side becomes enabled (e.g. `SB TTYPE SEND`).
     #[serde(default)]
     pub on_remote_enabled: Vec<OutItem>,
+    /// Sent instead of `on_remote_enabled` when the client performs the option before the
+    /// server has asked for it (a client that speaks first).
+    #[serde(default)]
+    pub on_remote_enabled_unasked: Option<Vec<OutItem>>,
     /// The connection ends once the server side becomes enabled (`DO LOGOUT`).
     #[serde(default)]
     pub close_on_local_enabled: bool,
@@ -410,6 +421,10 @@ pub struct Negotiation {
     /// Negotiation beyond `limits.negotiations_per_option`.
     #[serde(default)]
     pub over_budget: OverBudget,
+    /// For `await_negotiation.subnegotiations`: the option has answered only once a payload of
+    /// it starts with these bytes (e.g. `00`, `IS`). Unlisted: any payload answers.
+    #[serde(default)]
+    pub answer_prefix: BTreeMap<TelnetOption, HexBytes>,
     /// Fixed answers to client subnegotiations, by payload prefix.
     #[serde(default)]
     pub subneg_replies: Vec<SubnegReply>,
@@ -451,6 +466,10 @@ pub struct TtypeCycle {
     /// `SEND` requests at most, the first one included (a bound the server may not have).
     #[serde(default = "default_ttype_max")]
     pub max_requests: u8,
+    /// A `TERMINAL-TYPE` payload that is not `IS` ends the cycle, as an answer the server
+    /// stops waiting at. Otherwise it is ignored.
+    #[serde(default)]
+    pub other_answer_ends: bool,
 }
 
 fn default_ttype_max() -> u8 {
@@ -465,6 +484,9 @@ pub struct StatusRules {
     /// Extra entries, sent verbatim inside the subnegotiation.
     #[serde(default)]
     pub suffixes: Vec<StatusSuffix>,
+    /// Options asked for and not yet answered are listed as if they were agreed.
+    #[serde(default)]
+    pub pending: bool,
 }
 
 /// Bytes added to `SB STATUS IS` while an option is enabled.
@@ -492,6 +514,10 @@ pub struct SimpleFraming {
     pub two_byte_commands: Vec<u8>,
     /// Payload bytes of a window size subnegotiation.
     pub naws_payload: u8,
+    /// A sequence of which only part is in a network read is dropped at the end of the read,
+    /// except an `IAC` alone, which waits for the next one.
+    #[serde(default)]
+    pub drop_partial_at_read_end: bool,
 }
 
 /// `IAC x` inside a subnegotiation.
@@ -719,12 +745,16 @@ pub struct InputRules {
     /// as BusyBox `telnetd` does.
     #[serde(default)]
     pub drop_trailing_nul_per_read: bool,
+    /// An `IAC` sequence after a `CR` ending cancels the swallowing of the `LF` or `NUL`
+    /// behind it: what follows the sequence is input like any other.
+    #[serde(default)]
+    pub command_ends_cr_swallow: bool,
 }
 
 /// What a terminal driver does with the input of a canonical line. `erase`, `kill` and
 /// `erase_echo` of [`InputRules`] still apply; erasing takes back as many columns as the echo
 /// of a character used.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TtyRules {
     /// Control bytes are echoed as `^X` (`ECHOCTL`), tab excepted.
@@ -759,6 +789,34 @@ pub struct TtyRules {
     /// (`stty noflsh`). By default it is thrown away with the line.
     #[serde(default)]
     pub no_flush: bool,
+    /// Bytes of reprinted text the terminal's echo buffer holds. What reprinting (`reprint`)
+    /// produces in one read beyond it overwrites the oldest, as Linux's 4096-byte buffer
+    /// does: only the last `total mod echo_buffer` bytes are written.
+    #[serde(default = "default_echo_buffer")]
+    pub echo_buffer: usize,
+    /// Tabs are written as spaces to the next multiple of eight columns, in echo and in the
+    /// session's output (`stty tab3`).
+    #[serde(default)]
+    pub expand_tabs: bool,
+}
+
+impl Default for TtyRules {
+    fn default() -> Self {
+        Self {
+            echo_control: false,
+            word_erase: Vec::new(),
+            reprint: Vec::new(),
+            literal_next: Vec::new(),
+            stop: Vec::new(),
+            start: Vec::new(),
+            eof: Vec::new(),
+            signals: Vec::new(),
+            flush_mark: HexBytes::default(),
+            no_flush: false,
+            echo_buffer: default_echo_buffer(),
+            expand_tabs: false,
+        }
+    }
 }
 
 /// One signal character.
@@ -773,6 +831,10 @@ pub struct SignalChar {
 
 fn yes() -> bool {
     true
+}
+
+fn default_echo_buffer() -> usize {
+    4096
 }
 
 /// Conversion of bare line breaks in backend output.
@@ -811,6 +873,14 @@ pub struct OutputRules {
     /// doubled).
     #[serde(default)]
     pub binary_unconverted: bool,
+    /// While the server's `BINARY` is enabled the terminal does not turn LF into CR LF, for
+    /// echo and for every program on it.
+    #[serde(default)]
+    pub binary_raw_newlines: bool,
+    /// A program that reads a line puts back the terminal modes it saved at its prompt, so a
+    /// change of `binary_raw_newlines` made while it waited is undone once the line is read.
+    #[serde(default)]
+    pub read_restores_modes: bool,
 }
 
 /// What a login step collects.
@@ -867,6 +937,11 @@ pub struct LoginStep {
     /// echo, as util-linux `login` answers a name that filled the terminal's buffer.
     #[serde(default)]
     pub extra_newline_at: Option<usize>,
+    /// The prompt is written before the terminal is switched to this step's echo and signal
+    /// handling: while a stopped terminal holds the prompt, those of the step before still
+    /// apply to what is typed.
+    #[serde(default)]
+    pub prompt_before_setup: bool,
 }
 
 /// What an end-of-file byte does at a login step.
@@ -968,6 +1043,10 @@ pub struct LoginRules {
     /// The environment's `USER` also fills the user-name step on later attempts.
     #[serde(default)]
     pub environ_user_on_retry: bool,
+    /// Names and passwords are C strings to the login program: a `NUL` ends them for the
+    /// policy. The events keep every byte.
+    #[serde(default)]
+    pub c_strings: bool,
     /// A `USER` that arrives while the first user-name prompt waits (nothing typed yet) fills
     /// it and the script moves on. Otherwise only a `USER` received before the prompt counts.
     #[serde(default)]
@@ -1171,6 +1250,15 @@ pub struct Limits {
     /// recorded as they were typed.
     #[serde(default = "default_unserved_credentials_max")]
     pub unserved_credentials_max: u32,
+    /// Bytes of reprinted text (`tty.reprint`) produced per connection; further reprints
+    /// write the key and the newline only. At most 16 MiB.
+    #[serde(default = "default_reprint_max_bytes")]
+    pub reprint_max_bytes: u64,
+    /// Output waiting to be written past which no more input is processed (or read) until it
+    /// has been written; also the backend output held while the terminal is stopped. 1024 to
+    /// 1 MiB.
+    #[serde(default = "default_output_buffer_max")]
+    pub output_buffer_max: usize,
 }
 
 fn default_close_grace_ms() -> u64 {
@@ -1184,6 +1272,13 @@ fn default_close_grace_bytes() -> u64 {
 }
 fn default_unserved_credentials_max() -> u32 {
     64
+}
+
+fn default_reprint_max_bytes() -> u64 {
+    1 << 21
+}
+fn default_output_buffer_max() -> usize {
+    1 << 14
 }
 
 fn default_read_buffer() -> usize {
@@ -1314,7 +1409,17 @@ impl TelnetPersona {
             0,
             1 << 16,
         )?;
+        range("limits.reprint_max_bytes", l.reprint_max_bytes, 0, 1 << 24)?;
+        range(
+            "limits.output_buffer_max",
+            l.output_buffer_max as u64,
+            1024,
+            1 << 20,
+        )?;
         let n = &self.negotiation;
+        if n.answer_prefix.values().any(|x| x.0.len() > 16) {
+            return Err(perr("negotiation.answer_prefix", "at most 16 bytes"));
+        }
         for (k, r) in n.subneg_replies.iter().enumerate() {
             check_items(
                 &format!("negotiation.subneg_replies[{k}].reply"),
@@ -1432,6 +1537,13 @@ impl TelnetPersona {
                 &pol.on_remote_enabled,
                 l.subneg_max,
             )?;
+            if let Some(items) = &pol.on_remote_enabled_unasked {
+                check_items(
+                    &format!("negotiation.options.{opt}.on_remote_enabled_unasked"),
+                    items,
+                    l.subneg_max,
+                )?;
+            }
         }
         let i = &self.input;
         if i.line_endings.is_empty() {
@@ -1446,6 +1558,7 @@ impl TelnetPersona {
             }
         }
         if let Some(t) = &i.tty {
+            range("input.tty.echo_buffer", t.echo_buffer as u64, 64, 65_536)?;
             let chars = t
                 .word_erase
                 .iter()

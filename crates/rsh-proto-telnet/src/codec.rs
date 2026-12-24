@@ -35,6 +35,8 @@ enum State {
     Iac,
     Neg(Verb),
     SbOption,
+    /// `IAC` where the option byte of a subnegotiation belongs.
+    SbOptionIac,
     SbData,
     SbIac,
     /// Simple framing: the third byte of a three-byte sequence.
@@ -80,7 +82,7 @@ impl Decoder {
         self
     }
 
-    /// Whether the decoder is inside a subnegotiation (for end-of-stream reporting).
+    /// Sets a simpler framing than RFC 854's.
     pub fn with_framing(mut self, framing: Option<SimpleFraming>) -> Self {
         self.framing = framing;
         self
@@ -93,10 +95,29 @@ impl Decoder {
         }
     }
 
+    /// Forgets whatever part of a command or subnegotiation has arrived, except an `IAC`
+    /// alone (simple framing that works on one network read at a time).
+    pub fn abandon_partial(&mut self) {
+        if matches!(
+            self.state,
+            State::Neg(_) | State::Third(_) | State::SimpleSb | State::Naws(_)
+        ) {
+            self.state = State::Data;
+            self.sb_buf.clear();
+            self.sb_dropped = 0;
+        }
+    }
+
+    /// Whether the decoder is inside a subnegotiation (for end-of-stream reporting).
     pub fn in_subneg(&self) -> bool {
         matches!(
             self.state,
-            State::SbOption | State::SbData | State::SbIac | State::SimpleSb | State::Naws(_)
+            State::SbOption
+                | State::SbOptionIac
+                | State::SbData
+                | State::SbIac
+                | State::SimpleSb
+                | State::Naws(_)
         )
     }
 
@@ -124,6 +145,34 @@ impl Decoder {
             dropped: std::mem::take(&mut self.sb_dropped),
             malformed,
         });
+    }
+
+    /// `IAC x` (`x` neither `IAC` nor `SE`) inside a subnegotiation.
+    fn iac_in_subneg(&mut self, b: u8, out: &mut Vec<Token>) {
+        match self.iac_mode {
+            SubnegIac::Keep => {
+                self.sb_push(IAC);
+                self.sb_push(b);
+                self.sb_malformed = true;
+                self.state = State::SbData;
+            }
+            SubnegIac::EndAndDrop => {
+                self.sb_end(true, out);
+                self.state = State::Data;
+            }
+            SubnegIac::EndAndProcess => {
+                // `IAC x` ends the subnegotiation; `x` is then processed as a command.
+                self.sb_end(true, out);
+                match Verb::from_byte(b) {
+                    Some(v) => self.state = State::Neg(v),
+                    None if b == SB => self.state = State::SbOption,
+                    None => {
+                        self.state = State::Data;
+                        out.push(Token::Command(b));
+                    }
+                }
+            }
+        }
     }
 
     /// Decodes `input`, appending tokens to `out`. Consecutive data bytes are merged. Returns
@@ -203,10 +252,27 @@ impl Decoder {
                 }
                 State::SbOption => {
                     flush(&mut data, out);
-                    self.sb_option = b;
                     self.sb_buf.clear();
                     self.sb_dropped = 0;
-                    self.state = State::SbData;
+                    if b == IAC {
+                        self.sb_option = IAC;
+                        self.state = State::SbOptionIac;
+                    } else {
+                        self.sb_option = b;
+                        self.state = State::SbData;
+                    }
+                }
+                // Telnet servers treat an `IAC` here as inside the payload: `IAC IAC` is the
+                // option 255, `IAC SE` ends a subnegotiation without an option.
+                State::SbOptionIac => {
+                    if b == IAC {
+                        self.state = State::SbData;
+                    } else if b == SE {
+                        self.sb_end(true, out);
+                        self.state = State::Data;
+                    } else {
+                        self.iac_in_subneg(b, out);
+                    }
                 }
                 State::SbData => {
                     if b == IAC {
@@ -231,31 +297,7 @@ impl Decoder {
                         self.sb_push(IAC);
                         self.state = State::SbData;
                     } else {
-                        match self.iac_mode {
-                            SubnegIac::Keep => {
-                                self.sb_push(IAC);
-                                self.sb_push(b);
-                                self.sb_malformed = true;
-                                self.state = State::SbData;
-                            }
-                            SubnegIac::EndAndDrop => {
-                                self.sb_end(true, out);
-                                self.state = State::Data;
-                            }
-                            SubnegIac::EndAndProcess => {
-                                // `IAC x` ends the subnegotiation; `x` is then processed as a
-                                // command.
-                                self.sb_end(true, out);
-                                match Verb::from_byte(b) {
-                                    Some(v) => self.state = State::Neg(v),
-                                    None if b == SB => self.state = State::SbOption,
-                                    None => {
-                                        self.state = State::Data;
-                                        out.push(Token::Command(b));
-                                    }
-                                }
-                            }
-                        }
+                        self.iac_in_subneg(b, out);
                     }
                 }
             }
@@ -356,6 +398,83 @@ mod tests {
         );
     }
 
+    /// An `IAC` where the option belongs does not become the option, as observed on a real
+    /// server: the subnegotiation ends at once and what follows is input.
+    #[test]
+    fn iac_at_the_option_byte() {
+        let empty = |malformed| Token::Subneg {
+            option: IAC,
+            data: Vec::new(),
+            dropped: 0,
+            malformed,
+        };
+        let t = decode(&[b"ab\xff\xfa\xff\xf0cd"], 64);
+        assert_eq!(
+            t,
+            vec![
+                Token::Data(b"ab".to_vec()),
+                empty(true),
+                Token::Data(b"cd".to_vec()),
+            ]
+        );
+        // `IAC IAC` is the option 255, and its payload is not data.
+        let t = decode(&[b"ab\xff\xfa\xff", b"\xffzz\xff\xf0cd"], 64);
+        assert_eq!(
+            t,
+            vec![
+                Token::Data(b"ab".to_vec()),
+                Token::Subneg {
+                    option: IAC,
+                    data: b"zz".to_vec(),
+                    dropped: 0,
+                    malformed: false
+                },
+                Token::Data(b"cd".to_vec()),
+            ]
+        );
+        // Any other command ends it and is obeyed.
+        let t = decode(&[b"ab\xff\xfa\xff\xf6cd"], 64);
+        assert_eq!(
+            t,
+            vec![
+                Token::Data(b"ab".to_vec()),
+                empty(true),
+                Token::Command(246),
+                Token::Data(b"cd".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn partial_sequences_can_be_dropped_at_the_end_of_a_read() {
+        use crate::persona::SimpleFraming;
+        let mut d = Decoder::new(64).with_framing(Some(SimpleFraming {
+            two_byte_commands: (240..=249).collect(),
+            naws_payload: 4,
+            drop_partial_at_read_end: true,
+        }));
+        let mut data = Vec::new();
+        for c in [
+            &b"ab\xff\xfb"[..],
+            b"xcd",
+            b"\xff\xfa\x1f\x00",
+            b"P",
+            b"\xff",
+            b"\xf9e",
+        ] {
+            let mut out = Vec::new();
+            d.feed(c, &mut out);
+            d.abandon_partial();
+            for t in out {
+                if let Token::Data(x) = t {
+                    data.extend(x);
+                }
+            }
+        }
+        // The `IAC` alone waited for its command.
+        assert_eq!(data, b"abxcdPe");
+    }
+
     #[test]
     fn escaping() {
         let mut out = Vec::new();
@@ -374,6 +493,7 @@ mod tests {
         let framing = SimpleFraming {
             two_byte_commands: (240..=249).collect(),
             naws_payload: 4,
+            drop_partial_at_read_end: false,
         };
         let mut d = Decoder::new(64).with_framing(Some(framing));
         let mut out = Vec::new();
@@ -416,6 +536,7 @@ mod tests {
             let framing = simple.then(|| SimpleFraming {
                 two_byte_commands: (240..=249).collect(),
                 naws_payload: 4,
+                drop_partial_at_read_end: false,
             });
             let mut d = Decoder::new(16).with_framing(framing);
             let total: usize = chunks.iter().map(Vec::len).sum();

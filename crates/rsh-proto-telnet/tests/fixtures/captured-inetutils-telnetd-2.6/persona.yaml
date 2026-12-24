@@ -36,11 +36,14 @@ negotiation:
     - await_negotiation:
         answers: [echo, naws]
     - send:
-        - when: { remote: [lflow], send: [ { raw: { hex: "fffa2103fff000" } } ] }
+        # A client that offered LFLOW before it was asked gets the settings after DO BINARY.
+        - when: { remote: [lflow], not_remote_unasked: [lflow], send: [ { raw: { hex: "fffa2103fff000" } } ] }
         - when: { remote: [echo], send: [ { dont: echo } ] }
         - will: echo
         - when: { not_remote: [linemode], send: [ { do: timing_mark } ] }
         - do: binary
+        - when: { local: [binary], send: [ { wont: binary } ] }
+        - when: { remote_unasked: [lflow], send: [ { raw: { hex: "fffa2103fff000" } } ] }
         - when: { remote: [linemode], send: [ { dont: linemode }, { deferred_slc: true } ] }
         - text: "\r\nLinux 6.18.44-fc-v5705 (nwt-term01.northwind-trading.example) (pts/0)\r\n\r\n"
     - pause_ms: 40
@@ -64,6 +67,8 @@ negotiation:
       remote: accept
       on_remote_enabled:
         - raw: { hex: "fffa220103fff000" }
+      on_remote_enabled_unasked:
+        - raw: { hex: "fffa220110fff000" }
     xdisploc: { local: refuse, remote: accept }
     environ: { local: refuse, remote: accept }
     new_environ: { local: refuse, remote: accept }
@@ -81,7 +86,10 @@ negotiation:
   # A window size for an option that is off changes nothing (the shell keeps 0x0).
   subneg_when_disabled: record_only
   ttype_requests: 0
+  # Display and environment answers count only as IS; any terminal type answer counts.
+  answer_prefix: { xdisploc: "00", new_environ: "00", environ: "00" }
   ttype_cycle:
+    other_answer_ends: true
     known: [ansi, cons25, cygwin, dumb, hurd, linux, mach, mach-bold, mach-color, mach-gnu,
             mach-gnu-color, pcansi, rxvt, rxvt-basic, rxvt-m, rxvt-unicode, rxvt-unicode-256color,
             screen, screen-256color, screen-256color-bce, screen-bce, screen-s, screen-w,
@@ -92,6 +100,7 @@ negotiation:
     slc: { action: ack_supported }
     defer_slc: true
   status:
+    pending: true
     suffixes:
       - remote: lflow
         hex: "fa2101f0fa2103f0"
@@ -105,6 +114,7 @@ input:
   strip_high_bit_unless_binary: true
   binary_cr_keeps_next: true
   echo_beyond_limit: true
+  command_ends_cr_swallow: true
   tty:
     echo_control: true
     word_erase: [0x17]
@@ -121,7 +131,10 @@ input:
 output:
   bare_lf: crlf
   bare_cr: cr_nul
-  binary_unconverted: false
+  # DO BINARY makes telnetd switch LF conversion off; login puts the modes back after a line.
+  binary_unconverted: true
+  binary_raw_newlines: true
+  read_restores_modes: true
 login:
   steps:
     - prompt: "nwt-term01 login: "
@@ -144,6 +157,7 @@ login:
   max_attempts: 5
   at_limit_delay_ms: 5000
   restart_from: 0
+  c_strings: true
   username_from_environ: false
   reject_username_prefix: "-"
   empty_username: accept

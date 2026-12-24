@@ -19,6 +19,7 @@ negotiation:
   framing:
     two_byte_commands: [240, 241, 242, 243, 244, 245, 246, 247, 248, 249]
     naws_payload: 4
+    drop_partial_at_read_end: true
 input:
   line_endings: [cr, lf]
   erase: [0x7f]
@@ -29,8 +30,10 @@ input:
   cr_swallow_same_read_only: true
   drop_trailing_nul_per_read: true
   echo_beyond_limit: true
+  command_ends_cr_swallow: true
   tty:
     echo_control: true
+    expand_tabs: true
     word_erase: [0x17]
     reprint: [0x12]
     literal_next: [0x16]
@@ -57,6 +60,8 @@ login:
       field: password
       echo: none
       newline_without_echo: true
+      # bb_ask writes the prompt before it turns echo off and takes over the signals.
+      prompt_before_setup: true
       eof: { with_text: hold, empty: submit, after_hold: submit }
       signals:
         - { byte: 0x03, action: fail }
@@ -65,6 +70,7 @@ login:
   failure_delay_ms: 3000
   max_attempts: 3
   restart_from: 0
+  c_strings: true
   username_from_environ: false
   empty_username: reprompt
   max_empty_usernames: 10

@@ -10,19 +10,20 @@ Everything in this directory was read from the Golden Lab reference `inetutils-t
 | Lab reference | `lab/refs/inetutils-telnetd-2.6/`, service `busybox`, hostname `nwt-cam01` |
 | Product | BusyBox 1.37.0 `telnetd -F -l /bin/login` with BusyBox `login` |
 | Base image | `busybox:1.37.0-uclibc@sha256:7aa3d3c53cc1ed823c6a5967ebaac87700a5b0766af45ff599dbca3506c8b072` |
-| Image | `rshlab/busybox-telnetd:1.37.0-uclibc`, local build, id `sha256:501480a468be…`, x86_64 |
-| Captured | 2026-12-23, from a client container inside the lab network (no gateway) |
+| Image | `rshlab/busybox-telnetd:1.37.0-uclibc`, local build, x86_64: id `sha256:501480a468be…` for the captures of 2026-12-23; `sha256:0241cb56ed4e…`, rebuilt from the same pinned image, for those of 2026-12-24 |
+| Captured | 2026-12-23, and 2026-12-24 UTC (the conversations added for typing during a delay, tabs, `^S`, commands split between reads, C strings and name lengths, the reprint buffer, and the two client sessions on port 23), from a client container inside the lab network (no gateway) |
 
 ## Files
 
 | File | What | How |
 |---|---|---|
 | `persona.yaml` | The engine persona | Compiled from the observations below |
-| `transcripts.json` | 51 conversations | `lab/refs/inetutils-telnetd-2.6/capture.py` with `scenarios_busybox.py` |
-| `real-client.json` | A login, a wrong password, a login and `exit` typed into the GNU `telnet` client | A recording relay |
+| `transcripts.json` | 93 conversations | `lab/refs/inetutils-telnetd-2.6/capture.py` with `scenarios_busybox.py` |
+| `real-client.json` | A wrong password, a login and `exit` typed into the GNU `telnet` client: one session on a port other than 23 (number not recorded), and `gnu-port-23`, `gnu-port-23-binary` (`-8`) on port 23 of the relay, where the client speaks first | A recording relay; the last two with `lab/refs/inetutils-telnetd-2.6/realclient.py` |
 | `nmap.json` | The 3 connections of `nmap -sT -sV -sC`, which names the server `BusyBox telnetd` | The same relay |
 
-`tests/captured.rs` replays them byte for byte, except `early-data` (below).
+`tests/captured.rs` replays them byte for byte, except `early-data` (below) and `reprint-ring-four`,
+of which only the number of bytes is compared.
 
 ## Where the persona values come from
 
@@ -36,6 +37,14 @@ Everything in this directory was read from the Golden Lab reference `inetutils-t
 | `login` | `three-failures`, `empty-names` (the tenth closes), `name-61`/`name-62`, `space-name`, `nul-inside`, `dash-name`, `pipelined*`, `typed-ahead-after-failure` |
 | `failure_delay_ms` 3000, three attempts | `three-failures`, `unknown-user` |
 | `timeouts` | `silent`, `login-timeout`, `login-timeout-password`: 60 s |
+| `tty.expand_tabs` | `tab-*`: echo and the shell's output alike, to the next multiple of eight from the margin; a tab is erased with one `BS` per column |
+| `framing.drop_partial_at_read_end` | `split-*`: a sequence cut between two reads is dropped, except an `IAC` alone |
+| `command_ends_cr_swallow` | `cr-command-lf` |
+| `prompt_before_setup` on the password step | `stop-typeahead-name`, `stop-typeahead-other`, `stop-intr-blocked`: while `Password: ` is held by `^S`, typed text is echoed and `^C` still ends the connection |
+| Typing while `login` waits after a failure | `delay-type-*` |
+| `^S` holds what programs write, `^Q` releases | `stop-*` |
+| `c_strings`, `username_max`, `username_first_word` | `nul-in-name`, `nul-in-password`, `name-padded-61`, `name-padded-62` (the bound is on the line behind its leading blanks), `name-led-long`, `name-vertical-tab` |
+| `tty.echo_buffer` 4096 (default) | `reprint-ring-four` (3417 bytes; the split between typed echo and reprint is the kernel's and is not reproduced) |
 
 ## What depends on a race, and what was done about it
 

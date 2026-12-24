@@ -17,6 +17,8 @@ pub(crate) struct EditorConfig<'a> {
     pub newline_without_echo: bool,
     /// The client performs `BINARY`.
     pub binary: bool,
+    /// Bytes of reprinted text produced per connection; past it only the key and the newline.
+    pub reprint_max: u64,
 }
 
 impl EditorConfig<'_> {
@@ -61,6 +63,21 @@ pub(crate) enum Stop {
     Eof { empty: bool, after_hold: bool },
 }
 
+/// What the terminal's echo buffer holds of the reprints of one read.
+struct Ring {
+    /// Where in the output the first reprint began.
+    from: usize,
+    /// Up to where `ops` counts.
+    counted: usize,
+    /// Buffer operations since `from`: one per byte, the `CR` added to a newline excepted.
+    ops: usize,
+    /// Positions of the second byte of each `^X` written by a reprint.
+    pairs: Vec<usize>,
+}
+
+/// Output of the programs on the terminal held while it is stopped is cut here.
+const HELD_PROGRAM_MAX: usize = 1 << 20;
+
 #[derive(Default)]
 pub(crate) struct LineEditor {
     /// Columns the echo of each byte of `buf` used.
@@ -72,6 +89,15 @@ pub(crate) struct LineEditor {
     literal: bool,
     stopped: bool,
     held_echo: Vec<u8>,
+    /// What programs wrote while the terminal was stopped.
+    held_program: Vec<u8>,
+    /// In the output of the running [`Self::feed`]: where its own echo began, and where the
+    /// output released by a start character ended.
+    feed_from: usize,
+    released_to: Option<usize>,
+    ring: Option<Ring>,
+    /// Reprinted bytes of this connection.
+    reprinted: u64,
     held_eof: bool,
     typed_since_eof: bool,
     swallow_read: u64,
@@ -105,6 +131,28 @@ impl LineEditor {
         self.widths.iter().map(|w| u32::from(*w)).sum()
     }
 
+    /// Where the cursor is: the column the line started at plus its echo.
+    pub fn cursor_column(&self) -> u32 {
+        self.column.wrapping_add(self.line_columns())
+    }
+
+    /// Echo outside the line was taken back.
+    pub fn retreat_column(&mut self, columns: u32) {
+        self.column = self.column.saturating_sub(columns);
+    }
+
+    /// Whether an `LF` or `NUL` of a `CR` ending is still to be swallowed.
+    pub fn swallow_pending(&self) -> bool {
+        self.swallow
+    }
+
+    /// Restarts a stopped terminal and writes what it held.
+    pub fn start_output(&mut self, out: &mut Vec<u8>) {
+        self.stopped = false;
+        out.append(&mut self.held_echo);
+        out.append(&mut self.held_program);
+    }
+
     /// The column the next line starts at: a prompt was written.
     pub fn set_column(&mut self, column: u32) {
         self.column = column;
@@ -121,6 +169,65 @@ impl LineEditor {
         let kept = self.earlier_columns.min(self.line_columns());
         self.advance_column(kept);
         self.reset();
+        // A signal character also restarts stopped output, without the echo that waited.
+        self.stopped = false;
+        self.held_echo.clear();
+    }
+
+    /// Whether the terminal's output is stopped.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Whether a program is blocked writing to the stopped terminal.
+    pub fn program_blocked(&self) -> bool {
+        self.stopped && !self.held_program.is_empty()
+    }
+
+    /// Bytes of program output waiting for the start character.
+    pub fn held_program_len(&self) -> usize {
+        self.held_program.len()
+    }
+
+    /// Output of a program on the terminal: written, or held while the terminal is stopped.
+    pub fn write_program(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        if self.stopped {
+            let room = HELD_PROGRAM_MAX.saturating_sub(self.held_program.len());
+            self.held_program
+                .extend_from_slice(bytes.get(..bytes.len().min(room)).unwrap_or_default());
+        } else {
+            self.release_program(out);
+            out.extend_from_slice(bytes);
+        }
+    }
+
+    /// Writes what programs had held, once the terminal runs again.
+    pub fn release_program(&mut self, out: &mut Vec<u8>) {
+        if !self.stopped {
+            out.append(&mut self.held_program);
+        }
+    }
+
+    /// Where the output released during the last [`Self::feed`] ends, if it released any.
+    pub fn take_released(&mut self) -> Option<usize> {
+        self.released_to.take()
+    }
+
+    /// An `IAC` sequence came between a `CR` ending and what follows it.
+    pub fn cancel_swallow(&mut self) {
+        self.swallow = false;
+    }
+
+    /// The program throws away what was typed and not read: the line, which is returned, but
+    /// not the terminal's pending literal-next.
+    pub fn flush_input(&mut self, over: &OverLong) -> Option<Completed> {
+        let (literal, swallow, swallow_read) = (self.literal, self.swallow, self.swallow_read);
+        let line = self.take_unterminated(over);
+        self.reset();
+        self.literal = literal;
+        self.swallow = swallow;
+        self.swallow_read = swallow_read;
+        line
     }
 
     fn note_byte(&mut self, b: u8, read: u64, now_ms: u64, cfg: &EditorConfig<'_>) {
@@ -215,15 +322,17 @@ impl LineEditor {
 
     /// Columns the echo of `b` uses when it follows what is in the line.
     fn width_of(&self, b: u8, cfg: &EditorConfig<'_>) -> u8 {
+        Self::width_at(b, self.column.wrapping_add(self.line_columns()), cfg)
+    }
+
+    /// Columns the echo of `b` uses at output column `column`.
+    fn width_at(b: u8, column: u32, cfg: &EditorConfig<'_>) -> u8 {
         if cfg.tty().is_none() {
             return 1;
         }
         let control = b < 0x20 || b == 0x7f;
         match b {
-            b'\t' => {
-                let col = self.column.wrapping_add(self.line_columns());
-                u8::try_from(8 - col % 8).unwrap_or(8)
-            }
+            b'\t' => u8::try_from(8 - column % 8).unwrap_or(8),
             _ if control => {
                 if cfg.echo_control() {
                     2
@@ -235,8 +344,12 @@ impl LineEditor {
         }
     }
 
-    /// Writes the echo of one byte of the line.
-    fn echo_byte(b: u8, echo: Echo, cfg: &EditorConfig<'_>, out: &mut Vec<u8>) {
+    /// Writes the echo of one byte of the line, which uses `width` columns.
+    fn echo_byte(b: u8, width: u8, echo: Echo, cfg: &EditorConfig<'_>, out: &mut Vec<u8>) {
+        if b == b'\t' && echo == Echo::Chars && cfg.tty().is_some_and(|t| t.expand_tabs) {
+            out.extend(std::iter::repeat_n(b' ', usize::from(width)));
+            return;
+        }
         let is_printable = printable(b, cfg.input.high_bytes_printable);
         match echo {
             Echo::None => {}
@@ -311,10 +424,76 @@ impl LineEditor {
         if echo == Echo::None {
             return;
         }
-        Self::echo_byte(key, echo, cfg, out);
+        let size = cfg.tty().map_or(0, |t| t.echo_buffer).max(64);
+        let start = out.len();
+        let ring = self.ring.get_or_insert_with(|| Ring {
+            from: start,
+            counted: start,
+            ops: 0,
+            pairs: Vec::new(),
+        });
+        let caret = |b: u8, out: &Vec<u8>, pairs: &mut Vec<usize>| {
+            if (b < 0x20 || b == 0x7f) && b != b'\t' && cfg.echo_control() {
+                pairs.push(out.len().saturating_sub(1));
+            }
+        };
+        Self::echo_byte(key, 1, echo, cfg, out);
+        caret(key, out, &mut ring.pairs);
         out.extend_from_slice(&cfg.input.echo_newline.0);
-        for &b in &self.buf {
-            Self::echo_byte(b, echo, cfg, out);
+        // The line starts again at the left margin.
+        self.column = 0;
+        if self.reprinted < cfg.reprint_max {
+            let mut column = 0u32;
+            for (&b, width) in self.buf.iter().zip(self.widths.iter_mut()) {
+                *width = Self::width_at(b, column, cfg);
+                column = column.wrapping_add(u32::from(*width));
+                Self::echo_byte(b, *width, echo, cfg, out);
+                caret(b, out, &mut ring.pairs);
+            }
+        }
+        self.reprinted = self
+            .reprinted
+            .saturating_add(out.len().saturating_sub(start) as u64);
+        Self::overwrite(ring, size, out);
+    }
+
+    /// A terminal's echo buffer of `size` operations: once more than that waits, the oldest
+    /// are overwritten and only the last `total mod size` are written out.
+    fn overwrite(ring: &mut Ring, size: usize, out: &mut Vec<u8>) {
+        let is_cr = |out: &[u8], at: usize| {
+            out.get(at) == Some(&b'\r') && out.get(at.saturating_add(1)) == Some(&b'\n')
+        };
+        let new = (ring.counted..out.len())
+            .filter(|at| !is_cr(out, *at))
+            .count();
+        ring.ops = ring.ops.saturating_add(new);
+        ring.counted = out.len();
+        if ring.ops < size {
+            return;
+        }
+        let lost = ring.ops - ring.ops % size;
+        let (mut at, mut skipped) = (ring.from, 0usize);
+        while skipped < lost && at < out.len() {
+            if !is_cr(out, at) {
+                skipped = skipped.saturating_add(1);
+            }
+            at = at.saturating_add(1);
+        }
+        // Half of a `^X` left at the front is the control byte itself.
+        if ring.pairs.binary_search(&at).is_ok()
+            && let Some(b) = out.get_mut(at)
+        {
+            *b ^= 0x40;
+        }
+        let cut = at.saturating_sub(ring.from);
+        if at <= out.len() && ring.from <= at {
+            out.drain(ring.from..at);
+        }
+        ring.ops = ring.ops.saturating_sub(skipped);
+        ring.counted = ring.counted.saturating_sub(cut);
+        ring.pairs.retain(|p| *p > at);
+        for p in &mut ring.pairs {
+            *p = p.saturating_sub(cut);
         }
     }
 
@@ -343,14 +522,15 @@ impl LineEditor {
                 return Some(Stop::Overflow);
             }
             if cfg.input.echo_beyond_limit {
-                Self::echo_byte(b, echo, cfg, out);
+                let w = self.width_of(b, cfg);
+                Self::echo_byte(b, w, echo, cfg, out);
             }
             return None;
         }
         let w = self.width_of(b, cfg);
         self.widths.push(w);
         self.buf.push(b);
-        Self::echo_byte(b, echo, cfg, out);
+        Self::echo_byte(b, w, echo, cfg, out);
         None
     }
 
@@ -397,14 +577,18 @@ impl LineEditor {
         cfg: &EditorConfig<'_>,
         out: &mut Vec<u8>,
     ) -> (usize, Option<Stop>) {
-        let from = out.len();
+        self.feed_from = out.len();
+        self.released_to = None;
+        self.ring = None;
         let r = self.feed_inner(data, read, now_ms, echo, cfg, out);
+        self.ring = None;
         if self.stopped {
             // Output is stopped: what this call echoed waits for the start character.
             let room = cfg
                 .line_max
                 .saturating_mul(4)
                 .saturating_sub(self.held_echo.len());
+            let from = self.released_to.unwrap_or(self.feed_from).min(out.len());
             let new = out.get(from..).unwrap_or_default();
             self.held_echo
                 .extend_from_slice(new.get(..new.len().min(room)).unwrap_or_default());
@@ -455,12 +639,23 @@ impl LineEditor {
                 if let Some(s) = self.add_char(b, echo, cfg, out) {
                     return (used, Some(s));
                 }
+                if b == b'\r' {
+                    // The `LF` or `NUL` behind it belongs to the `CR` all the same.
+                    self.swallow = !(cfg.input.binary_cr_keeps_next && cfg.binary);
+                    self.swallow_read = read;
+                }
                 continue;
             }
             if let Some(tty) = cfg.tty() {
                 if tty.start.contains(&b) {
-                    self.stopped = false;
-                    out.append(&mut self.held_echo);
+                    if std::mem::take(&mut self.stopped) {
+                        // The echo that waited goes before this read's; then the programs'.
+                        let at = self.released_to.unwrap_or(self.feed_from).min(out.len());
+                        out.splice(at..at, std::mem::take(&mut self.held_echo));
+                        out.append(&mut self.held_program);
+                        self.released_to = Some(out.len());
+                        self.ring = None;
+                    }
                     continue;
                 }
                 if tty.stop.contains(&b) {
@@ -541,6 +736,7 @@ mod tests {
             binary_cr_keeps_next: false,
             echo_beyond_limit: false,
             drop_trailing_nul_per_read: false,
+            command_ends_cr_swallow: false,
         }
     }
 
@@ -559,6 +755,7 @@ mod tests {
             max_gaps: 4,
             newline_without_echo: rules.echo_newline_without_echo,
             binary: false,
+            reprint_max: 1 << 20,
         };
         let mut e = LineEditor::default();
         let mut out = Vec::new();
@@ -688,6 +885,8 @@ mod tests {
                 }],
                 flush_mark: HexBytes::default(),
                 no_flush: false,
+                echo_buffer: 4096,
+                expand_tabs: false,
             }),
             ..rules(vec![])
         }
@@ -708,6 +907,7 @@ mod tests {
             max_gaps: 4,
             newline_without_echo: false,
             binary: false,
+            reprint_max: 1 << 20,
         };
         if let Some(column) = column {
             e.set_column(column);
