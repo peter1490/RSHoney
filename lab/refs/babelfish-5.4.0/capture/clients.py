@@ -90,6 +90,42 @@ except pyodbc.Error as e:
 conn.close()
 '''
 
+# The catalog functions of ODBC and `callproc` of a DB-API driver, which call by name.
+CATALOG = r'''
+import pyodbc, pytds
+conn = pyodbc.connect("DRIVER={FreeTDS};SERVER=127.0.0.1;PORT=1433;UID=babelfish_user;"
+                      "PWD=LabTds-2026;DATABASE=northwind;TDS_Version=7.4", autocommit=True)
+cur = conn.cursor()
+def show(label, run):
+    try:
+        cur2 = run()
+        print(label, [tuple(r) for r in cur2.fetchall()][:4])
+        while cur2.nextset():
+            pass
+    except Exception as e:
+        print(label, type(e).__name__, e.args)
+show("tables", lambda: cur.tables())
+show("tables shipments", lambda: cur.tables(table="shipments"))
+show("columns", lambda: cur.columns(table="shipments"))
+show("columns nope", lambda: cur.columns(table="nope"))
+show("procedures", lambda: cur.procedures())
+show("types", lambda: cur.getTypeInfo())
+show("primary keys", lambda: cur.primaryKeys("shipments"))
+show("foreign keys", lambda: cur.foreignKeys("shipments"))
+show("statistics", lambda: cur.statistics("shipments"))
+conn.close()
+with pytds.connect(server="127.0.0.1", port=1433, user="babelfish_user", password="LabTds-2026",
+                   database="northwind", autocommit=True) as conn:
+    with conn.cursor() as cur:
+        for name, args in [("sp_who", ()), ("sp_databases", ()), ("sp_nope", ()),
+                           ("sp_help", ()), ("master..sp_who", ())]:
+            try:
+                cur.callproc(name, args)
+                print(name, cur.fetchall()[:3])
+            except Exception as e:
+                print(name, type(e).__name__, getattr(e, "number", None), e)
+'''
+
 # go-sqlcmd (the MIT-licensed sqlcmd), built by run.sh and mounted here.
 SQLCMD = [os.environ.get("SQLCMD", "/opt/sqlcmd/sqlcmd"), "-S", "127.0.0.1,1433", "-U", USER, "-P", PASSWORD, "-C"]
 SQLCMD_SESSION = """SELECT @@VERSION
@@ -130,6 +166,7 @@ SCENARIOS = {
     "nmap_version": (NMAP + ["-sV"], "", {}),
     "pytds": (["python3", "-B", "-c", PYTDS], "", {}),
     "pyodbc": (["python3", "-B", "-c", PYODBC], "", {}),
+    "catalog": (["python3", "-B", "-c", CATALOG], "", {}),
 }
 
 

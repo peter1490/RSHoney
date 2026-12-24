@@ -143,8 +143,8 @@ rejected, and `validate()` checks consistency. Sections:
 | `prelogin` | `response` items `{token, value: {hex}\|encryption\|{random: {len}}\|omit, when}`, `order` (`persona`/`client`), `unlisted` (`omit`/`empty`), `max_options`, reactions `on_empty`, `on_empty_payload`, `on_unterminated`, `on_malformed`, `on_repeat`, `without_prelogin`, `legacy_login`, `unexpected`, and by packet type `before_prelogin`, `before_login` |
 | `encryption` | `answers: [{client, answer, mode, reply}]`, `otherwise`, `missing`, `mask_client_cert_bit` |
 | `tls` | `handshake_packet_type`, `handshake_packet_size`, `strict` (`disabled`/`accept`/`require`), `strict_violation`, `accept_raw_records` (optional, default `false`) |
-| `login` | `malformed`, `malformed_short`, `malformed_empty`, `field_limit {max_chars, reaction}` (longer LOGIN7 names and passwords), version rules (`min_client`, `max_client`), `login_ack`, `success` token list, databases, language, `packet_size` rule (with `multiple_of`), `feature_acks`, `failures.*` `{tokens, delay, close, logged_state}` (among them `empty_password`, `password_change`), `lockout`, `sspi` (`ignore_empty`), `fedauth`, `ignore_fedauth` |
-| `session` | token lists for `use_database`, `use_unknown_database`, `set_batch`, `set_batch_more`, `set_language`, begin/commit/rollback, `commit_without_transaction`, `rollback_without_transaction`, `tm_*` (with `tm_begin_isolation`, `tm_save`, `tm_unknown`), `attention`, `reset_ack`, `miss`, `rpc_miss`, `unknown_proc_id`, `batch_odd_length`, `rpc_unknown_type`; `prepared {max_statements, unknown_handle}`, `transaction_ids {first, step}`, `honour_ignore_status`; reactions `malformed`, `unexpected`; and the optional blocks of the table below |
+| `login` | `malformed`, `malformed_short`, `malformed_empty`, `field_limit {max_chars, reaction}` (longer LOGIN7 names and passwords), `embedded_nul` (optional: the reaction to a NUL in a name or password), version rules (`min_client`, `max_client`), `login_ack`, `success` token list, databases, language, `packet_size` rule (with `multiple_of`), `feature_acks`, `failures.*` `{tokens, delay, close, logged_state}` (among them `empty_password`, `password_change`), `lockout`, `sspi` (`ignore_empty`), `fedauth`, `ignore_fedauth` |
+| `session` | token lists for `use_database`, `use_unknown_database`, `set_batch`, `set_batch_more`, `set_language`, begin/commit/rollback, `commit_without_transaction`, `rollback_without_transaction`, `tm_*` (with `tm_begin_isolation`, `tm_save`, `tm_unknown`), `attention`, `reset_ack`, `miss`, `rpc_miss`, `unknown_proc_id`, `batch_odd_length`, `rpc_unknown_type`; `prepared {max_statements, unknown_handle, handle_not_int}`, `rpc_parameter_types`, `proc_id_answers`, `transaction_ids {first, step}`, `honour_ignore_status`; reactions `malformed`, `unexpected`; and the optional blocks of the table below |
 | `limits` | `max_unheard_logins` (32): login records of a connection nothing is said to any more; packet length (and `packet_len_is_packet_size`), message bytes, messages (pre-login and login ones among them), input bytes, RPC calls, params, value bytes, headers, features, event text, `close_grace_ms` (2,000) and `close_grace_bytes` (256 KiB): how long and how much is still read from a client that can no longer be answered; `max_answer_bytes` (16 MiB): once an RPC message's answer is this long its further calls are recorded, not answered (anomaly `limit_reached`) |
 | `timeouts` | `login_secs`, `idle_secs` (0 = none), `session_secs`, `write_secs`, `tls_handshake_secs` |
 | `pacing` | `prelogin`, `login`, `batch`, `miss` delays `{min_ms, max_ms}` |
@@ -158,12 +158,15 @@ statement kind, `rpc_miss` for every call that no exchange answers):
 | field | what it says |
 |---|---|
 | `set_language_any` | every `SET LANGUAGE`, in any batch, is answered with `set_language`; the language stays |
-| `set_options {known, isolation_levels, unknown, answers}` | the words `SET` takes; an unknown one gets `unknown`, another isolation level goes to the responder, `answers` gives single statements (by their first word) tokens of their own |
+| `set_options {known, isolation_levels, unknown, answers, switches, counts}` | the words `SET` takes; an unknown one gets `unknown`, another isolation level goes to the responder, `answers` gives single statements (by their first word) tokens of their own; an option in `switches` takes `ON` or `OFF` only, one in `counts` an unsigned number (anything else goes to the responder) |
 | `honour_nocount` | under `SET NOCOUNT ON` no `DONE` says that its row count is valid |
 | `transaction_manager` | transaction-manager requests: ends without a transaction, begin-new flags (`*_and_begin`), isolation levels, savepoints (`max_savepoints`), names of an odd length, short requests |
-| `error_in_transaction {keep, silent, notice}` | an error ends the open transaction unless its number is in `keep`; `notice` says so unless the message holds one of `silent` |
+| `error_in_transaction {keep, silent, notice, keep_on_miss}` | an error ends the open transaction unless its number is in `keep`; `notice` says so unless the message holds one of `silent`; with `keep_on_miss` a statement nothing knows leaves it open |
+| `batch_transaction_names {max_length, …, max_savepoints}` | `SAVE TRAN` and names after `BEGIN` and `ROLLBACK` in batches: save points, too long names, variables, names there are not |
+| `rollback_consumes_savepoint` | a rollback to a save point forgets it |
+| `honour_rowcount` | `SET ROWCOUNT n` limits every result to `n` rows |
 | `reset_skip_transaction {tokens, close_next_in_transaction}` | the reset that keeps the transaction is refused |
-| `rpc_statement {qualifiers, success, success_with_handle, statement_errors, minimum_parameters, too_few_parameters, not_text}` | `sp_executesql`, `sp_prepare`, `sp_prepexec`, `sp_execute` and `sp_unprepare` run their statement as a batch would (builtins, exchanges, miss) in the frame of a procedure; `qualifiers` name those procedures too; a failed preparation hands out no handle |
+| `rpc_statement {qualifiers, success, success_with_handle, statement_errors, minimum_parameters, too_few_parameters, not_text}` | `sp_executesql`, `sp_prepare`, `sp_prepexec`, `sp_execute` and `sp_unprepare` run their statement as a batch would (builtins, exchanges, miss) in the frame of a procedure; `qualifiers` name those procedures too; a failed preparation hands out no handle; a call by name without any parameter goes to the responder first and gets `too_few_parameters` if it says nothing |
 
 A reaction is `{tokens, close, delay, then}`. In the pre-login and login stages `then` may be
 `swallow` (nothing is sent any more; a login record that still arrives is recorded as a
@@ -189,8 +192,9 @@ Token lists (`TokenSpec`), each written as a single-key map:
   Row text converts to each type (`12.34`, `2024-01-02 03:04:05.1234567 +01:00`, GUIDs);
 - `raw` (hex plus typed substitutions at offsets);
 - `when: {if, tokens}`, in a token list of the persona: the tokens only if the login named a
-  language (`language_requested`) or asked for another packet size than
-  `{requested_packet_size_not: N}`. Not nested.
+  language (`language_requested`), asked for another packet size than
+  `{requested_packet_size_not: N}`, or negotiated TDS 7.2 or later (`tds72`, `before_tds72`).
+  Not nested.
 
 Template variables in texts: `{server} {instance} {machine} {user} {principal} {database}
 {old_database} {requested_database} {language} {app} {client_host} {client_ip} {client_port}
@@ -198,7 +202,7 @@ Template variables in texts: `{server} {instance} {machine} {user} {principal} {
 {rand_digits:N} {request_first_byte} {requested_language} {requested_packet_size} {procedure}
 {handle} {trancount} {request_type} {param_number} {param_name} {param_type} {match1}
 {match1_lower} {user_lower} {requested_database_lower} {first_word} {last_word}
-{isolation_level} {option} {isolation} {savepoint} {minimum}`. The `_lower` forms fold ASCII
+{isolation_level} {option} {isolation} {savepoint} {minimum} {signature} {name_length}`. The `_lower` forms fold ASCII
 letters only. Values from the attacker are capped and stripped of control characters.
 
 ## Recorded-exchange descriptor
@@ -208,16 +212,28 @@ The format is documented in `src/responder.rs`; there is an example in
 
 - a name;
 - a `match`, either `{ batch: { exact | normalized | pattern: … } }` or
-  `{ rpc: { procedure, statement: … } }`;
+  `{ rpc: { procedure, statement: …, params: [{ name, value }] } }` (`params`: all of the
+  call's parameters, in order; `~` is NULL);
 - a `response` token list, replayed byte-exactly with the declared substitutions.
 
-Precedence is exact, then normalised, then pattern, then procedure-only. An exchange may name a
+Precedence is exact, then normalised, then pattern, then a call with its parameters, then
+procedure-only. An exchange may name a
 `database` (it then applies only there, ahead of one that names none) and a `min_tds_version`
 (older clients do not get it, for replayed bytes whose layout depends on the version). The
 first capture group of a `pattern` is `{match1}` in the response. An exchange with
 `source: miss` answers and is still counted and reported as a miss: the generic rules of the
 captured descriptor do that. A quote that is never closed stays as written in the normalised
 text, so it never reads like the closed one.
+
+A descriptor may have a `procedures` block (format in `src/procedures.rs`): what the server
+says of a call that no exchange answers, by `EXEC`, by a batch that starts with a name, or by
+RPC. It holds the databases and schemas, the names the server has and those it refuses, the
+words that are no names, the names of the types of literals and parameters, and the responses.
+A missing procedure is named with the types of its arguments; a request the block cannot read
+is a miss. A system procedure asked with qualifiers it does not need is answered with what was
+recorded for the bare call.
+
+Text in `varchar`, `char` and `text` columns is encoded as Windows code page 1252.
 
 ## Classification
 
@@ -253,9 +269,10 @@ evidence about Babelfish, not about Microsoft SQL Server):
 - `tests/captured_babelfish.rs` replays the recorded conversations (pre-login and its
   encryption answers, TLS 1.2 handshakes, logins good and bad, session statements, catalog
   queries, RPC, attention, malformed and out-of-place messages, limits, MARS not offered,
-  silences) and compares the replies byte for byte and whether the connection was closed. The
-  conversations that differ are listed in the test, each with the exact difference, and in
-  the fixture's `PROVENANCE.md`; the test fails when one of them changes or starts to match.
+  silences, procedure names in every form, catalog procedures by RPC, `SERVERPROPERTY`, save
+  points, `SET ROWCOUNT`) and compares the replies byte for byte and whether the connection was
+  closed. The conversations that differ are listed in the test, message by message, and in the
+  fixture's `PROVENANCE.md`; the test fails when one of them changes or starts to match.
 - `tests/docker_babelfish.rs` runs FreeTDS (`tsql`, unixODBC), python-tds, impacket's
   `mssqlclient.py`, nmap (`ms-sql-*` scripts, `-sV`) and go-sqlcmd against the engine: exit
   status, output and number of connections are those against the reference, except the one
@@ -317,16 +334,22 @@ evidence about Babelfish, not about Microsoft SQL Server):
   behaviour (window value, FIN answer, ACK timing, whether SMP may start before login) exists:
   Babelfish does not offer MARS. The captured and the illustrative personas leave `mars`
   unset. SMP is recognised only after login.
-- The captured Babelfish persona answers what was captured, then what its generic rules
-  cover (see its `PROVENANCE.md`: literal `SELECT`s, unknown names, words the server
-  reserves), and gives anything else that server's answer to a syntax error. The rules claim
-  nothing of names in catalog schemas, other databases' catalogs or three-part names, of
-  system procedures the server has, or of national string literals.
-- Its recorded answers do not depend on parameter values; dates, sessions and catalog values
-  are those of the capture; `WAITFOR` and `pg_sleep` are not delayed; answers captured as
-  bytes are not given to TDS 7.1 clients.
-- After a savepoint name of an odd number of bytes Babelfish closes at a later request; the
-  engine answers the error and stays.
+- The captured Babelfish persona answers what was captured, then what its generic rules and
+  its `procedures` block cover (see its `PROVENANCE.md`), and gives anything else that
+  server's answer to a syntax error. Among what an attacker may try and gets that answer:
+  functions run as procedures (`EXEC getdate`), statements of several in one batch, national
+  literals, `SELECT` with an alias, names over 63 characters, numbers beyond 32 bits, catalog
+  relations that were not asked about.
+- Transaction statements inside a batch of several are not run, so `@@TRANCOUNT` and a later
+  `COMMIT` differ from the reference's. A statement nothing knows leaves a transaction open.
+- Its recorded answers to statements do not depend on parameter values; dates, sessions and
+  catalog values are those of the capture; `WAITFOR` and `pg_sleep` are not delayed; answers
+  captured as bytes are not given to TDS 7.1 clients.
+- The reference's transaction numbers advance with what is run in between; the engine counts
+  transactions only. For a null handle the reference names a number left over from before.
+- `SET BABELFISH_STATISTICS ON` without `PROFILE` is accepted; the reference refuses it.
+- After a savepoint name of an odd number of bytes Babelfish closes that connection at a later
+  request; the engine answers the error and stays.
 - A large `nvarchar(max)` value is sent as one chunk; Babelfish cuts it at packet boundaries.
 - Response times are not compared with the reference's.
 - Bulk-load rows are reported through `on_bulk_load` (typed callback), not as a `TdsEvent`
@@ -352,7 +375,7 @@ Run `cargo test` in this directory. The suites are:
 - `limits`: paused-time timeouts, limits and pacing;
 - `robustness`: end-to-end proptests;
 - `captured_babelfish`: replay of the captured conversations, with every known difference
-  asserted line by line;
+  listed by message;
 - `options`: the persona and descriptor options the captures needed, one by one;
 - `docker_babelfish`: the real client programs against the captured persona. Skips without
   Docker or the image `rshlab/babelfish-client:trixie-20261123`, which

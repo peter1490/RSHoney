@@ -47,8 +47,10 @@ lab/refs/babelfish-5.4.0/capture/run.sh [OUT_DIR]     # default lab/out/babelfis
 
 Starts the stack fresh, runs `capture/probe.py` (scripted conversations: pre-login and
 encryption modes, login, session statements and catalog queries, views, system procedures,
-words as statements, RPC, transactions, attention, malformed input, stages, recovery, limits,
-MARS, TLS, timeouts) and `capture/clients.py` (unmodified FreeTDS, python-tds, impacket, nmap
+words as statements, procedure names in every form, catalog procedures by RPC,
+`SERVERPROPERTY`, RPC, transactions and save points, attention, malformed input, stages,
+recovery, limits, MARS, TLS, timeouts, and two sweeps that ask about every name of
+`capture/names.py`) and `capture/clients.py` (unmodified FreeTDS, python-tds, impacket, nmap
 and go-sqlcmd through the recording relay `capture/relay.py`), runs nmap 7.98 from its own
 image against a recording relay (`capture/nmap_modern.py`), records the versions and stops
 the stack. It builds the client image (`client/Dockerfile`, pinned Debian snapshot) and, when

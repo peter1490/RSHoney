@@ -8,6 +8,7 @@ run in the order given, all of them when none is named."""
 
 import json
 import os
+import re
 import socket
 import ssl
 import struct
@@ -15,6 +16,8 @@ import sys
 import threading
 import time
 
+import names
+from compile import lone_error, typed
 from tds import *  # noqa: F401,F403
 
 USER, PASSWORD = "babelfish_user", "LabTds-2026"
@@ -488,7 +491,6 @@ def g_malformed(run):
     one("batch_bad_headers", packet(BATCH, struct.pack("<I", 4000) + b"\x00" * 30), prelude=after_login)
     one("batch_empty_payload", packet(BATCH, b""), prelude=after_login)
     one("batch_odd_length", packet(BATCH, all_headers() + b"S\x00E\x00L"), prelude=after_login)
-    one("rpc_garbage", packet(RPC, all_headers() + b"\xff\xff\x0a\x00\x00\x00" + b"\x01\x02\x03"), prelude=after_login)
     one("rpc_empty", packet(RPC, b""), prelude=after_login)
     one("tm_garbage", packet(TM, all_headers() + b"\x63\x00"), prelude=after_login)
     one("length_4_session", packet(BATCH, b"", length=4), prelude=after_login)
@@ -773,7 +775,22 @@ xp_qv xp_regread sp_add_job sp_add_jobstep sp_addextendedproc sp_dropextendedpro
 sp_helpindex sp_helpconstraint sp_oagetproperty sp_oadestroy sp_readerrorlog sp_start_job
 sp_prepare sp_prepexec sp_execute sp_cursoropen sp_reset_connection sp_addumpdevice
 xp_availablemedia xp_enumdsn xp_enumerrorlogs xp_readerrorlog xp_regwrite xp_regenumvalues
-xp_servicecontrol xp_subdirs""".split()
+xp_servicecontrol xp_subdirs sp_addextendedproperty sp_addlinkedsrvlogin sp_babelfish_autoformat
+sp_babelfish_configure sp_babelfish_volatility sp_changedbowner sp_column_privileges
+sp_column_privileges_internal sp_columns_100 sp_columns_managed sp_columns_managed_internal
+sp_cursor sp_cursor_list sp_cursorclose sp_cursorexecute sp_cursorfetch sp_cursoroption
+sp_cursorprepare sp_cursorprepexec sp_cursorunprepare sp_datatype_info_100 sp_datatype_info_helper
+sp_describe_cursor sp_describe_first_result_set_internal sp_describe_undeclared_parameters_internal
+sp_dropextendedproperty sp_droplinkedsrvlogin sp_droprole sp_droprolemember sp_dropserver
+sp_execute_postgresql sp_fkeys sp_getapplock_function sp_helpdbfixedrole sp_helplinkedsrvlogin
+sp_helprole sp_helpsrvrolemember sp_oledb_ro_usrname sp_pkeys sp_procedure_params_100_managed
+sp_releaseapplock_function sp_renamedb sp_serveroption sp_set_session_context
+sp_special_columns_100 sp_special_columns_length_helper sp_special_columns_precision_helper
+sp_special_columns_scale_helper sp_sproc_columns_100 sp_statistics_100 sp_table_privileges
+sp_table_privileges_internal sp_tablecollations_100 sp_testlinkedserver sp_updateextendedproperty
+sp_updatestats sp_xml_preparedocument sp_xml_removedocument getdate getutcdate db_name version pi
+now current_database newid host_name suser_name user_name object_id schema_name db_id
+original_login suser_sname""".split()
 
 
 @group
@@ -788,6 +805,37 @@ def g_procedures(run):
                     c = open_plain(run, f"procedures_{database}_{count}", database=database)
                 # The first sp_who of a fresh server takes many seconds.
                 sql(c, text, timeout=45)
+        finish(c)
+
+
+# The same procedures called by name without parameters, as `callproc` of a driver does.
+@group
+def g_rpc_catalog(run):
+    for database in ("master", "northwind"):
+        f = Forms(run, "rpc_catalog", database)
+        for name in PROCEDURES:
+            f.call(name, [], f"rpc {name}")
+        finish(f.c)
+
+
+# Every property name the server's library holds, and one it does not.
+PROPERTIES = """BuildClrVersion Collation CollationID ComparisonStyle ComputerNamePhysicalNetBIOS
+Edition EditionID EngineEdition HadrManagerStatus InstanceDefaultDataPath InstanceDefaultLogPath
+InstanceName IsAdvancedAnalyticsInstalled IsBigDataCluster IsClustered IsFullTextInstalled
+IsHadrEnabled IsIntegratedSecurityOnly IsLocalDB IsPolyBaseInstalled IsSingleUser IsXTPSupported
+LCID LicenseType MachineName NumLicenses ProcessID ProductBuild ProductBuildType ProductLevel
+ProductMajorVersion ProductMinorVersion ProductUpdateLevel ProductUpdateReference ProductVersion
+ResourceLastUpdateDateTime ResourceVersion ServerName SqlCharSet SqlSortOrder SqlCharSetName
+SqlSortOrderName FilestreamShareName FilestreamConfiguredLevel FilestreamEffectiveLevel babelfish
+BabelfishVersion BabelfishInternalVersion""".split()
+
+
+@group
+def g_serverproperty(run):
+    for database in ("master", "northwind"):
+        c = open_plain(run, f"serverproperty_{database}", database=database)
+        for name in PROPERTIES:
+            sql(c, f"SELECT SERVERPROPERTY('{name}')")
         finish(c)
 
 
@@ -1167,6 +1215,427 @@ def g_protocol(run):
 
 
 # --------------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------------
+# How a call of a procedure is named, typed and refused. compile.py reads the tables of the
+# descriptor's `procedures` block from procedure_forms; procedure_held asks the same kinds of
+# question with other names and is only replayed.
+def raw_param(name, kind, body, status=0):
+    return bytes([len(name)]) + name.encode("utf-16-le") + bytes([status, kind]) + body
+
+
+def counted(width, value):
+    return struct.pack("<H" if width == 2 else "<B", len(value)) + value
+
+
+def typed_params(name=""):
+    """One parameter of every type a client sends, keyed by a word for it."""
+    text, narrow = "x".encode("utf-16-le"), b"x"
+    coll = collation()
+
+    def plp(kind, value):
+        return raw_param(name, kind, struct.pack("<H", 0xFFFF) + coll + struct.pack("<Q", len(value))
+                         + struct.pack("<I", len(value)) + value + struct.pack("<I", 0))
+
+    def fixed(kind, size, value):
+        return raw_param(name, kind, bytes([size]) + bytes([len(value)]) + value)
+
+    decimal = b"\x01" + (150).to_bytes(8, "little")
+    out = {
+        "nvarchar": p_nvarchar(name, "x"), "nvarchar_null": p_nvarchar(name, None),
+        "varchar": raw_param(name, 0xA7, struct.pack("<H", 8000) + coll + counted(2, narrow)),
+        "nchar": raw_param(name, 0xEF, struct.pack("<H", 20) + coll + counted(2, text)),
+        "char": raw_param(name, 0xAF, struct.pack("<H", 20) + coll + counted(2, narrow)),
+        "nvarchar_max": plp(0xE7, text), "varchar_max": plp(0xA7, narrow),
+        "int1": fixed(0x26, 1, b"\x05"), "int2": fixed(0x26, 2, b"\x05\x00"),
+        "int4": fixed(0x26, 4, b"\x05\x00\x00\x00"), "int8": fixed(0x26, 8, b"\x05" + bytes(7)),
+        "int4_null": fixed(0x26, 4, b""), "int8_null": fixed(0x26, 8, b""),
+        "bit": fixed(0x68, 1, b"\x01"), "float": fixed(0x6D, 8, struct.pack("<d", 1.5)),
+        "real": fixed(0x6D, 4, struct.pack("<f", 1.5)),
+        "numeric": raw_param(name, 0x6C, bytes([17, 10, 2]) + counted(1, decimal)),
+        "decimal": raw_param(name, 0x6A, bytes([17, 10, 2]) + counted(1, decimal)),
+        "money": fixed(0x6E, 8, bytes(8)), "smallmoney": fixed(0x6E, 4, bytes(4)),
+        "datetime": fixed(0x6F, 8, bytes(8)), "smalldatetime": fixed(0x6F, 4, bytes(4)),
+        "date": raw_param(name, 0x28, counted(1, b"\x01\x00\x00")),
+        "time": raw_param(name, 0x29, b"\x07" + counted(1, bytes(5))),
+        "datetime2": raw_param(name, 0x2A, b"\x07" + counted(1, bytes(8))),
+        "datetimeoffset": raw_param(name, 0x2B, b"\x07" + counted(1, bytes(10))),
+        "guid": fixed(0x24, 16, b"\x01" * 16),
+        "varbinary": raw_param(name, 0xA5, struct.pack("<H", 8000) + counted(2, b"ab")),
+        "binary": raw_param(name, 0xAD, struct.pack("<H", 8) + counted(2, b"ab")),
+        "text": raw_param(name, 0x23, struct.pack("<I", 100) + coll + struct.pack("<I", 2) + b"ab"),
+        "ntext": p_ntext(name, "x"),
+    }
+    return out
+
+
+# Data types written without a length, which the reference says it does not know.
+FIXED_TYPES = {0x1F: b"", 0x30: b"\x01", 0x32: b"\x01", 0x34: bytes(2), 0x38: bytes(4),
+               0x3A: bytes(4), 0x3B: bytes(4), 0x3C: bytes(8), 0x3D: bytes(8), 0x3E: bytes(8),
+               0x7A: bytes(4), 0x7F: bytes(8)}
+
+QUALIFIED = ["nope", "dbo.nope", "sys.nope", "guest.nope", "northwind..nope",
+             "NorthWind.dbo.nope", "master..nope", "master.dbo.nope", "Master..Nope",
+             "msdb..nope", "tempdb..nope", "model..nope", "nodb..nope", "nodb.dbo.nope",
+             "foo.nope", "db_owner.nope", "master.guest.nope", "msdb.sys.nope",
+             "master.sys.nope", "pg_catalog.nope", "information_schema.nope",
+             "information_schema_tsql.nope", "public.nope", "sp_foo", "dbo.sp_foo",
+             "sys.sp_foo", "guest.sp_foo", "northwind..sp_foo", "tempdb..sp_foo",
+             "nodb..sp_foo", "master..sp_foo", "master.dbo.sp_foo", "master.sys.sp_foo",
+             "foo.sp_foo", "SP_FOO", "[sp_foo]", "[nope]", "dbo.[Nope]", "[dbo].[nope]",
+             "[master]..[nope]"]
+# Procedures the server has, or refuses, asked under the names a client may give them.
+SYSTEM_FORMS = ["sp_who", "master..sp_who", "master.dbo.sp_who", "dbo.sp_who", "sys.sp_who",
+                "sp_databases", "master..sp_databases", "master.dbo.sp_databases", "sys.sp_databases",
+                "master..sp_tables", "dbo.sp_tables", "tempdb..sp_helprole",
+                "sp_helprotect", "Sp_HelpRotect", "SP_CONFIGURE", "dbo.sp_helprotect",
+                "sys.sp_helprotect", "master..sp_helprotect", "sp_cursor", "dbo.sp_cursor",
+                "sys.sp_cursoropen", "master..sp_cursor", "xp_cmdshell", "master..xp_cmdshell",
+                "master.dbo.xp_cmdshell", "sys.xp_cmdshell", "xp_instance_regread",
+                "master..xp_instance_regread", "xp_qv", "dbo.xp_qv", "master..xp_qv",
+                "getdate", "dbo.getdate", "sys.getdate", "master..getdate",
+                "pg_catalog.version", "version", "throw", "sys.throw"]
+ARGUMENTS = ["'a'", "N'a'", "''", "N''", "1", "-1", "+1", "007", "2147483647", "2147483648",
+             "-2147483648", "-2147483649", "9223372036854775807", "9223372036854775808",
+             "1.5", "1.", ".5", "1e3", "0x41", "0x", "NULL", "null", "DEFAULT", "abc", "[a]",
+             '"a"', "@a = 1", "@A='x'", "1, 'a', N'b'", "@x = N'y'",
+             "'a','b','c','d','e','f','g','h','i','j','k','l','m'", "'a';", "'a';;",
+             "'a', @b = 2", "@v", "'a' OUTPUT", "('a')"]
+ODD_NAMES = ["[no pe]", "ÑOPE", "nöpe", "_nope", "#x", "##x", "n$pe", "a" * 63, "a" * 64,
+             "a.b.c.d", ".nope", "..nope", "5", "nope,", "nope()", "nope 'a',", "nope;",
+             "nope;;"]
+BARE = ["nope", "nope 'a'", "nope 1", "nope N'x'", "nope abc", "dbo.nope", "master..nope",
+        "nope.x", "sp_foo", "master..sp_foo", "sp_helprotect", "nope @x=1", "[nope]",
+        "Nope2 'a'", "nope 2147483648", "nope 'a', 1", "nope = 1", "nope(1)", "nope:",
+        "nope x y"]
+RPC_NAMES = ["nope", "dbo.nope", "sys.nope", "guest.nope", "master..nope", "master.dbo.nope",
+             "northwind..nope", "tempdb..nope", "nodb..nope", "nodb..sp_foo", "foo.nope",
+             "master.guest.nope", "sp_foo", "dbo.sp_foo", "master..sp_foo", "sys.sp_foo",
+             "SP_FOO", "[sp_foo]", "sp_helprotect", "Sp_HelpRotect", "dbo.sp_helprotect",
+             "no pe", "[no pe]", "xp_cmdshell", "master..xp_cmdshell", "nope.x", ""]
+# Called by name without parameters, as `callproc` of a driver does.
+RPC_EXISTING = ["sp_who", "master..sp_who", "dbo.sp_who", "sp_databases", "master..sp_databases",
+                "sp_tables", "sp_linkedservers", "sp_helplogins", "sp_stored_procedures",
+                "sp_datatype_info", "sp_datatype_info_100", "sp_helprole", "sp_helpuser",
+                "sp_helpsrvrolemember", "sp_sproc_columns", "sp_reset_connection",
+                "sp_server_info", "sp_spaceused", "sp_monitor", "xp_qv", "sp_helpindex",
+                "sp_who2", "sp_fkeys", "sp_helpntgroup", "sp_columns", "sp_columns_100",
+                "sp_set_session_context", "sp_describe_first_result_set", "sp_statistics",
+                "sp_special_columns", "sp_column_privileges", "sp_table_privileges", "sp_pkeys",
+                "sp_helpdb", "sp_configure", "sp_help", "sp_helptext", "sp_addlogin",
+                "sp_oacreate", "sp_cursor", "sp_cursoropen", "sp_cursorfetch", "sp_execute",
+                "sp_prepexec"]
+
+
+class Forms:
+    """Statements and calls of one database on a connection that is opened again as needed."""
+
+    def __init__(self, run, tag, database):
+        self.run, self.tag, self.database, self.count = run, tag, database, 0
+        self.c = open_plain(run, f"{tag}_{database}", database=database)
+
+    def connection(self):
+        if self.c.closed:
+            self.count += 1
+            self.c = open_plain(self.run, f"{self.tag}_{self.database}_{self.count}",
+                                database=self.database)
+        return self.c
+
+    def sql(self, text):
+        sql(self.connection(), text, timeout=45)
+
+    def call(self, proc, params, label):
+        self.connection().request(RPC, rpc(proc, params), label=label, timeout=45)
+
+
+@group
+def g_procedure_forms(run):
+    for database in ("master", "northwind"):
+        f = Forms(run, "forms", database)
+        for name in QUALIFIED:
+            f.sql(f"EXEC {name}")
+        for name in SYSTEM_FORMS:
+            f.sql(f"EXEC {name}")
+            f.sql(f"EXEC {name} 'a'")
+        f.sql("EXEC master..sp_executesql N'SELECT 1'")
+        for name in RPC_NAMES:
+            f.call(name, [], f"rpc {name}")
+        for name in RPC_EXISTING:
+            f.call(name, [], f"rpc {name}")
+        finish(f.c)
+    f = Forms(run, "arguments", "northwind")
+    for argument in ARGUMENTS:
+        f.sql(f"EXEC nope {argument}")
+    for name in ODD_NAMES:
+        f.sql(f"EXEC {name}")
+    for text in BARE:
+        f.sql(text)
+    for text in ["EXECUTE nope", "execute dbo.nope 1", "exec NOPE 'a'", "EXEC @rc = nope",
+                 "EXEC nope 'a'; SELECT 1", "EXEC nope 'a' SELECT 1", "EXEC (N'SELECT 1')"]:
+        f.sql(text)
+    finish(f.c)
+    f = Forms(run, "types", "northwind")
+    for word, value in typed_params().items():
+        f.call("nope", [value], f"type {word}")
+    for word, value in typed_params("@Arg").items():
+        f.call("nope", [value], f"named {word}")
+    mixed = [p_nvarchar("", "x"), p_int("@b", 1), p_int("", None)]
+    f.call("nope", mixed, "mixed")
+    f.call("nope", [p_int("", None, status=1)], "output")
+    f.call("nope", [raw_param("", 0x26, bytes([4, 4, 1, 0, 0, 0]), status=2)], "default")
+    f.call("nope", [p_nvarchar("a", "x")], "name without @")
+    for kind, value in sorted(FIXED_TYPES.items()):
+        f.call("nope", [raw_param("", kind, value)], f"fixed {kind:02x}")
+    f.call("nope", [p_int("@a", 1), raw_param("@b", 0x38, bytes(4))], "fixed second")
+    f.call("sp_who", [raw_param("", 0x38, bytes(4))], "fixed known")
+    for name, params in [("xp_cmdshell", [p_nvarchar("", "whoami")]),
+                         ("sp_helprotect", [p_nvarchar("", "a")]),
+                         ("sp_cursor", [p_int("", 1)]), ("nope", [p_nvarchar("", "x")] * 14)]:
+        f.call(name, params, f"with {name}")
+    for number in range(18):
+        f.call(number, [], f"proc id {number}")
+    f.call(14, [p_int("", 1)], "proc id 14 with one")
+    finish(f.c)
+
+
+@group
+def g_procedure_held(run):
+    for database in ("master", "northwind"):
+        f = Forms(run, "held", database)
+        for text in ["EXEC usp_GetOrders", "EXEC dbo.usp_GetOrders 42, N'open'",
+                     "EXEC master..sp_hostinfo", "EXEC master.dbo.sp_hostinfo 1",
+                     "EXEC msdb.dbo.sp_report_status @job_name = N'backup', @count = 3000000000",
+                     "exec sys.xp_readfiles 0x0102, 2.75, -7", "EXEC tempdb.dbo.[usp Report]",
+                     "EXEC reporting.usp_Totals", "EXEC crm..usp_Totals",
+                     "EXECUTE northwind.sys.sp_zzz NULL", "usp_Cleanup", "usp_Cleanup 'now', 5",
+                     "sp_PurgeLog", "EXEC sp_addserver 'x', 'local'",
+                     "EXEC Sp_AddLogin N'x', N'y'", "EXEC sp_who", "EXEC master..sp_who",
+                     "EXEC master.dbo.sp_databases", "EXEC master..sp_linkedservers",
+                     "EXEC dbo.sp_helprolemember"]:
+            f.sql(text)
+        for name, params in [("usp_GetOrders", [p_int("@id", 7), p_nvarchar("@s", "open")]),
+                             ("dbo.usp_GetOrders", []), ("master..sp_hostinfo", []),
+                             ("msdb.dbo.usp_x", [p_int("", 1)]), ("sp_PurgeLog", []),
+                             ("Sp_AddLogin", [p_nvarchar("", "x")]), ("sp_databases", []),
+                             ("master..sp_linkedservers", []), ("sp_helprole", []),
+                             ("sp_server_info", []), ("sp_reset_connection", [])]:
+            f.call(name, params, f"rpc {name}")
+        finish(f.c)
+
+
+# T-SQL transaction names and save points in batches, and the descriptor of a nested begin.
+TRANSACTIONS = [
+    ["BEGIN TRAN", "SAVE TRAN a", "SELECT @@TRANCOUNT", "ROLLBACK TRAN a", "SELECT @@TRANCOUNT",
+     "ROLLBACK", "SELECT @@TRANCOUNT"],
+    ["BEGIN TRAN t1", "ROLLBACK TRAN T1", "SELECT @@TRANCOUNT", "ROLLBACK TRAN t1",
+     "SELECT @@TRANCOUNT"],
+    ["ROLLBACK TRAN zz", "SAVE TRAN a", "SAVE TRANSACTION", "SAVE TRAN", "ROLLBACK TRAN a",
+     "SELECT @@TRANCOUNT", "ROLLBACK WORK a", "ROLLBACK a", "COMMIT TRAN a"],
+    ["BEGIN TRAN", "BEGIN TRAN", "SAVE TRAN s", "SELECT @@TRANCOUNT", "ROLLBACK TRAN s",
+     "SELECT @@TRANCOUNT", "COMMIT TRAN whatever", "SELECT @@TRANCOUNT", "COMMIT",
+     "SELECT @@TRANCOUNT"],
+    ["BEGIN TRAN [My T]", "ROLLBACK TRAN [My T]", "BEGIN TRAN @n", "SAVE TRAN [s p]",
+     "BEGIN TRAN", "ROLLBACK TRAN [s p]", "SELECT @@TRANCOUNT", "ROLLBACK TRAN [S P]"],
+    ["BEGIN TRAN a", "BEGIN TRAN b", "ROLLBACK TRAN b", "SELECT @@TRANCOUNT", "ROLLBACK TRAN a",
+     "SELECT @@TRANCOUNT"],
+    ["BEGIN TRAN", "SAVE TRAN a", "SAVE TRAN a", "SAVE TRAN b", "ROLLBACK TRAN a",
+     "ROLLBACK TRAN b", "ROLLBACK TRAN a", "SELECT @@TRANCOUNT", "ROLLBACK TRAN a",
+     "ROLLBACK TRAN a", "SELECT @@TRANCOUNT", "COMMIT"],
+    ["BEGIN TRAN; SAVE TRAN a", "ROLLBACK TRAN a; SELECT @@TRANCOUNT",
+     "save tran a; rollback tran a", "COMMIT"],
+    ["BEGIN TRAN aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "ROLLBACK TRAN aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "BEGIN TRAN aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "COMMIT", "BEGIN TRAN", "SAVE TRAN 'x'",
+     "SAVE TRAN @v", "SAVE WORK a", "ROLLBACK TRAN 'x'", "SELECT @@TRANCOUNT", "ROLLBACK"],
+    ["SAVE TRAN a", "BEGIN TRAN", "SAVE TRAN a", "COMMIT", "BEGIN TRAN", "ROLLBACK TRAN a",
+     "SELECT @@TRANCOUNT", "ROLLBACK"],
+    ["BEGIN TRAN", "SELECT 1; SELECT 2", "SELECT @@TRANCOUNT", "COMMIT", "BEGIN TRAN",
+     "SELECT 1 AS x", "SELECT @@TRANCOUNT", "COMMIT", "SELECT @@TRANCOUNT"],
+    ["BEGIN TRAN", "EXEC nope", "SELECT @@TRANCOUNT", "BEGIN TRAN", "EXEC sp_helprotect",
+     "SELECT @@TRANCOUNT", "ROLLBACK"],
+]
+
+
+@group
+def g_savepoints(run):
+    for number, steps in enumerate(TRANSACTIONS):
+        c = open_plain(run, f"savepoints_{number}", database="northwind")
+        for text in steps:
+            sql(c, text, timeout=10)
+        finish(c)
+
+    c = open_plain(run, "nested_tm", database="northwind")
+    for label, request in [("begin", (5, b"\x00\x00")), ("begin again", (5, b"\x00\x00")),
+                           ("commit", (7, b"\x00\x00")), ("commit again", (7, b"\x00\x00")),
+                           ("begin after", (5, b"\x00\x00")), ("begin third", (5, b"\x00\x00")),
+                           ("rollback", (8, b"\x00\x00")), ("begin new", (5, b"\x00\x00")),
+                           ("commit new", (7, b"\x00\x00"))]:
+        c.request(TM, tm_request(*request), label=label, timeout=5)
+    for text in ["BEGIN TRAN", "BEGIN TRAN"]:
+        sql(c, text)
+    for label, request in [("begin over batch", (5, b"\x00\x00")),
+                           ("save s", (9, name_of("s"))),
+                           ("rollback s", (8, name_of("s") + b"\x00")),
+                           ("rollback all", (8, b"\x00\x00"))]:
+        c.request(TM, tm_request(*request), label=label, timeout=5)
+    finish(c)
+
+
+# Edges the other groups leave: long names, large numbers, text outside ASCII, row limits,
+# handles that are none, names with a NUL, and the framing of TDS 7.1.
+@group
+def g_corners(run):
+    long_name = "a" * 63 + "b"
+    c = open_plain(run, "corners", database="northwind")
+    for text in [f"SELECT {long_name}", f"SELECT * FROM {long_name}", "SELECT 2147483647",
+                 "SELECT 2147483648", "SELECT -2147483648", "SELECT * FROM 5",
+                 "SELECT * FROM dbo.#foo", "SELECT * FROM #foo", "SELECT '\u20ac'",
+                 "SELECT N'\u20ac'", "SELECT '\u00e9\u00fc'", "SELECT '\u0142'",
+                 "SELECT 1 AS x", "SELECT 1.5", "SELECT 'a' AS y"]:
+        sql(c, text)
+    finish(c)
+
+    c = open_plain(run, "rowcount", database="northwind")
+    for text in ["SET ROWCOUNT 1", "SELECT name FROM sys.databases", "SELECT * FROM dbo.shipments",
+                 "EXEC sp_databases", "EXEC sp_tables", "SELECT 1", "SELECT @@VERSION",
+                 "SET ROWCOUNT 2", "SELECT name FROM sys.databases", "SET ROWCOUNT 3",
+                 "SELECT name FROM sys.databases", "SET ROWCOUNT 0",
+                 "SELECT name FROM sys.databases", "SET ROWCOUNT 1", "SET NOCOUNT ON",
+                 "SELECT name FROM sys.databases", "SET NOCOUNT OFF"]:
+        sql(c, text)
+    c.request(RPC, rpc(10, [p_nvarchar("", "SELECT name FROM sys.databases")]), label="rpc rowcount")
+    sql(c, "SET ROWCOUNT 0")
+    finish(c)
+
+    c = open_plain(run, "set_values", database="northwind")
+    for text in ["SET NOCOUNT 1", "SET NOCOUNT TRUE", "SET ANSI_NULLS 1", "SET XACT_ABORT 0",
+                 "SET ARITHABORT 'on'", "SET QUOTED_IDENTIFIER abc", "SET ROWCOUNT ON",
+                 "SET TEXTSIZE ON", "SET ROWCOUNT -1", "SELECT name FROM sys.databases"]:
+        sql(c, text)
+    finish(c)
+
+    c = open_plain(run, "handles", database="northwind")
+    for handle in (-1, -2147483648, 2147483647, 0, 100000):
+        c.request(RPC, rpc(12, [p_int("", handle)]), label=f"execute {handle}")
+        c.request(RPC, rpc(15, [p_int("", handle)]), label=f"unprepare {handle}")
+    for label, params in [("execute null", [p_int("", None)]),
+                          ("execute text", [p_nvarchar("", "1")]),
+                          ("prepare and run", [p_int("", None, status=1), p_nvarchar("", None),
+                                               p_nvarchar("", "SELECT 9")])]:
+        c.request(RPC, rpc(13 if label.startswith("prepare") else 12, params), label=label)
+    finish(c)
+
+    for label, kw in [("nul_user", {"user": "sa\x00x"}),
+                      ("nul_user_good", {"user": USER + "\x00x"}),
+                      ("nul_password", {"password": PASSWORD + "\x00x"}),
+                      ("nul_database", {"database": "north\x00wind"}),
+                      ("nul_app", {"app": "a\x00b"}), ("nul_server", {"server": "a\x00b"})]:
+        c = open_plain(run, label, **kw)
+        finish(c, 1.0)
+
+    for version, tag in [(V71, "71"), (V74, "74")]:
+        c = open_plain(run, f"prepare_{tag}", database="northwind", version=version)
+        c.request(RPC, rpc(11, [p_int("", None, status=1), p_nvarchar("", None),
+                                p_nvarchar("", "SELECT 9"), p_int("", 1)], version=version),
+                  label="sp_prepare")
+        c.request(RPC, rpc(13, [p_int("", None, status=1), p_nvarchar("", None),
+                                p_nvarchar("", "SELECT 9")], version=version), label="sp_prepexec")
+        finish(c)
+
+
+# --------------------------------------------------------------------------------------------
+# Sweeps: thousands of one-line statements about names. Each answer is kept as one line, and
+# only where it is not the one an unknown name gets, so that the files stay small.
+def outcome(payload):
+    """An answer in a line: the number and message of its first error, else its first token."""
+    if payload[:1] == b"\xaa":
+        error = lone_error(payload)
+        if error:
+            return f"{error[0]}: {error[3]}"
+        number = struct.unpack_from("<I", payload, 3)[0]
+        length = struct.unpack_from("<H", payload, 9)[0]
+        message = payload[11:11 + 2 * length].decode("utf-16-le", "replace")
+        return f"{number}: {message} (and more)"
+    return f"@{payload[:1].hex()}" if payload else "closed or silent"
+
+
+class Sweep:
+    def __init__(self, run, tag, database):
+        self.run, self.tag, self.database = run, tag, database
+        self.count = 0
+        self.c = open_plain(run, f"sweep_{tag}", database=database)
+
+    def ask(self, text, timeout=45):
+        if self.c.closed:
+            self.count += 1
+            self.c = open_plain(self.run, f"sweep_{self.tag}_{self.count}", database=self.database)
+        payload, _ = sql(self.c, text, timeout=timeout)
+        # Thousands of exchanges are not worth keeping byte for byte.
+        self.c.events.clear()
+        return payload
+
+
+def keep(run, name, meta, **body):
+    with open(os.path.join(run.out, f"{name}.json"), "w", encoding="utf-8") as f:
+        json.dump(dict(meta=meta, **body), f, indent=1, sort_keys=True)
+        f.write("\n")
+
+
+@group
+def g_sweep_names(run):
+    """`EXEC name` and `EXEC name 'a'` for every system procedure name there is a question
+    about, and the names the catalog itself lists."""
+    sweep = Sweep(run, "names", "northwind")
+
+    def rows(query):
+        return [[v for v in body] for token, body in typed(sweep.ask(query), V74) if token == "row"]
+
+    functions = [r[0] for r in rows(
+        "SELECT DISTINCT CAST(proname AS nvarchar(128)) FROM pg_catalog.pg_proc ORDER BY 1")]
+    types = [r[0] for r in rows(
+        "SELECT DISTINCT CAST(typname AS nvarchar(128)) FROM pg_catalog.pg_type ORDER BY 1")]
+    schemas = [r[0] for r in rows(
+        "SELECT CAST(nspname AS nvarchar(128)) FROM pg_catalog.pg_namespace "
+        "WHERE nspname NOT LIKE 'pg[_]temp%' AND nspname NOT LIKE 'pg[_]toast%' ORDER BY 1")]
+    own = [[r[0], r[1]] for r in rows(
+        "SELECT CAST(n.nspname AS nvarchar(128)), CAST(p.proname AS nvarchar(128)) FROM "
+        "pg_catalog.pg_proc p, pg_catalog.pg_namespace n WHERE p.pronamespace = n.oid AND "
+        "n.nspname NOT IN ('sys', 'pg_catalog', 'information_schema', 'information_schema_tsql') "
+        "ORDER BY 1, 2")]
+    asked = list(names.SYSTEM_PROCEDURES)
+    known = {n.lower() for n in asked}
+    asked += [n for n in functions if n.lower().startswith(("sp_", "xp_")) and n.lower() not in known]
+    answers = {}
+    for database in ("northwind", "master"):
+        sweep = Sweep(run, f"names_{database}", database)
+        found = answers[database] = {}
+        for name in asked:
+            for text, listed in ((f"EXEC {name}", ""), (f"EXEC {name} 'a'", "unknown")):
+                said = outcome(sweep.ask(text))
+                if said != f"33557097: procedure {name.lower()}({listed}) does not exist":
+                    found[text] = said
+        sweep.c.close()
+    keep(run, "sweep_names", run.meta, functions=" ".join(functions), types=" ".join(types),
+         schemas=schemas, outside_server_schemas=own, asked=" ".join(asked), answers=answers)
+
+
+@group
+def g_sweep_words(run):
+    """Every word of the lexer alone, with an argument, after SELECT and after EXEC."""
+    sweep = Sweep(run, "words", "northwind")
+    answers = {}
+    for word in names.KEYWORDS:
+        for text, ordinary in (
+                (word, f"33557097: procedure {word}() does not exist"),
+                (f"{word} zzz", f"33557097: procedure {word}(unknown) does not exist"),
+                (f"SELECT {word}", f'33557097: column "{word}" does not exist'),
+                (f"EXEC {word}", f"33557097: procedure {word}() does not exist")):
+            said = outcome(sweep.ask(text, timeout=5))
+            if said != ordinary:
+                answers[text] = said
+    sweep.c.close()
+    keep(run, "sweep_words", run.meta, asked=" ".join(names.KEYWORDS), answers=answers)
+
+
 def main():
     out = sys.argv[1]
     wanted = sys.argv[2:] or list(GROUPS)
@@ -1178,6 +1647,7 @@ def main():
     }
     for name in wanted:
         run = Run()
+        run.out, run.meta = out, meta
         started = time.time()
         try:
             GROUPS[name](run)
@@ -1185,7 +1655,8 @@ def main():
             print(f"{name}: FAILED {type(err).__name__}: {err}", file=sys.stderr)
             save(os.path.join(out, f"{name}.json"), run.done, dict(meta, failed=str(err)))
             raise
-        save(os.path.join(out, f"{name}.json"), run.done, meta)
+        if not name.startswith("sweep_"):
+            save(os.path.join(out, f"{name}.json"), run.done, meta)
         print(f"{name}: {len(run.done)} conversations in {time.time() - started:.1f}s", flush=True)
 
 

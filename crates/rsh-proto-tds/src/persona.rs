@@ -669,6 +669,10 @@ pub struct FieldLimit {
 pub struct LoginConfig {
     /// A login record that does not parse.
     pub malformed: Reaction,
+    /// A login record with a NUL character in one of its texts or passwords; the credential
+    /// is recorded and not decided. `None`: the character is part of the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded_nul: Option<Reaction>,
     /// Version rules, highest first.
     pub versions: Vec<VersionRule>,
     /// `LOGINACK`.
@@ -807,6 +811,13 @@ pub struct SessionConfig {
     /// answered with what was decoded of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpc_unknown_type: Option<Vec<TokenSpec>>,
+    /// The data types a parameter of an RPC may have: a parameter of another one the engine
+    /// can read is answered with `rpc_unknown_type` all the same. `None`: all of those.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc_parameter_types: Option<Vec<u8>>,
+    /// Calls by procedure identifier whose answer is the same whatever their parameters.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub proc_id_answers: BTreeMap<u16, Vec<TokenSpec>>,
     /// Transaction descriptors: counted per connection as configured. `None`: random.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transaction_ids: Option<TransactionIds>,
@@ -826,6 +837,18 @@ pub struct SessionConfig {
     /// naming `login.language`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub set_language_any: bool,
+    /// Transaction names and save points in batches. `None`: a name after `BEGIN`, `COMMIT`
+    /// or `ROLLBACK` is not looked at, and `SAVE` is left to the responder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_transaction_names: Option<BatchTransactionNames>,
+    /// A rollback to a save point forgets that save point as well as the later ones
+    /// (`false`: it stays and can be rolled back to again).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rollback_consumes_savepoint: bool,
+    /// `SET ROWCOUNT n` limits every result to `n` rows: those of statements and those of
+    /// procedures.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub honour_rowcount: bool,
     /// Which `SET` options and isolation levels exist. `None`: every `SET` batch is answered
     /// with `set_batch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -862,6 +885,14 @@ pub struct SetOptionsConfig {
     pub isolation_levels: Vec<String>,
     /// Answer to a batch that sets an option there is not (`{option}`).
     pub unknown: Vec<TokenSpec>,
+    /// Options that take only the words `ON` and `OFF` (upper case): `SET` with another value
+    /// is answered with `unknown`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switches: Vec<String>,
+    /// Options whose value is an unsigned number (upper case): a batch that sets one to
+    /// anything else is left to the responder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counts: Vec<String>,
     /// Answers that are not `set`, by the word after `SET` (upper case), for a batch of that
     /// one statement.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -918,10 +949,39 @@ pub struct TransactionManagerConfig {
     pub max_savepoints: u16,
 }
 
+/// Transaction names and save points in batches. Names are compared character for character,
+/// with each other and with those of transaction-manager requests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchTransactionNames {
+    /// The longest name, in characters.
+    pub max_length: u16,
+    /// `BEGIN`, `SAVE` or `ROLLBACK` with a longer one (`{savepoint}`, `{name_length}`).
+    pub too_long: Vec<TokenSpec>,
+    /// `BEGIN`, `SAVE` or `ROLLBACK` with a variable for a name (`{savepoint}`).
+    pub variable: Vec<TokenSpec>,
+    /// A save point in a transaction.
+    pub save: Vec<TokenSpec>,
+    /// A save point with no open transaction.
+    pub save_without_transaction: Vec<TokenSpec>,
+    /// Rollback to a save point that was made (`{savepoint}`).
+    pub rollback_savepoint: Vec<TokenSpec>,
+    /// Rollback to a name that is neither a save point nor that of the transaction.
+    pub unknown_savepoint: Vec<TokenSpec>,
+    /// Rollback to a name with no open transaction.
+    pub rollback_name_without_transaction: Vec<TokenSpec>,
+    /// Save points remembered per transaction (the oldest is forgotten beyond it).
+    pub max_savepoints: u16,
+}
+
 /// What an error does to an open transaction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ErrorInTransaction {
+    /// A statement no responder knows leaves the transaction open: the server it imitates
+    /// would have run most of them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_on_miss: bool,
     /// Error numbers that leave the transaction open.
     pub keep: Vec<i32>,
     /// An error whose message holds one of these ends the transaction without a word.
@@ -948,8 +1008,8 @@ pub struct ResetSkipTransaction {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RpcStatement {
-    /// Prefixes (lower case) that name a system procedure from anywhere: left off a name
-    /// beginning with `sp_` before it is matched.
+    /// Prefixes (lower case) that name a statement procedure from anywhere: left off the name
+    /// of one before it is matched.
     pub qualifiers: Vec<String>,
     /// After the answer to a statement that ran (`return_status`, `done_proc`).
     pub success: Vec<TokenSpec>,
@@ -957,7 +1017,8 @@ pub struct RpcStatement {
     pub success_with_handle: Vec<TokenSpec>,
     /// Errors after which the procedure still returns as if the statement had run.
     pub statement_errors: Vec<i32>,
-    /// Parameters each procedure needs at least.
+    /// Parameters each procedure needs at least: a statement procedure however it is called,
+    /// any other one when it is called by its identifier.
     pub minimum_parameters: BTreeMap<String, u16>,
     /// A call with fewer (`{minimum}`).
     pub too_few_parameters: Vec<TokenSpec>,
@@ -983,6 +1044,9 @@ pub struct PreparedConfig {
     pub max_statements: usize,
     /// `sp_execute` with a handle nothing was prepared under (`{handle}`).
     pub unknown_handle: Vec<TokenSpec>,
+    /// `sp_execute` with a handle that is not an integer. Empty: read as no handle at all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handle_not_int: Vec<TokenSpec>,
 }
 
 /// Bounds.
@@ -1111,9 +1175,33 @@ fn validate_session(s: &SessionConfig) -> Result<(), PersonaError> {
         if o.known
             .iter()
             .chain(&o.isolation_levels)
+            .chain(&o.switches)
+            .chain(&o.counts)
             .any(|w| w.chars().any(|c| c.is_ascii_lowercase()))
         {
             return Err(perr("session.set_options", "words are upper case"));
+        }
+    }
+    if let Some(t) = &s.batch_transaction_names {
+        for (name, specs) in [
+            ("too_long", &t.too_long),
+            ("variable", &t.variable),
+            ("save", &t.save),
+            ("save_without_transaction", &t.save_without_transaction),
+            ("rollback_savepoint", &t.rollback_savepoint),
+            ("unknown_savepoint", &t.unknown_savepoint),
+            (
+                "rollback_name_without_transaction",
+                &t.rollback_name_without_transaction,
+            ),
+        ] {
+            check_specs(&format!("session.batch_transaction_names.{name}"), specs)?;
+        }
+        if t.max_savepoints == 0 || t.max_savepoints > 1024 {
+            return Err(perr(
+                "session.batch_transaction_names.max_savepoints",
+                "outside 1..=1024",
+            ));
         }
     }
     if s.set_language_any && s.set_language.is_none() {
@@ -1314,6 +1402,9 @@ impl TdsPersona {
             }
         }
         check_reaction("login.malformed", &l.malformed)?;
+        if let Some(r) = &l.embedded_nul {
+            check_reaction("login.embedded_nul", r)?;
+        }
         if l.versions.is_empty() {
             return Err(perr("login.versions", "at least one rule"));
         }
@@ -1413,6 +1504,9 @@ impl TdsPersona {
                 check_specs(&format!("session.{name}"), specs)?;
             }
         }
+        for specs in s.proc_id_answers.values() {
+            check_specs("session.proc_id_answers", specs)?;
+        }
         if let Some(ids) = s.transaction_ids
             && (ids.first == 0 || ids.step == 0)
         {
@@ -1423,6 +1517,7 @@ impl TdsPersona {
                 return Err(perr("session.prepared.max_statements", "outside 1..=4096"));
             }
             check_specs("session.prepared.unknown_handle", &pc.unknown_handle)?;
+            check_specs("session.prepared.handle_not_int", &pc.handle_not_int)?;
         }
         check_reaction("session.malformed", &s.malformed)?;
         check_reaction("session.unexpected", &s.unexpected)?;

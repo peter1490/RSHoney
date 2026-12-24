@@ -22,14 +22,20 @@ SOURCES = [
     "client_tsql", "client_sqlcmd", "client_sqlcmd_query", "client_impacket",
     "client_pytds", "client_pyodbc", "client_nmap_scripts", "client_nmap_version",
     "views", "procedures", "set_more", "protocol", "catalog_names", "words", "txn_errors",
+    "rpc_catalog", "serverproperty", "client_catalog",
 ]
 # Answers of these captures that a generic rule gives anyway are not listed one by one.
 COVERED_BY_RULES = {"words", "procedures", "txn_errors"}
-# generic.json, rpc_statement.json, folding.json and tm.json are not compiled:
-# the replay tests hold the engine and the rules to them.
+# generic.json, rpc_statement.json, folding.json, tm.json, savepoints.json, corners.json,
+# procedure_forms.json and procedure_held.json are not compiled: the replay tests hold the
+# engine, the rules and the `procedures` block to them. The block itself is derived from
+# procedure_forms.json and from the sweeps (sweep_names.json, sweep_words.json), which
+# keep one line per answer instead of the bytes.
 # Conversations that ask questions in a way only a test would.
 SKIPPED_CONVERSATIONS = set()
 V74 = 0x74000004
+# TDS 7.2, from which row counts and user types are wider and large values are chunked.
+FIRST_WIDE = 0x72090002
 
 
 def messages(events):
@@ -290,7 +296,9 @@ def flow(value):
 
 
 class Exchange:
-    def __init__(self, procedure, statement, database, payload, source, version):
+    def __init__(self, procedure, statement, database, payload, source, version, params=None):
+        # The parameters of a call that only that call is answered for (None: any).
+        self.params = params
         self.version = version
         self.procedure = procedure
         self.statement = statement
@@ -299,56 +307,159 @@ class Exchange:
         self.source = source
 
 
-def rpc_call(payload):
-    """(procedure name, statement parameter or None, handle parameter or None) of the first
-    call of an RPC request of TDS 7.2 or later."""
+def take(data, at, n):
+    """`n` bytes at `at`, and the offset after them."""
+    if at + n > len(data):
+        raise NotTyped("request cut short")
+    return data[at:at + n], at + n
+
+
+def parameter(data, at):
+    """(name, type code, declared length, value, new offset) of one parameter of an RPC
+    request of TDS 7.2 or later. The value is rendered as the engine renders it: text as
+    itself, integers in decimal, None for NULL; {"unreadable": …} for what is neither."""
+    raw, at = take(data, at, 1)
+    raw, at = take(data, at, 2 * raw[0])
+    name = ucs2(raw)
+    _status, at = take(data, at, 1)
+    raw, at = take(data, at, 1)
+    kind = raw[0]
+    declared = None
+    if kind in (0x1F, 0x30, 0x32, 0x34, 0x38, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x7A, 0x7F):
+        sizes = {0x1F: 0, 0x30: 1, 0x32: 1, 0x34: 2, 0x38: 4, 0x3A: 4, 0x3B: 4, 0x3C: 8, 0x3D: 8,
+                 0x3E: 8, 0x7A: 4, 0x7F: 8}
+        raw, at = take(data, at, sizes[kind])
+        return name, kind, declared, {"unreadable": raw.hex()}, at
+    if kind in (0x24, 0x26, 0x68, 0x6D, 0x6E, 0x6F):
+        raw, at = take(data, at, 1)
+        declared = raw[0]
+        raw, at = take(data, at, 1)
+        raw, at = take(data, at, raw[0])
+        value = None
+        if raw and kind == 0x26:
+            value = str(int.from_bytes(raw, "little", signed=len(raw) > 1))
+        elif raw and kind == 0x68:
+            value = str(raw[0])
+        elif raw:
+            value = {"unreadable": raw.hex()}
+        return name, kind, declared, value, at
+    if kind == 0x28:
+        raw, at = take(data, at, 1)
+        raw, at = take(data, at, raw[0])
+        return name, kind, declared, {"unreadable": raw.hex()} if raw else None, at
+    if kind in (0x29, 0x2A, 0x2B):
+        _scale, at = take(data, at, 1)
+        raw, at = take(data, at, 1)
+        raw, at = take(data, at, raw[0])
+        return name, kind, declared, {"unreadable": raw.hex()} if raw else None, at
+    if kind in (0x6A, 0x6C):
+        _info, at = take(data, at, 3)
+        raw, at = take(data, at, 1)
+        raw, at = take(data, at, raw[0])
+        return name, kind, declared, {"unreadable": raw.hex()} if raw else None, at
+    if kind in (0xA5, 0xAD, 0xE7, 0xA7, 0xEF, 0xAF):
+        raw, at = take(data, at, 2)
+        maximum = u16(raw, 0)
+        if kind not in (0xA5, 0xAD):
+            _collation, at = take(data, at, 5)
+        if maximum == 0xFFFF:
+            raw, at = take(data, at, 8)
+            chunks = b""
+            if raw != b"\xff" * 8:
+                while True:
+                    size, at = take(data, at, 4)
+                    if u32(size, 0) == 0:
+                        break
+                    raw, at = take(data, at, u32(size, 0))
+                    chunks += raw
+            else:
+                chunks = None
+        else:
+            raw, at = take(data, at, 2)
+            size = u16(raw, 0)
+            chunks = None
+            if size != 0xFFFF:
+                chunks, at = take(data, at, size)
+        if chunks is None:
+            value = None
+        elif kind in (0xE7, 0xEF):
+            value = ucs2(chunks)
+        elif kind in (0xA7, 0xAF):
+            value = chunks.decode("cp1252")
+        else:
+            value = {"unreadable": chunks.hex()}
+        return name, kind, declared, value, at
+    if kind in (0x23, 0x63):
+        _info, at = take(data, at, 9)
+        raw, at = take(data, at, 4)
+        size = u32(raw, 0)
+        if size == 0xFFFFFFFF:
+            return name, kind, declared, None, at
+        raw, at = take(data, at, size)
+        return name, kind, declared, ucs2(raw) if kind == 0x63 else raw.decode("cp1252"), at
+    raise NotTyped(f"parameter type {kind:#04x}")
+
+
+PROCEDURE_IDS = {1: "sp_cursor", 2: "sp_cursoropen", 10: "sp_executesql", 11: "sp_prepare",
+                 12: "sp_execute", 13: "sp_prepexec", 15: "sp_unprepare"}
+
+
+def rpc_request(payload):
+    """(procedure name, its identifier if called by one, parameters or None when one cannot
+    be read) of the first call of an RPC request of TDS 7.2 or later."""
     at = u32(payload, 0)
     length = u16(payload, at)
     at += 2
-    ids = {1: "sp_cursor", 2: "sp_cursoropen", 10: "sp_executesql", 11: "sp_prepare",
-           12: "sp_execute", 13: "sp_prepexec", 15: "sp_unprepare"}
+    number = None
     if length == 0xFFFF:
         number = u16(payload, at)
         at += 2
-        name = ids.get(number)
+        name = PROCEDURE_IDS.get(number)
     else:
         name = ucs2(payload[at:at + 2 * length]).lower()
         at += 2 * length
     at += 2  # option flags
     params = []
-    while at < len(payload) and len(params) < 4:
-        n = payload[at]
-        at += 2 + 2 * n  # name, status
-        kind = payload[at]
-        at += 1
-        if kind == 0x26:
-            at += 1
-            size = payload[at]
-            params.append(int.from_bytes(payload[at + 1:at + 1 + size], "little") if size else None)
-            at += 1 + size
-        elif kind == 0xE7:
-            maximum = u16(payload, at)
-            at += 7
-            if maximum == 0xFFFF:
-                value, at = parse_value(payload, at, {"nvarchar_max": {}})
-            else:
-                size = u16(payload, at)
-                at += 2
-                value = None if size == 0xFFFF else ucs2(payload[at:at + size])
-                at += 0 if size == 0xFFFF else size
-            params.append(value)
-        elif kind == 0x63:
-            at += 9
-            size = u32(payload, at)
-            at += 4
-            params.append(ucs2(payload[at:at + size]))
-            at += size
-        else:
-            break
+    while at < len(payload) and payload[at] not in (0x80, 0xFF):
+        try:
+            found = parameter(payload, at)
+        except (NotTyped, IndexError, struct.error, UnicodeDecodeError):
+            return name, number, None
+        at = found[4]
+        params.append(found[:4])
+    return name, number, params
+
+
+def rpc_call(payload):
+    """(procedure name, statement or None, handle or None, parameters or None)."""
+    name, _number, params = rpc_request(payload)
+    values = [value for _, _, _, value in params or []]
     position = {"sp_executesql": 0, "sp_prepare": 2, "sp_prepexec": 2, "sp_cursoropen": 1}.get(name)
-    statement = params[position] if position is not None and position < len(params) else None
-    handle = params[0] if name in ("sp_execute", "sp_unprepare") and params else None
-    return name, statement if isinstance(statement, str) else None, handle
+    statement = values[position] if position is not None and position < len(values) else None
+    handle = None
+    if name in ("sp_execute", "sp_unprepare") and values and isinstance(values[0], str):
+        handle = int(values[0])
+    return name, statement if isinstance(statement, str) else None, handle, params
+
+
+# Procedures whose answer the engine takes from the statement they carry.
+STATEMENT_PROCEDURES = ("sp_executesql", "sp_prepare", "sp_prepexec", "sp_execute",
+                        "sp_unprepare", "sp_cursoropen")
+
+
+def only_for(procedure, statement, params):
+    """The parameters a recorded call is answered for: (name, value) pairs, None for any,
+    False for a call that cannot be told from others and is not recorded."""
+    if params is None:
+        return False
+    if params == []:
+        return []
+    if procedure in STATEMENT_PROCEDURES:
+        # The statement tells the calls apart; `sp_unprepare` carries none.
+        return None if statement is not None or procedure == "sp_unprepare" else False
+    if any(isinstance(value, dict) for _, _, _, value in params):
+        return False
+    return [(name, value) for name, _, _, value in params]
 
 
 def without_reset_acknowledgement(payload, old):
@@ -370,13 +481,21 @@ def collect(directory):
     found = []
     seen = {}
 
-    def add(procedure, statement, database, payload, source, version):
-        key = (procedure, normalize(statement) if statement is not None else None)
+    def add(procedure, statement, database, payload, source, version, params=None):
+        key = (procedure, normalize(statement) if statement is not None else None,
+               None if params is None else repr(params))
         answers = seen.setdefault(key, [])
-        for other in answers:
-            if other.database == database:
-                return
-        answers.append(Exchange(procedure, statement, database, payload, source, version))
+        new = Exchange(procedure, statement, database, payload, source, version, params)
+        for at, other in enumerate(answers):
+            if other.database != database:
+                continue
+            # An answer heard only before TDS 7.2 gives way to one heard since, and stays
+            # behind it for the older clients.
+            if other.version < FIRST_WIDE <= version and not any(
+                    a.database == database and a.version >= FIRST_WIDE for a in answers):
+                answers.insert(at, new)
+            return
+        answers.append(new)
 
     for source in SOURCES:
         with open(os.path.join(directory, "captures", source + ".json"), encoding="utf-8") as f:
@@ -435,8 +554,8 @@ def collect(directory):
                         add(None, text, database, payload, label, version)
                 elif kind == 3 and version >= 0x72090002 and not quiet:
                     try:
-                        procedure, statement, handle = rpc_call(sent)
-                    except (IndexError, struct.error, UnicodeDecodeError, NotTyped):
+                        procedure, statement, handle, params = rpc_call(sent)
+                    except (IndexError, struct.error, UnicodeDecodeError, ValueError, NotTyped):
                         # A call of a test that cannot be read.
                         continue
                     if procedure is None:
@@ -444,23 +563,30 @@ def collect(directory):
                     if procedure in ("sp_prepare", "sp_prepexec") and statement is not None:
                         prepared[next_handle] = statement
                         next_handle += 1
-                    if procedure == "sp_execute":
+                    if procedure == "sp_execute" and params != []:
                         statement = prepared.get(handle)
                         if statement is None:
                             continue
                     if procedure == "sp_unprepare":
                         statement = None
-                    add(procedure, statement, database, payload, label, version)
+                    wanted = only_for(procedure, statement, params)
+                    if wanted is False:
+                        continue
+                    add(procedure, statement, database, payload, label, version, wanted)
     for key, answers in seen.items():
-        first = answers[0]
-        same = all(a.payload == first.payload for a in answers)
+        newer = [a for a in answers if a.version >= FIRST_WIDE] or answers
+        older = [a for a in answers if a.version < FIRST_WIDE] if newer != answers else []
+        first = newer[0]
+        same = all(a.payload == first.payload for a in newer)
         statement = key[1] or ""
         bound = "SHIPMENTS" in statement or "DB_NAME()" in statement and statement != "SELECT DB_NAME()"
         if statement == "SELECT DB_NAME()" or (same and not bound):
-            first.database = None
-            found.append(first)
+            kept = [first] + older[:1]
+            for answer in kept:
+                answer.database = None
+            found.extend(kept)
         elif same:
-            found.append(first)
+            found.extend([first] + older[:1])
         else:
             # What differs between databases is bound to its database.
             found.extend(answers)
@@ -550,7 +676,14 @@ SERVERPROPERTY = re.compile(r"^SELECT SERVERPROPERTY ?\(N?'([A-Za-z]+)'\)$")
 
 def matcher(exchange):
     if exchange.statement is None:
-        return f"{{ rpc: {{ procedure: {exchange.procedure} }} }}"
+        procedure = exchange.procedure
+        name = procedure if re.fullmatch(r"[a-z0-9_]+", procedure) else quote(procedure)
+        if exchange.params is None:
+            return f"{{ rpc: {{ procedure: {name} }} }}"
+        listed = ", ".join(
+            f"{{ name: {quote(n)}, value: {'~' if v is None else quote(v)} }}"
+            for n, v in exchange.params)
+        return f"{{ rpc: {{ procedure: {name}, params: [{listed}] }} }}"
     normalized = normalize(exchange.statement)
     named = SERVERPROPERTY.match(normalized)
     if exchange.statement.strip() == "" or normalized == "":
@@ -571,15 +704,14 @@ def error_token(message):
 
 
 # Answers for what was never captured: the reference names what it does not know, and reads
-# words it reserves in ways of their own. `words.json` (every word as a statement, with an
-# argument and after SELECT) says which word is read how; `procedures.json` which system
-# procedures there are; `catalog_names.json` which names the catalog holds; `generic.json`
-# holds the rules to the reference. A rule that answers with the persona's miss claims
-# nothing and only keeps the rules after it from claiming. Order matters: the first rule
-# that matches answers; an exchange for the statement itself always goes before them.
+# words it reserves in ways of their own. `sweep_words.json` (every word of the lexer as a
+# statement, with an argument and after SELECT and EXEC) says which word is read how;
+# `catalog_names.json` which names the catalog holds; `generic.json` holds the rules to the
+# reference. A rule that answers with the persona's miss claims nothing and only keeps the
+# rules after it from claiming. Order matters: the first rule that matches answers; an
+# exchange for the statement itself always goes before them, and the `procedures` block
+# answers what no rule matches.
 MISS = "syntax error near '<EOF>' at line 1 and character position 0"
-NAME = r"[A-Z0-9_]+"
-STRING = r"'(?:[^']|'')*'"
 
 
 def statements(directory, source):
@@ -616,26 +748,39 @@ def message_of(payload):
     return error[3] if error else None
 
 
+def sweep(directory, name):
+    with open(os.path.join(directory, "captures", name + ".json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def words_swept(directory):
+    """(every word asked about, {statement: "number: message"}) of sweep_words.json, which
+    keeps only the answers that are not those of an ordinary name."""
+    found = sweep(directory, "sweep_words")
+    return found["asked"].split(), found["answers"]
+
+
 def word_classes(directory):
-    """How the reference reads each word of words.json."""
-    answers = {text: message_of(payload) for text, payload in statements(directory, "words")}
-    words = [w for w in answers if " " not in w]
-    classes = {"at_start": [], "postgres": [], "after_select": [], "other": []}
+    """How the reference reads a batch that starts with each word of its lexer."""
+    words, answers = words_swept(directory)
+    # A word the sweep left out would be read as an ordinary name.
+    left_out = {text for text, _ in statements(directory, "words")
+                if " " not in text and text != "zzz_nothing" and text.lower() not in words}
+    if left_out:
+        raise SystemExit(f"sweep_words.json does not ask about {sorted(left_out)}")
+    classes = {"at_start": [], "postgres": [], "after_select": [], "select_other": []}
     for word in words:
-        alone, argument = answers[word], answers.get(f"{word} zzz")
+        alone, argument = answers.get(word), answers.get(f"{word} zzz")
         upper = word.upper()
-        if (alone == f"procedure {word}() does not exist"
-                and argument == f"procedure {word}(unknown) does not exist"):
-            pass  # an ordinary name
-        elif alone == argument == f"syntax error near '{word}' at line 1 and character position 0":
+        if alone == argument == f"33557097: syntax error near '{word}' at line 1 and character position 0":
             classes["at_start"].append(upper)
-        elif alone == argument == f'syntax error at or near "{word}"':
+        elif alone == argument == f'33557097: syntax error at or near "{word}"':
             classes["postgres"].append(upper)
-        else:
-            classes["other"].append(upper)
         if answers.get(f"SELECT {word}") == (
-                f"syntax error near '{word}' at line 1 and character position 7"):
+                f"33557097: syntax error near '{word}' at line 1 and character position 7"):
             classes["after_select"].append(upper)
+        elif f"SELECT {word}" in answers:
+            classes["select_other"].append(upper)
     return {name: sorted(found) for name, found in classes.items()}
 
 
@@ -665,6 +810,208 @@ def system_procedures(directory):
         if not re.match(rf"procedure (?:\w+\.)?{name}\((?:unknown)?\) does not exist$", message):
             found.add(name.upper())
     return sorted(found)
+
+
+def exchanged(directory, name):
+    """(conversation, label of the request, message type, request, answer) of a capture."""
+    for conversation in sweep(directory, name)["conversations"]:
+        labels = [e.get("label") for e in conversation["events"] if e["e"] == "send"]
+        request = None
+        sent_count = 0
+        for direction, kind, payload in messages(conversation["events"]):
+            if direction == "send":
+                request = (kind, payload, labels[sent_count] if sent_count < len(labels) else None)
+                sent_count += 1
+                continue
+            if request is None or request[0] in (0x10, 0x12):
+                continue
+            yield conversation["name"], request[2], request[0], request[1], payload
+            request = None
+
+
+class Forms:
+    """The answers of procedure_forms.json by where and how they were asked."""
+
+    def __init__(self, directory):
+        self.batches = {}
+        self.calls = {}
+        self.types = []
+        for conversation, label, kind, sent, payload in exchanged(directory, "procedure_forms"):
+            group, database = conversation.split("#")[0].split("_", 1)
+            if kind == 1:
+                self.batches.setdefault((database, batch_text(sent)), payload)
+            elif kind == 3:
+                self.calls.setdefault(label, (sent, payload))
+                if group == "types" and label.startswith("type "):
+                    self.types.append((label, sent, payload))
+
+    def message(self, database, statement):
+        found = message_of(self.batches[(database, statement)])
+        if found is None:
+            raise SystemExit(f"{statement!r} in {database} was not answered with one error")
+        return found
+
+    def template(self, database, statement, old, new, payload=None):
+        """The tokens of a lone-error answer, with `old` in its message turned into `new`."""
+        payload = self.batches[(database, statement)] if payload is None else payload
+        (name, error), (done, fields) = typed(payload, V74)
+        if name != "error" or old not in error["message"]:
+            raise SystemExit(f"{statement!r}: {old!r} is not in the captured error")
+        before, after = error["message"].split(old, 1)
+        message = literal(before) + new + literal(after)
+        listed = [f"number: {error['number']}", f"state: {error['state']}",
+                  f"class: {error['class']}", f"message: {quote(message)}",
+                  "server: \"{server}\"", "procedure: \"\"", f"line: {error['line']}"]
+        closing = ", ".join(f"{k}: {v}" for k, v in fields.items())
+        return ["      - error: { " + ", ".join(listed) + " }",
+                f"      - {done}: {{ {closing} }}"]
+
+
+def database_prefixes(forms):
+    prefixes = {}
+    for database, asked_from in [("master", "northwind"), ("tempdb", "master"),
+                                 ("msdb", "master"), ("northwind", "master")]:
+        message = forms.message(asked_from, f"EXEC {database}..nope")
+        found = re.fullmatch(r"procedure (\w*?)dbo\.nope\(\) does not exist", message)
+        if not found:
+            raise SystemExit(f"{database}..nope: unexpected message {message!r}")
+        prefixes[database] = found.group(1)
+    return prefixes
+
+
+def schema_names(forms):
+    names = {}
+    for schema in ("sys", "information_schema", "information_schema_tsql", "pg_catalog"):
+        message = forms.message("master", f"EXEC {schema}.nope")
+        names[schema] = re.fullmatch(r"procedure (\w+)\.nope\(\) does not exist", message).group(1)
+    return names
+
+
+def literal_types(forms):
+    found = {}
+    for kind, statement in [("string", "EXEC nope 'a'"), ("national_string", "EXEC nope N'a'"),
+                            ("integer", "EXEC nope 1"), ("bigint", "EXEC nope 2147483648"),
+                            ("numeric", "EXEC nope 1.5"), ("binary", "EXEC nope 0x41"),
+                            ("other", "EXEC nope NULL")]:
+        message = forms.message("northwind", statement)
+        found[kind] = re.fullmatch(r"procedure nope\((.*)\) does not exist", message).group(1)
+    return found
+
+
+# Types whose name depends on the declared length.
+BY_LENGTH = (0x26, 0x6D, 0x6E, 0x6F)
+
+
+def parameter_types(forms):
+    """[(type codes, declared length or None, name)] from the calls with one parameter."""
+    names = {}
+    for label, sent, payload in forms.types:
+        _name, _number, params = rpc_request(sent)
+        if params is None or len(params) != 1:
+            raise SystemExit(f"{label}: parameter not read")
+        _param, kind, declared, _value = params[0]
+        found = re.fullmatch(r"procedure nope\((.*)\) does not exist", message_of(payload) or "")
+        if not found:
+            # A refused type: the persona answers those before the procedure is looked at.
+            continue
+        key = (kind, declared if kind in BY_LENGTH else None)
+        if names.setdefault(key, found.group(1)) != found.group(1):
+            raise SystemExit(f"{label}: two names for one type")
+    grouped = {}
+    for (kind, length), name in names.items():
+        grouped.setdefault((length, name), []).append(kind)
+    return sorted((sorted(kinds), length, name) for (length, name), kinds in grouped.items())
+
+
+def names_swept(directory):
+    """(names the reference has, names it refuses, {schema of one database: names})."""
+    found = sweep(directory, "sweep_names")
+    refused, answered = set(), set()
+    for database, answers in found["answers"].items():
+        for statement, answer in answers.items():
+            name = statement.split()[1]
+            if answer == f"33557097: '{name}' is not currently supported in Babelfish":
+                refused.add(name.lower())
+            else:
+                answered.add(name.lower())
+    listed = {n.lower() for n in found["functions"].split() + found["types"].split()}
+    known = (answered | listed | {n.lower() for n in system_procedures(directory)}) - refused
+    owned = {}
+    for schema, name in found["outside_server_schemas"]:
+        if schema.endswith(("_dbo", "_guest")):
+            names = owned.setdefault(schema, [])
+            if name.lower() not in names:
+                names.append(name.lower())
+    return sorted(known), sorted(refused), owned
+
+
+def folded(name, words):
+    """A block scalar of words, wrapped."""
+    lines = [f"  {name}: >-"]
+    line = ""
+    for word in words:
+        if line and len(line) + len(word) > 96:
+            lines.append("    " + line)
+            line = ""
+        line = f"{line} {word}" if line else word
+    if line:
+        lines.append("    " + line)
+    return lines
+
+
+def nested(lines):
+    """Token lines of a response, indented for a member of the block."""
+    return [line[2:] for line in lines]
+
+
+def procedures_block(directory):
+    forms = Forms(directory)
+    words, answers = words_swept(directory)
+    keywords = [w for w in words if w in answers or f"{w} zzz" in answers]
+    exec_keywords = [w for w in words if f"EXEC {w}" in answers]
+    known, refused, owned = names_swept(directory)
+    schemas = schema_names(forms)
+    # What the block says of the structure of names, checked against the captures.
+    if "schema" in forms.message("master", "EXEC guest.nope"):
+        raise SystemExit("guest is not a schema of every database")
+    forms.message("master", "EXEC db_owner.nope")
+    prefixes = ", ".join(f"{d}: {quote(p)}" for d, p in database_prefixes(forms).items())
+    mapped = ", ".join(f"{k}: {v}" for k, v in schemas.items())
+    lines = [
+        "procedures:",
+        f"  databases: {{ {prefixes} }}",
+        "  database_schemas: [dbo, guest]",
+        "  default_schema: dbo",
+        f"  schemas: {{ {mapped} }}",
+        "  system_prefix: sp_",
+        "  system_schema: sys",
+        "  max_name_length: 63",
+    ]
+    lines += folded("known", known)
+    lines.append("  known_in:")
+    lines += [f"    {schema}: [{', '.join(names)}]" for schema, names in sorted(owned.items())]
+    lines += folded("keywords", keywords)
+    lines += folded("exec_keywords", exec_keywords)
+    lines += folded("refused", refused)
+    for member, database, statement, old, new in [
+            ("refused_response", "northwind", "sp_helprotect", "sp_helprotect", "{match1}"),
+            ("missing", "northwind", "nope", "nope()", "{signature}"),
+            ("unknown_schema", "master", "EXEC foo.nope", "foo", "{match1}"),
+            ("unknown_database", "master", "EXEC nodb..nope", "nodb", "{match1}"),
+            ("unknown_database_system", "master", "EXEC nodb..sp_foo", "nodb", "{match1}")]:
+        lines.append(f"  {member}:")
+        lines += nested(forms.template(database, statement, old, new))
+    sent, payload = forms.calls["rpc "]
+    lines.append("  empty_name:")
+    lines += nested(forms.template("master", "rpc ", "syntax error at end of input",
+                                   "syntax error at end of input", payload=payload))
+    kinds = ", ".join(f"{k}: {quote(v)}" for k, v in literal_types(forms).items())
+    lines.append(f"  literal_types: {{ {kinds} }}")
+    lines.append("  parameter_types:")
+    for codes, length, name in parameter_types(forms):
+        declared = "" if length is None else f"len: {length}, "
+        lines.append(f"    - {{ codes: {codes}, {declared}name: {quote(name)} }}")
+    return lines, set(known), set(refused)
 
 
 def shaped(directory, statement):
@@ -718,7 +1065,6 @@ class Rule:
 def rules(directory, unknown_property):
     words = word_classes(directory)
     catalog = "|".join(catalog_names(directory) + ["SHIPMENTS"])
-    procedures = "|".join(system_procedures(directory))
     at_start = "|".join(words["at_start"])
     out = []
     if unknown_property is not None:
@@ -735,8 +1081,9 @@ def rules(directory, unknown_property):
              lines=value_answer(directory, "SELECT -1", "-{match1}")),
         Rule("select-string", r"^SELECT '([^'\x00-\x1f\x7f]{0,128})'$",
              lines=value_answer(directory, "SELECT 'a'", "{match1}")),
-        Rule("waitfor", r"^WAITFOR\b", "'WAITFOR' is not currently supported in Babelfish"),
-        Rule("reconfigure", r"^RECONFIGURE\b",
+        Rule("waitfor", r"^WAITFOR (?:DELAY|TIME) '",
+             "'WAITFOR' is not currently supported in Babelfish"),
+        Rule("reconfigure", r"^RECONFIGURE(?: WITH OVERRIDE)?$",
              "'RECONFIGURE' is not currently supported in Babelfish"),
         Rule("unknown-isolation-level", r"^SET TRANSACTION ISOLATION LEVEL [A-Z0-9_]+$",
              "syntax error near '{isolation_level}' at line 1 and character position 32"),
@@ -746,41 +1093,47 @@ def rules(directory, unknown_property):
              "syntax error near '{first_word}' at line 1 and character position 0"),
         Rule("select-reserved-word", rf"^SELECT (?:{'|'.join(words['after_select'])})$",
              "syntax error near '{last_word}' at line 1 and character position 7"),
-        Rule("unknown-column", r"^SELECT ([A-Z_][A-Z0-9_]*)$",
+        # A word the reference reads in a way of its own after SELECT.
+        Rule("select-word", rf"^SELECT (?:{'|'.join(words['select_other'])})$"),
+        # A longer name is shortened with a digest by the reference: nothing is claimed.
+        Rule("unknown-column", r"^SELECT ([A-Z_][A-Z0-9_]{0,62})$",
              'column "{match1_lower}" does not exist'),
         # Catalog views, other databases' objects and tables the lab created.
         Rule("catalog-table",
              rf"^SELECT \* FROM (?:(?:SYS|INFORMATION_SCHEMA|MASTER|MSDB|TEMPDB)\..*|SYS[A-Z0-9_]*"
              rf"|PG_[A-Z0-9_]*|(?:DBO\.)?(?:{catalog}))$"),
-        Rule("unknown-table", r"^SELECT \* FROM ((?:DBO\.)?#?[A-Z0-9_]+)$",
+        Rule("unknown-table",
+             r"^SELECT \* FROM ((?:DBO\.)?[A-Z_][A-Z0-9_]{0,62}|#[A-Z0-9_]{1,62})$",
              'relation "{match1_lower}" does not exist'),
-        # A system procedure there is: what it answers to these arguments is not known.
-        Rule("system-procedure",
-             rf"^(?:EXEC(?:UTE)? )?(?:[A-Z0-9_]+\.(?:DBO)?\.|DBO\.|SYS\.)?(?:{procedures})\b"),
     ]
-    arguments = [
-        ("", "()"), (rf" {STRING}", "(unknown)"), (rf" N{STRING}", "(nvarchar)"),
-        (r" [0-9]+", "(integer)"),
-    ]
-    kinds = ["bare", "text", "ntext", "number"]
-    for kind, (argument, listed) in zip(kinds, arguments):
-        master = rf"^EXEC(?:UTE)? MASTER\.(?:DBO)?\.({NAME}){argument}$"
-        out.append(Rule(f"master-procedure-{kind}-there", master,
-                        "procedure dbo.{match1_lower}" + listed + " does not exist",
-                        database="master"))
-        out.append(Rule(f"master-procedure-{kind}", master,
-                        "procedure master_dbo.{match1_lower}" + listed + " does not exist"))
-    for kind, (argument, listed) in zip(kinds, arguments):
-        out.append(Rule(f"unknown-procedure-{kind}",
-                        rf"^EXEC(?:UTE)? ((?:DBO\.|SYS\.)?{NAME}){argument}$",
-                        "procedure {match1_lower}" + listed + " does not exist"))
-    # The other words the reference reserves: what follows them decides.
-    out.append(Rule("statement-word", rf"^(?:{'|'.join(words['other'])})\b"))
-    statement = r"^([A-Z_][A-Z0-9_]*)"
-    for kind, (argument, listed) in zip(kinds + ["word"], arguments + [(r" [A-Z_][A-Z0-9_]*", "(unknown)")]):
-        out.append(Rule(f"unknown-statement-{kind}", statement + argument + "$",
-                        "procedure {match1_lower}" + listed + " does not exist"))
     return out
+
+
+def said_by_block(exchange, known, refused):
+    """Whether the `procedures` block gives this answer to this call of a bare name."""
+    message = message_of(exchange.payload)
+    if message is None:
+        return False
+    if exchange.statement is None:
+        # A call by name without parameters.
+        name = exchange.procedure if exchange.params == [] else None
+    elif exchange.procedure is None:
+        found = re.fullmatch(r"(?i:EXEC )?([A-Za-z_][A-Za-z0-9_]*)", exchange.statement)
+        name = found.group(1) if found else None
+    else:
+        name = None
+    if exchange.procedure is None and name is None:
+        # A refused procedure is refused whatever it is given.
+        found = re.fullmatch(r"(?i:EXEC )([A-Za-z_][A-Za-z0-9_]*)(?: ('[^']*'|[0-9]+)(?:, ?('[^']*'|[0-9]+))*)",
+                             exchange.statement)
+        if found and found.group(1).lower() in refused:
+            return message == f"'{found.group(1)}' is not currently supported in Babelfish"
+    if name is None:
+        return False
+    if name.lower() in refused:
+        return message == f"'{name}' is not currently supported in Babelfish"
+    return (name.lower() not in known and len(name) <= 63
+            and message == f"procedure {name.lower()}() does not exist")
 
 
 def write_exchanges(directory, exchanges):
@@ -788,15 +1141,19 @@ def write_exchanges(directory, exchanges):
         (e for e in exchanges if e.statement is not None
          and normalize(e.statement) == "SELECT SERVERPROPERTY('NoSuchProperty')"), None)
     generic = rules(directory, unknown_property)
+    block, known, refused = procedures_block(directory)
     lines = [
         "# Babelfish for PostgreSQL 5.4.0: recorded answers. Written by",
         "# lab/refs/babelfish-5.4.0/capture/compile.py from captures/; do not edit.",
         "note: \"captured from Babelfish for PostgreSQL 5.4.0 (PostgreSQL 17.7); see PROVENANCE.md\"",
-        "exchanges:",
     ]
+    lines += block
+    lines.append("exchanges:")
     listed = 0
     for index, exchange in enumerate(exchanges):
         normalized = normalize(exchange.statement) if exchange.statement is not None else None
+        if said_by_block(exchange, known, refused):
+            continue
         if exchange.procedure is None and exchange.source.split("/")[0] in COVERED_BY_RULES:
             error = lone_error(exchange.payload)
             # The first rule that matches is the one that would answer.

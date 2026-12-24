@@ -72,6 +72,9 @@ login:
   malformed_empty: { close: false }
   # A name or password over 128 characters closes without an answer.
   field_limit: { max_chars: 128, reaction: { close: true } }
+  # A NUL character in a name, a password, the application or the server name closes the
+  # connection without a word.
+  embedded_nul: { close: true }
   versions:
     - { min_client: 0x74000004, max_client: 0x74000004, answer: 0x74000004 }
     - { min_client: 0x730B0003, max_client: 0x730B0003, answer: 0x730B0003 }
@@ -161,10 +164,36 @@ session:
     unknown:
       - error: { number: 33557097, state: 1, class: 16, message: "unrecognized configuration parameter: {option}", server: "{server}", procedure: "", line: 1 }
       - done: { status: 2, curcmd: 2, rowcount: 0 }
+    switches: [ANSI_DEFAULTS, ANSI_NULL_DFLT_OFF, ANSI_NULL_DFLT_ON, ANSI_NULLS, ANSI_PADDING, ANSI_WARNINGS, ARITHABORT, ARITHIGNORE, BABELFISH_SHOWPLAN_ALL, CONCAT_NULL_YIELDS_NULL, CURSOR_CLOSE_ON_COMMIT, FIPS_FLAGGER, FMTONLY, FORCEPLAN, IMPLICIT_TRANSACTIONS, NOCOUNT, NOEXEC, NO_BROWSETABLE, NUMERIC_ROUNDABORT, PARSEONLY, QUOTED_IDENTIFIER, REMOTE_PROC_TRANSACTIONS, SHOWPLAN_ALL, SHOWPLAN_TEXT, SHOWPLAN_XML, XACT_ABORT]
+    counts: [ROWCOUNT, TEXTSIZE]
     answers:
       OFFSETS: [ { done: { status: 0, curcmd: 253, rowcount: 0 } } ]
       STATISTICS: [ { done: { status: 0, curcmd: 253, rowcount: 0 } } ]
   honour_nocount: true
+  honour_rowcount: true
+  rollback_consumes_savepoint: true
+  batch_transaction_names:
+    max_length: 32
+    too_long:
+      - error: { number: 33557097, state: 1, class: 16, message: "Transaction name length {name_length} above limit 32", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    variable:
+      - error: { number: 33557097, state: 1, class: 16, message: "column \"{savepoint}\" does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    save:
+      - done: { status: 0, curcmd: 2, rowcount: 0 }
+    save_without_transaction:
+      - error: { number: 628, state: 1, class: 16, message: "SAVEPOINT can only be used in transaction blocks", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    rollback_savepoint:
+      - done: { status: 0, curcmd: 2, rowcount: 0 }
+    unknown_savepoint:
+      - error: { number: 6401, state: 1, class: 16, message: "savepoint \"{savepoint}\" does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    rollback_name_without_transaction:
+      - error: { number: 3903, state: 1, class: 16, message: "ROLLBACK TO SAVEPOINT can only be used in transaction blocks", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    max_savepoints: 64
   begin_transaction:
     - done: { status: 0, curcmd: 2, rowcount: 0 }
   commit_transaction:
@@ -286,6 +315,7 @@ session:
     short_request: { close: true }
     max_savepoints: 64
   error_in_transaction:
+    keep_on_miss: true
     keep: [628, 3902, 3903, 6401, 6615, 8134, 50000, 50001]
     silent: ["syntax error", "is not currently supported", "unrecognized configuration parameter"]
     notice:
@@ -302,10 +332,19 @@ session:
       - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
     success_with_handle:
       - return_status: 0
-      - return_value: { status: 1, flags: 9, sql_type: { intn: { len: 4 } }, value: "{handle}" }
+      # Before TDS 7.2 the ordinal of the handle is 13.
+      - when:
+          if: tds72
+          tokens:
+            - return_value: { status: 1, flags: 9, sql_type: { intn: { len: 4 } }, value: "{handle}" }
+      - when:
+          if: before_tds72
+          tokens:
+            - return_value: { ordinal: 13, status: 1, flags: 9, sql_type: { intn: { len: 4 } }, value: "{handle}" }
       - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
     statement_errors: [3902, 3903, 8134, 50000]
-    minimum_parameters: { sp_executesql: 1, sp_prepare: 2, sp_prepexec: 2, sp_execute: 1, sp_unprepare: 1 }
+    # The cursor procedures count only when called by their identifier.
+    minimum_parameters: { sp_cursor: 4, sp_cursoropen: 2, sp_cursorprepare: 4, sp_cursorexecute: 2, sp_cursorprepexec: 3, sp_cursorunprepare: 1, sp_cursorfetch: 1, sp_cursoroption: 3, sp_cursorclose: 1, sp_executesql: 1, sp_prepare: 2, sp_prepexec: 2, sp_execute: 1, sp_unprepare: 1 }
     too_few_parameters:
       - error: { number: 16903, state: 1, class: 16, message: "The minimum number of parameters should be {minimum}", server: "{server}", procedure: "", line: 1 }
       - done: { status: 2, curcmd: 2, rowcount: 0 }
@@ -320,9 +359,21 @@ session:
   miss:
     - error: { number: 33557097, state: 1, class: 16, message: "syntax error near '<EOF>' at line 1 and character position 0", server: "{server}", procedure: "", line: 1 }
     - done: { status: 2, curcmd: 2, rowcount: 0 }
+  # A call of a procedure the server has that was not recorded with these parameters: what
+  # it lacks is named by the `procedures` block of exchanges.yaml instead.
   rpc_miss:
-    - error: { number: 33557097, state: 1, class: 16, message: "procedure {procedure}() does not exist", server: "{server}", procedure: "", line: 1 }
+    - error: { number: 33557097, state: 1, class: 16, message: "syntax error near '<EOF>' at line 1 and character position 0", server: "{server}", procedure: "", line: 1 }
     - done_proc: { status: 2, curcmd: 2, rowcount: 0 }
+  # The data types a parameter may have; another one is refused.
+  rpc_parameter_types: [34, 35, 36, 38, 40, 41, 42, 43, 98, 99, 104, 106, 108, 109, 110, 111, 165, 167, 173, 175, 231, 239, 240, 241, 243]
+  # Identifiers that exist and answer the same whatever their parameters.
+  proc_id_answers:
+    14:
+      - error: { number: 16901, state: 1, class: 16, message: "SP_PREPEXECRPC not supported yet", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    16:
+      - error: { number: 33557097, state: 1, class: 16, message: "syntax error at end of input", server: "{server}", procedure: "", line: 1 }
+      - done_proc: { status: 2, curcmd: 2, rowcount: 0 }
   unknown_proc_id:
     - error: { number: 8004, state: 1, class: 16, message: "The incoming tabular data stream (TDS) remote procedure call (RPC) protocol stream is incorrect. The RPC name is invalid.", server: "{server}", procedure: "", line: 1 }
     - done: { status: 2, curcmd: 2, rowcount: 0 }
@@ -331,6 +382,9 @@ session:
     unknown_handle:
       - error: { number: 8179, state: 1, class: 16, message: "Prepared statement not found: {handle}", server: "{server}", procedure: "", line: 1 }
       - done_proc: { status: 2, curcmd: 2, rowcount: 0 }
+    handle_not_int:
+      - error: { number: 16902, state: 1, class: 16, message: "Handle parameter should be of INT type", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
   malformed: { close: true }
   unexpected:
     tokens:

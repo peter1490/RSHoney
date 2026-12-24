@@ -33,12 +33,18 @@
 //! The first capture group of the `pattern` that matched is `{match1}` (and, lower-cased,
 //! `{match1_lower}`) in the templates of the response, so that one rule can answer what names
 //! the object the client asked for, the way the recorded server does.
+//!
+//! A call of a procedure that no exchange answers is read by the descriptor's `procedures`
+//! block (see [`crate::procedures`]), which says what the recorded server says of the names
+//! it does not have.
 
 use rsh_base::{BoxFuture, ConnInfo, Env};
 use serde::{Deserialize, Serialize};
 
-use crate::codec::request::RpcCall;
+use crate::codec::request::{ProcRef, RpcCall};
 use crate::events::ResponseSource;
+use crate::procedures::{Compiled as CompiledProcedures, Procedures, Stripped, Verdict};
+use crate::reframe;
 use crate::spec::{LoginAckData, RenderCtx, RenderError, TokenSpec, check, render};
 use crate::sql::lexer::{lex, normalize};
 use crate::template::Vars;
@@ -178,6 +184,21 @@ pub struct RpcMatch {
     /// Statement match. Absent: any call of the procedure.
     #[serde(default)]
     pub statement: Option<TextMatch>,
+    /// The parameters of the call, all of them and in order. Absent: any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Vec<ParamMatch>>,
+}
+
+/// One parameter of a recorded call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParamMatch {
+    /// Its name (case ignored), empty when it has none.
+    #[serde(default)]
+    pub name: String,
+    /// Its value as [`RpcParam::rendered`](crate::codec::request::RpcParam::rendered) reads
+    /// it; `~` for NULL.
+    pub value: Option<String>,
 }
 
 /// What an exchange answers.
@@ -226,6 +247,9 @@ pub struct ExchangeDescriptor {
     pub note: String,
     /// Exchanges.
     pub exchanges: Vec<Exchange>,
+    /// What the server says of calls of procedures that no exchange answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procedures: Option<Procedures>,
 }
 
 /// A descriptor that fails to load.
@@ -274,11 +298,20 @@ struct Entry {
     exchange: Exchange,
     procedure: Option<String>,
     text: Option<Compiled>,
+    params: Option<Vec<ParamMatch>>,
+}
+
+fn same_parameters(call: &RpcCall, wanted: &[ParamMatch]) -> bool {
+    call.params.len() == wanted.len()
+        && call.params.iter().zip(wanted).all(|(p, w)| {
+            p.name.eq_ignore_ascii_case(&w.name) && p.rendered().as_deref() == w.value.as_deref()
+        })
 }
 
 /// Replays recorded exchanges.
 pub struct RecordedResponder {
     entries: Vec<Entry>,
+    procedures: Option<CompiledProcedures>,
 }
 
 impl std::fmt::Debug for RecordedResponder {
@@ -295,23 +328,33 @@ impl RecordedResponder {
         let mut entries = Vec::new();
         for ex in desc.exchanges {
             check(&ex.response).map_err(|e| DescriptorError(format!("{}: {e}", ex.name)))?;
-            let (procedure, text) = match &ex.matcher {
-                ExchangeMatch::Batch(m) => (None, Some(Compiled::new(m, 100_000)?)),
+            let (procedure, text, params) = match &ex.matcher {
+                ExchangeMatch::Batch(m) => (None, Some(Compiled::new(m, 100_000)?), None),
                 ExchangeMatch::Rpc(r) => (
                     Some(r.procedure.to_lowercase()),
                     r.statement
                         .as_ref()
                         .map(|m| Compiled::new(m, 100_000))
                         .transpose()?,
+                    r.params.clone(),
                 ),
             };
             entries.push(Entry {
                 exchange: ex,
                 procedure,
                 text,
+                params,
             });
         }
-        Ok(Self { entries })
+        let procedures = desc
+            .procedures
+            .map(CompiledProcedures::new)
+            .transpose()
+            .map_err(DescriptorError)?;
+        Ok(Self {
+            entries,
+            procedures,
+        })
     }
 
     /// Loads a YAML descriptor.
@@ -374,7 +417,14 @@ impl RecordedResponder {
                     if call.proc.display_name().to_lowercase() != *p {
                         continue;
                     }
+                    if e.params
+                        .as_ref()
+                        .is_some_and(|wanted| !same_parameters(call, wanted))
+                    {
+                        continue;
+                    }
                     match &e.text {
+                        None if e.params.is_some() => 2,
                         None => 3,
                         Some(c) => match (statement, normalized) {
                             (Some(s), Some(n)) if c.matches(s, n) => c.rank(),
@@ -390,6 +440,120 @@ impl RecordedResponder {
             }
         }
         best.map(|(_, e)| e)
+    }
+}
+
+impl RecordedResponder {
+    /// The answer of an exchange.
+    fn replay(&self, ctx: &RequestContext<'_>, entry: &Entry, request: &Request<'_>) -> Answer {
+        let ex = &entry.exchange;
+        let rendered = match Self::capture(entry, request) {
+            Some(group) => {
+                let mut vars = ctx.vars.clone();
+                vars.match1 = group;
+                ctx.render_with(&ex.response, &vars)
+            }
+            None => ctx.render(&ex.response),
+        };
+        match rendered {
+            Ok(tokens) => Answer::Respond {
+                tokens,
+                source: ex.source,
+                rule: Some(ex.name.clone()),
+            },
+            Err(e) => {
+                tracing::warn!(exchange = %ex.name, error = %e, "recorded exchange failed to render");
+                Answer::Miss
+            }
+        }
+    }
+
+    /// The answer to a procedure call that no exchange is for.
+    fn call_of_unrecorded(&self, ctx: &RequestContext<'_>, request: Request<'_>) -> Answer {
+        let Some(procedures) = &self.procedures else {
+            return Answer::Miss;
+        };
+        let current = ctx.session.database.as_str();
+        let verdict = match request {
+            Request::Batch { text, .. } => procedures.batch(text, current),
+            // A procedure that runs a statement is the engine's, with or without one.
+            Request::Rpc {
+                statement: Some(_), ..
+            } => return Answer::Miss,
+            Request::Rpc { call, .. } => procedures.call(call, &call.proc.display_name(), current),
+        };
+        match verdict {
+            Verdict::Known { call: Some(call) } => self.without_qualifiers(ctx, request, &call),
+            Verdict::Known { call: None } | Verdict::Unclaimed => Answer::Miss,
+            Verdict::Say {
+                rule,
+                response,
+                signature,
+                word,
+            } => {
+                let mut vars = ctx.vars.clone();
+                vars.signature = signature;
+                vars.match1 = word;
+                match ctx.render_with(response, &vars) {
+                    Ok(tokens) => Answer::Respond {
+                        tokens: match request {
+                            Request::Batch { .. } => tokens,
+                            Request::Rpc { .. } => {
+                                reframe::as_call(&tokens, ctx.session.tds_version)
+                            }
+                        },
+                        source: ResponseSource::Miss,
+                        rule: Some(rule.into()),
+                    },
+                    Err(e) => {
+                        tracing::warn!(rule, error = %e, "a procedure answer failed to render");
+                        Answer::Miss
+                    }
+                }
+            }
+        }
+    }
+
+    /// The recorded answer of a system procedure asked with qualifiers it does not need: that
+    /// of the name alone in the database named.
+    fn without_qualifiers(
+        &self,
+        ctx: &RequestContext<'_>,
+        asked: Request<'_>,
+        call: &Stripped,
+    ) -> Answer {
+        let version = ctx.session.tds_version;
+        let database = Some(call.database.as_str());
+        match asked {
+            Request::Batch { .. } => {
+                let normalized = normalize(&lex(&call.batch, 100_000).tokens);
+                let request = Request::Batch {
+                    text: &call.batch,
+                    normalized: &normalized,
+                };
+                match self.best(&request, database, version) {
+                    Some(entry) => self.replay(ctx, entry, &request),
+                    None => Answer::Miss,
+                }
+            }
+            Request::Rpc { call: rpc, .. } => {
+                let bare = RpcCall {
+                    proc: ProcRef::Name {
+                        name: call.name.clone(),
+                    },
+                    ..rpc.clone()
+                };
+                let request = Request::Rpc {
+                    call: &bare,
+                    statement: None,
+                    normalized: None,
+                };
+                match self.best(&request, database, version) {
+                    Some(entry) => self.replay(ctx, entry, &request),
+                    None => Answer::Miss,
+                }
+            }
+        }
     }
 }
 
@@ -413,28 +577,10 @@ impl BatchResponder for RecordedResponder {
                     let batch = as_batch?;
                     self.best(&batch, database, version).map(|e| (e, batch))
                 });
-            let Some((entry, request)) = found else {
-                return Answer::Miss;
-            };
-            let ex = &entry.exchange;
-            let rendered = match Self::capture(entry, &request) {
-                Some(group) => {
-                    let mut vars = ctx.vars.clone();
-                    vars.match1 = group;
-                    ctx.render_with(&ex.response, &vars)
-                }
-                None => ctx.render(&ex.response),
-            };
-            match rendered {
-                Ok(tokens) => Answer::Respond {
-                    tokens,
-                    source: ex.source,
-                    rule: Some(ex.name.clone()),
-                },
-                Err(e) => {
-                    tracing::warn!(exchange = %ex.name, error = %e, "recorded exchange failed to render");
-                    Answer::Miss
-                }
+            match found {
+                Some((entry, request)) => self.replay(ctx, entry, &request),
+                // The statement a procedure runs is read like a batch.
+                None => self.call_of_unrecorded(ctx, as_batch.unwrap_or(ctx.request)),
             }
         })
     }

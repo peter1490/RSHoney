@@ -32,11 +32,13 @@
 //! | `{request_type}` | type of the transaction-manager request being answered |
 //! | `{param_number}`, `{param_name}`, `{param_type}` | the RPC parameter of an unknown type (the name capped) |
 //! | `{match1}`, `{match1_lower}` | first capture group of the descriptor `pattern` that matched (capped) |
+//! | `{signature}` | `name(types)` of the procedure call being answered |
 //! | `{first_word}`, `{last_word}` | first and last token of the batch or statement being answered, as written (capped) |
 //! | `{isolation_level}` | what follows `LEVEL` in a `SET TRANSACTION ISOLATION LEVEL`, as written (capped) |
 //! | `{option}` | the `SET` option that does not exist, as written (capped) |
 //! | `{isolation}` | isolation level byte of a transaction-manager begin |
-//! | `{savepoint}` | save point named by a transaction-manager request (capped) |
+//! | `{savepoint}` | save point or transaction name of the request (capped) |
+//! | `{name_length}` | characters of a transaction name that is too long |
 //! | `{minimum}` | parameters a statement procedure needs at least |
 //! | `{unix_time}` | seconds since the epoch ([`rsh_base::Env`]) |
 //! | `{rand_hex:N}`, `{rand_digits:N}` | N random hexadecimal digits or digits (1–64) |
@@ -92,6 +94,7 @@ enum Var {
     ParamType,
     Match1,
     Match1Lower,
+    Signature,
     UserLower,
     RequestedDatabaseLower,
     FirstWord,
@@ -100,6 +103,7 @@ enum Var {
     Option,
     Isolation,
     Savepoint,
+    NameLength,
     Minimum,
     UnixTime,
     RandHex(u8),
@@ -158,6 +162,7 @@ fn parse_var(name: &str) -> Option<Var> {
         "param_type" => Var::ParamType,
         "match1" => Var::Match1,
         "match1_lower" => Var::Match1Lower,
+        "signature" => Var::Signature,
         "user_lower" => Var::UserLower,
         "requested_database_lower" => Var::RequestedDatabaseLower,
         "first_word" => Var::FirstWord,
@@ -166,6 +171,7 @@ fn parse_var(name: &str) -> Option<Var> {
         "option" => Var::Option,
         "isolation" => Var::Isolation,
         "savepoint" => Var::Savepoint,
+        "name_length" => Var::NameLength,
         "minimum" => Var::Minimum,
         "unix_time" => Var::UnixTime,
         other => {
@@ -345,6 +351,8 @@ pub struct Vars {
     pub param_type: String,
     /// `{match1}` and `{match1_lower}` (attacker input).
     pub match1: String,
+    /// `{signature}` (attacker input).
+    pub signature: String,
     /// `{first_word}` (attacker input).
     pub first_word: String,
     /// `{last_word}` (attacker input).
@@ -357,6 +365,8 @@ pub struct Vars {
     pub isolation: String,
     /// `{savepoint}` (attacker input).
     pub savepoint: String,
+    /// `{name_length}`.
+    pub name_length: String,
     /// `{minimum}`.
     pub minimum: String,
 }
@@ -395,6 +405,12 @@ impl Vars {
             Var::ParamType => out.push_str(&self.param_type),
             Var::Match1 => out.push_str(&cap(&self.match1)),
             Var::Match1Lower => out.push_str(&cap(&self.match1.to_lowercase())),
+            Var::Signature => out.extend(
+                self.signature
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(crate::procedures::MAX_SIGNATURE),
+            ),
             // Only ASCII letters: what the recorded server folds.
             Var::UserLower => out.push_str(&cap(&self.user).to_ascii_lowercase()),
             Var::RequestedDatabaseLower => {
@@ -406,6 +422,7 @@ impl Vars {
             Var::Option => out.push_str(&cap(&self.option)),
             Var::Isolation => out.push_str(&self.isolation),
             Var::Savepoint => out.push_str(&cap(&self.savepoint)),
+            Var::NameLength => out.push_str(&self.name_length),
             Var::Minimum => out.push_str(&self.minimum),
             Var::UnixTime => out.push_str(&rsh_base::unix_seconds(env).to_string()),
             Var::RandHex(n) => {

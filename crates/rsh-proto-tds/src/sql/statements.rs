@@ -4,6 +4,15 @@
 
 use super::lexer::{Kind, Token, split_semicolons};
 
+/// The name given to a transaction or a save point.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TranName {
+    /// A word or a delimited identifier, as written, without its delimiters.
+    Name(String),
+    /// A variable (`@name`): a batch of one statement cannot have declared it.
+    Variable(String),
+}
+
 /// What a whole batch is, when it is one of the built-in forms.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Builtin {
@@ -12,11 +21,30 @@ pub enum Builtin {
     /// Only `SET` options: `(name, value)` pairs in order.
     SetOptions(Vec<(String, String)>),
     /// `BEGIN TRAN[SACTION] [name]`.
-    BeginTransaction,
+    BeginTransaction(Option<TranName>),
     /// `COMMIT [TRAN[SACTION] | WORK] [name]`.
-    Commit,
+    Commit(Option<TranName>),
     /// `ROLLBACK [TRAN[SACTION] | WORK] [name]`.
-    Rollback,
+    Rollback(Option<TranName>),
+    /// `SAVE TRAN[SACTION] name`.
+    Save(TranName),
+}
+
+fn tran_name(t: &Token) -> Option<TranName> {
+    match t.kind {
+        Kind::Variable => Some(TranName::Variable(t.raw.clone())),
+        Kind::Delimited => name_of(t).map(TranName::Name),
+        Kind::Word => Some(TranName::Name(t.raw.clone())),
+        _ => None,
+    }
+}
+
+/// The name of a `COMMIT` or `ROLLBACK` tail that [`tran_tail_ok`] takes.
+fn tail_name(rest: &[Token]) -> Option<TranName> {
+    match rest {
+        [_, n] => tran_name(n),
+        _ => None,
+    }
 }
 
 fn name_of(t: &Token) -> Option<String> {
@@ -150,16 +178,20 @@ pub fn builtin(tokens: &[Token]) -> Option<Builtin> {
             [b, t, rest @ ..]
                 if b.is_word("BEGIN") && (t.is_word("TRAN") || t.is_word("TRANSACTION")) =>
             {
-                if rest.len() <= 1 {
-                    return Some(Builtin::BeginTransaction);
-                }
-                return None;
+                return match rest {
+                    [] => Some(Builtin::BeginTransaction(None)),
+                    [n] => tran_name(n).map(|n| Builtin::BeginTransaction(Some(n))),
+                    _ => None,
+                };
             }
             [c, rest @ ..] if c.is_word("COMMIT") && tran_tail_ok(rest) => {
-                return Some(Builtin::Commit);
+                return Some(Builtin::Commit(tail_name(rest)));
             }
             [r, rest @ ..] if r.is_word("ROLLBACK") && tran_tail_ok(rest) => {
-                return Some(Builtin::Rollback);
+                return Some(Builtin::Rollback(tail_name(rest)));
+            }
+            [v, t, n] if v.is_word("SAVE") && (t.is_word("TRAN") || t.is_word("TRANSACTION")) => {
+                return tran_name(n).map(Builtin::Save);
             }
             _ => {}
         }
@@ -201,9 +233,26 @@ mod tests {
                 "us_english".into()
             )]))
         );
-        assert_eq!(b("begin tran"), Some(Builtin::BeginTransaction));
-        assert_eq!(b("COMMIT TRANSACTION"), Some(Builtin::Commit));
-        assert_eq!(b("rollback"), Some(Builtin::Rollback));
+        assert_eq!(b("begin tran"), Some(Builtin::BeginTransaction(None)));
+        assert_eq!(b("COMMIT TRANSACTION"), Some(Builtin::Commit(None)));
+        assert_eq!(b("rollback"), Some(Builtin::Rollback(None)));
+        let named = |n: &str| Some(TranName::Name(n.into()));
+        assert_eq!(
+            b("BEGIN TRAN [My T]"),
+            Some(Builtin::BeginTransaction(named("My T")))
+        );
+        assert_eq!(b("commit tran T1"), Some(Builtin::Commit(named("T1"))));
+        assert_eq!(
+            b("ROLLBACK TRANSACTION @v"),
+            Some(Builtin::Rollback(Some(TranName::Variable("@v".into()))))
+        );
+        assert_eq!(
+            b("save tran a;"),
+            Some(Builtin::Save(TranName::Name("a".into())))
+        );
+        for not_one in ["SAVE TRAN", "SAVE TRAN 'x'", "SAVE WORK a", "ROLLBACK a"] {
+            assert_eq!(b(not_one), None, "{not_one}");
+        }
         assert_eq!(b("SET @x = 1"), None);
         assert_eq!(b("SELECT 1; SET NOCOUNT ON"), None);
         assert_eq!(b("USE a; SELECT 1"), None);

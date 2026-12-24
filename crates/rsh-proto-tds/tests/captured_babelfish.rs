@@ -20,6 +20,7 @@ use rsh_base::{
     AuthDecision, AuthPolicy, BoxFuture, CapturedCredential, CapturedSecret, ConnInfo, Env, TestEnv,
 };
 use rsh_proto_tds::codec::token::{Token, decode_stream};
+use rsh_proto_tds::codec::ucs2;
 use rsh_proto_tds::{
     EventLog, RecordedResponder, ResponseSource, TdsEventKind, TdsPersona, TdsServices, TdsSummary,
     serve_connection,
@@ -165,9 +166,11 @@ fn recorded_client_ip(c: &Conversation) -> Option<IpAddr> {
     None
 }
 
-/// A stream with the descriptors of its transaction changes blanked: the reference numbers
-/// transactions as PostgreSQL does.
+/// A stream with the descriptors of its transaction changes renumbered in the order they
+/// first appear: the reference numbers transactions as PostgreSQL does, and which change
+/// names which transaction is what has to agree.
 fn without_transaction_numbers(mut bytes: Vec<u8>) -> Vec<u8> {
+    let mut seen: Vec<[u8; 8]> = Vec::new();
     // ENVCHANGE, its length (11), the kind, then an eight-byte new or old value.
     for i in 0..bytes.len().saturating_sub(13) {
         if bytes[i] == 0xE3 && bytes[i + 1] == 11 && bytes[i + 2] == 0 {
@@ -176,7 +179,16 @@ fn without_transaction_numbers(mut bytes: Vec<u8>) -> Vec<u8> {
                 9 | 10 if bytes[i + 4] == 0 && bytes[i + 5] == 8 => i + 6,
                 _ => continue,
             };
-            bytes[at..at + 8].fill(0);
+            let Some(value) = bytes.get_mut(at..at + 8) else {
+                continue;
+            };
+            let mut old = [0; 8];
+            old.copy_from_slice(value);
+            let number = seen.iter().position(|v| *v == old).unwrap_or_else(|| {
+                seen.push(old);
+                seen.len() - 1
+            });
+            value.copy_from_slice(&(number as u64 + 1).to_le_bytes());
         }
     }
     bytes
@@ -504,8 +516,9 @@ fn brief(token: &Token) -> String {
     }
 }
 
-/// The tokens of one message, or its bytes when it is not a token stream (pre-login).
-fn told(message: &str) -> Vec<String> {
+/// The tokens of one message, each as `show` tells it, or its bytes when it is not a token
+/// stream (pre-login).
+fn tokens_of(message: &str, show: fn(&Token) -> String) -> Vec<String> {
     let payload: Vec<u8> = message
         .split_whitespace()
         .flat_map(|packet| unhex(packet).into_iter().skip(8))
@@ -513,17 +526,27 @@ fn told(message: &str) -> Vec<String> {
     for version in [0x7400_0004, 0x7100_0001] {
         let decoded = decode_stream(&payload, version, 10_000);
         if decoded.error.is_none() {
-            return decoded.tokens.iter().map(brief).collect();
+            return decoded.tokens.iter().map(show).collect();
         }
     }
     vec![format!("bytes {}", hex::encode(payload))]
 }
 
+/// The tokens of one message, told briefly.
+fn told(message: &str) -> Vec<String> {
+    tokens_of(message, brief)
+}
+
+/// The tokens of one message with everything they hold: what a comparison goes by.
+fn whole(message: &str) -> Vec<String> {
+    tokens_of(message, |token| format!("{token:?}"))
+}
+
 /// What only the reference sent and what only the engine sent in one differing message.
 fn tell(reference: Option<&String>, engine: Option<&String>) -> String {
     let (a, b) = (
-        reference.map(|m| told(m)).unwrap_or_default(),
-        engine.map(|m| told(m)).unwrap_or_default(),
+        reference.map(|m| whole(m)).unwrap_or_default(),
+        engine.map(|m| whole(m)).unwrap_or_default(),
     );
     if a == b {
         return "the same tokens, cut into packets or chunks otherwise".to_owned();
@@ -535,11 +558,20 @@ fn tell(reference: Option<&String>, engine: Option<&String>) -> String {
         .zip(b[head..].iter().rev())
         .take_while(|(x, y)| x == y)
         .count();
-    format!(
-        "reference [{}] engine [{}]",
-        a[head..a.len() - tail].join("; "),
-        b[head..b.len() - tail].join("; ")
-    )
+    let (short_a, short_b) = (
+        reference.map(|m| told(m)).unwrap_or_default(),
+        engine.map(|m| told(m)).unwrap_or_default(),
+    );
+    let (mut x, mut y) = (
+        short_a[head..short_a.len() - tail].join("; "),
+        short_b[head..short_b.len() - tail].join("; "),
+    );
+    // Told briefly they look alike: tell them whole.
+    if x == y {
+        x = a[head..a.len() - tail].join("; ");
+        y = b[head..b.len() - tail].join("; ");
+    }
+    format!("reference [{x}] engine [{y}]")
 }
 
 /// What of a message does not depend on the moment it was asked: everything but rows and the
@@ -694,28 +726,15 @@ async fn procedures_and_attention() {
 async fn malformed_and_out_of_place() {
     check(
         &["malformed", "stages", "recovery", "limits", "mars"],
-        &[
-            Known {
-                name: "rpc_garbage",
-                why: "the reference reads past the end of the message and names what it found there",
-                lines: &[concat!(
-                    r#"message 2: reference [ERROR 8009 "The incoming tabular data stream (TDS) "#,
-                    r#"remote procedure call (RPC) protocol stream is incorrect. Parameter 1 "#,
-                    r#"(\"\u{302}\"): Data type 0x83 is unknown."] engine [ERROR 16903 "The "#,
-                    r#"minimum number of parameters should be 1"]"#
-                )],
-                moment: &[],
-            },
-            Known {
-                name: "prelogin_bad_offset_then_good",
-                why: "after that one the reference answers the next pre-login with the version alone",
-                lines: &[
-                    "closed: reference true, engine false",
-                    "message 0: reference [bytes 0000060006ff0c0007d00000] engine []",
-                ],
-                moment: &[],
-            },
-        ],
+        &[Known {
+            name: "prelogin_bad_offset_then_good",
+            why: "after that one the reference answers the next pre-login with the version alone",
+            lines: &[
+                "closed: reference true, engine false",
+                "message 0: reference [bytes 0000060006ff0c0007d00000] engine []",
+            ],
+            moment: &[],
+        }],
         &[],
     )
     .await;
@@ -921,14 +940,11 @@ async fn generic_rules() {
         &[
             Known {
                 name: "generic_northwind",
-                why: "a national string literal has no rule, and no rule speaks of a \
-                      procedure the server has",
+                why: "a national string literal has no rule",
                 lines: &[
                     national!("27", "610062006300"),
                     national!("28", ""),
                     national!("29", "480065006c006c006f00200057006f0072006c006400"),
-                    // The server has `sp_helptext`, and still says this of this call.
-                    unclaimed!("40", "procedure sys.sp_helptext(unknown) does not exist"),
                 ],
                 moment: &[],
             },
@@ -936,7 +952,7 @@ async fn generic_rules() {
             // database's catalog or of a name of three parts.
             Known {
                 name: "unclaimed",
-                why: "no rule calls a catalog name or a three-part name missing",
+                why: "no rule calls a catalog relation or one of three parts missing",
                 lines: &[
                     unclaimed!("2", r#"relation \"sys.nope5\" does not exist"#),
                     unclaimed!("3", r#"relation \"information_schema_tsql.nope5\" does not exist"#),
@@ -946,10 +962,6 @@ async fn generic_rules() {
                         r#"database \"a5\" does not exist. Make sure that the name is entered correctly."#
                     ),
                     unclaimed!("6", r#"relation \"master_dbo.nope5\" does not exist"#),
-                    unclaimed!(
-                        "7",
-                        r#"database \"a5\" does not exist. Make sure that the name is entered correctly."#
-                    ),
                 ],
                 moment: &[],
             },
@@ -971,11 +983,9 @@ async fn system_procedures() {
         &["procedures"],
         &[Known {
             name: "procedures_master",
-            why: "sp_helpdb names dates and sp_who running sessions; a large value is cut \
-                  into chunks",
+            why: "sp_helpdb names dates and sp_who running sessions",
             lines: &[
                 "message 42: rows of the moment",
-                "message 50: the same tokens, cut into packets or chunks otherwise",
                 "message 90: rows of the moment",
             ],
             moment: &[42, 90],
@@ -1078,55 +1088,358 @@ fn rule_of(log: &EventLog, from: usize) -> Option<String> {
     })
 }
 
+/// How the engine answered each batch of a conversation: its rule when one answered, the
+/// statement, and whether the first message of the answer is the reference's, token for token.
+async fn judged(c: &Conversation, responder: Arc<RecordedResponder>) -> Vec<Judged> {
+    let mut r = Replay::start_with(c, responder);
+    let mut out = Vec::new();
+    // The batch waiting for its judgement: where its reply and its events begin.
+    let mut asked: Option<(usize, usize, String)> = None;
+    let mut want = Vec::new();
+    let mut events = c.events.iter().peekable();
+    while let Some(e) = events.next() {
+        if e.e == "send" {
+            let bytes = unhex(&e.hex);
+            asked = (bytes.first() == Some(&0x01)).then(|| {
+                // The packet header and the transaction headers come before the text.
+                let text = ucs2::decode_lossy(bytes.get(30..).unwrap_or_default());
+                (r.seen.bytes.len(), r.log.events().len(), text)
+            });
+            want.clear();
+            r.write(&bytes).await;
+            r.settle().await;
+        } else if e.e == "recv" {
+            want.extend(unhex(&e.hex));
+        }
+        if events.peek().is_none_or(|next| next.e == "send")
+            && let Some((from, logged, text)) = asked.take()
+        {
+            let first = |b: &[u8]| {
+                messages(&without_transaction_numbers(b.to_vec()))
+                    .first()
+                    .map(|m| whole(m))
+            };
+            out.push(Judged {
+                rule: rule_of(&r.log, logged),
+                text: text.trim_end_matches('\0').chars().take(48).collect(),
+                agrees: first(&r.seen.bytes[from..]) == first(&want),
+            });
+        }
+    }
+    out
+}
+
+struct Judged {
+    rule: Option<String>,
+    text: String,
+    agrees: bool,
+}
+
 /// Each rule that says something of its own says, of at least one statement captured from
-/// the reference, exactly what the reference said, with no recorded answer beside it. (Where
-/// a rule would say something else of a captured statement, the statement's own exchange goes
-/// first: the replays of the same captures with the whole descriptor hold that.)
+/// the reference, exactly what the reference said, with no recorded answer beside it. Where a
+/// rule says something else of a captured statement, the whole descriptor must say what the
+/// reference said, unless the statement is listed with the reason it does not.
 #[tokio::test(start_paused = true)]
 async fn each_generic_rule_says_what_the_reference_said() {
-    let responder = rules_alone();
+    let (rules, all) = (rules_alone(), responder());
     let mut agreed = BTreeSet::new();
-    for file in ["session", "words", "generic", "procedures", "set_more"] {
+    let mut disagreed = BTreeSet::new();
+    for file in [
+        "session",
+        "words",
+        "generic",
+        "procedures",
+        "set_more",
+        "corners",
+        "savepoints",
+        "procedure_forms",
+        "procedure_held",
+    ] {
         for c in &capture(file).conversations {
-            let mut r = Replay::start_with(c, responder.clone());
-            // The batch waiting for its judgement: where its reply and its events begin.
-            let mut asked: Option<(usize, usize)> = None;
-            let mut want = Vec::new();
-            let mut events = c.events.iter().peekable();
-            while let Some(e) = events.next() {
-                if e.e == "send" {
-                    let bytes = unhex(&e.hex);
-                    asked = (bytes.first() == Some(&0x01))
-                        .then(|| (r.seen.bytes.len(), r.log.events().len()));
-                    want.clear();
-                    r.write(&bytes).await;
-                    r.settle().await;
-                } else if e.e == "recv" {
-                    want.extend(unhex(&e.hex));
-                }
-                if events.peek().is_none_or(|next| next.e == "send")
-                    && let Some((from, logged)) = asked.take()
-                    && let Some(rule) = rule_of(&r.log, logged)
-                {
-                    let first = |b: &[u8]| {
-                        messages(&without_transaction_numbers(b.to_vec()))
-                            .first()
-                            .map(|m| told(m))
-                    };
-                    if first(&r.seen.bytes[from..]) == first(&want) {
-                        agreed.insert(rule);
-                    }
+            let alone = judged(c, rules.clone()).await;
+            let whole_descriptor = judged(c, all.clone()).await;
+            assert_eq!(alone.len(), whole_descriptor.len(), "{file}/{}", c.name);
+            for (one, both) in alone.into_iter().zip(whole_descriptor) {
+                let Some(rule) = one.rule else { continue };
+                if one.agrees {
+                    agreed.insert(rule);
+                } else if !both.agrees {
+                    disagreed.insert(format!("{rule}: {}", one.text));
                 }
             }
         }
     }
     // The rules that claim nothing answer as a statement nothing knows is answered.
-    let speaking: BTreeSet<String> = generic_rule_blocks()
+    let mut speaking: BTreeSet<String> = generic_rule_blocks()
         .into_iter()
         .filter(|(_, block)| !block.contains("at line 1 and character position 0\""))
         .map(|(name, _)| name)
         .collect();
-    assert!(speaking.len() > 20, "{speaking:?}");
+    speaking.extend(
+        ["refused", "missing", "unknown-database", "unknown-schema"]
+            .map(|r| format!("procedure:{r}")),
+    );
+    assert_eq!(
+        speaking.len(),
+        15,
+        "every rule that speaks is named here: {speaking:?}"
+    );
     let unproven: Vec<&String> = speaking.difference(&agreed).collect();
     assert!(unproven.is_empty(), "no captured input shows {unproven:?}");
+    // A rule that claims nothing says nothing wrong.
+    disagreed.retain(|line| speaking.iter().any(|r| line.starts_with(&format!("{r}: "))));
+    let listed: BTreeSet<String> = DISAGREEMENTS.iter().map(|s| (*s).to_owned()).collect();
+    assert_eq!(disagreed, listed, "what the rules say otherwise");
+}
+
+/// What a rule says otherwise than the reference although no exchange takes its place.
+const DISAGREEMENTS: &[&str] = &[];
+
+/// Where the replay of one conversation of a large capture differs, by message number. Every
+/// other message is the reference's byte for byte.
+struct Listed {
+    conversation: &'static str,
+    /// The engine answers with the persona's miss: the reference's answer is not recorded.
+    missed: &'static [usize],
+    /// Rows and counts of the sessions there were when it was captured.
+    moment: &'static [usize],
+    /// Anything else, told in full.
+    other: &'static [&'static str],
+}
+
+/// What the miss of the captured persona says, as `brief` tells it.
+const MISSED: &str =
+    "ERROR 33557097 \"syntax error near '<EOF>' at line 1 and character position 0\"";
+
+/// Replays every conversation of the named captures: each differs exactly where `listed` says.
+async fn check_listed(files: &[&str], listed: &[Listed]) {
+    let mut failures = Vec::new();
+    let mut used = BTreeSet::new();
+    let mut same = 0;
+    for file in files {
+        for c in &capture(file).conversations {
+            let outcome = replay(c).await;
+            let known = listed.iter().find(|l| l.conversation == c.name);
+            if let Some(k) = known {
+                used.insert(k.conversation);
+            }
+            if outcome.want.closed != outcome.got.closed {
+                failures.push(format!("{file}/{}: one side closed", c.name));
+            }
+            let (want, got) = (messages(&outcome.want.bytes), messages(&outcome.got.bytes));
+            for i in 0..want.len().max(got.len()) {
+                let claim = known.map(|k| {
+                    (
+                        k.missed.contains(&i),
+                        k.moment.contains(&i),
+                        k.other
+                            .iter()
+                            .find(|line| line.starts_with(&format!("message {i}: "))),
+                    )
+                });
+                let (w, g) = (want.get(i), got.get(i));
+                if w == g {
+                    same += 1;
+                    if matches!(claim, Some((true, ..) | (_, true, _) | (_, _, Some(_)))) {
+                        failures.push(format!("{file}/{} message {i} no longer differs", c.name));
+                    }
+                    continue;
+                }
+                let held = match claim {
+                    Some((true, false, None)) => g
+                        .map(|m| told(m))
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|t| t == MISSED),
+                    Some((false, true, None)) => lasting(w) == lasting(g),
+                    Some((false, false, Some(line))) => {
+                        *line == format!("message {i}: {}", tell(w, g))
+                    }
+                    _ => false,
+                };
+                if !held {
+                    failures.push(format!(
+                        "{file}/{} message {i} is not as listed: {}",
+                        c.name,
+                        tell(w, g)
+                    ));
+                }
+            }
+        }
+    }
+    for k in listed {
+        if !used.contains(k.conversation) {
+            failures.push(format!("no conversation is called {}", k.conversation));
+        }
+    }
+    assert!(same > 0, "nothing was compared");
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Procedures named every way there is, by batch and by RPC, and held open while `sp_who`
+/// looks at them.
+#[tokio::test(start_paused = true)]
+async fn procedure_names() {
+    /// Messages of `sp_who`.
+    const WHO: &[usize] = &[42, 44, 46, 48, 50, 148, 149, 150];
+    /// A recorded answer of the bare name does not name the qualifier it was asked with.
+    const QUALIFIED: &[&str] = &[
+        "message 59: reference [ERROR 8146 \"procedure sys.sp_databases has no parameters and \
+         arguments were supplied.\"] engine [ERROR 8146 \"procedure sp_databases has no \
+         parameters and arguments were supplied.\"]",
+    ];
+    check_listed(
+        &["procedure_forms", "procedure_held"],
+        &[
+            // Functions run as procedures, `xp_` argument counts, a statement procedure named
+            // through a database in a batch, and a system procedure in a database it was not
+            // asked in.
+            Listed {
+                conversation: "forms_master",
+                missed: &[
+                    24, 64, 96, 97, 100, 101, 102, 103, 106, 107, 108, 109, 110, 111, 112, 113,
+                    120, 142,
+                ],
+                moment: WHO,
+                other: QUALIFIED,
+            },
+            Listed {
+                conversation: "forms_northwind",
+                missed: &[
+                    24, 64, 96, 97, 102, 103, 106, 107, 108, 109, 110, 111, 112, 113, 120, 142,
+                ],
+                moment: WHO,
+                other: QUALIFIED,
+            },
+            // What is no call of a name with arguments: variables, `OUTPUT`, parentheses, a
+            // second statement, a name over the limit or of four parts.
+            Listed {
+                conversation: "arguments_northwind",
+                missed: &[
+                    36, 37, 38, 47, 48, 51, 52, 53, 54, 73, 74, 75, 76, 80, 81, 82, 83,
+                ],
+                moment: &[],
+                other: &[],
+            },
+            // Cursor procedures and names the reference reads as something else.
+            Listed {
+                conversation: "types_northwind",
+                missed: &[64, 67, 84],
+                moment: &[],
+                other: &[],
+            },
+            Listed {
+                conversation: "held_master",
+                missed: &[],
+                moment: &[17, 18],
+                other: &[],
+            },
+            Listed {
+                conversation: "held_northwind",
+                missed: &[],
+                moment: &[17, 18],
+                other: &[],
+            },
+        ],
+    )
+    .await;
+}
+
+/// The catalog procedures of a driver and the statement procedures without parameters, by
+/// name and by identifier; a real driver asking for tables, columns and procedures.
+#[tokio::test(start_paused = true)]
+async fn catalog_procedures() {
+    check_listed(
+        &["rpc_catalog", "client_catalog"],
+        &[Listed {
+            conversation: "catalog#1",
+            missed: &[],
+            moment: &[2],
+            other: &[],
+        }],
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn server_properties() {
+    check_listed(&["serverproperty"], &[]).await;
+}
+
+/// Save points and transaction names, in batches and by the transaction manager.
+#[tokio::test(start_paused = true)]
+async fn save_points() {
+    check_listed(
+        &["savepoints"],
+        &[
+            // Syntax errors that are not recorded.
+            Listed {
+                conversation: "savepoints_2",
+                missed: &[4, 5, 8, 9],
+                moment: &[],
+                other: &[],
+            },
+            // Transaction statements inside a batch of several are not run, so nothing is
+            // open for the `COMMIT` that follows.
+            Listed {
+                conversation: "savepoints_7",
+                missed: &[2, 3, 4],
+                moment: &[],
+                other: &[
+                    "message 5: reference [DONEFD 0 2 0] engine [ERROR 3902 \"COMMIT can only be \
+                     used in transaction blocks\"; DONEFD 2 2 0]",
+                ],
+            },
+            // A statement nothing knows leaves the transaction open; the reference's syntax
+            // error ended it, so the next error tells of an end the reference had made.
+            Listed {
+                conversation: "savepoints_8",
+                missed: &[7, 9, 10],
+                moment: &[],
+                other: &["message 8: reference [] engine [ENVCHANGE 10]"],
+            },
+            Listed {
+                conversation: "savepoints_10",
+                missed: &[3, 7],
+                moment: &[],
+                other: &[],
+            },
+        ],
+    )
+    .await;
+}
+
+/// Long names and numbers, `SET ROWCOUNT`, odd values of `SET`, handles, a zero byte in a
+/// login name, and both TDS versions of `sp_prepare`.
+#[tokio::test(start_paused = true)]
+async fn corners() {
+    check_listed(
+        &["corners"],
+        &[
+            // Statements that are not recorded and have no rule.
+            Listed {
+                conversation: "corners",
+                missed: &[2, 3, 5, 6, 7, 8, 11, 14, 15, 16],
+                moment: &[],
+                other: &[],
+            },
+            Listed {
+                conversation: "set_values",
+                missed: &[8, 9, 10],
+                moment: &[],
+                other: &[],
+            },
+            // The reference names a handle left over from before for a null one.
+            Listed {
+                conversation: "handles",
+                missed: &[],
+                moment: &[],
+                other: &[
+                    "message 12: reference [ERROR 8179 \"Prepared statement not found: 100000\"] \
+                     engine [ERROR 8179 \"Prepared statement not found: 0\"]",
+                ],
+            },
+        ],
+    )
+    .await;
 }
