@@ -7,6 +7,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use memchr::memmem;
+
 use crate::templates::{Alt, Tok, push_tok};
 use crate::transform::url_decode;
 
@@ -47,7 +49,8 @@ fn name_of(param: &[Tok]) -> Option<Vec<u8>> {
 /// One canonical form of a request target, for shapes and observations alike, so that what
 /// a scanner rewrites does not matter. In the query: `+`, `%20` and a space are one, empty
 /// parameters are dropped, so is the `=` of an empty value (`?a=&b` is `?a&b`), and
-/// parameters that repeat a name stand together, at the place of the first.
+/// parameters that repeat a name stand together, at the place of the first. A `?` with
+/// nothing after it is dropped.
 pub(crate) fn canonical_target(toks: Vec<Tok>) -> Vec<Tok> {
     let mut path: Vec<Tok> = Vec::new();
     let mut params: Vec<Vec<Tok>> = Vec::new();
@@ -112,6 +115,16 @@ pub(crate) fn canonical_target(toks: Vec<Tok>) -> Vec<Tok> {
     }
     // `=` alone leaves nothing.
     params.retain(|p| !p.iter().all(|t| matches!(t, Tok::Lit(l) if l.is_empty())));
+    // A `?` with nothing behind it is not sent.
+    if in_query
+        && params.is_empty()
+        && let Some(Tok::Lit(l)) = path.last_mut()
+    {
+        l.pop();
+        if l.is_empty() {
+            path.pop();
+        }
+    }
     // Stable grouping by name; a name that is not all literal stays where it is.
     let mut groups: Vec<Vec<Vec<Tok>>> = Vec::new();
     let mut by_name: HashMap<Vec<u8>, usize> = HashMap::new();
@@ -237,6 +250,10 @@ fn word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') || !b.is_ascii()
 }
 
+/// Bracketed parts (`a[b][c]=`) looked through after a word, and the bytes of each.
+const MAX_BRACKETS: usize = 8;
+const MAX_BRACKET_LEN: usize = 64;
+
 /// Whether the word `start..end` of `data` names a field: of a form, query, cookie, JSON
 /// object, header or XML element.
 fn is_name(data: &[u8], start: usize, end: usize) -> bool {
@@ -244,11 +261,20 @@ fn is_name(data: &[u8], start: usize, end: usize) -> bool {
     if matches!(before, [.., b'<'] | [.., b'<', b'/'] | [.., b'<', b'?']) {
         return true;
     }
-    let mut after = data
-        .get(end..)
-        .unwrap_or_default()
+    let mut rest = data.get(end..).unwrap_or_default();
+    // `user[password]=`: the whole of it is the name, the words before the brackets too.
+    for _ in 0..MAX_BRACKETS {
+        let Some(inner) = rest.strip_prefix(b"[") else {
+            break;
+        };
+        let Some(close) = inner.iter().take(MAX_BRACKET_LEN).position(|b| *b == b']') else {
+            break;
+        };
+        rest = inner.get(close + 1..).unwrap_or_default();
+    }
+    let mut after = rest
         .iter()
-        .skip_while(|b| matches!(b, b'"' | b'\'' | b' ' | b'\\'));
+        .skip_while(|b| matches!(b, b'"' | b'\'' | b' ' | b'\\' | b']'));
     match after.next() {
         Some(b':') => true,
         // `=` ends a name, not base64 padding, which follows a space or another `=`.
@@ -257,19 +283,19 @@ fn is_name(data: &[u8], start: usize, end: usize) -> bool {
     }
 }
 
-/// The values in a literal, percent-decoded and lower-cased: its words, without the names.
-pub(crate) fn value_words(literal: &[u8]) -> HashSet<Vec<u8>> {
-    words(literal, false)
+/// Which ends of a literal touch a part of the request that is not known (a wildcard): a word
+/// there is only a piece of the word that is sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Open {
+    pub(crate) start: bool,
+    pub(crate) end: bool,
 }
 
-/// Every word of a literal, names included, percent-decoded and lower-cased.
-pub(crate) fn all_words(literal: &[u8]) -> HashSet<Vec<u8>> {
-    words(literal, true)
-}
-
-fn words(literal: &[u8], names: bool) -> HashSet<Vec<u8>> {
+/// The words of a percent-decoded literal in order, lower-cased, and whether each names a
+/// field. Words cut off at an open end are left out.
+fn scan(literal: &[u8], open: Open) -> Vec<(Vec<u8>, bool)> {
     let data = url_decode(literal, usize::MAX);
-    let mut out = HashSet::new();
+    let mut out = Vec::new();
     let mut i = 0usize;
     while i < data.len() {
         if !data.get(i).copied().is_some_and(word_byte) {
@@ -281,11 +307,126 @@ fn words(literal: &[u8], names: bool) -> HashSet<Vec<u8>> {
             i += 1;
         }
         let word = data.get(start..i).unwrap_or_default();
-        if alnum(word) > 0 && (names || !is_name(&data, start, i)) {
-            out.insert(word.to_ascii_lowercase());
+        let cut = (open.start && start == 0) || (open.end && i == data.len());
+        if alnum(word) > 0 && !cut {
+            out.push((word.to_ascii_lowercase(), is_name(&data, start, i)));
         }
     }
     out
+}
+
+/// The values in a literal, percent-decoded and lower-cased: its whole words, without the
+/// names.
+pub(crate) fn value_words(literal: &[u8], open: Open) -> HashSet<Vec<u8>> {
+    scan(literal, open)
+        .into_iter()
+        .filter_map(|(w, name)| (!name).then_some(w))
+        .collect()
+}
+
+/// Every word of a literal, names included, percent-decoded and lower-cased.
+pub(crate) fn all_words(literal: &[u8]) -> HashSet<Vec<u8>> {
+    scan(literal, Open::default())
+        .into_iter()
+        .map(|(w, _)| w)
+        .collect()
+}
+
+/// Whether a field (or placeholder) of this name holds a password or a like secret: one of
+/// the parts of the name is one of `fields`, or the name holds one of five letters or more
+/// (or `pwd`) anywhere.
+pub(crate) fn is_credential(name: &[u8], fields: &[String]) -> bool {
+    let name = name.to_ascii_lowercase();
+    fields.iter().any(|f| {
+        let f = f.as_bytes();
+        name.split(|b| !b.is_ascii_alphanumeric()).any(|p| p == f)
+            || ((f.len() >= 5 || f == b"pwd") && memmem::find(&name, f).is_some())
+    })
+}
+
+/// Whether a request template (a body, a query or a header value, as written) sends a
+/// password: it has a field of that name, or a placeholder of that name.
+pub(crate) fn sends_credential(text: &str, fields: &[String]) -> bool {
+    let placeholder = text.split("{{").skip(1).any(|p| {
+        p.split("}}")
+            .next()
+            .unwrap_or_default()
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|w| is_credential(w.as_bytes(), fields))
+    });
+    // `name="password"` of a multipart part is a value of `name`, so it is looked for apart.
+    let part = text
+        .split("name=\"")
+        .skip(1)
+        .any(|p| is_credential(p.split('"').next().unwrap_or_default().as_bytes(), fields));
+    placeholder
+        || part
+        || scan(text.as_bytes(), Open::default())
+            .iter()
+            .any(|(w, name)| *name && is_credential(w, fields))
+}
+
+/// The words of the values a literal gives to fields that hold a password (`p@ss&w0rd` is
+/// two words; a value ends where the next field is named).
+pub(crate) fn credential_values(literal: &[u8], open: Open, fields: &[String]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut inside = false;
+    for (word, name) in scan(literal, open) {
+        if name {
+            inside = is_credential(&word, fields);
+        } else if inside {
+            out.push(word);
+        }
+    }
+    out
+}
+
+/// Where a literal stands in a request, which decides what in it marks an exploit: an XML
+/// document is full of `<` and `'`, a JSON one of `\`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// The target or a header.
+    Line,
+    /// A body that is neither XML nor JSON.
+    Body,
+    Xml,
+    Json,
+}
+
+impl Place {
+    /// The kind of a body, from the way the template writes it.
+    pub(crate) fn of_body(body: &str) -> Self {
+        let body = body.trim_start();
+        if body.starts_with('<') {
+            Place::Xml
+        } else if (body.starts_with('{') && !body.starts_with("{{")) || body.starts_with('[') {
+            Place::Json
+        } else {
+            Place::Body
+        }
+    }
+
+    fn ignores(self, mark: &str) -> bool {
+        // A body has lines, and an uploaded file has NULs.
+        let in_a_body = matches!(mark, "\r" | "\n" | "\0");
+        match self {
+            Place::Line => false,
+            Place::Body => in_a_body,
+            Place::Xml => in_a_body || matches!(mark, "<" | "'"),
+            Place::Json => in_a_body || mark == "\\",
+        }
+    }
+}
+
+/// Whether a literal holds something that marks an exploit (`marks`, compared without regard
+/// to ASCII case, after percent-decoding).
+pub(crate) fn has_mark(literal: &[u8], place: Place, marks: &[String]) -> bool {
+    let decoded = url_decode(literal, usize::MAX).to_ascii_lowercase();
+    marks.iter().any(|m| {
+        !m.is_empty()
+            && !place.ignores(m)
+            && memmem::find(&decoded, m.to_ascii_lowercase().as_bytes()).is_some()
+    })
 }
 
 /// In how many templates each thing occurs; templates are counted one after the other.
@@ -322,7 +463,9 @@ mod tests {
         assert_eq!(canonical("/s?&&x=1&&"), "/s?x=1");
         assert_eq!(canonical("/a+b?q=1+2%203"), "/a+b?q=1 2 3");
         assert_eq!(canonical("/s?q=%2b&r=a=b=&s=="), "/s?q=%2b&r=a=b=&s==");
-        assert_eq!(canonical("/a=/b?"), "/a=/b?");
+        assert_eq!(canonical("/a=/b?"), "/a=/b");
+        assert_eq!(canonical("/x?&&"), "/x");
+        assert_eq!(canonical("/x??"), "/x??");
         // Idempotent.
         for t in ["/x?b&a=1&b=2+3&&", "/x?q=a%2520", "?=&=", "a?b?c=d=&e"] {
             assert_eq!(canonical(&canonical(t)), canonical(t), "{t}");
@@ -367,7 +510,7 @@ mod tests {
     #[test]
     fn only_values_count() {
         let words = |t: &str| {
-            let mut w: Vec<String> = value_words(t.as_bytes())
+            let mut w: Vec<String> = value_words(t.as_bytes(), Open::default())
                 .into_iter()
                 .map(|w| String::from_utf8_lossy(&w).into_owned())
                 .collect();
@@ -386,6 +529,82 @@ mod tests {
         assert_eq!(words("Basic YWRtaW4="), ["basic", "ywrtaw4"]);
         assert_eq!(words("YWRtaW46eA=="), ["ywrtaw46ea"]);
         assert_eq!(words("%24%7Bjndi%3Aldap%3A%2F%2Fevil%7D"), ["evil"]);
+        assert_eq!(words("user%5Bpassword%5D=x1"), ["x1"]);
+    }
+
+    #[test]
+    fn a_word_cut_by_a_wildcard_is_not_a_word() {
+        let open = |start, end| Open { start, end };
+        let words = |t: &str, o: Open| {
+            let mut w: Vec<String> = value_words(t.as_bytes(), o)
+                .into_iter()
+                .map(|w| String::from_utf8_lossy(&w).into_owned())
+                .collect();
+            w.sort();
+            w
+        };
+        assert_eq!(words(".cgi", open(true, false)), Vec::<String>::new());
+        assert_eq!(words("/cgi-bin/pre", open(false, true)), ["cgi-bin"]);
+        // The words at the two ends may go on; those between slashes are whole.
+        assert_eq!(words("/a/.cgi/b", open(true, true)), [".cgi", "a"]);
+    }
+
+    #[test]
+    fn credentials() {
+        let fields: Vec<String> = ["pass", "pw", "pwd", "passw", "secret", "secretkey"]
+            .iter()
+            .map(|f| (*f).to_owned())
+            .collect();
+        let has = |t: &str| sends_credential(t, &fields);
+        assert!(has("os_username={{a}}&os_password={{b}}"));
+        assert!(has("j_username=a&j_password=b"));
+        assert!(has("ajax=1&username=a&secretkey=b"));
+        assert!(has("log=a&pwd=b"));
+        assert!(has("user%5Blogin%5D=a&user%5Bpassword%5D=b"));
+        assert!(has("{\"method\":\"user.login\",\"password\":\"x\"}"));
+        assert!(has("<string>{{password}}</string>"));
+        assert!(has("Content-Disposition: form-data; name=\"passwd\""));
+        assert!(!has("action=bypass&passthrough=1&compass=2"));
+        assert!(!has("kind=password&q=pass"));
+        assert_eq!(
+            credential_values(
+                b"a=1&kds_password=keydatas.com&t=1",
+                Open::default(),
+                &fields
+            ),
+            [b"keydatas.com".to_vec()]
+        );
+        assert_eq!(
+            credential_values(
+                b"{\"pwd\":\"Admin@123\",\"u\":\"root\"}",
+                Open::default(),
+                &fields
+            ),
+            [b"admin".to_vec(), b"123".to_vec()]
+        );
+        assert!(credential_values(b"password=&login=in", Open::default(), &fields).is_empty());
+    }
+
+    #[test]
+    fn marks_depend_on_the_place() {
+        let marks: Vec<String> = ["<", "'", "\\", "${", "sleep("]
+            .iter()
+            .map(|m| (*m).to_owned())
+            .collect();
+        assert!(has_mark(b"q=%3Cx", Place::Line, &marks));
+        assert!(!has_mark(
+            b"<?xml version='1.0'?><a>",
+            Place::of_body("<?xml"),
+            &marks
+        ));
+        assert!(has_mark(b"<a>${x}</a>", Place::Xml, &marks));
+        assert!(!has_mark(
+            b"{\"a\":\"\\/\"}",
+            Place::of_body("{\"a\":1}"),
+            &marks
+        ));
+        assert!(has_mark(b"1 AND SLEEP(6)", Place::Json, &marks));
+        assert_eq!(Place::of_body("{{payload}}"), Place::Body);
     }
 
     proptest::proptest! {

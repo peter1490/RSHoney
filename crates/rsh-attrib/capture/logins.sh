@@ -2,12 +2,17 @@
 # What ordinary login clients and password guessers send, recorded byte for byte by
 # capture/listen.py on the loopback interface. The listener answers every request with a
 # page holding `Invalid`, which the guessers take as a refused password.
-# Usage: WORK=<scratch dir> capture/logins.sh
-# Writes $WORK/logins/requests.jsonl (the records of extract.py: run, head, body).
+# Usage: WORK=<scratch dir> capture/logins.sh [products]
+# Writes $WORK/logins/requests.jsonl (the records of extract.py: run, head, body), or with
+# `products` $WORK/logins-products/requests.jsonl: password guessing with hydra against the
+# login forms of products a honeypot imitates, with the field names that templates of the
+# scanner corpus post to them.
 set -euo pipefail
 : "${WORK:?set WORK to a scratch directory}"
 here="$(cd "$(dirname "$0")" && pwd)"
+set_name="${1:-ordinary}"
 out="$WORK/logins"
+[ "$set_name" != products ] || out="$WORK/logins-products"
 mkdir -p "$out"
 rm -f "$out/requests.jsonl" "$out/hydra.restore"
 H=127.0.0.1
@@ -32,6 +37,40 @@ hydra_form() {
   hydra -I -t 2 -l admin -P "$passwords" -s "$PORT" "$H" http-post-form "$1"
 }
 : >"$out/clients.log"
+
+# product <run> <path:body:condition> [method]: one user and the product wordlist.
+product() {
+  run "$1" hydra -I -t 2 -l admin -P "$here/passwords-products.txt" -s "$PORT" "$H" "${3:-http-post-form}" "$2"
+}
+products() {
+  product hydra-confluence '/dologin.action:os_username=^USER^&os_password=^PASS^&login=Log+in&os_destination=:F=Invalid'
+  product hydra-fortios '/logincheck:ajax=1&username=^USER^&secretkey=^PASS^:F=Invalid'
+  # The content type the product's own login page sends.
+  product hydra-fortios-text '/logincheck:ajax=1&username=^USER^&secretkey=^PASS^:H=Content-Type\: text/plain;charset=UTF-8:F=Invalid'
+  product hydra-jenkins '/j_acegi_security_check:j_username=^USER^&j_password=^PASS^&from=%2F&Submit=Sign+in:F=Invalid'
+  product hydra-spring '/j_spring_security_check:j_username=^USER^&j_password=^PASS^:F=Invalid'
+  product hydra-zabbix '/api_jsonrpc.php:{"jsonrpc"\:"2.0","method"\:"user.login","params"\:{"username"\:"^USER^","password"\:"^PASS^"},"id"\:1}:H=Content-Type\: application/json:F=Invalid'
+  product hydra-joomla '/administrator/index.php:username=^USER^&passwd=^PASS^&option=com_login&task=login:F=Invalid'
+  product hydra-globalprotect '/global-protect/login.esp:prot=https%3A&server=vpn.example&inputStr=&action=getsoftware&user=^USER^&passwd=^PASS^&ok=Log+In:F=Invalid'
+  product hydra-gitlab '/users/sign_in:user%5Blogin%5D=^USER^&user%5Bpassword%5D=^PASS^&user%5Bremember_me%5D=0:F=Invalid'
+  product hydra-phpmyadmin '/phpmyadmin/index.php:pma_username=^USER^&pma_password=^PASS^&server=1:F=Invalid'
+  product hydra-weblogic '/console/j_security_check:j_username=^USER^&j_password=^PASS^&j_character_encoding=UTF-8:F=Invalid'
+  product hydra-grafana '/login:{"user"\:"^USER^","password"\:"^PASS^"}:H=Content-Type\: application/json:F=Invalid'
+  product hydra-jira '/rest/auth/1/session:{"username"\:"^USER^","password"\:"^PASS^"}:H=Content-Type\: application/json:F=Invalid'
+  product hydra-owa '/owa/auth.owa:destination=https%3A%2F%2Fmail.example%2Fowa%2F&flags=4&forcedownlevel=0&username=^USER^&password=^PASS^&isUtf8=1:F=Invalid'
+  product hydra-tomcat '/manager/html' http-get
+}
+# How many requests each run sent.
+summary() {
+  python3 -I -c 'import collections, json, sys
+runs = collections.Counter(json.loads(l)["run"] for l in open(sys.argv[1], encoding="utf-8"))
+print(sum(runs.values()), "requests:", dict(runs))' "$out/requests.jsonl"
+}
+if [ "$set_name" = products ]; then
+  products
+  summary
+  exit 0
+fi
 
 run hydra-wp hydra_form '/wp-login.php:log=^USER^&pwd=^PASS^&wp-submit=Log+In&redirect_to=%2Fwp-admin%2F&testcookie=1:F=Invalid'
 run hydra-signin hydra_form '/signin.php:username=^USER^&password=^PASS^:F=Invalid'
@@ -80,8 +119,4 @@ with requests.Session() as s:
     s.get(base + "/index.php", params={"username": "admin", "password": "admin"}, timeout=5)
 EOF
 
-python3 -I - "$out/requests.jsonl" <<'EOF'
-import collections, json, sys
-runs = collections.Counter(json.loads(l)["run"] for l in open(sys.argv[1], encoding="utf-8"))
-print(sum(runs.values()), "requests:", dict(runs))
-EOF
+summary

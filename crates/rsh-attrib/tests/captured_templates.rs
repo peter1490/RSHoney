@@ -69,8 +69,17 @@ fn captured_requests_are_labelled_with_the_template_that_sent_them() {
         }
     }
     assert_eq!(seen, 15);
-    // Which requests stay unlabelled is part of what the reader can and cannot do.
-    assert_eq!(missed, Vec::<String>::new());
+    // Which requests stay unlabelled is part of what the reader can and cannot do: the
+    // log-in of CVE-2019-15642 guesses a password anybody tries (`admin`, `root`), and
+    // CVE-2019-5129 asks for the file it wrote under a random name. Neither is told from
+    // what any client may send.
+    assert_eq!(
+        missed,
+        [
+            "CVE-2019-15642 POST /session_login.cgi",
+            "CVE-2019-5129 GET /objects/akSp.txt"
+        ]
+    );
 }
 
 #[test]

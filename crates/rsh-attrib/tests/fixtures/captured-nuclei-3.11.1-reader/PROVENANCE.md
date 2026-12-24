@@ -4,7 +4,7 @@
   names the template and the construct it probes (`/rsh/h19`: the nineteenth helper).
 * `requests.jsonl`: every request nuclei 3.11.1 sent when it ran each of those templates
   alone, recorded byte for byte by a listener (`capture/listen.py`) on an internal Docker
-  network: `WORK=<scratch> capture/reader.sh`, 2026-12-24 (UTC). 108 requests, one line
+  network: `WORK=<scratch> capture/reader.sh`, 2026-12-24 (UTC). 128 requests, one line
   each: `template` (which was running), `head` (request line and headers, one character per
   byte) and `body` (hex). The `User-Agent` values are nuclei's random ones.
 * The two requests of `rsh-reader-unsafe` end without the empty line: nuclei sends an
@@ -25,4 +25,6 @@ What the capture shows, and `tests/captured_reader.rs` holds the reader to:
 | query | parameters of one name brought together; `?a=&b=1` sent as `?a&b=1`; empty parameters dropped (s01, s02, t01, t08) |
 | `path:` requests | spaces `%20` in the path and `+` in the query; `#` and what follows dropped, also from a payload value (p06, p11, p14, p16, v01) |
 | raw bodies | lines end in CR LF (b02 to b04) |
-| headers | those of the template, then nuclei's `Accept`, `Accept-Language`, `Accept-Encoding`, `Connection` and a random `User-Agent` |
+| headers | those of the template, then nuclei's `Accept`, `Accept-Language`, `Accept-Encoding`, `Connection` and a random `User-Agent`; a `Transfer-Encoding: chunked` of a raw request is not sent, the body goes with a `Content-Length` (c01) |
+| a `?` with nothing after it (`/a?`, `/a?&`, `/a?&&`) | not sent, in `path:` requests and raw ones, unsafe ones included (q01 to q07, u03) |
+| a percent escape of the path that is not one (`%u002e`, `%zz`, `100%`, `%%32%65`) | every `%` of the path is written `%25`; the query is sent as written, and a path whose escapes are all valid is not changed (e01 to e11) |

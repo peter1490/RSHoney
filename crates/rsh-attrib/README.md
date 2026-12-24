@@ -32,7 +32,8 @@ The rule language and the other source formats are specified in
   2. IDS alert records in the EVE JSON layout, with a configurable mapping from rule
      metadata and references to vulnerabilities and techniques, and a flow/time join index;
   3. a reverse index over community-format scanner templates (a directory): request
-     shapes labelled with the template's vulnerability at stage `check`.
+     shapes labelled with the template at stage `check`, and with its vulnerability when the
+     request shows the check itself.
 
   Precedence and confidence arithmetic are documented (SIGNATURES.md §8). Every
   contributing source is kept.
@@ -144,27 +145,26 @@ this crate does on that traffic; traffic from the internet will differ.
 ### Scanner templates: what can be indexed
 
 `cargo run --release --example template_coverage -- <templates>` over nuclei-templates
-v10.5.4, the release `lab/tools` pins (MIT): of 14 632 templates read, **7 825 (53.5 %)** are
-indexed, with 12 762 HTTP and 187 network shapes.
+v10.5.4, the release `lab/tools` pins (MIT): of 14 632 templates read, **7 488 (51.2 %)** are
+indexed, with 11 482 HTTP and 187 network shapes.
 
 | block | templates | indexed |
 |---|---|---|
-| `http` | 12 500 | 7 703 (61.6 %) |
+| `http` | 12 500 | 7 366 (58.9 %) |
 | `network` / `tcp` | 302 | 117 (38.7 %) |
-| `javascript` | 199 | 19 (9.5 %) |
+| `javascript` | 199 | 17 (8.5 %) |
 | `headless` | 224 | 11 (4.9 %) |
 | `code` | 961 | 10 (1.0 %) |
 | `ssl` | 42 | 1 |
 | `dns`, `file`, `websocket`, `workflow` | 34, 448, 1, 207 | 0 |
 
-The largest reasons for the rest: 2 949 HTTP templates send only generic requests (what tells
-them apart is the response matcher, which a request does not show); 909 are self-contained
-checks of a third-party host; 872 send requests that many other templates send too, or that
-any client might (logins with ordinary values, common paths), so that none of theirs would
-name them; `code`, `file` and `workflow` blocks send no request that could be matched. No
-template text is in the repository except the unchanged MIT templates of
-`tests/fixtures/captured-nuclei-3.11.1` (8) and `tests/fixtures/captured-logins` (25), with
-their licence.
+The largest reasons for the rest: 2 756 HTTP templates send only generic requests (what tells
+them apart is the response matcher, which a request does not show); 1 207 send nothing that
+identifies them (logins with ordinary values, common paths); 909 are self-contained checks of
+a third-party host; `code`, `file` and `workflow` blocks send no request that could be
+matched. No template text is in the repository except the unchanged MIT templates of
+`tests/fixtures/captured-nuclei-3.11.1` (8), `captured-logins` (25), `captured-product-logins`
+(14) and `captured-wordpress-session` (11), with their licence.
 
 ### Scanner templates: how often a label is right
 
@@ -175,92 +175,134 @@ The labelled requests are those nuclei 3.11.1 sent when run one template at a ti
 always what was sent: it showed empty bodies for requests that had one). A label counts as
 right when that template sent a request with the same method, target and body.
 
+A label has one of four confidences (see "What names a vulnerability" below): its request
+shows nothing of its template's check and no vulnerability is named (0.3); only the URL
+matched (at most 0.5); a header or body of the template's matched, or the check is one fetch
+that is all there is to it (0.7); a value of the template's own matched (0.9).
+
 | | set A: every HTTP template | set B: CVE and vulnerability templates, a separate run |
 |---|---|---|
-| requests (of indexed templates) | 33 985 (18 307) | 8 780 (8 204) |
-| sender among the labels, of the requests of indexed templates | 15 190 (83.0 %) | 7 072 (86.2 %) |
-| the same, of all requests | 44.7 % | 80.5 % |
-| sender among the labels, by template | 5 924 of 6 642 (89.2 %) | 3 855 of 4 488 (85.9 %) |
-| labels that are right | 16 062 of 16 400 (97.9 %) | 7 344 of 7 627 (96.3 %) |
-| right without / with a value of the template's own | 97.7 % / 99.2 % | 95.6 % / 99.0 % |
-| requests of unindexed templates that got a label | 73 of 15 678 | 33 of 576 |
+| requests (of indexed templates) | 33 985 (17 145) | 8 780 (7 733) |
+| sender among the labels, of the requests of indexed templates | 14 279 (83.3 %) | 6 500 (84.1 %) |
+| the same, of all requests | 42.0 % | 74.0 % |
+| sender among the labels, by template | 5 636 of 6 401 (88.0 %) | 3 703 of 4 397 (84.2 %) |
+| labels that are right | 15 067 of 15 404 (97.8 %) | 6 725 of 6 996 (96.1 %) |
+| right at 0.3 (no vulnerability) | 2 384 of 2 478 (96.2 %) | 1 029 of 1 088 (94.6 %) |
+| right at 0.5 (URL alone) | 1 219 of 1 342 (90.8 %) | 154 of 300 (51.3 %) |
+| right at 0.7 / 0.9 | 98.9 % / 99.1 % | 98.9 % / 98.7 % |
+| labels naming a vulnerability that are right | 4 297 of 4 339 (99.0 %) | 4 613 of 4 651 (99.2 %) |
+| requests of templates with a CVE: sender among the labels | 5 065 of 6 075 (83.4 %) | 5 392 of 6 400 (84.2 %) |
+| the same requests: their CVE named | 4 253 (70.0 %) | 4 574 (71.5 %) |
+| requests of unindexed templates that got a label | 105 of 16 840 | 42 of 1 047 |
+
+**"Their CVE named" is below "sender among the labels" because a vulnerability is named only
+on evidence of the check.** A check whose request is a login, a form any browser can send or
+a page other checks fetch too is still labelled with its template, at 0.3 and without the
+CVE. The reader before this rule (2026-12-24, same set A) named the CVE on 5 330 of those
+requests, and also a CVE on 128 of 450 password guesses on product login forms (Confluence,
+FortiOS, Jenkins, Spring, Zabbix, GlobalProtect and Joomla checks), on 21 of 1 593 requests
+of a browser using WordPress and on 60 requests of other scanners.
 
 **The share of all requests on set A is low, and one template is the reason for most of it:**
 `header-command-injection` sends 7 550 requests that carry nothing of their own but header
-names from a word list in the query, and is no longer indexed; `cache-poisoning-fuzz`
-(5 837 requests) is not either. The reader before the identification rules below named the
-sender of 68.1 % of the requests of its index (22 664; 66.7 % of all) on the same bytes, with
-97.3 % of its labels right.
+names from a word list in the query, and is not indexed; `cache-poisoning-fuzz` (5 837
+requests) is not either.
 
 **Requests of indexed templates that no shape of theirs matches.** With the two choosing
-rules off (`min_specificity` 0, no cap on labels) 4 587 of 25 759 requests of set A still get
-no label of their sender (the index built without the cap holds 8 629 templates). 338 of them
-(102 templates) have a body or a path of eight letters and digits or more. The largest groups:
-a path list past `max_shapes_per_template` (64 shapes per template;
-`peoplesoft-default-login`, 136 requests) and host or base-URL placeholders inside a payload
-item (`zip-backup-files` 40, `open-redirect-generic` 20, `server-private-keys` 17).
+rules off (`min_specificity` 0, no cap on labels) 4 801 of 24 737 requests of set A still get
+no label of their sender (the index built without the cap holds 8 409 templates). The largest
+groups: `header-command-injection` (2 372), `zip-backup-files` (373), `tongda-auth-bypass`
+(100). Known causes among them are path lists past `max_shapes_per_template` (64 shapes per
+template) and host or base-URL placeholders inside a payload item.
 
-**Other clients.** Every recorded run of a client that is not nuclei, and the login runs of
-`capture/logins.sh`; any template label on them is wrong:
+**Other clients.** Every recorded run of a client that is not nuclei: the runs of the rig,
+the login runs of `capture/logins.sh`, hydra against the login forms of products
+(`capture/logins.sh products`) and a browser using a WordPress site (`capture/wordpress.sh`).
+Any template label on them is wrong, or at best says which page was asked for.
 
 | client | requests | labelled | naming a CVE | distinct templates |
 |---|---|---|---|---|
-| Nikto | 7 013 | 122 | 28 | 86 |
-| WhatWeb | 854 | 56 | 23 | 39 |
-| nmap (`-sV`, `http-enum`, `http-form-brute`) | 2 374 | 38 | 4 | 27 |
-| WPScan | 2 470 | 35 | 5 | 14 |
-| ffuf | 66 | 2 | 0 | 2 |
-| curl, wget, python-requests, Go, Chromium, Firefox, urllib, sqlmap, hydra, masscan, zgrab2 and the other login sprays | 524 | 0 | 0 | 0 |
-| total | 13 301 | 253 | 60 | |
+| Nikto | 7 013 | 118 | 6 | 83 |
+| WhatWeb | 854 | 43 | 0 | 36 |
+| nmap (`-sV`, `http-enum`, `http-form-brute`) | 2 374 | 38 | 3 | 27 |
+| WPScan | 2 470 | 35 | 0 | 12 |
+| ffuf | 72 | 2 | 0 | 2 |
+| curl, wget, python-requests, Go, Chromium, Firefox, urllib, sqlmap, hydra, masscan, zgrab2 and the other login sprays | 518 | 0 | 0 | 0 |
+| hydra on product login forms | 450 | 49 | 0 | 6 |
+| headless Chrome using WordPress | 1 593 | 5 | 0 | 2 |
+| total | 15 344 | 290 | 9 | |
 
-The reader before these rules labelled 541 of the same requests, 75 of them logins. What
-remains are requests that a check sends byte for byte and that carry nothing else: a scanner
-asking for `/index.asp`, `/portal/info.jsp` or a WordPress theme's `style.css` is told apart
-from the check that asks for it only by what comes before and after, which one request does
-not show. A browser that fetches such a path gets the same label.
+Of the nine that name a CVE, five ask for `/etc/passwd`, one includes a remote file, and
+three fetch what a check of one request fetches (`anything.snp`, `rwservlet/showenv`,
+`cgi-bin/config.exp`). Of the 236 labelled requests of the rig (the first six rows), 185 ask
+for exactly a target a template asks for, 46 for that path under a longer base path, 3 for
+one item of a payload list, 1 matches a wildcard inside the path and 1 is the same traversal
+written otherwise: a scanner asking for `/clientaccesspolicy.xml` is told apart from the
+check that asks for it only by what comes before and after, which one request does not show.
+A browser that fetches such a path gets the same label. The 54 labels on the product logins
+and on WordPress are of login and panel pages, of a default login whose user and password are
+both on the template's lists, of an `admin-ajax.php?action=…` whose value the template
+computes, and of the saving of a post (`jetpack-stored-xss`), none of them with a
+vulnerability.
 
 **What names a template** (`TemplateIndexBuilder::build`, with the whole corpus at hand):
 
-* a path holding a word that at most `max_labels` (5) templates use, or one of at least
-  `long_path_literal` (16) letters and digits, when at most that many templates send it;
+* a target holding a word that at most `max_labels` (5) templates use, or, when no part of
+  its path is unknown, at least `long_path_literal` (16) letters and digits, when at most
+  that many templates send it;
 * a header or body value with such a word of at least `min_identifying_value` (5) letters
-  and digits. Field names (`username=`, `"password":`, XML tags) do not count;
+  and digits. Field names (`username=`, `"password":`, XML tags) and words a placeholder may
+  continue do not count;
 * an `X-` header with a constant in its value and a name that at most `max_labels` templates
   set;
 * a request that carries an exploit (`payload_marks`: `'`, `<`, `${`, `../` and the like)
   and whose words together are those of at most `max_labels` templates.
 
-A shape with none of these is dropped, and a template without any shape left is not indexed
-and is reported. A request gets the label when it carries an identifying value, or when its
-target identifies the template and everything else the template sends is there. A generic
-header (`generic_headers`) is required only when few templates set that value or it holds an
-exploit.
+A request that sends a password and no exploit identifies its template only by a password of
+the template's own. In a template that logs in, a page that is only fetched is not indexed,
+nor anywhere is a fetch of a file under a random name. A shape with none of the above is
+dropped, and a template without any shape left is not indexed and is reported. A request gets
+the label when it carries an identifying value, or when its target identifies the template and
+everything else the template sends is there. A generic header (`generic_headers`) is required
+only when few templates set that value or it holds an exploit.
 
-**Confidence.** In equal numbers of requests of both kinds (set A with the 13 301 requests
-above) a label without a value of the template's own is right 92.2 % of the time, and one
-with such a value 99.2 % (no request of another client got one). The defaults are 0.7
-without (what 92 % becomes at six or seven requests of other clients for each of nuclei's),
-0.9 with (`base_confidence`, `marker_bonus`, `max_confidence`).
+**What names a vulnerability**: an exploit in the request; or, for a template that sends no
+exploit, an identifying value of a header or the body; or the request of a check that is
+nothing but that fetch. Such a check is one `GET` or `HEAD` with no body and no header of its
+own, in a template that neither logs in nor goes on with a script or another protocol, whose
+response matchers compare no version (`compare_versions`), for a page no other indexed
+template asks for (`…/config.backup.json`). Everything else is named by its template, without
+the CVE (`probe_confidence`). The exception has a cost: a page that is itself the exposure is
+named for whoever opens it (`GET /playground`, CVE-2026-40293, in the recorded page loads of
+the reviewers of this crate).
+
+**Confidence.** In equal numbers of requests of both kinds (set A with the 15 344 requests
+above) a label is right: 91 % of the time at 0.3, 74 % at 0.5, 95 % at 0.7 and 99 % at 0.9.
+On set B alone the URL-only labels (0.5) are right 51 % of the time. The defaults are 0.3
+(`probe_confidence`), 0.5 (`url_confidence`), 0.7 (`base_confidence`) and 0.9 (`marker_bonus`
+added, `max_confidence`). The upper two are below the measured rates because on a decoy other
+clients are far more common than nuclei: 99 % at equal numbers is 0.9 at about ten requests
+of other clients for each of nuclei's, and 95 % is 0.7 at about eight. The lower two say
+that the label is weak more than how often it is right.
 
 **How the thresholds were chosen.** `min_specificity` and `max_labels`, on set A
 (`MIN_SPECIFICITY=… MAX_LABELS=… template_eval …`); `max_labels` also sets how rare a word
-must be, so it changes what is indexed:
+must be, so it changes what is indexed. Measured with the reader as it is, "other" being the
+13 301 requests of the rig:
 
-| `min_specificity` | `max_labels` | templates indexed | sender among the labels (of their requests) | labels that are right |
-|---|---|---|---|---|
-| 0 | unlimited | 8 629 | 82.2 % (21 172 of 25 759) | 48.9 % |
-| 0.9 | unlimited | 8 629 | 82.1 % (21 137 of 25 759) | 91.8 % |
-| 0 | 5 | 7 825 | 80.2 % (14 680 of 18 307) | 81.7 % |
-| **0.9** | **5** | **7 825** | **83.0 % (15 190 of 18 307)** | **97.9 %** |
-| 0.9 | 10 | 7 976 | 79.9 % (20 842 of 26 098) | 97.8 % |
-| 0.7 | 5 | 7 825 | 83.0 % (15 200 of 18 307) | 96.0 % |
+| `min_specificity` | `max_labels` | templates indexed | sender among the labels (of their requests) | labels that are right | labels naming a CVE that are right | other requests labelled / naming a CVE |
+|---|---|---|---|---|---|---|
+| 0 | unlimited | 8 409 | 80.6 % | 49.1 % | 30.6 % | 643 / 86 |
+| 0.9 | unlimited | 8 409 | 80.5 % | 90.1 % | 98.7 % | 643 / 77 |
+| 0 | 5 | 7 488 | 80.4 % | 84.5 % | 86.9 % | 235 / 8 |
+| **0.9** | **5** | **7 488** | **83.3 %** | **97.8 %** | **99.0 %** | **236 / 9** |
+| 0.9 | 10 | 7 632 | 79.6 % | 97.9 % | 98.5 % | 281 / 23 |
+| 0.7 | 5 | 7 488 | 83.3 % | 97.2 % | 98.8 % | 236 / 9 |
 
-At 10 `header-command-injection` is indexed again (61.3 % of all requests), but other clients
-get more labels too (at 8, on set B with the other clients: 296 requests labelled, 78 naming
-a CVE, against 253 and 60). `long_path_literal` (16) was chosen on set B with the runs of
-the other clients. Set B's templates are among set A's: the sets measure how well the reader
-reproduces what the engine sends, and the choices were not checked on templates of another
-release.
+`long_path_literal` (16) was chosen on set B with the runs of the other clients. Set B's
+templates are among set A's: the sets measure how well the reader reproduces what the engine
+sends, and the choices were not checked on templates of another release. `payload_marks`,
+`credential_fields`, `url_confidence` and `probe_confidence` were set on the same recordings.
 
 ### IDS records
 
@@ -346,8 +388,9 @@ Compared with real systems:
 |---|---|---|
 | EVE alert reader, default metadata keys and reference URLs | records of Suricata 7.0.10 and 8.0.8 | `tests/captured_suricata.rs` |
 | template reader on the requests the engine sends | 15 requests of nuclei 3.11.1 from 8 templates, taken from the pcap | `tests/captured_templates.rs` |
-| the constructs the reader expands (helpers, raw lines and bodies, query form, payload lists, headers) | 108 requests of nuclei 3.11.1 from templates written for it | `tests/captured_reader.rs` |
+| the constructs the reader expands (helpers, raw lines and bodies, query form, payload lists, headers) | 128 requests of nuclei 3.11.1 from templates written for it | `tests/captured_reader.rs` |
 | no template label on ordinary logins and password guessing | 47 requests of hydra, ffuf, nmap, curl and python-requests | `tests/captured_logins.rs` |
+| no vulnerability named on password guessing at product login forms, or on a browser using WordPress | 240 requests of hydra, 135 of headless Chrome on the lab WordPress 7.2 | `tests/captured_logins.rs` |
 | `rules/tools.yaml` | 60 recorded runs, sampled to a few records each | `tests/captured_tools.rs` |
 
 **Not verified against a real system:**
@@ -360,7 +403,9 @@ Compared with real systems:
   `rsh_attrib::defaults`.
 * Template attribution was measured with nuclei as the only sender that is right, and only
   over HTTP. Network and headless shapes were not measured on traffic. No traffic from the
-  internet was measured: the confidence defaults rest on the clients of the table above.
+  internet was measured: the confidence defaults rest on the clients of the table above. The
+  product login forms did not exist: hydra guessed against a server that answers every
+  request with the same page.
 * The tool signatures cover one build of each tool per variant, listed in
   `tests/fixtures/captured-tools/PROVENANCE.md`. A tool that sends the same bytes as another
   program cannot be told apart from it.
@@ -382,6 +427,8 @@ python3 -I capture/nuclei_debug.py "$WORK/nuclei-http.txt" labelled.jsonl
 python3 -I capture/wire_join.py labelled.jsonl "$WORK/pcap/nuclei-http.pcap" set-a.jsonl
 capture/reader.sh                 # what nuclei sends per construct (tests/captured_reader.rs)
 capture/logins.sh                 # ordinary logins and password guessers (needs no Docker)
+capture/logins.sh products        # hydra on the login forms of products (needs no Docker)
+capture/wordpress.sh              # headless Chrome on the lab WordPress (needs lab/up.sh's image)
 python3 -I capture/extract.py "$WORK/pcap" records.jsonl     # pcaps to records (needs tshark)
 capture/suricata/run.sh <image> <rules> <out> <pcap>…         # EVE records of a pcap
 capture/down.sh
@@ -389,7 +436,8 @@ capture/down.sh
 
 It needs root (tcpdump on the Docker bridge), Docker, tshark, the tools installed on the host
 (nmap, masscan, hydra, ffuf, sqlmap, Nikto, curl) and the variables at the top of
-`capture/capture.sh`.
+`capture/capture.sh`. `capture/wordpress.sh` needs Chrome or Chromium on the host (`CHROME`) and
+the image, core and certificates that `lab/up.sh wordpress-7.2.0` prepares.
 
 ## Known gaps
 
@@ -404,6 +452,15 @@ It needs root (tcpdump on the Docker bridge), Docker, tshark, the tools installe
 * A request is judged alone. Checks whose requests are all common (a path every scanner
   asks for, a login with ordinary values, header names from a word list) are not indexed or
   not named: see "what names a template".
+* A vulnerability is named only on what one request shows of the check ("What names a
+  vulnerability"): 30 % of the requests of set A's indexed CVE templates do not get their CVE.
+  An exploit that sits only in a password field and holds no mark is not seen. A detection or
+  panel template still labels an ordinary page load (without a vulnerability), and a check
+  that is one fetch of its own page names its vulnerability to whoever loads that page. Which
+  check is such a fetch depends on the templates given: a page that only one of them asks for
+  counts as its own.
+* A `pitchfork` payload list is matched value by value: a request with a user of one pair and
+  a password of another is taken for the template's.
 * What identifies is decided over the templates given: a directory with few templates makes
   every word rare and names more. Load the whole corpus.
 * The work of template matching grows with the length of the request target; only its first

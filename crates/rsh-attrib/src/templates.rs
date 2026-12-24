@@ -15,12 +15,28 @@
 //! An observation matching a shape is labelled with the template's identifiers and stage
 //! `check`. A shape names a template only when something in it identifies one: a target that
 //! few templates send and that has enough letters and digits of its own, or a value in the
-//! body or a header that few templates use (field names do not count). A request is labelled
-//! when it carries such a value, or when its target identifies the template and every
-//! constant part of the body and every header the template sets for its own sake is there
-//! too. A request that every form, scanner or browser could send is therefore not labelled. Response matchers (`matchers`,
-//! `matchers-condition`, `extractors`) judge the answer, not the request, and are not read:
-//! two templates that send the same request cannot be told apart from the request.
+//! body or a header that few templates use (field names do not count, and neither does a
+//! word that a placeholder may continue). A request is labelled when it carries such a value,
+//! or when its target identifies the template and every constant part of the body and every
+//! header the template sets for its own sake is there too. A request that every form,
+//! scanner or browser could send is therefore not labelled.
+//!
+//! **A vulnerability is named only on evidence of the check**, since requests that lead up to
+//! a check are sent by anybody: the request holds something that marks an exploit
+//! ([`TemplateConfig::payload_marks`]); or, for a template that sends no exploit, an
+//! identifying value of a header or the body; or the request is all there is to the check
+//! (one fetch of a page that no other template asks for, with no script, log-in or version
+//! comparison). Otherwise the contribution names the template only, without vulnerability or
+//! product, at [`TemplateConfig::probe_confidence`]. A
+//! password guess is told from a check in the same way: a request that sends a credential and
+//! no exploit identifies its template only by a password of the template's own (or an
+//! `Authorization` value of its own), and the pages a template that logs in fetches on the
+//! way, without anything of their own, are not indexed. Neither is a fetch of a file under a
+//! random name.
+//!
+//! Response matchers (`matchers`, `matchers-condition`, `extractors`) judge the answer, not
+//! the request, and are not read: two templates that send the same request cannot be told
+//! apart from the request.
 //!
 //! The canonical form of a target (the order of repeated parameters, empty parameters,
 //! `+` and `%20`), where a target is cut, and what the helpers return are as nuclei 3.11.1
@@ -43,7 +59,8 @@ use crate::combine::{Contribution, SourceKind};
 use crate::dsl;
 use crate::field::origin_form;
 use crate::identify::{
-    Postings, Seen, all_words, canonical_bytes, canonical_target, distinctive_alnum, value_words,
+    Open, Place, Postings, Seen, all_words, canonical_bytes, canonical_target, credential_values,
+    distinctive_alnum, has_mark, sends_credential, value_words,
 };
 use crate::library::{is_cve, normalize_vuln_id, valid_technique};
 use crate::limits::Limits;
@@ -61,6 +78,13 @@ pub struct TemplateConfig {
     pub marker_bonus: f64,
     /// Ceiling for template matches.
     pub max_confidence: f64,
+    /// Confidence of a label matched on the URL alone, with no header or body and nothing
+    /// that marks an exploit in it: any browser can be sent to any page. Not of the one fetch
+    /// a check consists of, which has [`TemplateConfig::base_confidence`].
+    pub url_confidence: f64,
+    /// Confidence of a label that names no vulnerability although its template has one: the
+    /// request is one the template sends, but it carries nothing of the check itself.
+    pub probe_confidence: f64,
     /// Fewest letters and digits of a body or header value that can identify a template.
     pub min_identifying_value: usize,
     /// A match counts only when the literal bytes it matched are at least this share of those
@@ -85,8 +109,14 @@ pub struct TemplateConfig {
     /// for one of them is required only when at most `max_labels` templates use it or it
     /// holds one of `payload_marks`, and identifies a template only in the second case.
     pub generic_headers: Vec<String>,
-    /// Substrings of a header value that no ordinary client sends.
+    /// What marks an exploit: substrings, compared percent-decoded and without regard to
+    /// case, that ordinary requests do not hold (in an XML body `<` and `'` do not count, in
+    /// a JSON one `\\`). See [`TemplateIndexBuilder::build`].
     pub payload_marks: Vec<String>,
+    /// Names of fields and placeholders that hold a password or a like secret: a request
+    /// with one is a log-in. An entry matches a part of a name (`log_pass`), and one of five
+    /// letters or more, or `pwd`, anywhere in it (`j_password`).
+    pub credential_fields: Vec<String>,
     /// Headers never compared: what a client computes itself.
     pub ignored_headers: Vec<String>,
     /// ATT&CK techniques attached to every template match (empty by default; scanner checks
@@ -100,6 +130,8 @@ impl Default for TemplateConfig {
             base_confidence: crate::defaults::TEMPLATE_BASE_CONFIDENCE,
             marker_bonus: crate::defaults::TEMPLATE_MARKER_BONUS,
             max_confidence: crate::defaults::TEMPLATE_MAX_CONFIDENCE,
+            url_confidence: crate::defaults::TEMPLATE_URL_CONFIDENCE,
+            probe_confidence: crate::defaults::TEMPLATE_PROBE_CONFIDENCE,
             min_identifying_value: crate::defaults::TEMPLATE_MIN_IDENTIFYING_VALUE,
             min_specificity: crate::defaults::TEMPLATE_MIN_SPECIFICITY,
             max_labels: crate::defaults::TEMPLATE_MAX_LABELS,
@@ -129,10 +161,74 @@ impl Default for TemplateConfig {
             .iter()
             .map(|s| (*s).to_owned())
             .collect(),
-            payload_marks: ["${", "<", "'", "`", "|", "\\", "../", "() {"]
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
+            payload_marks: [
+                // Markup, quoting and expression syntax.
+                "${",
+                "<",
+                "'",
+                "`",
+                "|",
+                "\\",
+                "() {",
+                "{{",
+                "%{",
+                "#{",
+                "$(",
+                ")(",
+                "<script",
+                "<svg",
+                "<img",
+                "<iframe",
+                "<?php",
+                "<%",
+                "<!entity",
+                // Paths out of the web root, and files of the system.
+                "../",
+                "..;",
+                "..\\",
+                "/./",
+                "/etc/",
+                "web-inf",
+                "win.ini",
+                // Commands, code and queries.
+                "/bin/",
+                "cmd.exe",
+                "whoami",
+                "phpinfo",
+                "md5(",
+                "sleep(",
+                "system(",
+                "exec(",
+                "eval(",
+                "alert(",
+                "select ",
+                "union select",
+                "waitfor delay",
+                // Line breaks and NUL smuggled into a target or a header, and the hosts that
+                // record that a target called out.
+                "\r",
+                "\n",
+                "\0",
+                "interact.sh",
+                "oast.",
+            ]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+            credential_fields: [
+                "password",
+                "passwd",
+                "passw",
+                "pwd",
+                "pass",
+                "pw",
+                "userpass",
+                "secret",
+                "secretkey",
+            ]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
             ignored_headers: vec!["content-length".to_owned()],
             techniques: Vec::new(),
         }
@@ -247,11 +343,15 @@ impl Alt {
 struct HeaderMarker {
     /// Lower case.
     name: String,
-    /// Constant parts of the value, all of which must occur in it; empty when the header
-    /// only has to be there.
-    lits: Vec<Vec<u8>>,
+    /// Constant parts of the value, all of which must occur in it, each with the ends that
+    /// touch an unknown part; empty when the header only has to be there.
+    lits: Vec<(Vec<u8>, Open)>,
+    /// One of the parts marks an exploit.
+    marked: bool,
     /// Whether this alone can name the template (set when the index is built).
     identifying: bool,
+    /// Whether this is evidence of the check itself (set when the index is built).
+    names: bool,
 }
 
 /// A constant part of the body a template sends.
@@ -259,7 +359,10 @@ struct HeaderMarker {
 struct BodyMarker {
     /// Without carriage returns.
     lit: Vec<u8>,
+    open: Open,
+    marked: bool,
     identifying: bool,
+    names: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -273,6 +376,19 @@ struct HttpShape {
     /// All of the shape's words together name the template, though none of its values does
     /// alone: it then has to be there whole (set when the index is built).
     whole: bool,
+    /// The target marks an exploit.
+    target_marked: bool,
+    /// The request sends a password.
+    login: bool,
+    /// Some request of the template marks an exploit, so that only such a request is the
+    /// check itself and the others lead up to it (set when the template is read).
+    template_marked: bool,
+    /// Some request of the template sends a password, so that a request that only fetches a
+    /// page is a step of its session (set when the template is read).
+    template_logs_in: bool,
+    /// The template is one fetch of a page that no other template asks for: the request is
+    /// the whole check (set when the template is read, and by what the corpus sends).
+    whole_check: bool,
     headers: Vec<HeaderMarker>,
     bodies: Vec<BodyMarker>,
     describe: String,
@@ -597,6 +713,132 @@ fn cut_at(toks: Vec<Tok>, stop: impl Fn(u8) -> bool) -> Vec<Tok> {
     out
 }
 
+/// The literals of a token list, each with the ends at which it touches a wildcard. (A
+/// payload list is not one: the reader knows its items.)
+fn literals(toks: &[Tok]) -> impl Iterator<Item = (&[u8], Open)> {
+    let unknown = |t: Option<&Tok>| t == Some(&Tok::Wild);
+    toks.iter().enumerate().filter_map(move |(i, t)| {
+        let Tok::Lit(l) = t else {
+            return None;
+        };
+        let open = Open {
+            start: unknown(i.checked_sub(1).and_then(|p| toks.get(p))),
+            end: unknown(toks.get(i + 1)),
+        };
+        Some((l.as_slice(), open))
+    })
+}
+
+/// The tokens up to the query, `true` when there is no query.
+fn path_of(toks: &[Tok]) -> (Vec<Tok>, bool) {
+    let mut out = Vec::with_capacity(toks.len());
+    for t in toks {
+        match t {
+            Tok::Lit(l) => {
+                if let Some(q) = l.iter().position(|b| *b == b'?') {
+                    out.push(Tok::Lit(l.get(..q).unwrap_or_default().to_vec()));
+                    return (out, false);
+                }
+                out.push(t.clone());
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    (out, true)
+}
+
+/// Whether a path holds a part that is not known. (A payload list is known: its items.)
+fn path_has_wildcard(toks: &[Tok]) -> bool {
+    path_of(toks).0.contains(&Tok::Wild)
+}
+
+/// Whether a target fetches a file under a random name: no query, and a last segment that is
+/// unknown but for an extension. Any upload or generated file is asked for like that.
+fn fetches_random_file(toks: &[Tok]) -> bool {
+    let (path, no_query) = path_of(toks);
+    let (mut unknown, mut list, mut name) = (false, false, Vec::new());
+    for t in &path {
+        match t {
+            Tok::Lit(l) => match l.iter().rposition(|b| *b == b'/') {
+                Some(slash) => {
+                    (unknown, list) = (false, false);
+                    name = l.get(slash + 1..).unwrap_or_default().to_vec();
+                }
+                None => name.extend_from_slice(l),
+            },
+            Tok::Wild => unknown = true,
+            Tok::OneOf(_) => list = true,
+            Tok::Base => {}
+        }
+    }
+    no_query && unknown && !list && (name.is_empty() || name.first() == Some(&b'.'))
+}
+
+/// Whether the target's literals mark an exploit (a list: when every item does).
+fn target_is_marked(toks: &[Tok], marks: &[String]) -> bool {
+    toks.iter().any(|t| match t {
+        Tok::Lit(l) => has_mark(l, Place::Line, marks),
+        Tok::OneOf(alt) => alt.items().iter().all(|i| has_mark(i, Place::Line, marks)),
+        Tok::Wild | Tok::Base => false,
+    })
+}
+
+/// Whether a `%` of `l` is not followed by two hexadecimal digits. A `%` at the very end may
+/// be followed by digits that are not known.
+fn bad_escape(l: &[u8]) -> bool {
+    l.iter().enumerate().any(|(i, &b)| {
+        b == b'%'
+            && l.get(i + 1..i + 3)
+                .is_some_and(|d| !d.iter().all(u8::is_ascii_hexdigit))
+    })
+}
+
+/// nuclei 3.11.1 sends a path in which some `%` starts no escape with every `%` of the path
+/// written as `%25` (not in an `unsafe` request).
+fn escape_bad_path(toks: Vec<Tok>) -> Vec<Tok> {
+    let (path, _) = path_of(&toks);
+    // A `%` that ends the path (before a query or the end) starts no escape either.
+    let ends_path = matches!(path.last(), Some(Tok::Lit(l)) if l.last() == Some(&b'%')
+        || l.len() >= 2 && l.get(l.len() - 2) == Some(&b'%'));
+    let bad = ends_path
+        || path.iter().any(|t| match t {
+            Tok::Lit(l) => bad_escape(l),
+            Tok::OneOf(alt) => alt.items().iter().any(|i| bad_escape(i)),
+            Tok::Wild | Tok::Base => false,
+        });
+    if !bad {
+        return toks;
+    }
+    let escape = |l: &[u8]| {
+        let mut out = Vec::with_capacity(l.len());
+        for &b in l {
+            out.push(b);
+            if b == b'%' {
+                out.extend_from_slice(b"25");
+            }
+        }
+        out
+    };
+    let mut in_query = false;
+    toks.into_iter()
+        .map(|t| match t {
+            Tok::Lit(l) if !in_query => {
+                let q = l.iter().position(|b| *b == b'?');
+                in_query = q.is_some();
+                let (path, query) = l.split_at(q.unwrap_or(l.len()));
+                let mut out = escape(path);
+                out.extend_from_slice(query);
+                Tok::Lit(out)
+            }
+            Tok::OneOf(alt) if !in_query => {
+                Alt::new(alt.items().iter().map(|i| escape(i)).collect())
+                    .map_or(Tok::Wild, Tok::OneOf)
+            }
+            other => other,
+        })
+        .collect()
+}
+
 fn decode_toks(toks: &[Tok]) -> Vec<Tok> {
     toks.iter()
         .map(|t| match t {
@@ -705,6 +947,9 @@ fn literal_len(toks: &[Tok]) -> usize {
 
 /// One template's best match of an observation.
 struct Hit {
+    /// The request carries something of the check itself (or the template names no
+    /// vulnerability).
+    names: bool,
     confidence: f64,
     /// Literal bytes of the shape and of the markers that matched.
     specificity: usize,
@@ -719,7 +964,9 @@ fn record(best: &mut BTreeMap<u32, Hit>, template: u32, hit: Hit) {
         }
         std::collections::btree_map::Entry::Occupied(mut e) => {
             let old = e.get();
-            if (hit.specificity, hit.confidence) > (old.specificity, old.confidence) {
+            if (hit.names, hit.specificity, hit.confidence)
+                > (old.names, old.specificity, old.confidence)
+            {
                 e.insert(hit);
             }
         }
@@ -987,6 +1234,14 @@ struct Shapes {
     net: Vec<NetShape>,
     generic: usize,
     max: usize,
+    /// Some request of the template marks an exploit.
+    marked: bool,
+    /// Some request of the template sends a password.
+    logs_in: bool,
+    /// Requests the template makes, the alternatives of one `path:` list counted once.
+    requests: usize,
+    /// Some request sends more than a browser does when it opens a page.
+    sends_more: bool,
 }
 
 impl Shapes {
@@ -1183,6 +1438,10 @@ impl TemplateIndexBuilder {
             net: Vec::new(),
             generic: 0,
             max: max_shapes,
+            marked: false,
+            logs_in: false,
+            requests: 0,
+            sends_more: false,
         };
         let self_contained = s(v.get("self-contained")).is_some_and(|b| b == "true");
         let mut fixed_hosts = 0usize;
@@ -1233,6 +1492,12 @@ impl TemplateIndexBuilder {
                         });
                     }
                 }
+                shapes.requests += if style == Style::Url {
+                    usize::from(!reqs_here.is_empty())
+                } else {
+                    reqs_here.len()
+                };
+                shapes.sends_more |= reqs_here.iter().any(|r| !self.opens_a_page(r));
                 for mut rr in reqs_here {
                     if self_contained && fixed_host(&rr.target) {
                         fixed_hosts += 1;
@@ -1240,6 +1505,13 @@ impl TemplateIndexBuilder {
                     }
                     if style == Style::Raw {
                         rr.target = first_word(&rr.target).to_owned();
+                    }
+                    if style != Style::Unsafe {
+                        // nuclei 3.11.1 sends the body whole, with a `Content-Length`.
+                        rr.headers.retain(|(n, v)| {
+                            !(n.eq_ignore_ascii_case("transfer-encoding")
+                                && v.to_ascii_lowercase().contains("chunked"))
+                        });
                     }
                     self.http_shapes_for(&rr, style, &sub, template_no, &mut shapes);
                 }
@@ -1257,11 +1529,40 @@ impl TemplateIndexBuilder {
             }
         }
         let Shapes {
-            http: http_shapes,
+            http: mut http_shapes,
             net: net_shapes,
             generic: generic_dropped,
+            marked,
+            logs_in,
+            requests,
+            sends_more,
             ..
         } = shapes;
+        // A script or another protocol does part of the check, read or not.
+        let other_steps = [
+            "headless",
+            "network",
+            "tcp",
+            "javascript",
+            "code",
+            "dns",
+            "file",
+            "ssl",
+            "websocket",
+            "flow",
+        ]
+        .iter()
+        .any(|key| v.get(*key).is_some());
+        // A version comparison reads which release answers: the request is how anybody
+        // opens the page, and the check is in what comes back.
+        let version_check = text.contains("compare_versions");
+        let whole_check =
+            requests == 1 && !sends_more && !marked && !logs_in && !other_steps && !version_check;
+        for shape in &mut http_shapes {
+            shape.template_marked = marked;
+            shape.template_logs_in = logs_in;
+            shape.whole_check = whole_check;
+        }
         if http_shapes.is_empty() && net_shapes.is_empty() {
             return Err(if generic_dropped > 0 {
                 format!("no distinctive request shape ({generic_dropped} generic shapes dropped)")
@@ -1304,14 +1605,13 @@ impl TemplateIndexBuilder {
                     .into_iter()
                     .next()
                     .unwrap_or_default();
-                let mut lits: Vec<Vec<u8>> = toks
-                    .into_iter()
-                    .filter_map(|t| match t {
-                        Tok::Lit(l) if l.len() >= 3 => Some(l),
-                        _ => None,
-                    })
+                let marked =
+                    literals(&toks).any(|(l, _)| has_mark(l, Place::Line, &self.cfg.payload_marks));
+                let mut lits: Vec<(Vec<u8>, Open)> = literals(&toks)
+                    .filter(|(l, _)| l.len() >= 3)
+                    .map(|(l, open)| (l.to_vec(), open))
                     .collect();
-                lits.sort_by_key(|l| std::cmp::Reverse(l.len()));
+                lits.sort_by_key(|(l, _)| std::cmp::Reverse(l.len()));
                 lits.truncate(3);
                 if lits.is_empty() && listed(&self.cfg.generic_headers, &name) {
                     continue;
@@ -1319,7 +1619,9 @@ impl TemplateIndexBuilder {
                 let marker = HeaderMarker {
                     name: name.clone(),
                     lits,
+                    marked,
                     identifying: false,
+                    names: false,
                 };
                 if !out.contains(&marker) && out.len() < 32 {
                     out.push(marker);
@@ -1331,6 +1633,20 @@ impl TemplateIndexBuilder {
 
     /// Shapes of one request: its target variants combined with its body variants (a login
     /// sent with each pair of a credential list), within the template's shape budget.
+    /// Whether a request is what a browser sends when it opens the address: `GET` or `HEAD`,
+    /// no body, and no header of the template's own.
+    fn opens_a_page(&self, rr: &RawReq) -> bool {
+        (rr.method.eq_ignore_ascii_case("GET") || rr.method.eq_ignore_ascii_case("HEAD"))
+            && rr.body.trim().is_empty()
+            && rr.headers.iter().all(|(name, _)| {
+                self.cfg
+                    .generic_headers
+                    .iter()
+                    .chain(&self.cfg.ignored_headers)
+                    .any(|h| h.eq_ignore_ascii_case(name))
+            })
+    }
+
     fn http_shapes_for(
         &self,
         rr: &RawReq,
@@ -1350,24 +1666,31 @@ impl TemplateIndexBuilder {
         let headers = self.header_markers(rr, &literal);
         let method = rr.method.to_ascii_uppercase();
         let targets = tokenize(&rr.target, sub);
+        let marks = &self.cfg.payload_marks;
+        let place = Place::of_body(&rr.body);
+        // Marks in any literal, however short: the template then sends an exploit somewhere.
+        let marked_body = std::cell::Cell::new(false);
         let markers_of = |toks: Vec<Tok>| -> Vec<BodyMarker> {
-            let mut m: Vec<Vec<u8>> = toks
-                .into_iter()
-                .filter_map(|t| match t {
-                    Tok::Lit(mut l) => {
-                        // The engine ends the lines of a body with CR LF, or not.
-                        l.retain(|b| *b != b'\r');
-                        (l.len() >= self.cfg.min_body_marker).then_some(l)
+            let mut m: Vec<(Vec<u8>, Open)> = literals(&toks)
+                .filter_map(|(l, open)| {
+                    // The engine ends the lines of a body with CR LF, or not.
+                    let mut l = l.to_vec();
+                    l.retain(|b| *b != b'\r');
+                    if has_mark(&l, place, marks) {
+                        marked_body.set(true);
                     }
-                    _ => None,
+                    (l.len() >= self.cfg.min_body_marker).then_some((l, open))
                 })
                 .collect();
-            m.sort_by_key(|b| std::cmp::Reverse(b.len()));
+            m.sort_by_key(|(b, _)| std::cmp::Reverse(b.len()));
             m.truncate(MAX_BODY_MARKERS);
             m.into_iter()
-                .map(|lit| BodyMarker {
+                .map(|(lit, open)| BodyMarker {
+                    marked: has_mark(&lit, place, marks),
                     lit,
+                    open,
                     identifying: false,
+                    names: false,
                 })
                 .collect()
         };
@@ -1393,6 +1716,25 @@ impl TemplateIndexBuilder {
             };
         bodies.sort_by(|a, b| a.iter().map(|m| &m.lit).cmp(b.iter().map(|m| &m.lit)));
         bodies.dedup();
+        let fields = &self.cfg.credential_fields;
+        let basic = |v: &str| {
+            let scheme = v.split_whitespace().next().unwrap_or_default();
+            ["basic", "digest", "ntlm", "negotiate"]
+                .iter()
+                .any(|s| scheme.eq_ignore_ascii_case(s))
+        };
+        let query = rr.target.split_once('?').map_or("", |(_, q)| q);
+        let login = sends_credential(&rr.body, fields)
+            || sends_credential(query, fields)
+            || rr.headers.iter().any(|(n, v)| {
+                if n.eq_ignore_ascii_case("authorization") {
+                    basic(v)
+                } else {
+                    sends_credential(v, fields)
+                }
+            });
+        out.logs_in |= login;
+        out.marked |= marked_body.get() || headers.iter().any(|h| h.marked);
         for raw in targets {
             let raw = match style {
                 Style::Url => cut_at(raw, |b| b == b'#'),
@@ -1405,7 +1747,12 @@ impl TemplateIndexBuilder {
                 let stripped = origin_form(l).to_vec();
                 *l = stripped;
             }
+            if style != Style::Unsafe {
+                raw = escape_bad_path(raw);
+            }
             let raw = canonical_target(raw);
+            let target_marked = target_is_marked(&raw, marks);
+            out.marked |= target_marked;
             for bodies in &bodies {
                 if out.full() {
                     return;
@@ -1426,6 +1773,11 @@ impl TemplateIndexBuilder {
                     decoded: Vec::new(),
                     strong: false,
                     whole: false,
+                    target_marked,
+                    login,
+                    template_marked: false,
+                    template_logs_in: false,
+                    whole_check: false,
                     headers: headers.clone(),
                     bodies: bodies.clone(),
                     describe,
@@ -1576,7 +1928,9 @@ impl TemplateIndexBuilder {
 
     /// Decides what in each shape identifies its template, which needs all the templates:
     /// a target, a word, a header value or a body value that more than `max_labels` of them
-    /// use identifies none. Shapes left with nothing that does are dropped.
+    /// use identifies none. Shapes left with nothing that does are dropped, as are steps of a
+    /// session (see [`TemplateIndexBuilder::build`]). Then decides what of each shape is
+    /// evidence of the check itself.
     fn identify(&mut self) {
         let mut targets = Seen::default();
         let mut values = Seen::default();
@@ -1585,7 +1939,7 @@ impl TemplateIndexBuilder {
         let mut together = Postings::default();
         let header_key = |h: &HeaderMarker| -> Vec<u8> {
             let mut key = h.name.clone().into_bytes();
-            for l in &h.lits {
+            for (l, _) in &h.lits {
                 key.push(0);
                 key.extend_from_slice(l);
             }
@@ -1593,19 +1947,19 @@ impl TemplateIndexBuilder {
         };
         for sh in &self.http {
             targets.add(target_key(&sh.method, &sh.raw), sh.template);
-            let in_target = sh.raw.iter().flat_map(|t| match t {
-                Tok::Lit(l) => std::slice::from_ref(l),
+            let in_list = sh.raw.iter().flat_map(|t| match t {
                 Tok::OneOf(alt) => alt.items(),
-                Tok::Wild | Tok::Base => &[],
+                Tok::Lit(_) | Tok::Wild | Tok::Base => &[],
             });
-            let in_target = in_target.map(Vec::as_slice);
+            let in_target =
+                literals(&sh.raw).chain(in_list.map(|i| (i.as_slice(), Open::default())));
             let in_headers = sh
                 .headers
                 .iter()
-                .flat_map(|h| h.lits.iter().map(Vec::as_slice));
-            let in_body = sh.bodies.iter().map(|m| m.lit.as_slice());
-            for lit in in_target.chain(in_headers).chain(in_body) {
-                for word in value_words(lit) {
+                .flat_map(|h| h.lits.iter().map(|(l, o)| (l.as_slice(), *o)));
+            let in_body = sh.bodies.iter().map(|m| (m.lit.as_slice(), m.open));
+            for (lit, open) in in_target.chain(in_headers).chain(in_body) {
+                for word in value_words(lit, open) {
                     values.add(word, sh.template);
                 }
                 for word in all_words(lit) {
@@ -1618,41 +1972,40 @@ impl TemplateIndexBuilder {
             }
         }
         let cfg = &self.cfg;
-        // A literal identifies when one of its values is long enough and rare enough.
-        let identifies = |lit: &[u8]| {
-            value_words(lit).iter().any(|w| {
-                alnum(w) >= cfg.min_identifying_value && values.templates(w) <= cfg.max_labels
-            })
+        // A value identifies when it is long enough and rare enough.
+        let rare_value = |w: &[u8]| {
+            alnum(w) >= cfg.min_identifying_value && values.templates(w) <= cfg.max_labels
+        };
+        let identifies =
+            |lit: &[u8], open: Open| value_words(lit, open).iter().any(|w| rare_value(w));
+        // The same for the passwords a log-in sends: what else it sends, any client may.
+        let own_password = |lit: &[u8], open: Open| {
+            credential_values(lit, open, &cfg.credential_fields)
+                .iter()
+                .any(|w| rare_value(w))
         };
         let generic = |name: &str| {
             cfg.generic_headers
                 .iter()
                 .any(|g| g.eq_ignore_ascii_case(name))
         };
-        let payload = |lits: &[Vec<u8>]| {
-            lits.iter().any(|l| {
-                cfg.payload_marks
-                    .iter()
-                    .any(|m| !m.is_empty() && memmem::find(l, m.as_bytes()).is_some())
-            })
-        };
         // A target names a template by a word of its own that few templates have.
-        let own_word = |lit: &[u8]| {
-            value_words(lit)
+        let own_word = |lit: &[u8], open: Open| {
+            value_words(lit, open)
                 .iter()
                 .any(|w| alnum(w) >= 3 && values.templates(w) <= cfg.max_labels)
         };
         let names_it = |toks: &[Tok]| {
-            toks.iter().any(|t| match t {
-                Tok::Lit(l) => own_word(l),
-                Tok::OneOf(alt) => alt.items.iter().all(|i| own_word(i)),
-                Tok::Wild | Tok::Base => false,
-            })
+            literals(toks).any(|(l, open)| own_word(l, open))
+                || toks.iter().any(|t| match t {
+                    Tok::OneOf(alt) => alt.items.iter().all(|i| own_word(i, Open::default())),
+                    Tok::Lit(_) | Tok::Wild | Tok::Base => false,
+                })
         };
         // A request that carries an exploit is told by all it says at once: each part may be
         // common (`alert(document.domain)`, `/cms/content/list`) while few templates send
         // them together.
-        let exploit = |sh: &HttpShape| {
+        let together_few = |sh: &HttpShape| {
             let in_target = sh.raw.iter().filter_map(|t| match t {
                 Tok::Lit(l) => Some(l.as_slice()),
                 Tok::Wild | Tok::Base | Tok::OneOf(_) => None,
@@ -1660,42 +2013,60 @@ impl TemplateIndexBuilder {
             let in_headers = sh
                 .headers
                 .iter()
-                .flat_map(|h| h.lits.iter().map(Vec::as_slice));
+                .flat_map(|h| h.lits.iter().map(|(l, _)| l.as_slice()));
             let in_body = sh.bodies.iter().map(|m| m.lit.as_slice());
-            let mut words = HashSet::new();
-            let mut marked = false;
-            for lit in in_target.chain(in_headers).chain(in_body) {
-                let decoded = url_decode(lit, usize::MAX);
-                marked |= cfg
-                    .payload_marks
-                    .iter()
-                    .any(|m| !m.is_empty() && memmem::find(&decoded, m.as_bytes()).is_some());
-                words.extend(all_words(lit));
-            }
-            marked && !together.shared_by_more_than(&words, cfg.max_labels)
+            let words: HashSet<Vec<u8>> = in_target
+                .chain(in_headers)
+                .chain(in_body)
+                .flat_map(all_words)
+                .collect();
+            !together.shared_by_more_than(&words, cfg.max_labels)
         };
         self.http.retain_mut(|sh| {
-            let exploit = exploit(sh);
+            let marked = sh.target_marked
+                || sh.headers.iter().any(|h| h.marked)
+                || sh.bodies.iter().any(|m| m.marked);
+            // A request that sends a password and no exploit is a log-in.
+            let login = sh.login && !marked;
+            // Only the target and what every client sends: a page is fetched.
+            let fetch = sh.bodies.is_empty()
+                && sh
+                    .headers
+                    .iter()
+                    .all(|h| h.lits.is_empty() || generic(&h.name));
+            // In a template that logs in, a page that is fetched is a step of the session.
+            if sh.template_logs_in && !sh.login && !marked && fetch {
+                return false;
+            }
             sh.headers.retain_mut(|h| {
-                let marked = payload(&h.lits);
+                let own = h.lits.iter().any(|(l, o)| identifies(l, *o));
                 if generic(&h.name) {
                     // What every client sends is required only when it is the template's own.
                     let rare = headers.templates(&header_key(h)) <= cfg.max_labels;
-                    h.identifying = marked && h.lits.iter().any(|l| identifies(l));
-                    marked || rare
+                    h.identifying = h.marked && own;
+                    h.marked || rare
                 } else {
                     // A private (`x-`) header few templates know, with a constant in its value,
                     // is also the template's own, however short the constant is. Standard
                     // names that few templates set (`range`, `expect`) are not: clients do.
                     let own_name = h.name.starts_with("x-")
                         && header_names.templates(h.name.as_bytes()) <= cfg.max_labels;
-                    h.identifying =
-                        !h.lits.is_empty() && (own_name || h.lits.iter().any(|l| identifies(l)));
+                    // Of a log-in, only the credential in `Authorization` counts.
+                    h.identifying = !h.lits.is_empty()
+                        && if login {
+                            h.name == "authorization" && own
+                        } else {
+                            own_name || own
+                        };
                     true
                 }
             });
             for m in &mut sh.bodies {
-                m.identifying = identifies(&m.lit);
+                m.identifying = if login {
+                    own_password(&m.lit, m.open)
+                } else {
+                    identifies(&m.lit, m.open)
+                };
             }
             if sh.headers.is_empty()
                 && sh.bodies.is_empty()
@@ -1703,14 +2074,37 @@ impl TemplateIndexBuilder {
             {
                 return false;
             }
+            if !marked && fetch && fetches_random_file(&sh.raw) {
+                return false;
+            }
+            let exploit = marked && together_few(sh);
             sh.strong = distinctive_alnum(&sh.raw) >= cfg.strong_path_literal
                 && targets.templates(&target_key(&sh.method, &sh.raw)) <= cfg.max_labels
-                && (exploit
-                    || names_it(&sh.raw)
-                    || distinctive_alnum(&sh.raw) >= cfg.long_path_literal);
+                && if login {
+                    literals(&sh.raw).any(|(l, o)| own_password(l, o))
+                } else {
+                    // The long path of a directory that ends in an unknown name is not its
+                    // own: only words that are whole are.
+                    exploit
+                        || names_it(&sh.raw)
+                        || (!path_has_wildcard(&sh.raw)
+                            && distinctive_alnum(&sh.raw) >= cfg.long_path_literal)
+                };
+            // A page that other templates ask for too is one any client fingerprinting the
+            // product loads.
+            sh.whole_check &= targets.templates(&target_key(&sh.method, &sh.raw)) <= 1;
             sh.decoded = decode_toks(&sh.raw);
             sh.whole =
                 exploit && (sh.headers.iter().any(|h| !h.lits.is_empty()) || !sh.bodies.is_empty());
+            // What names the vulnerability: an exploit; and, when the template sends none,
+            // a value of its own that a header or the body holds. A target alone never does:
+            // any browser can be sent to any page.
+            for h in &mut sh.headers {
+                h.names = h.marked || (!sh.template_marked && h.identifying);
+            }
+            for m in &mut sh.bodies {
+                m.names = m.marked || (!sh.template_marked && m.identifying);
+            }
             sh.strong
                 || sh.whole
                 || sh.headers.iter().any(|h| h.identifying)
@@ -1898,19 +2292,23 @@ impl TemplateIndex {
                 let mut matched: Vec<String> = Vec::new();
                 let mut identified: Vec<String> = Vec::new();
                 let mut incomplete = false;
+                let mut evidence = sh.target_marked;
                 for m in &sh.headers {
                     let found = http.headers.iter().any(|h| {
                         h.name.eq_ignore_ascii_case(&m.name)
-                            && m.lits.iter().all(|l| memmem::find(&h.value, l).is_some())
+                            && m.lits
+                                .iter()
+                                .all(|(l, _)| memmem::find(&h.value, l).is_some())
                     });
                     if found {
                         let named = format!("header {}", m.name);
                         specificity = m
                             .lits
                             .iter()
-                            .fold(specificity.saturating_add(m.name.len()), |n, l| {
+                            .fold(specificity.saturating_add(m.name.len()), |n, (l, _)| {
                                 n.saturating_add(l.len())
                             });
+                        evidence |= m.names;
                         if m.identifying {
                             identified.push(named);
                         } else {
@@ -1923,6 +2321,7 @@ impl TemplateIndex {
                     if memmem::find(&body, &m.lit).is_some() {
                         let named = format!("body \"{}\"", String::from_utf8_lossy(&m.lit));
                         specificity = specificity.saturating_add(m.lit.len());
+                        evidence |= m.names;
                         if m.identifying {
                             identified.push(named);
                         } else {
@@ -1942,9 +2341,28 @@ impl TemplateIndex {
                 if own {
                     conf += self.cfg.marker_bonus;
                 }
-                let conf = conf.min(self.cfg.max_confidence);
+                // A template without a vulnerability number that sends an exploit claims as
+                // much by its own name: the same holds for it. A template that is one fetch
+                // sends nothing else to tell it by.
+                let names = evidence
+                    || sh.whole_check
+                    || (!sh.template_marked
+                        && self
+                            .templates
+                            .get(sh.template as usize)
+                            .is_none_or(|t| t.vulns.is_empty()));
+                let mut conf = conf.min(self.cfg.max_confidence);
+                // Nothing but the URL: no header or body of the template's, and no exploit.
+                if !own
+                    && matched.is_empty()
+                    && identified.is_empty()
+                    && !sh.target_marked
+                    && !sh.whole_check
+                {
+                    conf = conf.min(self.cfg.url_confidence);
+                }
                 identified.append(&mut matched);
-                let why = if identified.is_empty() {
+                let mut why = if identified.is_empty() {
                     format!("request shape `{}` matched", sh.describe)
                 } else {
                     format!(
@@ -1953,10 +2371,18 @@ impl TemplateIndex {
                         identified.join(", ")
                     )
                 };
+                if !names {
+                    conf = conf.min(self.cfg.probe_confidence);
+                    why.push_str(
+                        "; the request carries nothing of the check itself, so no \
+                         vulnerability is named",
+                    );
+                }
                 record(
                     &mut best,
                     sh.template,
                     Hit {
+                        names,
                         confidence: conf,
                         specificity,
                         why,
@@ -1994,6 +2420,7 @@ impl TemplateIndex {
                         &mut best,
                         sh.template,
                         Hit {
+                            names: true,
                             confidence: conf,
                             specificity: sh.markers.iter().map(Vec::len).sum(),
                             why: "network payload markers matched".to_owned(),
@@ -2010,12 +2437,14 @@ impl TemplateIndex {
         }
         best.into_iter()
             .filter_map(|(t, hit)| {
-                let (conf, why) = (hit.confidence, hit.why);
+                let (names, conf, why) = (hit.names, hit.confidence, hit.why);
                 let info = self.templates.get(t as usize)?;
                 let mut c = Contribution::new(SourceKind::ScannerTemplate, &info.id, conf);
                 c.title.clone_from(&info.name);
-                c.vulns.clone_from(&info.vulns);
-                c.product.clone_from(&info.product);
+                if names {
+                    c.vulns.clone_from(&info.vulns);
+                    c.product.clone_from(&info.product);
+                }
                 c.stage = Some(Stage::Check);
                 c.techniques = self
                     .cfg

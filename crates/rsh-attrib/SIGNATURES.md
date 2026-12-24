@@ -375,9 +375,12 @@ like?". How much of the public corpus it covers and how often it is right is in
   `url_encode` leaves letters, digits and `-_.!~*'()` and writes a space `%20`; a backslash
   in a helper's string is dropped and the next character kept; a raw request line is cut at
   the first white space and a `path:` or raw target at `#` (not for `unsafe` requests); body
-  lines end in CR LF. Targets are compared in one form on both sides: in the query `+`,
-  `%20` and a space are one, empty parameters are dropped, `a=` is `a`, and parameters of
-  one name are brought together.
+  lines end in CR LF, and a `Transfer-Encoding: chunked` of a raw request is not sent (the
+  body goes with a `Content-Length`). When the path of a request holds a `%` that starts no
+  escape, every `%` of the path is written `%25` (not for `unsafe` requests). Targets are
+  compared in one form on both sides: in the query `+`, `%20` and a space are one, empty
+  parameters are dropped, `a=` is `a`, parameters of one name are brought together, and a `?`
+  with nothing after it is not a query.
 * **Payload lists**: a list is expanded into shapes while `max_shapes_per_template` allows;
   beyond that it stays one token that matches any of its items (up to 4096 items or 128 KiB;
   a longer list is a wildcard, never cut). Payload files are read only from under the root
@@ -388,17 +391,26 @@ like?". How much of the public corpus it covers and how often it is right is in
   three literal parts of at least 3 bytes that must occur in the value; and body literals of
   at least `min_body_marker` bytes (at most six).
 * **What identifies** (decided by `build` over all templates, since it is what few of them
-  send): a target with a word that at most `max_labels` templates use, or with at least
-  `long_path_literal` (16) letters and digits in path and values, when at most `max_labels`
-  templates send it; a header or body value with such a word of at least
-  `min_identifying_value` (5) letters and digits (field names do not count); an `X-` header with a
-  constant in its value whose name at most `max_labels` templates set; or, for a
-  request that carries one of `payload_marks`, all its words together belonging to at most
-  `max_labels` templates. A `generic_headers` entry is required only when at most
-  `max_labels` templates set that value or it holds a payload mark, and identifies only in
-  the second case. A shape with neither an identifying target (of `strong_path_literal`
-  letters and digits at least) nor an identifying value is dropped; a template with no shape
-  left is skipped and listed in the report.
+  send). A word cut by a wildcard is not a word, and field names do not count.
+  * A target: a word that at most `max_labels` templates use, or, for a path with no unknown
+    part, at least `long_path_literal` (16) letters and digits in path and values, when at
+    most `max_labels` templates send it.
+  * A header or body value: such a word of at least `min_identifying_value` (5) letters and
+    digits; or an `X-` header with a constant in its value whose name at most `max_labels`
+    templates set.
+  * A request that carries one of `payload_marks`: all its words together belonging to at
+    most `max_labels` templates. Each place has its own marks: in an XML body `<` and `'`
+    are not marks, in a JSON body `\` is not, and `\r`, `\n`, `\0` mark only a target or
+    a header.
+  * A request that sends a credential (a field, placeholder or `multipart` part named in
+    `credential_fields`, or `Authorization: Basic`, `Digest`, `NTLM` or `Negotiate`) and no
+    exploit: only a password of the template's own, or an `Authorization` value of its own.
+  * A `generic_headers` entry is required only when at most `max_labels` templates set that
+    value or it holds a payload mark, and identifies only in the second case.
+  * A shape with neither an identifying target (of `strong_path_literal` letters and digits
+    at least) nor an identifying value is dropped. So are, when they carry no exploit, a
+    request of a template that logs in that only fetches a page, and a fetch of a file under
+    a random name. A template with no shape left is skipped and listed in the report.
 * **Network shapes**: from `network:` / `tcp:` inputs, literal parts of `data` (`type: hex`
   decoded) of at least `min_payload_marker` bytes; markers of one repeated byte are
   dropped. All of a shape's markers must occur in the observation's `payload`.
@@ -412,10 +424,24 @@ like?". How much of the public corpus it covers and how often it is right is in
   than `max_labels` (5) templates remain, the request names none of them.
 * **Not read**: response matchers (`matchers`, `matchers-condition`, `extractors`) judge the
   answer, not the request. Two templates that send the same request are both named.
+* **What names the vulnerability**: the request holds an exploit (a mark in the target, or in
+  a header or body marker that matched); or, for a template that sends no exploit, an
+  identifying value of a header or the body matched; or the request is all there is to the
+  check. A request that is only a step on the way to the check (the login page, the form, the
+  guess of a common password) does not name it. A check is one fetch when its template makes
+  one request (the alternatives of one `path:` list count as one), a `GET` or `HEAD` with no
+  body and no header of its own (`generic_headers`, `ignored_headers`), marks no exploit,
+  sends no credential, has no `headless`, `network`, `tcp`, `javascript`, `code`, `dns`,
+  `file`, `ssl`, `websocket` or `flow` part, compares no version (`compare_versions`), and no
+  other template given to `build` asks for the same method and target.
 * **Result**: a `scanner_template` contribution with stage `check`, the template's
-  identifiers and confidence `base_confidence` (0.7), plus `marker_bonus` (0.2) when a
-  value of the template's own matched, capped at `max_confidence` (0.9).
-
+  identifiers and a confidence: `base_confidence` (0.7), plus `marker_bonus` (0.2) when a
+  value of the template's own matched, capped at `max_confidence` (0.9); at most
+  `url_confidence` (0.5) when only the URL matched, it marks no exploit and it is not the
+  whole of a one-fetch check. When the request
+  does not name the vulnerability, the contribution carries no vulnerability and no product,
+  its evidence says so, and its confidence is at most `probe_confidence` (0.3). The template
+  `id` may itself look like a CVE number; `vulns` is what is claimed.
 ## 8. Combination
 
 Each source produces `Contribution`s: `pack_signature`, `signature`, `ids`,

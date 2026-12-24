@@ -26,13 +26,15 @@ fn attributor() -> Attributor {
     let every_target = TemplateConfig {
         strong_path_literal: 0,
         long_path_literal: 0,
+        // Nor is any request a log-in, which only its password identifies (`?q={{...(pw)}}`).
+        credential_fields: Vec::new(),
         ..TemplateConfig::default()
     };
     let mut builder = TemplateIndexBuilder::new(every_target, Limits::default());
     builder.set_root(&templates);
     builder.add_dir(&templates).unwrap();
     let (index, report) = builder.build();
-    assert_eq!(report.loaded, 9, "{report:?}");
+    assert_eq!(report.loaded, 10, "{report:?}");
     Attributor::new(Library::new(), index, AttributorConfig::default()).unwrap()
 }
 
@@ -70,7 +72,7 @@ fn name(sender: &str, obs: &Observation) -> String {
 fn what_nuclei_sends_matches_the_template_that_sent_it() {
     let index = attributor();
     let requests = requests();
-    assert_eq!(requests.len(), 108);
+    assert_eq!(requests.len(), 128);
     let mut missed = Vec::new();
     for (sender, obs) in &requests {
         let got = labels(&index, obs);

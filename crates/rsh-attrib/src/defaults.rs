@@ -57,11 +57,12 @@ pub const IDS_UNLABELLED_CONFIDENCE: f64 = 0.3;
 // Scanner templates (`TemplateConfig`)
 // ---------------------------------------------------------------------------------------------
 
-/// `TemplateConfig::base_confidence`: a request-shape match with nothing but the request's
-/// path and query. Measured on every nuclei HTTP template and on the recorded runs of other
-/// clients and login sprays (README, "Measured"): with equal numbers of requests of both
-/// kinds such a label is right 92 % of the time; 70 % is what remains at six or seven requests
-/// of other clients for each of nuclei's, which is nearer to what a honeypot sees.
+/// `TemplateConfig::base_confidence`: a match of the template's request shape with a header or
+/// body of its own, or with the one fetch a check consists of. Measured on every nuclei HTTP
+/// template and on the recorded runs of other clients and login sprays (README, "Measured"):
+/// with equal numbers of requests of both kinds such a label is right 95 % of the time; 70 % is
+/// what remains at about eight requests of other clients for each of nuclei's, which is nearer
+/// to what a honeypot sees.
 pub const TEMPLATE_BASE_CONFIDENCE: f64 = 0.7;
 /// `TemplateConfig::marker_bonus`: added when a header or body value of the template's own
 /// also matched. No request of the recorded other clients got such a label, and on nuclei's
@@ -70,6 +71,15 @@ pub const TEMPLATE_MARKER_BONUS: f64 = 0.2;
 /// `TemplateConfig::max_confidence`: ceiling of template matches. Below the 99 % measured,
 /// since only the recorded clients were.
 pub const TEMPLATE_MAX_CONFIDENCE: f64 = 0.9;
+/// `TemplateConfig::url_confidence`: confidence of a label matched on the URL alone. Such
+/// labels are right 74 % of the time in equal numbers of requests of both kinds, and 51 % of
+/// the time on a run of the vulnerability templates alone, against 95 % with a header or a
+/// body (README, "Measured").
+pub const TEMPLATE_URL_CONFIDENCE: f64 = 0.5;
+/// `TemplateConfig::probe_confidence`: confidence of a label that names no vulnerability
+/// although its template has one (the request carries nothing of the check itself). The same as
+/// an IDS alert that names none; below what stores a finding or advances a stage by default.
+pub const TEMPLATE_PROBE_CONFIDENCE: f64 = 0.3;
 /// `TemplateConfig::long_path_literal`: letters and digits from which a path names its
 /// template even when every word of it is common. Chosen on set B and the runs of other
 /// clients (README, "Measured").
