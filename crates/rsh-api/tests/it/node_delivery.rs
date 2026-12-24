@@ -3498,6 +3498,16 @@ async fn the_honeytokens_of_a_world_are_filled_kept_and_tied_to_its_decoys() {
     let tied = assert_tied(&fx, &frozen, &host, &decoy).await;
     assert!(tied > 0 && tied < slots, "{tied} of {slots}");
 
+    // `getWorld` names the frozen world, which shows every value in clear: downloading it
+    // takes the right to read clear passwords, which no role gives. The nodes got it above.
+    let r = fx.h.get(&world, &fx.dee).await;
+    assert_eq!(r.json["status"]["generated"]["frozen_sha256"], sha.as_str());
+    for role in ["analyst", "detection", "intel", "deception", "admin"] {
+        let who = fx.h.token("someone", &[role]);
+        let r = fx.h.get(&format!("/api/v1/objects/{sha}"), &who).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{role}: {}", r.text());
+    }
+
     // What is planted is the value the store holds.
     for p in &frozen.tokens.placements {
         let r =
@@ -3593,5 +3603,114 @@ async fn a_synthetic_password_hash_fails_the_freeze_and_keeps_nothing() {
     assert!(error.contains("synthetic password-hash marker"), "{error}");
     let r = fx.h.get(&world, &fx.dee).await;
     assert!(r.json["status"]["generated"].is_null(), "{}", r.text());
+    assert_eq!(honeytokens(&fx).await.len(), 0);
+}
+
+/// A minter with `space` values per kind, as a descriptor with few placements has: two token
+/// identifiers often get the same value.
+struct FewValues {
+    inner: DevMinter,
+    space: u64,
+    calls: Arc<AtomicUsize>,
+}
+
+impl TokenMinter for FewValues {
+    fn descriptors(&self) -> Vec<TokenDescriptor> {
+        self.inner.descriptors()
+    }
+
+    fn mint<'a>(&'a self, request: &'a MintRequest) -> BoxFuture<'a, Result<Minted, MintError>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut minted = self.inner.mint(request).await?;
+            let digest = Sha256Digest::of(request.token_id.to_string().as_bytes()).to_hex();
+            let n = u64::from_str_radix(&digest[..8], 16).expect("hex") % self.space;
+            minted.value = match request.kind.as_str() {
+                "url" => format!("https://canary.example.test/t/{n}"),
+                "dns_name" => format!("t{n}.canary.example.test"),
+                kind => format!("few-{kind}-{n}"),
+            };
+            Ok(minted)
+        })
+    }
+}
+
+/// The catalogued fixture with a minter of `space` values per kind, and the count of its mints.
+async fn setup_few_values(space: u64) -> (Fx, Arc<AtomicUsize>) {
+    let env: Arc<dyn Env> = Arc::new(TestEnv::new(common::START, 6));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let minter: Arc<dyn TokenMinter> = Arc::new(FewValues {
+        inner: DevMinter::new(env),
+        space,
+        calls: calls.clone(),
+    });
+    let fx = setup_catalogued("fleet", Some(slotted_catalogue()), move |b| {
+        b.with_port::<dyn TokenMinter>(minter)
+    })
+    .await;
+    (fx, calls)
+}
+
+/// Generates the world at `path` and returns the job, ended.
+async fn generated_job(fx: &Fx, path: &str) -> Value {
+    let r =
+        fx.h.post(&format!("{path}/content"), &fx.dee, json!({}))
+            .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    finished_job(fx, path, r.json["id"].as_str().expect("job")).await
+}
+
+#[tokio::test]
+async fn tokens_of_worlds_never_share_a_value() {
+    let slots = unfilled_world().tokens.slots.len();
+    let space = u64::try_from(slots).expect("slots") * 3;
+    let (fx, calls) = setup_few_values(space).await;
+    let mut worlds = Vec::new();
+    for (slug, seed) in [("northwind", 42), ("southwind", 43)] {
+        let mut definition = slotted_definition();
+        definition["slug"] = json!(slug);
+        definition["seed"] = json!(seed);
+        let r = created(&fx.h, "/api/v1/worlds", &fx.dee, definition).await;
+        let world = format!("/api/v1/worlds/{}", r.json["id"].as_str().expect("id"));
+        let job = generated_job(&fx, &world).await;
+        assert_eq!(job["state"], "succeeded", "{job}");
+        worlds.push((world, job["frozen_sha256"].clone()));
+    }
+    let tokens = honeytokens(&fx).await;
+    assert!(tokens.len() > slots, "{} tokens", tokens.len());
+    // The minter did repeat itself, and every stored value is its own.
+    assert!(calls.load(Ordering::SeqCst) > tokens.len());
+    let mut values = std::collections::BTreeSet::new();
+    for t in &tokens {
+        let id = t["id"].as_str().expect("id");
+        let r =
+            fx.h.post(
+                &format!("/api/v1/honeytokens/{id}/reveal"),
+                &fx.dee,
+                json!({"reason": "compare the values"}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let value = r.json["value"].as_str().expect("value").to_owned();
+        assert!(values.insert(value.clone()), "two tokens hold {value}");
+    }
+    // Freezing again takes the same tokens: the same bytes, no token more.
+    for (world, sha) in &worlds {
+        let job = generated_job(&fx, world).await;
+        assert_eq!(job["state"], "succeeded", "{job}");
+        assert_eq!(job["frozen_sha256"], *sha, "{job}");
+    }
+    assert_eq!(honeytokens(&fx).await.len(), tokens.len());
+}
+
+#[tokio::test]
+async fn a_descriptor_with_too_few_placements_fails_the_job_and_says_so() {
+    let (fx, _) = setup_few_values(1).await;
+    let r = created(&fx.h, "/api/v1/worlds", &fx.dee, slotted_definition()).await;
+    let world = format!("/api/v1/worlds/{}", r.json["id"].as_str().expect("id"));
+    let job = generated_job(&fx, &world).await;
+    assert_eq!(job["state"], "failed", "{job}");
+    let error = job["error"].as_str().expect("error");
+    assert!(error.contains("has too few placements"), "{error}");
     assert_eq!(honeytokens(&fx).await.len(), 0);
 }

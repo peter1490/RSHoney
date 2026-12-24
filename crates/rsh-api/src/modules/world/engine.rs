@@ -245,8 +245,10 @@ impl Inner {
         })
         .await
         .unwrap_or_else(|_| Err("the builder stopped".into()))?;
-        // Before the world is kept: what can be delivered is recognised when it is used.
+        // Before the world is kept: it shows the token values, so it is withheld from download,
+        // and what can be delivered is recognised when it is used.
         if let Some(ctx) = request {
+            tokens::withhold(ctx, &out.1.canonical).await?;
             tokens::record(ctx, def, planting).await?;
         }
         Ok(out)

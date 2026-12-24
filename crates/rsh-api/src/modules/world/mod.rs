@@ -65,7 +65,7 @@ const SCAN: usize = 100_000;
 pub fn register(r: &mut Registrar) {
     r.resource_repository::<WorldDefinition>(10_000);
     r.repository::<WorldCheck>("world_check", 10_000);
-    r.repository::<tokens::WorldToken>("world_token", 200_000);
+    r.repository::<tokens::WorldToken>("world_token", tokens::MAX_PLACES);
     r.port(|| Arc::new(WorldPolicy::default()));
     r.port(|| Arc::new(RecordedChecker) as Arc<dyn WorldChecker>);
     r.port(|| Arc::new(MemoryContentQueue::default()) as Arc<dyn ContentQueue>);

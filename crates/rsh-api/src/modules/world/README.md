@@ -58,6 +58,13 @@ holds no `{{token:…}}`:
 - A token's identifier is derived from the world and the slot: generating the same definition
   again takes the stored values (same frozen bytes, no second set). A `retired` token is replaced
   by a new one at the next generation.
+- No two tokens hold the same value: a trip is attributed by value, and a descriptor can have few
+  placements (the keyring minter gives two identifiers with one placement number the same value).
+  A value another token holds is passed over for the slot's next identifier; after 512 the job
+  fails and names the descriptor.
+- The frozen world shows every value in clear. It is registered as built from something marked
+  before it is stored, so `downloadObject` of the `frozen_sha256` that `getWorld` names takes
+  `credentials.cleartext` and is recorded as a reveal. The nodes get it through their own route.
 - Each token has `tags` / `campaign` `world:<slug>` and a placement per decoy that serves it: the
   persona stands for the slot's host (`facts.world_host`, else the host's names) or one of its
   content roots names the tree, shell or mailbox. A token no decoy serves has a placement without
@@ -65,7 +72,9 @@ holds no `{{token:…}}`:
   gate passes them (`ensure_deployable`: activation, publication).
 - The job fails, and keeps nothing, when the frozen content would hold a `{{token:` marker or a
   `$synthetic-hash$` value (the marker of `rsh-world`'s test minter), or when the minter is not
-  configured (`not_configured`), has no descriptor of a needed class, or the store refuses.
+  configured (`not_configured`) or has no descriptor of a needed class. A store that refuses also
+  fails the job and nothing is delivered, but the tokens stored before it refused stay and the
+  next build takes them.
 - Audit: one `world.honeytokens` record per job (counts, new token identifiers), before any write.
 - Canary mail domains must be registered in `[world.policy] registered_fictional_domains` (or be
   reserved names), else the check reports them and the world is not delivered.
@@ -102,3 +111,9 @@ address is an assumption (the name resolving trips the DNS token).
 - A persona that matches no host of the world but takes collections with `*` gets no token tied.
 - Tokens of slots a changed definition no longer has stay `active`.
 - Token placements are not removed when a decoy is retired or changes persona.
+- The text of a minter that is unavailable goes into the job's `error`, which `data.read` reads.
+- Tying a stored token to decoys and adding its placements writes no audit record of its own.
+- Tying runs inside the deployment gate, under the lock a kill switch also takes; how long it
+  takes on PostgreSQL was not measured.
+- Without a descriptor of their class, pre-shared keys and SNMP communities take the default
+  `config_secret` descriptor, whose form may give the decoy away.
