@@ -25,11 +25,13 @@ IMG_TOFU="ghcr.io/opentofu/opentofu:1.13.11@sha256:5223c0208298aa2af371ed072cb24
 IMG_KUSTOMIZE="registry.k8s.io/kustomize/kustomize:v5.8.3@sha256:429eda4a1c76a7de458d0c4ca3ded9b5d764899ff6bdaeccc1d98b1b6ee873e4"
 
 skip() { echo "SKIP: $*"; exit 77; }
+# shellcheck source=../build-proxy.sh
+. "$HERE/../build-proxy.sh"
 
 docker info >/dev/null 2>&1 || skip "Docker not available"
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   [ "${RSH_DEPLOY_NO_PULL:-0}" = 1 ] && skip "image $IMAGE absent"
-  docker build -q -f "$DEPLOY/tools/ansible-tools.Dockerfile" -t "$IMAGE" "$DEPLOY/tools" >/dev/null ||
+  docker build -q ${BUILD_PROXY[@]+"${BUILD_PROXY[@]}"} -f "$DEPLOY/tools/ansible-tools.Dockerfile" -t "$IMAGE" "$DEPLOY/tools" >/dev/null ||
     skip "cannot build $IMAGE (offline?)"
 fi
 

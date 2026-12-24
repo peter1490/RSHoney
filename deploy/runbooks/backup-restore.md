@@ -7,6 +7,7 @@
 | NATS JetStream (events in flight, farm state) | `rsh-backup.sh` (files of the stopped server) | streams replicated on the cluster; `nats account backup` before an upgrade (untested here) | — |
 | Object store (recordings, artefacts, exports, profiles) | `rsh-backup.sh` (object copy) | provider replication; object lock | `evidence`: COMPLIANCE per docs/06 §8 |
 | Keys (fleet signing, sealing, credential keys and peppers, honeytoken keyring, bundle key, local CA) | `rsh-backup.sh` (key volumes) and `.env` | secret store's own backup | — |
+| Farm node memory (kill files and kill list, recordings and events not yet sent) | `rsh-backup.sh` (`farm-state`; restored into an empty volume only) | on the node; not backed up | — |
 | OpenTofu state | — | bucket versioning, client-side encryption | GOVERNANCE 35 days |
 | Configuration | this repository | git remote | — |
 
@@ -22,10 +23,12 @@ deploy/backup/rsh-backup.sh verify /srv/rsh-backup/<date>
 
 The script stops the API, the workers and NATS while it copies, so that the four
 stores are cut at one point; decoys keep answering and the farm spools its events.
-The directory holds **every secret of the deployment** (`.env`, keys, captured
-credentials): mode 0700, encrypt it with the organisation's tool before it leaves
-the host, keep it at least 35 days. Schedule it daily from root's crontab or a
-systemd timer, and watch for its exit status.
+It starts what it stopped again when it ends, also when it fails; a failed backup
+removes its directory and exits non-zero. The directory holds **every secret of
+the deployment** (`.env`, keys, captured credentials): mode 0700, encrypt it with
+the organisation's tool before it leaves the host, keep it at least 35 days.
+Schedule it daily from root's crontab or a systemd timer, and watch for its exit
+status.
 
 The development stack (deploy/dev):
 `RSH_BACKUP_COMPOSE_FILE=deploy/dev/compose.yaml RSH_BACKUP_ENV_FILE=deploy/dev/.env RSH_BACKUP_VOLUMES= deploy/backup/rsh-backup.sh backup <dir>`
@@ -36,15 +39,48 @@ The development stack (deploy/dev):
 Replaces the stores' contents with the backup's. On the same host, or a new one
 with the same checkout and images (`docker compose -f deploy/compose/compose.yaml build`).
 
-1. Put the backup's `.env` in place: `install -m 0600 <dir>/env deploy/compose/.env`
+A backup is older than what is stopped now. The farm's volume (`farm-state`)
+holds the kill files and the newest signed kill list, and `restore` never
+replaces it while it holds something. Keep it: **no `-v` to `down`** on a host whose
+farm has run.
+
+1. While the farm's volume exists, keep a copy of its kill list with the case
+   notes:
+   `docker compose -f deploy/compose/compose.yaml run --rm --no-deps -T --entrypoint cat init /var/lib/rsh-farm/state/kill-switches.last.json`.
+2. Put the backup's `.env` in place: `install -m 0600 <dir>/env deploy/compose/.env`
    (the stores' passwords are in it; the script refuses another one).
-2. `docker compose -f deploy/compose/compose.yaml down` (add `-v` for empty volumes).
-3. `deploy/backup/rsh-backup.sh restore <dir>`: checks every checksum, restores the
+3. `docker compose -f deploy/compose/compose.yaml down`. A store volume that has
+   to be emptied (made with other passwords) is removed by name, for example
+   `docker volume rm rshoney_postgres-data`. On a new host where the stack was
+   started on trial, remove that trial farm's memory too
+   (`docker volume rm rshoney_farm-state`), so that `restore` fills it from the
+   backup: it cannot tell a trial that ran longer than the old deployment had
+   from the farm that was backed up. Never remove the volume of a farm that
+   served the deployment.
+4. `deploy/backup/rsh-backup.sh restore <dir>`: checks every checksum, restores the
    key volumes, NATS, ClickHouse, PostgreSQL and the object store, and leaves the
-   four stores running.
-4. `docker compose -f deploy/compose/compose.yaml up -d --wait`.
-5. Then [kill-switches.md](kill-switches.md), "After restoring the control plane
-   from a backup": switches engaged after the backup must be engaged again.
+   four stores running. Read what it says of the farm's volume:
+
+   | The farm's volume | What `restore` does | Do the decoys serve after step 5? |
+   |---|---|---|
+   | holds something | keeps it | yes, without what it was told to stop |
+   | is empty (a new host) | fills it from the backup, adds the node's kill file | no |
+   | holds an older kill list than the backup (a new install that ran once) | keeps it, adds the node's kill file | no |
+
+5. `docker compose -f deploy/compose/compose.yaml up -d --wait`.
+6. [kill-switches.md](kill-switches.md), "After restoring the control plane from
+   a backup": switches engaged after the backup must be engaged again. Kill files
+   made by hand on a node are in neither the audit log nor the kill list:
+   `tar -tf <dir>/volumes/farm-state.tar` names those of the backed-up farm
+   (`./KILL`, `./kill/<decoy>`). Where `restore` kept the farm's volume, put back
+   the ones that still apply and are missing there.
+7. If the farm was left stopped, and only then: once step 6 is done, two people
+   lift the node's kill file,
+   `docker compose -f deploy/compose/compose.yaml run --rm --no-deps -T --entrypoint rm init /var/lib/rsh-farm/KILL`.
+8. What was withdrawn after the backup is back: pause again the decoys that were
+   paused (`up` also runs `seed`, which sets every decoy `active`), revoke again
+   the node credentials and accounts revoked since, and rotate again the keys
+   rotated since ([rotate-keys.md](rotate-keys.md)).
 
 Check: sign in; the newest sessions before the backup are there; open a recording
 of one; `rsh kill-switch ls`.
@@ -64,16 +100,19 @@ Test restores quarterly into the `dev` environment; record durations.
 ## What has been tried
 
 `deploy/tests/backup/run.sh` runs `rsh-backup.sh` against the four stores, once
-as deploy/dev configures them and once as deploy/compose does (`run.sh compose`:
-its accounts, grants, hardening and key volumes, without the RSHoney services):
-seeded rows, events with their materialized views and roll-up, a JetStream
-stream with a half-consumed consumer, two objects and a key volume with its
-owners and modes. Every volume is destroyed, restored and compared by content;
-then the stores are changed, restored over, and compared again. It passed on
-24 December 2026 (Linux x86_64), the compose stores also as an ordinary member of
-the `docker` group. Not tried: the full single-host stack with the platform
-running, the cluster methods, a restore onto another host, and sizes beyond a
-few megabytes (so no duration to plan with).
+as deploy/dev configures them and once as deploy/compose does (`deploy/tests/backup/run.sh compose`:
+its accounts, grants, hardening and key volumes). The API, the workers and the
+farm are stand-ins. It covers: seeded rows, events with their materialized views
+and roll-up, a JetStream stream with a half-consumed consumer, two objects and a
+key volume with its owners and modes, every volume destroyed, restored and
+compared by content, then changed and restored over; a backup while files of the
+farm's volume come and go; backups that fail at each store and one that is
+terminated (the API and the workers run again, nothing half done is left); and
+the three cases of the table above. It passed on 24 December 2026
+(Linux x86_64). Not tried: the full single-host stack with the platform running
+(so also not that a real farm comes up stopped), the cluster methods, a restore
+onto another host, and sizes beyond a few megabytes (so no duration to plan
+with).
 
 A restored object carries the time of the restore as its modification time: what
 waits for an object to be old enough waits again from there.

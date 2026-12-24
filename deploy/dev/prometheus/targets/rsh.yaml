@@ -8,7 +8,10 @@
 # Linux host it does not: host.docker.internal is the docker0 address there, so
 # bind the ops listener to it (`ops: { listen: "172.17.0.1:9102",
 # allow_non_loopback: true }`; the address `docker network inspect bridge`
-# shows), which this host and its containers reach and no other machine does.
+# shows). This host and its containers reach it, and so can a neighbour of the
+# host that routes to that address through it (Linux answers for any of its
+# addresses on every interface): the ops listener has no sign-in, so drop it in
+# the host's firewall where the network is not yours alone.
 - targets: ["host.docker.internal:9101"]
   labels: { service: rsh-farm }
 - targets: ["host.docker.internal:9102"]

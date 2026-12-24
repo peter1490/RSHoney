@@ -71,8 +71,9 @@ all four on a machine where that is not acceptable. CI runs `twin-egress`.
 `ansible/tests/target.Dockerfile`) and `backup-restore` the store images of
 `dev/compose.yaml` and several gigabytes of memory; a `--strict` run leaves both
 out. Where containers have no direct access to the provider registry and the
-package mirrors, give `validate.sh` a proxy with `RSH_DEPLOY_HTTPS_PROXY` (and
-its CA for `tofu init` with `RSH_DEPLOY_CA_BUNDLE`).
+package mirrors, give `validate.sh` a proxy with `RSH_DEPLOY_HTTPS_PROXY`: the
+containers that run `tofu` and every image build of the checks get it
+(`tests/build-proxy.sh`; give `tofu init` its CA with `RSH_DEPLOY_CA_BUNDLE`).
 
 Change a flow: edit `zones/zones.yaml` (and the addresses in
 `zones/environments/<env>.yaml`), run `generate`, commit the model and the
@@ -126,7 +127,7 @@ where others share the Docker host.
 
 On 24 December 2026, Linux x86_64 (kernel 6.18 with IPv6 off, cgroup v1, Docker
 Engine 29.10.1, `iptables` over `nftables`, userland proxy on),
-`deploy/validate.sh --strict` with debug binaries of this checkout: **28 PASS,
+`deploy/validate.sh --strict` with debug binaries of this checkout: **30 PASS,
 0 FAIL, 1 SKIP**, so the strict run exits 1 on that machine. The skip is the
 IPv6 half of `fetch-proxy`. The two checks `--strict` leaves out were run on
 their own (last two rows).
@@ -146,11 +147,13 @@ their own (last two rows).
 | systemd units, Docker daemon | `systemd-analyze verify`; exposure rsh-edge 2.0, rsh-farm 1.7, rsh-node-relay 1.2; `dockerd --validate` |
 | fetch proxy | **SKIP** of 10 IPv6 cases (the kernel has `ipv6.disable=1`), the 34 others pass. All 44 passed once by hand in a QEMU virtual machine with Debian's 6.12 kernel, which has IPv6 |
 | alert rules and dashboards | 45 alerts with `promtool check` and `test`; 50 metric names found in the crates; all 300 exported metric families are on a dashboard (`tests/monitoring/`) |
-| runbooks | 21 runbooks; 230 commands, scripts, routes and alerts exist |
+| runbooks | 21 runbooks; 249 commands, scripts, routes, paths and alerts exist, unknown command names and programs that the distroless images lack are reported, and the checker finds each of 13 planted mistakes |
 | NATS permissions | a farm node's credential against a real `nats-server` |
 | ansible-lint, kill switch | production profile; `playbooks/kill-switch.yml` in a container |
 | role convergence | the six roles, one at a time: converged twice, idempotent, verified, on stand-in containers |
-| backup and restore | `tests/backup/run.sh`, on the stores of `dev/compose.yaml` and on those of `compose/compose.yaml` with its key volumes (there also as a user of the `docker` group): every volume destroyed, restored and equal; then changed, restored over, and equal again |
+| backup and restore | `tests/backup/run.sh`, on the stores of `dev/compose.yaml` and on those of `compose/compose.yaml` with its key volumes (there also as an unprivileged user of the `docker` group): every volume destroyed, restored and equal; changed, restored over, and equal again; a backup that fails or is terminated restarts what it stopped and leaves nothing half done; a restore never replaces a farm volume that holds something. The farm, the API and the workers are stand-ins |
+| image builds | given the proxy of `RSH_DEPLOY_HTTPS_PROXY` (`tests/build-proxy/`) |
+| signing-key rotation | the single-host commands of `runbooks/rotate-keys.md`, run as written against `compose/compose.yaml` with stand-in images (`tests/rotate-bundle-key/`): the old key is trusted until the farm restarts, the new one after |
 
 Outside `validate.sh`, once: the farm's NATS permissions against `nats-server`
 2.15.3 with `compose/config/nats.conf`, through `rsh-bus` with the farm's user
@@ -222,6 +225,10 @@ farm (`rsh-api` and `rsh-workers` were scraped once, with in-memory stores).
 - **Backups are taken by hand.** `backup/rsh-backup.sh` is for a single host;
   nothing schedules it, and the cluster's stores are backed up by their
   operators ([runbooks/backup-restore.md](runbooks/backup-restore.md)).
+- **A restart brings paused decoys back.** `compose/bootstrap/seed.sh` sets
+  every decoy `active` at each `up`; kill switches stay. After a restore they
+  have to be paused again
+  ([runbooks/backup-restore.md](runbooks/backup-restore.md)).
 - No role installs rsh-api or rsh-workers on hosts (they run in compose or k8s).
 - Twin hosts run no agent yet, so no twin is placed on them; the gateway image
   (`crates/rsh-twin/gateway/build.sh`) is built by hand on a host that runs

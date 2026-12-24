@@ -45,9 +45,8 @@ TOFU_CACHE_VOLUME="rsh-deploy-tofu-plugins"
 
 STRICT=0
 VERBOSE=${RSH_DEPLOY_VERBOSE:-0}
-BUILD_PROXY=()
-[ -z "${RSH_DEPLOY_HTTPS_PROXY:-}" ] ||
-  BUILD_PROXY=(--build-arg "http_proxy=$RSH_DEPLOY_HTTPS_PROXY" --build-arg "https_proxy=$RSH_DEPLOY_HTTPS_PROXY")
+# shellcheck source=tests/build-proxy.sh
+. "$DEPLOY/tests/build-proxy.sh"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/rsh-deploy-validate.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 PASS=0; FAIL=0; SKIP=0
@@ -59,9 +58,9 @@ CHECKS=(
   tofu-fmt tofu-validate-test
   k8s-render k8s-schemas k8s-zone-conformance
   policy-unit-tests policy-k8s policy-zonerules policy-tofu policy-ansible
-  shell-syntax dockerfile-lint
+  shell-syntax dockerfile-lint build-proxy
   config-render systemd-units docker-daemon fetch-proxy alert-rules runbooks
-  nats-permissions ansible-lint role-convergence backup-restore
+  nats-permissions ansible-lint role-convergence backup-restore rotate-bundle-key
 )
 [ ! -f "$DEPLOY/ansible/tests/kill-switch-test.sh" ] || CHECKS+=(kill-switch)
 # Checks left out of a --strict run: CI does not build or pull the images they
@@ -126,7 +125,7 @@ ensure_nettest() {
 c_nft_syntax() {
   have_docker || skip "Docker not available"
   ensure_nettest || skip "cannot build $IMG_NETTEST (offline?)"
-  docker run --rm --name rsh-deploy-nftcheck --network none --cap-add NET_ADMIN \
+  docker run --rm --name "rsh-deploy-nftcheck-$$" --network none --cap-add NET_ADMIN \
     -v "$DEPLOY:/deploy:ro" "$IMG_NETTEST" -c '
       rc=0
       for f in /deploy/ansible/inventories/*/zone-rules/*.nft /deploy/ansible/roles/twin_host/files/*.nft; do
@@ -157,7 +156,7 @@ c_twin_egress() {
 c_tofu_fmt() {
   have_docker || skip "Docker not available"
   need_image "$IMG_TOFU" || skip "image $IMG_TOFU not available"
-  docker run --rm --name rsh-deploy-tofu-fmt --network none --entrypoint tofu \
+  docker run --rm --name "rsh-deploy-tofu-fmt-$$" --network none --entrypoint tofu \
     -v "$DEPLOY/tofu:/tofu:ro" -w /tofu "$IMG_TOFU" fmt -check -recursive -diff .
 }
 c_tofu_validate_test() {
@@ -200,7 +199,7 @@ c_k8s_render() {
   need_image "$IMG_KUSTOMIZE" || skip "image $IMG_KUSTOMIZE not available"
   local e rc=0
   for e in dev prod; do
-    docker run --rm --name rsh-deploy-kustomize --network none -v "$DEPLOY/k8s:/k8s:ro" \
+    docker run --rm --name "rsh-deploy-kustomize-$$" --network none -v "$DEPLOY/k8s:/k8s:ro" \
       "$IMG_KUSTOMIZE" build "/k8s/overlays/$e" >"$WORK/render-$e.yaml" || rc=1
     echo "$e: $(grep -c '^kind:' "$WORK/render-$e.yaml") objects"
   done
@@ -211,7 +210,7 @@ c_k8s_schemas() {
   have_docker || skip "Docker not available"
   rendered || skip "no rendered manifests (k8s-render did not run)"
   need_image "$IMG_KUBECONFORM" || skip "image $IMG_KUBECONFORM not available"
-  docker run --rm --name rsh-deploy-kubeconform --network none -v "$DEPLOY/k8s/schemas:/schemas:ro" \
+  docker run --rm --name "rsh-deploy-kubeconform-$$" --network none -v "$DEPLOY/k8s/schemas:/schemas:ro" \
     -v "$WORK:/r:ro" "$IMG_KUBECONFORM" -strict -summary \
     -schema-location '/schemas/{{ .ResourceKind }}{{ .KindSuffix }}.json' \
     -schema-location '/schemas/{{ .Group }}/{{ .ResourceKind }}_{{ .ResourceAPIVersion }}.json' \
@@ -226,7 +225,7 @@ c_k8s_zone_conformance() {
 
 # ----------------------------------------------------------------- policies
 conftest() {
-  docker run --rm --name rsh-deploy-conftest --network none -v "$DEPLOY:/deploy:ro" -v "$WORK:/r:ro" \
+  docker run --rm --name "rsh-deploy-conftest-$$" --network none -v "$DEPLOY:/deploy:ro" -v "$WORK:/r:ro" \
     -w /deploy "$IMG_CONFTEST" "$@"
 }
 conftest_ready() { have_docker || return 1; need_image "$IMG_CONFTEST"; }
@@ -282,6 +281,8 @@ c_kill_switch() {
   bash "$DEPLOY/ansible/tests/kill-switch-test.sh" "$image"
 }
 c_runbooks() { "$DEPLOY/tests/runbooks/run.sh"; }
+# The runbook's commands against compose.yaml, with stand-in images.
+c_rotate_bundle_key() { "$DEPLOY/tests/rotate-bundle-key/run.sh"; }
 
 # ----------------------------------------------------------------- scripts, images
 c_shell_syntax() {
@@ -298,13 +299,15 @@ for p in sys.argv[1:]:
     "$DEPLOY/ansible/plugins/lookup/rsh_secret.py" "$DEPLOY"/tools/*.py "$DEPLOY"/tests/*/*.py || rc=1; }
   return $rc
 }
+# Every image the checks build gets the proxy (a stand-in docker records the builds).
+c_build_proxy() { "$DEPLOY/tests/build-proxy/run.sh"; }
 c_dockerfile_lint() {
   have_docker || skip "Docker not available"
   need_image "$IMG_HADOLINT" || skip "image $IMG_HADOLINT not available"
   local f rc=0
   for f in tools/nettest.Dockerfile tools/ansible-tools.Dockerfile ansible/tests/target.Dockerfile \
     ansible/tests/kill-switch.Dockerfile; do
-    docker run --rm -i --name rsh-deploy-hadolint --network none "$IMG_HADOLINT" hadolint - <"$DEPLOY/$f" && echo "ok $f" || rc=1
+    docker run --rm -i --name "rsh-deploy-hadolint-$$" --network none "$IMG_HADOLINT" hadolint - <"$DEPLOY/$f" && echo "ok $f" || rc=1
   done
   return $rc
 }
@@ -313,7 +316,7 @@ c_dockerfile_lint() {
 c_ansible_lint() {
   have_docker || skip "Docker not available"
   have_image "$IMG_ANSIBLE" || skip "image $IMG_ANSIBLE absent (~1 GB; build deploy/tools/ansible-tools.Dockerfile to enable)"
-  docker run --rm --name rsh-deploy-ansible-lint --network none -v "$DEPLOY:/deploy:ro" -w /deploy/ansible \
+  docker run --rm --name "rsh-deploy-ansible-lint-$$" --network none -v "$DEPLOY:/deploy:ro" -w /deploy/ansible \
     -e ANSIBLE_CONFIG=/deploy/ansible/ansible.cfg -e HOME=/tmp "$IMG_ANSIBLE" sh -c '
       ansible-playbook --syntax-check -i inventories/prod/hosts.yml playbooks/*.yml && ansible-lint --offline'
 }
@@ -372,6 +375,7 @@ for name in "${selected[@]}"; do
     policy-ansible) d="Ansible data vs project rules" ;;
     shell-syntax) d="bash -n, py_compile" ;;
     dockerfile-lint) d="hadolint" ;;
+    build-proxy) d="image builds are given the proxy" ;;
     config-render) d="every shipped configuration, parsed by the real binary" ;;
     systemd-units) d="systemd-analyze verify and security of the rendered units" ;;
     docker-daemon) d="dockerd --validate of the twin hosts' daemon.json" ;;
@@ -383,6 +387,7 @@ for name in "${selected[@]}"; do
     ansible-lint) d="syntax-check + ansible-lint (production profile)" ;;
     role-convergence) d="each role converges twice without change" ;;
     backup-restore) d="backup, data loss and restore on the dev and compose stores" ;;
+    rotate-bundle-key) d="the single-host signing-key rotation, run as written" ;;
     *) d="" ;;
   esac
   run_check "$name" "$d" "$fn"

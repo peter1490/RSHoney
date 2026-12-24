@@ -15,7 +15,8 @@ Looking at a component, as used below:
 | API log | `kubectl -n rsh-control logs deploy/rsh-api` | `docker compose -f deploy/compose/compose.yaml logs api` |
 | Kill switches | `rsh kill-switch ls`, `rsh kill-switch get <id>` | the same, through the `cli` service |
 
-Grafana's `RSHoney` dashboards (deploy/dashboards) show the series behind each rule.
+Grafana's `RSHoney` dashboards (deploy/k8s/base/monitoring/dashboards) show the
+series behind each rule.
 
 ## RshTwinGateClosed
 
@@ -322,7 +323,11 @@ The job has no target at all.
 
 rsh-workers reports not ready for five minutes.
 
-1. `curl -s http://127.0.0.1:9102/status` in the workers' pod or container.
+1. The status page says which check fails. The workers' image has no shell and
+   no HTTP client, so ask from outside it. Cluster:
+   `kubectl -n rsh-workers port-forward deploy/rsh-workers 9102:9102`, then
+   `curl -s http://127.0.0.1:9102/status`. Single host:
+   `docker compose -f deploy/compose/compose.yaml --profile monitoring exec prometheus wget -qO- http://workers:9102/status`.
 2. The bus and the store (see the other pipeline alerts).
 
 ## RshWorkerPanics

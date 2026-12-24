@@ -11,13 +11,21 @@
 # credential keys, captured credentials). Encrypt it before it leaves the host.
 #
 # While it runs, `backup` stops the services of RSH_BACKUP_STOP (the only
-# writers that are compose services: API and workers) and NATS, and starts them
-# again afterwards, so that the four stores are cut at one point in time. The
-# farm keeps serving decoys and spools its events meanwhile.
+# writers that are compose services: API and workers) and NATS, so that the four
+# stores are cut at one point in time, and starts them again when it ends, also
+# when it fails. A backup that fails leaves no directory behind. The farm keeps
+# serving decoys and spools its events meanwhile.
 #
 # `restore` expects the application services to be down (it refuses otherwise),
 # creates the containers and volumes it needs, restores, and leaves the stack
 # with the four data services up: finish with `docker compose up -d --wait`.
+#
+# The farm's own volume (farm-state) holds what is stopped: the kill files and
+# the newest signed kill list. A backup is older than that, so a restore never
+# replaces a farm-state volume that holds something. It fills an empty one from
+# the backup and leaves the farm stopped there (a KILL file), as it does when
+# what the volume holds is older than the backup: the restore says so, and how
+# to lift it once the switches engaged since the backup are engaged again.
 #
 # Settings (environment):
 #   RSH_BACKUP_COMPOSE_FILE  default deploy/compose/compose.yaml
@@ -41,7 +49,7 @@ DATA_SERVICES="postgres clickhouse nats s3"
 die() { printf 'rsh-backup: error: %s\n' "$*" >&2; exit 1; }
 say() { printf 'rsh-backup: %s\n' "$*"; }
 
-usage() { sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"; }
 
 [ $# -eq 2 ] || { usage >&2; exit 2; }
 ACTION=$1
@@ -102,6 +110,60 @@ ch() {
     exec clickhouse-client --user "$CLICKHOUSE_USER" "$@"' sh "$@"
 }
 
+# --- what a run has to put back, however it ends -----------------------------------------------
+# Global, not local to a function: when `set -e` ends the shell, the locals of
+# the function it was in are gone before the EXIT trap runs.
+STOPPED=()     # services this run stopped and has to start again
+NATS_STOPPED=  # set while a backup keeps NATS down
+UNFINISHED=    # the backup directory this run is filling
+CH_TMP=        # the temporary archive inside the ClickHouse volume
+S3_ENVFILE=    # the object store's credentials, for the helper
+
+restart() {
+  local s
+  if [ -n "$NATS_STOPPED" ]; then
+    if dc start nats >/dev/null 2>&1; then NATS_STOPPED=; else
+      say "could not restart nats: start it by hand" >&2
+    fi
+  fi
+  for s in ${STOPPED[@]+"${STOPPED[@]}"}; do
+    if dc start "$s" >/dev/null 2>&1; then say "started $s again"; else
+      say "could not restart $s: start it by hand" >&2
+    fi
+  done
+  STOPPED=()
+}
+
+on_exit() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  set +e
+  [ -z "$S3_ENVFILE" ] || rm -f "$S3_ENVFILE"
+  if [ -n "$CH_TMP" ]; then
+    dc exec -T clickhouse rm -f "/var/lib/clickhouse/backups/$CH_TMP" >/dev/null 2>&1 ||
+      say "could not remove /var/lib/clickhouse/backups/$CH_TMP in the clickhouse container: remove it by hand" >&2
+  fi
+  restart
+  if [ "$rc" -ne 0 ]; then
+    case "$ACTION" in
+      backup)
+        if [ -n "$UNFINISHED" ]; then
+          rm -rf "$UNFINISHED"
+          say "the backup FAILED (exit $rc); the unfinished $UNFINISHED was removed" >&2
+        fi
+        ;;
+      restore)
+        say "the restore FAILED (exit $rc): the stores may be half restored. Keep the application down and run it again" >&2
+        ;;
+    esac
+  fi
+  exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
 # rclone in the object store's network namespace; its credentials reach it
 # through an env file of mode 0600, never the command line.
 rclone_run() { # MOUNT-SPEC RCLONE-ARGS...
@@ -109,6 +171,7 @@ rclone_run() { # MOUNT-SPEC RCLONE-ARGS...
   shift
   local envfile
   envfile=$(mktemp "${TMPDIR:-/tmp}/rsh-backup-s3.XXXXXX")
+  S3_ENVFILE=$envfile
   {
     echo RCLONE_CONFIG_S_TYPE=s3
     echo RCLONE_CONFIG_S_PROVIDER=Other
@@ -124,7 +187,27 @@ rclone_run() { # MOUNT-SPEC RCLONE-ARGS...
     --user "$(id -u):$(id -g)" -e HOME=/tmp \
     -v "$mount" "$RCLONE_IMAGE" --config /dev/null "$@" || rc=$?
   rm -f "$envfile"
+  S3_ENVFILE=
   return "$rc"
+}
+
+# A volume as a tar stream. The farm keeps running while its volume is copied and
+# removes what it has sent (recordings, spooled events): a file that goes between
+# the listing and its reading is left out, and that is the only error of tar that
+# is let through. What was sent is in the stores, and the object store is copied
+# after the volumes.
+volume_archive() { # DOCKER-VOLUME
+  docker run --rm --network none -v "$1:/v:ro" --entrypoint sh "$(helper_image)" -c '
+    tar -C /v --numeric-owner -cf - . 2>/tmp/tar.err && exit 0
+    rc=$?
+    gone=$(grep -c ": No such file or directory\$" /tmp/tar.err)
+    if [ "$rc" = 1 ] && [ "$gone" -gt 0 ] &&
+      ! grep -v -e ": No such file or directory\$" -e "^tar: error exit delayed from previous errors\$" /tmp/tar.err >&2; then
+      echo "rsh-backup: $gone file(s) removed while the volume was read are not in the copy" >&2
+      exit 0
+    fi
+    cat /tmp/tar.err >&2
+    exit "$rc"'
 }
 
 healthy() { # SERVICE: waits until the running container reports healthy (or has no check)
@@ -140,26 +223,21 @@ healthy() { # SERVICE: waits until the running container reports healthy (or has
 # --- backup --------------------------------------------------------------------------------
 
 backup() {
-  local s v stopped=()
+  local s v
   for s in $DATA_SERVICES; do running "$s" || die "service $s is not running"; done
   [ ! -e "$DIR" ] || die "$DIR exists: a backup goes to a new directory"
   umask 077
-  mkdir -p "$DIR"/{postgres,clickhouse,nats,s3,volumes}
+  mkdir -p "$DIR"
   DIR=$(cd "$DIR" && pwd)
+  UNFINISHED=$DIR
+  mkdir -p "$DIR"/{postgres,clickhouse,nats,s3,volumes}
 
-  restart() {
-    local s
-    running nats || dc start nats >/dev/null 2>&1 || say "could not restart nats: start it by hand"
-    for s in ${stopped[@]+"${stopped[@]}"}; do
-      dc start "$s" >/dev/null 2>&1 || say "could not restart $s: start it by hand"
-    done
-  }
-  trap restart EXIT
   for s in $STOP; do
     if running "$s"; then
       say "stopping $s for the time of the backup"
+      # Noted first: a stop that fails half way is undone as well.
+      STOPPED+=("$s")
       dc stop "$s" >/dev/null 2>&1
-      stopped+=("$s")
     fi
   done
 
@@ -167,10 +245,12 @@ backup() {
   # after a restore. A file copy of the stopped server keeps every account's
   # streams, consumers and key-value buckets.
   say "NATS JetStream"
+  NATS_STOPPED=1
   dc stop nats >/dev/null 2>&1
   docker run --rm --network none --volumes-from "$(container nats)":ro \
     --entrypoint tar "$(helper_image)" -C /data -cf - jetstream >"$DIR/nats/jetstream.tar"
   dc start nats >/dev/null 2>&1
+  NATS_STOPPED=
   healthy nats
 
   say "ClickHouse"
@@ -178,9 +258,11 @@ backup() {
   db=$(env_of clickhouse CLICKHOUSE_DB)
   db=${db:-rsh}
   name="rsh-backup-$(date -u +%Y%m%dT%H%M%SZ)-$$.zip"
+  CH_TMP=$name
   ch -q "BACKUP DATABASE \`$db\` TO File('$name')" >/dev/null
   dc exec -T clickhouse cat "/var/lib/clickhouse/backups/$name" >"$DIR/clickhouse/database.zip"
   dc exec -T clickhouse rm -f "/var/lib/clickhouse/backups/$name"
+  CH_TMP=
   printf '%s\n' "$db" >"$DIR/clickhouse/database"
 
   say "PostgreSQL"
@@ -194,8 +276,9 @@ backup() {
     volume=$(volume_name "$v")
     [ -n "$volume" ] || die "project $PROJECT has no volume $v (set RSH_BACKUP_VOLUMES)"
     say "volume $v"
-    docker run --rm --network none -v "$volume:/v:ro" \
-      --entrypoint tar "$(helper_image)" -C /v --numeric-owner -cf - . >"$DIR/volumes/$v.tar"
+    volume_archive "$volume" >"$DIR/volumes/$v.tar"
+    # An archive that cannot be listed is not an archive.
+    docker run --rm -i --network none --entrypoint tar "$(helper_image)" -tf - <"$DIR/volumes/$v.tar" >/dev/null
   done
 
   # Objects last: what the other stores refer to is then present.
@@ -218,12 +301,55 @@ backup() {
   } >"$DIR/about"
   (cd "$DIR" && find . -type f ! -name MANIFEST -print0 | sort -z | xargs -0 sha256sum >MANIFEST.tmp &&
     grep -v '  ./MANIFEST.tmp$' MANIFEST.tmp >MANIFEST && rm MANIFEST.tmp)
+  UNFINISHED=
   restart
-  trap - EXIT
   say "done: $DIR ($(du -sh "$DIR" | cut -f1)). It holds every secret of the deployment."
 }
 
 # --- restore -------------------------------------------------------------------------------
+
+# The generation of the kill list in the signed document on standard input, or nothing.
+GENERATION='sed -n '"'"'s/.*generation\\\{0,1\}":\([0-9][0-9]*\).*/\1/p'"'"' | head -n 1'
+
+# A volume of this project, read only, for one command.
+peek() { # DOCKER-VOLUME COMMAND
+  docker run --rm --network none -v "$1:/v:ro" --entrypoint sh "$(helper_image)" -c "$2"
+}
+
+stop_farm() { # DOCKER-VOLUME: the node's kill file, kept when it is there
+  docker run --rm --network none -v "$1:/v" --entrypoint sh "$(helper_image)" -ec \
+    '[ -e /v/KILL ] || echo "engaged by rsh-backup.sh restore" >/v/KILL; chown 65532:65532 /v/KILL; chmod 0644 /v/KILL'
+  say "THE FARM IS LEFT STOPPED (a KILL file in farm-state): it cannot know what was stopped after the"
+  say "backup. Engage those switches again (deploy/runbooks/kill-switches.md, \"After restoring the"
+  say "control plane from a backup\"), then two people lift it:"
+  say "  docker compose -f $COMPOSE_FILE_ run --rm --no-deps -T --entrypoint rm init /var/lib/rsh-farm/KILL"
+}
+
+# The farm's memory (farm-state): what is stopped, what is not sent yet, the recorder's
+# chain, the event numbers. The copy of a backup is older in all of it, and putting it
+# back would release switches engaged since.
+restore_farm_state() { # DOCKER-VOLUME
+  local volume=$1 held kept backed
+  backed=$(docker run --rm -i --network none --entrypoint sh "$(helper_image)" -c \
+    "tar -xOf - ./state/kill-switches.last.json 2>/dev/null | $GENERATION" <"$DIR/volumes/farm-state.tar")
+  # Anything but directories: `init` makes the empty ones. A copy that did not finish
+  # (the marker) is made again.
+  held=$(peek "$volume" '[ -e /v/.rsh-restoring ] || find /v -mindepth 1 ! -type d | head -n 1')
+  if [ -z "$held" ]; then
+    say "volume farm-state (it is empty: from the backup)"
+    docker run --rm -i --network none -v "$volume:/v" --entrypoint sh "$(helper_image)" -ec \
+      'find /v -mindepth 1 -delete; : >/v/.rsh-restoring; tar -C /v -xpf -; rm -f /v/.rsh-restoring' \
+      <"$DIR/volumes/farm-state.tar"
+    stop_farm "$volume"
+    return
+  fi
+  kept=$(peek "$volume" "cat /v/state/kill-switches.last.json 2>/dev/null | $GENERATION")
+  say "volume farm-state: KEPT as it is, not restored (it holds what is stopped and what is not sent yet)"
+  if [ "${kept:-0}" -lt "${backed:-0}" ]; then
+    say "its kill list (generation ${kept:-none}) is older than the backup's ($backed): it is not the farm that was backed up"
+    stop_farm "$volume"
+  fi
+}
 
 restore() {
   manifest_check
@@ -247,6 +373,10 @@ restore() {
     local volume
     volume=$(volume_name "$v")
     [ -n "$volume" ] || die "project $PROJECT has no volume $v"
+    if [ "$v" = farm-state ]; then
+      restore_farm_state "$volume"
+      continue
+    fi
     say "volume $v"
     docker run --rm -i --network none -v "$volume:/v" \
       --entrypoint sh "$(helper_image)" -ec 'find /v -mindepth 1 -delete; tar -C /v -xpf -' <"$DIR/volumes/$v.tar"

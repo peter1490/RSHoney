@@ -14,8 +14,10 @@ does not know.
 0. **Back up** the control plane ([backup-restore.md](backup-restore.md)); note
    the running versions and image digests. This is what a rollback returns to.
 1. **Farm nodes** (below), one at a time. They are the sensors' tunnel hub, so
-   they also come before the sensors: a hub refuses a heartbeat that names a
-   problem it does not know, and an old hub loses a new sensor's heartbeats.
+   they also come before the sensors: a hub refuses a heartbeat that holds a
+   field it does not know (a problem name it does not know it accepts), and a
+   sensor whose heartbeats go unacknowledged rolls back the configuration it
+   applies.
 2. **Control plane** (rsh-api, then rsh-workers). Migrations run first
    (`rsh-api --config <file> --migrate`; the `migrate` service on a single
    host). It signs the desired state and the kill list again as nodes pull them.
@@ -34,9 +36,13 @@ node on the new generation.
 
 ## Rollback
 
-Reverse order: sensors, control plane, farm nodes.
+The reverse order: sensors, control plane, farm nodes.
 
-1. **Control plane first back** to the previous version, so that nothing newer is
+1. **Sensors**, by the previous image, before their hubs go back: a newer sensor
+   in front of an older farm node is what the order above avoids. They may stay
+   only if the release left the heartbeat as it was; they read the documents of
+   the older control plane too.
+2. **Control plane** back to the previous version, so that nothing newer is
    signed any more. If the upgrade applied a database migration (the output of
    `--migrate` names each one), the previous version's `--migrate` refuses the
    database, and running on it anyway is untested: restore the backup taken in
@@ -44,13 +50,11 @@ Reverse order: sensors, control plane, farm nodes.
    ([backup-restore.md](backup-restore.md)), then see
    [kill-switches.md](kill-switches.md), "After restoring the control plane from a
    backup". Switches engaged since the backup must be engaged again.
-2. Publish once (`POST /api/v1/desired-state/publish`): documents are stored
+3. Publish once (`POST /api/v1/desired-state/publish`): documents are stored
    signed, and the last one may hold fields the old nodes refuse.
-3. **Farm nodes**, one at a time, with the previous packages or image. A node
+4. **Farm nodes**, one at a time, with the previous packages or image. A node
    whose stored document it cannot read serves nothing until it pulls a current
    one; that takes seconds with the control plane up.
-4. Sensors by the previous image, only if they misbehave: they read newer and
-   older documents alike.
 
 ## Hosts
 

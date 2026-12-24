@@ -173,10 +173,17 @@ The restored control plane holds an older list than the nodes. Farm nodes and se
 every switch they have and only add to it, and releases do not reach them. Nothing is
 released by itself. In the console such nodes show as `ahead`.
 
+This holds as long as a node keeps its state directory. A farm node whose state came from a
+backup, or is gone, knows only what the restored list says: on a single host `restore` then
+leaves the farm stopped ([backup-restore.md](backup-restore.md)); elsewhere put the node's
+kill file in place (below) before the node starts, and remove it after step 3.
+
 1. Engage again every switch made after the backup was taken. The audit log from before the
    restore names them, and so does `<state_dir>/kill-switches.last.json` on a farm node (the
-   payload lists every switch with its scope and target). Do this first: step 3 releases on
-   the nodes whatever the restored control plane does not list.
+   payload lists every switch with its scope and target; single host:
+   `docker compose -f deploy/compose/compose.yaml run --rm --no-deps -T --entrypoint cat init /var/lib/rsh-farm/state/kill-switches.last.json`).
+   Do this first: step 3 releases on the nodes whatever the restored control plane does not
+   list.
 2. Check the restored switches (`GET /api/v1/kill-switches`).
 3. One person files, a second approves and executes:
    `POST /api/v1/approvals` with `{"kind": "killswitch.release", "object_id": "generation",
@@ -298,4 +305,5 @@ machine in a container with its own network namespace
 full file systems, hand-made drops, a bad value, a wrong inventory. The service restart and
 `rsh-twin-contain` steps are skipped there. The commands under "Without Ansible" have only
 been tried as far as that test uses them. The restore procedure is covered by API tests, not
-tried with a real backup.
+tried with a real backup of a running platform; what `rsh-backup.sh restore` does with the
+farm's kill files and kill list is tested with a stand-in farm (`deploy/tests/backup/run.sh`).

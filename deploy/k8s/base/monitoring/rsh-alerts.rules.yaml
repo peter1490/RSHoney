@@ -37,9 +37,10 @@ groups:
       - alert: RshFarmKillPathDown
         # The node polls every 30 s, or every 40 s when the pull times out. While
         # it cannot, a new kill does not reach it within 60 s. rsh-farm counts a
-        # pull over HTTPS that fails (no answer, 5xx) as `refused`, not as
-        # `unreachable`: both count here. `changes` over 3 minutes holds for
-        # scrape intervals up to 60 s; one failed pull is not an outage.
+        # pull that delivers nothing (no answer, HTTP error) as `unreachable`,
+        # and what it rejects, a refused node token included, as `refused`: both
+        # count here. `changes` over 3 minutes holds for scrape intervals up to
+        # 60 s; one failed pull is not an outage.
         expr: >-
           changes(rsh_farm_desired_state_unreachable[3m]) >= 2
           or changes(rsh_farm_desired_state_refused[3m]) >= 2

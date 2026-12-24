@@ -61,7 +61,8 @@ switches first ([compromised-platform-component.md](compromised-platform-compone
 The file holds `<key id> <64 hex digits>` per line; the first line seals, every
 line opens.
 
-1. Add a new first line (`k2 $(openssl rand -hex 32)`), keep the old ones.
+1. Add a new first line, keep the old ones: a new key id (`k2`), a space, the
+   output of `openssl rand -hex 32`.
 2. Restart rsh-api.
 3. `POST /api/v1/admin/secrets/reseal` until it reports no conflicts and nothing
    unreadable.
@@ -126,14 +127,39 @@ control plane.
    Upload and publish.
 5. When every node runs the new releases, remove the old key id and converge.
 
-On a single host (deploy/compose) the key lives in the `bundle-key` volume and
-`init` renders one trusted key: remove the volume's key file, then
-`docker compose -f deploy/compose/compose.yaml up -d` creates a new one, signs the
-shipped bundles again and renders the farm's configuration; releases uploaded by
-hand have to be signed again with the `sign` service.
+### Single host (deploy/compose)
 
-A compromised key: remove it from `farm_bundle_keys` first (nodes then refuse
-everything it signed, including releases in use), then sign again.
+The private key lives in the `bundle-key` volume, `init` writes its public half
+into the farm's configuration, and there is one trusted key. The farm reads its
+configuration only at start, and `up` alone does not restart it: **until the
+restart below the running farm keeps trusting the old key** and does not know
+the new one.
+
+```sh
+# The key the farm trusts now: note it.
+docker compose -f deploy/compose/compose.yaml exec -T farm-guard grep -A1 'bundle_keys:' /run/rsh/guard/farm.yaml
+# Remove the private key: `init` makes a new one at the next `up`.
+docker compose -f deploy/compose/compose.yaml run --rm --no-deps -T --entrypoint rm init /run/rsh/signing/bundle-signing.pem
+# A new key, the shipped bundles signed again, the farm's configuration rendered.
+docker compose -f deploy/compose/compose.yaml up -d --wait
+# Exit 0 once that configuration is handed to the farm (seconds); repeat until then.
+docker compose -f deploy/compose/compose.yaml exec -T farm-guard /bin/sh /opt/rsh/bootstrap/guard.sh check
+docker compose -f deploy/compose/compose.yaml restart farm
+# Another key than the one noted, and the farm can load what it is to serve.
+docker compose -f deploy/compose/compose.yaml exec -T farm-guard grep -A1 'bundle_keys:' /run/rsh/guard/farm.yaml
+docker compose -f deploy/compose/compose.yaml run --rm --no-deps -T farm --config /run/rsh/guard/farm.yaml --check
+```
+
+Releases uploaded by hand are signed by the old key and are now refused: sign
+each again with the `sign` service and upload it again. A backup taken before
+the rotation holds the old key: after restoring one, rotate again.
+
+### A compromised key
+
+On the cluster, remove it from `farm_bundle_keys` first (nodes then refuse
+everything it signed, including releases in use), then sign again. On a single
+host, engage the global kill switch before the steps above and release it after
+the last check.
 
 ## Peppers
 

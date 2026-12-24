@@ -11,12 +11,14 @@ ANSIBLE_IMAGE=${RSH_DEPLOY_ANSIBLE_IMAGE:-rsh-deploy-tools/ansible:local}
 TARGET_IMAGE=${RSH_DEPLOY_TARGET_IMAGE:-rsh-deploy-target:trixie}
 
 skip() { echo "SKIP: $*"; exit 77; }
+# shellcheck source=../build-proxy.sh
+. "$HERE/../build-proxy.sh"
 { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; } || skip "Docker not available"
 
 build() { # image dockerfile
   docker image inspect "$1" >/dev/null 2>&1 && return 0
   [ "${RSH_DEPLOY_NO_PULL:-0}" = 1 ] && return 1
-  docker build -q ${RSH_DEPLOY_HTTPS_PROXY:+--build-arg "http_proxy=$RSH_DEPLOY_HTTPS_PROXY" --build-arg "https_proxy=$RSH_DEPLOY_HTTPS_PROXY"} \
+  docker build -q ${BUILD_PROXY[@]+"${BUILD_PROXY[@]}"} \
     -t "$1" -f "$2" "$(dirname "$2")" >/dev/null
 }
 build "$ANSIBLE_IMAGE" "$DEPLOY/tools/ansible-tools.Dockerfile" || skip "cannot build $ANSIBLE_IMAGE"
