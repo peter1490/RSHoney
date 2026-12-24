@@ -300,10 +300,11 @@ impl Recorder {
         &self.inner.config
     }
 
-    /// Under [`FailurePolicy::FailClosed`]: whether the last session to finish could not be
+    /// Under [`FailurePolicy::FailClosed`]: whether a session that finished could not be
     /// stored whole. While set, every new session starts with its stop signal set, so that
     /// nothing is served that cannot be recorded; those sessions are still recorded, and the
-    /// first one stored whole (its manifest at least) clears the state.
+    /// first one stored whole clears the state. A session that lost content to a failed spill
+    /// does not clear it.
     pub fn capture_lost(&self) -> bool {
         self.inner.capture_lost.load(Ordering::Acquire)
     }
@@ -2549,9 +2550,14 @@ async fn finalise(
         s.storage_failure("record chain head", &e);
     }
     if fail_closed {
-        s.rec
-            .capture_lost
-            .store(!lost_names.is_empty(), Ordering::Release);
+        // Content lost with a failed spill: stored, but not whole.
+        let spilled_lost =
+            sp.lost.iter().any(|l| *l) || sp.keylog_lost || sp.notes_lost || sp.inflated_lost;
+        if !lost_names.is_empty() {
+            s.rec.capture_lost.store(true, Ordering::Release);
+        } else if !spilled_lost {
+            s.rec.capture_lost.store(false, Ordering::Release);
+        }
     }
     s.emit(RecorderEvent::CaptureFinished {
         session_id: s.conn.session_id.clone(),

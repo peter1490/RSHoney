@@ -36,6 +36,7 @@ use parking_lot::Mutex;
 use rsh_base::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tracing::warn;
 
 use crate::manifest::{ChainHead, ManifestChain};
 use crate::refs::MAX_MANIFEST_BYTES;
@@ -48,8 +49,8 @@ pub const MAX_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_RECORDED_HEADS: usize = 4096;
 
 /// Most manifests [`recover_chain`] reads to get from a recorded head back to the
-/// checkpoint's.
-const MAX_CHAIN_WALK: usize = 4096;
+/// checkpoint's. A head farther than this is not dropped: recovery fails.
+pub const MAX_CHAIN_WALK: u64 = 1 << 20;
 
 /// Held by the one recorder that may write a checkpoint store; dropping it gives the store up.
 pub struct CheckpointClaim(#[allow(dead_code)] Box<dyn Any + Send + Sync>);
@@ -255,6 +256,9 @@ pub struct RecoveryReport {
     pub advanced: Vec<ChainHead>,
     /// Pending manifests not found (never stored) or not following their head: dropped.
     pub discarded: Vec<ChainHead>,
+    /// The object store holds more recorded heads than [`MAX_RECORDED_HEADS`]: those past it
+    /// were not read, and their decoys may continue an older head.
+    pub heads_unread: bool,
 }
 
 /// The fields of a stored manifest that place it in its chain.
@@ -291,46 +295,72 @@ async fn placed(
     Ok(serde_json::from_slice(&bytes).ok())
 }
 
+/// What the stored manifests say about a recorded head.
+enum Follows {
+    /// It is stored, and the manifests before it lead back to the current head.
+    Yes,
+    No,
+    /// More than the walk limit of manifests lie between it and the current head.
+    TooFar,
+}
+
 /// Whether the stored manifest `head` names follows `current`: it is stored, and the
-/// manifests before it lead back to `current` (with no `current`, its own is enough).
+/// manifests before it lead back to `current` (with no `current`, its own is enough). At
+/// most `max_walk` of them are read.
 async fn follows(
     source: &dyn ObjectSource,
     head: &ChainHead,
     current: Option<&ChainHead>,
-) -> Result<bool, StorageError> {
+    max_walk: u64,
+) -> Result<Follows, StorageError> {
     let mut digest = head.manifest_sha256;
     let mut sequence = head.sequence;
-    for _ in 0..MAX_CHAIN_WALK {
+    for _ in 0..max_walk {
         let Some(m) = placed(source, &digest).await? else {
-            return Ok(false);
+            return Ok(Follows::No);
         };
         if m.decoy_id != head.decoy_id || m.chain.sequence != sequence {
-            return Ok(false);
+            return Ok(Follows::No);
         }
         let Some(current) = current else {
-            return Ok(true);
+            return Ok(Follows::Yes);
         };
         let Some(prev) = m.chain.prev_manifest_sha256 else {
-            return Ok(false);
+            return Ok(Follows::No);
         };
         let Some(before) = sequence.checked_sub(1) else {
-            return Ok(false);
+            return Ok(Follows::No);
         };
         if before == current.sequence {
-            return Ok(prev == current.manifest_sha256);
+            return Ok(if prev == current.manifest_sha256 {
+                Follows::Yes
+            } else {
+                Follows::No
+            });
         }
         digest = prev;
         sequence = before;
     }
-    Ok(false)
+    Ok(Follows::TooFar)
 }
 
 /// Claims `store`, loads the checkpoint, repairs it against `source` (the object store the
 /// manifests are written to), saves the repaired checkpoint and returns the chain state to
-/// give [`crate::Recorder::with_checkpoint`]. Fails while another recorder holds `store`.
+/// give [`crate::Recorder::with_checkpoint`]. Fails while another recorder holds `store`, and
+/// when a newer recorded head lies more than [`MAX_CHAIN_WALK`] manifests past the
+/// checkpoint's, which would otherwise start a second branch of that decoy's chain.
 pub async fn recover_chain(
     store: &dyn CheckpointStore,
     source: &dyn ObjectSource,
+) -> Result<(ManifestChain, RecoveryReport), StorageError> {
+    recover_chain_within(store, source, MAX_CHAIN_WALK).await
+}
+
+/// [`recover_chain`] that reads at most `max_walk` manifests to follow a recorded head.
+pub async fn recover_chain_within(
+    store: &dyn CheckpointStore,
+    source: &dyn ObjectSource,
+    max_walk: u64,
 ) -> Result<(ManifestChain, RecoveryReport), StorageError> {
     let claim = store.claim()?;
     let checkpoint = store.load().await?.unwrap_or_default();
@@ -366,7 +396,18 @@ pub async fn recover_chain(
         }
     }
     // Heads of manifests stored while the checkpoint could not be written.
-    let mut recorded = source.recorded_heads(MAX_RECORDED_HEADS).await?;
+    let mut recorded = source
+        .recorded_heads(MAX_RECORDED_HEADS.saturating_add(1))
+        .await?;
+    if recorded.len() > MAX_RECORDED_HEADS {
+        warn!(
+            max = MAX_RECORDED_HEADS,
+            "more recorded chain heads than are read: decoys of the others may continue an \
+             older head"
+        );
+        report.heads_unread = true;
+        recorded.truncate(MAX_RECORDED_HEADS);
+    }
     recorded.sort_by(|a, b| {
         a.decoy_id
             .cmp(&b.decoy_id)
@@ -377,11 +418,20 @@ pub async fn recover_chain(
         if current.is_some_and(|c| c.sequence >= r.sequence) {
             continue;
         }
-        if follows(source, &r, current).await? {
-            heads.insert(r.decoy_id.clone(), r.clone());
-            report.advanced.push(r);
-        } else {
-            report.discarded.push(r);
+        match follows(source, &r, current, max_walk).await? {
+            Follows::Yes => {
+                heads.insert(r.decoy_id.clone(), r.clone());
+                report.advanced.push(r);
+            }
+            Follows::No => report.discarded.push(r),
+            Follows::TooFar => {
+                return Err(StorageError::Backend(format!(
+                    "chain head of decoy {} recorded at sequence {} lies more than {max_walk} \
+                     manifests past the checkpoint: recover it with a larger limit \
+                     (recover_chain_within)",
+                    r.decoy_id, r.sequence
+                )));
+            }
         }
     }
     let repaired = ChainCheckpoint {

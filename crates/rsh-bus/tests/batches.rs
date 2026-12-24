@@ -334,7 +334,12 @@ async fn key_listing_asks_the_server_for_the_prefix_only() {
         .subscribe("$JS.API.CONSUMER.CREATE.>")
         .await
         .expect("subscribe");
-    s.raw.flush().await.expect("flush");
+    // `flush` only writes the socket buffer, and the listing comes over another connection:
+    // an answer on this one shows that the server has taken the subscription in.
+    s.raw
+        .request("$JS.API.INFO", Bytes::new())
+        .await
+        .expect("a round trip");
 
     let listed = kv.keys("ip.", 100).await.expect("keys");
     let mut keys = listed.keys.clone();

@@ -17,6 +17,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 struct FailingSink {
     inner: MemorySink,
     fail: Arc<Mutex<Vec<&'static str>>>,
+    /// Media types whose writes fail while listed, in uploads already open too.
+    down: Arc<Mutex<Vec<&'static str>>>,
     at_commit: Arc<AtomicBool>,
 }
 
@@ -28,8 +30,16 @@ impl FailingSink {
 
 struct FailingUpload {
     inner: Box<dyn ObjectUpload>,
+    media: String,
     fails: bool,
+    down: Arc<Mutex<Vec<&'static str>>>,
     at_commit: bool,
+}
+
+impl FailingUpload {
+    fn down(&self) -> bool {
+        self.down.lock().iter().any(|m| *m == self.media)
+    }
 }
 
 fn broken() -> StorageError {
@@ -46,7 +56,9 @@ impl ObjectSink for FailingSink {
         Box::pin(async move {
             Ok(Box::new(FailingUpload {
                 inner: self.inner.begin(media_type).await?,
+                media: media_type.to_owned(),
                 fails,
+                down: self.down.clone(),
                 at_commit,
             }) as Box<dyn ObjectUpload>)
         })
@@ -55,7 +67,7 @@ impl ObjectSink for FailingSink {
 
 impl ObjectUpload for FailingUpload {
     fn write<'a>(&'a mut self, chunk: &'a [u8]) -> BoxFuture<'a, Result<(), StorageError>> {
-        if self.fails && !self.at_commit {
+        if (self.fails && !self.at_commit) || self.down() {
             return Box::pin(async { Err(broken()) });
         }
         self.inner.write(chunk)
@@ -66,7 +78,7 @@ impl ObjectUpload for FailingUpload {
         digest: Sha256Digest,
         size: u64,
     ) -> BoxFuture<'static, Result<sink::CommitOutcome, StorageError>> {
-        if self.fails {
+        if self.fails || self.down() {
             return Box::pin(async { Err(broken()) });
         }
         self.inner.commit(digest, size)
@@ -216,6 +228,99 @@ async fn a_dropped_session_that_cannot_be_written_fails_closed() {
         tokio::task::yield_now().await;
     }
     assert!(rec.capture_lost(), "{:?}", obs.events());
+}
+
+/// A session that lost what it had spilled is not stored whole: storing what is left of it
+/// does not end the fail-closed state an earlier loss set.
+#[tokio::test]
+async fn a_session_that_lost_spilled_content_does_not_clear_the_state() {
+    let sink = FailingSink::default();
+    let (rec, _obs) = recorder_on(Arc::new(sink.clone()), FailurePolicy::FailClosed);
+
+    let spilled = rec.start_session(ConnInfo::for_test());
+    traffic(&spilled).await;
+    spilled.spill().await.unwrap();
+    let mut late = ConnInfo::for_test();
+    late.peer = "198.18.0.9:4000".parse().unwrap();
+    let other = rec.start_session(late);
+    traffic(&other).await;
+
+    // Storage fails: a later spill of the first session, and the final write of the second.
+    traffic(&spilled).await;
+    sink.down.lock().push("application/x-pcapng");
+    assert!(spilled.spill().await.is_err());
+    assert!(matches!(
+        other.finish().await,
+        Err(RecorderError::CaptureLost { .. })
+    ));
+    assert!(rec.capture_lost());
+    sink.down.lock().clear();
+
+    // What is left of the first is stored, but its capture is not whole.
+    let done = spilled.finish().await.unwrap();
+    assert!(!done.manifest.storage_failures.is_empty());
+    let wire = done
+        .manifest
+        .artifacts
+        .iter()
+        .find(|a| a.name == "wire.pcapng")
+        .expect("wire capture");
+    assert!(wire.truncated);
+    assert!(
+        rec.capture_lost(),
+        "the state was cleared by a lossy session"
+    );
+
+    // A session stored whole clears it.
+    let session = rec.start_session(ConnInfo::for_test());
+    assert!(session.must_stop());
+    session.finish().await.unwrap();
+    assert!(!rec.capture_lost());
+}
+
+/// A body still being written when the session finishes is named in the manifest; with a
+/// wait configured, one that completes within it is stored.
+#[tokio::test]
+async fn a_body_still_being_written_at_finish_is_listed() {
+    for wait_ms in [0u32, 30_000] {
+        let cfg = RecorderConfig {
+            body_finish_wait_ms: wait_ms,
+            ..RecorderConfig::default()
+        };
+        let rec = Recorder::new(
+            cfg,
+            Arc::new(MemorySink::new()),
+            Arc::new(NullObserver),
+            Arc::new(TestEnv::default()) as Arc<dyn Env>,
+            ManifestSigner::from_seed([7u8; 32], "test-key"),
+        );
+        let session = rec.start_session(ConnInfo::for_test());
+        let mut body = session
+            .body_writer(BodyMeta::new(BodyRole::Upload))
+            .await
+            .unwrap();
+        body.write(b"half").await.unwrap();
+        let (done, late) = tokio::join!(session.finish(), async {
+            // Give the finish a turn to start waiting before the body completes.
+            tokio::task::yield_now().await;
+            if wait_ms > 0 {
+                body.write(b" and the rest").await.unwrap();
+                Some(body.finish().await)
+            } else {
+                None
+            }
+        });
+        let m = done.unwrap().manifest;
+        if wait_ms == 0 {
+            assert_eq!(m.bodies_in_progress.len(), 1, "{:?}", m.bodies_in_progress);
+            assert!(m.artifacts.iter().all(|a| a.name != "body-0001"));
+        } else {
+            late.unwrap().expect("stored in time");
+            assert!(m.bodies_in_progress.is_empty());
+            let stored = m.artifacts.iter().find(|a| a.name == "body-0001");
+            assert_eq!(stored.expect("listed").size, 17);
+        }
+    }
 }
 
 #[tokio::test]
@@ -374,6 +479,54 @@ async fn a_recorded_head_that_does_not_follow_the_checkpoint_is_discarded() {
         assert_eq!(report.discarded.len(), 1, "{report:?}");
         assert_eq!(chain.head(&decoy).unwrap().sequence, 0);
     }
+}
+
+/// A recorded head farther from the checkpoint than recovery walks is not dropped, which
+/// would start a second branch of the chain: recovery fails and nothing is saved.
+#[tokio::test]
+async fn a_head_too_far_to_follow_stops_recovery_instead_of_forking() {
+    let store = FlakyStore::default();
+    let sink = MemorySink::new();
+    let (rec, _) = checkpointed(&store, Arc::new(sink.clone()), &sink).await;
+    let mut manifests = vec![one_session(&rec).await.unwrap().manifest];
+    store.down.store(true, Ordering::Release);
+    for _ in 0..3 {
+        manifests.push(one_session(&rec).await.unwrap().manifest);
+    }
+    drop(rec);
+    store.down.store(false, Ordering::Release);
+    let before = store.inner.get().unwrap();
+
+    // Three manifests past the head, two walked.
+    let err = recover_chain_within(&store, &sink, 2).await.unwrap_err();
+    assert!(err.to_string().contains("sequence 3"), "{err}");
+    assert_eq!(store.inner.get().unwrap(), before);
+
+    // With enough to walk the chain goes on where it was.
+    let (chain, report) = recover_chain_within(&store, &sink, 3).await.unwrap();
+    assert_eq!(report.advanced.len(), 1, "{report:?}");
+    assert!(!report.heads_unread);
+    let (rec, _) = checkpointed(&store, Arc::new(sink.clone()), &sink).await;
+    drop(chain);
+    manifests.push(one_session(&rec).await.unwrap().manifest);
+    assert_eq!(verify_chain(&manifests, None).unwrap().unwrap().sequence, 4);
+}
+
+#[tokio::test]
+async fn more_recorded_heads_than_are_read_are_reported() {
+    let store = FlakyStore::default();
+    let sink = MemorySink::new();
+    for n in 0..=MAX_RECORDED_HEADS {
+        let head = ChainHead {
+            decoy_id: format!("decoy-{n:05}"),
+            sequence: 0,
+            manifest_sha256: Sha256Digest::of(n.to_string().as_bytes()),
+        };
+        sink.record_chain_head(&head).await.unwrap();
+    }
+    let (_, report) = recover_chain(&store, &sink).await.unwrap();
+    assert!(report.heads_unread);
+    assert_eq!(report.discarded.len(), MAX_RECORDED_HEADS, "none is stored");
 }
 
 #[tokio::test]

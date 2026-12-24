@@ -2,15 +2,15 @@
 //! URL alphabet, gzip bodies, UTF-16, punycode, capitals of other alphabets and a value cut
 //! by blanks or line breaks.
 
-use std::io::Read as _;
+use std::io::{BufRead, Read as _};
 use std::ops::Range;
 
 use flate2::bufread::GzDecoder;
 
 use super::{Reading, nul};
 
-/// Most gzip bodies looked for among the characters of one text.
-const MAX_GZIP_BODIES: usize = 16;
+/// Longest label of a host name, in bytes (RFC 1035).
+const MAX_LABEL: usize = 63;
 /// Most blanks at the start of a continuation line.
 const MAX_INDENT: usize = 8;
 /// Fewest letters of a line that another line continues.
@@ -84,43 +84,60 @@ pub(super) fn groups(bytes: &[u8], alphabet: Alphabet) -> Vec<Vec<Range<usize>>>
 // gzip
 // ---------------------------------------------------------------------------------------------
 
+/// What starts every gzip member read here: the magic number and deflate, the one method
+/// defined.
+pub(super) const GZIP_START: [u8; 3] = [0x1f, 0x8b, 0x08];
+
 /// A gzip body that expands past the bound.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct TooLarge;
 
-/// When `bytes` start with a gzip member: its content (as far as it reads, for a member cut
-/// short or damaged) and how many of `bytes` it takes.
-pub(super) fn inflate(bytes: &[u8], most: usize) -> Option<Result<(Vec<u8>, usize), TooLarge>> {
-    if !bytes.starts_with(&[0x1f, 0x8b]) {
-        return None;
-    }
-    let mut decoder = GzDecoder::new(bytes);
+/// Reads the gzip member `input` starts with, as far as it reads (a member may be cut short,
+/// damaged or no member at all), and takes from `input` what it read. `Err` when it expands
+/// past `most`.
+pub(super) fn member<R: BufRead>(input: &mut R, most: usize) -> Result<Vec<u8>, TooLarge> {
+    let mut decoder = GzDecoder::new(input);
     let mut content = Vec::new();
     let mut chunk = [0u8; 8 * 1024];
     loop {
         match decoder.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) | Err(_) => return Ok(content),
             Ok(n) => {
                 content.extend_from_slice(chunk.get(..n).unwrap_or_default());
                 if content.len() > most {
-                    return Some(Err(TooLarge));
+                    return Err(TooLarge);
                 }
             }
         }
     }
-    let taken = bytes.len().saturating_sub(decoder.into_inner().len());
-    Some(Ok((content, taken)))
 }
 
 /// How a text writes bytes.
-#[derive(Clone, Copy)]
-enum Written {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Written {
     /// `\xNN`, `\u00NN` and `\\`; other characters are themselves.
     Backslash,
     /// `%NN` (and `+` for a blank), as a form body does.
     Percent,
     /// One character a byte.
     Characters,
+}
+
+/// How the start of a gzip member is written, lower-cased.
+const GZIP_MARKS: [(&str, Written); 4] = [
+    ("\\x1f\\x8b", Written::Backslash),
+    ("\\u001f\\u008b", Written::Backslash),
+    ("%1f%8b", Written::Percent),
+    ("\u{1f}\u{8b}", Written::Characters),
+];
+
+/// Where `lower` (a text in lower case, which keeps every byte where it is) writes the start of
+/// a gzip member, and how: each of them, also the ones that stand inside what another one
+/// starts.
+pub(super) fn gzip_starts(lower: &str) -> impl Iterator<Item = (usize, Written)> + '_ {
+    GZIP_MARKS
+        .into_iter()
+        .flat_map(move |(mark, how)| lower.match_indices(mark).map(move |(at, _)| (at, how)))
 }
 
 fn digit_pair(bytes: &[u8], at: usize) -> Option<u8> {
@@ -130,84 +147,138 @@ fn digit_pair(bytes: &[u8], at: usize) -> Option<u8> {
     out.first().copied()
 }
 
-/// The bytes `text` writes from `from`, at most `most`, each with where it ends in the text.
-fn written(text: &str, from: usize, how: Written, most: usize) -> (Vec<u8>, Vec<usize>) {
-    let bytes = text.as_bytes();
-    let mut out = Vec::new();
-    let mut ends = Vec::new();
-    let mut at = from;
-    while at < bytes.len() && out.len() < most {
-        let Some(c) = text.get(at..).and_then(|t| t.chars().next()) else {
-            break;
-        };
-        let escaped = match how {
-            Written::Backslash if c == '\\' => match bytes.get(at.saturating_add(1)) {
+/// Most bytes decoded at once, the first time and later.
+const FIRST_CHUNK: usize = 16;
+const LAST_CHUNK: usize = 4096;
+
+/// The bytes `text` writes from one place on, decoded only as far as they are read.
+pub(super) struct WrittenBytes<'a> {
+    text: &'a str,
+    how: Written,
+    /// The next character of the text to decode.
+    at: usize,
+    /// Bytes that may still be decoded.
+    left: usize,
+    size: usize,
+    /// Decoded bytes not yet given up, each with where it ends in the text.
+    chunk: Vec<u8>,
+    ends: Vec<usize>,
+    used: usize,
+    /// Bytes taken, and where the last of them ends in the text.
+    taken: usize,
+    end: usize,
+}
+
+impl<'a> WrittenBytes<'a> {
+    /// At most `most` bytes written from `from`.
+    pub(super) fn new(text: &'a str, from: usize, how: Written, most: usize) -> Self {
+        Self {
+            text,
+            how,
+            at: from,
+            left: most,
+            size: FIRST_CHUNK,
+            chunk: Vec::new(),
+            ends: Vec::new(),
+            used: 0,
+            taken: 0,
+            end: from,
+        }
+    }
+
+    /// Whether they start as a gzip member does. Takes nothing.
+    pub(super) fn starts_member(&mut self) -> bool {
+        self.fill_buf()
+            .is_ok_and(|bytes| bytes.starts_with(&GZIP_START))
+    }
+
+    /// Bytes taken so far.
+    pub(super) fn taken(&self) -> usize {
+        self.taken
+    }
+
+    /// Where the last byte taken ends in the text.
+    pub(super) fn end(&self) -> usize {
+        self.end
+    }
+
+    /// The next byte the text writes and where it ends; `None` at its end, at a character that
+    /// is no byte, or at the bound.
+    fn next_byte(&mut self) -> Option<(u8, usize)> {
+        if self.left == 0 {
+            return None;
+        }
+        let bytes = self.text.as_bytes();
+        let c = self.text.get(self.at..)?.chars().next()?;
+        let escaped = match self.how {
+            Written::Backslash if c == '\\' => match bytes.get(self.at.saturating_add(1)) {
                 Some(b'\\') => Some((b'\\', 2)),
-                Some(b'x') => digit_pair(bytes, at.saturating_add(2)).map(|b| (b, 4)),
+                Some(b'x') => digit_pair(bytes, self.at.saturating_add(2)).map(|b| (b, 4)),
                 Some(b'u')
-                    if bytes.get(at.saturating_add(2)..at.saturating_add(4)) == Some(b"00") =>
+                    if bytes.get(self.at.saturating_add(2)..self.at.saturating_add(4))
+                        == Some(b"00") =>
                 {
-                    digit_pair(bytes, at.saturating_add(4)).map(|b| (b, 6))
+                    digit_pair(bytes, self.at.saturating_add(4)).map(|b| (b, 6))
                 }
                 _ => None,
             },
-            Written::Percent if c == '%' => digit_pair(bytes, at.saturating_add(1)).map(|b| (b, 3)),
+            Written::Percent if c == '%' => {
+                digit_pair(bytes, self.at.saturating_add(1)).map(|b| (b, 3))
+            }
             Written::Percent if c == '+' => Some((b' ', 1)),
             _ => None,
         };
         let (byte, used) = match escaped {
             Some(x) => x,
-            None => match u8::try_from(u32::from(c)) {
-                Ok(b) => (b, c.len_utf8()),
-                Err(_) => break,
-            },
+            None => (u8::try_from(u32::from(c)).ok()?, c.len_utf8()),
         };
-        at = at.saturating_add(used);
-        out.push(byte);
-        ends.push(at);
+        self.at = self.at.saturating_add(used);
+        self.left = self.left.saturating_sub(1);
+        Some((byte, self.at))
     }
-    (out, ends)
 }
 
-/// Where a gzip body stands among the characters of a text, and its content.
-pub(super) type Body = (Range<usize>, Result<Vec<u8>, TooLarge>);
+impl std::io::Read for WrittenBytes<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let available = self.fill_buf()?;
+        let n = available.len().min(buf.len());
+        if let (Some(to), Some(from)) = (buf.get_mut(..n), available.get(..n)) {
+            to.copy_from_slice(from);
+        }
+        self.consume(n);
+        Ok(n)
+    }
+}
 
-/// The gzip bodies `text` holds as characters, raw or escaped.
-pub(super) fn gzip_bodies(text: &str, most: usize) -> Vec<Body> {
-    let lower = text.to_ascii_lowercase();
-    let mut out = Vec::new();
-    for (magic, how) in [
-        ("\\x1f\\x8b", Written::Backslash),
-        ("\\u001f\\u008b", Written::Backslash),
-        ("%1f%8b", Written::Percent),
-        ("\u{1f}\u{8b}", Written::Characters),
-    ] {
-        let mut past = 0usize;
-        for (start, _) in lower.match_indices(magic).take(MAX_GZIP_BODIES) {
-            if start < past {
-                continue;
+impl BufRead for WrittenBytes<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.used >= self.chunk.len() {
+            self.chunk.clear();
+            self.ends.clear();
+            self.used = 0;
+            while self.chunk.len() < self.size {
+                let Some((byte, end)) = self.next_byte() else {
+                    break;
+                };
+                self.chunk.push(byte);
+                self.ends.push(end);
             }
-            // A compressed member is not much larger than what it holds.
-            let (bytes, ends) = written(text, start, how, most.saturating_add(1024));
-            let Some(inflated) = inflate(&bytes, most) else {
-                continue;
-            };
-            let (content, end) = match inflated {
-                Ok((content, taken)) => {
-                    let end = taken
-                        .checked_sub(1)
-                        .and_then(|i| ends.get(i))
-                        .copied()
-                        .unwrap_or(text.len());
-                    (Ok(content), end)
-                }
-                Err(e) => (Err(e), text.len()),
-            };
-            past = end;
-            out.push((start..end, content));
+            self.size = self.size.saturating_mul(4).min(LAST_CHUNK);
+        }
+        Ok(self.chunk.get(self.used..).unwrap_or_default())
+    }
+
+    fn consume(&mut self, amount: usize) {
+        let amount = amount.min(self.chunk.len().saturating_sub(self.used));
+        if amount == 0 {
+            return;
+        }
+        self.used = self.used.saturating_add(amount);
+        self.taken = self.taken.saturating_add(amount);
+        if let Some(end) = self.ends.get(self.used.saturating_sub(1)) {
+            self.end = *end;
         }
     }
-    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -403,6 +474,10 @@ pub(super) fn punycode_read(reading: &Reading) -> Option<Reading> {
         return None;
     }
     relabel(reading, |label| {
+        // Decoding costs the square of the length, and no name has a longer label.
+        if label.len() > MAX_LABEL {
+            return None;
+        }
         let encoded = label
             .get(..4)
             .filter(|p| p.eq_ignore_ascii_case("xn--"))
@@ -417,7 +492,7 @@ pub(super) fn punycode_written(reading: &Reading) -> Option<Reading> {
         return None;
     }
     relabel(reading, |label| {
-        if label.is_ascii() || label.len() > 63 {
+        if label.is_ascii() || label.len() > MAX_LABEL {
             return None;
         }
         idna::punycode::encode_str(&label.to_lowercase()).map(|e| format!("xn--{e}"))

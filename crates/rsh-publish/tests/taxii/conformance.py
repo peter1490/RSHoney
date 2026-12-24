@@ -166,6 +166,11 @@ def drive(base):
     observe(out, "object all", lambda: objects(coll.get_object(ident(1), version="all")))
     observe(out, "object filtered out", lambda: objects(coll.get_object(ident(1), spec_version="2.0")))
     observe(out, "object missing", lambda: objects(coll.get_object(ident(99))))
+    observe(
+        out,
+        "object version never had",
+        lambda: objects(coll.get_object(ident(1), version="2030-01-01T00:00:00Z")),
+    )
     observe(out, "versions", lambda: coll.object_versions(ident(1)).get("versions"))
 
     def versions_paged():

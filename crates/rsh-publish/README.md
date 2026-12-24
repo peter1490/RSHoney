@@ -239,7 +239,10 @@ map only, never from the document. Filters: `default`, `truncate`, `upper`, `low
 - **Encoded text.** Base64 (the NTLM and SPNEGO messages and Basic credentials of HTTP headers
   and mail logins; standard or URL alphabet, padded or not, broken into lines or not),
   hexadecimal text (digits together, or bytes a blank or a colon apart) and gzip bodies are
-  decoded, up to `MAX_ENCODING_DEPTH` (3) of these one inside another, and read the same way,
+  decoded, up to `MAX_ENCODING_DEPTH` (3) of these one inside another, and read the same way.
+  Every place a gzip member starts is tried, also after bytes that only look like a start and
+  inside other decoded bytes (a member after other text, members one after another or one
+  inside another), and the bytes around a member are read as well. They are read with
   UTF-16 in either byte order included (text in the Latin, Greek, Cyrillic, Armenian, Hebrew
   and Arabic scripts). A finding replaces the whole encoded run, or, in a run where an NTLM
   message starts later on, the part from the message on. A run of either with nothing protected inside is left as it is.
@@ -249,11 +252,29 @@ map only, never from the document. Filters: `default`, `truncate`, `upper`, `low
   four alignments, so the work grows with the length of the text and not with the number of
   markers in it.
 - **Bounds of the reader.** One text gives at most `MAX_DERIVED_BYTES` (8 MiB) of further
-  readings and a gzip body at most `MAX_INFLATED` (1 MiB). What is past a bound is reported
-  as unread (`Readings::unread`), and the opsec filter replaces it rather than let it pass.
+  readings, what its gzip members expand to included, and a gzip body at most `MAX_INFLATED`
+  (1 MiB). Trying a member costs 1 KiB of the budget and what it reads of the text, so a text
+  made of false starts runs out of it. What is past a bound is reported as unread
+  (`Readings::unread`), and the opsec filter replaces it rather than let it pass, as it does
+  when the budget is used up with work left. `Reading::all`, for a caller that cannot be told
+  what was left out, has 64 more bytes of budget for each byte of the text. A punycode label
+  longer than 63 bytes is not decoded.
 - **Values cut between fields.** The filter also joins the strings and numbers of one object
-  or array: pairs in both orders (up to 24 parts, neighbours beyond) and runs of up to 8
-  neighbours, joined with nothing or a dot, and replaces the parts of a protected value.
+  or array, with nothing or a dot between, and replaces the parts of a protected value:
+  - addresses of sensor hosts and of networks of `/24` (IPv6 `/64`) or longer, written as
+    addresses usually are, from any two values (up to 24; beyond, neighbours) or a run of up
+    to 8 neighbouring values;
+  - names of at least `MIN_JOINED_NAME` (8) bytes, from neighbouring text values only, never
+    from numbers or dates;
+  - an encoded value cut in two, when the run across the cut looks like base64 (10
+    characters, both cases) or hexadecimal text (14 digits).
+
+  A document gives at most `MAX_JOINED_BYTES` (32 MiB) of joined text, a joined text that is
+  read in every way counting eight times its length; past that, the values not looked at are
+  replaced. The trade-off: a shorter name (`web1`, `db1`), a name cut between values that are
+  not neighbours or with a number or date, and an address of a wide sensor network cut into
+  values are not found. A short name is made by chance of a word and a number or time
+  (`web` and `1433`), and a wide network holds what any few small numbers spell.
 - **Wide networks.** An address with fewer than four numbers, one integer, 32 hexadecimal
   digits and octets in reverse order are also how versions, sizes, digests and other hosts are
   written. They count for a protected host and for a network of `/24` or longer (`/64` in
@@ -327,8 +348,9 @@ Nothing has been checked against a real product. In particular, these are **assu
   and compares what the client saw. The image is built by `tests/taxii/build.sh`; without it
   the test prints `SKIPPED`. The differences are listed in the test, each with the clause of
   TAXII 2.1 it follows: an exact duplicate is not a failure (§5.4); the versions resource is
-  in the order versions were added (§3.5); a deleted version or object answers 404, and a
-  `DELETE` without `match[version]` removes every version (§5.7).
+  in the order versions were added (§3.5); a deleted version or object answers 404, as does a
+  version the object never had, and a `DELETE` without `match[version]` removes every version
+  (§5.7).
 - **Public-suffix matching** follows the publisher's documented algorithm (exceptions,
   wildcards, implicit `*`); it has not been run against the published list.
 - **STIX.**
@@ -379,6 +401,7 @@ Nothing has been checked against a real product. In particular, these are **assu
   than three deep, or encodings not listed above (base32, quoted-printable, ROT13,
   encryption), nor UTF-16 text of other scripts (CJK among them) that the encoded bytes hold.
   It does not join a value cut between different objects, or at a blank with no separator
-  beside it, and does not know an abbreviation of a name or a part of it.
+  beside it, and does not know an abbreviation of a name or a part of it (see "Values cut
+  between fields" for what the filter leaves to stay out of ordinary documents).
 - **Engine time.** The engine waits on tokio time while lanes read `Env::monotonic`, because
   `rsh_base::Env` has no async sleep. Under a manual `TestEnv` clock, drive `Lane` directly.

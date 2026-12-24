@@ -168,6 +168,11 @@ fn deviations() -> Vec<(&'static str, Value, &'static str)> {
         ),
         ("after delete 1 v2", json!([V1, V3]), "as for versions"),
         (
+            "object version never had",
+            json!({"http": 404}),
+            "as for get deleted version: no version matches; medallion answers an empty 200",
+        ),
+        (
             "get deleted version",
             json!({"http": 404}),
             "§5.7: fetching a deleted version must answer 404; medallion answers an empty 200",
@@ -215,7 +220,7 @@ async fn the_oasis_client_sees_what_the_reference_server_would_show() {
         ours.keys().collect::<Vec<_>>(),
         reference.keys().collect::<Vec<_>>()
     );
-    assert_eq!(ours.len(), 58, "every operation of the script ran");
+    assert_eq!(ours.len(), 59, "every operation of the script ran");
     let deviations = deviations();
     let mut wrong = Vec::new();
     for (operation, seen) in ours {

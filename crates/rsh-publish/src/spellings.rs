@@ -25,23 +25,32 @@ mod variants;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::io::BufRead;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 
 use base64::Engine as _;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+use sha2::{Digest, Sha256};
 
 use variants::Alphabet;
 
 /// Most times escaping is undone: what is escaped more deeply than this is not read.
 pub const MAX_DECODE_PASSES: usize = 3;
-/// Most encodings read one inside another.
+/// Most encodings read one inside another, and gzip members inside one another.
 pub const MAX_ENCODING_DEPTH: usize = 3;
-/// Most bytes of further readings made from one text. A text that needs more is unread.
+/// Most bytes of further readings made from one text, what its gzip members expand to
+/// included. A text that needs more is unread.
 pub const MAX_DERIVED_BYTES: usize = 8 << 20;
 /// Most bytes one gzip body is expanded to. A larger one is unread.
 pub const MAX_INFLATED: usize = 1 << 20;
+/// Further bytes [`Reading::all`] may take for each byte of the text, past
+/// [`MAX_DERIVED_BYTES`]: its callers cannot be told what was left out, so it does not stop
+/// short of what escaping and encodings give for a long text.
+const ALL_PER_BYTE: usize = 64;
+/// What reading one gzip member costs beside the bytes it reads and writes: its decoder.
+const GZIP_ATTEMPT: usize = 1024;
 
 /// Shortest run read as base64, and as hexadecimal text (in digits).
 const MIN_BASE64: usize = 8;
@@ -77,9 +86,25 @@ struct Budget {
     left: usize,
     original: usize,
     unread: Vec<Range<usize>>,
+    /// Something was left out for want of budget: the whole text is unread.
+    gave_up: bool,
+    /// Bytes gzip members have expanded to.
+    #[cfg(test)]
+    inflated: usize,
 }
 
 impl Budget {
+    fn new(left: usize, original: usize) -> Self {
+        Self {
+            left,
+            original,
+            unread: Vec::new(),
+            gave_up: false,
+            #[cfg(test)]
+            inflated: 0,
+        }
+    }
+
     /// Takes `n` bytes; past the budget the whole text counts as unread.
     fn take(&mut self, n: usize) -> bool {
         match self.left.checked_sub(n) {
@@ -88,11 +113,54 @@ impl Budget {
                 true
             }
             None => {
-                self.left = 0;
-                self.unread.push(0..self.original);
+                self.give_up();
                 false
             }
         }
+    }
+
+    /// Whether nothing is left, to be asked before work that there is: the work is then left
+    /// out, and the whole text counts as unread.
+    fn spent(&mut self) -> bool {
+        if self.left == 0 {
+            self.give_up();
+        }
+        self.gave_up
+    }
+
+    fn give_up(&mut self) {
+        self.left = 0;
+        if !std::mem::replace(&mut self.gave_up, true) {
+            self.unread.push(0..self.original);
+        }
+    }
+
+    /// Reads the gzip member `input` starts with ([`variants::member`]), charged with the
+    /// decoder and with what it expands to; what it reads of `input` is the caller's to
+    /// charge. `None` when the budget gave out.
+    fn inflate<R: BufRead>(
+        &mut self,
+        input: &mut R,
+    ) -> Option<Result<Vec<u8>, variants::TooLarge>> {
+        if !self.take(GZIP_ATTEMPT) {
+            return None;
+        }
+        let most = MAX_INFLATED.min(self.left);
+        let read = variants::member(input, most);
+        let expanded = match &read {
+            Ok(content) => content.len(),
+            Err(variants::TooLarge) if most == MAX_INFLATED => most,
+            // Larger than what is left, not necessarily than a body may be.
+            Err(variants::TooLarge) => {
+                self.give_up();
+                return None;
+            }
+        };
+        #[cfg(test)]
+        {
+            self.inflated = self.inflated.saturating_add(expanded);
+        }
+        self.take(expanded).then_some(read)
     }
 }
 
@@ -106,9 +174,13 @@ pub struct Reading {
 }
 
 impl Reading {
-    /// Every reading of `original` ([`Reading::read`]).
+    /// Every reading of `original`, as [`Reading::read`] makes them but with room for a long
+    /// text ([`MAX_DERIVED_BYTES`] and 64 bytes for each of its bytes): there is nothing to
+    /// say what was left out. A filter that must not let anything pass unread uses
+    /// [`Reading::read`] and its [`Readings::unread`].
     pub fn all(original: &str) -> Vec<Reading> {
-        Self::read(original).readings
+        let budget = MAX_DERIVED_BYTES.saturating_add(original.len().saturating_mul(ALL_PER_BYTE));
+        Self::read_within(original, budget).0.readings
     }
 
     /// `original`, then each further level of undone escaping that changes it, at most
@@ -126,11 +198,12 @@ impl Reading {
     /// these again with its UTF-16 NULs left out, punycode read and written, capitals past
     /// ASCII lowered, and line breaks and the blanks around separators taken out.
     pub fn read(original: &str) -> Readings {
-        let mut budget = Budget {
-            left: MAX_DERIVED_BYTES,
-            original: original.len(),
-            unread: Vec::new(),
-        };
+        Self::read_within(original, MAX_DERIVED_BYTES).0
+    }
+
+    /// The readings of `original` that `bytes` further bytes allow, and what was spent.
+    fn read_within(original: &str, bytes: usize) -> (Readings, Budget) {
+        let mut budget = Budget::new(bytes, original.len());
         let mut level = Reading {
             text: original.to_owned(),
             from: None,
@@ -156,7 +229,7 @@ impl Reading {
         let mut further = Vec::new();
         for reading in &readings {
             for transform in transforms {
-                if budget.left == 0 {
+                if budget.gave_up {
                     break;
                 }
                 if let Some(changed) = transform(reading)
@@ -167,10 +240,8 @@ impl Reading {
             }
         }
         readings.append(&mut further);
-        Readings {
-            readings,
-            unread: budget.unread,
-        }
+        let unread = std::mem::take(&mut budget.unread);
+        (Readings { readings, unread }, budget)
     }
 
     /// This reading and each further level of undone escaping.
@@ -186,6 +257,14 @@ impl Reading {
             out.push(next);
         }
         out
+    }
+
+    /// `text` as it is written, without reading it in any other way.
+    pub(crate) fn written(text: &str) -> Reading {
+        Reading {
+            text: text.to_owned(),
+            from: None,
+        }
     }
 
     /// The text of this reading.
@@ -435,14 +514,103 @@ fn readable(decoded: &[u8]) -> Vec<u8> {
 const APART: u8 = 0x01;
 const APART_TEXT: &[u8] = &[APART];
 
+/// What the readings hold encoded, being collected: the decoded text, where each byte of it
+/// came from, and what has been read already.
+#[derive(Default)]
+struct Decoded {
+    text: Vec<u8>,
+    from: Vec<(usize, usize)>,
+    /// Digests of what was read, so that each place is read once; the text itself would be
+    /// kept twice.
+    seen: HashSet<(usize, usize, [u8; 32])>,
+}
+
+impl Decoded {
+    /// Reads `bytes`, decoded from `origin`, and what the gzip members anywhere in them expand
+    /// to, members inside members included.
+    fn add(&mut self, origin: &Range<usize>, bytes: Vec<u8>, budget: &mut Budget) {
+        let mut queue = vec![(bytes, 0usize)];
+        while let Some((bytes, depth)) = queue.pop() {
+            let mut at = 0usize;
+            while let Some(found) = bytes.get(at..).and_then(|rest| {
+                rest.windows(variants::GZIP_START.len())
+                    .position(|w| w == variants::GZIP_START)
+            }) {
+                let start = at.saturating_add(found);
+                at = start.saturating_add(1);
+                if depth >= MAX_ENCODING_DEPTH {
+                    // Members nested deeper than is read.
+                    budget.unread.push(origin.clone());
+                    return;
+                }
+                if budget.spent() {
+                    return;
+                }
+                let mut input = bytes.get(start..).unwrap_or_default();
+                let before = input.len();
+                match budget.inflate(&mut input) {
+                    None => return,
+                    Some(Err(variants::TooLarge)) => {
+                        // All of it goes, so nothing more of it needs reading.
+                        budget.unread.push(origin.clone());
+                        return;
+                    }
+                    Some(Ok(content)) => {
+                        if !budget.take(before.saturating_sub(input.len())) {
+                            return;
+                        }
+                        if !content.is_empty() {
+                            queue.push((content, depth.saturating_add(1)));
+                        }
+                    }
+                }
+            }
+            // The bytes themselves too: what a false start, or the end of a member, is
+            // followed by, and the names a member's header gives.
+            self.read_as_text(origin, &bytes, budget);
+        }
+    }
+
+    fn read_as_text(&mut self, origin: &Range<usize>, bytes: &[u8], budget: &mut Budget) {
+        let mut ways = vec![readable(bytes)];
+        ways.extend(variants::wide(bytes).into_iter().map(String::into_bytes));
+        for way in ways {
+            // Nothing to find in what is all blanks, and each place is decoded once.
+            if way.iter().all(|b| matches!(b, b' ' | 0 | b'\n' | b'\r'))
+                || !self
+                    .seen
+                    .insert((origin.start, origin.end, Sha256::digest(&way).into()))
+            {
+                continue;
+            }
+            if !budget.take(way.len().saturating_add(1)) {
+                return;
+            }
+            self.from
+                .extend(std::iter::repeat_n((origin.start, origin.end), way.len()));
+            self.text.extend(way);
+            self.text.push(APART);
+            self.from.push((origin.end, origin.end));
+        }
+    }
+
+    fn reading(self) -> Option<Reading> {
+        if self.text.is_empty() {
+            return None;
+        }
+        String::from_utf8(self.text).ok().map(|text| Reading {
+            text,
+            from: Some(self.from),
+        })
+    }
+}
+
 /// What the readings hold encoded, decoded and one stretch after another; `None` when nothing
 /// is.
 fn encoded(readings: &[Reading], budget: &mut Budget) -> Option<Reading> {
-    let mut text = Vec::new();
-    let mut from: Vec<(usize, usize)> = Vec::new();
-    let mut seen = HashSet::new();
+    let mut out = Decoded::default();
     for reading in readings {
-        if budget.left == 0 {
+        if budget.spent() {
             break;
         }
         let mut found = Vec::new();
@@ -460,50 +628,51 @@ fn encoded(readings: &[Reading], budget: &mut Budget) -> Option<Reading> {
             }
         }
         found.extend(hex_runs(&reading.text));
-        for (range, content) in variants::gzip_bodies(&reading.text, MAX_INFLATED) {
-            match content {
-                Ok(content) => found.push((range, content)),
-                Err(variants::TooLarge) => budget.unread.extend(reading.origin(range)),
+        for (range, decoded) in found {
+            if budget.spent() {
+                break;
+            }
+            if let Some(origin) = reading.origin(range) {
+                out.add(&origin, decoded, budget);
             }
         }
-        for (range, mut decoded) in found {
-            let Some(origin) = reading.origin(range) else {
+        // The gzip bodies the text writes among its characters.
+        let lower = reading.text.to_ascii_lowercase();
+        for (start, how) in variants::gzip_starts(&lower) {
+            // A compressed member is not much larger than what it holds.
+            let most = MAX_INFLATED.saturating_add(1024);
+            let mut input = variants::WrittenBytes::new(&reading.text, start, how, most);
+            if !input.starts_member() {
                 continue;
-            };
-            match variants::inflate(&decoded, MAX_INFLATED) {
-                Some(Ok((content, _))) => decoded = content,
-                Some(Err(variants::TooLarge)) => {
-                    budget.unread.push(origin);
-                    continue;
-                }
-                None => {}
             }
-            let mut ways = vec![readable(&decoded)];
-            ways.extend(variants::wide(&decoded).into_iter().map(String::into_bytes));
-            for way in ways {
-                // Nothing to find in what is all blanks, and each place is decoded once.
-                if way.iter().all(|b| matches!(b, b' ' | 0 | b'\n' | b'\r'))
-                    || !seen.insert((origin.start, origin.end, way.clone()))
-                {
-                    continue;
-                }
-                if !budget.take(way.len().saturating_add(1)) {
+            if budget.spent() {
+                break;
+            }
+            match budget.inflate(&mut input) {
+                None => break,
+                Some(Err(variants::TooLarge)) => {
+                    // Where it ends is not known: the rest of the text is unread.
+                    budget
+                        .unread
+                        .extend(reading.origin(start..reading.text.len()));
                     break;
                 }
-                from.extend(std::iter::repeat_n((origin.start, origin.end), way.len()));
-                text.extend(way);
-                text.push(APART);
-                from.push((origin.end, origin.end));
+                Some(Ok(content)) => {
+                    // What a member reads of the text counts too: a false start reads far
+                    // before it fails, and the next one is read all the same.
+                    if !budget.take(input.taken()) {
+                        break;
+                    }
+                    if !content.is_empty()
+                        && let Some(origin) = reading.origin(start..input.end())
+                    {
+                        out.add(&origin, content, budget);
+                    }
+                }
             }
         }
     }
-    if text.is_empty() {
-        return None;
-    }
-    String::from_utf8(text).ok().map(|text| Reading {
-        text,
-        from: Some(from),
-    })
+    out.reading()
 }
 
 const DOT: &[u8] = b".";
@@ -664,39 +833,62 @@ fn defanged(s: &[u8]) -> Option<(&'static [u8], usize)> {
 /// Every place one of `needles` (lower case, longest first) stands in `text`, whatever its
 /// case there.
 pub fn needle_spans<N: AsRef<[u8]>>(text: &str, needles: &[N]) -> Vec<Range<usize>> {
-    let mut out = Vec::new();
-    if needles.is_empty() {
-        return out;
-    }
-    // By their first two bytes, so that a place is compared with few of them.
-    let mut starting: HashMap<(u8, Option<u8>), Vec<&[u8]>> = HashMap::new();
-    for n in needles.iter().map(AsRef::as_ref) {
-        if let Some(first) = n.first() {
-            starting
-                .entry((*first, n.get(1).copied()))
-                .or_default()
-                .push(n);
-        }
-    }
-    let lower = text.to_ascii_lowercase().into_bytes();
-    let mut i = 0usize;
-    while let Some(&first) = lower.get(i) {
-        let next = lower.get(i.saturating_add(1)).copied();
-        let long = next.and_then(|n| starting.get(&(first, Some(n))));
-        let short = starting.get(&(first, None));
-        let found = long.into_iter().chain(short).flatten().find_map(|n| {
-            let end = i.checked_add(n.len())?;
-            (lower.get(i..end) == Some(*n)).then_some(end)
-        });
-        match found {
-            Some(end) => {
-                out.push(i..end);
-                i = end;
+    Needles::new(needles.iter().map(AsRef::as_ref)).spans(text)
+}
+
+/// Needles arranged for looking them up, for one that looks in many short texts.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Needles {
+    /// By their first two bytes, so that a place is compared with few of them.
+    starting: HashMap<(u8, Option<u8>), Vec<Vec<u8>>>,
+}
+
+impl Needles {
+    /// `needles` in lower case, longest first.
+    pub(crate) fn new<'a>(needles: impl IntoIterator<Item = &'a [u8]>) -> Self {
+        let mut starting: HashMap<(u8, Option<u8>), Vec<Vec<u8>>> = HashMap::new();
+        for n in needles {
+            if let Some(first) = n.first() {
+                starting
+                    .entry((*first, n.get(1).copied()))
+                    .or_default()
+                    .push(n.to_vec());
             }
-            None => i = i.saturating_add(1),
         }
+        Self { starting }
     }
-    out
+
+    /// Whether there is nothing to look for.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.starting.is_empty()
+    }
+
+    /// Every place one of them stands in `text`, whatever its case there.
+    pub(crate) fn spans(&self, text: &str) -> Vec<Range<usize>> {
+        let mut out = Vec::new();
+        if self.is_empty() {
+            return out;
+        }
+        let lower = text.to_ascii_lowercase().into_bytes();
+        let mut i = 0usize;
+        while let Some(&first) = lower.get(i) {
+            let next = lower.get(i.saturating_add(1)).copied();
+            let long = next.and_then(|n| self.starting.get(&(first, Some(n))));
+            let short = self.starting.get(&(first, None));
+            let found = long.into_iter().chain(short).flatten().find_map(|n| {
+                let end = i.checked_add(n.len())?;
+                (lower.get(i..end) == Some(n.as_slice())).then_some(end)
+            });
+            match found {
+                Some(end) => {
+                    out.push(i..end);
+                    i = end;
+                }
+                None => i = i.saturating_add(1),
+            }
+        }
+        out
+    }
 }
 
 /// How an address is written.
@@ -1420,6 +1612,67 @@ mod tests {
         let derived: usize = read.readings.iter().skip(1).map(|r| r.text().len()).sum();
         assert!(derived <= MAX_DERIVED_BYTES, "{derived}");
         assert!(Reading::read("nothing to see").unread.is_empty());
+    }
+
+    /// Many bodies in one text expand to no more than the budget, however they are written.
+    #[test]
+    fn gzip_bodies_expand_to_no_more_than_the_budget() {
+        let member = |n: usize| {
+            let letter = b'a' + u8::try_from(n % 26).unwrap();
+            gzip(&vec![letter; MAX_INFLATED / 2])
+        };
+        let base64: String = (0..64).map(|n| STANDARD.encode(member(n)) + " ").collect();
+        let escaped: String = (0..64)
+            .map(|n| {
+                member(n)
+                    .iter()
+                    .map(|b| format!("\\x{b:02x}"))
+                    .collect::<String>()
+            })
+            .collect();
+        for text in [base64, escaped] {
+            let (read, budget) = Reading::read_within(&text, MAX_DERIVED_BYTES);
+            assert!(
+                budget.inflated <= MAX_DERIVED_BYTES,
+                "{} bytes expanded",
+                budget.inflated
+            );
+            assert!(budget.inflated >= MAX_INFLATED, "{}", budget.inflated);
+            assert_eq!(read.unread.last(), Some(&(0..text.len())));
+        }
+    }
+
+    /// Whatever the budget, a name the whole reading finds is found, or the text is said
+    /// unread.
+    #[test]
+    fn a_budget_of_any_size_finds_a_name_or_says_it_is_unread() {
+        let name = "edge-fw-01";
+        let packed = gzip(format!("the host is {name}").as_bytes());
+        let escaped: String = packed.iter().map(|b| format!("\\x{b:02x}")).collect();
+        for text in [
+            format!("%41 {}", STANDARD.encode(format!("x {name}"))),
+            format!("%2541 {}", hex::encode(name)),
+            format!("data {}", STANDARD.encode(&packed)),
+            format!("data {escaped} end"),
+            format!("a {} b", STANDARD.encode(STANDARD.encode(name))),
+            "GET http://EDGE%2DFW%2D01/".to_owned(),
+        ] {
+            let found = |read: &Readings| {
+                read.readings
+                    .iter()
+                    .any(|r| !needle_spans(r.text(), &[name]).is_empty())
+            };
+            assert!(found(&Reading::read(&text)), "{text}");
+            // Small budgets step by one, up to what a whole reading takes.
+            let used = MAX_DERIVED_BYTES - Reading::read_within(&text, MAX_DERIVED_BYTES).1.left;
+            for budget in 0..=used + 1 {
+                let (read, _) = Reading::read_within(&text, budget);
+                assert!(
+                    found(&read) || read.unread.iter().any(|r| r.len() == text.len()),
+                    "budget {budget} of {used}: {text}"
+                );
+            }
+        }
     }
 
     /// One way of writing bytes as text.

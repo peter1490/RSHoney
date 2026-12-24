@@ -47,7 +47,8 @@ let done: FinishedSession = session.finish().await?;  // manifest, manifest_json
 // session is stored whole.
 ```
 
-Durable chain heads (`checkpoint` module):
+Durable chain heads (`checkpoint` module; `recover_chain_within(store, source, max_walk)`
+is `recover_chain` with another walk limit):
 
 ```rust
 let store: Arc<dyn CheckpointStore> = Arc::new(FileCheckpointStore::new(path, true));
@@ -125,7 +126,8 @@ storage failure, so it never stops a fail-closed session. A sink that wraps anot
   be stopped by the failure of its own *final* write, which comes when it is over; instead,
   when a capture or the manifest cannot be stored then, `finish` returns
   `RecorderError::CaptureLost` (the manifest was stored) or the storage error (it was not),
-  and every session started from then on is told to stop at once, until one is stored whole.
+  and every session started from then on is told to stop at once, until one is stored whole
+  (a session that lost spilled content to a failed write is not).
   The same holds for a session finished in the background because it was dropped.
 * **Cancellation.** `finish()` runs in its own task, so cancelling the caller does not interrupt
   it. Dropping a `SessionRecorder` without calling `finish()` finishes the session in the
@@ -156,9 +158,13 @@ storage failure, so it never stops a fail-closed session. A sink that wraps anot
   missing one is dropped. The repaired checkpoint is saved. `FileCheckpointStore` replaces its
   file atomically (temporary file, sync, rename, directory sync); files over 16 MiB are refused.
   A failed checkpoint save is a storage failure of the session; the manifest is still stored,
-  and the object store is told its head (`record_chain_head`; `DirSink` keeps up to
-  `MAX_RECORDED_HEADS` per decoy under `chain-heads/`). `recover_chain` takes such a head
-  when it is newer than the checkpoint's and the stored manifests lead from it back to it.
+  and the object store is told its head (`record_chain_head`; `DirSink` keeps one head per
+  decoy, the latest, under `chain-heads/`). `recover_chain` takes such a head when it is
+  newer than the checkpoint's and the stored manifests lead from it back to it, reading at
+  most `MAX_CHAIN_WALK` (1,048,576) of them: a head farther than that makes recovery fail
+  (`recover_chain_within` takes another limit) rather than start a second branch of the
+  decoy's chain. It reads at most `MAX_RECORDED_HEADS` (4096) heads over all decoys; with
+  more, it logs a warning and sets `RecoveryReport::heads_unread`.
 * **One recorder per checkpoint.** `recover_chain` and `Recorder::with_checkpoint` claim the
   store before reading it. `FileCheckpointStore` holds an exclusive lock on `<file>.lock`,
   which the operating system releases when the process ends, however it ends. A second
@@ -240,8 +246,10 @@ Verified:
   (`tests/fixtures/zlib-1.3-stream`); cut, corrupt and over-expanding input; and marks that
   arrive late.
 * **Durability.** `tests/durability.rs` fails the final writes of fail-closed and
-  continue-unrecorded sessions, restarts after a checkpoint outage (memory and directory
-  sinks), and holds a checkpoint from a second process that is then killed.
+  continue-unrecorded sessions and a spill, finishes with a body still being written,
+  restarts after a checkpoint outage (memory and directory sinks), refuses to fork a chain
+  whose newer head is past the walk limit, and holds a checkpoint from a second process that
+  is then killed.
 * **Independent parsers.** `pcap-parser` checks the PCAPNG block structure. `etherparse` checks
   IPv4 header, TCP and UDP checksums and lengths. Sequence continuity is checked in every test.
 
@@ -289,5 +297,5 @@ Assumed, not verified:
   fork.
 * No transaction events (FR-20 "decoded transactions"): those come from the protocol engines.
   This crate passes them through as notes.
-* Spilling is covered by the tshark and companion tests; its own failure paths, bodies still
-  being written at finish and the directory syncs have no dedicated tests.
+* Spilling is covered by the tshark and companion tests; of its own failure paths, only a
+  failed capture write is tested. The directory syncs have no dedicated test.

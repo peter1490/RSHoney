@@ -9,7 +9,10 @@
 //!
 //! A value cut in two or more between the strings or numbers of one object or array
 //! (`["198","51","100","10"]`, a host name in two fields) is looked for too and cut from the
-//! parts that hold it.
+//! parts that hold it. To keep ordinary documents whole, a name is looked for so only when it
+//! has at least [`MIN_JOINED_NAME`] bytes, and only across neighbouring texts that are no
+//! dates; an address only counts for a sensor host or a network of `/24` (IPv6 `/64`) or
+//! longer.
 //!
 //! Path patterns are dotted: `rshoney.decoy`; `*` matches one key or array index; `**` matches
 //! any number of segments (`**.rshoney.decoy` matches at any depth).
@@ -22,16 +25,26 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::net::Cidr;
-use crate::spellings::{Form, Reading, address_spans, needle_spans, redact};
+use crate::spellings::{Form, Needles, Reading, address_spans, needle_spans, redact};
 
 /// Replacement for a redacted value or address.
 pub const REDACTED: &str = "[redacted]";
 
-/// Up to this many strings of one object or array are compared pair by pair in both orders;
-/// past it, only neighbours.
+/// Up to this many strings and numbers of one object or array are compared pair by pair in
+/// both orders for addresses; past it, and for names, only neighbours.
 const SPLIT_ALL_PAIRS: usize = 24;
-/// Most strings and numbers of one object or array looked at for a value cut between them.
-const SPLIT_WINDOW: usize = 256;
+/// Shortest name looked for across values. A shorter one is made by chance of a word and the
+/// number or the time beside it (`web` and `1433`, `ssh` and `2026-…`).
+pub const MIN_JOINED_NAME: usize = 8;
+/// Most bytes of joined values looked at in one document. Values past it that were not
+/// looked at are replaced.
+pub const MAX_JOINED_BYTES: usize = 32 << 20;
+/// How many of those bytes one byte counts as when it is read in every way.
+const FULL_READ_COST: usize = 8;
+/// Shortest run of base64, and of hexadecimal digits, across a cut that holds a name or an
+/// address.
+const JOINED_BASE64: usize = 10;
+const JOINED_HEX: usize = 14;
 /// Most bytes of each side of a cut that are looked at.
 const SPLIT_PART: usize = 96;
 /// Most neighbouring parts a value is looked for across.
@@ -115,6 +128,14 @@ impl OpsecPolicy {
 
     /// Compiles the patterns.
     pub fn compile(&self) -> OpsecFilter {
+        let mut needles: Vec<String> = self
+            .sensitive_strings
+            .iter()
+            .filter(|s| s.len() >= 3)
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        // Longest first: a name inside a longer one does not cut it in two.
+        needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         OpsecFilter {
             redact: self
                 .redact_fields
@@ -123,17 +144,13 @@ impl OpsecPolicy {
                 .collect(),
             mode: self.mode,
             sensor_networks: self.sensor_networks.clone(),
-            sensitive: {
-                let mut needles: Vec<String> = self
-                    .sensitive_strings
-                    .iter()
-                    .filter(|s| s.len() >= 3)
-                    .map(|s| s.to_ascii_lowercase())
-                    .collect();
-                // Longest first: a name inside a longer one does not cut it in two.
-                needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            joined_names: Needles::new(
                 needles
-            },
+                    .iter()
+                    .filter(|s| s.len() >= MIN_JOINED_NAME)
+                    .map(String::as_bytes),
+            ),
+            sensitive: needles,
             allow: self
                 .allow_fields
                 .as_ref()
@@ -202,19 +219,110 @@ pub struct OpsecFilter {
     mode: RedactionMode,
     sensor_networks: Vec<Cidr>,
     sensitive: Vec<String>,
+    /// The names long enough to be looked for across values.
+    joined_names: Needles,
     allow: Option<Vec<Vec<PSeg>>>,
     max_depth: usize,
+}
+
+/// One string or number of an object or array, as far as joining it to another goes.
+struct Part {
+    text: String,
+    /// A text that is no date: a name may be cut from it.
+    named: bool,
+}
+
+/// What to look for in a joined text that is read as it is written.
+#[derive(Clone, Copy)]
+struct Look {
+    names: bool,
+    addresses: bool,
+}
+
+/// Whether an address written as usual could be cut between `tail` and `head`: each side has
+/// a piece of one (a digit or a colon, or hexadecimal digits). A quick test that spares
+/// looking at most pairs of values.
+fn address_pieces(tail: &str, head: &str) -> bool {
+    let digits = |s: &str| s.bytes().any(|b| b.is_ascii_digit() || b == b':');
+    let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+    (digits(tail) || hex(tail)) && (digits(head) || hex(head)) && (digits(tail) || digits(head))
+}
+
+/// Whether `joined`, read as it is written, has enough separators to write an address of one
+/// host: three between the octets, or two colons. Two numbers side by side have neither.
+fn could_write_address(joined: &str) -> bool {
+    let count = |sep: fn(u8) -> bool| joined.bytes().filter(|b| sep(*b)).count();
+    count(|b| matches!(b, b'.' | b'-' | b'_' | b',')) >= 3 || count(|b| b == b':') >= 2
+}
+
+/// Whether `s` is a date, or starts with one (`2026-12-24T05:00:00Z`).
+fn is_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    let digits = |r: Range<usize>| b.get(r).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
+    digits(0..4)
+        && b.get(4) == Some(&b'-')
+        && digits(5..7)
+        && b.get(7) == Some(&b'-')
+        && digits(8..10)
+        && matches!(b.get(10), None | Some(b'T' | b't' | b' ' | b'_'))
+}
+
+/// Whether reading `joined` in every way can find more than looking at it as it is written:
+/// it has something escaped, defanged, in another alphabet or cut by blanks, or a run of
+/// base64 or hexadecimal long enough to hold a name stands across one of the `cuts`.
+fn more_than_written(joined: &str, cuts: &[usize]) -> bool {
+    let bytes = joined.as_bytes();
+    let separator = |b: Option<&u8>| matches!(b, Some(b'.' | b'-' | b'_' | b':' | b'@'));
+    let written = |(i, b): (usize, &u8)| match b {
+        b'%' | b'\\' | b'&' | b'[' | b'(' | b'{' | 0 | b'\r' | b'\n' => true,
+        b' ' | b'\t' => {
+            i.checked_sub(1).is_some_and(|p| separator(bytes.get(p)))
+                || separator(bytes.get(i.saturating_add(1)))
+        }
+        _ => !b.is_ascii(),
+    };
+    bytes.iter().enumerate().any(written)
+        || bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"xn--"))
+        || cuts.iter().any(|cut| encoded_across(bytes, *cut))
+}
+
+fn encoded_across(bytes: &[u8], cut: usize) -> bool {
+    let letter = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_');
+    let before = bytes
+        .get(..cut)
+        .map_or(0, |h| h.iter().rev().take_while(|b| letter(b)).count());
+    let after = bytes
+        .get(cut..)
+        .map_or(0, |t| t.iter().take_while(|b| letter(b)).count());
+    if before == 0 || after == 0 {
+        return false;
+    }
+    let run = bytes
+        .get(cut.saturating_sub(before)..cut.saturating_add(after))
+        .unwrap_or_default();
+    (run.len() >= JOINED_HEX && run.iter().all(u8::is_ascii_hexdigit))
+        || (run.len() >= JOINED_BASE64
+            && run.iter().any(u8::is_ascii_uppercase)
+            && run.iter().any(u8::is_ascii_lowercase))
 }
 
 impl OpsecFilter {
     /// The filtered document. The input is not modified.
     pub fn apply(&self, doc: &Value) -> Value {
         let mut path = Vec::new();
-        self.walk(doc, &mut path, false)
+        let mut joins = MAX_JOINED_BYTES;
+        self.walk(doc, &mut path, false, &mut joins)
             .unwrap_or_else(|| Value::Object(Map::new()))
     }
 
-    fn walk(&self, v: &Value, path: &mut Vec<String>, inside_allowed: bool) -> Option<Value> {
+    /// `joins` is what is left of [`MAX_JOINED_BYTES`] for this document.
+    fn walk(
+        &self,
+        v: &Value,
+        path: &mut Vec<String>,
+        inside_allowed: bool,
+        joins: &mut usize,
+    ) -> Option<Value> {
         if !path.is_empty() && self.redact.iter().any(|p| matches(p, path)) {
             return match self.mode {
                 RedactionMode::Remove => None,
@@ -241,7 +349,7 @@ impl OpsecFilter {
                 for (k, child) in m {
                     path.push(k.clone());
                     if visit(path)
-                        && let Some(sub) = self.walk(child, path, allowed_here)
+                        && let Some(sub) = self.walk(child, path, allowed_here, joins)
                     {
                         out.insert(self.scrub(k), sub);
                     }
@@ -250,7 +358,7 @@ impl OpsecFilter {
                 if !allowed_here && out.is_empty() {
                     return None;
                 }
-                self.rejoin(out.values_mut().collect());
+                self.rejoin(out.values_mut().collect(), joins);
                 Some(Value::Object(out))
             }
             Value::Array(a) => {
@@ -258,7 +366,7 @@ impl OpsecFilter {
                 for (i, child) in a.iter().enumerate() {
                     path.push(i.to_string());
                     if visit(path)
-                        && let Some(sub) = self.walk(child, path, allowed_here)
+                        && let Some(sub) = self.walk(child, path, allowed_here, joins)
                     {
                         out.push(sub);
                     }
@@ -267,7 +375,7 @@ impl OpsecFilter {
                 if !allowed_here && out.is_empty() {
                     return None;
                 }
-                self.rejoin(out.iter_mut().collect());
+                self.rejoin(out.iter_mut().collect(), joins);
                 Some(Value::Array(out))
             }
             Value::String(s) => allowed_here.then(|| Value::String(self.scrub(s))),
@@ -295,91 +403,165 @@ impl OpsecFilter {
         redact(s, spans, REDACTED).0
     }
 
-    /// What `joined` writes, as byte ranges of it: names, and addresses written as they
-    /// usually are (two ordinary numbers side by side are no address).
-    fn found_joined(&self, joined: &str) -> Vec<Range<usize>> {
+    /// Where `joined` writes a name long enough to be cut between values, or a sensor address
+    /// written as addresses usually are (two ordinary numbers side by side are no address):
+    /// byte ranges of `joined`, and whether each is a name. `cuts` are where its parts meet.
+    /// `look` says what could be cut there; a text that writes something in another way is
+    /// read for both. `None` when the document's budget for joined values is spent.
+    fn found_joined(
+        &self,
+        joined: &str,
+        cuts: &[usize],
+        look: Look,
+        joins: &mut usize,
+    ) -> Option<Vec<(Range<usize>, bool)>> {
+        let full = more_than_written(joined, cuts);
+        let addresses = look.addresses && could_write_address(joined);
+        if !full && !look.names && !addresses {
+            return Some(Vec::new());
+        }
+        let cost = joined
+            .len()
+            .saturating_mul(if full { FULL_READ_COST } else { 1 });
+        let Some(left) = joins.checked_sub(cost) else {
+            *joins = 0;
+            return None;
+        };
+        *joins = left;
         let mut out = Vec::new();
-        for reading in Reading::all(joined) {
-            let mut found = needle_spans(reading.text(), &self.sensitive);
-            if !self.sensor_networks.is_empty() {
-                found.extend(address_spans(reading.text(), &|a, prefix, form| {
+        let readings = if full {
+            Reading::all(joined)
+        } else {
+            vec![Reading::written(joined)]
+        };
+        for reading in readings {
+            let mut found: Vec<(Range<usize>, bool)> = Vec::new();
+            if full || look.names {
+                let names = self.joined_names.spans(reading.text());
+                found.extend(names.into_iter().map(|r| (r, true)));
+            }
+            if (full || addresses) && !self.sensor_networks.is_empty() {
+                let addresses = address_spans(reading.text(), &|a, prefix, form| {
+                    // A sensor host or a narrow network: a wide one holds what any few
+                    // numbers spell.
                     form == Form::Plain
                         && prefix >= if a.is_ipv4() { 32 } else { 128 }
-                        && self.holds_sensor(a, prefix, form)
-                }));
+                        && self.holds_sensor(a, prefix, Form::Loose)
+                });
+                found.extend(addresses.into_iter().map(|r| (r, false)));
             }
-            out.extend(found.into_iter().filter_map(|r| reading.origin(r)));
+            out.extend(
+                found
+                    .into_iter()
+                    .filter_map(|(r, name)| reading.origin(r).map(|o| (o, name))),
+            );
         }
-        out
+        Some(out)
     }
 
-    /// Cuts from `parts` (the values of one object or array) what a value cut between them
-    /// shows.
-    fn rejoin(&self, parts: Vec<&mut Value>) {
-        if self.sensor_networks.is_empty() && self.sensitive.is_empty() {
+    /// Cuts from `values` (those of one object or array) what a value cut between them shows.
+    fn rejoin(&self, values: Vec<&mut Value>, joins: &mut usize) {
+        if self.sensor_networks.is_empty() && self.joined_names.is_empty() {
             return;
         }
-        let mut held: Vec<(&mut Value, String)> = parts
+        let mut held: Vec<(&mut Value, Part)> = values
             .into_iter()
             .filter_map(|v| {
-                let text = match v {
-                    Value::String(s) => s.clone(),
-                    Value::Number(n) => n.to_string(),
+                let part = match v {
+                    Value::String(s) => Part {
+                        named: !is_date(s),
+                        text: s.clone(),
+                    },
+                    Value::Number(n) => Part {
+                        named: false,
+                        text: n.to_string(),
+                    },
                     _ => return None,
                 };
-                Some((v, text))
+                Some((v, part))
             })
-            .take(SPLIT_WINDOW)
             .collect();
         if held.len() < 2 {
             return;
         }
-        let texts: Vec<&str> = held.iter().map(|(_, t)| t.as_str()).collect();
-        let mut cuts: Vec<Vec<Range<usize>>> = vec![Vec::new(); texts.len()];
-        self.cut_in_two(&texts, &mut cuts);
-        self.cut_in_more(&texts, &mut cuts);
-        for ((value, text), spans) in held.iter_mut().zip(cuts) {
-            if !spans.is_empty() {
-                **value = Value::String(redact(text, spans, REDACTED).0);
+        let parts: Vec<&Part> = held.iter().map(|(_, p)| p).collect();
+        let mut cuts: Vec<Vec<Range<usize>>> = vec![Vec::new(); parts.len()];
+        let looked = self
+            .cut_in_two(&parts, &mut cuts, joins)
+            .and_then(|()| self.cut_in_more(&parts, &mut cuts, joins));
+        for ((value, part), spans) in held.iter_mut().zip(cuts) {
+            if looked.is_none() {
+                // Not looked at to the end: none of them may leave.
+                **value = Value::String(REDACTED.to_owned());
+            } else if !spans.is_empty() {
+                **value = Value::String(redact(&part.text, spans, REDACTED).0);
             }
         }
     }
 
     /// Values cut in two: the end of one part and the start of another, joined directly or
-    /// by a dot.
-    fn cut_in_two(&self, parts: &[&str], cuts: &mut [Vec<Range<usize>>]) {
+    /// by a dot. `None` when the budget is spent.
+    fn cut_in_two(
+        &self,
+        parts: &[&Part],
+        cuts: &mut [Vec<Range<usize>>],
+        joins: &mut usize,
+    ) -> Option<()> {
         let every = parts.len() <= SPLIT_ALL_PAIRS;
+        let sensors = !self.sensor_networks.is_empty();
         for (i, a) in parts.iter().enumerate() {
-            for (j, b) in parts.iter().enumerate() {
-                if i == j || !(every || j == i.saturating_add(1)) {
+            // Any two of a few parts, for addresses; else the neighbours on each side.
+            let partners: Vec<usize> = if every && sensors {
+                (0..parts.len()).filter(|j| *j != i).collect()
+            } else {
+                [i.checked_sub(1), i.checked_add(1)]
+                    .into_iter()
+                    .flatten()
+                    .filter(|j| *j < parts.len())
+                    .collect()
+            };
+            for j in partners {
+                let Some(b) = parts.get(j) else {
+                    continue;
+                };
+                let names =
+                    i.abs_diff(j) == 1 && a.named && b.named && !self.joined_names.is_empty();
+                if !(names || sensors) {
                     continue;
                 }
-                let mut from = a.len().saturating_sub(SPLIT_PART);
-                while !a.is_char_boundary(from) {
+                let (a_text, b_text) = (a.text.as_str(), b.text.as_str());
+                let mut from = a_text.len().saturating_sub(SPLIT_PART);
+                while !a_text.is_char_boundary(from) {
                     from = from.saturating_add(1);
                 }
-                let mut to = b.len().min(SPLIT_PART);
-                while !b.is_char_boundary(to) {
+                let mut to = b_text.len().min(SPLIT_PART);
+                while !b_text.is_char_boundary(to) {
                     to = to.saturating_sub(1);
                 }
-                let (Some(tail), Some(head)) = (a.get(from..), b.get(..to)) else {
+                let (Some(tail), Some(head)) = (a_text.get(from..), b_text.get(..to)) else {
                     continue;
                 };
                 if tail.is_empty() || head.is_empty() {
                     continue;
                 }
+                let look = Look {
+                    names,
+                    addresses: sensors && address_pieces(tail, head),
+                };
                 for separator in ["", "."] {
                     let joined = format!("{tail}{separator}{head}");
                     let second = tail.len().saturating_add(separator.len());
                     let across = self
-                        .found_joined(&joined)
+                        .found_joined(&joined, &[tail.len()], look, joins)?
                         .into_iter()
-                        .find(|s| s.start < tail.len() && s.end > second);
-                    let Some(span) = across else {
+                        .find(|(s, name)| {
+                            (!name || names) && s.start < tail.len() && s.end > second
+                        });
+                    let Some((span, _)) = across else {
                         continue;
                     };
                     if let Some(c) = cuts.get_mut(i) {
-                        c.push(from.saturating_add(span.start)..a.len());
+                        c.push(from.saturating_add(span.start)..a_text.len());
                     }
                     if let Some(c) = cuts.get_mut(j) {
                         c.push(0..span.end.saturating_sub(second));
@@ -388,25 +570,45 @@ impl OpsecFilter {
                 }
             }
         }
+        Some(())
     }
 
     /// Values cut in three or more neighbouring parts (an address octet by octet): the parts
-    /// a finding touches go whole.
-    fn cut_in_more(&self, parts: &[&str], cuts: &mut [Vec<Range<usize>>]) {
+    /// a finding touches go whole. `None` when the budget is spent.
+    fn cut_in_more(
+        &self,
+        parts: &[&Part],
+        cuts: &mut [Vec<Range<usize>>],
+        joins: &mut usize,
+    ) -> Option<()> {
         for start in 0..parts.len() {
             for width in 3..=SPLIT_CHAIN {
                 let Some(run) = parts.get(start..start.saturating_add(width)) else {
                     break;
                 };
-                let length: usize = run.iter().map(|p| p.len().saturating_add(1)).sum();
+                let length: usize = run.iter().map(|p| p.text.len().saturating_add(1)).sum();
                 if length > SPLIT_JOINED {
                     break;
                 }
+                // Names are only cut from texts, and an address has pieces in two of them.
+                let numbered = run
+                    .iter()
+                    .filter(|p| p.text.bytes().any(|b| b.is_ascii_digit() || b == b':'))
+                    .count();
+                let look = Look {
+                    names: !self.joined_names.is_empty() && run.iter().all(|p| p.named),
+                    addresses: !self.sensor_networks.is_empty() && numbered >= 2,
+                };
+                // Without a sensor there is nothing to find across a number or a date.
+                if self.sensor_networks.is_empty() && !look.names {
+                    continue;
+                }
                 for separator in ["", "."] {
-                    let joined = run.join(separator);
+                    let texts: Vec<&str> = run.iter().map(|p| p.text.as_str()).collect();
+                    let joined = texts.join(separator);
                     // Where each part stands in the joined text.
                     let mut at = 0usize;
-                    let places: Vec<Range<usize>> = run
+                    let places: Vec<Range<usize>> = texts
                         .iter()
                         .map(|p| {
                             let place = at..at.saturating_add(p.len());
@@ -414,26 +616,33 @@ impl OpsecFilter {
                             place
                         })
                         .collect();
-                    for span in self.found_joined(&joined) {
+                    let meet: Vec<usize> = places.iter().skip(1).map(|p| p.start).collect();
+                    for (span, name) in self.found_joined(&joined, &meet, look, joins)? {
                         let touched: Vec<usize> = places
                             .iter()
                             .enumerate()
                             .filter(|(_, p)| p.start < span.end && span.start < p.end)
                             .map(|(k, _)| k)
                             .collect();
-                        if touched.len() < 3 {
+                        if touched.len() < 3
+                            || (name
+                                && touched
+                                    .iter()
+                                    .any(|k| !run.get(*k).is_some_and(|p| p.named)))
+                        {
                             continue;
                         }
                         for k in touched {
                             let index = start.saturating_add(k);
                             if let (Some(c), Some(p)) = (cuts.get_mut(index), parts.get(index)) {
-                                c.push(0..p.len());
+                                c.push(0..p.text.len());
                             }
                         }
                     }
                 }
             }
         }
+        Some(())
     }
 
     /// Whether the network `addr/prefix`, written as `form`, holds a sensor address.
@@ -759,6 +968,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Past the joined bytes a document may take, what was not looked at does not leave.
+    #[test]
+    fn past_the_joined_budget_the_values_are_replaced() {
+        let mut p = OpsecPolicy::none();
+        p.sensitive_strings = vec!["edge-fw-01".into()];
+        let f = p.compile();
+        let mut values = vec![json!("alpha"), json!("bravo"), json!(7)];
+        let mut joins = 4;
+        f.rejoin(values.iter_mut().collect(), &mut joins);
+        assert_eq!(joins, 0);
+        assert!(values.iter().all(|v| v == REDACTED), "{values:?}");
+        // With room enough they stay as they are.
+        let mut values = vec![json!("alpha"), json!("bravo"), json!(7)];
+        let mut joins = MAX_JOINED_BYTES;
+        f.rejoin(values.iter_mut().collect(), &mut joins);
+        assert_eq!(values, [json!("alpha"), json!("bravo"), json!(7)]);
+        assert!(joins < MAX_JOINED_BYTES);
     }
 
     #[test]
