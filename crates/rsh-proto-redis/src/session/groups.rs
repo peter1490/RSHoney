@@ -1043,6 +1043,10 @@ impl Session {
                 s.last_id = id;
                 if let Some(n) = added {
                     s.entries_added = n;
+                    // No group has read more than was ever added.
+                    for group in &mut s.groups {
+                        group.entries_read = group.entries_read.map(|read| read.min(n));
+                    }
                 }
                 if deleted != StreamId::MIN {
                     s.max_deleted = deleted;

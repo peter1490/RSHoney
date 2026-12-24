@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
-use super::core::{command_categories, keys_of};
+use super::core::{KeyRef, command_categories, keys_of};
 use super::server::bounded;
 use super::{
     Done, Reply, Session, Vars, arg, bulk, count, lossy, null, parse_int, raw_text, upper,
@@ -173,36 +173,89 @@ fn is_space_or_nul(b: u8) -> bool {
     matches!(b, b'\0' | b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
 }
 
-/// `%R~x`, `%W~x`, `%RW~x`: the pattern as the server stores it.
-fn key_pattern(text: &str) -> Result<String, Refused> {
+/// A key pattern that both reads and writes every key, written with `%` and not as `~*`.
+/// The server keeps the two apart: only `~*` (and `allkeys`) refuses a later pattern.
+const EVERY_KEY_BY_PERMISSION: &str = "%RW~*";
+
+/// `%R~x`, `%W~x`, `%RW~x`: what the pattern allows, and its glob.
+fn key_pattern(text: &str) -> Result<(bool, bool, &str), Refused> {
     let (mut read, mut write) = (false, false);
     let mut rest = text.get(1..).unwrap_or("").chars();
-    let pattern = loop {
+    let glob = loop {
         match rest.next() {
-            Some('R' | 'r') => read = true,
-            Some('W' | 'w') => write = true,
+            Some('R' | 'r') if !read => read = true,
+            Some('W' | 'w') if !write => write = true,
             Some('~') => break rest.as_str(),
             None => break "",
             Some(_) => return Err(Refused::Syntax),
         }
     };
-    match (read, write) {
-        (true, true) => Ok(format!("~{pattern}")),
-        (true, false) => Ok(format!("%R~{pattern}")),
-        (false, true) => Ok(format!("%W~{pattern}")),
-        (false, false) => Err(Refused::Syntax),
+    if read || write {
+        Ok((read, write, glob))
+    } else {
+        Err(Refused::Syntax)
     }
 }
 
-/// Adds a key pattern; a strict persona refuses another one after all keys.
-fn add_key(u: &mut AclUser, pattern: String, strict: bool) -> Result<(), Refused> {
-    if strict && pattern != "~*" && u.keys.iter().any(|k| k == "~*") {
+/// What a stored pattern allows, and its glob.
+fn stored_pattern(pattern: &str) -> Option<(bool, bool, &str)> {
+    let (permission, glob) = pattern.split_once('~')?;
+    match permission {
+        "" | "%RW" | "%WR" => Some((true, true, glob)),
+        "%R" => Some((true, false, glob)),
+        "%W" => Some((false, true, glob)),
+        _ => None,
+    }
+}
+
+/// Key patterns as `ACL LIST` and `GETUSER` write them.
+fn shown_patterns(keys: &[String]) -> Vec<String> {
+    keys.iter()
+        .map(|k| {
+            if k == EVERY_KEY_BY_PERMISSION {
+                "~*".to_owned()
+            } else {
+                k.clone()
+            }
+        })
+        .collect()
+}
+
+/// Adds a key pattern (`~x` or `%…~x`); a strict persona refuses another one after all keys,
+/// and, as the server, keeps one pattern of each glob that allows what any of them allowed.
+fn add_key(u: &mut AclUser, text: &str, strict: bool) -> Result<(), Refused> {
+    if strict && text == "~*" {
+        u.keys = vec![text.to_owned()];
+        return Ok(());
+    }
+    if strict && u.keys.iter().any(|k| k == "~*") {
         return Err(Refused::KeyAfterAll);
     }
-    if strict && pattern.bytes().any(is_space_or_nul) {
+    if !strict {
+        push_unique(&mut u.keys, text.to_owned());
+        return Ok(());
+    }
+    let (read, write, glob) = match text.strip_prefix('~') {
+        Some(glob) => (true, true, glob),
+        None => key_pattern(text)?,
+    };
+    if glob.bytes().any(is_space_or_nul) {
         return Err(Refused::Syntax);
     }
-    push_unique(&mut u.keys, pattern);
+    let written = |read: bool, write: bool| match (read, write) {
+        (true, true) if glob == "*" => EVERY_KEY_BY_PERMISSION.to_owned(),
+        (true, true) => format!("~{glob}"),
+        (true, false) => format!("%R~{glob}"),
+        _ => format!("%W~{glob}"),
+    };
+    let same = u.keys.iter_mut().find_map(|k| {
+        let (r, w, g) = stored_pattern(k)?;
+        (g == glob).then_some((r, w, k))
+    });
+    match same {
+        Some((r, w, slot)) => *slot = written(read || r, write || w),
+        None => u.keys.push(written(read, write)),
+    }
     Ok(())
 }
 
@@ -238,12 +291,13 @@ struct Needs<'a> {
     /// The first argument, which a `+command|argument` rule names.
     first: Option<&'a [u8]>,
     categories: &'a [String],
-    keys: &'a [(Bytes, Vec<String>)],
+    keys: &'a [KeyRef],
     channels: (Vec<Bytes>, bool),
 }
 
 impl Permissions<'_> {
-    fn permits(&self, needs: &Needs<'_>) -> Result<(), Denied> {
+    /// `Err`: what is missing, and where on the command line it stands (0: the command).
+    fn permits(&self, needs: &Needs<'_>) -> Result<(), (Denied, usize)> {
         let container = needs.command.split('|').next().unwrap_or(needs.command);
         let mut allowed = false;
         for rule in self.commands {
@@ -270,29 +324,28 @@ impl Permissions<'_> {
             }
         }
         if !allowed {
-            return Err(Denied::Command);
+            return Err((Denied::Command, 0));
         }
-        for (key, flags) in needs.keys {
+        for KeyRef { at, key, flags } in needs.keys {
             let has = |f: &str| flags.iter().any(|x| x == f);
-            let reads = has("RO") || has("RW") || has("access");
-            let writes = has("OW") || has("RW") || has("RM") || has("update") || has("insert");
+            // As the server asks: to read a key whose value the command reads, to write one
+            // it adds to, changes or deletes. A key only looked at (`EXISTS`, `STRLEN`) asks
+            // for neither, and any pattern that matches it will do.
+            let reads = has("access");
+            let writes = has("insert") || has("update") || has("delete");
             let open = self.keys.iter().any(|pattern| {
-                let (read, write, glob) = match pattern.split_once('~') {
-                    Some(("", g)) | Some(("%RW", g)) | Some(("%WR", g)) => (true, true, g),
-                    Some(("%R", g)) => (true, false, g),
-                    Some(("%W", g)) => (false, true, g),
-                    _ => return false,
-                };
-                (read || !reads)
-                    && (write || !writes)
-                    && crate::keyspace::glob_match(glob.as_bytes(), key, false)
+                stored_pattern(pattern).is_some_and(|(read, write, glob)| {
+                    (read || !reads)
+                        && (write || !writes)
+                        && crate::keyspace::glob_match(glob.as_bytes(), key, false)
+                })
             });
             if !open {
-                return Err(Denied::Key(key.clone()));
+                return Err((Denied::Key(key.clone()), *at));
             }
         }
         let (channels, literal) = &needs.channels;
-        for channel in channels {
+        for (i, channel) in channels.iter().enumerate() {
             let open = self.channels.iter().any(|pattern| {
                 let Some(glob) = pattern.strip_prefix('&') else {
                     return false;
@@ -305,7 +358,7 @@ impl Permissions<'_> {
                     }
             });
             if !open {
-                return Err(Denied::Channel(channel.clone()));
+                return Err((Denied::Channel(channel.clone()), i.saturating_add(1)));
             }
         }
         Ok(())
@@ -313,38 +366,38 @@ impl Permissions<'_> {
 }
 
 /// Whether the user, or one of its selectors, may run the command; the refusal that got
-/// furthest.
+/// furthest: a channel before a key before the command, and of two keys the later one.
 fn evaluate(u: &AclUser, needs: &Needs<'_>) -> Result<(), Denied> {
     let own = Permissions {
         commands: &u.commands,
         keys: &u.keys,
         channels: &u.channels,
     };
-    let mut denied = match own.permits(needs) {
-        Ok(()) => return Ok(()),
-        Err(d) => d,
+    let selectors = u.selectors.iter().map(|s| Permissions {
+        commands: &s.commands,
+        keys: &s.keys,
+        channels: &s.channels,
+    });
+    let rank = |d: &Denied| match d {
+        Denied::Command => 0,
+        Denied::Key(_) => 1,
+        Denied::Channel(_) => 2,
     };
-    for s in &u.selectors {
-        let selector = Permissions {
-            commands: &s.commands,
-            keys: &s.keys,
-            channels: &s.channels,
-        };
-        match selector.permits(needs) {
+    let mut furthest: Option<(Denied, usize)> = None;
+    for p in std::iter::once(own).chain(selectors) {
+        match p.permits(needs) {
             Ok(()) => return Ok(()),
-            Err(d) => {
-                let rank = |d: &Denied| match d {
-                    Denied::Command => 0,
-                    Denied::Key(_) => 1,
-                    Denied::Channel(_) => 2,
-                };
-                if rank(&d) > rank(&denied) {
-                    denied = d;
+            Err((d, at)) => {
+                if furthest
+                    .as_ref()
+                    .is_none_or(|(f, was)| (rank(&d), at) > (rank(f), *was))
+                {
+                    furthest = Some((d, at));
                 }
             }
         }
     }
-    Err(denied)
+    Err(furthest.map_or(Denied::Command, |(d, _)| d))
 }
 
 /// Applies one `ACL SETUSER` rule.
@@ -429,15 +482,17 @@ fn apply_rule(
                     u.passwords.retain(|x| *x != h);
                 }
             }
-            Some(b'~') => add_key(u, text, strict)?,
-            Some(b'%') if strict => add_key(u, key_pattern(&text)?, strict)?,
-            Some(b'%') if text.contains('~') => add_key(u, text, strict)?,
+            Some(b'~') => add_key(u, &text, strict)?,
+            Some(b'%') if strict || text.contains('~') => add_key(u, &text, strict)?,
             Some(b'&') => {
                 if strict && u.channels.iter().any(|c| c == "&*") && text != "&*" {
                     return Err(Refused::PatternAfterAll);
                 }
                 if strict && text.bytes().any(is_space_or_nul) {
                     return Err(Refused::Syntax);
+                }
+                if strict && text == "&*" {
+                    u.channels.clear();
                 }
                 push_unique(&mut u.channels, text);
             }
@@ -479,7 +534,7 @@ fn describe(u: &AclUser, spec: &AclSpec) -> String {
         match k {
             AclRuleKind::Flags => parts.extend(flags(u)),
             AclRuleKind::Passwords => parts.extend(u.passwords.iter().map(|h| format!("#{h}"))),
-            AclRuleKind::Keys => parts.extend(u.keys.iter().cloned()),
+            AclRuleKind::Keys => parts.extend(shown_patterns(&u.keys)),
             AclRuleKind::Channels => {
                 if let Some(reset) = &spec.list_reset_channels
                     && !u.channels.iter().any(|c| c == "&*")
@@ -492,7 +547,7 @@ fn describe(u: &AclUser, spec: &AclSpec) -> String {
         }
     }
     for s in &u.selectors {
-        let mut inner = s.keys.clone();
+        let mut inner = shown_patterns(&s.keys);
         if let Some(reset) = &spec.list_reset_channels
             && !s.channels.iter().any(|c| c == "&*")
         {
@@ -567,7 +622,7 @@ impl Session {
         name: &str,
         command: &str,
         categories: &[String],
-        keys: &[(Bytes, Vec<String>)],
+        keys: &[KeyRef],
         args: &[Bytes],
     ) -> Option<Result<(), Denied>> {
         let spec = self.p.acl.clone()?;
@@ -590,16 +645,24 @@ impl Session {
         flags: &[String],
         args: &[Bytes],
     ) -> Option<(String, Denied)> {
+        self.acl_denial_of(self.user.as_deref(), command, flags, args)
+    }
+
+    /// [`Session::acl_denial`] for the user of another connection (`None`: the default).
+    pub(super) fn acl_denial_of(
+        &self,
+        user: Option<&str>,
+        command: &str,
+        flags: &[String],
+        args: &[Bytes],
+    ) -> Option<(String, Denied)> {
         let spec = self.p.acl.as_ref()?;
         spec.denied.as_ref()?;
         // `AUTH`, `HELLO` and the like are open to everybody.
         if flags.iter().any(|f| f == "no_auth" || f == "no-auth") {
             return None;
         }
-        let name = self
-            .user
-            .clone()
-            .unwrap_or_else(|| self.p.auth.default_user.clone());
+        let name = user.map_or_else(|| self.p.auth.default_user.clone(), str::to_owned);
         let u = self.acl_user(spec, &name)?;
         let has = |list: &[String], what: &str| list.iter().any(|x| x == what);
         if u.commands.len() == 1
@@ -943,7 +1006,7 @@ impl Session {
                     )),
                     AclField::Passwords => self.agg_array(strings(&u.passwords)),
                     AclField::Commands => joined(&u.commands),
-                    AclField::Keys => joined(&u.keys),
+                    AclField::Keys => joined(&shown_patterns(&u.keys)),
                     AclField::Channels => joined(&u.channels),
                     AclField::Selectors => {
                         let selectors = u
@@ -955,7 +1018,7 @@ impl Session {
                                 };
                                 self.agg_map(vec![
                                     pair(AclField::Commands, &s.commands),
-                                    pair(AclField::Keys, &s.keys),
+                                    pair(AclField::Keys, &shown_patterns(&s.keys)),
                                     pair(AclField::Channels, &s.channels),
                                 ])
                             })

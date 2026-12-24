@@ -1464,6 +1464,8 @@ impl View<'_> {
             }
         }
         self.ov.flushed.insert(db);
+        // Who waits for a group of a stream that is gone is told so at once.
+        self.ov.waiting.flushed(db);
     }
 
     /// Exchanges the contents of two databases for this principal. `Err`: the overlay cannot

@@ -368,6 +368,50 @@ pub fn finish(diffs: Diffs, listed: &[(&str, &str)]) {
 /// reference reply, engine reply)`.
 pub type Normalise = fn(&[Vec<u8>], &str, &str) -> String;
 
+/// The recording writes a connection the server closed as `<closed>`; here it reads as
+/// nothing. Gives the engine's `ACL LOG` entries the run's own values of the reference.
+pub fn log_entries(args: &[Vec<u8>], want: &str, got: &str) -> String {
+    if want == "<closed>" && got.is_empty() {
+        return want.to_owned();
+    }
+    let is = |i: usize, w: &str| {
+        args.get(i)
+            .is_some_and(|a| a.eq_ignore_ascii_case(w.as_bytes()))
+    };
+    if !(is(0, "ACL") && is(1, "LOG")) {
+        return got.to_owned();
+    }
+    let reference: Vec<&str> = want.split("\\r\\n").collect();
+    let mut tokens: Vec<String> = got.split("\\r\\n").map(str::to_owned).collect();
+    if reference.len() != tokens.len() {
+        return got.to_owned();
+    }
+    let own = [
+        "age-seconds",
+        "client-info",
+        "entry-id",
+        "timestamp-created",
+        "timestamp-last-updated",
+    ];
+    for i in 0..tokens.len() {
+        if !own.contains(&tokens[i].as_str()) {
+            continue;
+        }
+        // A number follows at once; a string follows its length.
+        let width = if tokens.get(i + 1).is_some_and(|t| t.starts_with('$')) {
+            2
+        } else {
+            1
+        };
+        for j in i + 1..=i + width {
+            if j < tokens.len() {
+                tokens[j] = reference[j].to_owned();
+            }
+        }
+    }
+    tokens.join("\\r\\n")
+}
+
 /// Replays one scene of a survey recorded by `scenes.py`, on an empty server.
 async fn scene(
     diffs: &mut Diffs,

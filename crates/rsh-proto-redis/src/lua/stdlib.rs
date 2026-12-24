@@ -5,10 +5,10 @@ use std::rc::Rc;
 
 use bytes::Bytes;
 
-use super::interp::{Fail, Interp, Run, STEP_ENTRIES};
+use super::interp::{Fail, Interp, Run, STEP_ENTRIES, Site};
 use super::json;
 use super::pack::{self, texts};
-use super::pattern::{Matcher, Piece, Refused};
+use super::pattern::{Fault, Matcher, Piece, Refused};
 use super::value::{Table, Val, format_g, format_shortest};
 use super::{Refusal, fill};
 use crate::resp::Value;
@@ -25,6 +25,8 @@ pub(super) struct Args<'a> {
     values: Vec<Val>,
     /// Not called by a line of the script, so the reference does not know the name.
     anonymous: bool,
+    /// How the line that calls names the function.
+    site: Option<Site>,
 }
 
 impl Args<'_> {
@@ -46,12 +48,30 @@ impl Args<'_> {
 
     /// A refusal of the argument the reference numbers `index`.
     pub(super) fn bad_at(&self, it: &Interp<'_>, index: usize, detail: &[u8]) -> Fail {
-        let function = if self.anonymous { "?" } else { self.name };
+        let function: &[u8] = match &self.site {
+            _ if self.anonymous => b"?",
+            Some(Site { name: Some(n), .. }) => n,
+            Some(_) => b"?",
+            None => self.name.as_bytes(),
+        };
+        // A method's receiver is not counted.
+        let method = self.site.as_ref().is_some_and(|s| s.method);
+        let index = if method {
+            index.saturating_sub(1)
+        } else {
+            index
+        };
+        let own = it
+            .spec
+            .runtime
+            .bad_self
+            .as_ref()
+            .filter(|_| method && index == 0);
         let m = fill(
-            &it.spec.runtime.bad_argument,
+            own.unwrap_or(&it.spec.runtime.bad_argument),
             &[
                 ("index", index.to_string().as_bytes()),
-                ("function", function.as_bytes()),
+                ("function", function),
                 ("detail", detail),
             ],
         );
@@ -163,10 +183,12 @@ pub(super) fn call(
 
 fn dispatch(it: &mut Interp<'_>, full: &str, values: Vec<Val>, from_lua: bool) -> Run<Vec<Val>> {
     let (lib, name) = full.split_once('.').unwrap_or(("", full));
+    let site = it.site.take();
     let args = Args {
         name,
         values,
         anonymous: !from_lua,
+        site: site.filter(|_| from_lua),
     };
     match lib {
         "" => base(it, args, from_lua),
@@ -515,8 +537,8 @@ fn base(it: &mut Interp<'_>, args: Args<'_>, from_lua: bool) -> Run<Vec<Val>> {
                 None => vec![Val::Nil],
             }
         }
-        "select" if !args.values.is_empty() => {
-            let rest = args.values.len() - 1;
+        "select" => {
+            let rest = args.values.len().saturating_sub(1);
             if matches!(args.get(0), Val::Str(s) if s.first() == Some(&b'#')) {
                 vec![num(rest)]
             } else {
@@ -528,7 +550,10 @@ fn base(it: &mut Interp<'_>, args: Args<'_>, from_lua: bool) -> Run<Vec<Val>> {
                     n.saturating_sub(1)
                 };
                 if n == 0 || from < 0 {
-                    return Err(Fail::Unsupported);
+                    return Err(match &it.spec.runtime.select_range {
+                        Some(text) => args.bad(it, 0, text.as_bytes()),
+                        None => Fail::Unsupported,
+                    });
                 }
                 let from = usize::try_from(from).unwrap_or(usize::MAX);
                 args.values
@@ -586,14 +611,26 @@ fn format(it: &mut Interp<'_>, args: &Args<'_>) -> Run<Vec<u8>> {
             continue;
         }
         let (mut left, mut zero) = (false, false);
+        let (mut plus, mut space, mut alternate) = (false, false, false);
+        let mut flags = 0;
         while let Some(&flag) = f.get(i) {
             match flag {
                 b'-' => left = true,
                 b'0' => zero = true,
-                b'+' | b' ' | b'#' => return Err(Fail::Unsupported),
+                b'+' => plus = true,
+                b' ' => space = true,
+                b'#' => alternate = true,
                 _ => break,
             }
             i += 1;
+            // More flags than there are kinds is refused.
+            flags += 1;
+            if flags > 5 {
+                return Err(match &it.spec.runtime.format_flags {
+                    Some(text) => it.raise(text.as_bytes()),
+                    None => Fail::Unsupported,
+                });
+            }
         }
         let number = |i: &mut usize| {
             let mut n = 0usize;
@@ -631,6 +668,10 @@ fn format(it: &mut Interp<'_>, args: &Args<'_>) -> Run<Vec<u8>> {
             ));
         }
         let numeric = !matches!(conversion, b's' | b'c');
+        // `#` with `g` keeps the trailing zeros, which is not done here.
+        if alternate && conversion == b'g' {
+            return Err(Fail::Unsupported);
+        }
         let body: Vec<u8> = match conversion {
             b'd' | b'i' => {
                 if precision.is_some() {
@@ -682,12 +723,49 @@ fn format(it: &mut Interp<'_>, args: &Args<'_>) -> Run<Vec<u8>> {
             }
             _ => return Err(Fail::Unsupported),
         };
+        let mut body = body;
+        match conversion {
+            b'd' | b'i' | b'f' | b'e' | b'g' if !body.starts_with(b"-") => {
+                if plus {
+                    body.insert(0, b'+');
+                } else if space {
+                    body.insert(0, b' ');
+                }
+            }
+            _ => {}
+        }
+        // The marks of the alternate form; none before a zero.
+        if alternate && body.iter().any(|&c| c != b'0') {
+            match conversion {
+                b'x' => body.splice(0..0, *b"0x").for_each(drop),
+                b'X' => body.splice(0..0, *b"0X").for_each(drop),
+                b'o' => body.insert(0, b'0'),
+                _ => {}
+            }
+        }
+        // A point even without digits behind it.
+        if alternate && precision == Some(0) {
+            match conversion {
+                b'f' => body.push(b'.'),
+                b'e' => {
+                    if let Some(e) = body.iter().position(|&c| c == b'e') {
+                        body.insert(e, b'.');
+                    }
+                }
+                _ => {}
+            }
+        }
         let pad = width.saturating_sub(body.len());
         if left {
             out.extend_from_slice(&body);
             out.extend(std::iter::repeat_n(b' ', pad));
         } else if zero && numeric {
-            let sign = usize::from(body.first() == Some(&b'-'));
+            // Zeros go between the sign or the prefix and the digits.
+            let sign = match body.as_slice() {
+                [b'-' | b'+' | b' ', ..] => 1,
+                [b'0', b'x' | b'X', ..] => 2,
+                _ => 0,
+            };
             out.extend_from_slice(body.get(..sign).unwrap_or(&[]));
             out.extend(std::iter::repeat_n(b'0', pad));
             out.extend_from_slice(body.get(sign..).unwrap_or(&[]));
@@ -702,11 +780,25 @@ fn format(it: &mut Interp<'_>, args: &Args<'_>) -> Run<Vec<u8>> {
     Ok(out)
 }
 
-fn refused(r: Refused) -> Fail {
-    match r {
-        Refused::Malformed => Fail::Unsupported,
-        Refused::Budget => Fail::Budget,
-    }
+fn refused(it: &Interp<'_>, r: Refused) -> Fail {
+    let fault = match r {
+        Refused::Malformed(fault) => fault,
+        Refused::Budget => return Fail::Budget,
+    };
+    let Some(texts) = it.spec.runtime.patterns.as_deref() else {
+        return Fail::Unsupported;
+    };
+    let text = match fault {
+        Fault::EndsWithEscape => &texts.ends_with_escape,
+        Fault::MissingBracket => &texts.missing_bracket,
+        Fault::TooManyCaptures => &texts.too_many_captures,
+        Fault::InvalidCapture => &texts.invalid_capture,
+        Fault::Unbalanced => &texts.unbalanced,
+        Fault::Frontier => &texts.frontier,
+        Fault::CaptureIndex => &texts.capture_index,
+        Fault::Unfinished => &texts.unfinished,
+    };
+    it.raise(text.as_bytes())
 }
 
 fn piece(it: &mut Interp<'_>, p: &Piece<'_>) -> Run<Val> {
@@ -719,16 +811,21 @@ fn piece(it: &mut Interp<'_>, p: &Piece<'_>) -> Run<Val> {
 /// Every match of `pat` in `s`: `(start, end, captures)`.
 type Found = Vec<(usize, usize, Vec<Val>)>;
 
-fn matches(it: &mut Interp<'_>, s: &[u8], pat: &[u8], most: usize) -> Run<Found> {
+/// `lazy`: a capture that is not closed only matters when it is asked for; such a match has
+/// no captures.
+fn matches(it: &mut Interp<'_>, s: &[u8], pat: &[u8], most: usize, lazy: bool) -> Run<Found> {
     let anchored = pat.first() == Some(&b'^');
     let from = usize::from(anchored);
     let mut m = Matcher::new(s, pat, PATTERN_STEPS);
     let mut found = Vec::new();
     let mut at = 0usize;
     while found.len() < most {
-        let end = m.at(at, from).map_err(refused)?;
+        let end = m.at(at, from).map_err(|r| refused(it, r))?;
         if let Some(end) = end {
-            let pieces = m.pieces(Some((at, end))).map_err(refused)?;
+            let pieces = match m.pieces(Some((at, end))) {
+                Err(Refused::Malformed(Fault::Unfinished)) if lazy => Vec::new(),
+                other => other.map_err(|r| refused(it, r))?,
+            };
             let mut values = Vec::with_capacity(pieces.len());
             for p in &pieces {
                 values.push(piece(it, p)?);
@@ -769,7 +866,7 @@ fn first_match(
         match m.at(at, usize::from(anchored)) {
             Ok(Some(end)) => break Some(end),
             Ok(None) => {}
-            Err(r) => return Err(refused(r)),
+            Err(r) => return Err(refused(it, r)),
         }
         at += 1;
         if anchored || at > rest.len() {
@@ -781,7 +878,7 @@ fn first_match(
         return Ok(vec![Val::Nil]);
     };
     let whole = (!find).then_some((at, end));
-    let pieces = m.pieces(whole).map_err(refused)?;
+    let pieces = m.pieces(whole).map_err(|r| refused(it, r))?;
     let mut out = Vec::new();
     if find {
         out.push(num(init + at + 1));
@@ -897,7 +994,7 @@ fn string(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
             if pat.first() == Some(&b'^') {
                 return Err(Fail::Unsupported);
             }
-            let found = matches(it, &s, &pat, usize::MAX)?;
+            let found = matches(it, &s, &pat, usize::MAX, false)?;
             let mut items = Vec::with_capacity(found.len());
             for (_, _, captures) in found {
                 items.push(it.list(captures)?);
@@ -913,7 +1010,8 @@ fn string(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
             let most = args.integer(it, 3, Some(i64::MAX))?;
             let most = usize::try_from(most.max(0)).unwrap_or(usize::MAX);
             let replacement = args.get(2);
-            let found = matches(it, &s, &pat, most)?;
+            let text = matches!(replacement, Val::Str(_) | Val::Num(_));
+            let found = matches(it, &s, &pat, most, text)?;
             let count = found.len();
             let mut out = Vec::new();
             let mut done = 0;
@@ -939,9 +1037,14 @@ fn string(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
                             match d {
                                 b'0' => out.extend_from_slice(whole),
                                 b'1'..=b'9' => {
-                                    let v = captures
-                                        .get(usize::from(d - b'1'))
-                                        .ok_or(Fail::Unsupported)?;
+                                    let Some(v) = captures.get(usize::from(d - b'1')) else {
+                                        let fault = if captures.is_empty() {
+                                            Fault::Unfinished
+                                        } else {
+                                            Fault::CaptureIndex
+                                        };
+                                        return Err(refused(it, Refused::Malformed(fault)));
+                                    };
                                     match v {
                                         Val::Str(t) => out.extend_from_slice(t),
                                         Val::Num(n) => {
@@ -1047,7 +1150,12 @@ fn table(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
                     #[allow(clippy::cast_precision_loss)]
                     it.set_raw(t, &Val::Num(at as f64), args.get(2))?;
                 }
-                _ => return Err(Fail::Unsupported),
+                _ => {
+                    return Err(match &it.spec.runtime.insert_arguments {
+                        Some(text) => it.raise(text.as_bytes()),
+                        None => Fail::Unsupported,
+                    });
+                }
             }
             Vec::new()
         }
@@ -1577,7 +1685,27 @@ fn redis(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
         }
         "acl_check_cmd" => return allowed(it, args),
         "replicate_commands" => vec![Val::Bool(true)],
-        "set_repl" => Vec::new(),
+        "set_repl" => {
+            let refused = if args.count() == 1 {
+                // As the server reads it: whole, and what is no number is zero.
+                let flags = match args.get(0) {
+                    Val::Num(n) => n.trunc(),
+                    Val::Str(s) => std::str::from_utf8(&s)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .map_or(0.0, f64::trunc),
+                    _ => 0.0,
+                };
+                let known = (0.0..=3.0).contains(&flags);
+                it.spec.server.repl_flags.clone().filter(|_| !known)
+            } else {
+                it.spec.server.repl_arguments.clone()
+            };
+            if let Some(text) = refused {
+                return fail(it, text);
+            }
+            Vec::new()
+        }
         "register_function" => {
             it.register(args.values)?;
             Vec::new()

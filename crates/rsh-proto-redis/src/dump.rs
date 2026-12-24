@@ -237,6 +237,48 @@ struct Reader<'a> {
 
 type Loaded<T> = Result<T, LoadError>;
 
+/// An entry of a payload of `FUNCTION DUMP`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FunctionEntry {
+    /// The code of a library.
+    Library(Bytes),
+    /// The format of the versions before functions were released.
+    PreGa,
+    /// Something else than a library.
+    NotFunction,
+    /// A library that cannot be read.
+    Broken,
+}
+
+/// The entries of a payload whose footer was checked, at most one more than `most`; their
+/// code is at most `budget` bytes together. Nothing follows an entry that is no library.
+pub(crate) fn function_entries(payload: &[u8], budget: usize, most: usize) -> Vec<FunctionEntry> {
+    let body = payload
+        .get(..payload.len().saturating_sub(FOOTER))
+        .unwrap_or_default();
+    let mut r = Reader {
+        data: body,
+        at: 0,
+        budget,
+    };
+    let mut out = Vec::new();
+    while r.at < body.len() && out.len() <= most {
+        let entry = match r.byte() {
+            Ok(0xf5) => r
+                .string()
+                .map_or(FunctionEntry::Broken, FunctionEntry::Library),
+            Ok(0xf6) => FunctionEntry::PreGa,
+            _ => FunctionEntry::NotFunction,
+        };
+        let last = !matches!(entry, FunctionEntry::Library(_));
+        out.push(entry);
+        if last {
+            break;
+        }
+    }
+    out
+}
+
 /// A length, or the code of a specially encoded string.
 enum Len {
     Plain(u64),
@@ -869,6 +911,25 @@ mod tests {
             let _ = listpack_items(&payload);
             let _ = lzf_expand(&payload, 64);
             let _ = intset_items(&payload);
+        }
+
+        /// The entries of a `FUNCTION RESTORE` payload, each within the budget and no more
+        /// of them than asked for but one.
+        #[test]
+        fn arbitrary_bytes_are_read_as_libraries(
+            body in proptest::collection::vec(prop_oneof![Just(0xf5u8), Just(0xc3u8), any::<u8>()], 0..300),
+            budget in 0usize..4096,
+        ) {
+            let entries = function_entries(&body, budget, 4);
+            prop_assert!(entries.len() <= 5);
+            let held: usize = entries
+                .iter()
+                .map(|e| match e {
+                    FunctionEntry::Library(code) => code.len(),
+                    _ => 0,
+                })
+                .sum();
+            prop_assert!(held <= budget);
         }
 
         #[test]

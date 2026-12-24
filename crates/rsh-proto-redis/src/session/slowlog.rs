@@ -10,11 +10,13 @@ use crate::data_types::SlowlogSpec;
 use crate::resp::Value;
 use crate::state::SlowEntry;
 
-/// Entries kept whatever `slowlog-max-len` says.
+/// Entries kept whatever `slowlog-max-len` says. The bytes of a scope's log are bounded by
+/// `limits.max_slowlog_bytes`.
 const MAX_ENTRIES: usize = 1024;
-/// Arguments of one entry and bytes of one argument, whatever the parameters say.
-const MAX_ARGC: usize = 128;
-const MAX_ARG: usize = 4096;
+/// Arguments of one entry and bytes of one argument (and of a client name), whatever the
+/// parameters say.
+const MAX_ARGC: usize = 64;
+const MAX_ARG: usize = 1024;
 
 /// Which arguments of a command are secrets.
 fn hidden(spec: &SlowlogSpec, args: &[Bytes]) -> Vec<usize> {
@@ -149,9 +151,10 @@ impl Session {
         let (addr, name) = if script {
             (String::new(), Bytes::new())
         } else {
+            let name = self.client_name.as_deref().unwrap_or_default();
             (
                 self.conn.peer.to_string(),
-                self.client_name.clone().unwrap_or_default(),
+                Bytes::copy_from_slice(name.get(..MAX_ARG).unwrap_or(name)),
             )
         };
         let entry = SlowEntry {
@@ -163,11 +166,18 @@ impl Session {
             name,
             argc: u64::try_from(args.len()).unwrap_or(u64::MAX),
         };
+        let max_bytes = self.p.limits.max_slowlog_bytes;
         self.with_state(|s| {
             let id = s.slowlog_next;
             s.slowlog_next = id.saturating_add(1);
+            s.slowlog_bytes = s.slowlog_bytes.saturating_add(entry.weight());
             s.slowlog.push_front(SlowEntry { id, ..entry });
-            s.slowlog.truncate(max_len);
+            while s.slowlog.len() > max_len || s.slowlog_bytes > max_bytes {
+                let Some(old) = s.slowlog.pop_back() else {
+                    break;
+                };
+                s.slowlog_bytes = s.slowlog_bytes.saturating_sub(old.weight());
+            }
         });
     }
 
@@ -181,7 +191,10 @@ impl Session {
                 Some(Done::reply(int(i64::try_from(n).unwrap_or(i64::MAX))))
             }
             ("RESET", 2) => {
-                self.with_state(|s| s.slowlog.clear());
+                self.with_state(|s| {
+                    s.slowlog.clear();
+                    s.slowlog_bytes = 0;
+                });
                 Some(Done::reply(self.ok()))
             }
             ("GET", 2 | 3) => {

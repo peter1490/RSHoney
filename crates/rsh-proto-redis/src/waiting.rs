@@ -83,6 +83,9 @@ pub(crate) struct Job {
     pub(crate) flags: Vec<String>,
     pub(crate) op: BlockOp,
     pub(crate) args: Vec<Bytes>,
+    /// The user of the blocked connection, whose permissions are looked at again when it is
+    /// served.
+    pub(crate) user: Option<String>,
     /// The database and protocol of the blocked connection.
     pub(crate) db: u32,
     pub(crate) proto: u8,
@@ -153,6 +156,19 @@ impl Waiting {
             }
         }
         Some(waiter)
+    }
+
+    /// `db` was emptied: every key of it that is waited on is looked at again.
+    pub(crate) fn flushed(&mut self, db: u32) {
+        let keys: Vec<(u32, Bytes)> = self
+            .queues
+            .keys()
+            .filter(|(d, _)| *d == db)
+            .cloned()
+            .collect();
+        for k in keys {
+            self.written(&k);
+        }
     }
 
     /// `key` was written.

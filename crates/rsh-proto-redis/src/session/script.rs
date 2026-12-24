@@ -15,7 +15,8 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::server::Prop;
 use super::{Done, Reply, Session, arg, arity_ok, bulk, has_flag, parse_int, upper};
-use crate::data_types::{CoreSpec, LuaSpec};
+use crate::data_types::{CoreSpec, FunctionTexts, LuaSpec};
+use crate::dump::FunctionEntry;
 use crate::events::{AnomalyKind, Outcome, RedisEventKind};
 use crate::lua::{self, LoadFailure, Refusal};
 use crate::persona::{RedisPersona, ReplySpec};
@@ -60,7 +61,7 @@ const MAX_LIBRARIES: usize = 16;
 /// Functions of one library.
 const MAX_FUNCTIONS: usize = 32;
 /// Longest script that is compiled.
-const MAX_SOURCE: usize = 64 * 1024;
+pub(super) const MAX_SOURCE: usize = 64 * 1024;
 /// Commands one script runs.
 const MAX_CALLS: u32 = 1000;
 
@@ -436,6 +437,9 @@ fn convert(e: &Expr, keys: &[Bytes], argv: &[Bytes]) -> Option<Value> {
 #[derive(Debug, PartialEq)]
 enum LoadError {
     NoMetadata,
+    BadMetadata,
+    UnknownMetadata(String),
+    NameTwice,
     NoName,
     Engine(String),
     NameChars,
@@ -448,26 +452,63 @@ enum LoadError {
 
 /// The metadata of a library: its name and the code below the first line.
 fn metadata(code: &[u8]) -> Result<(String, &[u8]), LoadError> {
-    let Some(body) = code.strip_prefix(b"#!") else {
+    if !code.starts_with(b"#!") {
         return Err(LoadError::NoMetadata);
-    };
-    let Some(eol) = body.iter().position(|&c| c == b'\n') else {
-        return Err(LoadError::NoMetadata);
-    };
-    let (head, rest) = body.split_at(eol);
-    let head = String::from_utf8_lossy(head);
-    let mut words = head.split_ascii_whitespace();
-    let engine = words.next().unwrap_or_default();
-    if !engine.eq_ignore_ascii_case("lua") {
-        return Err(LoadError::Engine(engine.to_owned()));
     }
-    let Some(name) = words.find_map(|w| w.strip_prefix("name=")) else {
+    let Some(eol) = code.iter().position(|&c| c == b'\n') else {
+        return Err(LoadError::BadMetadata);
+    };
+    let (head, rest) = code.split_at(eol);
+    // The line is split as an inline command is, quotes and escapes included.
+    let Ok(words) = resp::split_args(head) else {
+        return Err(LoadError::BadMetadata);
+    };
+    if head.contains(&0) {
+        return Err(LoadError::BadMetadata);
+    }
+    let mut words = words.iter();
+    let engine = words
+        .next()
+        .and_then(|w| w.get(2..))
+        .map(super::lossy)
+        .unwrap_or_default();
+    let mut name: Option<&[u8]> = None;
+    for word in words {
+        match word.split_at_checked(5) {
+            Some((key, value)) if key.eq_ignore_ascii_case(b"name=") => {
+                if name.replace(value).is_some() {
+                    return Err(LoadError::NameTwice);
+                }
+            }
+            _ => return Err(LoadError::UnknownMetadata(super::lossy(word))),
+        }
+    }
+    let Some(name) = name else {
         return Err(LoadError::NoName);
     };
-    if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+    if name.is_empty() || !name.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_') {
         return Err(LoadError::NameChars);
     }
-    Ok((name.to_owned(), rest))
+    if !engine.eq_ignore_ascii_case("lua") {
+        return Err(LoadError::Engine(engine));
+    }
+    Ok((super::lossy(name), rest))
+}
+
+/// A function of `library` that one of `others` registers as well.
+fn shared_function<'a>(
+    others: &[FunctionLibrary],
+    library: &'a FunctionLibrary,
+) -> Option<&'a str> {
+    library
+        .functions
+        .iter()
+        .find(|f| {
+            others
+                .iter()
+                .any(|l| l.functions.iter().any(|g| g.name == f.name))
+        })
+        .map(|f| f.name.as_str())
 }
 
 /// Reads a library; `Ok(None)`: code beyond what is read.
@@ -959,8 +1000,17 @@ impl Session {
                 let spec = c.script_arguments.as_ref()?;
                 Done::reply(self.err(&spec.restore_policy, canon, args))
             }
-            "RESTORE" if args.len() >= 3 && !crate::rdb::payload_checks(arg(args, 2)) => {
-                Done::reply(self.err(&c.restore_payload, canon, args))
+            "RESTORE" if args.len() >= 3 => {
+                let payload = arg(args, 2);
+                let checks = match c.dump.as_deref() {
+                    Some(spec) => crate::dump::footer_checks(payload, spec.rdb_version),
+                    None => crate::rdb::payload_checks(payload),
+                };
+                if checks {
+                    self.function_restore(c, canon, args)?
+                } else {
+                    Done::reply(self.err(&c.restore_payload, canon, args))
+                }
             }
             "STATS" if args.len() == 2 => {
                 let libs = self.libraries();
@@ -997,19 +1047,9 @@ impl Session {
         let error = |s: &mut Self, spec: &ReplySpec, name: &str| {
             s.script_error(spec, canon, args, name, "")
         };
-        let p = Arc::clone(&self.p);
-        let parsed = match p.data_types.lua.as_deref() {
-            Some(spec) => self.load_library(spec, &code, replace),
-            None => parse_library(&code),
-        };
+        let parsed = self.read_library(&code, replace);
         let done = match parsed {
-            Err(LoadError::NoMetadata) => error(self, &c.library_no_metadata, ""),
-            Err(LoadError::NoName) => error(self, &c.library_no_name, ""),
-            Err(LoadError::Engine(e)) => error(self, &c.library_engine, &e),
-            Err(LoadError::NameChars) => error(self, &c.library_name_chars, ""),
-            Err(LoadError::NoFunctions) => error(self, &c.no_functions, ""),
-            Err(LoadError::Exists(name)) => error(self, &c.library_exists, &name),
-            Err(LoadError::Text(text)) => Done::reply(Reply::V(Value::Error(Bytes::from(text)))),
+            Err(e) => self.library_error(c, canon, args, e)?,
             Ok(None) => return None,
             Ok(Some(lib)) => {
                 let max = self.p.limits.max_state_value;
@@ -1049,8 +1089,146 @@ impl Session {
                 }
             }
         };
-        self.emit_library(args, &code, !matches!(done.outcome, Outcome::Error { .. }));
+        let answered = !matches!(done.outcome, Outcome::Error { .. });
+        self.emit_library("FUNCTION LOAD", args, &code, answered);
         Some(done)
+    }
+
+    /// Reads a library, by running its top level when the persona says how.
+    fn read_library(
+        &mut self,
+        code: &[u8],
+        replace: bool,
+    ) -> Result<Option<FunctionLibrary>, LoadError> {
+        let p = Arc::clone(&self.p);
+        match p.data_types.lua.as_deref() {
+            Some(spec) => self.load_library(spec, code, replace),
+            None => parse_library(code),
+        }
+    }
+
+    /// The reply for a library that is not loaded; `None`: the persona has no text for it.
+    fn library_error(
+        &mut self,
+        c: &CoreSpec,
+        canon: &str,
+        args: &[Bytes],
+        e: LoadError,
+    ) -> Option<Done> {
+        let texts = c.function_libraries.as_deref();
+        let (spec, name) = match e {
+            LoadError::NoMetadata => (&c.library_no_metadata, String::new()),
+            LoadError::BadMetadata => (&texts?.invalid_metadata, String::new()),
+            LoadError::UnknownMetadata(word) => (&texts?.unknown_metadata, word),
+            LoadError::NameTwice => (&texts?.name_twice, String::new()),
+            LoadError::NoName => (&c.library_no_name, String::new()),
+            LoadError::Engine(e) => (&c.library_engine, e),
+            LoadError::NameChars => (&c.library_name_chars, String::new()),
+            LoadError::NoFunctions => (&c.no_functions, String::new()),
+            LoadError::Exists(name) => (&c.library_exists, name),
+            LoadError::Text(text) => {
+                return Some(Done::reply(Reply::V(Value::Error(Bytes::from(text)))));
+            }
+        };
+        Some(self.script_error(spec, canon, args, &name, ""))
+    }
+
+    /// `FUNCTION RESTORE` of a payload that checks: every library is read before any is
+    /// stored, so a refused payload changes nothing. `None`: more than is read.
+    fn function_restore(&mut self, c: &CoreSpec, canon: &str, args: &[Bytes]) -> Option<Done> {
+        let texts = c.function_libraries.as_deref()?;
+        let max = self.p.limits.max_state_value;
+        let entries = crate::dump::function_entries(
+            arg(args, 2),
+            max.saturating_mul(MAX_LIBRARIES),
+            MAX_LIBRARIES,
+        );
+        let codes: Vec<Bytes> = entries
+            .iter()
+            .filter_map(|e| match e {
+                FunctionEntry::Library(code) => Some(code.clone()),
+                _ => None,
+            })
+            .collect();
+        let done = self.restore_entries(c, texts, canon, args, entries)?;
+        let answered = !matches!(done.outcome, Outcome::Error { .. });
+        for code in &codes {
+            self.emit_library("FUNCTION RESTORE", args, code, answered);
+        }
+        Some(done)
+    }
+
+    fn restore_entries(
+        &mut self,
+        c: &CoreSpec,
+        texts: &FunctionTexts,
+        canon: &str,
+        args: &[Bytes],
+        entries: Vec<FunctionEntry>,
+    ) -> Option<Done> {
+        let max = self.p.limits.max_state_value;
+        let mut read: Vec<FunctionLibrary> = Vec::new();
+        for entry in entries {
+            let code = match entry {
+                FunctionEntry::Library(code) => code,
+                FunctionEntry::PreGa => {
+                    return Some(self.script_error(&texts.pre_ga, canon, args, "", ""));
+                }
+                FunctionEntry::NotFunction => {
+                    return Some(self.script_error(&texts.not_function, canon, args, "", ""));
+                }
+                FunctionEntry::Broken => {
+                    return Some(self.script_error(&texts.bad_payload, canon, args, "", ""));
+                }
+            };
+            if read.len() >= MAX_LIBRARIES || code.len() > max {
+                self.anomaly(AnomalyKind::StateFull, "function libraries");
+                return None;
+            }
+            let lib = match self.read_library(&code, true) {
+                Err(e) => return self.library_error(c, canon, args, e),
+                Ok(lib) => lib?,
+            };
+            if read.iter().any(|l| l.name == lib.name) {
+                return Some(self.script_error(&c.library_exists, canon, args, &lib.name, ""));
+            }
+            if let Some(f) = shared_function(&read, &lib) {
+                return Some(self.script_error(&c.function_exists, canon, args, f, ""));
+            }
+            read.push(lib);
+        }
+        let policy = upper(arg(args, 3));
+        type Refused<'a> = (&'a ReplySpec, String);
+        let taken: Option<Result<bool, Refused<'_>>> = self.with_state(|s| {
+            let mut next = if policy == "FLUSH" {
+                Vec::new()
+            } else {
+                s.functions.clone()
+            };
+            if policy == "REPLACE" {
+                next.retain(|l| read.iter().all(|n| n.name != l.name));
+            }
+            if let Some(n) = read.iter().find(|n| next.iter().any(|l| l.name == n.name)) {
+                return Some(Err((&texts.restore_exists, n.name.clone())));
+            }
+            if let Some(f) = read.iter().find_map(|n| shared_function(&next, n)) {
+                return Some(Err((&c.function_exists, f.to_owned())));
+            }
+            next.append(&mut read);
+            if next.len() > MAX_LIBRARIES {
+                return Some(Ok(false));
+            }
+            s.functions = next;
+            Some(Ok(true))
+        });
+        match taken? {
+            Ok(true) => Some(Done::reply(self.ok())),
+            Ok(false) => {
+                self.anomaly(AnomalyKind::StateFull, "function libraries");
+                None
+            }
+            Err((spec, name)) => Some(self.script_error(spec, canon, args, &name, "")),
+        }
     }
 
     /// Reads a library by running its top level; `Ok(None)`: it is beyond what is run.
@@ -1122,9 +1300,9 @@ impl Session {
         answer(outcome)
     }
 
-    fn emit_library(&mut self, args: &[Bytes], code: &[u8], answered: bool) {
+    fn emit_library(&mut self, command: &str, args: &[Bytes], code: &[u8], answered: bool) {
         self.emit(RedisEventKind::Script {
-            command: "FUNCTION LOAD".into(),
+            command: command.into(),
             sha1: Some(hex::encode(<sha1::Sha1 as sha1::Digest>::digest(code))),
             script: Some(self.rec(code)),
             numkeys: None,

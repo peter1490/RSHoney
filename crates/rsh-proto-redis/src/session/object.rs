@@ -7,10 +7,12 @@
 
 use bytes::Bytes;
 
-use super::{Done, Session, arg, bulk, count, int, null, parse_int, upper};
-use crate::data_types::{HashtableMemory, ObjectSpec};
+use super::zset::double;
+use super::{Done, Reply, Session, arg, bulk, count, int, null, parse_int, upper};
+use crate::data_types::{HashtableMemory, MemoryStatsSpec, ObjectSpec};
 use crate::keyspace::{Slot, Stored};
 use crate::rdb::{CompactLimits, list_nodes, listpack, strict_i64};
+use crate::resp::Value;
 use crate::values::format_score;
 
 /// Header of a listpack quicklist node's plain-string value of `len` bytes.
@@ -511,6 +513,9 @@ impl Session {
                     at += 2;
                 }
             }
+            ("memory", "STATS") if args.len() == 2 => {
+                return self.memory_stats(spec.stats.as_ref()?);
+            }
             _ => return None,
         }
         let key = args.get(2)?.clone();
@@ -556,6 +561,139 @@ impl Session {
                 Done::reply(count(usize::try_from(n).unwrap_or(usize::MAX)))
             }
         })
+    }
+
+    /// `MEMORY STATS`: the persona's figures, and what follows from the keys the view holds.
+    fn memory_stats(&mut self, spec: &MemoryStatsSpec) -> Option<Done> {
+        let databases = self.p.server.databases;
+        // Keys and expiring keys of each database that holds any.
+        let held: Vec<(u32, u64, u64)> = self.view(|v| {
+            (0..databases)
+                .filter_map(|db| {
+                    let keys = v.keys(db);
+                    if keys.is_empty() {
+                        return None;
+                    }
+                    let expiring = keys
+                        .iter()
+                        .filter(|k| v.slot(db, k).is_some_and(|s| s.expire_at_ms.is_some()))
+                        .count();
+                    Some((db, size(keys.len()), size(expiring)))
+                })
+                .collect()
+        });
+        let slots = |n: u64| {
+            if n <= spec.min_slots {
+                spec.min_slots
+            } else {
+                n.saturating_add(1).next_power_of_two()
+            }
+        };
+        let table = |n: u64, base: u64, each: u64| {
+            if n == 0 {
+                spec.empty_table
+            } else {
+                base.saturating_add(slots(n).saturating_mul(spec.slot_bytes))
+                    .saturating_add(n.saturating_mul(each))
+            }
+        };
+        let mut lut: u64 = 0;
+        let mut overhead_of_databases: u64 = 0;
+        let mut total_keys: u64 = 0;
+        let mut entries = Vec::with_capacity(held.len());
+        let number = |n: u64| Value::Integer(i64::try_from(n).unwrap_or(i64::MAX));
+        let text = |s: &str| bulk(Bytes::from(s.to_owned()));
+        for (db, keys, expiring) in held {
+            total_keys = total_keys.saturating_add(keys);
+            lut = lut.saturating_add(slots(keys).saturating_mul(spec.slot_bytes));
+            if expiring > 0 {
+                lut = lut.saturating_add(slots(expiring).saturating_mul(spec.slot_bytes));
+            }
+            let figures = [
+                table(keys, spec.keys_table, spec.per_key),
+                table(expiring, spec.expires_table, spec.per_expiry),
+                spec.empty_table,
+            ];
+            overhead_of_databases = figures
+                .iter()
+                .fold(overhead_of_databases, |a, &b| a.saturating_add(b));
+            let pairs = spec
+                .table_names
+                .iter()
+                .zip(figures)
+                .map(|(name, n)| (text(name), Reply::V(number(n))))
+                .collect();
+            entries.push((text(&format!("db.{db}")), self.agg_map(pairs)));
+        }
+        let built: Vec<Reply> = spec
+            .fields
+            .iter()
+            .map(|(_, r)| self.build(r, &[]))
+            .collect();
+        // What the computed fields start from, read from the persona's own.
+        let figure = |name: &str| {
+            spec.fields
+                .iter()
+                .zip(&built)
+                .find(|((n, _), _)| n == name)
+                .and_then(|(_, r)| match r {
+                    Reply::V(Value::Integer(n)) => u64::try_from(*n).ok(),
+                    _ => None,
+                })
+                .unwrap_or(0)
+        };
+        let used = figure("total.allocated");
+        let startup = figure("startup.allocated");
+        let overhead = [
+            "startup.allocated",
+            "lua.caches",
+            "functions.caches",
+            "script.VMs",
+            "hash.templates",
+        ]
+        .iter()
+        .fold(overhead_of_databases, |a, name| {
+            a.saturating_add(figure(name))
+        });
+        let dataset = used.saturating_sub(overhead);
+        // The server works the percentages out in single precision.
+        let percent = |part: u64, of: u64| {
+            let share = if of == 0 {
+                0.0
+            } else {
+                part as f32 * 100.0 / of as f32
+            };
+            Reply::V(double(f64::from(share)))
+        };
+        let mut pairs = Vec::with_capacity(spec.fields.len().saturating_add(entries.len()));
+        for ((name, _), value) in spec.fields.iter().zip(built.iter()) {
+            if *name == spec.databases_before {
+                pairs.append(&mut entries);
+            }
+            let value = match value {
+                Reply::V(Value::Bulk(text)) if spec.doubles.contains(name) => Reply::V(
+                    std::str::from_utf8(text)
+                        .ok()
+                        .and_then(|t| t.parse::<f32>().ok())
+                        .map_or_else(|| Value::Bulk(text.clone()), |f| double(f64::from(f))),
+                ),
+                other => other.clone(),
+            };
+            let value = match name.as_str() {
+                "overhead.db.hashtable.lut" => Reply::V(number(lut)),
+                "overhead.total" => Reply::V(number(overhead)),
+                "keys.count" => Reply::V(number(total_keys)),
+                "keys.bytes-per-key" => {
+                    Reply::V(number(dataset.checked_div(total_keys).unwrap_or(0)))
+                }
+                "dataset.bytes" => Reply::V(number(dataset)),
+                "dataset.percentage" => percent(dataset, used.saturating_sub(startup)),
+                "peak.percentage" => percent(used, figure("peak.allocated")),
+                _ => value,
+            };
+            pairs.push((text(name), value));
+        }
+        Some(Done::reply(self.agg_map(pairs)))
     }
 
     /// Marks the string at `key` as modified in place, which the server holds raw.

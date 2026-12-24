@@ -141,6 +141,8 @@ pub(super) struct Table {
     pub strict: bool,
     /// A table of the sandbox: the order of its keys is not the reference's.
     pub unordered: bool,
+    /// The keys of a table of the sandbox in the reference's order, when it is known.
+    pub order: Vec<Rc<[u8]>>,
     /// Its metatable, a table of the interpreter.
     pub meta: Option<usize>,
 }
@@ -460,6 +462,9 @@ impl Table {
 
     /// [`Table::next`], and how many empty places it walked over.
     pub(super) fn next_counted(&self, key: &Val) -> Result<(Option<(Val, Val)>, usize), ()> {
+        if !self.order.is_empty() {
+            return self.next_in_order(key);
+        }
         let from = match key {
             Val::Nil => 0,
             k => match array_index(k).filter(|&i| i <= self.array.len()) {
@@ -493,6 +498,23 @@ impl Table {
             None,
             empty.saturating_add(self.places.len().saturating_sub(start)),
         ))
+    }
+
+    /// [`Table::next_counted`] of a table that has an order of its own.
+    fn next_in_order(&self, key: &Val) -> Result<(Option<(Val, Val)>, usize), ()> {
+        let from = match key {
+            Val::Nil => 0,
+            Val::Str(s) => self.order.iter().position(|k| k == s).ok_or(())? + 1,
+            _ => return Err(()),
+        };
+        for (at, k) in self.order.iter().enumerate().skip(from) {
+            let key = Val::Str(Rc::clone(k));
+            let value = self.get(&key);
+            if !matches!(value, Val::Nil) {
+                return Ok((Some((key, value)), at));
+            }
+        }
+        Ok((None, self.order.len()))
     }
 }
 

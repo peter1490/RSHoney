@@ -391,12 +391,22 @@ impl Session {
     /// Runs a queued command for the connection that waits for it, if it can be answered now.
     fn serve_one(&mut self, id: u64, job: &Job) {
         (self.db, self.proto, self.prop) = (job.db, job.proto, Prop::AsSent);
-        let replies = match self.attempt(&job.op, &job.args, &job.canon, true) {
-            Ok(Some(reply)) => vec![reply],
-            Ok(None) => return,
-            Err(d) => d.replies,
+        // The command is run again as its connection's user, who may have lost the right to
+        // it meanwhile: nothing is taken then.
+        let denied = self.acl_denial_of(job.user.as_deref(), &job.name, &job.flags, &job.args);
+        let replies = if let Some((user, denied)) = denied {
+            self.stat_reject(&job.name);
+            self.acl_log_denial(&user, &job.name, &denied, |w| &w.toplevel);
+            vec![self.acl_refusal(&user, &job.name, &denied)]
+        } else {
+            let replies = match self.attempt(&job.op, &job.args, &job.canon, true) {
+                Ok(Some(reply)) => vec![reply],
+                Ok(None) => return,
+                Err(d) => d.replies,
+            };
+            self.served(&job.name, &job.flags, &job.args, &replies);
+            replies
         };
-        self.served(&job.name, &job.flags, &job.args, &replies);
         if let Some(waiter) = self.view(|v| v.waiting().remove(id)) {
             // A connection that has gone loses the data, as with a real server.
             let _ = waiter.tx.send(replies);
@@ -441,6 +451,7 @@ impl Session {
                 flags: b.flags,
                 op: b.op,
                 args: b.args,
+                user: self.user.clone(),
                 db: self.db,
                 proto: self.proto,
                 client: self.client_id,

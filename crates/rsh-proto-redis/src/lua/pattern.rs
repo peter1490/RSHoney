@@ -7,8 +7,21 @@
 /// Why a match cannot be answered: a malformed pattern, or the budget.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Refused {
-    Malformed,
+    Malformed(Fault),
     Budget,
+}
+
+/// What is wrong with a pattern.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Fault {
+    EndsWithEscape,
+    MissingBracket,
+    TooManyCaptures,
+    InvalidCapture,
+    Unbalanced,
+    Frontier,
+    CaptureIndex,
+    Unfinished,
 }
 
 const MAX_CAPTURES: usize = 32;
@@ -92,16 +105,18 @@ impl<'a> Matcher<'a> {
     /// The end of the pattern item that starts at `p`.
     fn item_end(&self, p: usize) -> Result<usize, Refused> {
         let at = |i: usize| self.pat.get(i).copied();
-        let c = at(p).ok_or(Refused::Malformed)?;
+        let c = at(p).ok_or(Refused::Malformed(Fault::EndsWithEscape))?;
         let mut p = p + 1;
         match c {
-            b'%' => at(p).map(|_| p + 1).ok_or(Refused::Malformed),
+            b'%' => at(p)
+                .map(|_| p + 1)
+                .ok_or(Refused::Malformed(Fault::EndsWithEscape)),
             b'[' => {
                 if at(p) == Some(b'^') {
                     p += 1;
                 }
                 loop {
-                    let c = at(p).ok_or(Refused::Malformed)?;
+                    let c = at(p).ok_or(Refused::Malformed(Fault::MissingBracket))?;
                     p += 1;
                     if c == b'%' && p < self.pat.len() {
                         p += 1;
@@ -174,7 +189,7 @@ impl<'a> Matcher<'a> {
             match c {
                 b'(' => {
                     if self.captures.len() >= MAX_CAPTURES {
-                        return Err(Refused::Malformed);
+                        return Err(Refused::Malformed(Fault::TooManyCaptures));
                     }
                     let (capture, next) = if self.pat.get(p + 1) == Some(&b')') {
                         (Capture::Position(s), p + 2)
@@ -198,7 +213,7 @@ impl<'a> Matcher<'a> {
                             Capture::Open(start) => Some((i, *start)),
                             _ => None,
                         })
-                        .ok_or(Refused::Malformed)?;
+                        .ok_or(Refused::Malformed(Fault::InvalidCapture))?;
                     if let Some(c) = self.captures.get_mut(i) {
                         *c = Capture::Closed(start, s);
                     }
@@ -216,7 +231,7 @@ impl<'a> Matcher<'a> {
                 b'%' if self.pat.get(p + 1) == Some(&b'b') => {
                     let (Some(&open), Some(&close)) = (self.pat.get(p + 2), self.pat.get(p + 3))
                     else {
-                        return Err(Refused::Malformed);
+                        return Err(Refused::Malformed(Fault::Unbalanced));
                     };
                     if self.src.get(s) != Some(&open) {
                         return Ok(None);
@@ -244,7 +259,7 @@ impl<'a> Matcher<'a> {
                 }
                 b'%' if self.pat.get(p + 1) == Some(&b'f') => {
                     if self.pat.get(p + 2) != Some(&b'[') {
-                        return Err(Refused::Malformed);
+                        return Err(Refused::Malformed(Fault::Frontier));
                     }
                     let ep = self.item_end(p + 2)?;
                     // Its end is looked for, and the set is walked twice.
@@ -266,7 +281,7 @@ impl<'a> Matcher<'a> {
                     let Some(Capture::Closed(from, to)) =
                         n.checked_sub(1).and_then(|i| self.captures.get(i)).copied()
                     else {
-                        return Err(Refused::Malformed);
+                        return Err(Refused::Malformed(Fault::CaptureIndex));
                     };
                     let want = self.src.get(from..to).unwrap_or(&[]);
                     let end = s.saturating_add(want.len());
@@ -359,7 +374,7 @@ impl<'a> Matcher<'a> {
         self.captures
             .iter()
             .map(|c| match c {
-                Capture::Open(_) => Err(Refused::Malformed),
+                Capture::Open(_) => Err(Refused::Malformed(Fault::Unfinished)),
                 Capture::Position(p) => Ok(Piece::Position(p + 1)),
                 Capture::Closed(a, b) => Ok(Piece::Text(self.src.get(*a..*b).unwrap_or(&[]))),
             })

@@ -1562,8 +1562,15 @@ pub struct Limits {
     pub max_subscriptions: usize,
     /// Bytes of would-be persistence content handed to the sink.
     pub max_persist_bytes: usize,
-    /// Scripts remembered per session.
+    /// Scripts cached per scope (`EVAL` and `SCRIPT LOAD`).
     pub max_scripts: usize,
+    /// Bytes of the scripts cached per scope; a longer script is not cached. Optional,
+    /// default 128 KiB.
+    #[serde(default = "default_max_script_cache_bytes")]
+    pub max_script_cache_bytes: usize,
+    /// Bytes of a scope's slow log: the oldest entries go first. Optional, default 256 KiB.
+    #[serde(default = "default_max_slowlog_bytes")]
+    pub max_slowlog_bytes: usize,
     /// Commands answered from one read before the replies are written and the task yields
     /// (pipeline depth). Optional, default 1024.
     #[serde(default = "default_max_pipeline")]
@@ -1608,6 +1615,14 @@ fn default_max_script_memory() -> usize {
 
 fn default_max_script_ms() -> u64 {
     250
+}
+
+fn default_max_script_cache_bytes() -> usize {
+    128 << 10
+}
+
+fn default_max_slowlog_bytes() -> usize {
+    256 << 10
 }
 
 fn default_max_turn_bytes() -> usize {

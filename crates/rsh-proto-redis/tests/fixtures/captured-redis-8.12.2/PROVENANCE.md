@@ -235,7 +235,7 @@ allows are listed there with their causes. Two of them come from the capture hos
 server prints `INCRBYFLOAT` results from an 80-bit long double (`205.10000000000000001`), the
 persona's arm64 host has a 128-bit one and prints `205.1`.
 
-## Sessions S16 to S27: commands the decoy answered with a miss (2026-12-23 and 24)
+## Sessions S16 to S28: commands the decoy answered with a miss (2026-12-23 and 24)
 
 The reference was the same image as above, started on its own, without its modules, on an
 x86_64 host, published on a loopback port:
@@ -267,6 +267,17 @@ of the host, the persona keeps S1's.
 | S25 | 2026-12-24T00:04 | `CLUSTER` without cluster support, the arguments of `LOLWUT`, and 38 of its outputs (`s25/lolwut_outputs.json`) | `data_types.lolwut` (its `outputs` are that file's); the fixed `LOLWUT` entry of the recorded replies was removed | `captured_cluster.rs` |
 | S26 | 2026-12-24T06:23 | permissions again: rules in upper and mixed case, rules that replace earlier ones, shard channels, an `EXEC` that may not run, patterns with spaces, `DRYRUN`, `ACL LOG` counts | `acl.denied.exec_abort` | `captured_acl.rs` |
 | S27 | 2026-12-24T08:33 | what a script's libraries answer (`cjson`, `cmsgpack`, `struct`, metatables, seeded random numbers, commands a script sends), help texts, refused arguments, stream trimming and deletion rules, field order of a hash with expiry, `CONFIG SET` checks, number texts, function payloads, `MEMORY USAGE` of sorted sets held in trees and of expiring fields, the nodes of long lists | `data_types.lua`, `streams`, `object.memory.btree`, `hashtable.ttl_embedded`/`ttl_apart`, the `HELP` recordings, `config` kinds, `core.script_arguments` | `captured_scripts.rs` |
+| S28 | 2026-12-24T14:55 | `COMMAND GETKEYSANDFLAGS` over every command that names keys, `ACL DRYRUN` and executed commands of users with `%R~` or `%W~` only and with selectors, how key and channel patterns add up, the script cache seen from two connections, the digest of a script nobody sent, a refused `AUTH`, shebang lines, `FUNCTION RESTORE`, `EXPIRE`/`ZRANK`/`ZSCAN`/`HOTKEYS` refusals, pattern, format and replication refusals of scripts, the order `pairs` walks the library tables, `XSETID` against group counters, blocked commands whose keys or user change | `core.getkeys_invalid`, `core.expire_unsupported`, `core.function_libraries`, `lua.walk_order`, the pattern, format, `select`, `insert`, `bad_self` and replication texts of `lua`, `HOTKEYS` recordings | `captured_keys.rs` |
+
+`data_types.object.stats` (the fields of `MEMORY STATS` and their order) was read from the
+same server with one-off `MEMORY STATS` probes in RESP2 and RESP3, on an empty server and
+with keys in one and two databases, with and without expiring keys, and is not replayed: its
+values are measurements of the process. `overhead.total` is the sum of the startup, script cache,
+function cache, script machine and hash template figures and the databases' tables (a probe with
+one script loaded showed `lua.caches` counted). The sizes it derives the per-database figures from
+(an empty table, 232 bytes; the table of a database that holds keys, 328; 32 for each key;
+296 and 16 for expiring keys; 8 a slot, at least 4) are x86_64 ones. The absolute totals are
+the persona's arm64 values of S1.
 
 Constants of the mechanisms that a survey does not show directly were measured on the same
 server with one-off probes that are not kept; S23 and S24 replay their effect:

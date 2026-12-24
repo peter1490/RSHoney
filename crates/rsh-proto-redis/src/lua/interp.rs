@@ -13,10 +13,39 @@ use super::value::{Cell, Closure, Table, Val, format_g};
 use super::{Host, Limits, fill};
 use crate::data_types::LuaSpec;
 
-/// Deepest nesting of blocks, expressions and calls that is walked.
-const MAX_DEPTH: u32 = 250;
+/// How a call names its function: a variable, a field of constant name, or a method.
+pub(super) struct Site {
+    /// `None`: the call has no name the reference knows.
+    pub name: Option<Name>,
+    pub method: bool,
+}
+
+impl Site {
+    fn of(callee: &Node) -> Self {
+        let name = match &callee.e {
+            Expr::Name(name) => Some(Rc::clone(name)),
+            Expr::Index(_, key) => match &key.e {
+                Expr::Str(s) => Some(Rc::clone(s)),
+                _ => None,
+            },
+            _ => None,
+        };
+        Site {
+            name,
+            method: false,
+        }
+    }
+}
+
+/// Deepest nesting of blocks, expressions and calls that is walked. Every recursive path of
+/// the walk counts one, a call of a library function [`BUILTIN_DEPTH`], and an unoptimised
+/// build takes up to 7 KiB of the script thread's 8 MiB stack for each one counted.
+const MAX_DEPTH: u32 = 600;
+/// What a call of a library function counts: one that calls back into the script (`pcall`,
+/// `tostring` with `__tostring`, `table.sort`) takes up to 18 KiB of stack.
+const BUILTIN_DEPTH: u32 = 3;
 /// Deepest nesting of calls of the script's own functions.
-const MAX_CALLS: u32 = 64;
+const MAX_CALLS: u32 = 200;
 /// What one table, closure or table entry is counted as against the memory budget.
 const OVERHEAD: usize = 48;
 /// Bytes hashed, compared or copied that count as one step.
@@ -98,6 +127,8 @@ pub(super) struct Interp<'a> {
     /// The builtin that runs was not called by a line of the script, so its errors carry no
     /// position.
     pub from_c: bool,
+    /// How the script names the function it is about to call, for the errors of a builtin.
+    pub site: Option<Site>,
     /// `redis.setresp(3)` was called.
     pub resp3: bool,
     /// The functions a library that loads has registered.
@@ -129,6 +160,7 @@ impl<'a> Interp<'a> {
             depth: 0,
             calls: 0,
             from_c: false,
+            site: None,
             resp3: false,
             registered: Vec::new(),
         }
@@ -422,15 +454,23 @@ impl<'a> Interp<'a> {
     // Statements --------------------------------------------------------------------------
 
     fn enter(&mut self) -> Run<()> {
-        self.depth = self.depth.saturating_add(1);
+        self.descend(1)
+    }
+
+    fn leave(&mut self) {
+        self.ascend(1);
+    }
+
+    fn descend(&mut self, levels: u32) -> Run<()> {
+        self.depth = self.depth.saturating_add(levels);
         if self.depth > MAX_DEPTH {
             return Err(Fail::Unsupported);
         }
         Ok(())
     }
 
-    fn leave(&mut self) {
-        self.depth = self.depth.saturating_sub(1);
+    fn ascend(&mut self, levels: u32) {
+        self.depth = self.depth.saturating_sub(levels);
     }
 
     /// Runs the statements of `block` in the current scope.
@@ -728,6 +768,7 @@ impl<'a> Interp<'a> {
                     let what = self.describe(Some(f), &function);
                     return Err(self.operand_error(&self.spec.runtime.call, &what));
                 }
+                self.site = Some(Site::of(f));
                 let r = self.call(&function, args, true);
                 self.line = node.line;
                 self.leave();
@@ -747,6 +788,10 @@ impl<'a> Interp<'a> {
                     let what = self.named("method", name, function.type_name());
                     return Err(self.operand_error(&self.spec.runtime.call, &what));
                 }
+                self.site = Some(Site {
+                    name: Some(Rc::clone(name)),
+                    method: true,
+                });
                 let r = self.call(&function, all, true);
                 self.line = node.line;
                 self.leave();
@@ -777,7 +822,12 @@ impl<'a> Interp<'a> {
                 .into_iter()
                 .next()
                 .unwrap_or(Val::Nil),
-            Expr::Paren(inner) => self.eval(inner)?,
+            Expr::Paren(inner) => {
+                self.enter()?;
+                let v = self.eval(inner)?;
+                self.leave();
+                v
+            }
             Expr::Function(body) => self.closure(body)?,
             Expr::Index(obj, key) => {
                 self.enter()?;
@@ -1093,6 +1143,19 @@ impl<'a> Interp<'a> {
 
     /// Calls a function; `from_lua`: the call is one the script wrote.
     pub(super) fn call(&mut self, f: &Val, args: Vec<Val>, from_lua: bool) -> Run<Vec<Val>> {
+        // Every recursion through a call is counted here, whatever is called: a library
+        // function can reach itself again through a metamethod.
+        let levels = match f {
+            Val::Builtin(_) => BUILTIN_DEPTH,
+            _ => 1,
+        };
+        self.descend(levels)?;
+        let out = self.call_nested(f, args, from_lua)?;
+        self.ascend(levels);
+        Ok(out)
+    }
+
+    fn call_nested(&mut self, f: &Val, args: Vec<Val>, from_lua: bool) -> Run<Vec<Val>> {
         match f {
             Val::Builtin(name) => {
                 let name = Rc::clone(name);

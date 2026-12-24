@@ -369,3 +369,59 @@ async fn a_transaction_ends_the_watches() {
     a.call(&["PING"]).await;
     assert_eq!(a.call(&["EXEC"]).await, b"*1\r\n+PONG\r\n");
 }
+
+/// However the slow log is configured, a scope's entries take `max_slowlog_bytes`: the
+/// oldest go first.
+#[tokio::test]
+async fn the_slow_log_is_bounded_by_its_bytes() {
+    let h = harness();
+    let p = captured();
+    let (mut c, _task) = connect(&h, Arc::clone(&p), remote());
+    for name in [
+        "slowlog-max-len",
+        "slowlog-entry-max-argc",
+        "slowlog-entry-max-string-len",
+    ] {
+        assert_eq!(
+            c.call(&["CONFIG", "SET", name, "1000000"]).await,
+            b"+OK\r\n"
+        );
+    }
+    assert_eq!(
+        c.call(&["CONFIG", "SET", "slowlog-log-slower-than", "0"])
+            .await,
+        b"+OK\r\n"
+    );
+    let arg = "a".repeat(4096);
+    let command = repeated(&["DEL"], &[&arg], 100);
+    for _ in 0..100 {
+        assert_eq!(c.call(&command).await, b":0\r\n");
+    }
+    let kept = c.call(&["SLOWLOG", "GET", "-1"]).await;
+    let limit = p.limits.max_slowlog_bytes;
+    assert!(kept.len() > 1 << 12, "nothing kept: {}", kept.len());
+    // What the reply adds to the bytes kept is its framing and the "more bytes" notes.
+    assert!(kept.len() < limit + limit / 2, "{} bytes kept", kept.len());
+}
+
+/// A scope's scripts are cached up to `max_scripts` and `max_script_cache_bytes`: the
+/// oldest go first.
+#[tokio::test]
+async fn the_script_cache_is_bounded_by_its_bytes() {
+    let h = harness();
+    let p = captured();
+    let (mut c, _task) = connect(&h, Arc::clone(&p), remote());
+    let filler = "-".repeat(10_000);
+    let mut digests = Vec::new();
+    let count = p.limits.max_script_cache_bytes / filler.len() + 4;
+    for i in 0..count {
+        let source = format!("return {i} --{filler}");
+        let reply = c.call(&["SCRIPT", "LOAD", &source]).await;
+        let digest = String::from_utf8(reply).expect("digest");
+        digests.push(digest.lines().nth(1).expect("digest").to_owned());
+    }
+    let first = c.call(&["SCRIPT", "EXISTS", &digests[0]]).await;
+    assert_eq!(first, b"*1\r\n:0\r\n", "the oldest is gone");
+    let last = c.call(&["SCRIPT", "EXISTS", &digests[count - 1]]).await;
+    assert_eq!(last, b"*1\r\n:1\r\n");
+}

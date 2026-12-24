@@ -127,20 +127,34 @@ Library functions: the basic ones (`assert`, `error`, `pcall`, `xpcall`, `ipairs
 `next`, `select`, `type`, `tostring`, `tonumber`, `unpack`, `rawequal`, `rawget`, `rawset`,
 `setmetatable`, `getmetatable`); `string` (but `dump`); `table`; `math`; `cjson` (`encode`,
 `decode`, `null`); `cmsgpack`; `struct`; `bit`. Metatables know `__index`, `__newindex`,
-`__call`, `__tostring` and `__metatable`. A table is walked in the reference's order, and
-`math.random` has the reference's generator, one state for every script of a scope.
+`__call`, `__tostring` and `__metatable`. A table a script makes is walked in the reference's
+order, and so are the sandbox's own (`_G` of an `EVAL` and the libraries: `lua.walk_order`);
+`math.random` has the reference's generator, one state for every script of a scope. A bad
+argument names the function as the call site did, as Lua 5.1 does.
+
+`SCRIPT LOAD` and `EVAL` fill one script cache for each scope (every connection of the scope
+sees it, `SCRIPT FLUSH` empties it), bounded by `limits.max_scripts` and
+`limits.max_script_cache_bytes`; the oldest go first.
 
 A miss, not an answer: `coroutine`, `loadstring`, `load`, `gcinfo`, `string.dump`,
 `collectgarbage` with `count`, `setpause` or `setstepmul`, `getmetatable(_G)`, the
 configuration functions of `cjson` and `cjson.new`, the metamethods other than the five above
-(`__add` and the other operators, `__eq`, `__lt`, `__le`, `__len`, `__concat`), RESP3 replies
-after `setresp(3)`, NaN and some infinity conversions, `PFSELFTEST` and the admin commands.
-`cjson.decode` reads `nan` as the reference does but its `tostring` differs.
+(`__add` and the other operators, `__eq`, `__lt`, `__le`, `__len`, `__concat`), `next` of a
+table from a key it does not hold, `string.format` with `#` and `%g`, RESP3 replies after
+`setresp(3)`, NaN and some infinity conversions, `PFSELFTEST` and the admin commands.
+`cjson.decode` reads `nan` as the reference does but its `tostring` differs. A library's local
+variables do not live from one `FCALL` to the next: each call loads the library again.
 
 Bounds: 64 KiB of source, `limits.max_script_steps` (200 000) statements and expressions,
 with library calls charged by the bytes they work on, `limits.max_script_memory` (1 MiB),
-`limits.max_script_ms` (250) of wall clock, 1 000 commands, and an 8 MiB thread of its own, so
-a deep script cannot exhaust the connection's stack. No more scripts run at once than half of
+`limits.max_script_ms` (250) of wall clock, 1 000 commands, and an 8 MiB thread of its own.
+Nesting is bounded so that no script, however it calls itself (directly, through `pcall` or
+`table.sort`, or through a metamethod), can exhaust that thread's stack: blocks, expressions
+and calls count towards 600, a library function three times, and at most 200 calls of the
+script's own functions are open. A plain recursion reaches about 190 levels, one through
+`pcall`, `table.sort` or `__tostring` about 95 (the reference answered a plain recursion of
+19 000 levels and one of 199 through `pcall`, and answers "stack overflow" errors past its
+limits where the engine misses). No more scripts run at once than half of
 the processors; on a multi-threaded runtime a running script hands the worker's other tasks
 over first (`block_in_place`, so connections must not be served from inside a `LocalSet`).
 What goes over a bound is a miss, and writes a script made before it was cut off stay.
@@ -148,11 +162,13 @@ What goes over a bound is a miss, and writes a script made before it was cut off
 ### ACL enforcement
 
 With `acl.denied`, a command is refused when the connection's user may not run it: command,
-category, subcommand and first-argument rules, key patterns with `%R~`/`%W~`, channel
-patterns and selectors, at dispatch, at `EXEC` (with its own texts), in scripts, and in
-`redis.acl_check_cmd`. Refusals are listed by `ACL LOG` (with `acl.log.denied`). A connection
-whose user is deleted, or whose channel permissions are revoked while it is subscribed, is
-closed when it next sends something.
+category, subcommand and first-argument rules, key patterns, channel patterns and selectors,
+at dispatch, at `EXEC` (with its own texts), in scripts, in `redis.acl_check_cmd` and when a
+blocked command is served. A key needs read permission (`%R~`) only where the command reads or
+returns what it holds, write permission (`%W~`) only where it adds, changes or removes; a
+command that only asks about a key takes either. Refusals are listed by `ACL LOG` (with
+`acl.log.denied`). A connection whose user is deleted, or whose channel permissions are
+revoked while it is subscribed, is closed when it next sends something.
 
 ### Abuse paths: never carried out
 
@@ -168,7 +184,7 @@ The engine records each of these in full and does none of them.
 - **`MODULE LOAD path`.** The engine records the path and arguments in a `ModuleLoad` event. Nothing is loaded.
 - **`EVAL`, `EVALSHA`, `FCALL` and `SCRIPT LOAD`.**
   - The engine computes the script's SHA-1 and records keys and arguments in a `Script` event.
-  - A `recorded` entry with `script_sha` answers the call. Otherwise, with `data_types.lua`, the script is compiled and run by the engine's own interpreter (see below); without it, only one `return` of a constant, of `KEYS`/`ARGV` or of one `redis.call`/`pcall` is answered and the sandbox refusals are reproduced. Anything else is a miss.
+  - A `recorded` entry with `script_sha` answers an `EVAL` of that script (and an `EVALSHA` once the script is in the cache). Otherwise, with `data_types.lua`, the script is compiled and run by the engine's own interpreter (see below); without it, only one `return` of a constant, of `KEYS`/`ARGV` or of one `redis.call`/`pcall` is answered and the sandbox refusals are reproduced. Anything else is a miss.
   - `EVALSHA` of an unknown digest gets `errors.noscript`.
 - **`MIGRATE`.** The target and any `AUTH`/`AUTH2` credentials are recorded. No connection is made: with an existing key the client gets the captured "cannot connect" text (or "cannot read" when it names the decoy itself) after the command's timeout, at most `limits.max_wait_ms`.
 - **`DEBUG`, `FLUSHALL`, `FLUSHDB`, `BGREWRITEAOF`, `CLIENT KILL`, `MIGRATE`, `SYNC` and `PSYNC`.** These raise an `Admin` event. Flushes affect only the principal's overlay.
@@ -217,7 +233,7 @@ Templates accept the placeholders in `template::KNOWN`, and `{{`/`}}` for litera
 | `replication` | Optional: `replid`, `new_replid?`, `fullresync` (`{replid}`, `{offset}`), `fullresync_delay?`, `payload_delay?`, `diskless?: {delay, mark}`, `keepalive?: {hex, period_ms}`, `aux?` (default `persistence.aux`), `ping?: {command, first, period_ms}`, `replconf?: [{option, reply?}]` (no reply: silent), `propagate?: {select, rewrite?}` (`rewrite`: stream what changed, not the command as sent), `link_commands?`, `replica_line?`, `replica_role?`; `diskless` also `reply_after_delay?`, `stream_after_ack?`; `keepalive` also `immediately?`, `resync?`, `max_payload_bytes?` (64 MiB) |
 | `acl` | Optional: `users: [{name, rules}]`, `list_line` (`{name}`, `{acl_rules}`), `rule_order?`, `getuser_fields`, `new_user_rules?`, `bad_rule?`, `rule_errors?` (one reply per kind of refused rule; with it rules are validated and selectors are kept), `denied?: {command, key, channel, exec_command?, exec_key?, exec_channel?, script}` (with it permissions are enforced), `categories?`, `bad_username?`, `list_reset_channels?`, `delete_default?`, `delete_closes?`, `log?: {fields, auth_reason, auth_context, auth_object, group_ms?, group_scan?, default_count?, denied?}`, `max_users?` (64), `max_rules?` (64), `max_log?` (128) |
 | `maxmemory` | Optional: `{used, param?}`: the used-memory template and the limit's parameter (`maxmemory`) |
-| `limits` | Bulk, multibulk and inline sizes; query buffer; output buffer; input bytes; commands; recorded-argument size and count; MULTI queue; subscriptions; persistence bytes; scripts; `max_pipeline` (optional, default 1024); `max_state_value` (optional, default 4096: longest value kept in server-wide state); `max_blocked_per_key` (optional, default 1024); `max_wait_ms` (optional, default 60000: longest `WAIT`, `WAITAOF` or `MIGRATE` blocks); `max_script_steps` (optional, default 200000), `max_script_memory` (optional, default 1 MiB), `max_script_ms` (optional, default 250: wall clock of one script) |
+| `limits` | Bulk, multibulk and inline sizes; query buffer; output buffer; input bytes; commands; recorded-argument size and count; MULTI queue; subscriptions; persistence bytes; scripts; `max_pipeline` (optional, default 1024); `max_state_value` (optional, default 4096: longest value kept in server-wide state); `max_blocked_per_key` (optional, default 1024); `max_wait_ms` (optional, default 60000: longest `WAIT`, `WAITAOF` or `MIGRATE` blocks); `max_script_steps` (optional, default 200000), `max_script_memory` (optional, default 1 MiB), `max_script_ms` (optional, default 250: wall clock of one script), `max_script_cache_bytes` (optional, default 128 KiB: script sources kept in one scope), `max_slowlog_bytes` (optional, default 256 KiB: slow log entries of one scope) |
 | `timeouts` | `idle_secs` (0: none), `session_secs`, `write_secs` |
 | `pacing` | `command` and `miss` delay ranges (optional) |
 
@@ -232,6 +248,7 @@ The seed is a YAML descriptor (see `tests/fixtures/illustrative-seed.yaml`):
 - `note` and `databases: [{db, keys: [...]}]`.
 - Each key is one of `string`, `string_hex`, `hash`, `list` or `set`, with an optional `ttl_secs`. A seed TTL re-arms: the key shows a countdown but never expires.
 - `StoreLimits` bounds principals (least recently used evicted), overlay keys and overlay bytes per principal.
+- Server-wide state is bounded apart from the keyspace: the script cache (`limits.max_scripts` entries, `limits.max_script_cache_bytes`) and the slow log (`limits.max_slowlog_bytes`, however its `CONFIG` parameters are set; an entry keeps at most 64 arguments of 1 KiB). `Store`'s shared state keeps at most `max_principals` scopes, so the worst case is that many times these figures.
 - A write that would exceed the bounds gets `errors.oom` and an `OverlayFull` anomaly.
 
 ## Telemetry
@@ -272,10 +289,10 @@ Every `RedisEvent` has `seq`, `elapsed_ms` and a typed, serde-serialisable `kind
   the order of randomly chosen members excepted). The differences are listed in `known()` with
   their cause; a listed one that starts to match fails the test. A property test throws random
   arguments at every one of these commands.
-- **S16 to S27** (no Docker; `PROVENANCE.md`): `captured_groups.rs`, `captured_hashes.rs`,
+- **S16 to S28** (no Docker; `PROVENANCE.md`): `captured_groups.rs`, `captured_hashes.rs`,
   `captured_dump.rs`, `captured_geo.rs`, `captured_digest.rs`, `captured_arguments.rs`,
-  `captured_scripts.rs`, `captured_usage.rs`, `captured_acl.rs` and `captured_cluster.rs`
-  replay the sessions recorded on an x86_64 server and compare every reply byte for byte, after
+  `captured_scripts.rs`, `captured_usage.rs`, `captured_acl.rs`, `captured_cluster.rs` and
+  `captured_keys.rs` replay the sessions recorded on an x86_64 server and compare every reply byte for byte, after
   the normalisations each file states (times, client lines, random outputs); the replies that
   differ are listed in the file with their cause.
 - **`tests/core_commands.rs`** (no Docker): unblocking, `SWAPDB` waking waiters, `MIGRATE`
@@ -313,6 +330,7 @@ Every `RedisEvent` has `seq`, `elapsed_ms` and a typed, serde-serialisable `kind
 - Errors inside an ACL selector other than unknown names, syntax and a pattern after `~*`
   (those three were observed).
 - Parts of the `MEMORY USAGE` model (see PROVENANCE.md).
+- The bounds on the slow log, the script cache and script nesting are the engine's own.
 - The `illustrative-*` fixtures (marked UNVERIFIED) used by the older tests.
 
 ## Known gaps
@@ -323,10 +341,13 @@ Differences from the reference that remain, each one a choice not to act or a mo
   client can recognise the decoy by one of them, since the reference answers them. Each raises
   a `Miss` event.
   - `MOVE`; `FAILOVER`; `PFDEBUG`, `PFSELFTEST`; `XNACK`, `XCFGSET`, `XIDMPRECORD`;
-    `LATENCY HISTOGRAM` of no name or of a command's name.
-  - The array commands (`AR…`), set member expiry (`SADDEX`, `SEXPIRE…`, `STTL…`), `ZMOVE`,
-    `LMOVEM`, `BLMOVEM`, `BZMOVE`, `ZMOVEMEMBER`, `SDIFFCARD`, `SUNIONCARD`, `INCREX`,
-    `TRIMSLOTS`, and vector set writes (`VADD`, `VSIM`, `VRANGE`).
+    `LATENCY HISTOGRAM` of no name or of a command's name; `MEMORY MALLOC-STATS`;
+    `HOTKEYS START` (the other subcommands answer as when nothing is tracked); `HIMPORT`;
+    `BACKUP` and `BLESS` beyond their help and refusals.
+  - The array commands (`AR…`), set member expiry (`SADDEX`, `SEXPIRE…`, `SPEXPIRE…`, `STTL`,
+    `SPTTL`, `SEXPIRETIME`, `SPEXPIRETIME`, `SPERSIST`), `ZMOVE`, `LMOVEM`, `BLMOVEM`,
+    `BZMOVE`, `ZMOVEMEMBER`, `SDIFFCARD`, `SUNIONCARD`, `INCREX`, `TRIMSLOTS`, and vector set
+    writes (`VADD`, `VSIM`, `VRANGE`).
   - Scripts that use what the interpreter does not reproduce or go over its bounds (the list
     is under "Scripts" above).
   - `ACL` rules the engine cannot decide, `LCS` of strings whose lengths multiply to more than
@@ -335,6 +356,13 @@ Differences from the reference that remain, each one a choice not to act or a mo
 - **Core commands that differ.** `PUBSUB` shows only the connection's own subscriptions, and
   `CLIENT LIST`/`KILL` only its own line, as `PUBLISH` reaches only itself. `CLIENT PAUSE`
   pauses nobody. `CLIENT TRACKING` is accepted and no invalidation is ever sent.
+- **`MEMORY STATS`** has the reference's fields; the figures of the process are the persona's,
+  and the tables of a database follow x86_64 sizes. A database whose keys were all deleted
+  loses its entry, which the server keeps. `MEMORY DOCTOR` answers as for an empty instance.
+- **Saved state.** A caller that saves a scope's server-wide state saves its script cache with
+  it (the slow log is kept in memory only): a caller that limits the size of what it saves
+  must allow for `limits.max_script_cache_bytes`, in base64. `INFO`'s
+  `number_of_cached_scripts` stays at its captured value.
 - **`MEMORY USAGE`** follows a model. A sorted set held in a tree is computed for members added
   one by one in score order: exact for a tree of one leaf but at about one count in a hundred,
   and for larger trees of members of one length; other histories leave a real tree emptier or

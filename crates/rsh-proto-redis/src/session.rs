@@ -21,6 +21,7 @@ use crate::keyspace::{Slot, Stored, View, glob_match, unix_ms};
 use crate::persona::{CommandSpec, ConfigParam, IntSpec, RedisPersona, ReplySpec, StatsKind};
 use crate::rdb::{self, RdbHeader};
 use crate::resp::{self, ProtoError, Value};
+use crate::state::CachedScript;
 use crate::template::Template;
 use crate::{RedisSummary, SERVICE};
 
@@ -539,7 +540,6 @@ pub(crate) struct Session {
     patterns: BTreeSet<Bytes>,
     shard: BTreeSet<Bytes>,
     monitor: bool,
-    scripts: Vec<(String, Bytes)>,
     /// The arguments that hold a reported secret (the command being run and those of an open
     /// transaction), by their place.
     masks: HashMap<(usize, usize), Mask>,
@@ -638,7 +638,6 @@ impl Session {
             patterns: BTreeSet::new(),
             shard: BTreeSet::new(),
             monitor: false,
-            scripts: Vec::new(),
             masks: HashMap::new(),
             login: Vec::new(),
             capa_eof: false,
@@ -837,12 +836,12 @@ impl Session {
         let by_sha = argv.first().is_some_and(|c| {
             c.eq_ignore_ascii_case(b"evalsha") || c.eq_ignore_ascii_case(b"evalsha_ro")
         });
-        let body = argv.get(1).filter(|_| by_sha).and_then(|sha| {
-            let sha = lossy(sha).to_ascii_lowercase();
-            self.scripts.iter().find(|(x, _)| *x == sha).map(|(_, b)| b)
-        });
+        let body = argv
+            .get(1)
+            .filter(|_| by_sha)
+            .and_then(|sha| self.cached_script(&lossy(sha).to_ascii_lowercase()));
         if let Some(body) = body {
-            let mut script = vec![Bytes::from_static(b"EVAL"), body.clone()];
+            let mut script = vec![Bytes::from_static(b"EVAL"), body];
             script.extend(argv.iter().skip(2).cloned());
             // Only what the arguments carry: the body's own literals were reported with it.
             found.extend(reportable(&script, max).into_iter().filter(|r| r.at >= 2));
@@ -1912,7 +1911,9 @@ impl Session {
             return self.reject(r);
         };
         let canon = spec.name.to_ascii_lowercase();
-        if !arity_ok(spec.arity, args.len()) {
+        // A subcommand is looked up first, and its own arity counts.
+        let container = !spec.subcommands.is_empty() && args.len() >= 2;
+        if !container && !arity_ok(spec.arity, args.len()) {
             self.stat_reject(&canon);
             // A module's command is named as the module registered it, whatever was typed:
             // as the command table lists it.
@@ -2507,8 +2508,15 @@ impl Session {
         Done::reply(self.build(&self.p.replies.reset, &[]))
     }
 
-    /// Captures a credential, asks the policy, and applies the verdict.
-    async fn credential(&mut self, user: Option<&[u8]>, pass: &[u8], via: &str) -> bool {
+    /// Captures a credential and asks the policy; the verdict is applied to the connection
+    /// when `apply` (the command is not refused for another reason).
+    async fn credential(
+        &mut self,
+        user: Option<&[u8]>,
+        pass: &[u8],
+        via: &str,
+        apply: bool,
+    ) -> bool {
         let form = if user.is_some() {
             AuthForm::UserPassword
         } else {
@@ -2571,6 +2579,7 @@ impl Session {
             self.mask(places);
         }
         match decision {
+            AuthDecision::Accept { .. } if !apply => false,
             AuthDecision::Accept { principal } => {
                 self.authed = true;
                 self.user = Some(username);
@@ -2659,8 +2668,11 @@ impl Session {
             3 if p.auth.users => (Some(arg(args, 1)), arg(args, 2)),
             _ => return Done::reply(self.err(&p.errors.syntax, "auth", args)),
         };
-        let accepted = self.credential(user, pass, "auth").await;
-        if !p.auth.required && user.is_none() && !self.default_guarded() {
+        // `AUTH <password>` when no password is asked for is refused whatever it holds: the
+        // connection keeps its user.
+        let configured = p.auth.required || user.is_some() || self.default_guarded();
+        let accepted = self.credential(user, pass, "auth", configured).await;
+        if !configured {
             return Done::reply(self.err(&p.auth.not_configured, "auth", args));
         }
         if accepted {
@@ -2718,7 +2730,7 @@ impl Session {
             }
         }
         if let Some((u, pw)) = &creds
-            && !self.credential(Some(u.as_slice()), pw, "hello").await
+            && !self.credential(Some(u.as_slice()), pw, "hello", true).await
         {
             return Done::reply(self.err(&p.auth.wrongpass, "hello", args));
         }
@@ -3428,9 +3440,7 @@ impl Session {
 
     fn expire(&mut self, canon: &str, args: &[Bytes]) -> Done {
         let p = Arc::clone(&self.p);
-        let Some(n) = parse_int(arg(args, 2)) else {
-            return Done::reply(self.err(&p.errors.not_integer, canon, args));
-        };
+        // The options are read before the time, as the server reads them.
         let (mut nx, mut xx, mut gt, mut lt) = (false, false, false, false);
         for a in args.iter().skip(3) {
             match upper(a).as_str() {
@@ -3438,7 +3448,16 @@ impl Session {
                 "XX" => xx = true,
                 "GT" => gt = true,
                 "LT" => lt = true,
-                _ => return Done::reply(self.err(&p.errors.syntax, canon, args)),
+                _ => {
+                    let spec = p
+                        .data_types
+                        .core
+                        .as_ref()
+                        .and_then(|c| c.expire_unsupported.as_ref());
+                    let vars: Vars = vec![("arg", raw_text(a))];
+                    let spec = spec.unwrap_or(&p.errors.syntax);
+                    return Done::reply(self.err_with(spec, canon, args, vars));
+                }
             }
         }
         if (nx && (xx || gt || lt)) || (gt && lt) {
@@ -3451,6 +3470,9 @@ impl Session {
             });
             return Done::reply(self.err(spec.unwrap_or(&p.errors.syntax), canon, args));
         }
+        let Some(n) = parse_int(arg(args, 2)) else {
+            return Done::reply(self.err(&p.errors.not_integer, canon, args));
+        };
         let millis = canon.starts_with('p');
         let absolute = canon.ends_with("at");
         // A time that does not fit is refused whether or not the key exists: in seconds, one
@@ -4662,15 +4684,55 @@ impl Session {
         }
     }
 
-    fn remember_script(&mut self, sha: &str, body: &Bytes) {
-        if self.scripts.iter().any(|(s, _)| s == sha) {
-            return;
-        }
-        if self.scripts.len() >= self.p.limits.max_scripts {
+    /// The script of `sha` (lower case) in the scope's cache.
+    fn cached_script(&self, sha: &str) -> Option<Bytes> {
+        self.with_state(|s| {
+            s.scripts
+                .iter()
+                .find(|c| c.sha == sha)
+                .map(|c| c.body.clone())
+        })
+    }
+
+    /// Caches a script for every connection of the scope. When the cache is full, the oldest
+    /// that only `EVAL` sent make room first, as the server evicts those.
+    fn remember_script(&mut self, sha: &str, body: &Bytes, loaded: bool) {
+        let max = self.p.limits.max_scripts;
+        let max_bytes = self.p.limits.max_script_cache_bytes;
+        // A longer script is never run, or does not fit at all.
+        if max == 0 || body.len() > max_bytes.min(script::MAX_SOURCE) {
             self.anomaly(AnomalyKind::ScriptCacheFull, sha);
             return;
         }
-        self.scripts.push((sha.to_owned(), body.clone()));
+        let evicted = self.with_state(|s| {
+            if let Some(old) = s.scripts.iter_mut().find(|c| c.sha == sha) {
+                old.loaded |= loaded;
+                return false;
+            }
+            s.scripts.push(CachedScript {
+                sha: sha.to_owned(),
+                body: body.clone(),
+                loaded,
+            });
+            let mut bytes: usize = s.scripts.iter().map(|c| c.body.len()).sum();
+            let mut evicted = false;
+            while s.scripts.len() > max || bytes > max_bytes {
+                // Never the one just added, which fits by itself.
+                let older = s.scripts.len().saturating_sub(1);
+                let at = s
+                    .scripts
+                    .iter()
+                    .take(older)
+                    .position(|c| !c.loaded)
+                    .unwrap_or(0);
+                bytes = bytes.saturating_sub(s.scripts.remove(at).body.len());
+                evicted = true;
+            }
+            evicted
+        });
+        if evicted {
+            self.anomaly(AnomalyKind::ScriptCacheFull, sha);
+        }
     }
 
     fn eval(&mut self, canon: &str, args: &[Bytes]) -> Done {
@@ -4694,14 +4756,22 @@ impl Session {
                 let sha = hex::encode(Sha1::digest(&first));
                 // A script that does not compile is not kept.
                 if self.script_refusal(&first).is_none() {
-                    self.remember_script(&sha, &first);
+                    self.remember_script(&sha, &first, false);
                 }
                 (Some(sha), Some(self.rec(&first)))
             }
             "evalsha" | "evalsha_ro" => (Some(lossy(&first).to_ascii_lowercase()), None),
             _ => (None, Some(self.rec(&first))),
         };
+        let by_sha = canon.starts_with("evalsha");
+        let cached = sha
+            .as_deref()
+            .filter(|_| by_sha)
+            .and_then(|s| self.cached_script(s));
+        let noscript = by_sha && cached.is_none();
         let recorded = match &sha {
+            // What was recorded of a script answers it, not the digest of one never sent.
+            Some(_) if noscript => None,
             Some(s) => p
                 .recorded
                 .iter()
@@ -4713,13 +4783,6 @@ impl Session {
                 .map(|r| &r.reply),
             None => self.find_recorded(&p, &up, args, false),
         };
-        let cached = sha.as_ref().and_then(|s| {
-            self.scripts
-                .iter()
-                .find(|(x, _)| x == s)
-                .map(|(_, body)| body.clone())
-        });
-        let noscript = canon.starts_with("evalsha") && recorded.is_none() && cached.is_none();
         // Without a recorded answer, the few scripts that can be run are.
         let computed = match (&sha, recorded) {
             (Some(s), None) if !noscript => {
@@ -4767,7 +4830,7 @@ impl Session {
                 let sha = hex::encode(Sha1::digest(&body));
                 let refusal = self.script_refusal(&body);
                 if refusal.is_none() {
-                    self.remember_script(&sha, &body);
+                    self.remember_script(&sha, &body, true);
                 }
                 self.emit(RedisEventKind::Script {
                     command: "SCRIPT LOAD".into(),
@@ -4781,25 +4844,24 @@ impl Session {
                 Done::reply(refusal.unwrap_or_else(|| bulk(Bytes::from(sha))))
             }
             "EXISTS" => {
-                let p = Arc::clone(&self.p);
-                let v = args
+                let asked: Vec<String> = args
                     .iter()
                     .skip(2)
-                    .map(|s| {
-                        let s = lossy(s).to_ascii_lowercase();
-                        let known = self.scripts.iter().any(|(x, _)| *x == s)
-                            || p.recorded.iter().any(|r| {
-                                r.script_sha
-                                    .as_deref()
-                                    .is_some_and(|x| x.eq_ignore_ascii_case(&s))
-                            });
-                        Value::Integer(i64::from(known))
-                    })
+                    .map(|s| lossy(s).to_ascii_lowercase())
                     .collect();
+                let v = self.with_state(|state| {
+                    asked
+                        .iter()
+                        .map(|s| {
+                            let known = state.scripts.iter().any(|c| c.sha == *s);
+                            Value::Integer(i64::from(known))
+                        })
+                        .collect()
+                });
                 Done::reply(Reply::V(Value::Array(v)))
             }
             "FLUSH" => {
-                self.scripts.clear();
+                self.with_state(|s| s.scripts.clear());
                 Done::reply(self.ok())
             }
             _ => self.miss(canon, args),

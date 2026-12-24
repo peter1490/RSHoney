@@ -89,3 +89,41 @@ async fn the_scripts_of_a_transaction_share_their_time() {
         ":4501500\r\n"
     );
 }
+
+/// Every way a script can call itself, through the library functions and metamethods too,
+/// ends at the bound on nesting: the process stays, and so does the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_that_calls_itself_ends_at_the_nesting_bound() {
+    let h = harness();
+    let p = persona(10_000);
+    let (mut a, _a) = join(&h, &p);
+    let parens = format!(
+        "local function f() return {}f(){} end return f()",
+        "(".repeat(150),
+        ")".repeat(150)
+    );
+    for script in [
+        "local t = setmetatable({}, {__tostring = tostring}) return tostring(t)",
+        "local t = setmetatable({}, {__call = pcall}) return t()",
+        "local t = setmetatable({}, {__call = pcall, __index = pcall}) return t.x",
+        "local t = setmetatable({}, {__call = pcall, __newindex = pcall}) t.x = 1",
+        "local t = setmetatable({}, {__call = tostring, __tostring = tostring}) return t()",
+        "local function f() local t = setmetatable({}, {__tostring = f}) return tostring(t) end return f()",
+        "local function c() local t = {2, 1} table.sort(t, c) return true end c()",
+        "local function f() return string.gsub('a', 'a', f) end return f()",
+        "local function f() table.foreach({1}, f) end f()",
+        "local t = setmetatable({}, {__index = function(t, k) return t[k] end}) return t.x",
+        "local function f() local ok, v = pcall(f) if not ok then error(v, 0) end return v end return f()",
+        "local function f() return 1 + f() end return f()",
+        "local function f() return {{{{{{f()}}}}}} end return f()",
+        &parens,
+    ] {
+        let reply = s(&a.call(&["EVAL", script, "0"]).await);
+        assert!(reply.starts_with('-'), "{script}: {reply}");
+        assert_eq!(s(&a.call(&["PING"]).await), "+PONG\r\n", "{script}");
+    }
+    // Recursion as deep as scripts write it answers, as the reference does.
+    let deep = "local function f(n) if n == 0 then return 0 end return 1 + f(n - 1) end \
+                return f(100)";
+    assert_eq!(s(&a.call(&["EVAL", deep, "0"]).await), ":100\r\n");
+}

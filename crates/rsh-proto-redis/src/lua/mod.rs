@@ -356,8 +356,16 @@ fn library(it: &mut Interp<'_>, name: &str, fields: &[String]) -> Run<usize> {
         t.set(&Val::str(field), value);
     }
     t.readonly = true;
-    t.unordered = true;
+    ordered(it.spec, name, &mut t);
     it.table(t)
+}
+
+/// Gives a table of the sandbox the reference's order of its keys, when the persona has it.
+fn ordered(spec: &LuaSpec, name: &str, t: &mut Table) {
+    match spec.walk_order.get(name) {
+        Some(order) => t.order = order.iter().map(|k| Rc::from(k.as_bytes())).collect(),
+        None => t.unordered = true,
+    }
 }
 
 /// The globals of a script (`arguments`: `KEYS` and `ARGV`), of a function, or of a library
@@ -365,8 +373,9 @@ fn library(it: &mut Interp<'_>, name: &str, fields: &[String]) -> Run<usize> {
 fn environment(it: &mut Interp<'_>, loading: bool, arguments: Option<[&[Bytes]; 2]>) -> Run<()> {
     let spec = it.spec;
     let mut globals = Table::default();
-    (globals.readonly, globals.strict, globals.unordered) = (true, true, true);
+    (globals.readonly, globals.strict) = (true, true);
     if loading {
+        globals.unordered = true;
         let id = library(it, "redis", &spec.load_redis)?;
         if let Some(t) = it.tables.get_mut(id) {
             t.strict = true;
@@ -400,6 +409,11 @@ fn environment(it: &mut Interp<'_>, loading: bool, arguments: Option<[&[Bytes]; 
                 },
             };
             globals.set(&Val::str(name), value);
+        }
+        // A function's globals are not the script's: their order is not known.
+        match arguments {
+            Some(_) => ordered(spec, "_G", &mut globals),
+            None => globals.unordered = true,
         }
     }
     let at = it.globals;

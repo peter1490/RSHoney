@@ -100,6 +100,10 @@ pub struct LuaSpec {
     pub globals: Vec<String>,
     /// The fields of the globals that are tables, by name.
     pub libraries: std::collections::BTreeMap<String, Vec<String>>,
+    /// The order in which `next` and `pairs` walk the tables of the sandbox, by table name
+    /// (`_G`: the globals). Optional: walking a table without an order is the miss.
+    #[serde(default)]
+    pub walk_order: std::collections::BTreeMap<String, Vec<String>>,
     /// The members of libraries that are texts, by `library.member`.
     #[serde(default)]
     pub constants: std::collections::BTreeMap<String, String>,
@@ -418,6 +422,44 @@ pub struct LuaRuntimeSpec {
     pub concat_value: String,
     /// `assert` without a message.
     pub assertion: String,
+    /// A method call that refuses its receiver: `{function}`, `{detail}`. Optional: the
+    /// text of `bad_argument` with index 0.
+    #[serde(default)]
+    pub bad_self: Option<String>,
+    /// `select` with a position before the first argument. Optional: the miss.
+    #[serde(default)]
+    pub select_range: Option<String>,
+    /// `table.insert` with fewer than two or more than three arguments. Optional: the miss.
+    #[serde(default)]
+    pub insert_arguments: Option<String>,
+    /// `string.format` with more flags than there are. Optional: the miss.
+    #[serde(default)]
+    pub format_flags: Option<String>,
+    /// A pattern that does not read. Optional: the miss.
+    #[serde(default)]
+    pub patterns: Option<Box<LuaPatternSpec>>,
+}
+
+/// The errors of the string patterns.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaPatternSpec {
+    /// The pattern ends with `%`.
+    pub ends_with_escape: String,
+    /// A set without `]`.
+    pub missing_bracket: String,
+    /// More captures than are held.
+    pub too_many_captures: String,
+    /// `)` without a capture.
+    pub invalid_capture: String,
+    /// `%b` without its two characters.
+    pub unbalanced: String,
+    /// `%f` without a set.
+    pub frontier: String,
+    /// A reference to a capture there is not.
+    pub capture_index: String,
+    /// A capture that is not closed.
+    pub unfinished: String,
 }
 
 /// The errors of the `redis` functions, whole.
@@ -446,6 +488,12 @@ pub struct LuaServerSpec {
     pub reply_type: String,
     /// `redis.setresp` of another version than 2 and 3.
     pub resp_version: String,
+    /// `redis.set_repl` with another number of arguments than one. Optional: accepted.
+    #[serde(default)]
+    pub repl_arguments: Option<String>,
+    /// `redis.set_repl` of flags there are not. Optional: accepted.
+    #[serde(default)]
+    pub repl_flags: Option<String>,
     /// `redis.acl_check_cmd` of a command the server does not have. Optional: the miss.
     #[serde(default)]
     pub acl_check_command: Option<String>,
@@ -680,8 +728,16 @@ pub struct CoreSpec {
     pub getkeys_command: ReplySpec,
     /// `COMMAND GETKEYS` with the wrong number of arguments.
     pub getkeys_arity: ReplySpec,
+    /// `EXPIRE` and its forms with an option the server does not know (`{arg}`). Optional:
+    /// the syntax error.
+    #[serde(default)]
+    pub expire_unsupported: Option<ReplySpec>,
     /// `COMMAND GETKEYS` of a command without keys.
     pub getkeys_none: ReplySpec,
+    /// `COMMAND GETKEYS` of a command line none of whose keys can be read. Optional:
+    /// `getkeys_none`.
+    #[serde(default)]
+    pub getkeys_invalid: Option<ReplySpec>,
     /// `SLOWLOG GET` with a count below -1.
     pub slowlog_count: ReplySpec,
     /// A subcommand with more arguments than it reads (`{arg}` the subcommand as sent).
@@ -758,8 +814,32 @@ pub struct CoreSpec {
     pub library_name_chars: ReplySpec,
     /// `FUNCTION DELETE` of an unknown library.
     pub library_not_found: ReplySpec,
+    /// `FUNCTION RESTORE`, and more shebang lines `FUNCTION LOAD` refuses. Optional:
+    /// without it neither is answered.
+    #[serde(default)]
+    pub function_libraries: Option<Box<FunctionTexts>>,
     /// `FCALL` of an unknown function.
     pub function_not_found: ReplySpec,
+}
+
+/// Errors of `FUNCTION RESTORE` and of shebang lines.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionTexts {
+    /// A shebang line that does not end or cannot be split into words.
+    pub invalid_metadata: ReplySpec,
+    /// A word of the shebang line other than `name=` (`{arg}`).
+    pub unknown_metadata: ReplySpec,
+    /// `name=` given twice.
+    pub name_twice: ReplySpec,
+    /// `FUNCTION RESTORE APPEND` of a library that is loaded (`{arg}`).
+    pub restore_exists: ReplySpec,
+    /// A payload that holds something else than libraries.
+    pub not_function: ReplySpec,
+    /// A payload of libraries in the format before the release of functions.
+    pub pre_ga: ReplySpec,
+    /// A library of a payload that cannot be read.
+    pub bad_payload: ReplySpec,
 }
 
 /// `BITFIELD` errors.
@@ -1111,6 +1191,43 @@ pub struct ObjectSpec {
     pub embstr_max_total: usize,
     /// How `MEMORY USAGE` of a key is computed.
     pub memory: MemoryModel,
+    /// `MEMORY STATS`. Optional: the miss.
+    #[serde(default)]
+    pub stats: Option<MemoryStatsSpec>,
+}
+
+/// `MEMORY STATS`: its fields in order, and what the tables of a database take.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryStatsSpec {
+    /// `[name, reply]` in order. What the server works out from the others is computed:
+    /// `dataset.bytes`, `dataset.percentage`, `peak.percentage`, `overhead.total`,
+    /// `overhead.db.hashtable.lut`, `keys.count` and `keys.bytes-per-key` (their replies
+    /// here are not read).
+    pub fields: Vec<(String, ReplySpec)>,
+    /// The entries `db.N` of the databases that hold keys stand before this field.
+    pub databases_before: String,
+    /// Fields that are doubles. The server holds them in single precision: a reply here
+    /// that is text is read as such a number and written in full.
+    pub doubles: Vec<String>,
+    /// The names of a database's entries: its table of keys, of expiring keys, and of
+    /// blessed keys (always empty).
+    pub table_names: [String; 3],
+    /// Bytes of a table with no entry.
+    pub empty_table: u64,
+    /// Bytes of the table of keys beside its slots and entries.
+    pub keys_table: u64,
+    /// Bytes of one entry of the table of keys.
+    pub per_key: u64,
+    /// The same for the table of expiring keys.
+    pub expires_table: u64,
+    /// Bytes of one expiring key.
+    pub per_expiry: u64,
+    /// Bytes of one slot.
+    pub slot_bytes: u64,
+    /// Slots of the smallest table; a larger one has the next power of two above its
+    /// entries.
+    pub min_slots: u64,
 }
 
 /// The names `OBJECT ENCODING` answers.
