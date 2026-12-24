@@ -83,7 +83,7 @@ by_protocol: { imaps: { persona: ..., tls: ... } }
 tls: { tls_persona: illustrative-modern, certificate: mail }
 ntlm_persona: illustrative-standalone-server   # required iff the persona offers AUTH=NTLM
 store: illustrative-mailbox             # mailbox-seed
-store_limits:                           # rsh_proto_mailbox::StoreLimits, every field required
+store_limits:                           # rsh_proto_mailbox::StoreLimits, all required but the last
   max_principals: 64
   append_bytes_per_principal: 4194304
   folders_per_principal: 64
@@ -91,6 +91,7 @@ store_limits:                           # rsh_proto_mailbox::StoreLimits, every 
   keywords_per_folder: 32
   flags_per_message: 16
   folder_name_max: 255
+  overlay_bytes_per_principal: 33554432 # memory a principal's changes may hold (default 32 MiB)
 bridge: { event_queue: 1024 }
 ```
 
