@@ -13,7 +13,7 @@ This file says where each persona value was observed and which values no client 
 | Image | `rshlab/xrdp:0.10.1-3.1-deb13u2`, local build, id `sha256:90fbbd4d62fee2ffb927b42502c1bb77d74a046bf7d44a88573d4a888b426860`, amd64, created 2026-12-23T21:26:38Z |
 | Configuration | the package's `xrdp.ini` (`security_layer=negotiate`, `crypt_level=high`), changed per variant as below |
 | Clients | a scripted client written for this capture (`capture/rdp.py`, `capture/capture.py`), FreeRDP `3.15.0+dfsg-2.1+deb13u3`, rdesktop `1.9.0-2+b2`, nmap `7.95+dfsg-3`, on the lab network; client image id `sha256:701ead3821e079334a58de54498bf15b766099d53c15a12eafdb7bd3515a2458` |
-| Captured | 2026-12-24, 05:26 to 05:55 UTC |
+| Captured | 2026-12-24, 13:18 to 14:14 UTC |
 
 Variants of the one image, and the persona compiled from each:
 
@@ -29,28 +29,32 @@ Variants of the one image, and the persona compiled from each:
 
 ```sh
 lab/up.sh xrdp-0.10.1                                    # builds the image
-lab/refs/xrdp-0.10.1/capture/run.sh $OUT                 # all groups, then gateway.json
-python3 make_fixtures.py $OUT                            # writes this directory
+lab/refs/xrdp-0.10.1/capture/run.sh $FULL                # all groups, then gateway.json
+lab/refs/xrdp-0.10.1/capture/run.sh $AGAIN --only early,again
+GATEWAY_ONLY=1 lab/refs/xrdp-0.10.1/capture/run.sh $CLIENTS --only freerdp,rdesktop,nmap
+python3 make_fixtures.py $CLIENTS $AGAIN $FULL           # writes this directory
 ```
 
-The committed files were written from one full run of `run.sh` (all groups and
-`gateway.json`) and one `--only full` run over the same images and the same RSA key, made
-for the conversation without a negotiation request (`full-rdp-no-neg-request`):
-`make_fixtures.py` takes both directories and keeps the first copy of a scenario id.
+The committed files come from one full run and two later runs of some groups over the same
+images and the same RSA key. The full run had recorded only the first records of some answers,
+and so had lost the Disconnect Provider Ultimatum that ends some conversations of `early` and
+`again` and the end of what FreeRDP was sent; the capture was changed to keep them.
+`make_fixtures.py` keeps the first copy of a scenario id.
 
 ## Files
 
 | File | What |
 |---|---|
 | `persona*.yaml` | the engine personas, written by `make_fixtures.py` |
-| `transcripts.json` | 468 scripted conversations: client and server bytes (the plaintext inside TLS), closes and TLS starts; for a refused TLS handshake, the raw ClientHello, alert and what follows it. Server output after the finalisation graphics marker is not kept, except the Disconnect Provider Ultimatum, Shutdown Denied, a repeated finalisation, a channel's data, a fast-path synchronize and, under standard security, the headers and length of Shutdown Denied |
-| `clients.json` | what FreeRDP, rdesktop and nmap said (nmap's service name column is dropped where no version was probed: it follows the port number); for FreeRDP and rdesktop through the gateway, the server's records up to the update synchronize and the channel data after it. Each was run on port 3389 and, `target: gateway`, through the lab gateway on another port. Also how long idle connections stayed open |
+| `transcripts.json` | 643 scripted conversations: client and server bytes (the plaintext inside TLS), closes and TLS starts; for a refused TLS handshake, the raw ClientHello, alert and what follows it. Drawing after the update synchronize is not kept; the Disconnect Provider Ultimatum, Shutdown Denied, a repeated finalisation, a channel's data, a fast-path synchronize, a repeated licence and its Demand Active are. Under standard security, what is encrypted after drawing that was not kept is recorded as headers and length only (`s_head`): the key stream has moved on |
+| `clients.json` | what FreeRDP, rdesktop and nmap said (nmap's service name column is dropped where no version was probed: it follows the port number); for FreeRDP and rdesktop through the gateway, the server's records up to the update synchronize and what it sends on static channels after it, the drawing and the graphics dynamic channel left out. Each was run on port 3389 and, `target: gateway`, through the lab gateway on another port. Also how long idle connections stayed open |
 | `make_fixtures.py` | the generator |
 
 ## Persona fields and where they were observed
 
 Scenario ids are those of `transcripts.json`. Every one of them except `tls-1.0-only` and
-`tls-1.1-only` is replayed byte for byte by `tests/replay_xrdp.rs` (466 conversations).
+`tls-1.1-only` is replayed by `tests/replay_xrdp.rs` (641 conversations), every kept server
+byte compared but for the `s_head` records.
 
 | Persona field | Observed in |
 |---|---|
@@ -91,7 +95,15 @@ Scenario ids are those of `transcripts.json`. Every one of them except `tls-1.0-
 | `activation.finalisation` `static_channel` `drdynvc` | `act-*-drdynvc*`, `act-*-compression-drdynvc`, `caps-tls-dynvc-gfx`, `freerdp-*` and `rdesktop-tls-wrong` records: once, whatever the case of the name, after the update synchronize |
 | `activation.fast_path_compression_flag` | `act-*-compression*` (`00800783000000`) |
 | `activation.reading.*` | `odd-{tls,rdp}-{before,after}-*`: which odd PDUs are ignored, which end the connection (under standard security the server only falls silent), several Share PDUs in one packet, Font List flags 2 and 3 |
-| `limits.max_typed_credentials` | the honeypot's bound, not observed |
+| `framing.silent_once_active` | `huge-{tls,rdp}-{before,after}-*` |
+| `mcs.domain_sequence.exact_join_length` | `dom-{tls,rdp}-join-*` |
+| `before_client_info` | `ci-{tls,rdp}-*` (Client Info on other channels and after channel data, fast-path input and share PDUs), `ci-tls-encrypt-flag*`, `ci-tls-exchange-*`; the two exchange lengths also from the source (`xrdp_sec.c`) |
+| `activation.reading.channel_zero_is_io` | `act-tls-channel-zero`, `ci-*-channel-zero` |
+| `activation.reading.capability_reading` | `caps-slow*`, `caps-fast-then-slow`, `caps-general-dup*`, `caps-combined-length-*`, `caps-count-*`, `caps-*-cut`, `caps-set-length-*`, `caps-unknown-empty`, `caps-none`; the minimum length of each set from the source (`xrdp_caps.c`): the probes show that a set below it ends the reading, not each boundary |
+| `activation.dynamic_channels` | `dvc-*` (versions 1 to 4 and 0, clients with and without the graphics pipeline, create responses, close, odd forms) and the FreeRDP records of `clients.json` |
+| `activation.repeated_client_info` | `act-{tls,rdp}-info-again*` |
+| `activation.hold.end_key` | `key-esc-*` |
+| `limits.max_typed_credentials`, `max_repeated_client_info` | the honeypot's bounds, not observed |
 | `endings` (nothing), `hold` | `act-idle-90s`, `logon-*` |
 
 ## Not observed
@@ -108,8 +120,16 @@ Scenario ids are those of `transcripts.json`. Every one of them except `tls-1.0-
   Ultimatum in clear (`15030200020246` then `0300000902f0802180` for TLS 1.1); this engine
   cannot, because `TlsUpgrader` does not give the stream back when a handshake fails. The two
   conversations are not replayed.
-- What is in the data a client sends on a virtual channel: the reference's answer to it
-  (the `drdynvc` capability response) was not provoked.
+- Of what a client sends on virtual channels only `drdynvc` was probed (`dvc-*`). After a
+  capability response of version 2 or 3 the reference sends a Create Request for
+  `Microsoft::Windows::RDS::DisplayControl`, behind one for
+  `Microsoft::Windows::RDS::Graphics` for a client that takes the graphics pipeline at 32 bits
+  per pixel, and after a successful response for DisplayControl that channel's capabilities.
+- What follows a capability advertisement on the Graphics channel (the confirmation and the
+  login window drawn over that channel) is not reproduced. In the FreeRDP runs DisplayControl's
+  capabilities came behind that drawing.
+- The log window the reference shows after a failed login: the engine keeps ignoring Escape
+  there, also once that window is closed.
 - The login window: the reference draws it after the finalisation and checks what is typed
   there or sent with `INFO_AUTOLOGON` through PAM. The engine draws nothing.
 

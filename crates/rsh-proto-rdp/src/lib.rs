@@ -34,6 +34,7 @@
 )]
 
 pub mod codec;
+mod drdynvc;
 mod engine;
 pub mod events;
 mod io;

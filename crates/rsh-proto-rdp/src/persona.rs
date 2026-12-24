@@ -51,6 +51,29 @@ pub struct RdpPersona {
     /// `None`: close without answering.
     #[serde(default)]
     pub client_disconnect_reply: Option<u8>,
+    /// What the server does with what comes between the domain sequence and the Client Info
+    /// PDU when it reads it with its general receive loop. `None`: only the Security Exchange
+    /// and the Client Info PDU on the I/O channel are taken there; anything else is refused.
+    #[serde(default)]
+    pub before_client_info: Option<BeforeClientInfoPersona>,
+}
+
+/// The receive loop of a server that reads, before the Client Info PDU, whatever it reads after
+/// it: a Client Info PDU is taken on any channel, data on other channels than the I/O channel
+/// (and channel 0) is passed over, fast-path input is read, and the Share Control PDUs of the
+/// I/O channel and of channel 0 are processed as after the Demand Active PDU
+/// ([`ActivationPersona`], when there is one).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BeforeClientInfoPersona {
+    /// `securityExchangeLength` values of a Security Exchange PDU that is passed over under
+    /// enhanced security, where there is nothing to exchange. The value counts 8 octets of
+    /// padding that need not be there. Any other value, or a PDU cut shorter, is refused.
+    #[serde(default)]
+    pub ignored_exchange_lengths: Vec<u32>,
+    /// Under enhanced security, a PDU that claims to be encrypted is read as it is.
+    #[serde(default)]
+    pub ignore_encrypt_flag: bool,
 }
 
 /// How the server finds the end of a client packet.
@@ -67,6 +90,10 @@ pub enum Framing {
     FirstByte {
         /// Longest packet accepted (at least 4).
         max_length: u16,
+        /// Once the activation is complete, a packet longer than `max_length` ends the
+        /// connection without a word instead of with the violation's reaction.
+        #[serde(default)]
+        silent_once_active: bool,
     },
 }
 
@@ -628,6 +655,10 @@ pub struct DomainSequence {
     /// the initiator the client wrote.
     #[serde(default)]
     pub confirm_assigned_initiator: bool,
+    /// Under enhanced security a Channel Join Request is five bytes, seven when its choice
+    /// octet has the option bit `0x02`; any other length is refused.
+    #[serde(default)]
+    pub exact_join_length: bool,
 }
 
 /// GCC Conference Create Response fields.
@@ -767,10 +798,19 @@ pub struct LimitsPersona {
     /// Credentials reported from typed text per connection, at most.
     #[serde(default = "default_max_typed_credentials")]
     pub max_typed_credentials: u32,
+    /// Client Info PDUs after the first one that are answered
+    /// ([`ActivationPersona::repeated_client_info`]) or, where the persona refuses them,
+    /// reported as credentials, at most.
+    #[serde(default = "default_max_repeated_client_info")]
+    pub max_repeated_client_info: u32,
 }
 
 fn default_max_typed_credentials() -> u32 {
     32
+}
+
+fn default_max_repeated_client_info() -> u32 {
+    16
 }
 
 fn default_close_grace_ms() -> u64 {
@@ -1028,7 +1068,14 @@ impl RdpPersona {
         if let Some(a) = &self.activation {
             a.validate()?;
         }
-        if let Framing::FirstByte { max_length } = self.framing
+        if self
+            .before_client_info
+            .as_ref()
+            .is_some_and(|b| b.ignored_exchange_lengths.len() > 16)
+        {
+            return err("before_client_info: too many ignored_exchange_lengths".to_owned());
+        }
+        if let Framing::FirstByte { max_length, .. } = self.framing
             && max_length < 4
         {
             return err("framing.max_length below 4".to_owned());
@@ -1266,6 +1313,58 @@ pub struct ActivationPersona {
     /// compression octet (the data is sent uncompressed).
     #[serde(default)]
     pub fast_path_compression_flag: Option<u32>,
+    /// The dynamic virtual channels the server asks the client to open ([MS-RDPEDYC]), once a
+    /// finalisation step has sent its capabilities request on their static channel.
+    #[serde(default)]
+    pub dynamic_channels: Option<DynamicChannelsPersona>,
+    /// Under standard security, a later Client Info PDU is answered with the licensing and the
+    /// Demand Active PDU again. `None`: it is read as any other PDU.
+    #[serde(default)]
+    pub repeated_client_info: Option<RepeatedClientInfoPersona>,
+}
+
+/// The `drdynvc` part of a server: what it sends for the client's channel PDUs on the static
+/// channel `static_channel`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DynamicChannelsPersona {
+    /// Name of the static channel, compared without case; the first one of that name counts.
+    pub static_channel: String,
+    /// `version` values of the client's Capabilities Response after which the server asks for
+    /// its channels. Each such response asks again, with new channel ids.
+    pub capability_versions: Vec<u16>,
+    /// The channels asked for, in the order of the Create Requests.
+    pub channels: Vec<DynamicChannelPersona>,
+}
+
+/// One dynamic virtual channel the server asks for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DynamicChannelPersona {
+    /// Channel name, sent in the Create Request with its terminating zero.
+    pub name: String,
+    /// Only for a client whose `CS_CORE` `earlyCapabilityFlags` has one of these bits (the
+    /// flags are read when the client data is read by offset).
+    #[serde(default)]
+    pub client_early_capability_flag: Option<u16>,
+    /// Only for a client whose session colour depth is at least this.
+    #[serde(default)]
+    pub min_color_depth: Option<u16>,
+    /// DVC data sent once the client's Create Response reports the channel open. Empty: none.
+    #[serde(default, with = "hex_bytes")]
+    pub data_on_open: Vec<u8>,
+}
+
+/// A Client Info PDU after the first one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepeatedClientInfoPersona {
+    /// Once the Font List has been answered, the server ends the connection after the Demand
+    /// Active PDU, with a Disconnect Provider Ultimatum of this reason. This holds too for the
+    /// first Client Info PDU when the Font List came before it
+    /// ([`RdpPersona::before_client_info`]).
+    #[serde(default)]
+    pub end_after_font_list: Option<u8>,
 }
 
 /// How a server reads the client PDUs after its Demand Active PDU.
@@ -1275,6 +1374,9 @@ pub struct ActivationReading {
     /// Data on a channel that was not assigned is ignored instead of being refused.
     #[serde(default)]
     pub ignore_unknown_channels: bool,
+    /// Data on channel 0 is read as data on the I/O channel.
+    #[serde(default)]
+    pub channel_zero_is_io: bool,
     /// Every Share Control PDU of a Send Data Request is read, one after the other by its
     /// `totalLength`.
     #[serde(default)]
@@ -1307,6 +1409,29 @@ pub struct ActivationReading {
     /// reading without answering.
     #[serde(default)]
     pub deaf_after_bad_pdu_before_activation: bool,
+    /// The server reads the capability sets of a Confirm Active PDU one after the other and
+    /// only so far; fast-path output, once a General set it reaches says the client cannot
+    /// take it, stays off. `None`: the last Confirm Active and its last General set decide.
+    #[serde(default)]
+    pub capability_reading: Option<CapabilityReading>,
+}
+
+/// How far a server gets through the capability sets of a Confirm Active PDU: it reads
+/// `numberCapabilities` of them and stops at the first that is cut off or has too little data.
+/// `lengthCombinedCapabilities` is not looked at.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityReading {
+    /// The sets whose data the server needs a minimum of; a type not listed may have any.
+    pub minimum_data: Vec<CapabilityMinimum>,
+}
+
+/// The fewest bytes of data (after the four-byte header) a set of one type may have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityMinimum {
+    pub capability_type: u16,
+    pub length: u16,
 }
 
 /// `TS_MONITOR_LAYOUT_PDU` ([MS-RDPBCGR] 2.2.12.1).
@@ -1329,6 +1454,28 @@ pub struct HoldPersona {
     pub idle_ms: u64,
     /// Most client PDUs read while connected.
     pub max_client_pdus: u32,
+    /// A key that ends the session when pressed, as Cancel does at a login window.
+    #[serde(default)]
+    pub end_key: Option<EndKeyPersona>,
+}
+
+/// A key that ends a held session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndKeyPersona {
+    /// Its scancode, in slow-path or fast-path input.
+    pub scancode: u16,
+    /// Reason of the Disconnect Provider Ultimatum sent first. `None`: close without one.
+    #[serde(default)]
+    pub disconnect_reason: Option<u8>,
+    /// The key does nothing for a client whose Client Info `flags` have one of these bits
+    /// with a user name and a password: the server logs that client on by itself, and shows
+    /// another window.
+    #[serde(default)]
+    pub inert_with_info_flags: u32,
+    /// The key does nothing once `ENTER` has been pressed in the session.
+    #[serde(default)]
+    pub inert_after_enter: bool,
 }
 
 impl ActivationPersona {
@@ -1379,6 +1526,25 @@ impl ActivationPersona {
         }
         if self.reading.font_list_values.len() > 16 {
             return err("too many font_list_values");
+        }
+        if let Some(c) = &self.reading.capability_reading
+            && c.minimum_data.len() > 64
+        {
+            return err("too many capability minimums");
+        }
+        if let Some(d) = &self.dynamic_channels {
+            if d.static_channel.is_empty() || d.static_channel.len() > 7 {
+                return err("dynamic channels: static channel name of 1 to 7 bytes");
+            }
+            if d.capability_versions.len() > 16 || d.channels.len() > 16 {
+                return err("dynamic channels: too many versions or channels");
+            }
+            if d.channels
+                .iter()
+                .any(|c| c.name.is_empty() || c.name.len() > 128 || c.data_on_open.len() > 1500)
+            {
+                return err("dynamic channels: name of 1 to 128 bytes, at most 1500 data bytes");
+            }
         }
         Ok(())
     }

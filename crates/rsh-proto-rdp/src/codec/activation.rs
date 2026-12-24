@@ -315,14 +315,25 @@ fn read_header(r: &mut Reader<'_>) -> Result<ShareControlHeader, DecodeError> {
 fn parse_confirm_active(
     r: &mut Reader<'_>,
     header: ShareControlHeader,
+    ignore_combined_length: bool,
 ) -> Result<ConfirmActive, DecodeError> {
     let share_id = r.u32_le("confirm active shareId")?;
     let originator_id = r.u16_le("confirm active originatorId")?;
     let len_src = r.u16_le("confirm active lengthSourceDescriptor")?;
     let len_caps = r.u16_le("confirm active lengthCombinedCapabilities")?;
     let src = r.take(usize::from(len_src), "confirm active sourceDescriptor")?;
-    let caps = r.take(usize::from(len_caps), "confirm active capabilitySets")?;
     let mut oddities = Vec::new();
+    let caps = if ignore_combined_length {
+        if usize::from(len_caps) != r.remaining() {
+            oddities.push(format!(
+                "lengthCombinedCapabilities {len_caps}, {} bytes present",
+                r.remaining()
+            ));
+        }
+        r.take_rest()
+    } else {
+        r.take(usize::from(len_caps), "confirm active capabilitySets")?
+    };
     if !r.is_empty() {
         oddities.push(format!("{} bytes after the capability sets", r.remaining()));
     }
@@ -436,6 +447,16 @@ fn parse_data_pdu(r: &mut Reader<'_>) -> Result<ClientDataPdu, DecodeError> {
 
 /// Parses a client slow-path PDU (after any security header).
 pub fn parse_client_share_pdu(data: &[u8]) -> Result<ClientSharePdu, DecodeError> {
+    parse_client_share_pdu_with(data, false)
+}
+
+/// [`parse_client_share_pdu`] for a server that does not look at
+/// `lengthCombinedCapabilities` when `ignore_combined_length`: the capability sets are all that
+/// follows the source descriptor.
+pub fn parse_client_share_pdu_with(
+    data: &[u8],
+    ignore_combined_length: bool,
+) -> Result<ClientSharePdu, DecodeError> {
     let mut r = Reader::new(data);
     let header = read_header(&mut r)?;
     if header.total_length == FLOW_PDU_MARKER {
@@ -443,7 +464,7 @@ pub fn parse_client_share_pdu(data: &[u8]) -> Result<ClientSharePdu, DecodeError
     }
     match header.kind() {
         PDUTYPE_CONFIRMACTIVE => Ok(ClientSharePdu::ConfirmActive(Box::new(
-            parse_confirm_active(&mut r, header)?,
+            parse_confirm_active(&mut r, header, ignore_combined_length)?,
         ))),
         PDUTYPE_DATA => Ok(ClientSharePdu::Data(parse_data_pdu(&mut r)?)),
         _ => Ok(ClientSharePdu::Other { header }),

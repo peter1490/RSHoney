@@ -43,6 +43,9 @@ def load(directories):
 def is_update_sync(h, tls_seen):
     if h in FAST_PATH_SYNC:
         return True
+    # A client without fast-path output: an Update PDU whose updateType is Synchronize.
+    if len(h) == 72 and h[14:16] == "68" and h[56:58] == "02" and h.endswith("03000000"):
+        return True
     # Standard security: an encrypted fast-path PDU of 14 bytes, 15 with the compression
     # octet.
     return (h.startswith("80800e") and len(h) == 28) or (h.startswith("80800f") and len(h) == 30)
@@ -64,6 +67,11 @@ def is_finalisation(h):
     return (len(h), h[56:58]) in ((72, "1f"), (80, "14"), (80, "28"))
 
 
+def is_license_error(h):
+    # The licensing PDU on the I/O channel, sent in clear (flags 0x0280).
+    return len(h) == 68 and h[14:16] == "68" and h[20:24] == "03eb" and h[28:32] == "8002"
+
+
 def is_encrypted_shutdown_denied(h):
     # The same PDU under standard security: 44 bytes, SEC_ENCRYPT. The key stream has moved on
     # by the graphics that are not kept, so only its length and headers can be compared.
@@ -71,23 +79,40 @@ def is_encrypted_shutdown_denied(h):
 
 
 def trim(log):
-    """The log without what is not compared: timings, decrypted copies, graphics."""
-    out, graphics = [], False
+    """The log without what is not compared: timings, decrypted copies, graphics.
+
+    Standard RDP Security encrypts with one key stream, which the graphics that are not kept
+    move on: what the server encrypts after them can only be compared by its headers and
+    length (`s_head`). A licensing PDU after the graphics is the answer to a further Client
+    Info PDU: it and the Demand Active PDU that follows it are kept."""
+    out, graphics, demand_next, moved = [], False, False, False
+    sizes = []
+    standard = not any("tls" in e for e in log)
     for e in log:
         if "s" in e:
             h = e["s"]
             if graphics and is_encrypted_shutdown_denied(h):
                 out.append({"s_head": h[:32], "length": len(h) // 2})
                 continue
+            demand, demand_next = demand_next, graphics and is_license_error(h)
             drawing = not (h == DPUM or h in FAST_PATH_SYNC or is_shutdown_denied(h)
-                           or is_finalisation(h) or is_static_channel_data(h))
+                           or is_finalisation(h) or is_static_channel_data(h)
+                           or is_license_error(h) or demand)
             if graphics and drawing:
+                moved = True
                 if out and "graphics" not in out[-1]:
                     out.append({"graphics": True})
                 continue
+            encrypted = h != DPUM and not is_license_error(h)
+            if moved and standard and encrypted:
+                out.append({"s_head": h[:32], "length": len(h) // 2})
+                continue
             out.append({"s": h})
-            if is_update_sync(h, True):
+            # Under Standard RDP Security the slow-path Synchronize Update is known by its
+            # place only: it has 48 bytes and follows the two Control PDUs and the Font Map.
+            if is_update_sync(h, True) or (standard and len(h) == 96 and sizes[-2:] == [104, 104]):
                 graphics = True
+            sizes.append(len(h))
         elif "c" in e:
             out.append({"c": e["c"]})
         elif "eof" in e:
@@ -146,21 +171,37 @@ def split_records(stream):
     return out
 
 
+def channel_body(h):
+    """The data behind the CHANNEL_PDU_HEADER of a static channel record sent inside TLS."""
+    at = 30 if int(h[26:28], 16) & 0x80 else 28
+    return bytes.fromhex(h[at:])[8:]
+
+
 def activation_shape(log):
     """What the server sent to a real client up to the update synchronize and what it sends on
-    static channels right after, per connection: the records inside TLS, else their lengths
-    (Standard RDP Security ciphertext differs with every server random). The interoperability
-    test tests/interop_xrdp.rs computes the same from the engine's conversations."""
+    static channels after it, per connection: the records inside TLS, else their lengths
+    (Standard RDP Security ciphertext differs with every server random). Drawing is left out,
+    and so is what goes over the dynamic graphics channel, which the engine does not do. The
+    interoperability test tests/interop_xrdp.rs computes the same from the engine's
+    conversations."""
     out = []
     for number in sorted({e["conn"] for e in log if "conn" in e}):
         mine = [e for e in log if e.get("conn") == number]
         tls = any(e.get("tls") for e in mine)
         synced = False
+        graphics_ids = set()
         records = []
         for r in split_records(bytes.fromhex("".join(e["s"] for e in mine if "s" in e))):
             h = r.hex()
-            if synced and not is_static_channel_data(h):
-                break
+            if synced:
+                if not is_static_channel_data(h):
+                    continue
+                if tls:
+                    body = channel_body(h)
+                    if len(body) > 2 and body[0] >> 4 == 1 and body.endswith(b"::Graphics\x00"):
+                        graphics_ids.add(body[1])
+                    elif len(body) > 1 and body[0] >> 4 in (2, 3) and body[1] in graphics_ids:
+                        continue
             records.append(h if tls else len(r))
             synced = synced or is_update_sync(h, tls)
         out.append(records)
@@ -176,11 +217,15 @@ def clients(scenarios, directories):
         elif s["group"] == "timeouts":
             waited = [e for e in s["log"] if "waited_ms" in e]
             out.append({"id": s["id"], "target": s["target"], "waited": waited})
+    seen = set()
     for d in directories:
         path = pathlib.Path(d) / "gateway.json"
         if path.exists():
             for s in json.loads(path.read_text())["scenarios"]:
                 ident = s["id"].replace("-127.0.0.1", "")
+                if ident in seen:
+                    continue
+                seen.add(ident)
                 entry = {"id": ident, "target": "gateway", **verdict(s.get("facts") or {})}
                 if s["group"] in ("freerdp", "rdesktop"):
                     entry["server"] = activation_shape(s["log"])
@@ -312,7 +357,7 @@ VARIANTS = {
 }
 
 BODY = """
-framing: {{ mode: first_byte, max_length: 32768 }}
+framing: {{ mode: first_byte, max_length: 32768, silent_once_active: true }}
 
 x224:
   confirm_dst_ref: {{ mode: fixed, value: 0 }}
@@ -420,6 +465,12 @@ mcs:
     refuse_trailing_bytes: true
     exact_joins: true
     confirm_assigned_initiator: true
+    exact_join_length: true
+
+# Before the Client Info PDU the reference runs its general receive loop.
+before_client_info:
+  ignored_exchange_lengths: [72, 264]
+  ignore_encrypt_flag: true
 
 client_info:
   required_flags: 0x33
@@ -520,6 +571,12 @@ activation:
     assume_fast_path_output: true
     fast_path_min_len_before_activation: 4
     deaf_after_bad_pdu_before_activation: true
+    channel_zero_is_io: true
+    # The minimum data lengths are those of the packaged source (libxrdp/xrdp_caps.c); the
+    # captured probes show that a set below its minimum ends the reading.
+    capability_reading:
+      minimum_data:
+{minimums}
   capability_sets:
 {capabilities}
   finalisation:
@@ -535,12 +592,25 @@ activation:
       send: {{ pdu: update_synchronize }}
     - after: font_list
       send: {{ pdu: static_channel, channel: drdynvc, flags: 3, data: "500002000000000000000000", once: true }}
+  dynamic_channels:
+    static_channel: drdynvc
+    capability_versions: [2, 3]
+    channels:
+      - {{ name: "Microsoft::Windows::RDS::Graphics", client_early_capability_flag: 0x0100, min_color_depth: 32 }}
+      - {{ name: "Microsoft::Windows::RDS::DisplayControl", data_on_open: "0500000014000000100000000010000000080000" }}
+  repeated_client_info: {{ end_after_font_list: 3 }}
   complete_after: font_list
   max_client_pdus: 64
   hold:
     idle_ms: 600000
     max_client_pdus: 100000
+    # Escape is Cancel at the login window.
+    end_key: {{ scancode: 1, disconnect_reason: 3, inert_with_info_flags: 0x0008, inert_after_enter: true }}
 """
+
+# (capabilitySetType, fewest bytes of data) that libxrdp/xrdp_caps.c of the package reads.
+CAPABILITY_MINIMUMS = [(1, 12), (2, 16), (3, 84), (4, 36), (6, 1), (8, 6), (13, 2), (15, 4), (16, 48),
+                       (17, 8), (19, 16), (23, 4), (24, 7), (26, 4), (27, 2), (28, 8), (29, 1), (30, 4)]
 
 
 def write(path, text):
@@ -556,7 +626,9 @@ def main(directories):
     pad, plain = demand_active(scenarios, "caps-tls-1024x768x16")
     _, rail = demand_active(scenarios, "caps-tls-rail")
     values = {"certificate": certificate(scenarios), "modulus": modulus, "exponent": exponent,
-              "pad": pad, "capabilities": capability_yaml(plain, rail)}
+              "pad": pad, "capabilities": capability_yaml(plain, rail),
+              "minimums": "\n".join(f"        - {{ capability_type: {k}, length: {n} }}"
+                                    for k, n in CAPABILITY_MINIMUMS)}
     for name, variant in VARIANTS.items():
         head = HEADER.format(what=variant["what"], suffix=variant["suffix"])
         write(HERE / name, head + BODY.format(negotiation=variant["negotiation"], **values))

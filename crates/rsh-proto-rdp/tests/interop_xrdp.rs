@@ -176,9 +176,20 @@ fn records(mut stream: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// The data behind the `CHANNEL_PDU_HEADER` of a static channel record sent inside TLS.
+fn channel_body(record: &[u8]) -> &[u8] {
+    // TPKT 4, X.224 3, Send Data Indication 6, a one or two byte length, the header 8.
+    let at = if record.get(13).is_some_and(|b| b & 0x80 != 0) {
+        15
+    } else {
+        14
+    };
+    record.get(at + 8..).unwrap_or_default()
+}
+
 /// `activation_shape` of `make_fixtures.py`: per connection, the server's records up to the
-/// update synchronize and the static channel data that follows; inside TLS in hex, else
-/// their lengths.
+/// update synchronize and the static channel data after it, drawing and the dynamic graphics
+/// channel left out; inside TLS in hex, else their lengths.
 fn activation_shape(log: &Value) -> Value {
     let entries: Vec<&Value> = log.as_array().into_iter().flatten().collect();
     let mut numbers: Vec<u64> = entries.iter().filter_map(|e| e["conn"].as_u64()).collect();
@@ -193,20 +204,37 @@ fn activation_shape(log: &Value) -> Value {
         let stream: String = mine.filter_map(|e| e["s"].as_str()).collect();
         let stream = hex::decode(stream).unwrap();
         let mut synced = false;
+        let mut graphics_ids = Vec::new();
         let mut got = Vec::new();
         for record in records(&stream) {
             let h = hex::encode(record);
-            let channel_data =
-                h.starts_with("03") && h.get(14..16) == Some("68") && h.get(20..24) != Some("03eb");
-            if synced && !channel_data {
-                break;
+            if synced {
+                let channel_data = h.starts_with("03")
+                    && h.get(14..16) == Some("68")
+                    && h.get(20..24) != Some("03eb");
+                if !channel_data {
+                    continue;
+                }
+                let body = if tls { channel_body(record) } else { &[] };
+                if let [first, id, ..] = *body {
+                    // Create Request of the graphics channel, then what is written on it.
+                    if first >> 4 == 1 && body.ends_with(b"::Graphics\0") {
+                        graphics_ids.push(id);
+                    } else if matches!(first >> 4, 2 | 3) && graphics_ids.contains(&id) {
+                        continue;
+                    }
+                }
             }
             got.push(if tls {
                 Value::from(h.clone())
             } else {
                 Value::from(record.len())
             });
-            synced |= h == "008006030000"
+            synced |= (h.len() == 72
+                && h.get(14..16) == Some("68")
+                && h.get(56..58) == Some("02")
+                && h.ends_with("03000000"))
+                || h == "008006030000"
                 || h == "00800783000000"
                 || (h.starts_with("80800e") && h.len() == 28)
                 || (h.starts_with("80800f") && h.len() == 30);

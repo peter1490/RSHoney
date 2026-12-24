@@ -3,7 +3,7 @@
 # The RSA key is the lab reference's own, generated when its image was built. Never deploy it.
 descriptor: captured-xrdp-0.10.1-3.1+deb13u2-tls-nokey
 
-framing: { mode: first_byte, max_length: 32768 }
+framing: { mode: first_byte, max_length: 32768, silent_once_active: true }
 
 x224:
   confirm_dst_ref: { mode: fixed, value: 0 }
@@ -113,6 +113,12 @@ mcs:
     refuse_trailing_bytes: true
     exact_joins: true
     confirm_assigned_initiator: true
+    exact_join_length: true
+
+# Before the Client Info PDU the reference runs its general receive loop.
+before_client_info:
+  ignored_exchange_lengths: [72, 264]
+  ignore_encrypt_flag: true
 
 client_info:
   required_flags: 0x33
@@ -213,6 +219,29 @@ activation:
     assume_fast_path_output: true
     fast_path_min_len_before_activation: 4
     deaf_after_bad_pdu_before_activation: true
+    channel_zero_is_io: true
+    # The minimum data lengths are those of the packaged source (libxrdp/xrdp_caps.c); the
+    # captured probes show that a set below its minimum ends the reading.
+    capability_reading:
+      minimum_data:
+        - { capability_type: 1, length: 12 }
+        - { capability_type: 2, length: 16 }
+        - { capability_type: 3, length: 84 }
+        - { capability_type: 4, length: 36 }
+        - { capability_type: 6, length: 1 }
+        - { capability_type: 8, length: 6 }
+        - { capability_type: 13, length: 2 }
+        - { capability_type: 15, length: 4 }
+        - { capability_type: 16, length: 48 }
+        - { capability_type: 17, length: 8 }
+        - { capability_type: 19, length: 16 }
+        - { capability_type: 23, length: 4 }
+        - { capability_type: 24, length: 7 }
+        - { capability_type: 26, length: 4 }
+        - { capability_type: 27, length: 2 }
+        - { capability_type: 28, length: 8 }
+        - { capability_type: 29, length: 1 }
+        - { capability_type: 30, length: 4 }
   capability_sets:
     - capability_type: 9
       data: "ee03b5e2"
@@ -269,8 +298,17 @@ activation:
       send: { pdu: update_synchronize }
     - after: font_list
       send: { pdu: static_channel, channel: drdynvc, flags: 3, data: "500002000000000000000000", once: true }
+  dynamic_channels:
+    static_channel: drdynvc
+    capability_versions: [2, 3]
+    channels:
+      - { name: "Microsoft::Windows::RDS::Graphics", client_early_capability_flag: 0x0100, min_color_depth: 32 }
+      - { name: "Microsoft::Windows::RDS::DisplayControl", data_on_open: "0500000014000000100000000010000000080000" }
+  repeated_client_info: { end_after_font_list: 3 }
   complete_after: font_list
   max_client_pdus: 64
   hold:
     idle_ms: 600000
     max_client_pdus: 100000
+    # Escape is Cancel at the login window.
+    end_key: { scancode: 1, disconnect_reason: 3, inert_with_info_flags: 0x0008, inert_after_enter: true }

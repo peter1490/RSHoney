@@ -49,7 +49,17 @@ nmap, FreeRDP and rdesktop at 127.0.0.1:18250 and writes `gateway.json`. The cli
 built once; after a change to `client/Dockerfile`, remove `rsh-proto-rdp-capture:1` first.
 
 Groups: `negotiation`, `malformed`, `tls`, `full`, `mcs`, `domain`, `short`, `security`,
-`logon`, `demand`, `activation`, `timeouts`, `freerdp`, `rdesktop`, `nmap`.
+`logon`, `demand`, `activation`, `timeouts`, `freerdp`, `rdesktop`, `nmap`, and:
+
+| Group | What it probes |
+|---|---|
+| `dynvc` | dynamic virtual channels: capability versions, create responses, close, odd forms |
+| `early`, `exchange` | what arrives between the last channel join and the Client Info PDU |
+| `again` | a further Client Info PDU |
+| `caps` | how the capability sets of the Confirm Active are read |
+| `joins` | Channel Join Requests with more or fewer octets |
+| `oversize` | a PDU over 32768 bytes before and after the activation |
+| `escape` | the Escape key at the login window |
 
 Probe sets: `lab/corpus/rdp/`. The persona compiled from these captures, with its conversations
 and provenance, is in `crates/rsh-proto-rdp/tests/fixtures/captured-xrdp-0.10.1/`.

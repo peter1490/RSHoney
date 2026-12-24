@@ -31,6 +31,7 @@ VARIANTS = ["xrdp-tls", "xrdp-tls-nokey", "xrdp-rdp", "xrdp-sysv"]
 OUT = []
 OUT_LOCK = threading.Lock()
 USER, PASSWORD, WRONG = "jsmith", "Northwind2026!", "Summer2026!"
+DPUM = rdp.disconnect_provider_ultimatum(3)
 
 
 class Wire:
@@ -128,7 +129,7 @@ class Wire:
 
     def drain(self, quiet=1.0, overall=6.0, keep=24):
         """Everything until the server is quiet for `quiet` s or closes. Records the first
-        `keep` PDUs and counts the rest."""
+        `keep` PDUs and a Disconnect Provider Ultimatum behind them, and counts the rest."""
         end = time.monotonic() + overall
         got, extra, extra_bytes = [], 0, 0
         while time.monotonic() < end:
@@ -136,7 +137,7 @@ class Wire:
             if pdu is None:
                 break
             got.append(pdu)
-            if len(got) <= keep:
+            if len(got) <= keep or pdu == DPUM:
                 self.log.append({"s": pdu.hex()})
             else:
                 extra += 1
@@ -1334,6 +1335,503 @@ def capture_odd_activation():
                 scenario(f"odd-{label}-{when}-{name}", "activation", MAIN, go)
 
 
+# ------------------------------------------------------------------------------ dynamic channels
+
+DVC_CAPS_RESPONSE, DVC_CREATE_RESPONSE, DVC_CLOSE = 0x50, 0x10, 0x40
+DYNVC = ["rdpdr", "drdynvc", "cliprdr"]
+
+
+def server_secrets(s):
+    return {"server_random": s.std.server_random.hex() if s.std else None,
+            "client_random": s.std.client_random.hex() if s.std else None}
+
+
+def send_channel(s, channel, data, flags=3, total=None, header=True):
+    """Client data on a virtual channel, behind its CHANNEL_PDU_HEADER."""
+    payload = struct.pack("<II", len(data) if total is None else total, flags) + data if header else data
+    s.w.send(rdp.send_data_request(s.user, channel, s.std.seal(0, payload) if s.std else payload))
+
+
+def caps_response(version, pad=0):
+    return bytes([DVC_CAPS_RESPONSE, pad]) + struct.pack("<H", version)
+
+
+def create_response(channel, status=0, width=1):
+    fmt, cb = {1: ("<B", 0), 2: ("<H", 1), 4: ("<I", 2)}[width]
+    return bytes([DVC_CREATE_RESPONSE | cb]) + struct.pack(fmt, channel) + struct.pack("<I", status)
+
+
+def gfx_client(channels=DYNVC, depth=32):
+    """A client that takes the graphics pipeline, at 32 bits or not."""
+    flags = 0x0001 | 0x0100 | (0x0002 if depth == 32 else 0)
+    return rdp.Client(channels=channels, early_capability_flags=flags, high_color_depth=24 if depth == 32 else 16,
+                      supported_color_depths=0x000F if depth == 32 else 0x0007)
+
+
+def capture_dynamic_channels():
+    """What the server does with the client's messages on drdynvc after its capability request."""
+    def run(sid, fn, protocols=1, client=None, info=None, before_font=None):
+        def go(w):
+            s = Session(w, client or rdp.Client(channels=DYNVC), protocols).connect()
+            s.client_info(**(info or {}))
+            s.licence()
+            s.demand_active()
+            if before_font:
+                before_font(w, s)
+                s.collect(quiet=1.2, overall=4)
+            s.activate(after_font=False)
+            s.collect(quiet=2.0, overall=8, keep=40)
+            fn(w, s, s.channels[s.client.channels.index("drdynvc") if "drdynvc" in s.client.channels else 0])
+            return server_secrets(s)
+        scenario(sid, "activation", MAIN, go)
+
+    def messages(*payloads, **kw):
+        def fn(w, s, channel):
+            for payload in payloads:
+                if isinstance(payload, tuple):
+                    send_channel(s, channel, *payload)
+                else:
+                    send_channel(s, channel, payload)
+                s.collect(**dict({"quiet": 1.0, "overall": 4, "keep": 24}, **kw))
+        return fn
+
+    for version in (1, 2, 3, 4, 0):
+        run(f"dvc-tls-caps-{version}", messages(caps_response(version)))
+    run("dvc-tls-caps-pad", messages(caps_response(2, pad=7)))
+    run("dvc-tls-caps-longer", messages(caps_response(2) + b"\0\0\0\0"))
+    run("dvc-tls-caps-short", messages(b"\x50", b"\x50\x00", b"\x50\x00\x02", caps_response(2)))
+    run("dvc-tls-caps-no-header", lambda w, s, c: (
+        send_channel(s, c, caps_response(2), header=False), s.collect(quiet=1.0, overall=4),
+        messages(caps_response(2))(w, s, c)))
+    run("dvc-tls-caps-header-only", messages((b"",), caps_response(2)))
+    run("dvc-tls-caps-split", messages((caps_response(2)[:2], 1, 4), (caps_response(2)[2:], 2, 4), caps_response(2)))
+    run("dvc-tls-caps-first-only", messages((caps_response(2), 1), caps_response(2)))
+    run("dvc-tls-caps-total-wrong", messages((caps_response(2), 3, 999)))
+    run("dvc-tls-caps-flags-extra", messages((caps_response(2), 0x13)))
+    run("dvc-tls-before-font", messages(caps_response(2)), before_font=lambda w, s: send_channel(
+        s, s.channels[1], caps_response(2)))
+    run("dvc-tls-create-ok", messages(caps_response(2), create_response(1)))
+    run("dvc-tls-create-refused", messages(caps_response(2), create_response(1, 0xC0000001)))
+    run("dvc-tls-create-twice", messages(caps_response(2), create_response(1), create_response(1)))
+    run("dvc-tls-create-unknown", messages(caps_response(2), create_response(9), create_response(1)))
+    run("dvc-tls-create-wide-id", messages(caps_response(2), create_response(1, width=2),
+                                          create_response(1, width=4)))
+    run("dvc-tls-create-cut", messages(caps_response(2), b"\x10\x01", b"\x10\x01\0\0", create_response(1)))
+    run("dvc-tls-create-large-id", messages(caps_response(2), create_response(300, width=2)))
+    run("dvc-tls-caps-twice", messages(caps_response(2), caps_response(3), create_response(2),
+                                      create_response(1)))
+    run("dvc-tls-reuse-after-refusal", messages(caps_response(2), create_response(1, 5), caps_response(2),
+                                               create_response(1)))
+    run("dvc-tls-reuse-after-close", messages(caps_response(2), create_response(1), bytes([DVC_CLOSE, 1]),
+                                             caps_response(2), create_response(1)))
+    run("dvc-tls-close-unknown", messages(bytes([DVC_CLOSE, 5]), caps_response(2)))
+    run("dvc-tls-reopened-after-close", messages(caps_response(2), bytes([DVC_CLOSE, 1]), create_response(1)))
+    run("dvc-tls-other-commands", messages(b"\x00\x01", b"\x60\x01", b"\x70", caps_response(2)))
+    run("dvc-tls-upper-name", messages(caps_response(2), create_response(1)),
+        client=rdp.Client(channels=["DRDYNVC"]))
+    run("dvc-tls-second-channel-ignored", lambda w, s, c: (
+        send_channel(s, s.channels[1], caps_response(2)), s.collect(quiet=1.0, overall=4),
+        messages(caps_response(2))(w, s, c)), client=rdp.Client(channels=["drdynvc", "drdynvc"]))
+    run("dvc-tls-other-channel", lambda w, s, c: (
+        send_channel(s, s.channels[0], caps_response(2)), s.collect(quiet=1.0, overall=4)))
+    for depth in (32, 16):
+        run(f"dvc-tls-gfx-{depth}", messages(caps_response(2), create_response(1), create_response(2)),
+            client=gfx_client(depth=depth))
+    run("dvc-tls-gfx-32-refused", messages(caps_response(3), create_response(1, 1), create_response(2, 1),
+                                          caps_response(2)), client=gfx_client(depth=32))
+    for name, payloads in [
+        ("caps-2", (caps_response(2),)),
+        ("create-ok", (caps_response(2), create_response(1))),
+        ("caps-1", (caps_response(1),)),
+    ]:
+        run(f"dvc-rdp-{name}", messages(*payloads), protocols=0)
+    run("dvc-rdp-gfx-32", messages(caps_response(2), create_response(2)), protocols=0, client=gfx_client(depth=32))
+
+
+# ------------------------------------------------------------------------------ before the Client Info
+
+
+def info_data(s, flags=0x0040, **kw):
+    """A Client Info PDU behind its security header, sealed under Standard RDP Security."""
+    kw.setdefault("user", USER)
+    kw.setdefault("password", WRONG)
+    payload = rdp.client_info(**kw)
+    if s.std:
+        return s.std.seal(flags, payload)
+    return struct.pack("<HH", flags, 0) + payload
+
+
+def headered(s, payload, flags=0):
+    """`payload` behind a security header, sealed under Standard RDP Security."""
+    return s.std.seal(flags, payload) if s.std else struct.pack("<HH", flags, 0) + payload
+
+
+def send_on(s, channel, data):
+    s.w.send(rdp.send_data_request(s.user, channel, data))
+
+
+def then_logon(s, channel=None, data=None):
+    """The Client Info, and the licence and Demand Active PDUs if the server still talks."""
+    if s.w.closed:
+        return
+    send_on(s, s.io if channel is None else channel, info_data(s) if data is None else data)
+    s.collect(quiet=1.5, overall=5, keep=6)
+
+
+SHARE_ID = 0x000103EA
+
+
+def capture_before_client_info():
+    """What the server takes between the channel joins and the Client Info PDU."""
+    def run(sid, fn, protocols=1):
+        def go(w):
+            s = Session(w, rdp.Client(), protocols).connect()
+            fn(w, s)
+            return server_secrets(s)
+        scenario(sid, "logon", MAIN, go)
+
+    def settle(s, keep=24):
+        s.collect(quiet=1.0, overall=4, keep=keep)
+
+    def channel_bytes(s):
+        return headered(s, b"\x04\0\0\0\x03\0\0\0abcd") if s.std else b"\x04\0\0\0\x03\0\0\0abcd"
+
+    for protocols, label in [(1, "tls"), (0, "rdp")]:
+        def case(name, fn):
+            run(f"ci-{label}-{name}", fn, protocols)
+
+        def on(channel_of):
+            return lambda w, s: then_logon(s, channel=channel_of(s))
+
+        case("on-static-channel", on(lambda s: s.channels[0]))
+        case("on-low-channel", on(lambda s: 1001))
+        case("on-channel-zero", on(lambda s: 0))
+        case("on-user-channel", on(lambda s: s.user))
+
+        def after(send):
+            def fn(w, s):
+                send(w, s)
+                settle(s)
+                then_logon(s)
+            return fn
+
+        case("after-channel-data", after(lambda w, s: send_on(s, s.channels[0], channel_bytes(s))))
+        case("after-low-channel-data", after(lambda w, s: send_on(s, 1001, channel_bytes(s))))
+        case("after-unassigned-channel-data", after(lambda w, s: send_on(s, 1100, channel_bytes(s))))
+        case("after-fastpath", after(lambda w, s: w.send(rdp.fastpath_scancodes([(0x1E, 0), (0x1E, 0x8000)]))))
+
+        def share(pdu_of):
+            return after(lambda w, s: send_on(s, s.io, headered(s, pdu_of(s))))
+
+        case("after-shutdown-request", share(lambda s: rdp.shutdown_request(s.user, SHARE_ID)))
+        case("after-synchronize", share(lambda s: rdp.synchronize(s.user, SHARE_ID)))
+        case("after-request-control", share(lambda s: rdp.control(s.user, SHARE_ID, 1)))
+        case("after-cooperate", share(lambda s: rdp.control(s.user, SHARE_ID, 4)))
+        case("after-two-share-pdus", share(lambda s: rdp.shutdown_request(s.user, SHARE_ID) * 2))
+        case("after-share-on-channel-zero", after(lambda w, s: send_on(
+            s, 0, headered(s, rdp.shutdown_request(s.user, SHARE_ID)))))
+        case("after-confirm-active", share(lambda s: rdp.confirm_active(
+            s.user, SHARE_ID, rdp.client_capabilities(s.client))))
+        case("after-input", share(lambda s: rdp.input_scancodes(s.user, SHARE_ID, [(0x1E, 0), (0x1E, 0x8000)])))
+        case("after-unknown-data", share(lambda s: rdp.share_data(s.user, SHARE_ID, 99, b"abcd")))
+        case("after-font-list", share(lambda s: rdp.font_list(s.user, SHARE_ID)))
+        case("share-header-short", after(lambda w, s: send_on(s, s.io, headered(s, b"\x04\0"))))
+        case("share-length-long", after(lambda w, s: send_on(s, s.io, headered(s, b"\x00\x10\x17\0\xee\x03"))))
+        case("after-dpum", lambda w, s: (w.send(rdp.disconnect_provider_ultimatum()), settle(s)))
+        case("short", lambda w, s: (send_on(s, s.io, b"\x40\x00"), settle(s)))
+        case("short-on-channel", lambda w, s: (send_on(s, s.channels[0], b"\x40\x00"), settle(s)))
+        case("after-bad-info-fields", lambda w, s: (
+            send_on(s, s.channels[0], info_data(s, flags=0x40, password="x" * 600)), settle(s)))
+        case("short-info-on-channel", lambda w, s: (
+            send_on(s, s.channels[0], headered(s, b"\0\0\0\0\x33\0\0\0", 0x40)), settle(s)))
+        case("no-info-flag-on-channel", after(lambda w, s: send_on(s, s.channels[0], info_data(s, flags=0))))
+        case("huge-before-info", lambda w, s: (w.send(b"\x03\x00\xff\xff" + b"A" * 100), settle(s)))
+
+    # A TLS client that sets SEC_ENCRYPT, with the strings in the clear.
+    run("ci-tls-encrypt-flag", lambda w, s: then_logon(s, data=struct.pack("<HH", 0x48, 0) + rdp.client_info(
+        user=USER, password=WRONG)))
+    run("ci-tls-encrypt-flag-on-channel", lambda w, s: then_logon(
+        s, channel=s.channels[0], data=struct.pack("<HH", 0x48, 0) + rdp.client_info(user=USER, password=WRONG)))
+    run("ci-tls-info-and-exchange", lambda w, s: then_logon(
+        s, data=struct.pack("<HH", 0x41, 0) + rdp.client_info(user=USER, password=WRONG)))
+
+
+def capture_exchange_under_tls():
+    """A Security Exchange PDU where none belongs."""
+    def run(sid, body):
+        def go(w):
+            s = Session(w, rdp.Client(), 1).connect()
+            send_on(s, s.io, struct.pack("<HH", 1, 0) + body)
+            s.collect(quiet=1.0, overall=4)
+            then_logon(s)
+            return server_secrets(s)
+        scenario(sid, "logon", MAIN, go)
+
+    run("ci-tls-exchange-72", struct.pack("<I", 72) + bytes(64))
+    run("ci-tls-exchange-264", struct.pack("<I", 264) + bytes(256))
+    run("ci-tls-exchange-40", struct.pack("<I", 40) + bytes(32))
+    run("ci-tls-exchange-cut", struct.pack("<I", 72) + bytes(10))
+
+
+def capture_repeated_client_info():
+    """A second Client Info PDU."""
+    def run(sid, protocols, activated):
+        def go(w):
+            s = Session(w, rdp.Client(), protocols).connect()
+            s.client_info()
+            s.licence()
+            s.demand_active()
+            if activated:
+                s.activate(after_font=False)
+                s.collect(quiet=2.0, overall=8, keep=12)
+            send_on(s, s.io, info_data(s, password="Second1", user="second"))
+            s.collect(quiet=2.0, overall=6, keep=6)
+            if not w.closed:
+                s.send_share(rdp.confirm_active(s.user, s.share_id, rdp.client_capabilities(s.client)))
+                s.collect()
+                s.send_share(rdp.synchronize(s.user, s.share_id))
+                s.collect()
+                s.send_share(rdp.control(s.user, s.share_id, 1))
+                s.collect()
+                s.send_share(rdp.font_list(s.user, s.share_id))
+                s.collect(quiet=2.0, overall=8, keep=12)
+            return server_secrets(s)
+        scenario(sid, "activation", MAIN, go)
+
+    for protocols, label in [(1, "tls"), (0, "rdp")]:
+        run(f"act-{label}-info-again-early", protocols, False)
+        run(f"act-{label}-info-again", protocols, True)
+
+    def thrice(w):
+        s = Session(w, rdp.Client(), 0).connect()
+        s.client_info()
+        s.licence()
+        s.demand_active()
+        for n in range(3):
+            send_on(s, s.channels[0], info_data(s, password=f"Again{n}"))
+            s.collect(quiet=1.5, overall=5, keep=6)
+        return server_secrets(s)
+
+    scenario("act-rdp-info-again-on-channel", "activation", MAIN, thrice)
+
+    def channel_zero(w):
+        s = Session(w, rdp.Client(), 1).connect()
+        s.client_info()
+        s.licence()
+        s.demand_active()
+        s.activate(after_font=False)
+        s.collect(quiet=2.0, overall=8, keep=12)
+        # A Shutdown Request on channel 0, on a channel below the I/O channel, on channel 0.
+        for channel in (0, 1001, 0):
+            send_on(s, channel, rdp.shutdown_request(s.user, s.share_id))
+            s.collect(quiet=1.5, overall=5, keep=4)
+        return server_secrets(s)
+
+    scenario("act-tls-channel-zero", "activation", MAIN, channel_zero)
+
+
+# ------------------------------------------------------------------------------ capability sets
+
+
+def confirm_raw(user, share_id, sets, number=None, combined=None, source=b"MSTSC\x00"):
+    """A Confirm Active whose counts need not be true."""
+    body = b"".join(sets)
+    count = len(sets) if number is None else number
+    head = struct.pack("<IHHH", share_id, 0x03EA, len(source), len(body) + 4 if combined is None else combined)
+    return rdp.share_control(3, user, head + source + struct.pack("<HH", count, 0) + body)
+
+
+def capture_capability_reading():
+    """Which General capability set the server goes by: the form of its update synchronize."""
+    def run(sid, confirms, protocols=1):
+        def go(w):
+            s = Session(w, rdp.Client(), protocols).connect()
+            s.client_info()
+            s.licence()
+            s.demand_active()
+            for confirm in confirms(s):
+                s.send_share(confirm)
+                s.collect(quiet=0.6, overall=3)
+            for send in (rdp.synchronize, lambda u, i: rdp.control(u, i, 4), lambda u, i: rdp.control(u, i, 1),
+                         rdp.font_list):
+                if w.closed:
+                    break
+                s.send_share(send(s.user, s.share_id))
+                s.collect(quiet=0.6, overall=4, keep=12)
+            return server_secrets(s)
+        scenario(sid, "activation", MAIN, go)
+
+    def sets_of(s, fast):
+        return rdp.client_capabilities(s.client, fastpath_output=fast)
+
+    def one(sets_fn, **kw):
+        return lambda s: [confirm_raw(s.user, s.share_id, sets_fn(s), **kw)]
+
+    def slow_general(s):
+        return sets_of(s, False)[0]
+
+    def fast_general(s):
+        return sets_of(s, True)[0]
+
+    def rest(s):
+        return sets_of(s, True)[1:]
+
+    cut = lambda kind, size: struct.pack("<HH", kind, size + 4) + bytes(size)
+    run("caps-slow", one(lambda s: [slow_general(s)] + rest(s)))
+    run("caps-slow-then-fast", lambda s: [confirm_raw(s.user, s.share_id, sets_of(s, False)),
+                                          confirm_raw(s.user, s.share_id, sets_of(s, True))])
+    run("caps-fast-then-slow", lambda s: [confirm_raw(s.user, s.share_id, sets_of(s, True)),
+                                          confirm_raw(s.user, s.share_id, sets_of(s, False))])
+    run("caps-general-dup", one(lambda s: [slow_general(s), fast_general(s)] + rest(s)))
+    run("caps-general-dup-reverse", one(lambda s: [fast_general(s), slow_general(s)] + rest(s)))
+    run("caps-combined-length-wrong", one(lambda s: sets_of(s, False), combined=9999))
+    run("caps-combined-length-zero", one(lambda s: sets_of(s, False), combined=0))
+    run("caps-count-low", one(lambda s: [rest(s)[0], slow_general(s)], number=1))
+    run("caps-count-high", one(lambda s: sets_of(s, False), number=40))
+    run("caps-none", one(lambda s: [], number=0))
+    for kind, size, name in [(3, 6, "order"), (2, 8, "bitmap"), (8, 4, "pointer"), (13, 1, "input"),
+                             (4, 20, "bitmap-cache"), (16, 40, "glyph"), (29, 0, "codecs"), (15, 2, "brush"),
+                             (19, 8, "bitmap-cache-rev2"), (26, 2, "multifragment"), (27, 0, "large-pointer"),
+                             (28, 4, "surface"), (30, 2, "frame-ack"), (17, 4, "offscreen"), (23, 2, "rail"),
+                             (24, 4, "window"), (6, 0, "codec-id"), (1, 8, "general")]:
+        run(f"caps-{name}-cut", one(lambda s: [cut(kind, size), slow_general(s)] + rest(s)))
+    run("caps-unknown-empty", one(lambda s: [cut(99, 0), slow_general(s)] + rest(s)))
+    run("caps-set-length-2", one(lambda s: [struct.pack("<HH", 14, 2), slow_general(s)] + rest(s)))
+    run("caps-set-length-over", one(lambda s: [struct.pack("<HH", 14, 4000), slow_general(s)] + rest(s)))
+    run("caps-slow-then-set-cut", one(lambda s: [slow_general(s), cut(3, 6)]))
+    run("caps-rdp-count-low", one(lambda s: [rest(s)[0], slow_general(s)], number=1), protocols=0)
+    run("caps-rdp-general-dup", one(lambda s: [slow_general(s), fast_general(s)] + rest(s)), protocols=0)
+
+
+# ------------------------------------------------------------------------------ channel join forms
+
+
+def capture_join_forms():
+    """Channel Join Requests with more, or fewer, octets than the two integers."""
+    def join_bytes(s, channel, choice=0x38, extra=b""):
+        return rdp.tpkt(rdp.data_tpdu(bytes([choice]) + struct.pack(">HH", s.user - 1001, channel) + extra))
+
+    for protocols, label in [(1, "tls"), (0, "rdp")]:
+        for name, choice, extra in [("join-trailing", 0x38, b"\0"), ("join-option-short", 0x3A, b""),
+                                    ("join-option", 0x3A, b"\0\0"), ("join-option-long", 0x3A, b"\0\0\0"),
+                                    ("join-option-one", 0x3A, b"\0"), ("join-bit-1", 0x39, b"")]:
+            def go(w):
+                s = Session(w, rdp.Client(), protocols).open().connect_initial()
+                w.send(rdp.erect_domain())
+                w.send(rdp.attach_user())
+                confirm = w.recv(5)
+                s.user = struct.unpack(">H", confirm[9:11])[0] + 1001
+                channels = [s.user, s.io] + s.channels
+                w.send(join_bytes(s, channels[0], choice, extra))
+                if w.recv(3) is not None:
+                    for channel in channels[1:]:
+                        w.send(rdp.channel_join(s.user, channel))
+                        w.recv(3)
+                    if s.std:
+                        send_on(s, s.io, s.std.exchange_pdu())
+                    s.client_info()
+                    s.licence()
+                w.drain(quiet=1.2, overall=3, keep=2)
+                return server_secrets(s)
+            scenario(f"dom-{label}-{name}", "domain", MAIN, go)
+
+
+# ------------------------------------------------------------------------------ oversized packets
+
+
+def capture_oversize():
+    """Packets at and beyond the size the server takes, before and after the finalisation."""
+    def run(sid, stage, data, protocols=1):
+        def go(w):
+            s = Session(w, rdp.Client(), protocols).connect()
+            s.client_info()
+            s.licence()
+            s.demand_active()
+            if stage == "after":
+                s.activate(after_font=False)
+                s.collect(quiet=2.0, overall=8, keep=12)
+            w.send(data)
+            s.collect(quiet=3.0, overall=6, keep=4)
+            return server_secrets(s)
+        scenario(sid, "activation", MAIN, go)
+
+    for stage in ("before", "after"):
+        run(f"huge-tls-{stage}-65535", stage, b"\x03\x00\xff\xff" + b"A" * 100)
+        run(f"huge-tls-{stage}-32769", stage, b"\x03\x00\x80\x01" + b"A" * 100)
+        run(f"huge-tls-{stage}-32768", stage, b"\x03\x00\x80\x00" + b"A" * 100)
+    run("huge-rdp-before-65535", "before", b"\x03\x00\xff\xff" + b"A" * 100, protocols=0)
+    run("huge-rdp-after-32769", "after", b"\x03\x00\x80\x01" + b"A" * 100, protocols=0)
+
+
+# ------------------------------------------------------------------------------ the login window
+
+
+def capture_escape():
+    """The Escape key at the login window."""
+    def run(sid, fn, protocols=1, info=None, activated=True):
+        def go(w):
+            s = Session(w, rdp.Client(), protocols).connect()
+            s.client_info(**(info or {}))
+            s.licence()
+            s.demand_active()
+            if activated:
+                s.activate(after_font=False)
+                s.collect(quiet=2.0, overall=8, keep=12)
+            fn(w, s)
+            return server_secrets(s)
+        scenario(sid, "activation", MAIN, go)
+
+    def fast(codes):
+        def fn(w, s):
+            w.send(rdp.fastpath_scancodes(codes))
+            s.collect(quiet=3.0, overall=8, keep=4)
+        return fn
+
+    def slow(codes):
+        def fn(w, s):
+            s.send_share(rdp.input_scancodes(s.user, s.share_id, codes))
+            s.collect(quiet=3.0, overall=8, keep=4)
+        return fn
+
+    escape = [(1, 0), (1, 0x8000)]
+    run("key-esc-fast", fast(escape))
+    run("key-esc-fast-press", fast(escape[:1]))
+    run("key-esc-fast-release", fast(escape[1:]))
+    run("key-esc-slow", slow(escape))
+    run("key-esc-slow-press", slow(escape[:1]))
+    run("key-esc-rdp", fast(escape), protocols=0)
+    run("key-esc-rdp-slow", slow(escape), protocols=0)
+    run("key-esc-before-activation", fast(escape), activated=False)
+    run("key-esc-autologon-wrong", fast(escape), info={"flags": rdp.INFO_NORMAL | rdp.INFO_AUTOLOGON,
+                                                      "password": WRONG})
+    run("key-esc-twice-autologon-wrong", lambda w, s: (fast(escape)(w, s), None if w.closed else fast(escape)(w, s)),
+        info={"flags": rdp.INFO_NORMAL | rdp.INFO_AUTOLOGON, "password": WRONG})
+
+    def after_attempt(w, s):
+        # "jsmith" TAB "x" ENTER, then Escape once the attempt has failed.
+        codes = []
+        for code in [0x24, 0x1F, 0x32, 0x17, 0x14, 0x23, 0x0F, 0x2D, 0x1C]:
+            codes += [(code, 0), (code, 0x8000)]
+        s.send_share(rdp.input_scancodes(s.user, s.share_id, codes))
+        s.collect(quiet=6.0, overall=12, keep=4)
+        fast(escape)(w, s)
+        if not w.closed:
+            fast(escape)(w, s)
+
+    run("key-esc-after-attempt", after_attempt)
+    run("key-esc-autologon-no-password", fast(escape),
+        info={"flags": rdp.INFO_NORMAL | rdp.INFO_AUTOLOGON, "password": ""})
+
+    def after_enter(w, s):
+        fast([(0x1C, 0), (0x1C, 0x8000)])(w, s)
+        if not w.closed:
+            fast(escape)(w, s)
+
+    run("key-esc-after-enter", after_enter)
+    for code, name in [(0x0F, "tab"), (0x1C, "enter"), (0x39, "space")]:
+        run(f"key-{name}-alone", fast([(code, 0), (code, 0x8000)]))
+
+
 # ------------------------------------------------------------------------------ timeouts
 
 
@@ -1414,7 +1912,8 @@ def read_tpkt(sock):
 class Relay:
     """Sits between a real client and the server, ending TLS on both sides, and records."""
 
-    def __init__(self, target, port=PORT, keep_server=60):
+    # What is on a dynamic channel comes behind the first drawing: keep enough of the server.
+    def __init__(self, target, port=PORT, keep_server=600):
         self.target = (target, port)
         self.log = []
         self.lock = threading.Lock()
@@ -1620,6 +2119,14 @@ GROUPS = {
     "logon": capture_logon,
     "demand": capture_demand,
     "activation": capture_activation,
+    "dynvc": capture_dynamic_channels,
+    "early": capture_before_client_info,
+    "exchange": capture_exchange_under_tls,
+    "again": capture_repeated_client_info,
+    "caps": capture_capability_reading,
+    "joins": capture_join_forms,
+    "oversize": capture_oversize,
+    "escape": capture_escape,
     "timeouts": capture_timeouts,
     "freerdp": lambda: capture_freerdp(MAIN),
     "rdesktop": lambda: capture_rdesktop(MAIN),

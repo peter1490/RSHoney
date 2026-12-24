@@ -5,7 +5,9 @@
 
 use crate::codec::gcc;
 use crate::codec::rdp::info;
-use crate::persona::{ByOffsetRules, ClientInfoRules, ExtendedInfoRules, MonitorRules};
+use crate::persona::{
+    ByOffsetRules, CapabilityReading, ClientInfoRules, ExtendedInfoRules, MonitorRules,
+};
 
 /// Most channel names kept from repeated `CS_NET` blocks (the `userData` limit of a
 /// Connect Initial bounds them further).
@@ -51,6 +53,64 @@ fn u32_at(data: &[u8], at: usize) -> Option<u32> {
 
 fn i32_at(data: &[u8], at: usize) -> Option<i32> {
     u32_at(data, at).map(|v| v as i32)
+}
+
+/// `PDUTYPE_CONFIRMACTIVEPDU` in the low bits of `pduType`.
+const CONFIRM_ACTIVE: u16 = 0x0003;
+/// `CAPSTYPE_GENERAL`.
+const GENERAL: u16 = 0x0001;
+/// Offset of `extraFlags` in the data of the General Capability Set.
+const EXTRA_FLAGS_AT: usize = 10;
+/// `FASTPATH_OUTPUT_SUPPORTED`.
+const FASTPATH_OUTPUT_SUPPORTED: u16 = 0x0001;
+
+/// Whether `pdu`, one Share Control PDU, is a Confirm Active in which a server that reads the
+/// capability sets one by one ([`CapabilityReading`]) gets to a General set saying that the
+/// client takes no fast-path output.
+pub fn refuses_fast_path(rules: &CapabilityReading, pdu: &[u8]) -> bool {
+    if u16_at(pdu, 2).is_none_or(|t| t & 0x000F != CONFIRM_ACTIVE) {
+        return false;
+    }
+    // shareControlHeader, shareId, originatorId, then the two lengths.
+    let Some(source) = u16_at(pdu, 12) else {
+        return false;
+    };
+    let mut at = 16usize.saturating_add(usize::from(source));
+    let Some(count) = u16_at(pdu, at) else {
+        return false;
+    };
+    at = at.saturating_add(4);
+    let mut refused = false;
+    for _ in 0..count {
+        let (Some(kind), Some(length)) = (u16_at(pdu, at), u16_at(pdu, at.saturating_add(2)))
+        else {
+            break;
+        };
+        let Some(end) = usize::from(length)
+            .checked_sub(4)
+            .and_then(|n| at.saturating_add(4).checked_add(n))
+        else {
+            break;
+        };
+        let Some(data) = pdu.get(at.saturating_add(4)..end) else {
+            break;
+        };
+        let least = rules
+            .minimum_data
+            .iter()
+            .find(|m| m.capability_type == kind)
+            .map_or(0, |m| usize::from(m.length));
+        if data.len() < least {
+            break;
+        }
+        if kind == GENERAL
+            && u16_at(data, EXTRA_FLAGS_AT).is_some_and(|f| f & FASTPATH_OUTPUT_SUPPORTED == 0)
+        {
+            refused = true;
+        }
+        at = end;
+    }
+    refused
 }
 
 /// Reads the client data blocks. `data` starts at the first block header. An error is the

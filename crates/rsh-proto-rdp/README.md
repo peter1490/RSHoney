@@ -12,7 +12,7 @@ RDP server engine for RSHoney. It negotiates the way the server its persona desc
 | MCS / GCC | Parses the Connect Initial and all client data blocks, then sends a Connect Response with persona-ordered server blocks. Handles Erect Domain, Attach User and Channel Join. |
 | Standard RDP security | `SC_SECURITY` with a server random and the persona's certificate; the Security Exchange PDU is decrypted with the persona's RSA key; session keys, RC4 (with the 4096-packet key update) and the MAC (plain or salted), or FIPS (Triple DES-CBC and HMAC-SHA1), protect every later PDU in both directions. |
 | Client Info | Captures user, domain, password, client address and directory, and decodes the auto-reconnect cookie (logon id, verifier). Without NLA, `rsh_base::AuthPolicy` decides; a cookie that verifies gives the session back whatever the password. |
-| Activation | Optional: Demand Active with persona capability sets, the client's Confirm Active (capability sets recorded), and the finalisation PDUs the persona plays after each client PDU (Synchronize, Control, Persistent Key List, Font List), including a Save Session Info PDU with a fresh auto-reconnect cookie. No graphics. |
+| Activation | Optional: Demand Active with persona capability sets, the client's Confirm Active (capability sets recorded), and the finalisation PDUs the persona plays after each client PDU (Synchronize, Control, Persistent Key List, Font List), including a Save Session Info PDU with a fresh auto-reconnect cookie. A persona may also ask for dynamic virtual channels ([MS-RDPEDYC]). No graphics. |
 | Ending | Licence Error PDU (or skip), Set Error Info PDU, Disconnect Provider Ultimatum. Each step comes from the persona. |
 
 A graphical session is out of scope. When policy wants one, the caller relays the TCP connection to a VM before this engine is involved.
@@ -115,7 +115,8 @@ pub struct MemoryReconnectStore;  // ::new(capacity).with_per_source(n): one coo
 
 | Field | Default | Effect |
 |---|---|---|
-| `framing` | `{mode: tpkt}` | `{mode: first_byte, max_length}`: a PDU that starts with `0x03` has a TPKT length, anything else a fast-path length; the version is checked once the whole PDU is read. |
+| `framing` | `{mode: tpkt}` | `{mode: first_byte, max_length, silent_once_active?}`: a PDU that starts with `0x03` has a TPKT length, anything else a fast-path length; the version is checked once the whole PDU is read. A longer PDU ends the connection, with `silent_once_active` without a word after the activation is complete. |
+| `before_client_info` | none | `{ignored_exchange_lengths, ignore_encrypt_flag}`: between the last channel join and the Client Info, read what arrives as the server's general receive loop does. A Client Info is taken on any channel, channel data and fast-path input are passed over, share PDUs are read by `activation.reading`, a Security Exchange of a listed length is passed over, and `ignore_encrypt_flag` accepts `SEC_ENCRYPT` where there are no session keys. |
 | `x224.request_scan` | none (strict parser) | `{negotiation_flags, max_requested_protocols}`: read the request as a list of items by their first byte, skipping what is not one. |
 | `negotiation.after_failure` | none | Disconnect Provider Ultimatum with this reason after an `RDP_NEG_FAILURE`. |
 | `negotiation.bare_confirm_on_failure_without_request` | `false` | A client with no `RDP_NEG_REQ` gets a bare Connection Confirm instead of the failure. |
@@ -123,7 +124,7 @@ pub struct MemoryReconnectStore;  // ::new(capacity).with_per_source(n): one coo
 | `mcs.gcc.two_octet_user_data_length` | `false` | The PER length of the response's `userData` always takes two octets. |
 | `mcs.ber_length_form` | | New value `short_or_long2`: short form below 128, else `0x82`. |
 | `mcs.client_data` | strict | What a Connect Initial must satisfy: `require_h221_key`, `require_core`, `check_selected_protocol` (all `true`), `lenient_connect_initial`, `gcc_header_skip: {bytes, min_length}`, `min_length_after_domain`, `require_terminated_channel_names`, `refuse_excess_channels`. |
-| `mcs.domain_sequence` | all `false` | `ordered`, `refuse_trailing_bytes`, `exact_joins`, `confirm_assigned_initiator`. |
+| `mcs.domain_sequence` | all `false` | `ordered`, `refuse_trailing_bytes`, `exact_joins`, `confirm_assigned_initiator`, `exact_join_length` (under enhanced security a Channel Join Request has exactly its own length). |
 | `mcs.indications_from_user_channel`, `mcs.user_channel_without_client_network` | `false`, none | The sender of server data; the user channel when the client sent no network block. |
 | `mcs.client_data.by_offset` | none | `{core_min_length, security_min_length, last_color_depth_wins, monitors?}`: take the client data fields by offset, past the end of a short block, every repeated block processed again; the desktop, colour depth, channels and refusals follow from this. `monitors: {count_limit, min_desktop, max_desktop, attribute_size}` makes the bounding rectangle of `CS_MONITOR` the desktop and checks `CS_MONITOR_EX`. Telemetry still reports each block by its own length. |
 | `mcs.reading` | all `false`, none | Where the server reads MCS traffic unlike T.125 and X.224: `ignore_x224_eot`, `ignore_send_data_length`, `opaque_erect_domain` (the two integers are not decoded), `skip_domain_parameters` (Connect Initial fields stepped over by length), `option_octets_set_user_id` (with bit 2 of the first octet of Erect Domain or Attach User, two more octets are read and become the user id) and `max_user_data_len`. |
@@ -132,10 +133,12 @@ pub struct MemoryReconnectStore;  // ::new(capacity).with_per_source(n): one coo
 | `standard_security.announce_without_common_method`, `.tolerate_unencrypted_client`, `.client_mac_unsalted` | `false` | Announce a method the client did not offer; accept unencrypted PDUs and a missing Security Exchange; verify MACs as unsalted even when the client salts them. |
 | `activation.source_is_user_channel`, `.compressed_length_is_total`, `.deny_shutdown_requests`, `.font_list_flags` | `false`, `false`, `false`, 0 | Share header details; answer a Shutdown Request with Shutdown Denied; `listFlags` bits a Font List needs to count. |
 | `activation.capability_sets[].patches`, `.client_info_flags` | none | `[{offset, value}]` writes a value of this client into the set (`{from: user_channel \| desktop_width \| desktop_height \| color_depth \| tiled_screen_bytes}`; the last takes `tile_limit` and `beyond_value` for huge desktops); send the set only when Client Info has one of these flags. |
-| `activation.reading` | all off | How odd PDUs after the Demand Active are read: `ignore_unknown_channels`, `several_share_pdus`, `ignore_bad_pdus`, `font_list_values`, `any_first_octet_is_fast_path`, `zero_events_min_len`, `assume_fast_path_output`, `fast_path_min_len_before_activation`, `deaf_after_bad_pdu_before_activation`. |
+| `activation.reading` | all off | How odd PDUs after the Demand Active are read: `ignore_unknown_channels`, `several_share_pdus`, `ignore_bad_pdus`, `font_list_values`, `any_first_octet_is_fast_path`, `zero_events_min_len`, `assume_fast_path_output`, `fast_path_min_len_before_activation`, `deaf_after_bad_pdu_before_activation`, `channel_zero_is_io` (data for channel 0 is read as the I/O channel's), and `capability_reading: {minimum_data: [{capability_type, length}]}`: the capability sets of the Confirm Active are read one by one, only as many as declared, up to the first that is cut or shorter than its minimum; a General set without `FASTPATH_OUTPUT_SUPPORTED` among those read turns fast-path output off for good. |
 | `activation.monitor_layout` | none | `{client_early_capability_flag, pdu_type2, pdu_source}`: a Monitor Layout PDU after the Demand Active. |
 | `activation.fast_path_compression_flag` | none | With this Client Info flag, fast-path updates carry the (uncompressed) compression octet. |
-| `activation.hold` | none | `{idle_ms, max_client_pdus}`: stay connected after `complete_after`. |
+| `activation.hold` | none | `{idle_ms, max_client_pdus, end_key?}`: stay connected after `complete_after`. `end_key: {scancode, disconnect_reason?, inert_with_info_flags, inert_after_enter}`: pressing this key ends the session, unless the Client Info had a user name, a password and one of the flags, or, with `inert_after_enter`, ENTER has been pressed. |
+| `activation.dynamic_channels` | none | `{static_channel, capability_versions, channels: [{name, client_early_capability_flag?, min_color_depth?, data_on_open?}]}`: after a capability response of a listed version on this static channel, a Create Request for each channel the client qualifies for, lowest free id first; on a successful Create Response `data_on_open` is sent; Close frees the id. |
+| `activation.repeated_client_info` | none | `{end_after_font_list?}`: answer a further Client Info (standard security) with the licence and the Demand Active again, and, after the finalisation, end with this Disconnect Provider Ultimatum reason. `limits.max_repeated_client_info` (default 16) bounds it. |
 | `activation.capture_typed_credentials` | `false` | Report typed text as `login_window` credentials. |
 | `activation.finalisation[].send` | | New `{pdu: update_synchronize}`: fast-path when the client supports it, else a slow Update PDU. New `{pdu: static_channel, channel, flags, data, once}`: data on a static channel the client declared (name compared without case). |
 
@@ -183,20 +186,25 @@ The following is verified against a real client or the specification:
   closes without a TLS alert. This engine closes without an alert too, and echoes nothing.
 - The derivations follow 5.3.5, 5.3.6 and 5.3.7; section 4 publishes no vector for them (`stdsec::tests::ms_rdpbcgr_section_4_known_answers` checks the RSA step and the certificate), so the FreeRDP runs are the evidence.
 
-- **xrdp 0.10.1** (`tests/replay_xrdp.rs`): 466 conversations captured from the lab reference
+- **xrdp 0.10.1** (`tests/replay_xrdp.rs`): 641 conversations captured from the lab reference
   (negotiation and its failures, malformed framing, TLS refusals, Connect Initial and GCC
-  variations with monitor layouts, the domain sequence and Erect Domain forms, standard
-  security with and without a Security Exchange, Client Info variants, capability sets,
-  the finalisation with dynamic channels and compression, odd PDUs before and after it,
-  shutdown, disconnects, typing) are replayed and every server byte is compared, the
-  ciphertext of standard security included (the captured server random is replayed). Not
-  compared: the TLS handshake and its alerts (`tls-1.0-only`, `tls-1.1-only` are skipped;
-  see below), and the login window's graphics.
+  variations with monitor layouts, the domain sequence, channel joins and Erect Domain forms,
+  standard security with and without a Security Exchange, Client Info variants and everything
+  that can arrive before it, a further Client Info, capability sets and how they are read, the
+  finalisation with dynamic channels and compression, odd and oversized PDUs, shutdown,
+  disconnects, typing and Escape) are replayed and the server's bytes compared, the ciphertext
+  of standard security included (the captured server random is replayed). Not compared: the
+  TLS handshake and its alerts (`tls-1.0-only`, `tls-1.1-only` are skipped; see below), the
+  login window's graphics, and, under standard security, more than headers and length of what
+  is encrypted after them.
 - **FreeRDP 3.15.0, rdesktop 1.9.0 and nmap 7.95** (`tests/interop_xrdp.rs`): eight FreeRDP
   command lines, rdesktop and nmap's `rdp-enum-encryption`, `rdp-ntlm-info` and `-sV` give
   the same verdict, exit status and lines against this engine with rustls as against the
-  reference, and for FreeRDP and rdesktop the server's records up to the update synchronize
-  and the channel data after it are the same (lengths only under standard security).
+  reference. For FreeRDP and rdesktop the server's records up to the update synchronize are
+  the same, and what it then sends on static channels: the `drdynvc` capability request, the
+  Create Requests (DisplayControl, and Graphics first for a graphics pipeline client) and the
+  DisplayControl capabilities (lengths only under standard security). The drawing and what
+  goes over the Graphics channel are left out of the comparison: the engine sends neither.
 - **`lab/corpus/rdp`** (79 probes, nmap's service probes among them), run by hand with
   `rsh-lab capture`, `analyze` and `diff` against the reference and `serve_persona`: 78 probes
   answer the same bytes. Four of those carry the server random (`std-channel-join`,
@@ -258,8 +266,19 @@ docker build -t rsh-proto-rdp-rdstls:1 tests/docker/rdstls
   then a Disconnect Provider Ultimatum in clear (`tls-1.0-only`, `tls-1.1-only`, raw bytes in
   `transcripts.json`). This engine sends nothing after the upgrader fails: `TlsUpgrader`
   consumes the stream and does not give it back.
-- The data on a virtual channel is not read: a client's answer to the `drdynvc` capability
-  request is ignored, and nothing else is ever sent on a channel.
+- Of what a client sends on virtual channels only `drdynvc` is read, and of that only the
+  capability response, the create responses and the closes of the channels the persona names.
+  Nothing of it is reported as an event.
+- xrdp: the graphics pipeline is not answered. What a client sends on the
+  `Microsoft::Windows::RDS::Graphics` channel is ignored, where xrdp answers with graphics
+  pipeline messages and draws the login window over that channel.
+- xrdp: the capability reading does not repeat the length checks inside a Bitmap Codecs set,
+  and the minimum lengths of the sets come from the packaged source (the captured probes show
+  that a set below its minimum ends the reading, not each boundary).
+- xrdp: Escape ends the held session as at the login window. After a failed login, where xrdp
+  shows its log window, the engine keeps ignoring Escape, also once that window is closed.
+- A persona that does not ignore `SEC_ENCRYPT` without session keys refuses such a Client Info
+  without reporting a credential from it: what says it is ciphertext is not read.
 - A client data block read by offset (`by_offset`) decides the server's answer; the
   `client_data` event still reports each block parsed within its own length.
 - Auto-reconnect cookies are not refreshed during a session and do not expire ([MS-RDPBCGR] 1.3.1.5 has them replaced hourly); how long a store keeps them is its own affair. The only fast-path server output is the update-synchronize PDU, whose FIPS form is untested.

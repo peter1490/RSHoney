@@ -298,8 +298,8 @@ async fn replays_every_captured_conversation() {
         failures.join("\n")
     );
     println!("replayed {replayed} conversations, {compared} server messages compared");
-    assert!(replayed >= 460, "replayed only {replayed}");
-    assert!(compared >= 2700, "compared only {compared}");
+    assert!(replayed >= 640, "replayed only {replayed}");
+    assert!(compared >= 5000, "compared only {compared}");
 }
 
 fn scenario(all: &[Value], id: &str) -> Value {
@@ -394,6 +394,91 @@ async fn reports_the_credentials_the_captured_client_sent() {
         &credentials(&all, "act-typing-fastpath").await,
         typed("js", "a"),
     );
+}
+
+/// Wherever the reference takes the Client Info PDU, the credential in it is reported; so is
+/// that of a further one.
+#[tokio::test(start_paused = true)]
+async fn reports_the_credentials_of_client_info_in_every_place() {
+    let all = scenarios();
+    let sent = (
+        CredentialSource::ClientInfo,
+        "jsmith".to_owned(),
+        String::new(),
+        "Summer2026!".to_owned(),
+    );
+    let mut before = 0;
+    for s in &all {
+        let id = s["id"].as_str().unwrap();
+        // The other probes of the phase send no Client Info that can be read.
+        let unreadable = [
+            "ci-tls-share-header-short",
+            "ci-rdp-share-header-short",
+            "ci-tls-share-length-long",
+            "ci-rdp-share-length-long",
+            "ci-tls-after-dpum",
+            "ci-rdp-after-dpum",
+            "ci-tls-short",
+            "ci-rdp-short",
+            "ci-tls-short-on-channel",
+            "ci-rdp-short-on-channel",
+            "ci-tls-after-bad-info-fields",
+            "ci-rdp-after-bad-info-fields",
+            "ci-tls-short-info-on-channel",
+            "ci-rdp-short-info-on-channel",
+            "ci-tls-huge-before-info",
+            "ci-rdp-huge-before-info",
+            "ci-tls-exchange-40",
+            "ci-tls-exchange-cut",
+        ];
+        if !id.starts_with("ci-") || unreadable.contains(&id) {
+            continue;
+        }
+        before += 1;
+        let got = credentials(&all, id).await;
+        assert!(got.contains(&sent), "{id}: {got:?}");
+    }
+    assert!(
+        before >= 40,
+        "only {before} conversations before Client Info"
+    );
+    for id in [
+        "act-tls-info-again",
+        "act-tls-info-again-early",
+        "act-rdp-info-again",
+        "act-rdp-info-again-early",
+    ] {
+        let got = credentials(&all, id).await;
+        let second = (
+            CredentialSource::ClientInfo,
+            "second".to_owned(),
+            String::new(),
+            "Second1".to_owned(),
+        );
+        assert!(got.contains(&second), "{id}: {got:?}");
+    }
+    let got = credentials(&all, "act-rdp-info-again-on-channel").await;
+    for n in 0..3 {
+        let again = (
+            CredentialSource::ClientInfo,
+            "jsmith".to_owned(),
+            String::new(),
+            format!("Again{n}"),
+        );
+        assert!(got.contains(&again), "{got:?}");
+    }
+}
+
+/// Further Client Info PDUs are answered, and reported, only so often.
+#[tokio::test(start_paused = true)]
+async fn repeated_client_info_is_bounded() {
+    let all = scenarios();
+    let s = scenario(&all, "act-rdp-info-again-on-channel");
+    let mut persona = persona_for("xrdp");
+    persona.limits.max_repeated_client_info = 2;
+    // The third repetition of the capture is refused: the engine closes early.
+    let error = replay_as(&s, persona).await.map(|_| ()).unwrap_err();
+    assert!(error.contains("entry"), "{error}");
 }
 
 /// A client that types a name and a password for ever does not grow the report for ever.
@@ -559,6 +644,93 @@ async fn a_wrong_persona_fails_the_replay() {
         ),
         ("odd-tls-after-control-cut", "bad PDU rule", |p| {
             p.activation.as_mut().unwrap().reading.ignore_bad_pdus = false;
+        }),
+        // Before the Client Info PDU.
+        (
+            "ci-tls-on-static-channel",
+            "receive loop before Client Info",
+            |p| {
+                p.before_client_info = None;
+            },
+        ),
+        ("ci-tls-exchange-72", "ignored exchange lengths", |p| {
+            let b = p.before_client_info.as_mut().unwrap();
+            b.ignored_exchange_lengths.clear();
+        }),
+        ("ci-tls-encrypt-flag", "encrypt flag rule", |p| {
+            p.before_client_info.as_mut().unwrap().ignore_encrypt_flag = false;
+        }),
+        // Dynamic virtual channels.
+        ("dvc-tls-create-ok", "dynamic channels", |p| {
+            p.activation.as_mut().unwrap().dynamic_channels = None;
+        }),
+        ("dvc-tls-gfx-32", "graphics channel condition", |p| {
+            let a = p.activation.as_mut().unwrap();
+            let d = a.dynamic_channels.as_mut().unwrap();
+            d.channels.remove(0);
+        }),
+        ("dvc-tls-caps-1", "capability versions", |p| {
+            let a = p.activation.as_mut().unwrap();
+            a.dynamic_channels.as_mut().unwrap().capability_versions = vec![1, 2, 3];
+        }),
+        // Capability sets.
+        ("caps-count-low", "capability reading", |p| {
+            p.activation.as_mut().unwrap().reading.capability_reading = None;
+        }),
+        ("caps-slow-then-fast", "capability reading", |p| {
+            p.activation.as_mut().unwrap().reading.capability_reading = None;
+        }),
+        ("caps-order-cut", "capability minimums", |p| {
+            let a = p.activation.as_mut().unwrap();
+            a.reading
+                .capability_reading
+                .as_mut()
+                .unwrap()
+                .minimum_data
+                .clear();
+        }),
+        ("dom-tls-join-trailing", "join length", |p| {
+            p.mcs.domain_sequence.exact_join_length = false;
+        }),
+        ("huge-tls-after-32769", "silent length limit", |p| {
+            let rsh_proto_rdp::persona::Framing::FirstByte {
+                silent_once_active, ..
+            } = &mut p.framing
+            else {
+                panic!("the persona frames by the first byte");
+            };
+            *silent_once_active = false;
+        }),
+        (
+            "act-rdp-info-again-on-channel",
+            "repeated Client Info",
+            |p| {
+                p.activation.as_mut().unwrap().repeated_client_info = None;
+            },
+        ),
+        ("act-rdp-info-again", "end after the Font List", |p| {
+            let a = p.activation.as_mut().unwrap();
+            a.repeated_client_info.as_mut().unwrap().end_after_font_list = None;
+        }),
+        ("act-tls-channel-zero", "channel zero", |p| {
+            p.activation.as_mut().unwrap().reading.channel_zero_is_io = false;
+        }),
+        ("key-esc-fast", "Escape", |p| {
+            p.activation
+                .as_mut()
+                .unwrap()
+                .hold
+                .as_mut()
+                .unwrap()
+                .end_key = None;
+        }),
+        ("key-esc-after-enter", "Escape after ENTER", |p| {
+            let hold = p.activation.as_mut().unwrap().hold.as_mut().unwrap();
+            hold.end_key.as_mut().unwrap().inert_after_enter = false;
+        }),
+        ("key-esc-autologon-wrong", "Escape with autologon", |p| {
+            let hold = p.activation.as_mut().unwrap().hold.as_mut().unwrap();
+            hold.end_key.as_mut().unwrap().inert_with_info_flags = 0;
         }),
     ];
     for (id, what, apply) in changes {
