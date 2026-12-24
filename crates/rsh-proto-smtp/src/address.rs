@@ -301,8 +301,13 @@ pub(crate) fn read_mailbox(token: &[u8]) -> Result<Mailbox, ()> {
     if rest.len() < joined.len() && !rest.contains('@') {
         return Err(());
     }
+    // A second route that ends the address leaves nothing to check (`<@a:@b:>`).
+    let checked = rest
+        .strip_prefix('@')
+        .and_then(|a| a.split_once(':'))
+        .map_or(rest, |(_, after)| after);
     let mut domain_non_ascii = false;
-    if let Some((_, domain)) = rest.rsplit_once('@') {
+    if let Some((_, domain)) = checked.rsplit_once('@') {
         domain_non_ascii = !domain.is_ascii();
         if !valid_domain(domain) {
             return Err(());
@@ -315,8 +320,9 @@ pub(crate) fn read_mailbox(token: &[u8]) -> Result<Mailbox, ()> {
 }
 
 /// A host name (labels of letters, digits, `-` and `_`, or non-ASCII; not all digits and
-/// dots; a final dot allowed) or an `[IPv4]` or `[IPv6:...]` literal.
+/// dots) or an `[IPv4]` or `[IPv6:...]` literal, either with a final dot.
 fn valid_domain(domain: &str) -> bool {
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
     if let Some(literal) = domain.strip_prefix('[').and_then(|d| d.strip_suffix(']')) {
         return match literal.split_at_checked(5) {
             Some((tag, rest)) if tag.eq_ignore_ascii_case("IPv6:") => {
@@ -325,11 +331,10 @@ fn valid_domain(domain: &str) -> bool {
             _ => ipv4(literal).is_some(),
         };
     }
-    let name = domain.strip_suffix('.').unwrap_or(domain);
-    !name.is_empty()
-        && name.len() <= MAX_HOSTNAME
-        && !name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        && name.split('.').all(|label| {
+    !domain.is_empty()
+        && domain.len() <= MAX_HOSTNAME
+        && !domain.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && domain.split('.').all(|label| {
             (1..=MAX_LABEL).contains(&label.len())
                 && !label.starts_with('-')
                 && !label.ends_with('-')
@@ -381,6 +386,7 @@ mod tests {
             ("<@a,@b:c@d>", "c@d"),
             ("<@a>", "@a"),
             ("<@a:>", ""),
+            ("<@a:@b:>", "@b:"),
             ("<>", ""),
             ("<(a)>", ""),
             ("<,>", ""),

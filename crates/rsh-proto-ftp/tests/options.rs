@@ -143,6 +143,7 @@ fn glob(braces: bool, expand_directories: bool, no_match: Option<Reply>) -> Arc<
             expand_directories,
             no_match,
             brackets: false,
+            dot_files_need_dot: false,
             directories: false,
             nlst_no_match: None,
             nlst_dot_patterns: false,
@@ -562,6 +563,8 @@ fn copy_persona(unix: bool, max_bytes: u64) -> Arc<FtpPersona> {
             invalid_sources: Vec::new(),
             skips_extra_spaces: false,
             directory_denied_reason: None,
+            unreadable_directory_reason: None,
+            bare_cpto_pending: None,
         });
     })
 }

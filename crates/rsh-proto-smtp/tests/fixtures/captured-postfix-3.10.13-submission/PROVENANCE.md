@@ -45,7 +45,9 @@ match it.
 - `starttls.required` (`530 5.7.0 Must issue a STARTTLS command first`; exempt verbs):
   `sub-before-tls`, `sub-before-tls-more`.
 - `starttls.silent_on_non_tls`, `starttls.hello_alerts`: observed on port 25 of the lab
-  reference (`tlsg-*` in `captured-postfix-3.10.13/`), the same OpenSSL.
+  reference (`tlsg-*` in `captured-postfix-3.10.13/`), the same OpenSSL. The empty-record
+  probes were also run against port 587 of image `sha256:14dfbddd…ce5f`, with the same
+  answers.
 - `auth.mechanisms`, prompts, `cram_md5_challenge` (`<16 digits.unix time@mail>`):
   `sub-auth-plain-ok`, `sub-auth-plain-challenge`, `sub-auth-login-*`, `sub-auth-cram-*`.
 - `auth.success`, `failed`: `sub-auth-plain-ok`, `sub-fail-*`. `failed.delay_ms: 2000` is
@@ -59,9 +61,12 @@ match it.
   12288`: `sub-auth-long-response`, `sub-auth-long-initial`.
 - `login_empty_initial_prompts`, `login_empty_username_fails`: `sub-login-empty`,
   `sub-fail-empty`. `cram_md5_ignores_initial_response`: `sub-auth-cram-initial`.
-  `foreign_authzid_fails`: `sub-auth-plain-authzid-other`. `plain_extra_fields` (`454 4.7.0
-  ... Connection lost to authentication server`, Dovecot drops the client that sent a fourth
-  field): `sub-auth-syntax`.
+  `foreign_authzid_fails`: `sub-auth-plain-authzid-other`.
+- A PLAIN response of more than three fields has no reply of its own. The `454` that the
+  fourth-field step of `sub-auth-syntax` got is the penalty (it follows three failures on the
+  connection). On new containers built from `reference/` on 2026-12-24 (image
+  `sha256:14dfbddd…ce5f`), `\0\0\0`, `\0u\0p\0x` and `a\0b\0c\0d` as first attempts got
+  the ordinary `535`, and after three failures a good password got `454` too.
 - `timeouts.auth_secs: 300`: `sub-timeout-auth` (`421 4.4.2` after 299.7 s).
 - `rcpt.unauthenticated` (`554 5.7.1 <address>: Recipient address rejected: Access denied` for
   every domain, local ones too), `recipients.relay_for_authenticated`: `sub-relay-noauth`,
@@ -134,6 +139,10 @@ Dovecot holds failures against the client address, across connections and users.
 - The wait comes before the exchange: before `334` of `AUTH LOGIN` and of `PLAIN` with no
   initial response, and before the CRAM-MD5 challenge. An unknown mechanism and a bad initial
   response are answered at once. CRAM-MD5 failures always raise the count.
+
+After two failures the third attempt's wait (8 s and the 2 s of the failure) ties with
+Postfix's 10 s: the reference answered it `535` on some runs and `454` on others, both at
+10 s. The engine answers `535`.
 
 The model (`auth.failure_penalty`): waits of 4, 8 and 15 s for a count of 1, 2 and 3 or more,
 added to the 2 s of `auth.failed`; 15 s of forgetting; a give-up reply at 10 s. `sub-penalty-distinct`,

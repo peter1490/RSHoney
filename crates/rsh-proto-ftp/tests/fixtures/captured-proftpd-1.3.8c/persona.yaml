@@ -36,7 +36,8 @@ wire:
   telnet: negotiate
   nul_truncates: true
   # Both keep the spaces and tabs at their end, so a password with one is wrong.
-  untrimmed_verbs: [USER, PASS]
+  untrimmed_verbs: [USER, PASS, CWD, XCWD, SIZE, MDTM, MFMT, MFF, DELE, MKD, XMKD, RMD, XRMD, RNFR, RNTO, RETR, STOR, STOU, APPE, LIST, NLST, MLST, MLSD, STAT, EPRT]
+  tab_separates: true
   skip_extra_spaces: false
   trim_trailing_whitespace: true
   strip_trailing_crs: false
@@ -89,6 +90,7 @@ pre_login:
   unknown: { code: 500, text: "{command} not understood" }
 login:
   user_ok: { code: 331, text: "Password required for {user}" }
+  user_echo_first_word: true
   logged_in: { code: 230, text: "User {user} logged in" }
   failed: { code: 530, text: "Login incorrect." }
   pass_without_user: { code: 503, text: "Login with USER first" }
@@ -119,6 +121,8 @@ tls:
   auth_after_login: { code: 534, text: "Unwilling to accept security parameters" }
   pbsz_ok: { code: 200, text: "PBSZ {arg} successful" }
   pbsz_nonzero: { code: 200, text: "PBSZ=0 successful" }
+  pbsz_missing: { code: 501, text: "Invalid number of parameters" }
+  prot_missing: { code: 501, text: "Invalid number of parameters" }
   pbsz_before_auth: { code: 500, text: "PBSZ not understood" }
   prot_clear: { code: 200, text: "Protection set to Clear" }
   prot_private: { code: 200, text: "Protection set to Private" }
@@ -144,6 +148,8 @@ tls:
   ccc_without_tls: { code: 500, text: "CCC not understood" }
   # Not captured (nothing was pipelined behind AUTH).
   pipelined_after_auth: discard
+  bad_hello:
+    reply: { code: 421, text: "TLS handshake failed" }
   implicit_private: false
   close_notify: true
 paths:
@@ -175,6 +181,8 @@ listing:
   # Sizes from 1000 bytes up take one decimal; the units are powers of 1024.
   human_sizes: { integer_below: 1000, units: ["", "k", "M", "G", "T", "P"] }
   link_argument_from_cwd: true
+  recursive_dot_is_bare: true
+  nlst_skips_dangling_links: true
   nlst_drops_dot_slash: true
   nlst_ignores_directory_flag: true
   hidden_names_need_all: true
@@ -193,10 +201,12 @@ listing:
     directories: true
     expand_directories: false
     nlst_dot_patterns: true
+    dot_files_need_dot: true
     backslash_escapes: true
     nlst_reverse_order: true
     nlst_no_match: { code: 450, text: "No files found" }
 mlst:
+  links_as_links: true
   facts:
     - { fact: modify, name: modify, default: true }
     - { fact: perm, name: perm, default: true }
@@ -268,6 +278,8 @@ active:
   refuse_privileged: { code: 500, text: "Illegal PORT command" }
   eprt_refused: { code: 500, text: "Illegal EPRT command" }
   after_epsv_all: { code: 500, text: "Illegal PORT command, EPSV ALL in effect" }
+  eprt_after_epsv_all: { code: 500, text: "Illegal EPRT command, EPSV ALL in effect" }
+  port_zero: { code: 501, text: "Illegal PORT command" }
 transfer:
   refusal_closes_data: true
   list:
@@ -278,6 +290,12 @@ transfer:
     opening_ascii: { code: 150, text: "Opening ASCII mode data connection for {arg} ({remaining} bytes)" }
     opening_binary: { code: 150, text: "Opening BINARY mode data connection for {arg} ({remaining} bytes)" }
     complete: { code: 226, text: "Transfer complete" }
+    one_byte:
+      opening_ascii: { code: 150, text: "Opening ASCII mode data connection for {arg} (1 byte)" }
+      opening_binary: { code: 150, text: "Opening BINARY mode data connection for {arg} (1 byte)" }
+    no_bytes:
+      opening_ascii: { code: 150, text: "Opening ASCII mode data connection for {arg}" }
+      opening_binary: { code: 150, text: "Opening BINARY mode data connection for {arg}" }
   stor:
     opening_ascii: { code: 150, text: "Opening ASCII mode data connection for {arg}" }
     opening_binary: { code: 150, text: "Opening BINARY mode data connection for {arg}" }
@@ -540,6 +558,7 @@ commands:
       ok: { code: 200, text: "SITE COPY command successful" }
       fail: { code: 550, text: "COPY: {reason}" }
       usage: { code: 500, text: "'SITE COPY' not understood" }
+      single_space_words: true
     missing_arg: { code: 500, text: "'SITE' requires parameters" }
     help_with_argument: { code: 502, text: "Unknown command 'SITE {site_arg}'" }
     help_topics:
@@ -650,6 +669,8 @@ commands:
       invalid_sources: [/dev/null, /dev/zero]
       skips_extra_spaces: true
       directory_denied_reason: "Success"
+      unreadable_directory_reason: "No such file or directory"
+      bare_cpto_pending: { code: 500, text: "'SITE CPTO' not understood" }
       directories: true
   pwd: { code: 257, text: "\"{cwd_quoted}\" is the current directory" }
   cwd:
@@ -684,6 +705,7 @@ commands:
     ends: [STOR, STOU, APPE, RETR, LIST, NLST, MLSD]
   rmd_resolves_dots: true
   dele_checks_directory_first: true
+  cwd_resolves_links: true
   # Paths are resolved first; these verbs call an unresolvable one missing.
   walk_errors:
     missing_for_not_a_directory: [CWD, XCWD, SIZE, MDTM, CHMOD, CHGRP]
@@ -708,6 +730,7 @@ commands:
     fail_other: { code: 501, text: "{arg}: {reason}" }
     denied: { code: 501, text: "{arg}: Operation not permitted" }
     format: "[year][month][day][hour][minute][second]"
+    loose_values: true
   mff:
     ok: { code: 213, text: "{arg}" }
     bad_argument: { code: 501, text: "Invalid number of parameters" }
@@ -717,6 +740,7 @@ commands:
     fail_other: { code: 501, text: "{arg}: {reason}" }
     # Not captured: the wording of MFMT's refusal for another user's file.
     denied: { code: 501, text: "{arg}: Operation not permitted" }
+    loose_values: true
   rest:
     ok: { code: 350, text: "Restarting at {offset}. Send STORE or RETRIEVE to initiate transfer" }
     bad: { code: 501, text: "REST requires a value greater than or equal to 0" }
@@ -758,6 +782,8 @@ commands:
     utf8_on: { code: 200, text: "UTF8 set to on" }
     utf8_off: { code: 200, text: "UTF8 set to off" }
     utf8_missing: { code: 501, text: "'OPTS UTF8' not understood" }
+    utf8_on_words: ["ON", "1", "TRUE", "YES"]
+    utf8_off_words: ["OFF", "0", "FALSE", "NO"]
     unknown: { code: 500, text: "OPTS {word} not understood" }
   host: { code: 504, text: "{arg}: Unknown hostname provided" }
   without_argument:

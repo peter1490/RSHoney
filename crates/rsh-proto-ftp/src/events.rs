@@ -115,6 +115,8 @@ pub enum AnomalyKind {
     DataPeerMismatch,
     /// Plain-text bytes pipelined after `AUTH`.
     AuthTlsInjection,
+    /// Something else than a TLS record where the hello after `AUTH` was due.
+    NotTlsAfterAuth,
     /// Connection closed in the middle of a line.
     UnterminatedLine,
     /// Verb with bytes outside printable ASCII.

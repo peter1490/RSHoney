@@ -23,9 +23,9 @@ observe, or that the reference never reached, are marked as such.
 |---|---|---|
 | `persona.yaml` | The engine persona | Written from the observations below |
 | `fs.yaml` | 118 paths of the reference's filesystem: `/`, `/etc` (text files), the two homes, `/home/jsmith/reports`, the top-level directories | `docker exec rshlab-vsftpd-3-0-5-ftp-1 find <paths> -printf '%y\|%m\|%n\|%U\|%G\|%u\|%g\|%s\|%T@\|%p\|%l\n'`, file bodies with `cat`; per-directory `order:` from `ls -fa <dir>` (the order `readdir` returns). `/etc/resolv.conf` (Docker's resolver), `/etc/ld.so.cache` and one library are size-only, not content |
-| `scenarios.yaml` | 60 client conversations | 57 written for the first capture, 3 added on 2026-12-24 (see below) |
+| `scenarios.yaml` | 66 client conversations | 57 written for the first capture, 9 added on 2026-12-24 (see below) |
 | `persona-writable.yaml` | The persona of the same server with `write_enable=YES` | `persona.yaml` with the values observed below |
-| `scenarios-writable.yaml`, `transcripts-writable.json` | 17 write conversations and what the reference answered | See "The write-enabled variant" |
+| `scenarios-writable.yaml`, `transcripts-writable.json` | 18 write conversations and what the reference answered | See "The write-enabled variant" and "Session of 2026-12-24" |
 | `transcripts.json` | What the client observed in each scenario on the reference, normalised (client address → `{own_ip}`, passive ports → `{p1},{p2}`/`{port}`, the container-start times of `/dev`, `/etc`, `/run`, `/proc`, `/sys` → `{boot}`); timings kept as observed (`ms`) | `cargo run --example lab_scenarios -- run --target 127.0.0.1:18140 --own-ip 10.231.9.2 --sni ftp.northwind-trading.example --scenarios scenarios.yaml --out ref.json [--slow] [--only ID]`, merged with `lab_scenarios merge` |
 
 Repetitions: the 55 quick scenarios were captured twice (06:04 and 06:49 UTC) and were identical
@@ -184,7 +184,22 @@ transcripts.
 | `[...]` is not a wildcard; a pattern in a directory component is not expanded (`226 Transfer done (but failed to open directory).`); `{a,b}` matches | `list-brackets` |
 | `MDTM <time> <file>` with `write_enable=YES` (`commands.mdtm.set`): the argument is split when it names nothing, starts with a digit and its first word is 8 or 14 bytes long, or longer than 15 with `.` at the fifteenth; fields are read like `atoi` and carry over (month 13, 30 February, hour 25); times are kept within 1901-12-13 20:45:52 and 2446-05-10 22:38:55 (the filesystem's limits); another user's file, a directory, a missing name and an empty name get `550 Could not set file modification time.`; 13 or 15 characters (`20200101000000.` too) are part of a file name. With writes off the whole argument is a file name | `w-mdtm-set`, `w-mdtm-shapes` (writable); the read-only case by hand |
 
-Observed by hand in the same session (no scenario):
+Three more conversations were added later the same day, `type-spacing`, `ascii-resume` and
+`tilde-arguments`. On 2026-12-24T19:39:55Z they were captured again from the lab reference
+itself (`lab/up.sh vsftpd-3.0.5`, image id `sha256:00576a34…c7cd`, x86_64, client
+`10.231.9.2` through the gateway) and agreed with the checked-in transcripts
+(`lab_scenarios compare`: same 3). At 2026-12-24T19:40:38Z, with `write_enable=YES` set in
+that container as under "The write-enabled variant", all 18 write conversations were run and
+agreed too (same 18), `w-mdtm-set` and `w-mdtm-shapes` among them.
+
+`auth-then-command`, `auth-then-http` and `auth-then-connect` (`tls.bad_hello`) were
+captured on a fresh container of the same image at 2026-12-24T19:44:49Z and merged into
+`transcripts.json`. A probe in the same session: another command line, an unknown record
+version and a long line get the `wrong version number` text; a TLS record that cannot be
+taken (a broken or unexpected one) gets the library's alert and then the text of its error;
+fewer than five bytes are waited on.
+
+Observed by hand in the same session as the table above (no scenario):
 
 - A client that closes, or shuts down its side, while the server waits for its data
   connection: the server goes on waiting, sends the listing to a connection made 3 s later,

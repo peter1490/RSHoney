@@ -14,7 +14,7 @@ use crate::persona::HelloAlerts;
 pub(crate) const MAX_RECORD: usize = 16_384;
 
 /// Bytes of a record header.
-const HEADER: usize = 5;
+pub(crate) const HEADER: usize = 5;
 /// Record header and the four bytes of a handshake message header.
 const HANDSHAKE_HEADER: usize = HEADER + 4;
 /// The shortest body a ClientHello can have: version, random, an empty session id, one cipher
@@ -33,6 +33,15 @@ pub(crate) enum Hello {
     Pass,
     /// No hello: the connection closes, after the alert if the product sends one.
     Reject(Option<Vec<u8>>),
+}
+
+/// Whether `seen` starts with a record that has no body and that a server reads past: a
+/// handshake or a ChangeCipherSpec record.
+pub(crate) fn empty_record(seen: &[u8]) -> bool {
+    matches!(
+        seen.first_chunk::<HEADER>(),
+        Some(&[0x14 | 0x16, 3, _, 0, 0])
+    )
 }
 
 /// Judges the start of what followed STARTTLS.
@@ -162,8 +171,27 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    #[test]
+    fn empty_records_are_told_apart() {
+        for (input, empty) in [
+            ("1603010000", true),
+            ("1403030000", true),
+            ("1603000000160301", true),
+            ("1503010000", false),
+            ("1703030000", false),
+            ("1602010000", false),
+            ("16030100", false),
+            ("160301000101", false),
+        ] {
+            assert_eq!(empty_record(&bytes(input)), empty, "{input}");
+        }
+    }
+
     fn all() -> HelloAlerts {
         HelloAlerts {
+            empty_records: None,
+            excess_empty_record: None,
+            version_after_empty_record: None,
             alert_record: Some("1503010002020a".into()),
             oversized_record: Some("15030300020216".into()),
             not_client_hello: Some("1503030002020a".into()),
@@ -179,7 +207,7 @@ mod tests {
         hex::decode(hex_digits).unwrap_or_default()
     }
 
-    /// Every row was sent to Postfix 3.10.13 (OpenSSL 3.5.6) after STARTTLS; `None` is a
+    /// Every row was sent to Postfix 3.10.13 (OpenSSL 3.5.9) after STARTTLS; `None` is a
     /// close without a byte, `Some("")` a connection that was still waiting.
     #[test]
     fn as_the_reference_answered() {

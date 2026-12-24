@@ -451,10 +451,10 @@ pub(crate) struct Session {
     attempt: Option<Attempt>,
     /// A line holding a secret that arrives in pieces, being put back together.
     cut: Option<Cut>,
-    /// The command being handled made its own credential event.
     /// The count of failures `auth.failure_penalty` held against the client when the current
     /// exchange began.
     penalty_seen: u32,
+    /// The command being handled made its own credential event.
     recorded: bool,
     /// The command line being handled holds a secret.
     line_secret: bool,
@@ -2054,7 +2054,23 @@ impl Session {
         let until = Instant::now() + timeout;
         let p = self.persona.clone();
         let alerts = p.starttls.hello_alerts.as_ref();
+        let decoded = |h: Option<&String>| h.and_then(|h| hex::decode(h).ok());
+        // Empty records passed over so far. They are no part of the handshake, so the
+        // upgrader is not given them.
+        let mut empty = 0u8;
         loop {
+            if let Some(alerts) = alerts
+                && let Some(most) = alerts.empty_records
+            {
+                while crate::hello::empty_record(self.stream.buffered_slice()) {
+                    if empty >= most {
+                        let alert = decoded(alerts.excess_empty_record.as_ref());
+                        return Err(self.no_tls_hello(alert).await);
+                    }
+                    empty = empty.saturating_add(1);
+                    self.stream.consume(crate::hello::HEADER);
+                }
+            }
             match crate::hello::judge(self.stream.buffered_slice(), alerts) {
                 crate::hello::Hello::Wait(_) => {}
                 crate::hello::Hello::Pass => {
@@ -2062,7 +2078,12 @@ impl Session {
                     self.stream.consume(bytes.len());
                     return Ok(bytes);
                 }
-                crate::hello::Hello::Reject(alert) => return Err(self.no_tls_hello(alert).await),
+                crate::hello::Hello::Reject(mut alert) => {
+                    if alert.is_none() && empty > 0 {
+                        alert = decoded(alerts.and_then(|a| a.version_after_empty_record.as_ref()));
+                    }
+                    return Err(self.no_tls_hello(alert).await);
+                }
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() || self.stream.fill(left).await.is_err() {
@@ -2990,32 +3011,6 @@ impl Session {
                 Sasl::Stop(f) => return f,
             },
         };
-        if let Some(r) = p.auth.plain_extra_fields.as_ref()
-            && data.iter().filter(|&&b| b == 0).count() > 2
-        {
-            self.anomaly(
-                AnomalyKind::MalformedSasl,
-                "PLAIN response with more than three fields".into(),
-                None,
-            );
-            let cred = CapturedCredential {
-                mechanism: "plain".into(),
-                username: None,
-                domain: None,
-                workstation: self.helo.as_ref().map(|h| h.name.clone()),
-                secret: auth::secret_from_bytes(data),
-            };
-            if !std::mem::take(&mut self.salvaged) {
-                self.record_credential(cred, None, AuthDecision::Reject);
-            }
-            self.recorded = true;
-            self.attempt = None;
-            let extra = Extra {
-                mechanism: Some(mech),
-                ..Extra::default()
-            };
-            return self.send(r, &extra).await;
-        }
         let (authzid, username, secret) = match auth::parse_plain(&data) {
             Some(pr) => (
                 (!pr.authzid.is_empty()).then(|| auth::text(&pr.authzid)),

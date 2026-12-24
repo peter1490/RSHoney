@@ -1448,3 +1448,419 @@ scenarios:
       - xfer: NLST re\*
       - xfer: LIST ~/re*
       - quit
+
+  # ---------------------------------------------------------------------------------------------
+  # Added after the second validation. Each conversation makes and uses its own names.
+  # ---------------------------------------------------------------------------------------------
+  - id: reply-words
+    description: USER with more words, OPTS UTF8 values, bare PROT and PBSZ, a tab between words
+    steps:
+      - reply
+      - send: 'USER jsmith extra words\r\n'
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: OPTS UTF8 TRUE
+      - cmd: OPTS UTF8 0
+      - cmd: OPTS UTF8 yes
+      - cmd: OPTS UTF8 maybe
+      - cmd: OPTS UTF-8 ON
+      - cmd: PROT
+      - cmd: PBSZ
+      - cmd: TYPE I
+      - send: 'SIZE\treports/stock-2026-02.csv\r\n'
+      - reply
+      - send: 'CWD\treports\r\n'
+      - reply
+      - cmd: PWD
+      - quit
+  - id: active-arguments
+    description: The port numbers EPRT and PORT take, and EPRT after EPSV ALL
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: EPRT |1|{own_ip}|0|
+      - cmd: EPRT |1|{own_ip}|70000|
+      - cmd: EPRT |1|{own_ip}|65536|
+      - cmd: EPRT |1|{own_ip}|12a|
+      - cmd: EPRT |1|{own_ip}|2000
+      - cmd: EPRT |3|{own_ip}|2000|
+      - cmd: PORT {own_ip_commas},0,0
+      - cmd: EPSV ALL
+      - cmd: EPRT |1|{own_ip}|2000|
+      - cmd: PORT {own_ip_commas},7,208
+      - quit
+  - id: mfmt-loose
+    description: What MFMT and MFF take as a time, and the other MFF facts
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: MKD vm
+      - cmd: SITE COPY reports/stock-2026-02.csv vm/f
+      - cmd: MFMT 20200101000000abc vm/f
+      - cmd: MFMT 20210101000000.5x vm/f
+      - cmd: MDTM vm/f
+      - cmd: MFMT 19691231235959 vm/f
+      - cmd: MFMT 20201301000000 vm/f
+      - cmd: MFMT 20200230000000 vm/f
+      - cmd: MDTM vm/f
+      - cmd: MFMT abcdefghijklmn vm/f
+      - cmd: MFMT 2020 vm/f
+      - cmd: MFF modify=20200101000000.5;unix.mode=600; vm/f
+      - cmd: MDTM vm/f
+      - cmd: MFF unix.mode=; vm/f
+      - cmd: MFF modify=20201301000000; vm/f
+      - cmd: MFF modify=2020; vm/f
+      - cmd: MFF unix.group=jsmith; vm/f
+      - cmd: MFF unix.group=nosuchgroup; vm/f
+      - cmd: MFF modify=20200101000000 vm/f
+      - quit
+  - id: copy-words
+    description: SITE COPY takes one space or tab between its two names
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: MKD vw
+      - cmd: SITE COPY  reports/stock-2026-02.csv  vw/a
+      - cmd: SITE COPY reports/stock-2026-02.csv  vw/a
+      - send: 'SITE COPY reports/stock-2026-02.csv vw/a \r\n'
+      - reply
+      - cmd: SITE COPY reports/stock-2026-02.csv
+      - cmd: SITE COPY a b c
+      - send: 'SITE\tCOPY\treports/stock-2026-02.csv\tvw/b\r\n'
+      - reply
+      - quit
+  - id: rename-gate
+    description: What a command refused after RNFR leaves, and the renames that cannot be done
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: MKD vr
+      - cmd: RNFR vr
+      - cmd: STOR vr/x
+      - cmd: PWD
+      - cmd: RNFR vr
+      - cmd: NOOP
+      - cmd: RNTO vr2
+      - cmd: PWD
+      - cmd: RNFR vr
+      - cmd: REIN
+      - cmd: RNTO
+      - cmd: PWD
+      - cmd: RNFR nosuch
+      - cmd: PWD
+      - cmd: RNFR vr
+      - cmd: RNTO .
+      - cmd: RNFR .
+      - cmd: RNTO vr3
+      - cmd: RNFR vr
+      - cmd: RNTO /etc/vr
+      - cmd: RNFR vr
+      - cmd: RNTO vr/inside
+      - quit
+  - id: bare-cpto
+    description: SITE CPTO without a name keeps the name SITE CPFR gave
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: SITE CPTO
+      - reply
+      - cmd: SITE CPFR reports/stock-2026-02.csv
+      - cmd: SITE CPTO
+      - cmd: SITE CPTO vb
+      - cmd: DELE vb
+      - quit
+  - id: copy-failures
+    description: Copies that fail, and what a failed directory copy leaves
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: MKD vf
+      - cmd: SITE CPFR vf
+      - cmd: SITE CPTO /etc/vf1
+      - cmd: SITE COPY vf /etc/vf2
+      - cmd: SITE COPY /root vf/r
+      - cmd: CWD vf/r
+      - cmd: CWD /home/jsmith
+      - cmd: SITE COPY /etc/init.d /etc
+      - cmd: SITE COPY /etc /etc
+      - cmd: SITE COPY /etc/shadow vf/s
+      - cmd: SITE COPY reports/stock-2026-02.csv /etc/vf3
+      - cmd: SITE COPY reports/stock-2026-02.csv vf/no/file
+      - cmd: SITE COPY reports/stock-2026-02.csv vf
+      - cmd: SITE COPY vf/nosuch vf/z
+      - cmd: SITE COPY vf reports/stock-2026-02.csv
+      - cmd: SITE COPY /dev/null vf/dn
+      - cmd: MKD vf1
+      - cmd: MKD vf1/sub
+      - cmd: MKD vf2
+      - cmd: SITE COPY reports/stock-2026-02.csv vf2/sub
+      - cmd: SITE COPY vf1 vf2
+      - cmd: SITE COPY vf1 vf2/sub/x
+      - cmd: MKD vf3
+      - cmd: MKD vf3/sub
+      - cmd: SITE COPY reports/stock-2026-02.csv vf3/sub/g
+      - cmd: SITE COPY vf3 vf2
+      - cmd: MKD vf4
+      - cmd: MKD vf4/apt
+      - cmd: SITE COPY vf4 /etc
+      - cmd: MKD vf5
+      - cmd: SITE COPY reports/stock-2026-02.csv vf5/apt
+      - cmd: SITE COPY vf5 /etc
+      - cmd: SITE COPY /etc/apt /etc
+      - quit
+  - id: link-operations
+    description: MDTM, RMD, DELE, RNFR and SITE RMDIR on symbolic links
+    normalise:
+      - ['rshlab-proftpd[A-Za-z0-9._-]+', '{own_ip}']
+      # Times of files made during the capture.
+      - ['^213 [0-9]{14}', '213 {made}']
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: MKD vl
+      - cmd: MKD vl/d
+      - cmd: SITE COPY reports/stock-2026-02.csv vl/d/f
+      - cmd: SITE SYMLINK vl/d vl/ld
+      - cmd: RMD vl/ld
+      - cmd: XRMD vl/ld
+      - cmd: MDTM vl/ld
+      - cmd: DELE vl/ld/
+      - cmd: SITE SYMLINK vl/d vl/ld
+      - cmd: DELE vl/ld
+      - cmd: MDTM vl/d/f
+      - cmd: SITE SYMLINK vl/d vl/ld
+      - cmd: RNFR vl/ld
+      - cmd: RNTO vl/ld2
+      - cmd: SITE RMDIR vl/ld2
+      - cmd: MDTM vl/d/f
+      - cmd: MKD vl/t
+      - cmd: MKD vl/r
+      - cmd: SITE SYMLINK vl/t vl/r/lt
+      - cmd: SITE COPY reports/stock-2026-02.csv vl/t/keep
+      - cmd: SITE RMDIR vl/r
+      - cmd: MDTM vl/t/keep
+      - cmd: MKD vl/g
+      - cmd: SITE COPY reports/stock-2026-02.csv vl/g/gone
+      - cmd: SITE SYMLINK vl/g/gone vl/g/dang
+      - cmd: DELE vl/g/gone
+      - cmd: SITE RMDIR vl/g
+      - quit
+  - id: working-directory
+    description: PWD after CWD through links names the directory reached
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: MKD vp
+      - cmd: SITE SYMLINK reports vp/lnk
+      - cmd: CWD vp/lnk
+      - cmd: PWD
+      - cmd: CDUP
+      - cmd: PWD
+      - cmd: CWD vp/lnk/..
+      - cmd: PWD
+      - cmd: CWD /bin
+      - cmd: PWD
+      - cmd: CDUP
+      - cmd: PWD
+      - cmd: CWD /var/run
+      - cmd: PWD
+      - cmd: CWD /sbin/..
+      - cmd: PWD
+      - quit
+  - id: link-listings
+    description: A link that leads somewhere and one that does not, in listings and facts
+    normalise:
+      - ['rshlab-proftpd[A-Za-z0-9._-]+', '{own_ip}']
+      - ['Dec 2[3-5] [0-9]{2}:[0-9]{2}', 'Dec DD {hm}']
+      - ['modify=[0-9]{14}', 'modify={t}']
+      - ['unique=[0-9A-F]+U[0-9A-F]+;', 'unique={u};']
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: MKD vs1
+      - cmd: MKD vs2
+      - cmd: SITE COPY reports/stock-2026-02.csv vs1/gone
+      - cmd: SITE SYMLINK vs1/gone vs1/dang
+      - cmd: DELE vs1/gone
+      - cmd: SITE SYMLINK reports/stock-2026-02.csv vs2/live
+      - xfer: NLST vs1
+      - xfer: LIST vs1
+      - xfer: LIST -L vs1
+      - xfer: MLSD vs1
+      - cmd: PASV
+      - data_connect
+      - cmd: LIST vs1/dang
+      - data_read
+      - reply
+      - cmd: CWD vs1/dang
+      - cmd: MLST vs1/dang
+      - xfer: NLST vs2
+      - xfer: LIST vs2
+      - xfer: LIST -L vs2
+      - xfer: MLSD vs2
+      - xfer: LIST vs2/live
+      - cmd: MLST vs2/live
+      - cmd: MLST /bin
+      - quit
+  - id: dot-patterns
+    description: Patterns and hidden names, the head of a recursive listing, one byte left
+    normalise:
+      - ['rshlab-proftpd[A-Za-z0-9._-]+', '{own_ip}']
+      - ['Dec 2[3-5] [0-9]{2}:[0-9]{2}', 'Dec DD {hm}']
+      # The container's overlayfs reports one link for directories changed after the start.
+      - ['drwxr-xr-x  [ 0-9]{2} jsmith   jsmith', 'drwxr-xr-x  N jsmith   jsmith']
+      - ['drwx------  [ 0-9]{2} jsmith   jsmith', 'drwx------  N jsmith   jsmith']
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: MKD vd
+      - cmd: SITE COPY reports/stock-2026-02.csv vd/.hidden
+      - cmd: CWD vd
+      - xfer: LIST -a *
+      - xfer: LIST -a .*
+      - xfer: LIST -R .
+      - cmd: CWD ..
+      - cmd: TYPE I
+      - cmd: REST 44
+      - cmd: PASV
+      - data_connect
+      - send: 'RETR reports/stock-2026-02.csv\r\n'
+      - reply
+      - data_read
+      - reply
+      - cmd: REST 45
+      - cmd: PASV
+      - data_connect
+      - send: 'RETR reports/stock-2026-02.csv\r\n'
+      - reply
+      - data_read
+      - reply
+      - quit
+  - id: long-names
+    description: A name of 256 bytes, and one of 255
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: MKD {rep:256:n}
+      - cmd: CWD {rep:256:n}
+      - cmd: SITE COPY reports/stock-2026-02.csv {rep:256:n}
+      - cmd: DELE {rep:256:n}
+      - cmd: MDTM {rep:256:n}
+      - cmd: TYPE I
+      - cmd: SIZE {rep:256:n}
+      - cmd: MDTM reports/{rep:256:n}/x
+      - cmd: CWD reports/{rep:256:n}
+      - cmd: RNFR {rep:256:n}
+      - cmd: MFMT 20200101000000 {rep:256:n}
+      - cmd: MFF modify=20200101000000; {rep:256:n}
+      - cmd: SITE CHMOD 700 {rep:256:n}
+      - cmd: SITE CPFR {rep:256:n}
+      - cmd: SITE MKDIR {rep:256:n}
+      - cmd: PASV
+      - data_connect
+      - cmd: RETR {rep:256:n}
+      - data_read
+      - cmd: MKD {rep:255:n}
+      - cmd: RMD {rep:255:n}
+      - cmd: MKD vln
+      - cmd: SITE COPY vln {rep:256:n}
+      - cmd: SITE COPY reports/stock-2026-02.csv vln/no/{rep:256:n}
+      - quit
+  - id: further-words
+    description: Spaces at the end of a name, and behaviours the other conversations do not meet
+    normalise:
+      - ['rshlab-proftpd[A-Za-z0-9._-]+', '{own_ip}']
+      - ['^213 [0-9]{14}', '213 {made}']
+      - ['Dec 2[3-5] [0-9]{2}:[0-9]{2}', 'Dec DD {hm}']
+      - ['modify=[0-9]{14}', 'modify={t}']
+      - ['unique=[0-9A-F]+U[0-9A-F]+;', 'unique={u};']
+      # The container's overlayfs reports one link for directories changed after the start.
+      - ['drwx------  [ 0-9]{2} jsmith   jsmith', 'drwx------  N jsmith   jsmith']
+      - ['drwxr-xr-x  [ 0-9]{2} jsmith   jsmith', 'drwxr-xr-x  N jsmith   jsmith']
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: MKD vt
+      - cmd: SITE COPY reports/stock-2026-02.csv vt/f
+      - cmd: TYPE I
+      - send: 'SIZE vt/f \r\n'
+      - reply
+      - send: 'SIZE vt/f  \r\n'
+      - reply
+      - send: 'MDTM vt/f \r\n'
+      - reply
+      - send: 'CWD vt \r\n'
+      - reply
+      - send: 'XCWD vt  \r\n'
+      - reply
+      - send: 'DELE vt/f \r\n'
+      - reply
+      - send: 'RMD vt \r\n'
+      - reply
+      - send: 'MKD vt/t \r\n'
+      - reply
+      - send: 'MLST vt/f \r\n'
+      - reply
+      - send: 'STAT vt/f \r\n'
+      - reply
+      - send: 'RNFR vt/f \r\n'
+      - reply
+      - send: 'SITE CPFR vt/f \r\n'
+      - reply
+      - send: 'MFMT 20200101000000 vt/f \r\n'
+      - reply
+      - send: 'MFF modify=20200101000000; vt/f \r\n'
+      - reply
+      - send: 'EPRT |1|{own_ip}|2000| \r\n'
+      - reply
+      - cmd: TYPE A
+      - cmd: MKD vt/g
+      - cmd: SITE COPY reports/stock-2026-02.csv vt/g/h
+      - cmd: REST 1
+      - cmd: TYPE I
+      - cmd: REST 1
+      - cmd: STOU
+      - cmd: XMKD vt/x
+      - cmd: XRMD vt/x
+      - cmd: RNFR vt/f
+      - cmd: RNTO vt/g
+      - cmd: RNFR /
+      - cmd: RNTO /x
+      - cmd: SIZE vt/f/x
+      - cmd: MDTM vt/f/x
+      - cmd: SITE CHMOD 700 vt/f/x
+      - cmd: SITE CHGRP jsmith vt/f/x
+      - cmd: CWD /root/x
+      - cmd: SIZE /root/x
+      - cmd: RNFR vt/f
+      - cmd: STOU
+      - cmd: RNTO vt/f2
+      - cmd: RNFR vt/f
+      - cmd: APPE vt/g
+      - cmd: RNTO vt/f2
+      - cmd: RNFR vt/f
+      - cmd: RETR vt/f
+      - cmd: RNTO vt/f2
+      - cmd: RNFR vt/f
+      - cmd: LIST
+      - cmd: RNTO vt/f2
+      - cmd: RNFR vt/f
+      - cmd: NLST
+      - cmd: RNTO vt/f2
+      - cmd: RNFR vt/f
+      - cmd: MLSD
+      - cmd: RNTO vt/f2
+      - cmd: PWD
+      - cmd: CWD ~root
+      - cmd: MLSD ~
+      - xfer: NLST ./vt/g
+      - xfer: NLST -d vt/g
+      - quit
+  - id: auth-then-command
+    description: A command where the TLS hello was due
+    steps:
+      - reply
+      - cmd: AUTH TLS
+      - send: 'PBSZ 0\r\n'
+      - reply
+      - eof: 5000

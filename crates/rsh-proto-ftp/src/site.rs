@@ -7,10 +7,39 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::events::{FsOp, FtpEventKind};
-use crate::fs::{FileKind, FileMeta, FsError, FtpFileSystem, WriteMode};
+use crate::fs::{DirEntry, FileKind, FileMeta, FsError, FtpFileSystem, WriteMode};
 use crate::path::FtpPath;
 use crate::persona::{ErrorTexts, MffReplies, MfmtReplies, SiteCopy, SiteOp, format_unix};
 use crate::session::{Change, Extra, Flow, Session, days_from_civil};
+
+/// How many directories deep `SITE RMDIR` goes, links followed, before it gives up.
+const MAX_REMOVE_DEPTH: usize = 64;
+
+/// Why a copy failed, where the words for it are not always the error's own.
+#[derive(Clone, Debug)]
+pub(crate) enum CopyError {
+    /// The directory that was to take a directory copy could not be made.
+    Destination(FsError),
+    /// A directory to be copied may not be read.
+    Unreadable,
+    Other(FsError),
+}
+
+impl CopyError {
+    /// The filesystem error behind it.
+    pub(crate) fn cause(&self) -> FsError {
+        match self {
+            CopyError::Destination(e) | CopyError::Other(e) => e.clone(),
+            CopyError::Unreadable => FsError::PermissionDenied,
+        }
+    }
+}
+
+impl From<FsError> for CopyError {
+    fn from(e: FsError) -> Self {
+        CopyError::Other(e)
+    }
+}
 
 /// Which `SITE` sub-command of [`SiteOp`] shape is run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +73,42 @@ impl ErrorTexts {
 
 /// The first and last second an ext4 filesystem keeps.
 const EXT4_TIMES: (i64, i64) = (i32::MIN as i64, 0x3_7FFF_FFFF);
+
+/// `YYYYMMDDhhmmss` read as `sscanf` reads `%4d%2d%2d%2d%2d%2d`: each field needs a digit
+/// and takes no more than its width, and what follows the last one is ignored. The month,
+/// day and hour must be possible ones, minutes and seconds carry over, and nothing before
+/// 1970 is accepted.
+fn loose_time(t: &[u8]) -> Option<i64> {
+    let mut rest = t;
+    let mut fields = [0i64; 6];
+    for (field, width) in fields.iter_mut().zip([4usize, 2, 2, 2, 2, 2]) {
+        let n = rest
+            .iter()
+            .take(width)
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if n == 0 {
+            return None;
+        }
+        let (digits, after) = rest.split_at_checked(n)?;
+        *field = digits
+            .iter()
+            .fold(0, |v, &b| v * 10 + i64::from(b.wrapping_sub(b'0')));
+        rest = after;
+    }
+    let [year, month, day, hour, minute, second] = fields;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 {
+        return None;
+    }
+    let days = days_from_civil(year, month) + day - 1;
+    let secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    (secs >= 0).then(|| secs.min(EXT4_TIMES.1))
+}
+
+/// The text before the first `.`.
+fn before_dot(t: &[u8]) -> &[u8] {
+    t.split(|&b| b == b'.').next().unwrap_or_default()
+}
 
 /// `YYYYMMDDhhmm[ss]` as Unix seconds; `None` when it is not a date.
 fn civil_time(t: &[u8]) -> Option<i64> {
@@ -173,42 +238,77 @@ impl Session {
         fs: &dyn FtpFileSystem,
         path: &FtpPath,
     ) -> Result<FileMeta, FsError> {
-        if self.unix.is_some() {
-            let mut at = FtpPath::root();
-            for c in path.components() {
-                let m = fs.stat(&at).await?;
-                if !m.is_dir() {
-                    return Err(FsError::NotADirectory);
-                }
-                if !self.may(&m, 1) {
-                    return Err(FsError::PermissionDenied);
-                }
-                at = at.join(c);
-            }
+        if self.unix.is_none() {
+            return fs.stat(path).await;
         }
-        fs.stat(path).await
+        let walk = fs.walk(path, true).await;
+        match self.walk_refusal(&walk) {
+            Some(e) => Err(e),
+            None => walk.node,
+        }
     }
 
     /// `MFF <fact>=<value>;... <path>`: `modify`, `UNIX.mode` and `UNIX.group`.
     pub(crate) async fn cmd_mff(&mut self, arg: Option<&[u8]>, r: &MffReplies) -> Flow {
         let all = arg.unwrap_or_default();
         let (facts, path_raw) = two_words(all);
-        if facts.is_empty() || path_raw.is_empty() {
+        if path_raw.is_empty() || (facts.is_empty() && !r.loose_values) {
             return self.reply(&r.bad_argument, &Extra::default()).await;
         }
+        if r.loose_values && !facts.is_empty() && !facts.contains(&b';') {
+            let x = Extra {
+                arg: Some(facts),
+                ..Extra::default()
+            };
+            return self.refused(&r.fail, &x, &FsError::InvalidArgument).await;
+        }
         let mut changes = Vec::new();
-        for fact in facts.split(|&b| b == b';').filter(|f| !f.is_empty()) {
+        // Where the echo of the facts ends: at the `.` of the first `modify` that has one.
+        let mut echo_end = None;
+        let mut next = 0usize;
+        for fact in facts.split(|&b| b == b';') {
+            let start = next;
+            next = next.saturating_add(fact.len()).saturating_add(1);
+            if fact.is_empty() {
+                continue;
+            }
             let eq = fact.iter().position(|&b| b == b'=').unwrap_or(fact.len());
             let name = fact.get(..eq).unwrap_or_default();
             let value = fact.get(eq.saturating_add(1)..).unwrap_or_default();
+            // What a refusal of this value names.
+            let mut at_fault = if r.loose_values { path_raw } else { value };
             let change = if name.eq_ignore_ascii_case(b"modify") {
-                civil_time(value).map(FactChange::Modify)
+                if !r.loose_values {
+                    civil_time(value).map(FactChange::Modify)
+                } else if value.len() < 14 {
+                    at_fault = value;
+                    None
+                } else {
+                    let shown = before_dot(value);
+                    if shown.len() < value.len() && echo_end.is_none() {
+                        let dot = eq.saturating_add(1).saturating_add(shown.len());
+                        echo_end = Some(start.saturating_add(dot));
+                    }
+                    loose_time(shown).map(FactChange::Modify)
+                }
             } else if name.eq_ignore_ascii_case(b"unix.mode") {
-                std::str::from_utf8(value)
-                    .ok()
-                    .filter(|v| !v.is_empty() && v.len() <= 4)
-                    .and_then(|v| u32::from_str_radix(v, 8).ok())
-                    .map(FactChange::Mode)
+                if r.loose_values {
+                    value
+                        .iter()
+                        .all(|b| (b'0'..=b'7').contains(b))
+                        .then(|| {
+                            value.iter().fold(0u32, |m, &b| {
+                                (m << 3 | u32::from(b.wrapping_sub(b'0'))) & 0o7777
+                            })
+                        })
+                        .map(FactChange::Mode)
+                } else {
+                    std::str::from_utf8(value)
+                        .ok()
+                        .filter(|v| !v.is_empty() && v.len() <= 4)
+                        .and_then(|v| u32::from_str_radix(v, 8).ok())
+                        .map(FactChange::Mode)
+                }
             } else if name.eq_ignore_ascii_case(b"unix.group") {
                 Some(FactChange::Group(value))
             } else {
@@ -220,7 +320,7 @@ impl Session {
             };
             let Some(change) = change else {
                 let x = Extra {
-                    arg: Some(value),
+                    arg: Some(at_fault),
                     ..Extra::default()
                 };
                 return self.reply(&r.bad_value, &x).await;
@@ -260,9 +360,10 @@ impl Session {
                     (FsOp::Chmod, format!("{mode:o}"), res)
                 }
                 FactChange::Group(g) => {
-                    let res = self
-                        .change_group(fs.as_ref(), &target, g, &BTreeMap::new())
-                        .await;
+                    let persona = Arc::clone(&self.persona);
+                    let none = BTreeMap::new();
+                    let groups = persona.commands.site.as_ref().map_or(&none, |s| &s.groups);
+                    let res = self.change_group(fs.as_ref(), &target, g, groups).await;
                     let to = String::from_utf8_lossy(g).into_owned();
                     (FsOp::ChangeGroup, to, res)
                 }
@@ -273,12 +374,20 @@ impl Session {
                 to: Some(to),
                 error: res.clone().err(),
             });
-            if res.is_err() {
-                return self.reply(&r.denied, &x).await;
+            if let Err(e) = res {
+                // A group the host does not have is a bad value, not a refusal.
+                let reply = if r.loose_values && e == FsError::InvalidArgument {
+                    &r.bad_value
+                } else {
+                    &r.denied
+                };
+                return self.reply(reply, &x).await;
             }
         }
+        let cut = echo_end.and_then(|n| facts.get(..n));
+        let shortened = cut.map(|c| [c, b" ", path_raw].concat());
         let x = Extra {
-            arg: Some(all),
+            arg: Some(shortened.as_deref().unwrap_or(all)),
             ..Extra::default()
         };
         self.reply(&r.ok, &x).await
@@ -287,21 +396,36 @@ impl Session {
     /// `MFMT <YYYYMMDDhhmmss> <path>`.
     pub(crate) async fn cmd_mfmt(&mut self, arg: Option<&[u8]>, r: &MfmtReplies) -> Flow {
         let (time_raw, path_raw) = two_words(arg.unwrap_or_default());
-        if time_raw.is_empty() || path_raw.is_empty() {
+        if path_raw.is_empty() || (time_raw.is_empty() && !r.loose_values) {
             return self.reply(&r.bad_argument, &Extra::default()).await;
         }
-        if time_raw.len() != 14 || !time_raw.iter().all(u8::is_ascii_digit) {
+        let x = Extra {
+            arg: Some(path_raw),
+            ..Extra::default()
+        };
+        // Two spaces after the command leave no time, and what follows names no file.
+        if time_raw.is_empty() {
+            return self.refused(&r.fail, &x, &FsError::NotFound).await;
+        }
+        let well_formed = if r.loose_values {
+            time_raw.len() >= 14
+        } else {
+            time_raw.len() == 14 && time_raw.iter().all(u8::is_ascii_digit)
+        };
+        if !well_formed {
             let x = Extra {
                 arg: Some(time_raw),
                 ..Extra::default()
             };
             return self.reply(&r.bad_time, &x).await;
         }
-        let x = Extra {
-            arg: Some(path_raw),
-            ..Extra::default()
+        let as_given = before_dot(time_raw);
+        let time = if r.loose_values {
+            loose_time(as_given)
+        } else {
+            civil_time(time_raw)
         };
-        let Some(time) = civil_time(time_raw) else {
+        let Some(time) = time else {
             return self.reply(&r.bad_date, &x).await;
         };
         let (Some(target), Some(fs)) = (self.site_path(path_raw), self.fs()) else {
@@ -330,7 +454,11 @@ impl Session {
         });
         match res {
             Ok(()) => {
-                let shown = format_unix(&r.format, time, 0).unwrap_or_default();
+                let shown = if r.loose_values {
+                    String::from_utf8_lossy(as_given).into_owned()
+                } else {
+                    format_unix(&r.format, time, 0).unwrap_or_default()
+                };
                 let x = Extra {
                     mtime: Some(&shown),
                     ..x
@@ -563,7 +691,10 @@ impl Session {
         Ok(())
     }
 
-    /// Removes a directory and what is in it, deepest first.
+    /// Removes a directory and what is in it, as `mod_site_misc` does: each entry is looked
+    /// at through symbolic links, so a link to a directory has that directory emptied and
+    /// then cannot itself be removed as one, and a link that leads nowhere is passed over,
+    /// which leaves the directory not empty. The first failure ends the work.
     async fn remove_tree(
         &mut self,
         fs: &dyn FtpFileSystem,
@@ -573,34 +704,69 @@ impl Session {
         if !meta.is_dir() {
             return Err(FsError::NotADirectory);
         }
+        if !self.can_write(target, false) {
+            return Err(FsError::PermissionDenied);
+        }
         let max = self.persona.limits.max_listing_entries;
-        let mut found = vec![(target.clone(), true)];
-        let mut next = 0;
-        while let Some((path, is_dir)) = found.get(next).cloned() {
-            next += 1;
-            if !(self.can_write(&path, false) && self.unix_allows(fs, &path, Change::Entry).await) {
-                return Err(FsError::PermissionDenied);
-            }
-            if !is_dir {
+        let deepest = target.components().len().saturating_add(MAX_REMOVE_DEPTH);
+        // A path, and whether its entries have been dealt with: then, or for what is no
+        // directory, it is removed.
+        let mut work = vec![(target.clone(), true, false)];
+        let mut seen = 0usize;
+        while let Some((path, is_dir, emptied)) = work.pop() {
+            if !is_dir || emptied {
+                if !self.unix_allows(fs, &path, Change::Entry).await {
+                    return Err(FsError::PermissionDenied);
+                }
+                if is_dir {
+                    fs.remove_dir(&path).await?;
+                } else {
+                    fs.remove_file(&path).await?;
+                }
                 continue;
             }
-            for e in fs.list(&path, max).await? {
-                if found.len() >= max {
+            if path.components().len() > deepest {
+                return Err(FsError::NameTooLong);
+            }
+            let meta = self.examine(fs, &path).await?;
+            if !self.may(&meta, 4) {
+                return Err(FsError::PermissionDenied);
+            }
+            work.push((path.clone(), true, true));
+            let mut inside = Vec::new();
+            for e in self.in_directory_order(fs, &path, max).await? {
+                seen = seen.saturating_add(1);
+                if seen > max {
                     return Err(FsError::NoSpace);
                 }
-                found.push((path.join(&e.name), e.meta.is_dir()));
+                let child = path.join(&e.name);
+                if let Ok(m) = fs.stat(&child).await {
+                    inside.push((child, m.is_dir(), false));
+                }
             }
-        }
-        // Children were found after their parents.
-        for (path, is_dir) in found.iter().rev() {
-            if *is_dir {
-                fs.remove_dir(path).await?;
-            } else {
-                fs.remove_file(path).await?;
-            }
+            work.extend(inside.into_iter().rev());
         }
         self.touch_parent(fs, target).await;
         Ok(())
+    }
+
+    /// The entries of a directory in the order `readdir` returns them, where known.
+    async fn in_directory_order(
+        &mut self,
+        fs: &dyn FtpFileSystem,
+        dir: &FtpPath,
+        max: usize,
+    ) -> Result<Vec<DirEntry>, FsError> {
+        let mut entries = fs.list(dir, max).await?;
+        if let Some(order) = fs.directory_order(dir).await {
+            let rank: BTreeMap<&[u8], usize> = order
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (n.as_slice(), i))
+                .collect();
+            entries.sort_by_key(|e| rank.get(e.name.as_slice()).copied().unwrap_or(usize::MAX));
+        }
+        Ok(entries)
     }
 
     /// A symbolic link at `target` to `source`, which must exist.
@@ -638,20 +804,8 @@ impl Session {
     ) -> Option<FsError> {
         let p = Arc::clone(&self.persona);
         let w = p.commands.walk_errors.as_ref()?;
-        let mut at = FtpPath::root();
-        let mut why = None;
-        for c in path.components() {
-            why = match fs.stat(&at).await {
-                Ok(m) if !m.is_dir() => Some(FsError::NotADirectory),
-                Ok(m) if !self.may(&m, 1) => Some(FsError::PermissionDenied),
-                Ok(_) => None,
-                Err(e) => Some(e),
-            };
-            if why.is_some() {
-                break;
-            }
-            at = at.join(c);
-        }
+        let walk = fs.walk(path, false).await;
+        let why = self.walk_refusal(&walk);
         let listed = |verbs: &[String]| verbs.iter().any(|v| v == verb);
         match why? {
             FsError::NotADirectory if listed(&w.missing_for_not_a_directory) => {
@@ -662,104 +816,114 @@ impl Session {
         }
     }
 
-    /// What the name `path` itself is, a symbolic link not followed.
+    /// What the name `path` itself is, a symbolic link not followed. The directories on
+    /// the way must be there and searchable.
     pub(crate) async fn lstat(
         &mut self,
         fs: &dyn FtpFileSystem,
         path: &FtpPath,
     ) -> Result<FileMeta, FsError> {
-        if let Some(name) = path.name() {
-            let parent = path.parent();
-            // The directories on the way must be there and searchable.
-            self.examine(fs, &parent).await?;
-            let max = self.persona.limits.max_listing_entries;
-            if let Some(e) = fs
-                .list(&parent, max)
-                .await?
-                .into_iter()
-                .find(|e| e.name == name)
-                && matches!(e.meta.kind, FileKind::Symlink { .. })
-            {
-                return Ok(e.meta);
-            }
+        let walk = fs.walk(path, false).await;
+        match self.walk_refusal(&walk) {
+            Some(e) => Err(e),
+            None => walk.node,
         }
-        self.examine(fs, path).await
     }
 
     /// Copies a file, or with `directories` a directory and what is in it, for `SITE CPTO`
     /// and `SITE COPY`. The whole copy is at most `max_bytes`. Symbolic links are copied as
     /// links where `copies_links`, and left out otherwise. A directory is merged into an
     /// existing one where `merges_directories`, with the parents of the destination made.
+    /// The work goes depth first in directory order, and the first failure ends it, what
+    /// has been copied staying.
     pub(crate) async fn copy_node(
         &mut self,
         fs: &dyn FtpFileSystem,
         from: &FtpPath,
         to: &FtpPath,
         c: &SiteCopy,
-    ) -> Result<(), FsError> {
+    ) -> Result<(), CopyError> {
         let meta = if c.copies_links {
             self.lstat(fs, from).await?
         } else {
             self.examine(fs, from).await?
         };
-        if !matches!(meta.kind, FileKind::Symlink { .. }) && !self.may(&meta, 4) {
-            return Err(FsError::PermissionDenied);
+        let is_file = matches!(meta.kind, FileKind::File);
+        if is_file && !self.may(&meta, 4) {
+            return Err(FsError::PermissionDenied.into());
         }
         if c.invalid_sources.iter().any(|p| FtpPath::parse(p) == *from) {
-            return Err(FsError::InvalidArgument);
+            return Err(FsError::InvalidArgument.into());
         }
         if meta.is_dir() && !c.directories {
-            return Err(FsError::PermissionDenied);
+            return Err(FsError::PermissionDenied.into());
         }
-        let merge = meta.is_dir() && c.merges_directories;
-        if merge {
-            // The missing parents of the destination are made, as far as they may be.
-            let parent = to.parent();
-            if fs.stat(&parent).await.is_err() {
-                self.make_path(fs, &parent).await?;
+        if meta.is_dir() && c.merges_directories {
+            // The destination, with its missing parents, comes before anything else. What
+            // is there already, a file even, is left: what would go into it fails.
+            if fs.stat(to).await.is_err() {
+                self.make_path(fs, to)
+                    .await
+                    .map_err(CopyError::Destination)?;
             }
-        }
-        let parent = self.examine(fs, &to.parent()).await?;
-        if !parent.is_dir() {
-            return Err(FsError::NotADirectory);
-        }
-        let existing = fs.stat(to).await.ok();
-        if existing.as_ref().is_some_and(FileMeta::is_dir) && !merge {
-            return Err(FsError::IsADirectory);
-        }
-        if !self.unix_allows(fs, to, Change::Content).await {
-            return Err(FsError::PermissionDenied);
-        }
-        if meta.is_dir() && !c.merges_directories && to.starts_with(from) {
-            return Err(FsError::PermissionDenied);
+        } else {
+            if !self.examine(fs, &to.parent()).await?.is_dir() {
+                return Err(FsError::NotADirectory.into());
+            }
+            match fs.stat(to).await {
+                Ok(m) if m.is_dir() => return Err(FsError::IsADirectory.into()),
+                // Looking the name up fails before anything asks who may write there.
+                Err(FsError::NameTooLong) => return Err(FsError::NameTooLong.into()),
+                _ => {}
+            }
+            if !self.unix_allows(fs, to, Change::Content).await {
+                return Err(FsError::PermissionDenied.into());
+            }
+            if meta.is_dir() && to.starts_with(from) {
+                return Err(FsError::PermissionDenied.into());
+            }
         }
         let now = self.now_unix();
         let max = self.persona.limits.max_listing_entries;
-        let mut queue = vec![(from.clone(), to.clone(), meta)];
-        let mut next = 0;
+        let mut work = vec![(from.clone(), to.clone(), meta)];
+        let mut found = 1usize;
         let mut total = 0u64;
-        while let Some((from, into, meta)) = queue.get(next).cloned() {
-            next += 1;
-            let new = fs.stat(&into).await.is_err();
+        while let Some((from, into, meta)) = work.pop() {
             if let FileKind::Symlink { target } = &meta.kind {
-                if !new {
-                    fs.remove_file(&into).await?;
+                if self.lstat(fs, &into).await.is_ok() {
+                    return Err(FsError::AlreadyExists.into());
+                }
+                if !self.unix_allows(fs, &into, Change::Entry).await {
+                    return Err(FsError::PermissionDenied.into());
                 }
                 fs.symlink(&into, target, now).await?;
                 self.claim_link(fs, &into).await;
                 self.touch_parent(fs, &into).await;
                 continue;
             }
+            let there = fs.stat(&into).await.ok();
             if meta.is_dir() {
-                if new {
-                    fs.mkdir(&into, now).await?;
+                match &there {
+                    Some(m) if !m.is_dir() && !c.merges_directories => {
+                        return Err(FsError::NotADirectory.into());
+                    }
+                    Some(_) => {}
+                    None => {
+                        if !self.unix_allows(fs, &into, Change::Entry).await {
+                            return Err(CopyError::Destination(FsError::PermissionDenied));
+                        }
+                        fs.mkdir(&into, now).await.map_err(CopyError::Destination)?;
+                        self.claim_new(fs, &into, 0o777).await;
+                        self.touch_parent(fs, &into).await;
+                    }
                 }
                 if !self.may(&meta, 4) {
-                    return Err(FsError::PermissionDenied);
+                    return Err(CopyError::Unreadable);
                 }
-                for e in fs.list(&from, max).await? {
-                    if queue.len() >= max {
-                        return Err(FsError::NoSpace);
+                let mut inside = Vec::new();
+                for e in self.in_directory_order(fs, &from, max).await? {
+                    if found >= max {
+                        return Err(FsError::NoSpace.into());
                     }
                     if matches!(e.meta.kind, FileKind::Symlink { .. }) && !c.copies_links {
                         continue;
@@ -769,22 +933,34 @@ impl Session {
                     if child == *to {
                         continue;
                     }
-                    queue.push((child, into.join(&e.name), e.meta));
+                    found += 1;
+                    inside.push((child, into.join(&e.name), e.meta));
                 }
-            } else {
-                if !self.may(&meta, 4) {
-                    return Err(FsError::PermissionDenied);
-                }
-                total = total.saturating_add(meta.size);
-                if total > c.max_bytes {
-                    return Err(FsError::NoSpace);
-                }
-                copy_file(fs, &from, &into, meta.size, now).await?;
+                work.extend(inside.into_iter().rev());
+                continue;
             }
-            if new {
-                self.claim_new(fs, &into, if meta.is_dir() { 0o777 } else { 0o666 })
-                    .await;
-                if c.keeps_mode && !meta.is_dir() {
+            // A file onto itself stays as it is.
+            if there.is_some() && fs.walk(&from, true).await.path == fs.walk(&into, true).await.path
+            {
+                continue;
+            }
+            if there.as_ref().is_some_and(FileMeta::is_dir) {
+                return Err(FsError::IsADirectory.into());
+            }
+            if !fs.stat(&into.parent()).await.is_ok_and(|m| m.is_dir()) {
+                return Err(FsError::NotADirectory.into());
+            }
+            if !(self.unix_allows(fs, &into, Change::Content).await && self.may(&meta, 4)) {
+                return Err(FsError::PermissionDenied.into());
+            }
+            total = total.saturating_add(meta.size);
+            if total > c.max_bytes {
+                return Err(FsError::NoSpace.into());
+            }
+            copy_file(fs, &from, &into, meta.size, now).await?;
+            if there.is_none() {
+                self.claim_new(fs, &into, 0o666).await;
+                if c.keeps_mode {
                     // A filesystem that keeps no modes is left as it is.
                     let _ = fs.set_mode(&into, meta.mode & 0o777).await;
                 }

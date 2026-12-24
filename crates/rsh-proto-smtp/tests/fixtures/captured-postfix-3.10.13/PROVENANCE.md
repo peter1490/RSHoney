@@ -21,15 +21,15 @@ client can reach on this reference are marked as such, with where they come from
 
 | File | What | How it was captured |
 |---|---|---|
-| `scenarios.json` | 230 client conversations (224 quick, 6 slow) | 194 written for the first capture (`lab/out/rsh-proto-smtp/scripts/gen_scenarios.py`); 20 added on 2026-12-22 (`bdat-limit-*`, `long-line-straddle`, `addr-*`, `params-*`, `bdat-null*`); 16 added on 2026-12-24 (see below) |
+| `scenarios.json` | 256 client conversations (250 quick, 6 slow) | 194 written for the first capture (`lab/out/rsh-proto-smtp/scripts/gen_scenarios.py`); 20 added on 2026-12-22 (`bdat-limit-*`, `long-line-straddle`, `addr-*`, `params-*`, `bdat-null*`); 42 added on 2026-12-24 in three rounds of 16, 18 and 8 (see below) |
 | `transcripts.json` | What the client observed in each scenario on the reference, normalised by `tests/parity/scenario.rs` (queue ids → `{queue_id}`, arrival times kept only above 500 ms) | `cargo run --example lab_scenarios -- --target 127.0.0.1:18130 --scenarios scenarios.json --out ref-new.json`, and `--slow` for the six timeout scenarios (`ref-slow.json`), merged in scenario order |
 | `persona.yaml` | The engine persona | Written from the observations below |
 
 ## Session of 2026-12-24
 
 Same lab files, image built on Linux x86_64 (`postfix=3.10.13-0+deb13u1`, `libssl3t64
-3.5.9-1~deb13u1`), reference up with `lab/up.sh postfix-3.10.13`. Sixteen scenarios were added
-and captured with `lab_scenarios --only ID --jobs 2`; their transcripts were merged into
+3.5.9-1~deb13u1`), reference up with `lab/up.sh postfix-3.10.13`. In the first round sixteen
+scenarios were added and captured with `lab_scenarios --only ID --jobs 2`; their transcripts were merged into
 `transcripts.json` without touching the earlier ones.
 
 - **Address literals** (`lit-*`, `addr-more`, `addr-routes-literal`): IPv4 literals may have
@@ -56,6 +56,27 @@ and captured with `lab_scenarios --only ID --jobs 2`; their transcripts were mer
   (`501 5.1.7` for the sender). A literal part with a leading zero is octal when it is compared
   with the server's addresses (`[0127.0.0.1]` and `[010.231.008.010]` are relayed,
   `[127.000.000.001]` is local). `recipients.resolve_routing`.
+
+The second round was the 14 record heads and 4 `addr-routing-*` scenarios named above. All 18
+were captured again at 2026-12-24T19:57:29Z on the lab reference (image id
+`sha256:b401d951…defa`) with `--only ID --reps 2` and agreed with the checked-in transcripts
+(arrival times aside), which were kept.
+
+The third round, 2026-12-24T19:56:08Z and 19:57:09Z on the same container, `--only ID
+--reps 2`, merged without touching the other transcripts:
+
+- **Routes** (`addr-route-chains`): the parser takes off the route a path starts with; routes
+  still in front after that do not count for the decision, while the refusal shows them
+  (`<@a:@b:u@other.example>` → `454 … <@b:u@other.example>`). `<@a:@b:>` is accepted.
+- **Literals** (`addr-literal-dot`): one final dot is taken off an address literal as off a
+  name.
+- **`double-bounce`** (`addr-double-bounce`): accepted in a local domain under its exact name,
+  not with an extension (`recipients.unextended_users`; `postconf double_bounce_sender`).
+- **Empty records** (`tlsg-empty*`): handshake records without a body before the hello are
+  read past (`hello_alerts.empty_records: 32`, the 33rd gets `excess_empty_record`), and after
+  one, bytes of no TLS version get `version_after_empty_record` instead of a silent close. A
+  probe in the session: an empty ChangeCipherSpec record is read past too, and an empty alert
+  or application-data record is refused as one with a body is.
 
 Observed by hand in the same session, not part of these transcripts (the containers and
 commands are in `../captured-postfix-3.10.13-submission/PROVENANCE.md`): ETRN for a queued

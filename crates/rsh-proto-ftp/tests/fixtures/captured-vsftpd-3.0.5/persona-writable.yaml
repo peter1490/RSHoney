@@ -108,6 +108,10 @@ tls:
   data_handshake_after_mark: true
   data_not_resumed: { code: 522, text: "SSL connection failed: session reuse required", close: true }
   pipelined_after_auth: discard
+  bad_hello:
+    reply: { code: 500, text: "OOPS: error:0A00010B:SSL routines::wrong version number" }
+    http: { code: 500, text: "OOPS: error:0A00009C:SSL routines::http request" }
+    proxy: { code: 500, text: "OOPS: error:0A00009B:SSL routines::https proxy request" }
   implicit_private: false
   close_notify: false
 paths:

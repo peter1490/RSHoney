@@ -176,6 +176,18 @@ async fn the_wait_grows_with_the_failures_of_an_address() {
     assert_eq!(c.login("right").await, (235, 0));
 }
 
+/// A PLAIN response of four empty fields is a failed exchange like any other: it is counted,
+/// so the next one outlasts the 10 s Postfix waits.
+#[tokio::test(start_paused = true)]
+async fn a_response_with_more_fields_is_a_failure_like_any_other() {
+    let (persona, services, env) = world();
+    let mut c = session(&persona, &services, &env).await;
+    assert_eq!(c.say("AUTH PLAIN =").await, (535, 2));
+    assert_eq!(c.say("AUTH PLAIN AA==").await, (535, 6));
+    assert_eq!(c.say("AUTH PLAIN AAAA").await, (535, 10));
+    assert_eq!(c.say("AUTH LOGIN").await, (454, 10));
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_address_that_authenticates_is_held_nothing_against() {
     let (persona, services, env) = world();

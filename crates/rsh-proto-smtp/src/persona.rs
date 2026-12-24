@@ -1177,6 +1177,17 @@ pub struct HelloAlerts {
     /// exists.
     #[serde(default)]
     pub sslv2_version: Option<String>,
+    /// Handshake and ChangeCipherSpec records without a body that are passed over before
+    /// the hello (OpenSSL reads past 32). Absent: they go to the upgrader like anything else.
+    #[serde(default)]
+    pub empty_records: Option<u8>,
+    /// The alert for one empty record more than `empty_records`.
+    #[serde(default)]
+    pub excess_empty_record: Option<String>,
+    /// The alert for bytes of no TLS version that follow an empty record. Without one before
+    /// them such bytes are closed on without a byte.
+    #[serde(default)]
+    pub version_after_empty_record: Option<String>,
 }
 
 /// A limit on the connections of one client address (Postfix:
@@ -1346,10 +1357,6 @@ pub struct AuthConfig {
     /// LOGIN fails at once on an empty user name, without asking for a password.
     #[serde(default)]
     pub login_empty_username_fails: bool,
-    /// Reply to a PLAIN response with more than three fields (Dovecot drops the
-    /// authentication connection). Absent: the response fails like a wrong password.
-    #[serde(default)]
-    pub plain_extra_fields: Option<Reply>,
     /// `{mechanism}` is the mechanism word as the client typed it. Default: upper case.
     #[serde(default)]
     pub echo_mechanism_as_sent: bool,
@@ -1615,6 +1622,10 @@ pub struct RecipientDirectory {
     /// An empty local part (`""@domain`) in a local domain exists.
     #[serde(default)]
     pub empty_local_part_exists: bool,
+    /// Local parts that exist in a local domain under their exact name only, without the
+    /// `delimiter` extension (Postfix: `double_bounce_sender`).
+    #[serde(default)]
+    pub unextended_users: Vec<String>,
 }
 
 /// VRFY or EXPN behaviour.
@@ -1805,6 +1816,14 @@ impl SmtpPersona {
                 ("starttls.hello_alerts.other_record", &a.other_record),
                 ("starttls.hello_alerts.sslv2_short", &a.sslv2_short),
                 ("starttls.hello_alerts.sslv2_version", &a.sslv2_version),
+                (
+                    "starttls.hello_alerts.excess_empty_record",
+                    &a.excess_empty_record,
+                ),
+                (
+                    "starttls.hello_alerts.version_after_empty_record",
+                    &a.version_after_empty_record,
+                ),
             ] {
                 if let Some(v) = v
                     && (v.len() > 128 || hex::decode(v).is_err())
@@ -2065,9 +2084,6 @@ impl SmtpPersona {
         }
         if let Some(c) = &self.limits.client_connections {
             f("limits.client_connections.reply", &c.reply);
-        }
-        if let Some(r) = &a.plain_extra_fields {
-            f("auth.plain_extra_fields", r);
         }
         if let Some(r) = &a.response_too_long {
             f("auth.response_too_long", r);

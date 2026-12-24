@@ -185,6 +185,10 @@ starttls:
     echo_record_version: true
     sslv2_short: "15030300020232"
     sslv2_version: "15030300020246"
+    # `tlsg-empty*`: empty records are read past, 32 of them at most.
+    empty_records: 32
+    excess_empty_record: "1503030002020a"
+    version_after_empty_record: "15030300020246"
   # `sub-before-tls`, `sub-before-tls-more`: smtpd_tls_security_level=encrypt.
   required:
     reply:
@@ -271,10 +275,6 @@ auth:
   foreign_authzid_fails: true
   echo_mechanism_as_sent: true
   login_empty_username_fails: true
-  plain_extra_fields:
-    code: 454
-    enhanced: "4.7.0"
-    text: "Temporary authentication failure: Connection lost to authentication server"
   cram_md5_ignores_initial_response: true
   login_empty_initial_prompts: true
   # `sub-auth-equals`: a `=` line answers a prompt with "Invalid base64 data".

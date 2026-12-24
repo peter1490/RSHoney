@@ -317,6 +317,10 @@ pub struct WireRules {
     /// Several spaces between verb and argument are skipped. If false, the argument starts
     /// after the first space and keeps the others.
     pub skip_extra_spaces: bool,
+    /// A tab separates the command from its argument, and a `SITE` sub-command from its
+    /// own, as a space does.
+    #[serde(default)]
+    pub tab_separates: bool,
     /// Trailing spaces and tabs are removed from the argument.
     pub trim_trailing_whitespace: bool,
     /// Pipelining.
@@ -597,6 +601,10 @@ impl DelayRange {
 pub struct LoginRules {
     /// Reply to USER (331).
     pub user_ok: Reply,
+    /// `{user}` in `user_ok` is the first word of the name given; the whole name is still
+    /// the one that logs in.
+    #[serde(default)]
+    pub user_echo_first_word: bool,
     /// Reply to a successful PASS (230).
     pub logged_in: Reply,
     /// Reply to a failed PASS (530); its `delay_ms` models failed-login slowness.
@@ -710,6 +718,21 @@ pub enum AfterAuthInput {
     Process,
 }
 
+/// The replies to bytes that are no TLS record where the hello was due (`tls.bad_hello`),
+/// sent in plain text before the connection closes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BadHello {
+    /// Any such bytes.
+    pub reply: Reply,
+    /// The start of an HTTP request (`GET`, `POST`, `HEAD`, `PUT`). Absent: `reply`.
+    #[serde(default)]
+    pub http: Option<Reply>,
+    /// The start of a `CONNECT` request. Absent: `reply`.
+    #[serde(default)]
+    pub proxy: Option<Reply>,
+}
+
 /// Explicit TLS (RFC 4217).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -736,6 +759,12 @@ pub struct TlsRules {
     pub prot_unsupported: Reply,
     /// Any other `PROT` argument.
     pub prot_unknown: Reply,
+    /// `PROT` without an argument under TLS. Absent: `prot_unknown`.
+    #[serde(default)]
+    pub prot_missing: Option<Reply>,
+    /// `PBSZ` without an argument under TLS. Absent: `pbsz_ok`.
+    #[serde(default)]
+    pub pbsz_missing: Option<Reply>,
     /// `PROT` before `PBSZ` (or before TLS).
     pub prot_before_pbsz: Reply,
     /// Non-anonymous USER/PASS require TLS first.
@@ -755,6 +784,10 @@ pub struct TlsRules {
     pub ccc: Option<Reply>,
     /// Plain-text bytes pipelined after `AUTH`.
     pub pipelined_after_auth: AfterAuthInput,
+    /// What a client is told that sends something else than a TLS record after `AUTH`.
+    /// Absent: it is left to the TLS library, which closes.
+    #[serde(default)]
+    pub bad_hello: Option<Box<BadHello>>,
     /// A connection that is TLS from the start (implicit FTPS) starts with `PROT P`.
     pub implicit_private: bool,
     /// `AUTH SSL` implies `PROT P` (some legacy products).
@@ -992,6 +1025,12 @@ pub struct ListingRules {
     /// working directory, is a directory; otherwise the link itself is listed.
     #[serde(default)]
     pub link_argument_from_cwd: bool,
+    /// `LIST -R .` heads its subdirectories like `LIST -R`, without `./`.
+    #[serde(default)]
+    pub recursive_dot_is_bare: bool,
+    /// `NLST` of a directory leaves out a link that leads nowhere.
+    #[serde(default)]
+    pub nlst_skips_dangling_links: bool,
     /// `NLST` names carry no `./`: a leading `./` is dropped from the prefix and `.` adds
     /// none.
     #[serde(default)]
@@ -1031,6 +1070,10 @@ pub struct GlobRules {
     /// `[a-z]` and `[!a]` classes are recognised. Default: `[` is an ordinary byte.
     #[serde(default)]
     pub brackets: bool,
+    /// A wildcard matches a name that begins with a dot only when the pattern begins with
+    /// one, even with `-a` (`fnmatch` with `FNM_PERIOD`).
+    #[serde(default)]
+    pub dot_files_need_dot: bool,
     /// Directory components may hold wildcards (`rep*/x`).
     #[serde(default)]
     pub directories: bool,
@@ -1180,6 +1223,11 @@ pub enum MlstPath {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MlstRules {
+    /// A symbolic link is listed as one: its own size, time, mode and owner, the `unique`
+    /// and permissions of what it leads to, and `MLST` names that. `MLSD` leaves out a link
+    /// that leads nowhere and `MLST` refuses it.
+    #[serde(default)]
+    pub links_as_links: bool,
     /// Available facts, in output order.
     pub facts: Vec<FactSpec>,
     /// `type` values.
@@ -1362,6 +1410,12 @@ pub struct ActiveRules {
     /// `PORT` or `EPRT` after `EPSV ALL`. Absent: `passive.after_epsv_all`.
     #[serde(default)]
     pub after_epsv_all: Option<Reply>,
+    /// `EPRT` after `EPSV ALL`, where it differs from `PORT`. Absent: `after_epsv_all`.
+    #[serde(default)]
+    pub eprt_after_epsv_all: Option<Reply>,
+    /// `PORT` naming port 0, checked before the address. Absent: port 0 is one below 1024.
+    #[serde(default)]
+    pub port_zero: Option<Reply>,
 }
 
 /// `EPRT` argument parsing.
@@ -1377,8 +1431,10 @@ pub enum EprtParse {
     /// address is four decimal numbers; the port is `atoi` of a non-empty field up to
     /// 65535; the trailing `|` is optional.
     Lenient,
-    /// Like `lenient`, but the first byte is the delimiter and the protocol, which must be
-    /// 1, is looked at before anything else is.
+    /// The first byte is the delimiter and the protocol, read like `atoi`, must be 1 before
+    /// anything else is looked at. The address is four decimal numbers. The port is digits
+    /// only and closed by the delimiter; it counts modulo 65536 (none is 0), and what
+    /// follows the delimiter is ignored.
     ProtocolFirst,
 }
 
@@ -1397,6 +1453,22 @@ pub struct TransferReplies {
     /// e.g. a 125. Absent: the opening reply.
     #[serde(default)]
     pub already_open: Option<Reply>,
+    /// The opening replies used when one byte is left to send. Absent: the usual ones.
+    #[serde(default)]
+    pub one_byte: Option<Box<Openings>>,
+    /// The opening replies used when nothing is left to send. Absent: the usual ones.
+    #[serde(default)]
+    pub no_bytes: Option<Box<Openings>>,
+}
+
+/// The preliminary replies of a download of a particular length.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Openings {
+    /// In TYPE A.
+    pub opening_ascii: Reply,
+    /// In TYPE I.
+    pub opening_binary: Reply,
 }
 
 /// What happens to an upload above `limits.max_upload_bytes`.
@@ -1802,6 +1874,10 @@ pub struct SiteCopyCommand {
     pub fail: Reply,
     /// Not exactly two paths (`{site_arg}`).
     pub usage: Reply,
+    /// Every space or tab ends a path, so two in a row make an empty one (one at the end
+    /// does not). Off: runs of spaces separate the paths.
+    #[serde(default)]
+    pub single_space_words: bool,
 }
 
 /// `SITE CHMOD`.
@@ -1877,16 +1953,24 @@ pub struct SiteCopy {
     /// Spaces before a path are skipped (`CPFR  x`).
     #[serde(default)]
     pub skips_extra_spaces: bool,
-    /// What `{reason}` says when a directory copy is refused for lack of permission, where
-    /// the product reports another word. Absent: `error_texts`.
+    /// What `{reason}` says when the directory that is to take a directory copy may not be
+    /// made, where the product reports another word. Absent: `error_texts`.
     #[serde(default)]
     pub directory_denied_reason: Option<String>,
+    /// What `{reason}` says when a directory to be copied may not be read. Absent:
+    /// `error_texts`.
+    #[serde(default)]
+    pub unreadable_directory_reason: Option<String>,
     /// `CPFR` without a path. Absent: `cpfr_fail`.
     #[serde(default)]
     pub bare_cpfr: Option<Reply>,
     /// `CPTO` without a path. Absent: `cpto_fail`.
     #[serde(default)]
     pub bare_cpto: Option<Reply>,
+    /// `CPTO` without a path while a source is held; the source stays held. Absent:
+    /// `bare_cpto`, and the source is given up.
+    #[serde(default)]
+    pub bare_cpto_pending: Option<Reply>,
 }
 
 /// `SITE UMASK [octal]`.
@@ -1987,6 +2071,12 @@ pub struct MfmtReplies {
     pub denied: Reply,
     /// `time` format description of `{mtime}`.
     pub format: String,
+    /// The time is read loosely: at least 14 bytes, the text from the first `.` dropped,
+    /// then the six fields as `scanf` reads them (what follows them is ignored), minutes and
+    /// seconds carrying over, nothing before 1970. `{mtime}` is that text, not formatted.
+    /// Off: exactly 14 digits.
+    #[serde(default)]
+    pub loose_values: bool,
 }
 
 /// `MFF <fact>=<value>;... <path>` (the `modify`, `UNIX.mode` and `UNIX.group` facts).
@@ -2009,6 +2099,12 @@ pub struct MffReplies {
     pub fail_other: Option<Reply>,
     /// Another user's (`{arg}`: the path).
     pub denied: Reply,
+    /// The values are read loosely: the facts must hold a `;` (else `fail` names the first
+    /// word), `modify` is read as `MFMT` reads its time and the reply echoes the facts only
+    /// up to its `.`, `UNIX.mode` is any octal number (none is 0), and a value that cannot
+    /// be read is refused naming the path.
+    #[serde(default)]
+    pub loose_values: bool,
 }
 
 /// Setting a file's time with `MDTM`. An argument that names nothing, starts with a digit and
@@ -2042,15 +2138,16 @@ pub struct WalkErrors {
     pub missing_for_denied: Vec<String>,
 }
 
-/// What happens while an `RNFR` name is held (`commands.rnfr_pending`).
+/// What happens between `RNFR` and `RNTO` (`commands.rnfr_pending`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RnfrPending {
     /// The reply to a command that is not allowed.
     pub reply: Reply,
-    /// Verbs that run while the name is held (`RNTO` among them).
+    /// Verbs that run meanwhile (`RNTO` among them).
     pub allowed: Vec<String>,
-    /// Refused verbs that also forget the name.
+    /// Refused verbs that also forget the name. The rest stay refused until `RNTO`, which
+    /// then has no name to rename.
     #[serde(default)]
     pub ends: Vec<String>,
 }
@@ -2186,6 +2283,14 @@ pub struct OptsReplies {
     /// `OPTS UTF8` with no value. Absent: as `utf8_on`.
     #[serde(default)]
     pub utf8_missing: Option<Reply>,
+    /// Words that switch UTF-8 on, matched without case. When this or `utf8_off_words` is
+    /// given, only `UTF8 <word>` is understood: any other word, or none, is `utf8_missing`,
+    /// and `UTF-8` is `unknown`.
+    #[serde(default)]
+    pub utf8_on_words: Vec<String>,
+    /// Words that switch UTF-8 off (`utf8_off`).
+    #[serde(default)]
+    pub utf8_off_words: Vec<String>,
 }
 
 /// Per-command replies. An absent block means "not implemented".
@@ -2240,9 +2345,14 @@ pub struct CommandReplies {
     /// Default: any other command forgets it.
     #[serde(default)]
     pub rnfr_persists: bool,
-    /// While an `RNFR` name is held, only some commands run; the rest are refused.
+    /// From a successful `RNFR` until `RNTO`, only some commands run; the rest are refused.
     #[serde(default)]
     pub rnfr_pending: Option<RnfrPending>,
+    /// `CWD` and `CDUP` follow symbolic links, so that the working directory is the one
+    /// reached and a `..` goes up from there, as `chdir(2)` and `getcwd(3)` do. Default:
+    /// the name is taken as written.
+    #[serde(default)]
+    pub cwd_resolves_links: bool,
     /// `RMD` resolves `.` and `..` before looking at the directory. Default: a name that
     /// ends in one of them is refused, as `rmdir(2)` does.
     #[serde(default)]
@@ -2862,6 +2972,12 @@ impl FtpPersona {
             f(&format!("{p}.opening_binary"), &t.opening_binary);
             f(&format!("{p}.complete"), &t.complete);
             opt(f, &format!("{p}.already_open"), &t.already_open);
+            for (name, o) in [("one_byte", &t.one_byte), ("no_bytes", &t.no_bytes)] {
+                if let Some(o) = o {
+                    f(&format!("{p}.{name}.opening_ascii"), &o.opening_ascii);
+                    f(&format!("{p}.{name}.opening_binary"), &o.opening_binary);
+                }
+            }
         }
         fn okfail(f: &mut dyn FnMut(&str, &Reply), p: &str, o: &Option<OkFail>) {
             if let Some(o) = o {
@@ -2936,6 +3052,13 @@ impl FtpPersona {
             opt(f, "tls.data_not_resumed", &t.data_not_resumed);
             opt(f, "tls.pbsz_nonzero", &t.pbsz_nonzero);
             opt(f, "tls.ccc_without_tls", &t.ccc_without_tls);
+            opt(f, "tls.prot_missing", &t.prot_missing);
+            opt(f, "tls.pbsz_missing", &t.pbsz_missing);
+            if let Some(b) = &t.bad_hello {
+                f("tls.bad_hello.reply", &b.reply);
+                opt(f, "tls.bad_hello.http", &b.http);
+                opt(f, "tls.bad_hello.proxy", &b.proxy);
+            }
             if let Some(r) = &t.refused_users {
                 f("tls.refused_users.reply", &r.reply);
             }
@@ -2979,6 +3102,8 @@ impl FtpPersona {
         opt(f, "active.refuse_privileged", &a.refuse_privileged);
         opt(f, "active.eprt_bad_syntax", &a.eprt_bad_syntax);
         opt(f, "active.eprt_refused", &a.eprt_refused);
+        opt(f, "active.eprt_after_epsv_all", &a.eprt_after_epsv_all);
+        opt(f, "active.port_zero", &a.port_zero);
         let t = &self.transfer;
         tr(f, "transfer.list", &t.list);
         if let Some(n) = &t.nlst {
@@ -3128,6 +3253,11 @@ impl FtpPersona {
             if let Some(c) = &x.copy {
                 opt(f, "commands.site.copy.bare_cpfr", &c.bare_cpfr);
                 opt(f, "commands.site.copy.bare_cpto", &c.bare_cpto);
+                opt(
+                    f,
+                    "commands.site.copy.bare_cpto_pending",
+                    &c.bare_cpto_pending,
+                );
             }
             if let Some(u) = &x.umask {
                 f("commands.site.umask.show", &u.show);

@@ -105,7 +105,8 @@ impl PersonaRecipientPolicy {
         {
             return relay();
         }
-        if local.is_empty() && dir.empty_local_part_exists && domain.is_some_and(is_local) {
+        // Without a domain the local part is empty only where a route was all there was.
+        if local.is_empty() && dir.empty_local_part_exists && domain.is_none_or(is_local) {
             return RecipientDecision::Accept;
         }
         if local.eq_ignore_ascii_case("postmaster") && domain.is_none_or(is_local) {
@@ -116,6 +117,13 @@ impl PersonaRecipientPolicy {
             None => {}
             Some(d) if !is_local(d) => return relay(),
             Some(_) => {}
+        }
+        if dir
+            .unextended_users
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(local))
+        {
+            return RecipientDecision::Accept;
         }
         let user = match dir.delimiter.as_deref() {
             Some(sep) if !sep.is_empty() => local.split_once(sep).map_or(local, |(u, _)| u),
@@ -151,6 +159,11 @@ pub(crate) fn is_own_domain(
 /// elsewhere. `None` where an operator names no domain (`user!`'s opposite, `!user`,
 /// `user%`), which Postfix calls a bad address.
 pub(crate) fn resolve_route(address: &str, is_local: impl Fn(&str) -> bool) -> Option<String> {
+    // Source routes still in front of the address (the parser takes off one) do not count.
+    let mut address = address;
+    while let Some((_, after)) = address.strip_prefix('@').and_then(|a| a.split_once(':')) {
+        address = after;
+    }
     let mut rest = address.to_owned();
     let mut saved: Option<String> = None;
     // Every pass takes off a domain or an operator.
@@ -193,6 +206,8 @@ fn is_local(dir: &crate::persona::RecipientDirectory, domain: &str) -> bool {
 
 /// Whether `domain` is an address literal for the server's own address or `127.0.0.1`.
 fn is_own_literal(domain: &str, own: IpAddr) -> bool {
+    // One final dot is taken off a literal as off a name.
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
     let Some(literal) = domain.strip_prefix('[').and_then(|d| d.strip_suffix(']')) else {
         return false;
     };
@@ -221,6 +236,25 @@ mod tests {
 
     fn here(domain: &str) -> bool {
         domain.eq_ignore_ascii_case("example.org") || domain == "localhost"
+    }
+
+    /// Routes behind the first (`addr-route-chains`).
+    #[test]
+    fn routes_still_in_front_do_not_count() {
+        for (address, to) in [
+            ("@b:jsmith@example.org", "jsmith@example.org"),
+            ("@b:@c:jsmith@example.org", "jsmith@example.org"),
+            ("@b:u@other.example", "u@other.example"),
+            ("@b:", ""),
+            ("@b", "@b"),
+            (":u@other.example", ":u@other.example"),
+        ] {
+            assert_eq!(
+                resolve_route(address, here).as_deref(),
+                Some(to),
+                "{address}"
+            );
+        }
     }
 
     /// The answers of the reference (`addr-routing-*`), as the address they lead to.

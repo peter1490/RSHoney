@@ -100,7 +100,7 @@ async fn replays_reference_conversations() {
         failures.len(),
         failures.join("\n")
     );
-    assert!(only.is_some() || compared >= 78, "{compared}");
+    assert!(only.is_some() || compared >= 92, "{compared}");
 }
 
 /// Re-runs every quick scenario against a running reference and compares it with the
@@ -675,5 +675,209 @@ mod during {
                 });
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Links the session makes, and deep trees it builds. No conversation with the reference holds
+// these: they are about what the engine may give away, and what a command may cost.
+// ---------------------------------------------------------------------------------------------
+
+mod links {
+    use std::time::{Duration, Instant};
+
+    use rsh_base::BoxedIo;
+    use rsh_proto_ftp::OverlayLimits;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::mem::MemTransport;
+    use super::scenario::Transport;
+
+    /// One reply, all of its lines.
+    async fn reply(c: &mut BoxedIo) -> String {
+        let mut out = Vec::new();
+        loop {
+            let mut byte = [0u8; 1];
+            if c.read(&mut byte).await.unwrap_or(0) == 0 {
+                break;
+            }
+            out.push(byte[0]);
+            if byte[0] == b'\n' {
+                let last = out[..out.len() - 1]
+                    .rsplit(|&b| b == b'\n')
+                    .next()
+                    .unwrap_or_default();
+                if last.len() > 3 && last[..3].iter().all(u8::is_ascii_digit) && last[3] == b' ' {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).trim_end().to_owned()
+    }
+
+    struct Client(BoxedIo);
+
+    impl Client {
+        async fn login(t: &MemTransport) -> Self {
+            let mut c = Client(t.control().await.expect("control connection"));
+            reply(&mut c.0).await;
+            c.send("USER jsmith").await;
+            assert!(c.send("PASS Northwind2026!").await.starts_with("230"));
+            c
+        }
+
+        async fn send(&mut self, line: &str) -> String {
+            let line = format!("{line}\r\n");
+            self.0.write_all(line.as_bytes()).await.expect("written");
+            reply(&mut self.0).await
+        }
+
+        /// A transfer over a passive connection: the replies and the bytes received.
+        async fn fetch(&mut self, t: &MemTransport, line: &str) -> String {
+            let r = self.send("PASV").await;
+            let numbers: Vec<u16> = r
+                .split(['(', ')'])
+                .nth(1)
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            let port = numbers[4] * 256 + numbers[5];
+            let mut data = t.data(port).await.expect("data connection");
+            let mut said = self.send(line).await;
+            if said.starts_with("150") {
+                let mut bytes = Vec::new();
+                data.read_to_end(&mut bytes).await.expect("data");
+                said.push_str(&String::from_utf8_lossy(&bytes));
+                said.push_str(&reply(&mut self.0).await);
+            }
+            said
+        }
+
+        /// Each of `lines` with its reply, the facts that only count nodes masked.
+        async fn all(&mut self, lines: &[&str]) -> Vec<String> {
+            let unique = regex::Regex::new("unique=[^;]*;").expect("regex");
+            let mut out = Vec::new();
+            for line in lines {
+                let r = self.send(line).await;
+                let r = unique.replace_all(&r, "").into_owned();
+                out.push(format!("{line} -> {r}"));
+            }
+            out
+        }
+    }
+
+    /// What the targets of the links are, and what the user may do with them.
+    const TARGETS: &[&str] = &[
+        "MLST /etc/passwd",
+        "MLST /etc/shadow",
+        "MLST /root",
+        "CWD /root",
+        "SITE CPFR /etc/shadow",
+        "SITE CPTO /home/jsmith/stolen",
+        "SITE CHMOD 666 /etc/passwd",
+        "SITE CHMOD 666 /etc/shadow",
+        "SITE CHMOD 777 /root",
+        "SITE COPY /home/jsmith/.profile /etc/passwd",
+        "SITE COPY /home/jsmith/.profile /etc/shadow",
+        "SITE MKDIR /root/x",
+        "MDTM /etc/passwd",
+    ];
+
+    /// A link is the user's own; what it names stays as it was, however the link was made.
+    #[tokio::test(start_paused = true)]
+    async fn links_do_not_give_their_target_away() {
+        let t = super::server();
+        let mut c = Client::login(&t).await;
+        let before = c.all(TARGETS).await;
+        let made = c
+            .all(&[
+                "SITE SYMLINK /etc/passwd p",
+                "SITE SYMLINK /etc/shadow s",
+                "SITE SYMLINK /root r",
+                "SITE COPY p p2",
+                "SITE COPY s s2",
+                "SITE COPY r r2",
+                "SITE CPFR p",
+                "SITE CPTO p3",
+                "SITE CPFR s",
+                "SITE CPTO s3",
+                "SITE CPFR r",
+                "SITE CPTO r3",
+            ])
+            .await;
+        for line in &made {
+            let code = line.split(" -> ").nth(1).unwrap_or_default();
+            assert!(
+                code.starts_with("200") || code.starts_with("250") || code.starts_with("350"),
+                "{line}"
+            );
+        }
+        assert_eq!(c.all(TARGETS).await, before);
+        // Through the links, the user can do no more than by name.
+        for link in ["p", "p2", "p3"] {
+            let r = c.send(&format!("SITE CHMOD 666 {link}")).await;
+            assert!(r.starts_with("550"), "{link}: {r}");
+            let r = c.send(&format!("SITE COPY .profile {link}")).await;
+            assert!(r.starts_with("550"), "{link}: {r}");
+        }
+        for link in ["s", "s2", "s3"] {
+            let r = c.fetch(&t, &format!("RETR {link}")).await;
+            assert!(r.starts_with("550"), "{link}: {r}");
+        }
+        for link in ["p", "p2", "p3"] {
+            let r = c.fetch(&t, &format!("STOR {link}")).await;
+            assert!(r.starts_with("550"), "{link}: {r}");
+        }
+        for link in ["r", "r2", "r3"] {
+            let r = c.send(&format!("CWD {link}")).await;
+            assert!(r.starts_with("550"), "{link}: {r}");
+        }
+        assert_eq!(c.all(TARGETS).await, before);
+    }
+
+    /// Making and entering directories down to the depth limit stays cheap, and the limit
+    /// holds. (Resolving a path once per name on it took minutes here.)
+    #[tokio::test(start_paused = true)]
+    async fn deep_trees_are_cheap() {
+        let t = super::server();
+        let mut c = Client::login(&t).await;
+        let limit = OverlayLimits::default().max_depth;
+        // `/home/jsmith` is two names deep.
+        let deepest = limit - 2;
+        let started = Instant::now();
+        for i in 0..deepest {
+            assert!(c.send("MKD d").await.starts_with("257"), "MKD {i}");
+            assert!(c.send("CWD d").await.starts_with("250"), "CWD {i}");
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "{i} levels took {:?}",
+                started.elapsed()
+            );
+        }
+        let r = c.send("MKD d").await;
+        assert_eq!(r, "550 d: File name too long");
+        let path = "/d".repeat(deepest);
+        for _ in 0..8 {
+            for line in [
+                "PWD".to_owned(),
+                format!("CWD /home/jsmith{path}"),
+                "SITE CHMOD 755 .".to_owned(),
+                "STAT .".to_owned(),
+                "MLST".to_owned(),
+                "SITE SYMLINK . l".to_owned(),
+                "DELE l".to_owned(),
+                "RNFR .".to_owned(),
+                "NOOP".to_owned(),
+                "RNTO .".to_owned(),
+            ] {
+                c.send(&line).await;
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }

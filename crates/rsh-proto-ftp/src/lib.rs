@@ -34,6 +34,7 @@ mod events;
 mod framing;
 mod fs;
 mod handler;
+mod hello;
 mod listing;
 mod path;
 mod persona;
@@ -60,7 +61,7 @@ pub use events::{
 pub use fs::{
     DirEntry, FileKind, FileMeta, FileWriter, FsError, FsSeed, FtpFileSystem, MemoryFs, Mode,
     NAME_MAX, OverlayFs, OverlayLimits, OverlayRegistry, SeedDefaults, SeedEntry, SeedKind,
-    SeedTime, WriteMode,
+    SeedTime, Walk, WriteMode,
 };
 pub use handler::{
     DataTlsUpgrader, EventLog, FtpHandler, FtpObserver, FtpServices, NullObserver, UnixIdentity,

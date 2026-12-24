@@ -155,7 +155,10 @@ pub(crate) fn split(line: &[u8], rules: &WireRules) -> Parsed {
             .take_while(|&&b| matches!(b, b' ' | b'\t' | b'\n'))
             .count();
         let cut = line.get(..line.len().saturating_sub(n)).unwrap_or(&[]);
-        let verb = cut.split(|&b| b == b' ').next().unwrap_or_default();
+        let verb = cut
+            .split(|&b| is_separator(b, rules))
+            .next()
+            .unwrap_or_default();
         if rules
             .untrimmed_verbs
             .iter()
@@ -169,13 +172,16 @@ pub(crate) fn split(line: &[u8], rules: &WireRules) -> Parsed {
     } else {
         line
     };
-    let sp = line.iter().position(|&b| b == b' ').unwrap_or(line.len());
+    let sp = line
+        .iter()
+        .position(|&b| is_separator(b, rules))
+        .unwrap_or(line.len());
     let verb_raw = line.get(..sp).unwrap_or(&[]).to_vec();
     let mut rest = line.get(sp..).unwrap_or(&[]);
     if rules.skip_extra_spaces {
         let n = rest.iter().take_while(|&&b| b == b' ').count();
         rest = rest.get(n..).unwrap_or(&[]);
-    } else if rest.first() == Some(&b' ') {
+    } else if rest.first().is_some_and(|&b| is_separator(b, rules)) {
         rest = rest.get(1..).unwrap_or(&[]);
     }
     if trim {
@@ -201,6 +207,11 @@ pub(crate) fn split(line: &[u8], rules: &WireRules) -> Parsed {
         verb,
         arg: (!rest.is_empty()).then(|| rest.to_vec()),
     }
+}
+
+/// Whether `b` ends the command word under `rules`.
+pub(crate) fn is_separator(b: u8, rules: &WireRules) -> bool {
+    b == b' ' || (b == b'\t' && rules.tab_separates)
 }
 
 /// `h1,h2,h3,h4,p1,p2`.
@@ -280,7 +291,22 @@ pub(crate) fn parse_eprt_lenient(arg: &[u8]) -> Result<SocketAddr, EprtError> {
 /// [`crate::EprtParse::ProtocolFirst`]).
 pub(crate) fn parse_eprt_protocol_first(arg: &[u8]) -> Result<SocketAddr, EprtError> {
     let (&d, rest) = arg.split_first().ok_or(EprtError::Protocol)?;
-    parse_eprt_fields(rest, d)
+    let (proto, rest) = split_once(rest, d);
+    if atoi(proto) != 1 {
+        return Err(EprtError::Protocol);
+    }
+    let (addr, rest) = split_once(rest, d);
+    let ip = parse_dotted_quad(addr).ok_or(EprtError::Syntax)?;
+    // The port must be closed by the delimiter; what follows that is not looked at.
+    let end = rest.iter().position(|&b| b == d).ok_or(EprtError::Syntax)?;
+    let port = rest.get(..end).unwrap_or_default();
+    if !port.iter().all(u8::is_ascii_digit) {
+        return Err(EprtError::Syntax);
+    }
+    // C `(unsigned short) atoi(port)`: the low 16 bits. No digits is port 0.
+    let [low, high, ..] = atoi(port).to_le_bytes();
+    let port = u16::from_le_bytes([low, high]);
+    Ok(SocketAddr::new(IpAddr::V4(ip), port))
 }
 
 /// `proto<d>address<d>port<d>` of an IPv4 control connection, the protocol looked at first.
@@ -414,6 +440,7 @@ mod tests {
             reply_line_ending: ReplyLineEnding::Crlf,
             telnet: TelnetHandling::Strip,
             skip_extra_spaces: skip,
+            tab_separates: false,
             trim_trailing_whitespace: trim,
             strip_trailing_crs: false,
             nul_truncates: false,

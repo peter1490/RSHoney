@@ -9756,5 +9756,104 @@
         "ms": 0
       }
     ]
+  },
+  {
+    "id": "auth-then-command",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 31
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "234 Proceed with negotiation.\\r\\n",
+        "end": "reply",
+        "ms": 5
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "500 OOPS: error:0A00010B:SSL routines::wrong version number\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 5,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 2
+      }
+    ]
+  },
+  {
+    "id": "auth-then-http",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 43
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "234 Proceed with negotiation.\\r\\n",
+        "end": "reply",
+        "ms": 65
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "500 OOPS: error:0A00009C:SSL routines::http request\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 5,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 2
+      }
+    ]
+  },
+  {
+    "id": "auth-then-connect",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 30
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "234 Proceed with negotiation.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "500 OOPS: error:0A00009B:SSL routines::https proxy request\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 5,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 5
+      }
+    ]
   }
 ]

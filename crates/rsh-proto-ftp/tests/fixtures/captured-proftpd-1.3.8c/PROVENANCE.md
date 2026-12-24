@@ -26,6 +26,16 @@ observe, or that the reference never reached, are marked as such.
 2. **Time limits** (`login-timeout`, `no-transfer-timeout`, `accept-timeout`),
    2026-12-24T03:26:38Z, three runs of `lab_scenarios ... --only ID` side by side on the
    previous container of the same image (they write nothing).
+3. **Added conversations** (`password-trailing-space` to `long-names`, 21 of them),
+   2026-12-24T19:27:38Z. All 87 quick scenarios of that time were run in file order on a
+   freshly recreated container; the checked-in transcripts of the 21 are from this run. Its
+   first 66 agreed with the transcripts of session 1 (`lab_scenarios compare`: same 66,
+   differ 0). Nine of the 21 replace captures of the same day whose time was not recorded.
+4. **`further-words`**, 2026-12-24T19:34:56Z, with `--only` on the container of session 3 (it
+   makes and uses its own names).
+5. **`auth-then-command`**, 2026-12-24T19:44:49Z, with `--only` on the same container (it
+   writes nothing). The other payloads named under `tls.bad_hello` below were sent by a probe
+   in the same session.
 
 ```sh
 lab/down.sh proftpd-1.3.8c && lab/up.sh proftpd-1.3.8c --no-build
@@ -34,6 +44,9 @@ cargo run --example lab_scenarios -- run --target 127.0.0.1:18290 --own-ip 10.23
     --sni ftp.northwind-trading.example \
     --scenarios tests/fixtures/captured-proftpd-1.3.8c/scenarios.yaml --out quick.json
 # ... --only login-timeout --out t1.json (and the other two)
+# sessions 3 to 5: the same `run` on a fresh container, then with --only further-words and
+# --only auth-then-command; the merge takes the transcripts already checked in first and the
+# new conversations after them
 cargo run --example lab_scenarios -- merge \
     --scenarios tests/fixtures/captured-proftpd-1.3.8c/scenarios.yaml --own-ip 10.231.29.2 \
     --in quick.json --in t1.json --in t2.json --in t3.json \
@@ -53,7 +66,7 @@ one of 12306 bytes or more closes the connection (the scenarios cover 12000, sti
 |---|---|---|
 | `persona.yaml` | The engine persona | Written from the observations below |
 | `fs.yaml` | The paths an attacker meets: `/`, `/etc` and `/etc/proftpd`, the two homes, the top level of `/srv`, `/tmp`, `/var`, `/usr`; names, sizes, modes, owners and link targets in `/usr/bin`, `/usr/sbin`, `/etc/init.d`, `/etc/apt` (with `trusted.gpg.d`), `/etc/alternatives`, `/etc/ssl`, `/dev` and a few names of `/proc` (no contents there except `/usr/lib/os-release` and `openssl.cnf`) | `docker exec ... find <dir> -maxdepth N -printf`, file bodies with `cat`, `readdir` order with `ls -U -a1`. Size only, never content: the TLS key, `blacklist.dat`, `ld.so.cache`, `resolv.conf` (it names the capture host's resolver), files without world read and files that are not text. `/.dockerenv` is left out. The system directories were added on the same day from a fresh container of the same image (`find -printf`, `ls -f` for the order) |
-| `scenarios.yaml` | 69 client conversations | |
+| `scenarios.yaml` | 92 client conversations | |
 | `transcripts.json` | What the client observed in each, normalised (client address → `{own_ip}`, passive ports → `{p1},{p2}`/`{port}`, the per-scenario `normalise` rules); timings kept (`ms`) | |
 
 Two deliberate differences between `fs.yaml` and the captured tree: the lab's own
@@ -68,8 +81,11 @@ What the normalisation hides, and why (rules are in `scenarios.yaml`):
 - The client's data port in a `STAT` sent during a transfer.
 - `tls-variants`, `stat-after-listing`: the order of names made during the capture (`readdir`
   order of the host filesystem). `NLST` of the engine lists them in name order.
-- `facts`, `list`, `stat`, `stat-after-listing`: link counts of 1 that overlayfs gives
-  (`/home`, a directory the server changed with `MFF` or `SITE CHMOD`).
+- `facts`, `list`, `stat`, `stat-after-listing`, `list-options`, `dot-patterns`,
+  `further-words`: link counts of 1 that overlayfs gives (`/home`, a directory the server
+  changed with `MFF` or `SITE CHMOD`), and those of directories the conversation made.
+- `link-operations`, `link-listings`, `further-words`: times of files made during the
+  capture (`213` replies, `modify=`).
 
 ## Persona fields and where they were observed
 
@@ -101,6 +117,31 @@ Scenario names are those of `scenarios.yaml`.
 | `passive`, `active` | `active`, `no-data-setup` |
 | `tls.*`, `ccc*` | `tls-session`, `tls-variants`, `tls-no-resume`, `gated-commands` |
 | `timeouts.login_secs`, `no_transfer_secs`, `data_connect_secs`, `replies.*_timeout`, `transfer.connect_timeout_closes` | the three slow scenarios |
+| `error_texts.busy`, `invalid_argument`, `name_too_long` | `bad-arguments`, `rename-gate`, `copy-failures`, `further-words`, `long-names` |
+| `wire.telnet` (`negotiate`), `wire.nul_truncates` | `telnet-and-odd-bytes` |
+| `wire.untrimmed_verbs` | `password-trailing-space`, `copy-words`, `telnet-and-odd-bytes`, `further-words`; `USER`, `STOR`, `STOU`, `APPE`, `RETR`, `LIST`, `NLST`, `MLSD`, `RNTO`, `XMKD`, `XRMD` from probes |
+| `wire.tab_separates`, `login.user_echo_first_word`, `tls.prot_missing`/`pbsz_missing`, `commands.opts.utf8_on_words`/`utf8_off_words` | `reply-words`, `copy-words` |
+| `login.max_user_bytes`, `user_too_long` | `bad-arguments` |
+| `paths.tilde` | `tilde`, `further-words` |
+| `listing.honoured_flags`, `almost_all_without_dots`, `human_sizes`, `link_argument_from_cwd`, `hidden_names_need_all`, `glob.nlst_dot_patterns`, `backslash_escapes`, `nlst_reverse_order` | `list-options` |
+| `listing.recursive_dot_is_bare`, `glob.dot_files_need_dot` | `dot-patterns` |
+| `listing.nlst_skips_dangling_links`, `mlst.links_as_links` | `link-listings` |
+| `listing.nlst_drops_dot_slash`, `nlst_ignores_directory_flag` | `further-words` |
+| `commands.cwd_resolves_links` | `working-directory`, `link-listings` |
+| `commands.rmd_resolves_dots`, `dele_checks_directory_first` | `bad-arguments` |
+| `commands.rnfr_pending`, `commands.rnto.file_onto_directory_reason` | `rename-pending`, `rename-gate`, `further-words` |
+| `commands.walk_errors` | `bad-arguments`, `further-words` |
+| `commands.rest` (`ascii_refused`, `like_strtoull`, `extra_words`), `transfer.restart_beyond_end`, `stou_after_restart` | `restart-ascii`, `further-words` |
+| `transfer.retr.one_byte`/`no_bytes`, `retr_nothing_left` | `dot-patterns` |
+| `transfer.refusal_closes_data`, `argument_filter.drops_data` | `glob`, `deny-filter`, `tls-no-resume`; that the data connection ends rather than resets: `glob` over TCP |
+| `transfer.upload_onto_directory` | `retr` (`RETR`); `STOR` and `APPE` of a directory from a probe |
+| `commands.mfmt.loose_values`, `commands.mff.loose_values`, `fail_other` | `mfmt`, `facts`, `mfmt-loose` |
+| `commands.site.copy_command`, `copy_command.single_space_words` | `site-copy`, `copy-directories`, `copy-words` |
+| `commands.site.copy.merges_directories`, `copies_links`, `keeps_mode`, `invalid_sources`, `skips_extra_spaces`, `directory_denied_reason`, `unreadable_directory_reason`, `bare_cpto_pending` | `copy-directories`, `copy-failures`, `bare-cpto`; `keeps_mode` from probes |
+| `commands.site.groups`, `symlink_absolute`, `utime_utc_form`, `utime_normalises` | `site-commands`, `link-operations` |
+| `passive.epsv_bad_argument`, `epsv_ignores_extra_words` | `bad-arguments` |
+| `active.eprt_parse` (`protocol_first`), `eprt_bad_syntax`, `eprt_after_epsv_all`, `port_zero` | `active-arguments`, `bad-arguments` |
+| `tls.bad_hello` | `auth-then-command`; the probe got the same `421` for another command, an HTTP and a `CONNECT` request line, and after the TLS alert for a broken record |
 
 ## Probes of transfers
 

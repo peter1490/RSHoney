@@ -18,7 +18,7 @@ use crate::events::{
     AnomalyKind, DataDirection, DataOutcome, EndReason, FtpEventKind, LineEndingSeen,
 };
 use crate::framing::{Decoder, Encoder};
-use crate::fs::{DirEntry, FileMeta, FileWriter, FsError, FtpFileSystem, WriteMode};
+use crate::fs::{DirEntry, FileKind, FileMeta, FileWriter, FsError, FtpFileSystem, WriteMode};
 use crate::listing::{self, MlsKind};
 use crate::path::FtpPath;
 use crate::persona::{
@@ -857,9 +857,19 @@ impl Session {
         x: &Extra<'_>,
     ) -> Result<BoxedIo, Flow> {
         let setup = std::mem::replace(&mut self.data, DataSetup::None);
-        let opening = match self.xtype {
-            XferType::Ascii => &replies.opening_ascii,
-            XferType::Image => &replies.opening_binary,
+        let remaining = x
+            .size
+            .map(|s| s.saturating_sub(x.offset.unwrap_or_default()));
+        let counted = match remaining {
+            Some(1) => replies.one_byte.as_ref(),
+            Some(0) => replies.no_bytes.as_ref(),
+            _ => None,
+        };
+        let opening = match (self.xtype, counted) {
+            (XferType::Ascii, Some(c)) => &c.opening_ascii,
+            (XferType::Image, Some(c)) => &c.opening_binary,
+            (XferType::Ascii, None) => &replies.opening_ascii,
+            (XferType::Image, None) => &replies.opening_binary,
         };
         let before = self.persona.transfer.mark_before_connect;
         if before && let Flow::Close(r) = self.reply(opening, x).await {
@@ -1314,7 +1324,10 @@ impl Session {
         // Lines still to be listed: matches and expanded entries share one limit.
         let mut left = max;
         // A pattern of `NLST` that begins with a dot takes the hidden files too.
-        let dots = nlst && g.nlst_dot_patterns && pat.first() == Some(&b'.');
+        let dot_pattern = pat.first() == Some(&b'.');
+        let dots = nlst && g.nlst_dot_patterns && dot_pattern;
+        // Whether the hidden files can match at all.
+        let hidden = dots || (all && (dot_pattern || !g.dot_files_need_dot));
         for (shown, dir) in places {
             let entries = if nlst && p.listing.nlst_directory_order {
                 let listed = match fs.stat(&dir).await {
@@ -1324,11 +1337,21 @@ impl Session {
                     _ => Vec::new(),
                 };
                 let mut listed = listed;
-                listed.retain(|e| dots || all || e.name.first() != Some(&b'.'));
+                listed.retain(|e| hidden || e.name.first() != Some(&b'.'));
                 listed
             } else {
-                let entries = self.readable_entries(fs.as_ref(), &dir).await;
-                listing::prepare(&p.listing, entries, all || dots)
+                let mut entries = self.readable_entries(fs.as_ref(), &dir).await;
+                // `ls -a .*` matches `.` and `..` too.
+                if g.dot_files_need_dot
+                    && all
+                    && dot_pattern
+                    && let Ok(m) = fs.stat(&dir).await
+                    && self.may(&m, 4)
+                    && self.may_reach(fs.as_ref(), &dir).await
+                {
+                    entries = self.readdir_entries(fs.as_ref(), &dir, &m, true).await;
+                }
+                listing::prepare(&p.listing, entries, hidden)
             };
             for e in entries {
                 if left == 0 {
@@ -1438,6 +1461,7 @@ impl Session {
         let eol = p.listing.line_ending.bytes();
         let mut lines = 0u32;
         let mut left = max;
+        let given = given.filter(|g| !(p.listing.recursive_dot_is_bare && *g == b"."));
         let head = given.map_or_else(Vec::new, |g| {
             let mut v = g.to_vec();
             if v.last() != Some(&b'/') {
@@ -1702,6 +1726,12 @@ impl Session {
                 Some(n)
             });
             for e in entries {
+                if p.listing.nlst_skips_dangling_links
+                    && matches!(e.meta.kind, FileKind::Symlink { .. })
+                    && fs.stat(&t.join(&e.name)).await.is_err()
+                {
+                    continue;
+                }
                 match &prefix {
                     Some(head) => {
                         let mut n = head.clone();
@@ -1785,16 +1815,33 @@ impl Session {
                 b"." | b".." => continue,
                 name => (MlsKind::Entry, t.join(name)),
             };
-            let mut who = self.fact_who(m, &path, &e.meta);
+            // What the permissions and `unique` of an entry are about: itself, or for a
+            // link listed as one, what it leads to.
+            let (mut about, mut meant) = (path.clone(), e.meta.clone());
+            if m.links_as_links
+                && kind == MlsKind::Entry
+                && matches!(e.meta.kind, FileKind::Symlink { .. })
+            {
+                let walk = fs.walk(&path, true).await;
+                let Ok(found) = walk.node else { continue };
+                (about, meant) = (walk.path, found);
+            }
+            let mut who = self.fact_who(m, &about, &meant);
             let may = if kind == MlsKind::Entry {
-                self.can_write(&path, !e.meta.is_dir())
+                self.can_write(&about, !meant.is_dir())
             } else {
                 writable_dir
             };
             let by_mode = self.unix.is_some() && p.unix_writes;
-            who.writable = may && (!by_mode || self.may(&e.meta, 2));
-            let facts =
-                listing::facts(m, &self.mlst_enabled, &e.meta, kind, &path.to_bytes(), &who);
+            who.writable = may && (!by_mode || self.may(&meant, 2));
+            let facts = listing::facts(
+                m,
+                &self.mlst_enabled,
+                &e.meta,
+                kind,
+                &about.to_bytes(),
+                &who,
+            );
             body.extend_from_slice(&facts);
             body.push(b' ');
             body.extend(e.name.iter().copied().filter(|&b| b != b'\r' && b != b'\n'));

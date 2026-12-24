@@ -676,6 +676,8 @@ mod tests {
             almost_all_without_dots: false,
             human_sizes: None,
             link_argument_from_cwd: false,
+            recursive_dot_is_bare: false,
+            nlst_skips_dangling_links: false,
             nlst_drops_dot_slash: false,
             nlst_ignores_directory_flag: false,
             hidden_names_need_all: false,

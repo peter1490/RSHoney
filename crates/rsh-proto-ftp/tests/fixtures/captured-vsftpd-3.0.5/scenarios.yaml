@@ -1080,3 +1080,26 @@ scenarios:
       - xfer: LIST ~
       - xfer: NLST ~/reports
       - quit
+
+  # A request or a command where the TLS hello was due.
+  - id: auth-then-command
+    steps:
+      - reply
+      - cmd: AUTH TLS
+      - send: 'PBSZ 0\r\n'
+      - reply
+      - eof: 5000
+  - id: auth-then-http
+    steps:
+      - reply
+      - cmd: AUTH TLS
+      - send: 'GET / HTTP/1.1\r\n\r\n'
+      - reply
+      - eof: 5000
+  - id: auth-then-connect
+    steps:
+      - reply
+      - cmd: AUTH TLS
+      - send: 'CONNECT example.com:443 HTTP/1.1\r\n\r\n'
+      - reply
+      - eof: 5000

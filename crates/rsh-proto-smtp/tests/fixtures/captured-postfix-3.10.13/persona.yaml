@@ -184,6 +184,10 @@ starttls:
     echo_record_version: true
     sslv2_short: "15030300020232"
     sslv2_version: "15030300020246"
+    # `tlsg-empty*`: empty records are read past, 32 of them at most.
+    empty_records: 32
+    excess_empty_record: "1503030002020a"
+    version_after_empty_record: "15030300020246"
 
 # No SASL: every AUTH gets not_advertised. The other replies are unreached and repeat
 # observed or RFC 4954 values (PROVENANCE.md).
@@ -439,6 +443,8 @@ recipients:
   own_address_literals: true
   # `addr-more`: `""@localhost` is delivered locally.
   empty_local_part_exists: true
+  # `addr-double-bounce`: the double-bounce address is accepted, without an extension.
+  unextended_users: [double-bounce]
   domains:
     - mail.northwind-trading.example
     - northwind-trading.example
