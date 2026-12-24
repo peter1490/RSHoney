@@ -785,7 +785,10 @@ impl Cond {
             Cond::Path(m) => m.matches(i.req.path),
             Cond::Query(m) => m.matches(i.req.query.unwrap_or(b"")),
             Cond::QueryPresent(b) => i.req.query.is_some() == *b,
-            Cond::Version(m) => m.matches(&i.req.view.version),
+            // An HTTP/2 request also meets what is asked of HTTP/1.1 (FORMAT.md §4.4).
+            Cond::Version(m) => {
+                m.matches(&i.req.view.version) || (i.req.view.is_http2() && m.matches(b"HTTP/1.1"))
+            }
             Cond::Header {
                 name,
                 case_sensitive,

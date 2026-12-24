@@ -24,8 +24,10 @@ use rsh_proto_ftp::{
     DirEntry, FileKind, FileMeta, FileWriter, FsError, FtpFileSystem, FtpPath, WriteMode,
 };
 use rsh_vfs::{
-    Actor, FileHandle, FileType, Mode, OpenOptions, RenameOptions, Stat, VPath, Vfs, VfsError,
+    Actor, FileHandle, FileType, Mode, OpenOptions, Ownership, RenameOptions, Stat, VPath, Vfs,
+    VfsError,
 };
+use std::collections::BTreeMap;
 
 /// Largest number of bytes asked of the store in one read (the engine reads in chunks).
 const MAX_READ: usize = 1024 * 1024;
@@ -45,6 +47,11 @@ pub struct ActorFs {
     actor: Actor,
     /// Bounded by the world's `limits.max_open_handles` (rsh-vfs refuses more).
     uploads: Arc<Mutex<Uploads>>,
+    /// What new entries of each account belong to (decoys that live in a world); without
+    /// one, they belong to whoever the descriptor's `new_entries` names.
+    owners: Arc<BTreeMap<String, Ownership>>,
+    /// That of the account logged in.
+    owner: Mutex<Option<Ownership>>,
 }
 
 impl std::fmt::Debug for ActorFs {
@@ -115,10 +122,40 @@ fn meta_of(s: &Stat) -> FileMeta {
 impl ActorFs {
     /// The view of `actor`.
     pub fn new(vfs: Arc<Vfs>, actor: Actor) -> Self {
+        Self::with_owners(vfs, actor, Arc::default())
+    }
+
+    /// The same, with what the new entries of each account belong to.
+    pub fn with_owners(
+        vfs: Arc<Vfs>,
+        actor: Actor,
+        owners: Arc<BTreeMap<String, Ownership>>,
+    ) -> Self {
         Self {
+            owners,
+            owner: Mutex::default(),
             vfs,
             actor,
             uploads: Arc::default(),
+        }
+    }
+
+    /// `principal` logged in: what it makes from now on is its own.
+    pub fn logged_in(&self, principal: &str) {
+        *self.owner.lock() = self.owners.get(&principal.to_lowercase()).cloned();
+    }
+
+    /// Gives the entry just made at `path` to the account logged in.
+    async fn take_ownership(&self, path: &str) {
+        let Some(owner) = self.owner.lock().clone() else {
+            return;
+        };
+        let made = self
+            .vfs
+            .chown(&self.actor, &Self::root(), path, owner, false)
+            .await;
+        if let Err(e) = made {
+            tracing::debug!(error = %e, "ftp: the new entry keeps the default owner");
         }
     }
 
@@ -201,10 +238,13 @@ impl FtpFileSystem for ActorFs {
 
     fn mkdir<'a>(&'a self, path: &'a FtpPath, _now: i64) -> BoxFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            let path = vfs_path(path);
             self.vfs
-                .mkdir(&self.actor, &Self::root(), &vfs_path(path), None)
+                .mkdir(&self.actor, &Self::root(), &path, None)
                 .await
-                .map_err(fs_error)
+                .map_err(fs_error)?;
+            self.take_ownership(&path).await;
+            Ok(())
         })
     }
 
@@ -281,11 +321,18 @@ impl FtpFileSystem for ActorFs {
                 truncate: mode == WriteMode::Store && offset == 0,
                 mode: None,
             };
+            let new = matches!(
+                self.vfs.stat(&self.actor, &Self::root(), &p, true).await,
+                Err(VfsError::NotFound)
+            );
             let (handle, stat) = self
                 .vfs
                 .open(&self.actor, &Self::root(), &p, opts)
                 .await
                 .map_err(fs_error)?;
+            if new {
+                self.take_ownership(&p).await;
+            }
             let position = match mode {
                 WriteMode::Append => stat.size,
                 WriteMode::Store if offset > 0 => {

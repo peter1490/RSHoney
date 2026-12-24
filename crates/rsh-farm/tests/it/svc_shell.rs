@@ -1445,6 +1445,99 @@ async fn openssh_commands_typed_behind_a_slow_one_are_recorded_when_the_client_l
     );
 }
 
+/// Two shells one after the other on one connection, both given the channel number of the
+/// first, both left while a command ran: each is compared with what its own command line
+/// ran, so a line that ran is not also reported as received and not run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn openssh_shells_that_share_a_channel_number_keep_their_own_record() {
+    let Some(ssh) = OpenSsh::find() else {
+        eprintln!("SKIPPED: no OpenSSH client on PATH");
+        return;
+    };
+    let (mut farm, _dir) = ssh_farm_with("").await;
+    let port = farm.addr(DECOY_IP, SSH_PORT).port();
+    let control = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let socket = control.path().join("cm").display().to_string();
+    let mut master = ssh
+        .command(port, USER, PASSWORD, false, &["-M", "-S", &socket, "-N"])
+        .spawn()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !std::path::Path::new(&socket).exists() {
+        assert!(tokio::time::Instant::now() < deadline, "no control socket");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for marker in ["one", "two"] {
+        let mut slave = ssh
+            .command(port, USER, PASSWORD, false, &["-S", &socket, "-tt"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut stdin = slave.stdin.take().unwrap_or_else(|| panic!("no stdin"));
+        stdin
+            .write_all(format!("echo {marker}-ran\rsleep 30\recho {marker}-behind\r").as_bytes())
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut stdout = slave.stdout.take().unwrap_or_else(|| panic!("no stdout"));
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 256];
+        // Echoed as typed, then printed by the command: it ran, and `sleep` follows.
+        while String::from_utf8_lossy(&seen)
+            .matches(&format!("{marker}-ran"))
+            .count()
+            < 2
+        {
+            let n = tokio::time::timeout_at(deadline, stdout.read(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("no answer: {:?}", String::from_utf8_lossy(&seen)))
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert!(n > 0, "closed: {:?}", String::from_utf8_lossy(&seen));
+            seen.extend_from_slice(&buf[..n]);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        slave.kill().await.unwrap_or_else(|e| panic!("{e}"));
+        drop(stdin);
+        // The channel is closed and its number free again before the next is opened.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    master.kill().await.unwrap_or_else(|e| panic!("{e}"));
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    farm.stop().await;
+    let channels: Vec<u64> = of_dataset(&events, "rshoney.command")
+        .iter()
+        .filter_map(|e| e.pointer("/rshoney/command/channel")?.as_u64())
+        .collect();
+    assert!(
+        !channels.is_empty() && channels.iter().all(|c| *c == channels[0]),
+        "both shells had one channel number: {channels:?}"
+    );
+    let commands = commands_of(&events);
+    let ran = |line: String| {
+        commands
+            .iter()
+            .filter(|(l, _)| *l == line)
+            .map(|(_, run)| *run)
+            .collect::<Vec<_>>()
+    };
+    for marker in ["one", "two"] {
+        assert_eq!(ran(format!("echo {marker}-ran")), [true], "{commands:?}");
+        assert_eq!(
+            ran(format!("echo {marker}-behind")),
+            [false],
+            "{commands:?}"
+        );
+    }
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|(l, run)| l == "sleep 30" && !run)
+            .count(),
+        0,
+        "{commands:?}"
+    );
+}
+
 /// What goes over a forwarded channel, and what a shell writes to a file, is marked when it
 /// holds a password of the persona.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

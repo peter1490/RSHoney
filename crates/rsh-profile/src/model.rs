@@ -53,6 +53,10 @@ pub struct Limits {
     pub max_handler_state_keys: usize,
     /// Largest serialised handler state per scope.
     pub max_handler_state_bytes: usize,
+    /// Bytes of requests an engine holds for one connection until their events are handed
+    /// over: request views, raw heads and body bytes together. The runtime itself does not
+    /// read it: the farm's HTTP service applies it.
+    pub max_session_held_bytes: usize,
 }
 
 impl Default for Limits {
@@ -71,6 +75,7 @@ impl Default for Limits {
             max_handler_effects: 64,
             max_handler_state_keys: 256,
             max_handler_state_bytes: 64 * 1024,
+            max_session_held_bytes: 8 * 1024 * 1024,
         }
     }
 }

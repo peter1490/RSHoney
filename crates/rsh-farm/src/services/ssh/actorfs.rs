@@ -14,12 +14,14 @@
 //!    copy holds of its own: what it reads into the copy, creates and changes.
 //! 2. **Work**: every channel of the connection shares that copy through [`SharedFs`].
 //! 3. **Persist**: at the end, the copy is compared with what was loaded and the difference
-//!    (new, changed and removed entries, modes, owners, times) is applied to the `Vfs`, which
-//!    saves the overlay. The world is then dropped from memory: the store is the source of
-//!    truth, so the `ssh` and `telnet` services of a decoy (and other nodes sharing the store)
-//!    see the same world.
+//!    (moved, new, changed and removed entries, modes, owners, times) is applied to the
+//!    `Vfs`, which saves the overlay. The world is then dropped from memory: the store is the
+//!    source of truth, so the `ssh` and `telnet` services of a decoy (and other nodes sharing
+//!    the store) see the same world.
 //!
-//! Renames are saved as a removal and a creation; inode numbers are the copy's own.
+//! An entry is the same one while it keeps the copy's inode number (its own, not the world's),
+//! so what was renamed or moved is saved as a rename: nothing is written again, and a file
+//! far larger than the write quota is not lost by it.
 //!
 //! Hard links: when the copy can link ([`ShellFs::supports_links`] of the in-memory tree),
 //! the world's hard links are loaded as links of the copy, `ln` makes links in the copy, and
@@ -28,7 +30,7 @@
 //! `-s` stays a miss and linked files are copied and saved as separate files, as before.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,7 +44,8 @@ use rsh_clishell::shell::fs::{
 use rsh_profile::StateStore;
 use rsh_vfs::{
     Actor, BaseTree, ContentSpec, EntryType, FileType, Flavor, Manifest, Mode, NullObserver,
-    Ownership, SetTimes, Stat, TemplateProvider, Timestamp, VPath as VfsPath, Vfs,
+    Ownership, RenameOptions, SetTimes, Stat, TemplateProvider, Timestamp, VPath as VfsPath, Vfs,
+    VfsError,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
@@ -115,6 +118,28 @@ fn base_files(manifest: &Manifest, blobs: Option<&FillerStore>) -> HashMap<Strin
     out
 }
 
+/// The entries a session's copy of this tree holds: the root, what the manifest and the
+/// special files name, and the directories above those.
+fn nodes_of(manifest: &Manifest, special: Option<&FsSpec>) -> u64 {
+    let named = manifest.entries.iter().map(|e| &e.path).chain(
+        special
+            .into_iter()
+            .flat_map(|s| s.entries.iter().map(|e| &e.path)),
+    );
+    let mut paths: HashSet<String> = HashSet::from(["/".to_owned()]);
+    for path in named {
+        let Ok(path) = ShellPath::parse(path) else {
+            continue;
+        };
+        let path = path.to_string();
+        for (i, _) in path.match_indices('/').filter(|(i, _)| *i > 0) {
+            paths.extend(path.get(..i).map(str::to_owned));
+        }
+        paths.insert(path);
+    }
+    paths.len() as u64
+}
+
 /// Whether `now` is the file of the base tree that `base` is: the same node, not written,
 /// renamed over or touched since.
 fn untouched(now: &Stat, base: &Stat) -> bool {
@@ -132,6 +157,10 @@ pub struct World {
     /// The base tree as it is, for telling which files of an actor are untouched.
     pristine: Vfs,
     base_files: HashMap<String, Arc<BaseFile>>,
+    /// The same files by content, and the sizes they come in: a file that was moved is
+    /// found by its bytes.
+    base_content: HashMap<[u8; 32], Arc<BaseFile>>,
+    base_sizes: HashSet<u64>,
     load: LoadLimits,
     special: Option<FsSpec>,
     honeytokens: Arc<HoneytokenPaths>,
@@ -193,7 +222,21 @@ impl World {
             ),
             None => None,
         };
+        // A session holds every entry of a world's tree: one left out would contradict
+        // what the other services show. The bytes are not copied.
+        if spec.world.is_some() {
+            let nodes = nodes_of(&manifest, special.as_ref());
+            if nodes > spec.load.max_nodes {
+                return Err(format!(
+                    "the filesystem with the world's content holds {nodes} entries, more than \
+                     filesystem.load holds ({} objects): take fewer roots or raise load.max_nodes",
+                    spec.load.max_nodes
+                ));
+            }
+        }
         let base_files = base_files(&manifest, blobs.as_deref());
+        let base_content = base_files.values().map(|f| (f.sha256, f.clone())).collect();
+        let base_sizes = base_files.values().map(|f| f.size).collect();
         let base =
             Arc::new(BaseTree::from_manifest(manifest).map_err(|e| format!("manifest: {e}"))?);
         let store = StateOverlayStore::new(
@@ -225,6 +268,8 @@ impl World {
             vfs,
             pristine,
             base_files,
+            base_content,
+            base_sizes,
             load: spec.load,
             special,
             honeytokens: Arc::new(honeytokens),
@@ -377,6 +422,21 @@ impl std::fmt::Debug for SharedFs {
 }
 
 impl SharedFs {
+    /// The whole content of a file of at most `max` bytes: of a file the session has not
+    /// written, the bytes every session shares, so that holding them costs no copy.
+    pub fn read_shared(&self, path: &ShellPath, max: usize) -> Result<Bytes, FsError> {
+        let fs = self.0.lock();
+        if let Ok(meta) = fs.mem.stat(path)
+            && let Some(f) = fs.shared_of(&meta)
+        {
+            if f.size > max as u64 {
+                return Err(FsError::TooLarge);
+            }
+            return Ok(f.bytes());
+        }
+        fs.mem.read(path, max).map(Bytes::from)
+    }
+
     /// Content of a file, at most `max` bytes (`truncated` when there is more).
     pub fn content(&self, path: &str, max: usize) -> Option<(Vec<u8>, bool)> {
         let p = ShellPath::parse(path).ok()?;
@@ -476,6 +536,8 @@ impl ShellFs for SharedFs {
 /// What was loaded, to compare with at the end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Indexed {
+    /// The copy's inode number: what the entry is followed by when it moves.
+    inode: u64,
     kind: FileKind,
     mode: u32,
     uid: u32,
@@ -583,14 +645,13 @@ impl Workspace {
     }
 
     /// The shared bytes the file at `path`, as the actor sees it, is to be read from: those
-    /// of an untouched base file, or, when the copy could not hold it whole, those of a
-    /// base file of the same content (moved, or its mode changed).
+    /// of an untouched base file, or of a base file of the same content (moved, or its mode
+    /// changed).
     async fn shared_source(
         &self,
         base_actor: &Actor,
         path: &str,
         st: &Stat,
-        budget: u64,
     ) -> Option<Arc<BaseFile>> {
         let cwd = root();
         if let Some(file) = self.world.base_files.get(path)
@@ -604,17 +665,16 @@ impl Workspace {
         {
             return Some(file.clone());
         }
-        if st.size <= budget || !self.world.base_files.values().any(|f| f.size == st.size) {
+        if st.size == 0 || !self.world.base_sizes.contains(&st.size) {
             return None;
         }
         let data = read_all(&self.world.vfs, &self.actor, path, st.size)
             .await
             .ok()?;
-        let sha256 = digest(&data);
         self.world
-            .base_files
-            .values()
-            .find(|f| f.sha256 == sha256 && f.size == st.size)
+            .base_content
+            .get(&digest(&data))
+            .filter(|f| f.size == st.size)
             .cloned()
     }
 
@@ -656,6 +716,7 @@ impl Workspace {
         initial.insert(
             "/".to_owned(),
             Indexed {
+                inode: mem.lstat(&ShellPath::root()).map_or(0, |m| m.inode),
                 kind: FileKind::Dir,
                 mode: root_stat.meta.mode.0,
                 uid: root_stat.meta.uid,
@@ -724,19 +785,20 @@ impl Workspace {
                             let mut ix = index_of_stat(st);
                             ix.sha256 = sha256;
                             ix.group = Some(st.meta.inode);
+                            ix.inode = mem.lstat(&path).map_or(0, |m| m.inode);
                             initial.insert(full.clone(), ix);
                             report.entries = report.entries.saturating_add(1);
                             continue;
                         }
                         // Bytes of the base tree stay where they are.
-                        if let Some(file) = self.shared_source(&base_actor, &full, st, budget).await
-                        {
+                        if let Some(file) = self.shared_source(&base_actor, &full, st).await {
                             let r = mem.write(&path, &[], false, who);
                             if let Ok(meta) = mem.lstat(&path)
                                 && r.is_ok()
                             {
                                 shared.insert(meta.inode, file.clone());
                                 let mut ix = index_of_stat(st);
+                                ix.inode = meta.inode;
                                 ix.sha256 = Some(file.sha256);
                                 if linked && !first_names.contains_key(&st.meta.inode) {
                                     first_names.insert(st.meta.inode, (path.clone(), full.clone()));
@@ -758,6 +820,7 @@ impl Workspace {
                                     let r = mem.write(&path, &data, false, who);
                                     if r.is_ok() {
                                         let mut ix = index_of_stat(st);
+                                        ix.inode = mem.lstat(&path).map_or(0, |m| m.inode);
                                         ix.sha256 = Some(digest(&data));
                                         if linked && !first_names.contains_key(&st.meta.inode) {
                                             first_names.insert(
@@ -784,6 +847,7 @@ impl Workspace {
                         if st.file_type != FileType::File {
                             let mut ix = index_of_stat(st);
                             if let Ok(m) = mem.lstat(&path) {
+                                ix.inode = m.inode;
                                 ix.target = m.target;
                             }
                             initial.insert(full, ix);
@@ -829,43 +893,135 @@ impl Workspace {
         let vfs = &self.world.vfs;
         let actor = &self.actor;
         let cwd = root();
-        // Removals (and kind changes), topmost first.
-        let mut removed_dirs: Vec<String> = Vec::new();
-        for (path, old) in &loaded.initial {
-            if path == "/" || is_special(old.kind) {
-                continue;
-            }
-            let gone = match current.get(path) {
-                None => true,
-                Some(now) => now.meta.kind != old.kind,
-            };
-            if !gone || removed_dirs.iter().any(|d| below(path, d)) {
-                continue;
-            }
-            let r = if old.kind == FileKind::Dir {
-                removed_dirs.push(path.clone());
-                vfs.remove_all(actor, &cwd, path).await
+        let Changes {
+            mut before,
+            mut moves,
+            removed,
+            found,
+        } = compare(&loaded.initial, &current);
+        // Directories whose entries changed; their times are set again at the end.
+        let mut touched_dirs: BTreeSet<String> = BTreeSet::new();
+        // Where a loaded entry that moved is in the world now.
+        let mut moved: HashMap<&str, String> = HashMap::new();
+        // Current path → loaded path, of the moves that wait under a name of their own.
+        let mut parked: HashMap<String, &str> = HashMap::new();
+        // Moves first, the deepest loaded entries first: what left a directory is then out
+        // of it before the directory itself moves.
+        moves.sort_by_key(|(from, _)| std::cmp::Reverse(depth(from)));
+        let mut spare = 0u32;
+        for (from, to) in moves {
+            // Straight to where it goes when nothing can be in the way: its directory
+            // there is one that stays, and the name is free. Else it waits aside, so that
+            // names can be exchanged and new directories made first.
+            let stays = ancestors(&to).all(|a| before.get(a).is_some_and(|b| b.same_place(a)));
+            let free = stays
+                && matches!(
+                    vfs.stat(actor, &cwd, &to, false).await,
+                    Err(VfsError::NotFound)
+                );
+            let target = if free {
+                to.clone()
             } else {
-                vfs.unlink(actor, &cwd, path).await
-            };
-            match r {
-                Ok(()) | Err(rsh_vfs::VfsError::NotFound) => {
-                    report.entries = report.entries.saturating_add(1);
+                loop {
+                    let name = format!("/.rsh-moving-{spare}");
+                    spare = spare.saturating_add(1);
+                    if vfs.stat(actor, &cwd, &name, false).await.is_err() || spare == u32::MAX {
+                        break name;
+                    }
                 }
-                Err(e) => report.fail(format!("remove {path}: {e}")),
+            };
+            let keep = RenameOptions { replace: false };
+            match vfs.rename(actor, &cwd, from, &target, keep).await {
+                Ok(()) => {
+                    report.entries = report.entries.saturating_add(1);
+                    // Both directories: the one it left and the one it came to.
+                    touched_dirs.insert(parent_of(&to));
+                    if let Some(dir) = found.get(parent_of(from).as_str()) {
+                        touched_dirs.insert(dir.clone());
+                    }
+                    if !free {
+                        parked.insert(to, from);
+                    }
+                    moved.insert(from, target);
+                }
+                Err(e) => {
+                    // It stays where it was; what is at the new name is written as new.
+                    report.fail(format!("move {from} to {to}: {e}"));
+                    before.retain(|path, _| *path != to && !below(path, &to));
+                }
             }
         }
+        // The content of files that are to be written: what is removed here and has the same
+        // bytes is kept until that write worked.
+        let written: HashSet<[u8; 32]> = current
+            .iter()
+            .filter(|(path, now)| before.get(*path).is_none_or(|old| old.sha256 != now.sha256))
+            .filter_map(|(_, now)| now.sha256)
+            .collect();
+        // Removals, topmost first.
+        let mut removed_dirs: Vec<&str> = Vec::new();
+        let mut held: Vec<(&str, FileKind, Vec<[u8; 32]>)> = Vec::new();
+        for &path in &removed {
+            let Some(old) = loaded.initial.get(path) else {
+                continue;
+            };
+            if let Some(dir) = found.get(parent_of(path).as_str()) {
+                touched_dirs.insert(dir.clone());
+            }
+            if removed_dirs.iter().any(|d| below(path, d)) {
+                continue;
+            }
+            if old.kind == FileKind::Dir {
+                removed_dirs.push(path);
+            }
+            // Only an entry whose name stays free can be removed later.
+            let wanted: Vec<[u8; 32]> = if current.contains_key(path) {
+                Vec::new()
+            } else {
+                removed
+                    .iter()
+                    .filter(|r| **r == path || below(r, path))
+                    .filter_map(|r| loaded.initial.get(*r)?.sha256)
+                    .filter(|sha| written.contains(sha))
+                    .collect()
+            };
+            if !wanted.is_empty() {
+                held.push((path, old.kind, wanted));
+                continue;
+            }
+            remove(vfs, actor, &now_at(&moved, path), old.kind, &mut report).await;
+        }
         // Creations and changes, parents first.
-        let links = LinkGroups::new(loaded, &current);
+        let links = LinkGroups::new(loaded.links, &before, &current);
         // Names whose save failed: never the target of a link made below.
         let mut failed: BTreeSet<&str> = BTreeSet::new();
-        let mut touched_dirs: BTreeSet<String> = BTreeSet::new();
+        // The content that could not be written.
+        let mut unsaved: HashSet<[u8; 32]> = HashSet::new();
         for (path, now) in &current {
             if is_special(now.meta.kind) {
                 continue;
             }
-            let old = loaded.initial.get(path).filter(|o| o.kind == now.meta.kind);
             let mut changed = false;
+            // A move that waited aside takes its place.
+            if let Some(from) = parked.remove(path) {
+                let aside = now_at(&moved, from);
+                let over = RenameOptions { replace: true };
+                match vfs.rename(actor, &cwd, &aside, path, over).await {
+                    Ok(()) => {
+                        changed = true;
+                        moved.insert(from, path.clone());
+                    }
+                    Err(e) => {
+                        report.fail(format!("move {from} to {path}: {e}"));
+                        let back = RenameOptions { replace: false };
+                        if vfs.rename(actor, &cwd, &aside, from, back).await.is_ok() {
+                            moved.remove(from);
+                        }
+                        before.retain(|p, _| p != path && !below(p, path));
+                    }
+                }
+            }
+            let old = before.get(path).filter(|o| o.kind == now.meta.kind);
             if path != "/" {
                 let plan = match now.meta.kind {
                     FileKind::File => match links.plan(path, old.is_some()) {
@@ -938,6 +1094,7 @@ impl Workspace {
                 if let Err(e) = r {
                     report.fail(format!("save {path}: {e}"));
                     failed.insert(path.as_str());
+                    unsaved.extend(now.sha256);
                     continue;
                 }
             }
@@ -982,13 +1139,15 @@ impl Workspace {
                 touched_dirs.insert(parent_of(path));
             }
         }
-        for path in &removed_dirs {
-            touched_dirs.insert(parent_of(path));
-        }
-        for path in loaded.initial.keys() {
-            if !current.contains_key(path) {
-                touched_dirs.insert(parent_of(path));
+        // What was held back goes now, unless a copy of it could not be saved.
+        for (path, kind, wanted) in held {
+            if wanted.iter().any(|sha| unsaved.contains(sha)) {
+                report.fail(format!(
+                    "remove {path}: kept, a copy of it could not be saved"
+                ));
+                continue;
             }
+            remove(vfs, actor, &now_at(&moved, path), kind, &mut report).await;
         }
         // Directory times, deepest first.
         let mut dirs: Vec<&String> = touched_dirs.iter().collect();
@@ -1013,6 +1172,163 @@ impl Workspace {
     }
 }
 
+/// What became of the loaded entries: an entry is the same one while it has the copy's
+/// inode number, wherever it is now.
+struct Changes<'a> {
+    /// Current path → what was loaded for the entry now there.
+    before: BTreeMap<String, Was<'a>>,
+    /// Entries that changed their directory or name: (loaded path, current path).
+    moves: Vec<(&'a str, String)>,
+    /// Loaded paths of entries that are nowhere any more, parents first.
+    removed: Vec<&'a str>,
+    /// Loaded path → current path of the entries still there.
+    found: HashMap<&'a str, String>,
+}
+
+/// What was loaded for an entry, and under which name.
+struct Was<'a> {
+    path: &'a str,
+    ix: &'a Indexed,
+}
+
+impl std::ops::Deref for Was<'_> {
+    type Target = Indexed;
+
+    fn deref(&self) -> &Indexed {
+        self.ix
+    }
+}
+
+impl Was<'_> {
+    fn same_place(&self, now: &str) -> bool {
+        self.path == now
+    }
+}
+
+/// The directories above `path`, the root left out.
+fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/')
+        .filter(|(i, _)| *i > 0)
+        .filter_map(|(i, _)| path.get(..i))
+}
+
+fn depth(path: &str) -> usize {
+    path.matches('/').count()
+}
+
+/// Compares the tree at the end with what was loaded. Directories are followed first, so
+/// that a file is looked for where its directory went.
+fn compare<'a>(
+    initial: &'a BTreeMap<String, Indexed>,
+    current: &BTreeMap<String, Current>,
+) -> Changes<'a> {
+    let followed = |p: &str, kind: FileKind| p != "/" && !is_special(kind);
+    // The names each inode of the copy has now, and the inodes that were loaded.
+    let mut names: HashMap<u64, Vec<&str>> = HashMap::new();
+    for (path, now) in current {
+        if followed(path, now.meta.kind) {
+            names.entry(now.meta.inode).or_default().push(path);
+        }
+    }
+    let known: HashSet<u64> = initial.values().map(|ix| ix.inode).collect();
+    // Loaded path → current path.
+    let mut found: HashMap<&'a str, String> = HashMap::from([("/", "/".to_owned())]);
+    let mut taken: HashSet<String> = HashSet::new();
+    // Where the entry would be had only directories above it moved.
+    let expected = |found: &HashMap<&str, String>, path: &str| -> Option<String> {
+        let dir = found.get(parent_of(path).as_str())?;
+        let name = path.get(path.rfind('/')?.saturating_add(1)..)?;
+        Some(join(dir, name))
+    };
+    // Directories first, then the rest: by name where it is expected, by inode anywhere,
+    // and last as something new made where the old one was (`rm x; echo > x`, `sed -i`),
+    // which is saved as a change of it.
+    for directories in [true, false] {
+        for way in 0..3 {
+            for (path, ix) in initial {
+                if !followed(path, ix.kind)
+                    || (ix.kind == FileKind::Dir) != directories
+                    || found.contains_key(path.as_str())
+                {
+                    continue;
+                }
+                let is = |at: &str, inode: bool| {
+                    !taken.contains(at)
+                        && current.get(at).is_some_and(|now| {
+                            now.meta.kind == ix.kind
+                                && if inode {
+                                    now.meta.inode == ix.inode
+                                } else {
+                                    !known.contains(&now.meta.inode)
+                                }
+                        })
+                };
+                let at = match way {
+                    0 => expected(&found, path).filter(|at| is(at, true)),
+                    1 => names
+                        .get(&ix.inode)
+                        .and_then(|n| n.iter().find(|at| is(at, true)))
+                        .map(|at| (*at).to_owned()),
+                    _ => expected(&found, path).filter(|at| is(at, false)),
+                };
+                if let Some(at) = at {
+                    taken.insert(at.clone());
+                    found.insert(path, at);
+                }
+            }
+        }
+    }
+    let mut before = BTreeMap::new();
+    let mut moves = Vec::new();
+    let mut removed = Vec::new();
+    for (path, ix) in initial {
+        if is_special(ix.kind) {
+            continue;
+        }
+        let Some(at) = found.get(path.as_str()) else {
+            removed.push(path.as_str());
+            continue;
+        };
+        if path != "/" && expected(&found, path).as_ref() != Some(at) {
+            moves.push((path.as_str(), at.clone()));
+        }
+        before.insert(at.clone(), Was { path, ix });
+    }
+    Changes {
+        before,
+        moves,
+        removed,
+        found,
+    }
+}
+
+/// Where the loaded entry `path` is in the world now: under the closest of its directories
+/// that moved, or where it was.
+fn now_at(moved: &HashMap<&str, String>, path: &str) -> String {
+    if let Some(at) = moved.get(path) {
+        return at.clone();
+    }
+    for dir in ancestors(path).collect::<Vec<_>>().into_iter().rev() {
+        if let Some(at) = moved.get(dir) {
+            return format!("{at}{}", path.get(dir.len()..).unwrap_or_default());
+        }
+    }
+    path.to_owned()
+}
+
+/// Removes what was at `path` in the world.
+async fn remove(vfs: &Vfs, actor: &Actor, path: &str, kind: FileKind, report: &mut FsReport) {
+    let r = if kind == FileKind::Dir {
+        vfs.remove_all(actor, &root(), path).await
+    } else {
+        vfs.unlink(actor, &root(), path).await
+    };
+    match r {
+        Ok(()) | Err(VfsError::NotFound) => report.entries = report.entries.saturating_add(1),
+        Err(e) => report.fail(format!("remove {path}: {e}")),
+    }
+}
+
 fn is_special(kind: FileKind) -> bool {
     !matches!(kind, FileKind::File | FileKind::Dir | FileKind::Symlink)
 }
@@ -1030,6 +1346,7 @@ fn parent_of(path: &str) -> String {
 
 fn index_of(meta: &FileMeta, sha256: Option<[u8; 32]>) -> Indexed {
     Indexed {
+        inode: meta.inode,
         kind: meta.kind,
         mode: meta.mode,
         uid: meta.uid,
@@ -1043,6 +1360,7 @@ fn index_of(meta: &FileMeta, sha256: Option<[u8; 32]>) -> Indexed {
 
 fn index_of_stat(st: &rsh_vfs::Stat) -> Indexed {
     Indexed {
+        inode: 0,
         kind: match st.file_type {
             FileType::File => FileKind::File,
             FileType::Dir => FileKind::Dir,
@@ -1088,9 +1406,14 @@ struct LinkGroups<'a> {
 }
 
 impl<'a> LinkGroups<'a> {
-    fn new(loaded: &'a Loaded, current: &'a BTreeMap<String, Current>) -> Self {
+    /// `before`: what was loaded for the entry at each current path.
+    fn new(
+        links: bool,
+        before: &BTreeMap<String, Was<'_>>,
+        current: &'a BTreeMap<String, Current>,
+    ) -> Self {
         let mut g = Self {
-            enabled: loaded.links,
+            enabled: links,
             now: BTreeMap::new(),
             now_of: HashMap::new(),
             then: BTreeMap::new(),
@@ -1110,14 +1433,13 @@ impl<'a> LinkGroups<'a> {
                 g.now_of.insert(*n, *inode);
             }
         }
-        for (p, ix) in &loaded.initial {
-            let Some(group) = ix.group else {
+        for (p, c) in current {
+            let Some(old) = before.get(p) else {
                 continue;
             };
-            if ix.kind == FileKind::File
-                && current
-                    .get(p)
-                    .is_some_and(|c| c.meta.kind == FileKind::File)
+            if let Some(group) = old.group
+                && old.kind == FileKind::File
+                && c.meta.kind == FileKind::File
             {
                 g.then.entry(group).or_default().insert(p.as_str());
             }
@@ -1452,6 +1774,46 @@ load: { max_nodes: 1000, max_bytes: 1048576 }
         assert_eq!(fs2.read(&p("/tmp/a"), 16).expect("a"), b"one two");
     }
 
+    /// A world's tree has to fit the node bound whole: the directories a manifest only
+    /// implies and the special files count too.
+    #[tokio::test]
+    async fn a_world_tree_too_large_for_the_copy_is_refused() {
+        let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+        let state: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new(env.clone(), 1000));
+        let manifest = || {
+            Manifest::from_yaml(&MANIFEST.replace(
+                "  - { path: /bin/busybox, type: file, size: 4096, content: { inline_base64: \"\" } }\n",
+                "  - { path: /srv/a/b/c, type: file, content: { inline: \"c\" } }\n",
+            ))
+            .expect("manifest")
+        };
+        let special = "entries:\n  - { path: /dev/null, kind: char_device, rdev: [1, 3] }\n";
+        let build = |max_nodes: u64| {
+            let mut s = spec();
+            s.world = Some(
+                serde_yaml_ng::from_str("{ roots: [file_trees], share: \"/srv/{name}\" }")
+                    .expect("world"),
+            );
+            s.load.max_nodes = max_nodes;
+            World::build(
+                &s,
+                manifest(),
+                None,
+                Some(special),
+                "d1",
+                state.clone(),
+                env.clone(),
+            )
+        };
+        // /, etc, passwd, shadow, tmp, root, bin, sh, srv, a, b, c, dev, null.
+        let why = build(13).expect_err("one short");
+        assert!(why.contains("14 entries"), "{why}");
+        let w = Arc::new(build(14).expect("world"));
+        let a = Workspace::new(w, "a", "s");
+        a.fs().await.expect("load");
+        assert_eq!(a.load_report().skipped, 0, "{:?}", a.load_report());
+    }
+
     #[tokio::test]
     async fn the_copy_is_bounded() {
         let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
@@ -1480,6 +1842,15 @@ load: { max_nodes: 1000, max_bytes: 1048576 }
 
     /// A tree of a generated 8 MiB file and two small ones, for a copy that may hold 64 KiB.
     fn shared_world(state: Arc<dyn StateStore>) -> (Arc<World>, Vec<u8>) {
+        shared_world_with(state, 16 << 20, 32 << 20)
+    }
+
+    /// The same, with the quota of what an actor may write.
+    fn shared_world_with(
+        state: Arc<dyn StateStore>,
+        max_file_size: u64,
+        max_bytes: u64,
+    ) -> (Arc<World>, Vec<u8>) {
         let filler = crate::catalog::world::content::Filler {
             seed: crate::catalog::world::content::seed_of(&[b"actorfs", b"big.bin"]),
             size: 8 << 20,
@@ -1508,8 +1879,8 @@ load: { max_nodes: 1000, max_bytes: 1048576 }
             // A moved file is saved with its bytes.
             max_snapshot_bytes: 32 << 20,
         };
-        s.config.quota.max_file_size = 16 << 20;
-        s.config.quota.max_bytes = 32 << 20;
+        s.config.quota.max_file_size = max_file_size;
+        s.config.quota.max_bytes = max_bytes;
         let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
         let w = World::build(&s, manifest, Some(Arc::new(store)), None, "d1", state, env)
             .expect("world");
@@ -1545,6 +1916,13 @@ load: { max_nodes: 1000, max_bytes: 1048576 }
         assert_eq!(fs.read(&p("/tmp/big.bin"), 16 << 20).expect("read"), bytes);
         assert_eq!(fs.read(&p("/tmp/big.bin"), 1024), Err(FsError::TooLarge));
         assert!(held(&a) < 1024, "reading keeps nothing: {}", held(&a));
+        // Sessions that hold its bytes hold the same ones.
+        let other = Workspace::new(w.clone(), "actor-c", "s9");
+        let one = a.loaded().expect("loaded");
+        let two = other.fs().await.expect("load");
+        let one = one.read_shared(&p("/tmp/big.bin"), 16 << 20).expect("read");
+        let two = two.read_shared(&p("/tmp/big.bin"), 16 << 20).expect("read");
+        assert_eq!(one.as_ptr(), two.as_ptr(), "no copy of its own");
         // Saved without a change: nothing is written.
         assert_eq!(a.persist().await.expect("saved").entries, 0);
 
@@ -1579,6 +1957,55 @@ load: { max_nodes: 1000, max_bytes: 1048576 }
             .expect("truncate");
         assert_eq!(fs.read(&p("/tmp/big.bin"), 64).expect("read"), b"gone");
         assert_eq!(fs.stat(&p("/tmp/big.bin")).expect("big").size, 4);
+    }
+
+    /// A move costs no quota: the world's files are not copied to be saved under a new name,
+    /// and one larger than anything the actor may write stays whole.
+    #[tokio::test]
+    async fn a_move_is_saved_as_a_move() {
+        let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+        let state: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new(env, 10_000));
+        let (w, bytes) = shared_world_with(state.clone(), 262_144, 1 << 20);
+        let a = Workspace::new(w.clone(), "actor-a", "s1");
+        let mut fs = a.fs().await.expect("load");
+        fs.mkdir(&p("/tmp/dir"), creator()).expect("mkdir");
+        fs.rename(&p("/tmp/big.bin"), &p("/tmp/dir/big.bin"))
+            .expect("mv");
+        let report = a.persist().await.expect("saved");
+        assert_eq!(report.skipped, 0, "{report:?}");
+
+        // The directory that holds it, and names that change places.
+        let a = Workspace::new(w.clone(), "actor-a", "s2");
+        let mut fs = a.fs().await.expect("load");
+        fs.rename(&p("/tmp/dir"), &p("/root/dir")).expect("mv dir");
+        fs.rename(&p("/tmp/note"), &p("/root/spare"))
+            .expect("mv note");
+        fs.rename(&p("/root/dir/big.bin"), &p("/tmp/note"))
+            .expect("mv into the name");
+        let report = a.persist().await.expect("saved");
+        assert_eq!(report.skipped, 0, "{report:?}");
+
+        let again = Workspace::new(w, "actor-a", "s3");
+        let fs = again.fs().await.expect("load");
+        assert_eq!(fs.read(&p("/tmp/note"), 16 << 20).expect("big"), bytes);
+        assert_eq!(fs.read(&p("/root/spare"), 64).expect("note"), b"first\n");
+        assert_eq!(fs.stat(&p("/tmp/big.bin")), Err(FsError::NotFound));
+        assert_eq!(fs.stat(&p("/tmp/dir")), Err(FsError::NotFound));
+        assert!(fs.read_dir(&p("/root/dir")).expect("dir").is_empty());
+
+        // A copy too large to save, and the original removed: the original stays.
+        let (w, _) = shared_world_with(state, 4, 1 << 20);
+        let b = Workspace::new(w.clone(), "actor-b", "s4");
+        let mut fs = b.fs().await.expect("load");
+        let content = fs.read(&p("/tmp/note"), 64).expect("note");
+        fs.write(&p("/tmp/copy"), &content, false, creator())
+            .expect("cp");
+        fs.remove(&p("/tmp/note"), false).expect("rm");
+        let report = b.persist().await.expect("saved");
+        assert!(report.skipped > 0, "{report:?}");
+        let after = Workspace::new(w, "actor-b", "s5");
+        let fs = after.fs().await.expect("load");
+        assert_eq!(fs.read(&p("/tmp/note"), 64).expect("kept"), b"first\n");
     }
 
     #[tokio::test]

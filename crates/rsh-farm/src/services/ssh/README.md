@@ -118,8 +118,10 @@ cancel_grace_ms: 2000           # time a cancelled session gets to save the acto
 client_gone_ms: 30000           # time a command line has once its client has left
 ```
 
-`world` (see `../../../SERVICES.md`) adds to the manifest, whose own entries win; raise
-`load.max_nodes` and `load.max_bytes` to hold it (a build over them fails).
+`world` (see `../../../SERVICES.md`) adds to the manifest, whose own entries win. The whole
+finished tree (the manifest's entries, the directories they imply, what the world adds and the
+special files) has to fit `load.max_nodes`: a build over it fails. `load.max_bytes` bounds what
+a session writes, not the tree, and is not checked at build time.
 
 Catalogue kinds: `ssh-persona`, `telnet-persona`, `ssh-hostkey`, `shell-dialect`, `cli-dialect`,
 `cmd-dialect`, `cli-config`, `vfs-manifest`, `shell-fs`. The shell's (and cmd's) facts are the
@@ -188,7 +190,9 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
   (`max_bytes`); the bytes of a file of the base tree that is unchanged are shared by all
   sessions and not copied, so a tree far larger than `max_bytes` loads whole. Appending to or
   resizing a shared file takes its bytes into the copy and counts them. At the end, the changes are written
-  back through rsh-vfs (quotas apply). Partial loads and saves are reported as the anomalies
+  back through rsh-vfs (quotas apply). A file or directory that was moved is saved as a rename,
+  so a move costs no quota and a file larger than the quota can be moved. When a new copy of a
+  removed file cannot be saved, the old file is kept. Partial loads and saves are reported as the anomalies
   `world_partly_loaded` and `world_partly_saved`. A CLI configuration is saved per actor
   (`rsh-farm/cli`, actor scope) when `persist_config` is set; when it does not fit, the anomaly is
   `cli_config_not_saved`.
@@ -228,6 +232,8 @@ With the defaults, one connection holds at most:
   objects), and the bytes of what was changed (`filesystem.load.max_bytes`, plus what it
   writes, within the filesystem's quota). Generated file content that was read is kept for the
   node, at most 64 MiB (`catalog::world::content::MAX_CACHED_BYTES`);
+- the file last read over SFTP, when the session changed it (an unchanged file is shared with
+  all sessions, not copied): one file, no larger than the copy holds it;
 - the memory budget of each command line that is running (`command_line.limits.max_line_memory`,
   64 MiB), one a session channel, at most `max_channels` (10) of them.
 
@@ -272,7 +278,9 @@ shell prints for real commands is not verified here.
   `negotiation` and a `client_fingerprint` extra.
 - The state store cannot list keys, so `OverlayStore::list` returns nothing. Superseded chunks are
   overwritten with a 1-second TTL instead of being deleted.
-- A rename is saved as a delete followed by a create. Inode numbers are not kept across sessions.
+- Inode numbers are not kept across sessions. A move is recognised by the file or directory
+  that stays the same object in the session's copy; a copy followed by a removal (`cp` then
+  `rm`, or a move across the copy's own limits) is a removal and a creation.
 - Hard links persist through the shell (`ln`) and SFTP (`hardlink@openssh.com`); a broken link
   group is saved by rewriting its names as separate files.
 - The `cmd` engine reports POSIX paths of the world copy (`/c/...`) in its file events, and no `cmd`
@@ -293,4 +301,5 @@ shell prints for real commands is not verified here.
   that ran by its text: a blank Enter costs no other line, and a line changed with control keys
   (history, completion, cursor movement) goes with the next command run while it is the oldest
   one waiting. Input a command or a here-document read itself, with no command run after it, is
-  still reported as not executed.
+  still reported as not executed. At most the first 32 and the last 32 such lines of a channel
+  are reported; the anomaly `typed_lines_not_reported` counts the rest.

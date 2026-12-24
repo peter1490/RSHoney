@@ -1620,6 +1620,89 @@ async fn a_route_with_forms_answers_those_forms_and_no_other() {
     }
 }
 
+// --- HTTP/2 and HEAD ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_http2_request_takes_the_http11_keep_alive_forms_and_conditions() {
+    let route = "routes:
+  - id: v11-only
+    layer: framework
+    match: { exact: { method: POST, target: /api/v11 } }
+    forms: [{ version: HTTP/1.1, host: name, body: { length: { min: 1, max: 64 } } }]
+    when: { version: { equals: HTTP/1.1 } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers: [[Content-Length, \"0\"]]
+  - id: closing-only
+    layer: framework
+    match: { exact: { method: GET, target: /api/closing } }
+    forms: [{ version: HTTP/1.1, host: name, connection: close }, { version: HTTP/1.0, host: name }]
+    response:
+      status: HTTP/1.1 200 OK
+      headers: [[Content-Length, \"0\"]]
+";
+    let h = Harness::build(load_edited(&[("routes/h2.yaml", Some(route))]), &[], 1);
+    let over_h2 = |method: &'static str, target: &'static str, body: &'static [u8]| {
+        let mut r = get(target);
+        r.method = Bytes::from_static(method.as_bytes());
+        r.version = Bytes::from_static(b"HTTP/2");
+        r.body = Bytes::from_static(body);
+        r.body_length = body.len() as u64;
+        r
+    };
+    // A body that HTTP/2 frames without a Content-Length is one of its length.
+    let p = h.answer(&over_h2("POST", "/api/v11", b"x=1")).await;
+    assert_eq!(p.annotations.route_id, "v11-only");
+    // Only forms of a kept HTTP/1.1 connection are taken.
+    miss(&h.send(&over_h2("GET", "/api/closing", b"")).await);
+    // An HTTP/1 request line that names HTTP/2 is not an HTTP/2 request.
+    let spelled = over_h2("POST", "/api/v11", b"x=1").with_anomaly("bad-version");
+    miss(&h.send(&spelled).await);
+}
+
+#[tokio::test]
+async fn a_head_is_never_answered_with_a_body() {
+    let route = "routes:
+  - id: head-with-body
+    layer: framework
+    match: { exact: { method: HEAD, target: /api/body } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers: [[Content-Length, \"${body.length}\"]]
+      body: { literal: \"never sent\" }
+  - id: head-raw
+    layer: framework
+    match: { exact: { method: HEAD, target: /api/raw } }
+    response:
+      raw: { literal: \"HTTP/1.1 200 OK\\r\\nContent-Length: 10\\r\\n\\r\\nnever sent\" }
+      connection: close
+  - id: head-raw-bare
+    layer: framework
+    match: { exact: { method: HEAD, target: /api/bare } }
+    response:
+      raw: { literal: \"never sent\" }
+      connection: close
+";
+    let bundle = load_edited(&[("routes/head.yaml", Some(route))]);
+    let h = Harness::build(bundle, &[], 1);
+    for (target, wire) in [
+        (
+            "/api/body",
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n"[..],
+        ),
+        (
+            "/api/raw",
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n"[..],
+        ),
+        ("/api/bare", &b""[..]),
+    ] {
+        let mut request = get(target);
+        request.method = Bytes::from_static(b"HEAD");
+        let p = h.answer(&request).await;
+        assert_eq!(p.message.expect("message").wire_bytes(), wire, "{target}");
+    }
+}
+
 // --- Persona facts in conditions ---------------------------------------------------------------
 
 #[tokio::test]

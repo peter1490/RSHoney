@@ -176,6 +176,63 @@ fn encode_words(text: &str) -> String {
     words.join("\r\n ")
 }
 
+/// The headers of an attached file. A name that is not ASCII is written as mail programs
+/// write it: an RFC 2047 encoded word in `name`, and RFC 2231 in `filename`.
+fn attachment_headers(mime: &str, name: &str) -> String {
+    let (named, filed) = if name.is_ascii() {
+        (format!(" name=\"{name}\""), format!(" filename=\"{name}\""))
+    } else {
+        (
+            // On a line of its own: an encoded name is long.
+            format!("\r\n name=\"{}\"", encode_words(name)),
+            extended_parameter("filename", name),
+        )
+    };
+    format!(
+        "Content-Type: {mime};{named}\r\nContent-Disposition: attachment;{filed}\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n"
+    )
+}
+
+/// Most characters of one section of an RFC 2231 parameter value.
+const PARAMETER_SECTION: usize = 60;
+
+/// ` key*=utf-8''value` with its value percent-encoded, cut into numbered sections when it
+/// is long (RFC 2231). Starts with the space or the fold that sets it off.
+fn extended_parameter(key: &str, value: &str) -> String {
+    let mut sections = vec![String::from("utf-8''")];
+    for c in value.chars() {
+        let mut bytes = [0u8; 4];
+        let encoded: String = c
+            .encode_utf8(&mut bytes)
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-._!#$&+^`{|}~".contains(&b) {
+                    char::from(b).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        // A character is not cut in two.
+        match sections.last_mut() {
+            Some(last) if last.len().saturating_add(encoded.len()) <= PARAMETER_SECTION => {
+                last.push_str(&encoded)
+            }
+            _ => sections.push(encoded),
+        }
+    }
+    if let [whole] = sections.as_slice() {
+        return format!(" {key}*={whole}");
+    }
+    sections
+        .iter()
+        .enumerate()
+        .map(|(i, section)| format!("\r\n {key}*{i}*={section}"))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 fn mailbox_header(view: &DecoyWorld, party: &MailParty) -> String {
     let (name, address) = address_of(view, party);
     let address = clean(&address);
@@ -375,8 +432,8 @@ fn render(view: &DecoyWorld, spec: &WorldMail, m: &MailMessage) -> Result<String
             .filter(|c| c.is_ascii_graphic())
             .collect();
         out.push_str(&format!(
-            "--{boundary}\r\nContent-Type: {mime}; name=\"{name}\"\r\nContent-Disposition: \
-             attachment; filename=\"{name}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+            "--{boundary}\r\n{}",
+            attachment_headers(&mime, &name)
         ));
         base64_lines(&attachment_bytes(view, m, a)?, &mut out);
     }
@@ -677,5 +734,62 @@ mod tests {
         assert_eq!(folders("alice"), [("inbox", 1), ("Sent", 3)]);
         assert_eq!(folders("bob"), [("INBOX", 4)]);
         assert_eq!(own["alice"].quota_bytes, Some(10));
+    }
+
+    /// The value of `filename`, its RFC 2231 sections joined and percent-decoded.
+    fn filename_of(headers: &str) -> String {
+        let encoded: String = headers
+            .split("\r\n")
+            .filter_map(|line| line.split_once("filename"))
+            .filter_map(|(_, parameter)| parameter.split_once('='))
+            .map(|(_, value)| value.trim_end_matches(';'))
+            .collect();
+        let encoded = encoded.strip_prefix("utf-8''").expect("a charset");
+        let mut bytes = Vec::new();
+        let mut rest = encoded.as_bytes();
+        while let Some((&b, tail)) = rest.split_first() {
+            if b == b'%' {
+                let hex = std::str::from_utf8(&tail[..2]).expect("hex");
+                bytes.push(u8::from_str_radix(hex, 16).expect("hex"));
+                rest = &tail[2..];
+            } else {
+                bytes.push(b);
+                rest = tail;
+            }
+        }
+        String::from_utf8(bytes).expect("utf-8")
+    }
+
+    /// No header of an attached file holds a byte that is not ASCII, and the name is read
+    /// back whole.
+    #[test]
+    fn attachment_names_that_are_not_ascii_are_encoded() {
+        let plain = attachment_headers("application/pdf", "Short list.pdf");
+        assert!(
+            plain.contains("name=\"Short list.pdf\"\r\n")
+                && plain.contains("attachment; filename=\"Short list.pdf\"\r\n"),
+            "{plain}"
+        );
+        for name in [
+            "Short-list août 2026.pdf",
+            "Compte rendu de la réunion du comité de pilotage — décembre 2026 (version finale).docx",
+        ] {
+            let headers = attachment_headers("application/octet-stream", name);
+            assert!(headers.is_ascii(), "{headers}");
+            assert!(
+                headers.lines().all(|l| l.len() <= 90),
+                "lines are folded: {headers}"
+            );
+            assert_eq!(filename_of(&headers), name, "{headers}");
+            let words: Vec<u8> = headers
+                .split("=?utf-8?B?")
+                .skip(1)
+                .flat_map(|w| {
+                    let word = w.split("?=").next().expect("an end");
+                    STANDARD.decode(word).expect("base64")
+                })
+                .collect();
+            assert_eq!(String::from_utf8_lossy(&words), name, "{headers}");
+        }
     }
 }

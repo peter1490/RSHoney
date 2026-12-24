@@ -351,8 +351,9 @@ pub fn interim_h2(interim: &[InterimResponse]) -> Vec<(Duration, u16, Vec<Respon
 }
 
 /// The HTTP/2 plan for a profile answer; `max_frame` is the persona's
-/// `data.max_frame_size` (to spread a timing plan over the DATA frames).
-pub fn to_h2(plan: &ResponsePlan, max_frame: u32) -> H2Plan {
+/// `data.max_frame_size` (to spread a timing plan over the DATA frames), `head_request`
+/// whether it answers a `HEAD` (which never gets a body).
+pub fn to_h2(plan: &ResponsePlan, max_frame: u32, head_request: bool) -> H2Plan {
     let delay_ms = ceil_ms(plan.delay);
     match plan.connection {
         ConnectionDisposition::Reset => {
@@ -381,10 +382,14 @@ pub fn to_h2(plan: &ResponsePlan, max_frame: u32) -> H2Plan {
                         PlannedHeader::Raw(raw) => split_raw_header(raw),
                     })
                     .collect(),
-                m.body.clone(),
+                if head_request || m.framing == Framing::NoBody {
+                    Bytes::new()
+                } else {
+                    m.body.clone()
+                },
             )
         }),
-        Some(PlannedMessage::Raw(b)) => read_response(b, false).and_then(|p| {
+        Some(PlannedMessage::Raw(b)) => read_response(b, head_request).and_then(|p| {
             p.head
                 .status_code
                 .map(|s| (s, head_fields(&p.head), p.body.data.into_bytes()))

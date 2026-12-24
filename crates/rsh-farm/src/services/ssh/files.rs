@@ -73,7 +73,7 @@ struct Cached {
     inode: u64,
     size: u64,
     mtime: i64,
-    data: Arc<Vec<u8>>,
+    data: Bytes,
 }
 
 /// How a file was opened for writing, until its upload is handed over.
@@ -359,7 +359,7 @@ impl ActorFiles {
         path: &str,
         p: &VPath,
         meta: &FileMeta,
-    ) -> Result<Arc<Vec<u8>>, FsError> {
+    ) -> Result<Bytes, FsError> {
         if let Some(c) = self.last_read.lock().as_ref()
             && c.path == path
             && c.inode == meta.inode
@@ -369,7 +369,7 @@ impl ActorFiles {
             return Ok(c.data.clone());
         }
         let max = usize::try_from(meta.size).unwrap_or(usize::MAX);
-        let data = Arc::new(fs.read(p, max).map_err(conv)?);
+        let data = fs.read_shared(p, max).map_err(conv)?;
         *self.last_read.lock() = Some(Cached {
             path: path.to_owned(),
             inode: meta.inode,
@@ -524,9 +524,8 @@ impl SshFileSystem for ActorFiles {
             let end = start
                 .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
                 .min(total);
-            Ok(Bytes::copy_from_slice(
-                data.get(start..end).unwrap_or_default(),
-            ))
+            // A slice of the same buffer: nothing is copied for a reply.
+            Ok(data.slice(start..end))
         })
     }
 
@@ -799,7 +798,7 @@ impl SshFileSystem for ActorFiles {
             if let Some(size) = attributes.size {
                 let data = self.content(&fs, path, &p, &m)?;
                 let new_len = usize::try_from(size).map_err(|_| FsError::NoSpace)?;
-                let mut resized = data.as_ref().clone();
+                let mut resized = data.to_vec();
                 // Growing a file is bounded by the copy's byte limit before anything is
                 // allocated (the copy would refuse the write anyway).
                 if size > self.max_bytes {

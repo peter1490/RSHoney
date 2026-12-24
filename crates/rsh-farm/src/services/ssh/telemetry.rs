@@ -58,6 +58,8 @@ pub enum Note {
         channel: u32,
         /// What was typed on it (the last of it, when there was too much to keep).
         data: Vec<u8>,
+        /// What its command line took of that.
+        took: Taken,
     },
     /// Command-line event of shell session `channel`.
     Shell {
@@ -290,9 +292,6 @@ pub struct Pump {
     stored_bytes: u64,
     /// The password scan of each forwarded channel.
     forwards: BTreeMap<u32, PasswordScan>,
-    /// What the command line of each channel took of its input, to tell what it was sent
-    /// and never ran.
-    taken: HashMap<u32, Taken>,
     pending: BTreeMap<u32, PendingCommand>,
     bodies: HashMap<String, StoredBody>,
     sequence: u64,
@@ -374,7 +373,6 @@ impl Pump {
             cfg,
             stored_bytes: 0,
             forwards: BTreeMap::new(),
-            taken: HashMap::new(),
             pending: BTreeMap::new(),
             bodies: HashMap::new(),
             sequence: 0,
@@ -511,7 +509,11 @@ impl Pump {
             Note::SshFile(e) => self.ssh_file(*e).await,
             Note::Telnet(e) => self.telnet(*e).await,
             Note::TelnetSummary(s) => self.telnet_summary(&s).await,
-            Note::TypedAhead { channel, data } => self.typed_ahead(channel, &data).await,
+            Note::TypedAhead {
+                channel,
+                data,
+                took,
+            } => self.typed_ahead(channel, &data, &took).await,
             Note::Shell { channel, record } => self.shell(channel, *record).await,
             Note::Written {
                 path,
@@ -1335,10 +1337,6 @@ impl Pump {
                 context,
             } => {
                 self.flush(channel, None).await;
-                let taken = self.taken.entry(channel).or_default();
-                for line in raw.text.split('\n') {
-                    taken.push(Took::Ran(line.trim().to_owned()));
-                }
                 let (interface, words) = match &parsed {
                     ParsedLine::Cli { path, .. } => ("cli", path.clone()),
                     ParsedLine::Shell { commands, .. } => (
@@ -1456,17 +1454,6 @@ impl Pump {
                 let mut extra = Map::new();
                 extra.insert("context".into(), json!(cut(&context)));
                 extra.insert("in_session".into(), json!(true));
-                let secret = match &credential.secret {
-                    CapturedSecret::Plaintext { password } => Some(password.clone()),
-                    CapturedSecret::PlaintextBytes { password } => {
-                        Some(String::from_utf8_lossy(password).into_owned())
-                    }
-                    _ => None,
-                };
-                if let Some(secret) = secret {
-                    let taken = self.taken.entry(channel).or_default();
-                    taken.push(Took::Secret(secret.trim().to_owned()));
-                }
                 self.credential(&credential, &decision, extra).await;
             }
             ShellEvent::FileWritten {
@@ -1566,12 +1553,8 @@ impl Pump {
                     .unwrap_or("command_line");
                 self.anomaly(protocol, &cut(&kind), detail).await;
             }
-            // A channel number given again: what an earlier command line on it took says
-            // nothing about what is typed to this one.
-            ShellEvent::SessionStarted { .. } => {
-                self.taken.remove(&channel);
-            }
-            ShellEvent::SessionEnded { .. }
+            ShellEvent::SessionStarted { .. }
+            | ShellEvent::SessionEnded { .. }
             | ShellEvent::FileDeleted { .. }
             | ShellEvent::FileModeChanged { .. }
             | ShellEvent::DirectoryChanged { .. }
@@ -1701,10 +1684,22 @@ impl Pump {
 
     /// The lines typed on `channel` that its command line never ran: received, and neither
     /// answered nor run.
-    async fn typed_ahead(&mut self, channel: u32, data: &[u8]) {
+    async fn typed_ahead(&mut self, channel: u32, data: &[u8], took: &Taken) {
         self.flush(channel, None).await;
-        let taken = self.taken.remove(&channel).unwrap_or_default();
-        for line in taken.left_of(data).into_iter().take(MAX_TYPED_COMMANDS) {
+        let (lines, left_out) = first_and_last(took.left_of(data), MAX_TYPED_COMMANDS);
+        if left_out > 0 {
+            self.anomaly(
+                "service",
+                "typed_lines_not_reported",
+                format!(
+                    "channel {channel}: {left_out} lines typed behind a running command, \
+                     between the first and the last {}, are not reported",
+                    MAX_TYPED_COMMANDS / 2
+                ),
+            )
+            .await;
+        }
+        for line in lines {
             let text = cut(&line);
             let words: Vec<String> = text
                 .split_whitespace()
@@ -1784,7 +1779,8 @@ impl Pump {
     }
 }
 
-/// Most lines typed ahead that are reported for one channel.
+/// Most lines typed ahead that are reported for one command line: the first and the last
+/// half of them, with the count of those between.
 const MAX_TYPED_COMMANDS: usize = 64;
 /// Most things a command line took that are remembered for one channel, and their most text.
 /// The oldest are forgotten: only the last of what was typed is kept too.
@@ -1793,6 +1789,17 @@ const MAX_TOOK_BYTES: usize = 128 * 1024;
 /// How far past the oldest waiting line a line that ran is looked for. Bounds the work of
 /// one report.
 const MAX_LOOKAHEAD: usize = 1024;
+
+/// The first and the last `most / 2` of `lines` when there are more than `most`, and how
+/// many were left out.
+fn first_and_last(mut lines: Vec<String>, most: usize) -> (Vec<String>, usize) {
+    let left_out = lines.len().saturating_sub(most);
+    if left_out > 0 {
+        let head = most / 2;
+        lines.drain(head..head.saturating_add(left_out));
+    }
+    (lines, left_out)
+}
 
 /// One thing a command line took of its input.
 #[derive(Debug)]
@@ -1803,14 +1810,39 @@ enum Took {
     Secret(String),
 }
 
-/// What the command line of one channel took, oldest first.
+/// What one command line took, oldest first. Each command line has its own, so that one
+/// given the channel number of another is not compared with what that one ran.
 #[derive(Debug, Default)]
-struct Taken {
+pub struct Taken {
     took: VecDeque<Took>,
     bytes: usize,
 }
 
 impl Taken {
+    /// Notes what `event` of the command line says it took of its input.
+    pub(super) fn record(&mut self, event: &ShellEvent) {
+        match event {
+            ShellEvent::CommandLine { raw, .. } => {
+                for line in raw.text.split('\n') {
+                    self.push(Took::Ran(line.trim().to_owned()));
+                }
+            }
+            ShellEvent::Credential { credential, .. } => {
+                let secret = match &credential.secret {
+                    CapturedSecret::Plaintext { password } => Some(password.clone()),
+                    CapturedSecret::PlaintextBytes { password } => {
+                        Some(String::from_utf8_lossy(password).into_owned())
+                    }
+                    _ => None,
+                };
+                if let Some(secret) = secret {
+                    self.push(Took::Secret(secret.trim().to_owned()));
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn push(&mut self, took: Took) {
         let len = |t: &Took| match t {
             Took::Ran(s) | Took::Secret(s) => s.len(),
@@ -2031,6 +2063,19 @@ mod tests {
         assert_eq!(
             left(&took, "passwd\rs3cret\rs3cret\rsleep 30\rid\r"),
             ["id"]
+        );
+    }
+
+    #[test]
+    fn the_first_and_last_of_many_typed_lines_are_reported() {
+        let lines: Vec<String> = (0..100).map(|i| i.to_string()).collect();
+        let (kept, left_out) = first_and_last(lines.clone(), 64);
+        assert_eq!((kept.len(), left_out), (64, 36));
+        assert_eq!(kept[..32], lines[..32]);
+        assert_eq!(kept[32..], lines[68..]);
+        assert_eq!(
+            first_and_last(lines[..64].to_vec(), 64),
+            (lines[..64].to_vec(), 0)
         );
     }
 

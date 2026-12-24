@@ -1490,8 +1490,21 @@ impl Runtime {
         let mut uncaptured: Option<usize> = None;
         let shape = RequestShape::of(&input.req.view.headers);
         let version = input.req.view.version.clone();
+        // An HTTP/2 request also takes the forms captured for HTTP/1.1 on a connection that
+        // is kept (FORMAT.md §4.4).
+        let keep_alive = input
+            .req
+            .view
+            .is_http2()
+            .then(|| shape.as_keep_alive(input.req.view.body_length));
         let mut of_form = |ri: usize, r: &CompiledRoute| {
-            let held = r.forms.is_empty() || r.forms.iter().any(|f| f.holds(&version, &shape));
+            let held = r.forms.is_empty()
+                || r.forms.iter().any(|f| {
+                    f.holds(&version, &shape)
+                        || keep_alive
+                            .as_ref()
+                            .is_some_and(|s| s.iter().any(|s| f.holds(b"HTTP/1.1", s)))
+                });
             if !held {
                 uncaptured.get_or_insert(ri);
             }
@@ -2768,11 +2781,9 @@ impl Runtime {
                 message,
             })
             .collect();
-        // A `HEAD` answered by the `GET` of its target gets the head alone; so does the
-        // degraded answer of a miss, whatever it was captured with.
-        if (c.head_as_get || source == ResponseSource::Degraded)
-            && parts.view.method.as_ref() == b"HEAD"
-        {
+        // A `HEAD` is never answered with a body, whatever the route, handler or fallback
+        // that answers it says.
+        if parts.view.method.as_ref() == b"HEAD" {
             message = message.map(head_only);
         }
         let dist = latency_class
@@ -3309,7 +3320,8 @@ fn var_pack(c: &CompiledProfile, v: &CompiledVar) -> Option<usize> {
 }
 
 /// The answer to a `HEAD` request given what a `GET` would have been sent: the head alone, with
-/// its headers unchanged (the length announced is that of the body not sent).
+/// its headers unchanged (the length announced is that of the body not sent). A raw answer
+/// that does not start with a status line is all body: nothing of it is sent.
 fn head_only(message: PlannedMessage) -> PlannedMessage {
     match message {
         PlannedMessage::Http(mut m) => {
@@ -3317,7 +3329,12 @@ fn head_only(message: PlannedMessage) -> PlannedMessage {
             PlannedMessage::Http(m)
         }
         PlannedMessage::Raw(mut b) => {
-            b.truncate(raw_head_len(&b));
+            let head = if b.starts_with(b"HTTP/") {
+                raw_head_len(&b)
+            } else {
+                0
+            };
+            b.truncate(head);
             PlannedMessage::Raw(b)
         }
     }

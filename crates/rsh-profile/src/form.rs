@@ -209,6 +209,24 @@ impl RequestShape {
         self.host
     }
 
+    /// The shapes an HTTP/1.1 keep-alive request with the same header fields could have: what
+    /// an HTTP/2 request is compared with (FORMAT.md §4.4). HTTP/2 has no `Connection`
+    /// field, so there is one shape without it and one asking `keep-alive`. A body sent
+    /// without a `Content-Length` (HTTP/2 frames it) counts as one of that length.
+    pub(crate) fn as_keep_alive(&self, body_length: u64) -> [Self; 2] {
+        let body = match self.body {
+            Declared::None if body_length > 0 => Declared::Length(body_length),
+            body => body,
+        };
+        let with = |connection: Option<String>| Self {
+            connection,
+            host: self.host,
+            expect: self.expect.clone(),
+            body,
+        };
+        [with(None), with(Some("keep-alive".to_owned()))]
+    }
+
     /// Reads the shape from a request's header lines.
     pub fn of(headers: &[(Bytes, Bytes)]) -> Self {
         let mut hosts = values(headers, "host");

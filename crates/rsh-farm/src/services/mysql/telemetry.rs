@@ -572,7 +572,7 @@ impl Translator {
                 );
                 self.ctx.emitter.emit(ev).await;
             }
-            // Reported elsewhere (TLS capture, credential, summary) or carrying nothing new.
+            // See `ignored`: these are not queued.
             MyEventKind::SessionStart { .. }
             | MyEventKind::Greeting { .. }
             | MyEventKind::TlsUpgrade { .. }
@@ -585,6 +585,25 @@ impl Translator {
             | MyEventKind::SessionEnd { .. } => {}
         }
     }
+}
+
+/// Kinds of engine events this module makes nothing of: they are reported elsewhere (TLS
+/// capture, credential, summary) or carry nothing new. They are not queued either: a miss
+/// carries the session's state, and a client chooses how many it causes.
+pub(super) fn ignored(kind: &MyEventKind) -> bool {
+    matches!(
+        kind,
+        MyEventKind::SessionStart { .. }
+            | MyEventKind::Greeting { .. }
+            | MyEventKind::TlsUpgrade { .. }
+            | MyEventKind::LoginComplete { .. }
+            | MyEventKind::Miss { .. }
+            | MyEventKind::Prepared { .. }
+            | MyEventKind::VariableChanged { .. }
+            | MyEventKind::DatabaseChanged { .. }
+            | MyEventKind::UploadStart { .. }
+            | MyEventKind::SessionEnd { .. }
+    )
 }
 
 /// The `initial_response` of a credential event, and the bytes to keep as a restricted object
@@ -646,6 +665,23 @@ mod tests {
             basis_of(&refused),
             (Basis::Class, Some("local_infile_refused".into()))
         );
+    }
+
+    #[test]
+    fn a_miss_is_not_queued_and_a_statement_is() {
+        let miss = MyEventKind::Miss {
+            path: rsh_proto_mysql::QueryPath::Query,
+            raw: b"frobnicate".to_vec(),
+            normalized: "frobnicate".into(),
+            normalized_literals: "frobnicate".into(),
+            params: Vec::new(),
+            session: Box::default(),
+        };
+        assert!(ignored(&miss));
+        assert!(!ignored(&MyEventKind::FileRequest {
+            kind: rsh_proto_mysql::FileRequestKind::LocalInfile,
+            path: "/etc/passwd".into(),
+        }));
     }
 
     #[test]

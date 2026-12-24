@@ -1237,6 +1237,12 @@ fn limits_from(spec: &crate::spec::LimitsSpec, diags: &mut Diags, loc: &Location
             "max_handler_state_bytes",
             diags,
         ),
+        max_session_held_bytes: pick(
+            spec.max_session_held_bytes,
+            d.max_session_held_bytes,
+            "max_session_held_bytes",
+            diags,
+        ),
     }
 }
 

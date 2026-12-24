@@ -19,7 +19,7 @@ use rsh_proto_ssh::{UploadBudget, UploadReservation};
 use tokio::io::{AsyncRead, ReadBuf};
 
 use super::refused::RefusedData;
-use super::telemetry::{Note, Telemetry};
+use super::telemetry::{Note, Taken, Telemetry};
 
 /// Message boundaries remembered over all channels, to count the messages left unread.
 const MAX_ENDS: usize = 1 << 16;
@@ -197,6 +197,18 @@ impl ExecInputs {
 /// Most bytes typed on the `shell` channels of one connection that are kept.
 const MAX_TYPED_BYTES: usize = 64 * 1024;
 
+/// What one command line took of its input, written by whoever watches it.
+pub type TookLog = Arc<Mutex<Taken>>;
+
+/// The handles of one `shell` command line on its record.
+#[derive(Debug)]
+pub struct Typing {
+    /// Set by whoever sees the command line end by itself.
+    pub done: Arc<AtomicBool>,
+    /// What it took of what was typed.
+    pub took: TookLog,
+}
+
 /// What the client typed on one `shell` channel.
 #[derive(Debug)]
 struct Typed {
@@ -206,6 +218,7 @@ struct Typed {
     cut: bool,
     /// Set when the command line ran to its end: everything typed was then dealt with.
     done: Arc<AtomicBool>,
+    took: TookLog,
 }
 
 impl Typed {
@@ -265,7 +278,10 @@ impl TypedState {
     }
 
     fn close(&mut self, typed: Typed) {
-        if !typed.data.is_empty() {
+        // One that ended by itself has nothing to report: it goes with what it took.
+        if typed.done.load(Ordering::Acquire) {
+            self.held = self.held.saturating_sub(typed.data.len());
+        } else if !typed.data.is_empty() {
             self.closed.push_back(typed);
         }
     }
@@ -281,21 +297,22 @@ pub struct TypedInputs {
 }
 
 impl TypedInputs {
-    /// A `shell` is started on `channel`. The returned flag is set by whoever sees its
-    /// command line end by itself.
-    pub fn open(&self, channel: u32) -> Arc<AtomicBool> {
+    /// A `shell` is started on `channel`.
+    pub fn open(&self, channel: u32) -> Typing {
         let done = Arc::new(AtomicBool::new(false));
+        let took = TookLog::default();
         let mut state = self.state.lock();
         let typed = Typed {
             channel,
             data: VecDeque::new(),
             cut: false,
             done: done.clone(),
+            took: took.clone(),
         };
         if let Some(old) = state.open.insert(channel, typed) {
             state.close(old);
         }
-        done
+        Typing { done, took }
     }
 
     /// The number `channel` belongs to a new channel.
@@ -341,9 +358,16 @@ impl TypedInputs {
                 continue;
             }
             let channel = typed.channel;
+            let took = std::mem::take(&mut *typed.took.lock());
             let data = typed.whole_lines();
             if !data.is_empty() {
-                telemetry.deliver(Note::TypedAhead { channel, data }).await;
+                telemetry
+                    .deliver(Note::TypedAhead {
+                        channel,
+                        data,
+                        took,
+                    })
+                    .await;
             }
         }
     }
@@ -448,7 +472,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_shell_that_was_cut_reports_what_was_typed() {
         let typed = TypedInputs::default();
-        let finished = typed.open(0);
+        let finished = typed.open(0).done;
         typed.add(0, b"exit\r");
         finished.store(true, Ordering::Release);
         let _cut = typed.open(1);
@@ -460,7 +484,7 @@ mod tests {
         drop(telemetry);
         let mut seen = Vec::new();
         while let Some(n) = rx.recv().await {
-            if let Note::TypedAhead { channel, data } = n {
+            if let Note::TypedAhead { channel, data, .. } = n {
                 seen.push((channel, data));
             }
         }

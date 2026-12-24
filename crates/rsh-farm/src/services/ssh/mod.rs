@@ -495,7 +495,7 @@ impl SessionBackend for Backend {
             }
             SessionKind::Shell => {
                 // Before the engine hands the channel any data.
-                let ran = self.typed.open(channel);
+                let typing = self.typed.open(channel);
                 let left = self.left.clone();
                 let within = request.pty.is_none().then_some(self.gone_within);
                 Ok(Box::pin(async move {
@@ -527,11 +527,11 @@ impl SessionBackend for Backend {
                             std::future::pending::<()>().await;
                         };
                         let end = tokio::select! {
-                            end = task_rt.interactive_outliving(channel, &user, pty, window, gone, Some(Holding::new(&uploads)), stdin, stdout) => end,
+                            end = task_rt.interactive_outliving(channel, &user, pty, window, gone, Some(Holding::new(&uploads)), Some(typing.took), stdin, stdout) => end,
                             () = follow => Ok(RunEnd::Done(None)),
                         };
                         if matches!(end, Ok(RunEnd::Done(_))) {
-                            ran.store(true, Ordering::Release);
+                            typing.done.store(true, Ordering::Release);
                         }
                         end
                     };

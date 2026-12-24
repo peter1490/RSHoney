@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 
 use crate::common::*;
 use crate::svc_directory_support::{DirOpts, KDC, LDAP, Ldap, configure_directory};
-use crate::svc_ftp_support::{FTP, Ftp, configure_ftp, passive_read};
+use crate::svc_ftp_support::{FTP, Ftp, configure_ftp, passive_read, passive_write};
 use crate::svc_mail_support::{Conn, IMAP, POP3, SMTP, configure_mail};
 use crate::svc_shell_support::{OpenSsh, SSH_PORT, TELNET_PORT, TelnetClient, shell_catalog};
 use crate::svc_windows_support::{SMB, SmbClient, configure_windows};
@@ -1306,6 +1306,21 @@ async fn listings_name_the_same_owners_and_every_account_has_a_home() {
     let (names, _, done) = passive_read(&mut ftp, "NLST /").await;
     assert_eq!(done.code, 226);
     assert_eq!(lines(&names), BTreeSet::new());
+    // What an account makes is its own, not the descriptor's `new_entries` owner's.
+    let (_, done) = passive_write(&mut ftp, "STOR probe.txt", b"x\n").await;
+    assert_eq!(done.code, 226, "{done:?}");
+    assert_eq!(ftp.cmd("MKD made").await.code, 257);
+    let (listing, _, done) = passive_read(&mut ftp, "LIST /").await;
+    assert_eq!(done.code, 226);
+    let made = owners(&listing);
+    for name in ["probe.txt", "made"] {
+        assert_eq!(
+            made.get(name).map(|(owner, _)| owner.as_str()),
+            Some("nofiles"),
+            "{}",
+            String::from_utf8_lossy(&listing)
+        );
+    }
 
     // The directory that holds the note: its files have owners.
     let (share, note, _) = picked.text.clone();
@@ -1436,5 +1451,135 @@ async fn a_whole_world_is_served_to_many_sessions_without_copying_it() {
         .filter(|e| e.to_string().contains("world_partly_loaded"))
         .count();
     assert_eq!(partly, 0, "every session holds the whole tree");
+    node.shutdown().await;
+}
+
+/// World files are far larger than what an actor may write (`quota.max_file_size` of the
+/// fixture, 256 KiB). Moving them is not writing them: the next session finds them where
+/// they were moved to, with their bytes; and a copy that could not be saved never costs the
+/// original.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moved_world_files_are_still_there_in_the_next_session() {
+    const QUOTA: u64 = 256 << 10;
+    let world = generate(7, true);
+    let picked = pick(&world);
+    let lab = Lab::new();
+    let ssh_only = surfaces()
+        .into_iter()
+        .filter(|s| s.protocol == "ssh")
+        .collect();
+    lab.publish(
+        1,
+        ssh_only,
+        &persona(&world, &picked, lab.fleet.persona),
+        &canonical(&world),
+    );
+    let Some(ssh) = OpenSsh::find() else {
+        eprintln!("SKIPPED: the moved world files test: no OpenSSH client on PATH");
+        return;
+    };
+    let node = lab.start(lab.config(&[])).await;
+    assert_eq!(
+        lab.report().failed,
+        vec![],
+        "{}",
+        lab.check(lab.config(&[])).await
+    );
+    let port = addr(&node, SSH_PORT).port();
+    let account = picked.person.account.clone();
+
+    // Files of the home too large to be written back: one in a directory of its own (the
+    // directory is moved, then the file out of it) and one more.
+    let mut large: Vec<(&str, &str, u64)> = picked
+        .home
+        .entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::File && e.text.is_none())
+        .filter(|e| e.size > QUOTA && plain_name(&e.path))
+        .filter_map(|e| {
+            let (dir, name) = e.path.split_once('/')?;
+            (!name.contains('/')).then_some((dir, name, e.size))
+        })
+        .collect();
+    large.sort_by_key(|(_, _, size)| *size);
+    // The one that is copied still has to fit the session's copy (`load.max_bytes`, 1 MiB).
+    let (other_dir, other, other_size) = *large.first().expect("a large file");
+    assert!(other_size < 900 << 10, "{large:?}");
+    let (dir, name, size) = *large
+        .last()
+        .expect("a large file in a directory of the home");
+    assert_ne!(
+        (dir, name),
+        (other_dir, other),
+        "two large files: {large:?}"
+    );
+    let siblings: BTreeSet<String> = picked
+        .home
+        .entries
+        .iter()
+        .filter_map(|e| e.path.strip_prefix(&format!("{dir}/")))
+        .filter(|n| !n.contains('/') && *n != name)
+        .map(str::to_owned)
+        .collect();
+
+    let before = ssh_bytes(
+        &ssh,
+        port,
+        &account,
+        &format!("md5sum \"$HOME/{dir}/{name}\" \"$HOME/{other_dir}/{other}\""),
+    )
+    .await;
+    let before: Vec<String> = String::from_utf8_lossy(&before)
+        .lines()
+        .map(|l| l.split_whitespace().next().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(before.len(), 2, "{before:?}");
+
+    // A directory moved, a large file moved out of it, another copied and then removed (the
+    // copy is larger than the quota, so it cannot be kept).
+    let moved = format!(
+        "cd; mv \"{dir}\" docs && mv \"docs/{name}\" /tmp/moved.bin && \
+         cp \"$HOME/{other_dir_now}/{other}\" /tmp/copy.bin && \
+         rm \"$HOME/{other_dir_now}/{other}\"; echo $?",
+        other_dir_now = if other_dir == dir { "docs" } else { other_dir },
+    );
+    let out = ssh_bytes(&ssh, port, &account, &moved).await;
+    assert_eq!(String::from_utf8_lossy(&out), "0\n");
+
+    let other_dir_now = if other_dir == dir { "docs" } else { other_dir };
+    let after = ssh_bytes(
+        &ssh,
+        port,
+        &account,
+        &format!(
+            "cd; md5sum /tmp/moved.bin \"$HOME/{other_dir_now}/{other}\"; wc -c < /tmp/moved.bin; \
+             wc -c < \"$HOME/{other_dir_now}/{other}\"; test -e \"{dir}\"; echo $?; ls docs"
+        ),
+    )
+    .await;
+    let after = String::from_utf8_lossy(&after).into_owned();
+    let lines: Vec<&str> = after.lines().collect();
+    assert!(lines.len() >= 5, "{after}");
+    assert!(lines[0].starts_with(&before[0]), "{after}");
+    assert!(lines[1].starts_with(&before[1]), "{after}");
+    assert_eq!(lines[2].trim().parse(), Ok(size), "{after}");
+    assert_eq!(lines[3].trim().parse(), Ok(other_size), "{after}");
+    assert_eq!(lines[4], "1", "the old directory is gone: {after}");
+    let listed: BTreeSet<String> = lines[5..].iter().map(|l| (*l).to_owned()).collect();
+    let mut expected = siblings.clone();
+    if other_dir == dir {
+        expected.insert(other.to_owned());
+    }
+    assert_eq!(listed, expected, "{after}");
+
+    // Moves lose nothing, so only the copy that could not be saved is reported.
+    let events: Vec<String> = lab
+        .published_events()
+        .iter()
+        .map(Value::to_string)
+        .filter(|e| e.contains("world_partly_"))
+        .collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0].contains("copy.bin"), "{events:?}");
     node.shutdown().await;
 }

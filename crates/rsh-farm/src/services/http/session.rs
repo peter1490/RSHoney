@@ -32,9 +32,12 @@
 //! is never shown to the profile or a twin: nothing is executed for it. At the end of the
 //! session it yields its `rshoney.http` event, marked `answered: false`, and its credential
 //! events, without a decision: those of its authorization and URL fields, and those in the
-//! fields where the profile reads a login, whatever route it was for.
+//! fields where the profile reads a login, whatever route it was for. A request the HTTP/2
+//! engine answers itself is recorded the same way, marked `answered: true`, `cause: policy`,
+//! with the status sent. Those the engine resets without handing them over are only counted
+//! (`streams_refused`).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -48,19 +51,21 @@ use rsh_core::event::{
 };
 use rsh_fingerprint::{FingerprintKind, Material, Registry};
 use rsh_http::RawBytes;
+use rsh_http2::Violation;
 use rsh_profile::spec::{
     AuthFailureSpec, FieldSourceSpec, OutcomeKindSpec, SplitDomainSpec, StageSpec,
 };
 use rsh_profile::{
-    Annotations, AuthVerdict, CredentialAttempt, HeadCheck, HeadOutcome, HttpRequestView, Limits,
-    Miss, Outcome, PlannedHeader, PlannedMessage, RequestContext, RequestExtras, ResponsePlan,
-    ResponseSource,
+    Annotations, AuthVerdict, CredentialAttempt, Framing, HeadCheck, HeadOutcome, HttpRequestView,
+    Limits, Miss, Outcome, PlannedHeader, PlannedMessage, RequestContext, RequestExtras,
+    ResponsePlan, ResponseSource,
 };
 use rsh_recorder::{BodyMeta, BodyRole};
 use rsh_twin::{ExploitStage, SessionFacts};
 use tokio_util::sync::CancellationToken;
 
 use super::HttpInstance;
+use super::held::{self, Budget, Held};
 use super::plan::{TwinAnswer, head_fields, read_response};
 use super::publish::{Body, Job, Publisher, RequestJob, not_kept};
 use super::relay::{self, Attached, History};
@@ -91,9 +96,6 @@ const MAX_UNANSWERED: usize = 256;
 const MAX_OPEN_UPLOADS: usize = 256;
 /// Most stream ids remembered as reset by the client or by the engine.
 const MAX_ENDED_STREAMS: usize = 1024;
-/// Most bytes of the bodies of uploads that were cut short held until the session ends; past
-/// it only the start of a further one is kept in memory (the recording has what streamed).
-const MAX_ABANDONED_BYTES: usize = 8 * 1024 * 1024;
 /// Most CONNECT tunnels cut short whose bytes are still to be noted.
 const MAX_ABANDONED_TUNNELS: usize = 64;
 /// Most bytes of one trailer value held.
@@ -154,7 +156,7 @@ impl<'a> ExchangeIn<'a> {
 }
 
 /// Whether the request's head announces a body.
-fn declares_body(view: &HttpRequestView) -> bool {
+pub(super) fn declares_body(view: &HttpRequestView) -> bool {
     view.headers.iter().any(|(name, value)| {
         name.eq_ignore_ascii_case(b"transfer-encoding")
             || name.eq_ignore_ascii_case(b"content-length") && value.trim_ascii() != b"0"
@@ -171,7 +173,8 @@ pub(crate) struct LoginField {
     pub split_domain: SplitDomainSpec,
 }
 
-/// A request read from a client that could no longer be answered.
+/// A request that was never put to the handler: its client could no longer be answered, or
+/// the engine answered it itself.
 #[derive(Debug)]
 pub struct Unanswered {
     /// The request's key on its connection.
@@ -188,6 +191,8 @@ pub struct Unanswered {
     pub cause: &'static str,
     /// Whether an answer was written all the same (the connection policy's own).
     pub answered: bool,
+    /// The status of that answer, when the HTTP/2 engine wrote it and said which.
+    pub status: Option<u16>,
     /// The request metrics have it already.
     pub counted: bool,
     /// Its credential events were published.
@@ -248,8 +253,10 @@ struct Pending {
     early: VecDeque<(u64, Vec<CapturedCredential>)>,
     /// Requests of a departed client, reported when the session ends.
     unanswered: Vec<Unanswered>,
-    /// Those past [`MAX_UNANSWERED`].
+    /// Those past [`MAX_UNANSWERED`], or past the session's byte budget.
     unanswered_dropped: u64,
+    /// What the requests in `unanswered` are charged.
+    unanswered_held: Option<Held>,
     h2_fingerprint: Option<String>,
     /// HTTP/2 uploads announced on their head and not yet handed over: recorded if their
     /// stream ends first.
@@ -262,8 +269,9 @@ struct Pending {
     h2_seen: u64,
     /// Those the engine counted and the session never saw.
     h2_unseen: u64,
-    /// Body bytes held for uploads that were cut short.
-    abandoned_bytes: usize,
+    /// Protocol violations that cost a stream (reset, or the connection ended), by kind. The
+    /// engine hands over nothing of a request it drops like that.
+    h2_cost: BTreeMap<Violation, u64>,
     /// CONNECT tunnels cut short, their bytes still to be noted.
     tunnels: Vec<(u64, Vec<u8>, Collected)>,
 }
@@ -272,7 +280,11 @@ struct Pending {
 #[derive(Debug)]
 struct OpenUpload {
     key: u64,
-    view: HttpRequestView,
+    /// `None`: the session's byte budget had no room for it. It is counted if it is never
+    /// handed over.
+    view: Option<HttpRequestView>,
+    /// What the view and the request rebuilt from it are charged.
+    _held: Held,
 }
 
 /// Result of an NTLM/Negotiate step.
@@ -300,12 +312,21 @@ pub struct Collected {
     writing: bool,
     trailers: Vec<(Bytes, Bytes)>,
     trailers_omitted: u64,
+    /// What `kept` and its copy in the rebuilt request are charged.
+    held: Option<Held>,
+    /// The session's byte budget ran out: `kept` takes nothing more.
+    short: bool,
 }
 
 impl Collected {
     /// Whether the client ended the stream.
     pub fn complete(&self) -> bool {
         self.complete
+    }
+
+    /// Takes what the kept bytes are charged, so that it outlives [`Collected::finish`].
+    pub(super) fn take_held(&mut self) -> Option<Held> {
+        self.held.take()
     }
 
     /// What is left to do with the body. `threshold` is `http.store_bodies_from`.
@@ -320,7 +341,10 @@ impl Collected {
             // Cut in the middle of a write: the object is not committed.
             _ if self.writing => Body::Lost("stopped"),
             (_, Some(why)) => Body::Lost(why),
-            (Some(w), None) if self.received >= threshold => Body::Streamed(Box::new(w)),
+            // Also below it when the byte budget cut what is kept: the object has it whole.
+            (Some(w), None) if self.received >= threshold || self.short => {
+                Body::Streamed(Box::new(w))
+            }
             // Below the threshold: dropping the writer discards what it wrote.
             (Some(_), None) => Body::None,
             // Cut while the writer was being opened.
@@ -461,6 +485,7 @@ impl Drop for CutShort<'_, '_> {
             cut: ex.cut,
             cause,
             answered: false,
+            status: None,
             counted: true,
             judged: self.judged,
             credentials: std::mem::take(&mut self.engine),
@@ -482,6 +507,8 @@ pub struct HttpSession {
     /// Stores and publishes behind the answers.
     publisher: Publisher,
     pending: parking_lot::Mutex<Pending>,
+    /// The bytes of requests held until their events are handed over.
+    budget: Arc<Budget>,
 }
 
 impl std::fmt::Debug for HttpSession {
@@ -592,7 +619,12 @@ fn info_from_plan(plan: &ResponsePlan) -> Option<ResponseInfo> {
         PlannedMessage::Http(m) => Some(ResponseInfo {
             status: m.status_code,
             bytes: u64::try_from(m.wire_bytes().len()).unwrap_or(u64::MAX),
-            body_bytes: u64::try_from(m.body.len()).unwrap_or(u64::MAX),
+            // What is sent: nothing for a `HEAD` or a status without a body.
+            body_bytes: if m.framing == Framing::NoBody {
+                0
+            } else {
+                u64::try_from(m.body.len()).unwrap_or(u64::MAX)
+            },
             headers: m
                 .headers
                 .iter()
@@ -903,7 +935,16 @@ impl HttpSession {
     /// The state of one connection.
     pub fn new(inst: Arc<HttpInstance>, ctx: SessionCtx) -> Self {
         let publisher = Publisher::start(inst.clone(), ctx.clone());
+        let budget = Budget::new(
+            inst.runtime
+                .bundle()
+                .spec()
+                .limits
+                .max_session_held_bytes
+                .unwrap_or_else(|| Limits::default().max_session_held_bytes),
+        );
         Self {
+            budget,
             inst,
             ctx,
             publisher,
@@ -927,7 +968,8 @@ impl HttpSession {
 
     /// Keeps a request the handler did not answer until the session ends.
     pub fn unanswered(&self, mut request: Unanswered) {
-        let mut p = self.pending.lock();
+        let mut guard = self.pending.lock();
+        let p = &mut *guard;
         p.open.retain(|o| o.key != request.key || !request.h2);
         // The engine's credentials for it that came before it did.
         let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut p.credentials)
@@ -938,20 +980,40 @@ impl HttpSession {
         request
             .credentials
             .extend(mine.into_iter().take(room).map(|(_, c)| c));
-        if p.unanswered.len() < MAX_UNANSWERED {
+        // At most half of the budget: nothing of it is given back before the session ends,
+        // and a later request of the connection must still find room.
+        let held = p
+            .unanswered_held
+            .get_or_insert_with(|| self.budget.reserve_at_most(self.budget.max() / 2));
+        if p.unanswered.len() < MAX_UNANSWERED
+            && held::fit(
+                held,
+                &mut request.view,
+                &mut request.raw,
+                request.head_raw.as_ref(),
+                &request.trailers,
+                &mut request.cut,
+            )
+        {
             p.unanswered.push(request);
         } else {
             p.unanswered_dropped = p.unanswered_dropped.saturating_add(1);
+            // The request is only counted; its passwords keep their events.
+            let room = MAX_PENDING_CREDENTIALS.saturating_sub(p.credentials.len());
+            let key = request.key;
+            p.credentials
+                .extend(request.credentials.into_iter().take(room).map(|c| (key, c)));
         }
     }
 
-    /// The events of the requests a departed client had sent: nothing was executed.
+    /// The events of the requests that were never put to the handler: nothing was executed.
     async fn report_unanswered(&self, st: &mut State) {
-        let (requests, dropped) = {
+        let (requests, dropped, held) = {
             let mut p = self.pending.lock();
             (
                 std::mem::take(&mut p.unanswered),
                 std::mem::take(&mut p.unanswered_dropped),
+                p.unanswered_held.take(),
             )
         };
         for r in requests {
@@ -980,15 +1042,55 @@ impl HttpSession {
                 .unjudged_credentials(st, r.credentials, ex.view, !r.judged)
                 .await;
             let mut event = self.http_event(&ex, &presented, None, None, None, None, None);
+            if let (Some(status), Some(http)) = (r.status, event.http.as_mut()) {
+                http.response = Some(HttpResponse {
+                    status_code: Some(status),
+                    ..HttpResponse::default()
+                });
+            }
             let extra = &mut event.response_mut().extra;
             extra.insert("answered".into(), r.answered.into());
             extra.insert("cause".into(), r.cause.into());
             self.publish(st, &ex, event, reported);
         }
+        drop(held);
         if dropped > 0 {
             self.anomaly(
                 "unanswered_requests_dropped",
-                format!("{dropped} more requests of a client that had left"),
+                format!("{dropped} more requests the decoy was not asked about"),
+            )
+            .await;
+        }
+        let cut = self.budget.take_cut();
+        if cut > 0 {
+            self.anomaly(
+                "held_bytes_dropped",
+                format!(
+                    "{cut} body bytes of requests were not held: a connection holds at most {} \
+                     bytes of them",
+                    self.budget.max()
+                ),
+            )
+            .await;
+        }
+        let cost = std::mem::take(&mut self.pending.lock().h2_cost);
+        if !cost.is_empty() {
+            let total = cost.values().fold(0u64, |a, n| a.saturating_add(*n));
+            let kinds: Vec<String> = cost
+                .iter()
+                .map(|(v, n)| {
+                    let name = rsh_http2::violation_name(*v);
+                    format!("{}: {n}", rsh_profile::anomaly_name(&name))
+                })
+                .collect();
+            self.anomaly(
+                "streams_refused",
+                format!(
+                    "{total} protocol violations cost a stream or the connection ({}): a \
+                     request the decoy was never handed has no event of its own, its bytes are \
+                     only in the session's recording",
+                    kinds.join(", ")
+                ),
             )
             .await;
         }
@@ -1014,7 +1116,16 @@ impl HttpSession {
             p.open.pop_front();
             p.unanswered_dropped = p.unanswered_dropped.saturating_add(1);
         }
-        p.open.push_back(OpenUpload { key, view });
+        // The view, and the request rebuilt from it as HTTP/1.1.
+        let mut held = self.budget.reserve();
+        let view = held
+            .take_all(held::head_bytes(&view).saturating_mul(2))
+            .then_some(view);
+        p.open.push_back(OpenUpload {
+            key,
+            view,
+            _held: held,
+        });
     }
 
     /// An HTTP/2 request without a body has reached the session.
@@ -1039,6 +1150,22 @@ impl HttpSession {
             p.violated.pop_front();
         }
         p.violated.push_back(key);
+    }
+
+    /// The engine reset a stream, or ended the connection, for a violation of `kind` made
+    /// on a stream.
+    pub fn h2_stream_cost(&self, kind: Violation) {
+        let mut p = self.pending.lock();
+        let n = p.h2_cost.entry(kind).or_default();
+        *n = n.saturating_add(1);
+    }
+
+    /// `count` further violations of `kind` were counted by the engine instead of told: they
+    /// join those of its kind that cost a stream.
+    pub fn h2_suppressed(&self, kind: Violation, count: u32) {
+        if let Some(n) = self.pending.lock().h2_cost.get_mut(&kind) {
+            *n = n.saturating_add(u64::from(count));
+        }
     }
 
     /// Why the handling of stream `key` stopped, as far as the stream itself says.
@@ -1099,30 +1226,24 @@ impl HttpSession {
     /// Records the upload of stream `key` that will not be handed over, with what had
     /// arrived of its body. Nothing when its event is out already.
     fn upload_abandoned(&self, key: u64, mut collected: Collected, cause: Option<&'static str>) {
-        let entry = {
+        let view = {
             let mut p = self.pending.lock();
             let Some(at) = p.open.iter().position(|o| o.key == key) else {
                 return;
             };
-            let entry = p.open.remove(at);
-            // Past the budget only the start of the body stays in memory.
-            let room = MAX_ABANDONED_BYTES.saturating_sub(p.abandoned_bytes);
-            let keep = room.min(collected.kept.len()).max(
-                collected
-                    .kept
-                    .len()
-                    .min(self.inst.policy.limits.stored_request_bytes),
-            );
-            collected.kept.truncate(keep);
-            p.abandoned_bytes = p.abandoned_bytes.saturating_add(keep);
-            entry
+            let view = p.open.remove(at).and_then(|entry| entry.view);
+            if view.is_none() {
+                p.unanswered_dropped = p.unanswered_dropped.saturating_add(1);
+            }
+            view
         };
-        let Some(entry) = entry else {
+        let Some(mut view) = view else {
             return;
         };
         let cause = cause.unwrap_or_else(|| self.stream_cause(key));
+        // Given back here: the request is charged again as it is kept.
+        collected.held = None;
         let streamed = collected.finish(self.inst.http.store_bodies_from);
-        let mut view = entry.view;
         view.body = streamed.kept;
         view.body_length = streamed.received;
         let held = u64::try_from(view.body.len()).unwrap_or(u64::MAX);
@@ -1138,6 +1259,7 @@ impl HttpSession {
             cut,
             cause,
             answered: false,
+            status: None,
             counted: false,
             judged: false,
             credentials,
@@ -1460,14 +1582,33 @@ impl HttpSession {
             collected.received = collected
                 .received
                 .saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
-            let room = keep.saturating_sub(collected.kept.len());
+            let room = if collected.short {
+                0
+            } else {
+                keep.saturating_sub(collected.kept.len())
+            };
+            let want = room.min(data.len());
+            // Each byte kept is copied into the request rebuilt as HTTP/1.1.
+            let got = if want == 0 {
+                0
+            } else {
+                let held = collected.held.get_or_insert_with(|| self.budget.reserve());
+                held.take_up_to(want.saturating_mul(2)) / 2
+            };
             collected
                 .kept
-                .extend_from_slice(data.get(..room.min(data.len())).unwrap_or_default());
+                .extend_from_slice(data.get(..got).unwrap_or_default());
+            if got < want {
+                collected.short = true;
+                self.budget.count_cut(want.saturating_sub(got));
+            }
             if collected.failed.is_some() {
                 continue;
             }
-            if collected.writer.is_none() && before.saturating_add(data.len()) >= open_at {
+            // Also as soon as bytes stop being kept: the object then holds them all.
+            if collected.writer.is_none()
+                && (collected.short || before.saturating_add(data.len()) >= open_at)
+            {
                 let mut meta = BodyMeta::new(BodyRole::Request);
                 // Stored before it can be read: it may hold a credential.
                 meta.label = Some(access::label(label, true));

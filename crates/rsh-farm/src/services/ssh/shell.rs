@@ -35,7 +35,7 @@ use super::descriptor::{
     CaptureSpec, EngineChoice, FilesystemSpec, KIND_CLI_CONFIG, KIND_CLI_DIALECT, KIND_CMD_DIALECT,
     KIND_SHELL_DIALECT, KIND_SHELL_FS, KIND_VFS_MANIFEST, ServiceDescriptor, parse_octal,
 };
-use super::input::Holding;
+use super::input::{Holding, TookLog};
 use super::telemetry::{HoneytokenPaths, Note, Telemetry, TokenCtx};
 use crate::catalog::world::content::FillerStore;
 use crate::catalog::world::files;
@@ -145,15 +145,6 @@ fn world_tree(
         None,
     )
     .map_err(|e| format!("filesystem.world: {e}"))?;
-    // A session holds every entry of the tree: one left out would contradict what the
-    // other services show. The bytes are not copied (see `actorfs`).
-    if merged.entries > fs.load.max_nodes {
-        return Err(format!(
-            "filesystem.world adds {} entries, more than filesystem.load holds ({} objects): \
-             take fewer roots or raise load.max_nodes",
-            merged.entries, fs.load.max_nodes
-        ));
-    }
     fs.config.limits.blob_cache_bytes = fs
         .config
         .limits
@@ -477,6 +468,8 @@ impl HoneytokenHook for TokenHook {
 /// before its event so the file event can reference the stored body.
 struct CaptureObserver {
     channel: u32,
+    /// Where what this command line takes of its input is noted (`shell` channels).
+    took: Option<TookLog>,
     telemetry: Telemetry,
     fs: Option<SharedFs>,
     max_file: usize,
@@ -484,6 +477,9 @@ struct CaptureObserver {
 
 impl ShellObserver for CaptureObserver {
     fn on_event(&self, record: &EventRecord) {
+        if let Some(took) = &self.took {
+            took.lock().record(&record.event);
+        }
         if let (ShellEvent::FileWritten { path, .. }, Some(fs)) = (&record.event, &self.fs)
             && let Some((data, truncated)) = fs.content(path, self.max_file)
         {
@@ -662,7 +658,7 @@ impl ConnRuntime {
             .clone()
     }
 
-    fn hooks(&self, channel: u32, fs: Option<SharedFs>) -> Hooks {
+    fn hooks(&self, channel: u32, fs: Option<SharedFs>, took: Option<TookLog>) -> Hooks {
         Hooks {
             fetch: Arc::new(DenyFetch(self.cmd.download.clone())),
             honeytokens: match &self.cmd.tokens {
@@ -672,6 +668,7 @@ impl ConnRuntime {
             auth: self.cmd.auth.clone(),
             observer: Arc::new(CaptureObserver {
                 channel,
+                took,
                 telemetry: self.telemetry.clone(),
                 fs,
                 max_file: self.cmd.capture.max_file_bytes,
@@ -687,6 +684,7 @@ impl ConnRuntime {
         username: &str,
         pty: Option<TermSize>,
         window: Option<watch::Receiver<TermSize>>,
+        took: Option<TookLog>,
     ) -> Result<ShellSession, String> {
         let options = || SessionOptions {
             pty,
@@ -746,7 +744,7 @@ impl ConnRuntime {
                     let params = SessionParams {
                         conn: self.conn.clone(),
                         env: self.env.clone(),
-                        hooks: self.hooks(channel, Some(fs.clone())),
+                        hooks: self.hooks(channel, Some(fs.clone()), took.clone()),
                         limits: self.cmd.limits.clone(),
                     };
                     match ShellSession::shell(
@@ -776,7 +774,7 @@ impl ConnRuntime {
                 let params = SessionParams {
                     conn: self.conn.clone(),
                     env: self.env.clone(),
-                    hooks: self.hooks(channel, None),
+                    hooks: self.hooks(channel, None, took),
                     limits: self.cmd.limits.clone(),
                 };
                 Ok(ShellSession::cli(
@@ -824,7 +822,7 @@ impl ConnRuntime {
                 let params = SessionParams {
                     conn: self.conn.clone(),
                     env: self.env.clone(),
-                    hooks: self.hooks(channel, Some(fs.clone())),
+                    hooks: self.hooks(channel, Some(fs.clone()), took),
                     limits: self.cmd.limits.clone(),
                 };
                 ShellSession::cmd(dialect.clone(), persona, Box::new(fs), params, options())
@@ -867,13 +865,15 @@ impl ConnRuntime {
         R: AsyncRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
     {
-        self.interactive_outliving(channel, username, pty, window, None, None, input, output)
-            .await
+        self.interactive_outliving(
+            channel, username, pty, window, None, None, None, input, output,
+        )
+        .await
     }
 
     /// [`ConnRuntime::interactive`] for a session that, with `gone`, outlives its client: it
     /// is told when that has left and ends once it has read what the client sent. What it
-    /// holds of that is accounted in `held`.
+    /// holds of that is accounted in `held`, and what it takes of it is noted in `took`.
     #[allow(clippy::too_many_arguments)]
     pub async fn interactive_outliving<R, W>(
         &self,
@@ -883,6 +883,7 @@ impl ConnRuntime {
         window: Option<watch::Receiver<TermSize>>,
         gone: Option<Gone>,
         held: Option<Holding>,
+        took: Option<TookLog>,
         input: R,
         output: W,
     ) -> Result<RunEnd, String>
@@ -895,7 +896,7 @@ impl ConnRuntime {
         }
         let _guard = self.active.enter();
         // The command line's futures are large: keep them on the heap.
-        let mut session = Box::pin(self.open(channel, username, pty, window)).await?;
+        let mut session = Box::pin(self.open(channel, username, pty, window, took)).await?;
         if let Some(gone) = &gone {
             session.outlive(gone.left.clone());
         }
@@ -942,7 +943,7 @@ impl ConnRuntime {
             return Ok(RunEnd::Cancelled);
         }
         let _guard = self.active.enter();
-        let mut session = Box::pin(self.open(channel, username, pty, None)).await?;
+        let mut session = Box::pin(self.open(channel, username, pty, None, None)).await?;
         if let Some(gone) = &gone {
             session.outlive(gone.left.clone());
         }

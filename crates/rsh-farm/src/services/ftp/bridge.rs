@@ -26,6 +26,7 @@ use rsh_tls::{HandshakeInfo, TlsPersona};
 use serde_json::{Value, json};
 
 use super::descriptor::{CaptureSpec, DataSpec};
+use super::vfs::ActorFs;
 use crate::frontend::data::{DataListenRequest, DataListener, DataListeners};
 use crate::metrics::{DecoyCounter, Metrics};
 use crate::services::SessionCtx;
@@ -606,6 +607,7 @@ pub struct Bridge {
     honeytokens: Arc<HoneyPaths>,
     clients: u32,
     max_details: usize,
+    logins: Option<Arc<ActorFs>>,
     state: Mutex<State>,
 }
 
@@ -627,6 +629,8 @@ pub struct BridgeParts {
     pub auth: Arc<HoneyAuth>,
     /// The actor's file system.
     pub fs: Arc<dyn FtpFileSystem>,
+    /// The same, where it is told who logged in.
+    pub logins: Option<Arc<ActorFs>>,
     /// Data connections.
     pub data: DataSpec,
     /// Upload capture.
@@ -671,6 +675,7 @@ impl Bridge {
             pump: p.pump,
             auth: p.auth,
             fs: p.fs,
+            logins: p.logins,
             state: Mutex::new(State::default()),
         }
     }
@@ -987,7 +992,13 @@ impl FtpHandler for Bridge {
         self.auth.as_ref()
     }
 
-    fn filesystem(&self, _conn: &ConnInfo, _principal: &str) -> Arc<dyn FtpFileSystem> {
+    fn filesystem(&self, _conn: &ConnInfo, principal: &str) -> Arc<dyn FtpFileSystem> {
+        // Asked at each login (and, without a principal, to look an account up).
+        if let Some(logins) = &self.logins
+            && !principal.is_empty()
+        {
+            logins.logged_in(principal);
+        }
         self.fs.clone()
     }
 

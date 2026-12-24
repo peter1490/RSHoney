@@ -520,11 +520,16 @@ login (`credentials` of the bundle, whatever their `when` says). HTTP/2 is alike
 stream the client resets (also in the middle of an upload) and for a client that leaves: the
 event says `answered: false`, `cause` (`client_reset`, `client_closed`, …) and
 `request_truncated: true` when the body was not all received. At most 256 such requests a
-connection; how many more there were is said in an anomaly. An HTTP/2 client that sends a
-request and is gone at once resets the connection, and the decoy's next write fails: what
-had arrived is read and handled all the same (profile, credentials, events), and the session
-closes with `io_error`. The response fields of such a request, over HTTP/1.1 as over HTTP/2,
-say what the decoy decided to send, not that it arrived. A Telnet client that leaves is
+connection; how many more there were is said in an anomaly. A request the HTTP/2 engine
+answers itself (a persona's `respond` reaction, such as nginx's 400 page) is recorded the
+same way, from its header fields, with `answered: true`, `cause: policy` and the status
+sent; it counts toward the same 256. Streams the engine resets, or ends the connection over,
+for a violation or a limit are counted by kind in one `streams_refused` anomaly a session.
+An HTTP/2 client that sends a request and is gone at once resets the connection, and the
+decoy's next write fails: what had arrived is read and handled all the same (profile,
+credentials, events), and the session closes with `io_error`. The response fields of such a
+request, over HTTP/1.1 as over HTTP/2, say what the decoy decided to send, not that it
+arrived. A Telnet client that leaves is
 handled alike: what was recorded but not served says `answered: false`, and commands say they
 were not executed. So do SQL Server batches, FTP commands, and MySQL and PostgreSQL
 statements (outcome `not_run`); a login among them has no decision. IMAP and POP3 commands
@@ -750,7 +755,7 @@ sequences contiguous across a clean restart and increasing across a simulated cr
 rsh-bus's in-memory JetStream double), `core_objects` (spool while the store is down and
 drain, full-spool policies, leftovers after restart, a node recording to rsh-store's
 in-memory double, credentials from files or environment and never shown), `raw_requests` (the stored raw requests and their marks; HTTP/2 trailers, reset uploads,
-leaving clients and interim answers), `s3_real` (below), `core_visibility`
+leaving clients, interim answers and requests the engine refuses), `s3_real` (below), `core_visibility`
 (dropped-event reports, budget-refusal events per source and window), `core_reload` (editing
 a document a service read rebuilds its decoy; other edits do not; a missing document rolls
 back), `core_node_token` (bearer token on a local HTTPS control plane, refused and missing
@@ -802,14 +807,22 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
 
 ## Known gaps
 
-- Delivery: a delivered world is checked and held (`Catalog::world(id)`), but no service takes
-  content from it yet. A world generated again is published at a node's next pull. A node without `node.state_dir` does not
-  pull the node catalogue. The HTTPS routes are exercised end to end by
+- Delivery: a world generated again is published at a node's next pull. A node without
+  `node.state_dir` does not pull the node catalogue. The HTTPS routes are exercised end to end by
   `rsh-api`'s tests, not against a deployed control plane.
 - HTTP/2: a request that carries no body gets no interim (1xx) answer, because `rsh-http2`
   gives such a request's handler no writer; its event says `interim_not_sent` with how many
   were due. A stream reset before its handler first ran may be only counted
   (`requests_not_handled`), without its content.
+- HTTP/2: a request the engine resets or refuses without an answer (over the stream limits,
+  or malformed where the persona does not name a `respond` reaction) has no event of its
+  own, because `rsh-http2` does not give its fields: it is only counted (`streams_refused`),
+  and what it held may be only in the session's recording.
+- HTTP/2: the body of a request the engine refuses is only in the session recording, and
+  `request_truncated` says so only when the request declared one (`content-length`).
+- The test `spoofed_flood_stays_within_budgets` (IKE) depends on the machine's speed and can
+  fail on a loaded one; the likely reason is that the fixture's half-open exchanges expire
+  (1.5 s) while the flood is still running.
 - The HTTP profile runtime keeps its counters and flows in the state store: a request whose
   state cannot be read or written is a miss (`state_unavailable`), not the profile's answer,
   and waits as long as the store takes to fail. So an HTTP decoy is not served as itself

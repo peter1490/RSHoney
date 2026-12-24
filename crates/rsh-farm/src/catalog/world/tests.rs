@@ -237,6 +237,40 @@ fn what_a_world_adds_to_a_filesystem_is_bounded() {
     assert!(sizes.iter().all(|s| *s <= 10), "{sizes:?}");
 }
 
+/// An account of the world never takes a number the manifest's own account files give
+/// somebody else: `ls -l` would show one for the other.
+#[test]
+fn account_numbers_the_manifest_uses_are_refused() {
+    let view = view();
+    let merge = |base: u32, gid: &str| {
+        let spec: files::WorldFiles = serde_yaml_ng::from_str(&format!(
+            "{{ roots: [file_trees], home: \"/home/{{account}}\", share: \"/srv/{{name}}\", \
+             accounts: {{ uid_base: {base}, shell: /bin/sh{gid} }} }}"
+        ))
+        .expect("spec");
+        let mut manifest = Manifest::from_yaml(
+            "rules: { flavor: unix, case_sensitive: true, dotdot: physical, \
+             max_component_len: 255, max_path_len: 4096, max_depth: 64, max_symlink_hops: 8, \
+             dir_link_count: subdirs_plus_two, block_size: 4096 }\n\
+             defaults: { file_mode: \"0644\", dir_mode: \"0755\", symlink_mode: \"0777\", uid: 0, \
+             gid: 0, owner: root, group: root, mtime: \"2026-01-01T00:00:00Z\", dir_size: 4096, \
+             first_inode: 2 }\n\
+             entries:\n\
+             \x20 - { path: /etc/passwd, type: file, content: { inline: \"pi:x:1000:1000::/home/pi:/bin/sh\\n\" } }\n\
+             \x20 - { path: /etc/group, type: file, content: { inline: \"staff:x:3001:\\n\" } }\n",
+        )
+        .expect("manifest");
+        files::merge(&view, &spec, &[Collection::FileTrees], &mut manifest, None).map(|_| ())
+    };
+    let why = merge(1000, "").expect_err("the uid of pi");
+    assert!(why.contains("uid 1000") && why.contains("pi"), "{why}");
+    let why = merge(3000, "").expect_err("the gid of staff");
+    assert!(why.contains("gid 3001") && why.contains("staff"), "{why}");
+    // Accounts that share a primary group take no group number of their own.
+    merge(3000, ", gid: 100").expect("a shared group");
+    merge(2000, "").expect("numbers above the manifest's");
+}
+
 #[test]
 fn an_attached_file_whose_token_has_no_value_is_not_served() {
     use rsh_world::model::{Attachment, DocumentRef, FolderKind};

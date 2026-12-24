@@ -68,6 +68,11 @@ rt.respond_with_extras(&view, &ctx, &extras).await;     // also check_head_with_
                                                         // respond_after_head_with_extras, respond_before_body_with_extras
 rt.end_session(&conn.session_id);                  // connection closed: drop its token exchanges
 let view = HttpRequestView::from_h2(&fields, body, body_len);  // HTTP/2 pseudo-headers mapped
+view.is_http2();                                   // selects as HTTP/1.1 keep-alive too (FORMAT.md §4.4)
+// The one anomaly spelling (kebab case) and the view of bytes no engine could delimit, the
+// shapes bundles are compiled against:
+anomaly_name(&engine_anomaly);                     // `bare_lf` -> "bare-lf"
+HttpRequestView::unparseable(&raw, &cause, &anomalies);
 rt.render_text("ssh_banner", &TextRequest { conn, actor, inputs }).await?;   // banners
 rt.seeded_files("pack-id", Some(&conn), Some(actor)).await?;                 // VFS content
 
@@ -139,7 +144,14 @@ trailers) }`, `Annotations { route_id, source exact|class|degraded, tier, layer,
   tool that wrote them, protected by the bundle signature.
 - Request forms (FORMAT.md §4.4) are tested for what they tell apart (`src/form.rs`) and for
   what a route with forms answers (`tests/runtime.rs`). Which forms a product treats alike is
-  not established here: a route answers the forms it lists and no other.
+  not established here: a route answers the forms it lists and no other, except that an HTTP/2
+  request takes the HTTP/1.1 keep-alive forms.
+- **HTTP/2** (FORMAT.md §4.4): routes, class rules, `version` conditions and the miss answer
+  take an HTTP/2 request as an HTTP/1.1 one on a kept connection. **Assumed**: no published
+  bundle was captured over HTTP/2. The farm has a test that compares two published bundles
+  over both (`crates/rsh-farm/tests/it/svc_http.rs`); it compares the decoy with itself, not
+  with the product.
+- No `HEAD` answer has a body, whatever the route says (RFC 9110 §9.3.2; tested on fixtures).
 - Matching, layering, flows, packs and misses are tested for the semantics in `FORMAT.md`
   only; whether those semantics are sufficient for a given product is for the compiler and the
   differential gate to establish.
@@ -180,10 +192,10 @@ lossless JSON round trip). After editing the fixture, regenerate its manifest wi
   (`services/http/plan.rs`) and the lab (`replica.rs`) over HTTP/1 only (no h2 mapping). The
   lab's compiler does not produce `interim/` files: a captured `100 Continue` becomes the
   connection policy's.
-- **HEAD**: without `head_as_get` a `HEAD` request is answered by whatever route matches it,
-  and a route that is not written for `HEAD` (a fallback, for instance) sends its body. With
-  it, an unmatched `HEAD` is selected as `GET` and no `HEAD` answer has a body; a product that
-  answers `HEAD` otherwise for some path needs a `HEAD` route there.
+- **HEAD**: without `head_as_get` a `HEAD` request is answered by whatever route matches it
+  (its head alone); a route not written for `HEAD` then lends it its status and headers. With
+  `head_as_get` an unmatched `HEAD` is selected as `GET`; a product that answers `HEAD`
+  otherwise for some path needs a `HEAD` route there.
 - **Token exchanges** in progress live in the `Runtime` (per process): a connection served by
   two nodes starts over. Callers should call `Runtime::end_session` when a connection closes.
 - **Handler effects** reach the runtime through `HandlerHost::call_with_effects` (the farm's
@@ -200,8 +212,12 @@ lossless JSON round trip). After editing the fixture, regenerate its manifest wi
 - **Random forms** `one_of`, `chars_range`, `bytes` draw from `Env` with a modulo reduction
   (a bias below 2⁻⁵² for the ranges allowed), as the older forms do.
 - **Layer wraps** rewrite headers of HTTP answers only (not raw answers, status or body).
-- **HTTP/2**: `HttpRequestView::from_h2` maps a decoded field list; there is no h2 engine
-  here and no condition on h2 frames or settings.
+- **HTTP/2**: there is no h2 engine here and no condition on h2 frames or settings. A product
+  that answers HTTP/2 otherwise than HTTP/1.1 (error texts, a status) cannot be expressed
+  beyond a `version` condition on `HTTP/2` listed first.
+- **`max_session_held_bytes`** is only read by the farm's HTTP service.
+- `rsh-lab` has its own `anomaly_name` and unparseable view; they match `anomaly_name` and
+  `HttpRequestView::unparseable` by inspection, not by shared code.
 - The render cache covers texts and seeded content of a `Runtime`; `TextTemplates` renders on
   every call.
 - Signature algorithms are delegated to the caller's `SignatureVerifier`.

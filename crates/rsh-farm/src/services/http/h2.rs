@@ -5,6 +5,8 @@
 //! * A request that is never handed over is recorded all the same, unanswered, with what had
 //!   arrived of it: its stream was reset or its connection ended first. So is an upload whose
 //!   body cannot be completed (the client closed its side); neither is shown to the profile.
+//! * A request the engine answers itself (a persona's `respond` reaction) is recorded from
+//!   the fields it gives; one it resets or refuses for a violation or a limit is counted.
 //! * A client that sends its requests and leaves at once resets the connection, and the
 //!   decoy's next write fails: what the client had sent before is read and handled all the
 //!   same, and what the engine writes from then on goes nowhere.
@@ -35,15 +37,15 @@ use rsh_fingerprint::http2::{
     Http2ClientPreface, Http2Limits, Http2Priority, akamai_string, http2_fingerprint_from_bytes,
 };
 use rsh_http2::{
-    AppliedReaction, ClientFingerprint, CloseReason, H2Event, H2Handler, H2Persona, H2Request,
-    ResponsePlan, ResponseWriter, StreamingRequest,
+    AppliedReaction, ClientFingerprint, CloseReason, DecodedField, H2Event, H2Handler, H2Persona,
+    H2Request, ResponsePlan, ResponseWriter, StreamMeta, StreamingRequest, Violation,
 };
 use rsh_profile::InterimResponse;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
 
 use super::plan;
-use super::session::{ExchangeIn, HeadReply, HttpSession, Reply};
+use super::session::{ExchangeIn, HeadReply, HttpSession, Reply, Unanswered, declares_body};
 use super::view;
 use crate::services::{SessionCtx, SessionEnd};
 
@@ -215,9 +217,9 @@ struct H2Front {
 }
 
 impl H2Front {
-    fn plan_of(&self, reply: Reply) -> ResponsePlan {
+    fn plan_of(&self, reply: Reply, head: bool) -> ResponsePlan {
         match reply {
-            Reply::Profile(p) => plan::to_h2(&p, self.max_frame),
+            Reply::Profile(p) => plan::to_h2(&p, self.max_frame, head),
             Reply::Twin(a) => plan::twin_to_h2(&a),
             Reply::Close => ResponsePlan::Close { delay_ms: 0 },
         }
@@ -239,6 +241,43 @@ impl H2Front {
         akamai(fp)
     }
 
+    /// A request the engine answered itself (the persona's `respond` reaction to a malformed
+    /// request) and never hands over: recorded from its fields, as a request the connection
+    /// policy answers over HTTP/1.1 is. The engine gives no body.
+    fn refused(&self, stream_id: u32, violation: Violation, status: u16, fields: &[DecodedField]) {
+        let mut v = view::from_h2_request(&H2Request {
+            stream_id,
+            fields: fields.to_vec(),
+            body: Bytes::new(),
+            trailers: Vec::new(),
+            meta: StreamMeta::default(),
+            anomalies: vec![violation],
+        });
+        let raw = view::h2_to_h1_bytes(&v);
+        // `authorization ` holds a password as well: read the names as the HTTP/1.1 parser
+        // does. What was sent stays in `raw`.
+        for (name, _) in &mut v.headers {
+            *name = name.slice_ref(name.trim_ascii());
+        }
+        self.session.unanswered(Unanswered {
+            key: u64::from(stream_id),
+            raw,
+            cut: declares_body(&v),
+            view: v,
+            head_raw: None,
+            h2: true,
+            cause: "policy",
+            answered: true,
+            status: Some(status),
+            counted: false,
+            judged: false,
+            credentials: Vec::new(),
+            body: None,
+            trailers: Vec::new(),
+            trailers_omitted: 0,
+        });
+    }
+
     /// Writes `interim` on the request's writer, each after its pause.
     async fn write_interim(writer: &ResponseWriter, interim: &[InterimResponse]) {
         for (pause, status, fields) in plan::interim_h2(interim) {
@@ -253,16 +292,16 @@ impl H2Front {
 
     /// The engine plan of `reply` for a request with a writer: the answer's interim
     /// responses first, the answer after what remains of its delay.
-    async fn answer(&self, reply: Reply, writer: &ResponseWriter) -> ResponsePlan {
+    async fn answer(&self, reply: Reply, writer: &ResponseWriter, head: bool) -> ResponsePlan {
         let Reply::Profile(mut p) = reply else {
-            return self.plan_of(reply);
+            return self.plan_of(reply, head);
         };
         if !p.interim.is_empty() {
             Self::write_interim(writer, &p.interim).await;
             p.delay = p.delay_after_interim();
             p.interim.clear();
         }
-        plan::to_h2(&p, self.max_frame)
+        plan::to_h2(&p, self.max_frame, head)
     }
 
     async fn upload(&self, stream: StreamingRequest) -> ResponsePlan {
@@ -272,6 +311,7 @@ impl H2Front {
             writer,
         } = stream;
         let key = u64::from(request.stream_id);
+        let is_head = is_head(&request);
         // Records the request if this future is dropped before handing it over.
         let mut guard = self.session.upload_guard(key);
         let head = view::from_h2(&request, Bytes::new(), 0);
@@ -283,7 +323,7 @@ impl H2Front {
             // The unread body stays with the engine.
             HeadReply::Early(p, _fate) => {
                 guard.disarm();
-                return self.answer(Reply::Profile(p), &writer).await;
+                return self.answer(Reply::Profile(p), &writer, is_head).await;
             }
             HeadReply::Read(interim) => Self::write_interim(&writer, &interim).await,
         }
@@ -309,6 +349,8 @@ impl H2Front {
             }
             return ResponsePlan::NoResponse;
         }
+        // What the body is charged stays charged until the request is handed over.
+        let _held = guard.collected.take_held();
         let streamed = std::mem::take(&mut guard.collected).finish(self.session.body_threshold());
         // The exchange records it from here: nothing is awaited in between.
         guard.disarm();
@@ -320,7 +362,7 @@ impl H2Front {
         ex.trailers_omitted = streamed.trailers_omitted;
         ex.streamed_body = (!streamed.in_kept).then(|| Mutex::new(streamed.body));
         let reply = self.session.exchange(ex).await;
-        self.answer(reply, &writer).await
+        self.answer(reply, &writer, is_head).await
     }
 
     async fn tunnel(&self, stream: StreamingRequest) -> ResponsePlan {
@@ -336,7 +378,7 @@ impl H2Front {
         // Nothing is read before the answer: the tunnel's bytes are recorded below.
         ex.streamed_body = Some(Mutex::default());
         let reply = self.session.exchange(ex).await;
-        let plan = self.answer(reply, &writer).await;
+        let plan = self.answer(reply, &writer, false).await;
         let r = match plan {
             ResponsePlan::Respond(r) if (200..300).contains(&r.status) => r,
             // Refused (or no answer): the engine sends the plan and ends the stream.
@@ -375,6 +417,12 @@ impl H2Front {
     }
 }
 
+fn is_head(request: &H2Request) -> bool {
+    request
+        .field(":method")
+        .is_some_and(|m| m.as_ref() == b"HEAD")
+}
+
 impl H2Handler for H2Front {
     fn handle<'a>(
         &'a self,
@@ -387,6 +435,7 @@ impl H2Handler for H2Front {
             let mut ex = ExchangeIn::new(u64::from(request.stream_id), &v, raw, true);
             // The engine takes only a plan for it, which has no interim responses.
             ex.interim_writable = false;
+            let is_head = is_head(&request);
             // A request the persona's server push promised: the decoy's own, not the
             // client's (no request event, no detection or authentication path).
             if let Some(from) = request.meta.pushed_from {
@@ -394,12 +443,12 @@ impl H2Handler for H2Front {
                     // No answer on the promised stream: the client's connection stays as it
                     // is (closing it, or a reset code, would be an answer of our own).
                     Reply::Close => ResponsePlan::NoResponse,
-                    reply => self.plan_of(reply),
+                    reply => self.plan_of(reply, is_head),
                 };
             }
             self.session.h2_request();
             let reply = self.session.exchange(ex).await;
-            self.plan_of(reply)
+            self.plan_of(reply, is_head)
         })
     }
 
@@ -448,11 +497,34 @@ impl H2Handler for H2Front {
             H2Event::StreamReset { stream_id, .. } => {
                 self.session.h2_reset(u64::from(*stream_id));
             }
+            H2Event::RequestRefused {
+                stream_id,
+                violation,
+                status,
+                fields,
+            } => self.refused(*stream_id, *violation, *status, fields),
             H2Event::Anomaly {
+                violation,
                 stream_id: Some(stream_id),
-                reaction: AppliedReaction::RstStream { .. },
+                reaction,
                 ..
-            } => self.session.h2_violation(u64::from(*stream_id)),
+            } => {
+                if matches!(reaction, AppliedReaction::RstStream { .. }) {
+                    self.session.h2_violation(u64::from(*stream_id));
+                }
+                // An answered one is a `RequestRefused` of its own.
+                if matches!(
+                    reaction,
+                    AppliedReaction::RstStream { .. }
+                        | AppliedReaction::Goaway { .. }
+                        | AppliedReaction::Close
+                ) {
+                    self.session.h2_stream_cost(*violation);
+                }
+            }
+            H2Event::AnomaliesSuppressed { violation, count } => {
+                self.session.h2_suppressed(*violation, *count);
+            }
             _ => {}
         }
     }

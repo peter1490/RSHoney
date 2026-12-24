@@ -120,6 +120,22 @@ pub struct Merged {
     pub largest: u64,
     /// Notes about content that was left out.
     pub warnings: Vec<String>,
+    /// Who the files of each account the world gives the filesystem belong to, by the
+    /// account name in lower case.
+    pub owners: BTreeMap<String, AccountOwner>,
+}
+
+/// The ids and names the files of one account carry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountOwner {
+    /// Name listings print for the owner.
+    pub name: String,
+    /// User id.
+    pub uid: u32,
+    /// Group id.
+    pub gid: u32,
+    /// Name listings print for the group, when it has one.
+    pub group: Option<String>,
 }
 
 /// Components of `path` in the manifest's syntax.
@@ -443,12 +459,16 @@ impl Accounts<'_> {
         e.uid = Some(login.uid);
         e.gid = Some(login.gid);
         e.owner = Some(login.name.clone());
-        // A group of its own is numbered and named like the user.
-        e.group = self
-            .groups
+        e.group = self.group_of(login);
+    }
+
+    /// The name of the login's group: a group of its own is numbered and named like the
+    /// user.
+    fn group_of(&self, login: &Login) -> Option<String> {
+        self.groups
             .get(&login.gid)
             .cloned()
-            .or_else(|| (login.gid == login.uid).then(|| login.name.clone()));
+            .or_else(|| (login.gid == login.uid).then(|| login.name.clone()))
     }
 }
 
@@ -521,6 +541,14 @@ fn add_accounts<'s>(
         .filter_map(|l| l.split(':').next())
         .map(str::to_lowercase)
         .collect();
+    // The numbers the manifest's own lines use: a world account of the same number would be
+    // shown as their owner, and the other way round.
+    let users: HashMap<u32, String> = accounts
+        .known
+        .values()
+        .map(|l| (l.uid, l.name.clone()))
+        .collect();
+    let taken_groups = accounts.groups.clone();
     for name in needed_accounts(view, selection) {
         if !account_ok(&name) || accounts.known.contains_key(&name.to_lowercase()) {
             continue;
@@ -528,6 +556,23 @@ fn add_accounts<'s>(
         let Some(login) = accounts.login(&name) else {
             continue;
         };
+        // A group of its own (`gid` absent) takes the account's number too.
+        let clash = users
+            .get(&login.uid)
+            .map(|other| ("uid", other))
+            .or_else(|| {
+                taken_groups
+                    .get(&login.gid)
+                    .filter(|group| lines.gid.is_none() && !group.eq_ignore_ascii_case(&name))
+                    .map(|group| ("gid", group))
+            });
+        if let Some((what, other)) = clash {
+            return Err(format!(
+                "world.accounts.uid_base gives {name} the {what} {}, which the manifest's own \
+                 account files give {other}: choose a uid_base above the ids they use",
+                login.uid
+            ));
+        }
         let display = view.display_name(&name).unwrap_or_default();
         let gecos: String = lines
             .gecos
@@ -1036,6 +1081,7 @@ pub fn merge(
             entries: 0,
             largest: 0,
             warnings: Vec::new(),
+            owners: BTreeMap::new(),
         },
         store: FillerStore::new(),
         max_entries: spec.max_entries.unwrap_or(DEFAULT_MAX_ENTRIES),
@@ -1061,6 +1107,17 @@ pub fn merge(
         add_shells(view, spec, &selection, &mut accounts, &mut b)?;
         add_logs(view, spec, &selection, &mut b)?;
         add_homes(view, spec, &selection, &mut accounts, &mut b)?;
+        for name in needed_accounts(view, &selection) {
+            if let Some(login) = accounts.login(&name) {
+                let owner = AccountOwner {
+                    group: accounts.group_of(&login),
+                    name: login.name,
+                    uid: login.uid,
+                    gid: login.gid,
+                };
+                b.out.owners.insert(name.to_lowercase(), owner);
+            }
+        }
     }
     let mut out = b.out;
     out.blobs = Arc::new(b.store);

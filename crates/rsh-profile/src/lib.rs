@@ -78,7 +78,7 @@ pub use plan::{
 };
 pub use range::byte_range;
 pub use render::StateTtls;
-pub use request::{HttpRequestView, canonical_target, host_name};
+pub use request::{HttpRequestView, UNPARSEABLE, anomaly_name, canonical_target, host_name};
 pub use runtime::{
     DecoyConfig, HeadCheck, HeadOutcome, RequestContext, Runtime, RuntimeDeps, SeededFile,
     TextRequest,

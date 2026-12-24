@@ -824,6 +824,8 @@ pub struct LimitsSpec {
     pub max_handler_state_keys: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_handler_state_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_session_held_bytes: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------------------------

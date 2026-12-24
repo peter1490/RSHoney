@@ -109,10 +109,11 @@ honeytokens: [ { id, kind, description? } ]  # §8.3
 miss: { fallback: <route-id>, tls_fallback: <route-id> }   # §7.4; `tls_fallback` optional
 canonical: CanonicalSpec                     # optional: spellings of one target, §7.2.1
 head_as_get: false                           # true: a HEAD no route answers is answered by the
-                                             # route a GET selects, and no HEAD answer has a body
+                                             # route a GET selects. No HEAD answer ever has a body.
 limits: { max_inspect_body, max_render_bytes, max_reflect_bytes, max_fields, max_headers, max_eval_depth,
           max_state_retries, max_auth_exchanges, max_auth_token_bytes,
-          max_handler_effects, max_handler_state_keys, max_handler_state_bytes }
+          max_handler_effects, max_handler_state_keys, max_handler_state_bytes,
+          max_session_held_bytes }            # held by the engine per connection (default 8 MiB)
 ```
 
 **Gate.** The checks are `tools`, `bytes`, `fingerprints`, `detectors`, `consistency`,
@@ -226,7 +227,7 @@ A condition is one single-key map (or a string for none). All byte comparisons a
 | `field` | `{ from: query\|form\|cookie\|param, name: ByteLit, present?: bool, value?: BytesMatch, fact?: [path] }` | first value of a query parameter, `application/x-www-form-urlencoded` field (percent-decoded, `+` as space), cookie, or path parameter; `fact`: the value is, byte for byte, one of these persona facts (each a scalar or a list of scalars), which tells an account the decoy has from one it has not. A decoy without such a fact is refused at instantiation |
 | `tls` | `bool` | the connection is TLS |
 | `sni` | BytesMatch | server name from the TLS handshake |
-| `anomaly` | string | the engine reported this parser anomaly (`bare-lf`, …) |
+| `anomaly` | string | the engine reported this parser anomaly (`bare-lf`, …): the engine's serde tag in kebab case (`anomaly_name`). Bytes it could not delimit as a request carry `unparseable`, the cause (`timeout`, `limit`, …) and the engine's anomalies |
 | `flow_state` | `{ flow, in: [state] }` | current state of the flow instance |
 | `flow_var` | `{ flow, var, int?: Range, text?: BytesMatch }` | value of a flow variable |
 | `auth` | `{ state: none\|accepted\|rejected\|challenged\|failed, extractor?: id, failure?: malformed\|unsupported\|mismatch\|stale\|replayed }` | verdict of the auth policy on credentials extracted from this request (§7.5): `none` no credential; `accepted` at least one accepted; `rejected` at least one and none accepted; `challenged` a token exchange calls for another leg (`${auth.challenge}` holds it); `failed` a token or Digest response was malformed, out of sequence, stale or for another realm. `failure` (only with `state: failed`) narrows `failed` to one kind (§7.5) |
@@ -325,6 +326,15 @@ forms:
 
 A `Connection` or `Expect` value longer than 256 bytes is of no listed form. At most 1024 forms
 per route. A route without `forms` answers any form.
+
+**HTTP/2.** A request over HTTP/2 (version `HTTP/2`) also takes what a route says of HTTP/1.1 on
+a connection that is kept: it is of a form whose version is `HTTP/1.1` and whose `connection` is
+absent or `keep-alive` (with the same `host`, `expect` and `body`; a body sent without
+`Content-Length` counts as one of its length), and a `version` condition that holds for
+`HTTP/1.1` holds for it. This applies to every route: exact, parametric, class and the miss
+answer. The engine drops the header fields HTTP/2 forbids (`Connection`, `Keep-Alive`,
+`Proxy-Connection`, `Transfer-Encoding`, `Upgrade`) from the answer. Nothing about HTTP/2 was
+captured: that a product answers it as it answers HTTP/1.1 is an assumption.
 
 ## 5. Variables
 
@@ -525,8 +535,9 @@ reason (`no_layer`, `no_route`, `unvalidated_class`, `uncaptured_form`, `handler
 nearest degraded answer: the remembered unvalidated class rule, else the `fallback` of the
 first layer that answered, else the `fallback` of the layer where the search stopped, else
 `miss.fallback`. `uncaptured_form` names a route that would have answered had the request been
-of one of its forms. The degraded answer to a `HEAD` is its head alone, whatever it was made
-from. When the selected route fails (handler, render, state), the degraded answer is
+of one of its forms. The answer to a `HEAD`, degraded or not, is its head alone, whatever it was
+made from: a `raw` answer is cut after its final head, and one without a status line is not sent
+at all. When the selected route fails (handler, render, state), the degraded answer is
 its layer's `fallback`, else `miss.fallback`. Over TLS `miss.tls_fallback`, when set, stands
 in for `miss.fallback`: a server whose error page names its port or scheme has one page per
 surface. Fallbacks must be profile routes. A degraded

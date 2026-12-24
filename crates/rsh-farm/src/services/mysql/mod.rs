@@ -395,7 +395,7 @@ impl MyHandler for MySession {
     fn on_event(&self, conn: &ConnInfo, event: &MyEvent) {
         if matches!(event.kind, MyEventKind::Credential { .. }) {
             self.on_credential(conn, event);
-        } else {
+        } else if !telemetry::ignored(&event.kind) {
             self.queue.push(event.clone());
         }
     }

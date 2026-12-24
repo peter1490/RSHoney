@@ -197,6 +197,11 @@ what its own documents say.
   group, so an FTP listing and `ls -l` name the same owner. Every account that has a line in
   `/etc/passwd` has its home directory, empty when the world gives it no files (its mode is
   `accounts.home_mode`, its date the hiring or creation date of the account).
+* An account number the manifest's own `/etc/passwd` or `/etc/group` already gives someone
+  else fails the build: set `accounts.uid_base` above them.
+* What a session creates belongs to the account that logged in (SSH, and FTP with
+  `filesystem.world`; over FTP an anonymous login gets the descriptor's `new_entries`
+  owner). On SSH a moved file or directory is saved as a rename.
 * The same file is the same bytes over SSH (SFTP, SCP and the shell), FTP and SMB only while
   each section leaves `max_file_bytes` and `filler` alone (files without text are generated
   from the world's seed, the file's tree and path, and its size). A shell command's own output
@@ -214,9 +219,9 @@ what its own documents say.
   mail), `max_entries` (50 000), 64 roots, 100 000 directory entries or principals.
 * Memory: the world's files are not held. A file without text is made when it is read, and the
   bytes made last are kept for the node (64 MiB, `catalog::world::content`). A shell, SFTP or
-  SCP session copies names and metadata (`filesystem.load.max_nodes` bounds them) and only the
-  bytes of what it changes (`load.max_bytes`): the bytes of an unchanged file are shared by
-  every session.
+  SCP session copies names and metadata (the whole finished tree has to fit
+  `filesystem.load.max_nodes`, or the build fails) and only the bytes of what it changes
+  (`load.max_bytes`): the bytes of an unchanged file are shared by every session.
 
 ## Credentials: `HoneyAuth`
 
@@ -340,6 +345,49 @@ token bucket. Services do nothing for this.
 | `tds` | `svc-tds` | `tds`, `mssql` (TCP) | rsh-proto-tds | pre-login and strict TLS through the farm's TLS personas; LOGIN7 and NTLM through `HoneyAuth`; recorded and captured answers; host statements stored, linked servers denied; see `src/services/tds/README.md` |
 | `postgres` | `svc-postgres` | `postgres`, `postgresql` (TCP; SSLRequest and TLS, GSSENC per descriptor) | rsh-proto-postgres | MD5 and SCRAM verified by `HoneyAuth`; host statements captured, never run; tables per actor; see `src/services/postgres/README.md` |
 | `mysql` | `svc-mysql` | `mysql` (TCP; SSL request and TLS) | rsh-proto-mysql | native and caching_sha2 verified by `HoneyAuth`; LOCAL INFILE never requested; OUTFILE, UDF and plugin statements captured; see `src/services/mysql/README.md` |
+
+### The `http` service: HTTP/2, request views and bounds
+
+- **HTTP/2** (ALPN `h2`, the profile's `h2_by_profile` persona). Requests are answered by the
+  same routes as HTTP/1.1: an HTTP/2 request takes the forms and `version` conditions of an
+  HTTP/1.1 request on a kept connection, class rules and the miss answer included
+  (rsh-profile `FORMAT.md` §4.4). The answer is the route's status, header fields (lower
+  case, without `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`,
+  `Upgrade` and `TE`) and body; no body for a `HEAD`. Assumed: no bundle was captured over
+  HTTP/2, so that a product answers it as HTTP/1.1 is not established.
+- **Anomaly names** reach profile conditions in one spelling (`rsh_profile::anomaly_name`,
+  kebab case). Bytes the HTTP/1 engine cannot delimit are shown as bundles are compiled
+  against (`unparseable`, the cause, the engine's anomalies), so their routes (413/414, the
+  reference's own 408) answer. The `anomalies` of an `rshoney.http` event have the same
+  spelling (`bare-lf`); events stored by an earlier version have the old one (`bare_lf`).
+- **Held bytes.** A connection holds at most `limits.max_session_held_bytes` of the profile
+  bundle (default 8 MiB) of HTTP/2 request views, upload bodies and requests kept until the
+  session ends. Past it a body is cut in what is held (it is still stored as it streams) or a
+  request is not held. Cut bytes are reported as `rshoney.anomaly` `held_bytes_dropped`,
+  requests that were not recorded as `unanswered_requests_dropped`. Replay history and the
+  publication queue have their own byte bounds.
+  Requests kept until the session ends (reset, abandoned, never answered) are not given back
+  before then and take at most half of the budget. Streams still open can fill all of it:
+  the body of a further request is then cut or empty in its view, so that profile rules and
+  credential extractors do not see it and its credential event has no password.
+
+`tests/it/svc_http.rs` has a test for each of these (two published bundles compared over
+HTTP/1.1 keep-alive and HTTP/2, two anomaly routes of the published phpMyAdmin bundle, the
+byte bound under reset and unfinished requests, and a login that follows reset uploads).
+
+Known gaps:
+
+- No node configuration for the held-bytes bound: only the bundle sets it.
+- Requests without a body are not charged: the h2 engine bounds what it holds of them by
+  concurrent streams and header list size.
+- Trailers of a profile's chunked answer are not sent over HTTP/2.
+- No HTTP/2 persona for the WordPress, phpMyAdmin and Tomcat profiles.
+- Interim responses of the profile are not sent to an HTTP/2 request without a body.
+- The captured Apache TLS persona offers only `http/1.1` in ALPN: a decoy with it does not
+  speak HTTP/2. The comparison test uses an illustrative TLS persona.
+- The published Apache bundle has no `miss.tls_fallback`: over TLS, a request form that was
+  not captured (a plain HTTP/1.1 GET of an unknown path without `Connection`) gets the error
+  page that names port 80.
 
 ## Engine hooks wired by the farm
 

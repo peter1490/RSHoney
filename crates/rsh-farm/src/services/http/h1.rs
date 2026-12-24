@@ -67,6 +67,7 @@ fn never_asked(
         cut,
         cause: "cancelled",
         answered: false,
+        status: None,
         counted: false,
         judged: false,
         credentials: Vec::new(),

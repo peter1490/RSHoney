@@ -1051,3 +1051,133 @@ interim:
     assert_eq!(not_sent("/favicon.ico"), Some(1));
     farm.stop().await;
 }
+
+/// A literal header field without indexing, name and value as they are (both short).
+fn literal_field(block: &mut Vec<u8>, name: &str, value: &str) {
+    block.push(0);
+    for s in [name, value] {
+        block.push(u8::try_from(s.len()).unwrap_or(0));
+        block.extend_from_slice(s.as_bytes());
+    }
+}
+
+/// Sends `out` over a new h2 connection, waits, closes and returns the events.
+async fn h2_raw(farm: &Farm, out: &[u8]) -> Vec<Value> {
+    let mut tls = tls_connect(farm.https_addr(), &[b"h2"]).await;
+    tls.write_all(out).await.unwrap_or_else(|e| panic!("{e}"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _ = tls.shutdown().await;
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), tls.read_to_end(&mut answer)).await;
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    events
+}
+
+/// A request the engine answers with its persona's own 400 page is an event all the same,
+/// with the status sent and what its fields hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_http2_request_the_engine_answers_itself_is_recorded() {
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(|c: &mut rsh_farm::config::NodeConfig, _| {
+            c.catalog.h2_personas.insert(
+                "illustrative-alpha".into(),
+                crate_dir().join("../../profiles/h2/nginx/1.30.9/persona.yaml"),
+            );
+        })),
+        ..FarmOpts::default()
+    })
+    .await;
+    // :method GET, :scheme https (indexed), :authority and :path as literals.
+    let block = |path: Option<&str>, fields: &[(&str, &str)]| {
+        let mut b = vec![0x82, 0x87, 0x01];
+        b.push(u8::try_from(HOST.len()).unwrap_or(0));
+        b.extend_from_slice(HOST.as_bytes());
+        if let Some(path) = path {
+            b.push(0x04);
+            b.push(u8::try_from(path.len()).unwrap_or(0));
+            b.extend_from_slice(path.as_bytes());
+        }
+        for (n, v) in fields {
+            literal_field(&mut b, n, v);
+        }
+        b
+    };
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    out.extend(frame(4, 0, 0, &[]));
+    // admin:hunter2
+    let auth = ("authorization", "Basic YWRtaW46aHVudGVyMg==");
+    out.extend(frame(
+        1,
+        0x5,
+        1,
+        &block(Some("/upper"), &[("X-A", "1"), auth]),
+    ));
+    out.extend(frame(1, 0x5, 3, &block(None, &[])));
+    out.extend(frame(1, 0x5, 5, &block(Some("/plain"), &[])));
+    // A name no server reads, with a password all the same: admin:swordfish
+    let spaced = ("authorization ", "Basic YWRtaW46c3dvcmRmaXNo");
+    out.extend(frame(1, 0x5, 7, &block(Some("/spaced"), &[spaced])));
+    let events = h2_raw(&farm, &out).await;
+    let http = request_events(&events);
+    assert_eq!(http.len(), 4, "{events:?}");
+    assert!(
+        http.iter()
+            .all(|e| !e.to_string().contains("YWRtaW46c3dvcmRmaXNo")),
+        "{http:?}"
+    );
+    let refused: Vec<&&Value> = http
+        .iter()
+        .filter(|e| str_at(e, "/rshoney/response/cause") == Some("policy"))
+        .collect();
+    assert_eq!(refused.len(), 3, "{http:?}");
+    for e in &refused {
+        assert_eq!(flag(e, "/rshoney/response/answered"), Some(true), "{e}");
+        let status = e.pointer("/http/response/status_code");
+        assert_eq!(status.and_then(Value::as_u64), Some(400), "{e}");
+    }
+    assert!(
+        refused
+            .iter()
+            .any(|e| str_at(e, "/url/path") == Some("/upper")),
+        "{http:?}"
+    );
+    let credentials = of_dataset(&events, "rshoney.credential");
+    assert_eq!(credentials.len(), 2, "{events:?}");
+    assert!(
+        credentials
+            .iter()
+            .all(|c| c.to_string().contains("\"admin\"")),
+        "{events:?}"
+    );
+    farm.stop().await;
+}
+
+/// Streams over the concurrency limit are reset before the decoy sees them: their number is
+/// reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http2_streams_over_the_limit_are_counted() {
+    let mut farm = Farm::start(FarmOpts::default()).await;
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    out.extend(frame(4, 0, 0, &[]));
+    // Eight uploads whose bodies never come; the persona allows four streams at once.
+    for i in 0..8u32 {
+        let mut block = vec![0x83, 0x87, 0x04, 2, b'/', b'u', 0x01];
+        block.push(u8::try_from(HOST.len()).unwrap_or(0));
+        block.extend_from_slice(HOST.as_bytes());
+        out.extend(frame(1, 0x4, i * 2 + 1, &block));
+    }
+    let events = h2_raw(&farm, &out).await;
+    assert_eq!(request_events(&events).len(), 4, "{events:?}");
+    let anomaly = of_dataset(&events, "rshoney.anomaly")
+        .into_iter()
+        .find(|e| str_at(e, "/rshoney/anomaly/code") == Some("streams_refused"))
+        .unwrap_or_else(|| panic!("{events:?}"));
+    let detail = str_at(anomaly, "/rshoney/anomaly/detail").unwrap_or_default();
+    assert!(detail.starts_with("4 "), "{detail}");
+    assert!(
+        detail.contains("concurrent-streams-exceeded: 4"),
+        "{detail}"
+    );
+    farm.stop().await;
+}
