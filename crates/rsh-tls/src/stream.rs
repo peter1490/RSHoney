@@ -58,10 +58,12 @@ pub enum RenegotiationOutcome {
 /// One renegotiation attempt, for telemetry.
 #[derive(Clone, Debug, Serialize)]
 pub struct RenegotiationEvent {
-    /// The renegotiation ClientHello as a handshake message (header included).
+    /// The renegotiation ClientHello as a handshake message (header included). The observer
+    /// gets all of it; the copy a stream keeps is cut where the connection's
+    /// [`MAX_EVENT_BYTES`] end.
     #[serde(with = "hexser::bytes")]
     pub client_hello_raw: Vec<u8>,
-    /// Its parsed fields, when it parsed.
+    /// Its parsed fields, when it parsed (and, on a stream's copy, was not cut).
     pub client_hello: Option<Box<ClientHelloInfo>>,
     /// The hello answers a `HelloRequest` of ours (`post_handshake.hello_request`).
     pub server_requested: bool,
@@ -72,6 +74,10 @@ pub struct RenegotiationEvent {
 
 /// Renegotiation events kept on a stream (later ones are still reported to the observer).
 const MAX_EVENTS: usize = 32;
+
+/// ClientHello bytes a stream keeps, those of all its events together. The client chooses how
+/// long a hello is and may send one refused hello after another on one connection.
+pub const MAX_EVENT_BYTES: usize = 16 * 1024;
 
 /// Time and randomness for a renegotiation when the handshake only had a borrowed
 /// [`Env`]: a generator seeded from that environment, and its clock at the end of the
@@ -220,6 +226,8 @@ pub struct TlsStream<S> {
     summary: TlsSummary,
     reneg: Reneg,
     events: Vec<RenegotiationEvent>,
+    /// The `client_hello_raw` bytes `events` holds.
+    event_bytes: usize,
     observer: Option<(Arc<dyn TlsObserver>, ConnInfo)>,
     max_renegotiations: u32,
     hs_fragment: usize,
@@ -285,6 +293,7 @@ impl<S: rsh_base::Io> TlsStream<S> {
         Self {
             reneg,
             events: Vec::new(),
+            event_bytes: 0,
             observer: ctx.observer,
             max_renegotiations: persona.limits.max_renegotiations,
             hs_fragment: conn.handshake_fragment(true),
@@ -341,7 +350,8 @@ impl<S> TlsStream<S> {
         &mut self.io
     }
 
-    /// Client-initiated renegotiation attempts seen so far (at most 32 are kept).
+    /// Client-initiated renegotiation attempts seen so far. At most 32 are kept, with
+    /// [`MAX_EVENT_BYTES`] of hello between them.
     pub fn renegotiations(&self) -> &[RenegotiationEvent] {
         &self.events
     }
@@ -682,14 +692,15 @@ impl<S> TlsStream<S> {
         Err(self.reaction_fail(&unexpected, "unexpected post-handshake message"))
     }
 
-    /// Reports a renegotiation attempt to the observer and keeps it (bounded).
+    /// Reports a renegotiation attempt to the observer and keeps it, bounded in number and
+    /// in bytes.
     fn record_event(
         &mut self,
         raw: &[u8],
         hello: Option<Box<ClientHelloInfo>>,
         outcome: RenegotiationOutcome,
     ) {
-        let event = RenegotiationEvent {
+        let mut event = RenegotiationEvent {
             client_hello_raw: raw.to_vec(),
             client_hello: hello,
             server_requested: std::mem::take(&mut self.reneg.requested),
@@ -699,6 +710,15 @@ impl<S> TlsStream<S> {
             observer.renegotiation(conn, &event);
         }
         if self.events.len() < MAX_EVENTS {
+            let room = MAX_EVENT_BYTES.saturating_sub(self.event_bytes);
+            if event.client_hello_raw.len() > room {
+                event.client_hello_raw.truncate(room);
+                event.client_hello_raw.shrink_to_fit();
+                event.client_hello = None;
+            }
+            self.event_bytes = self
+                .event_bytes
+                .saturating_add(event.client_hello_raw.len());
             self.events.push(event);
         }
     }

@@ -1,6 +1,7 @@
 //! Handshake-time connection driver: bounded record reading, handshake reassembly, flight
 //! packing as the persona dictates, and execution of reactions.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use rsh_base::Env;
@@ -104,7 +105,8 @@ pub(crate) struct Conn<'a, S> {
     /// The first flight is still being written (persona record-version rule applies).
     pub first_flight: bool,
     pub alert_sent: Option<(u8, AlertDescription)>,
-    pub client_hello: Option<Box<ClientHelloInfo>>,
+    /// The hello being served, shared with the handshake: it is never copied.
+    pub client_hello: Option<Arc<ClientHelloInfo>>,
     pub client_hello_raw: Option<Vec<u8>>,
     eof: bool,
     /// The client has sent at least one byte.

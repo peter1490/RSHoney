@@ -218,7 +218,7 @@ async fn accept_inner<S: rsh_base::Io>(
     let mut conn = Conn::new(io, persona, env);
     match run(&mut conn, identity, options.session_cache.as_deref()).await {
         Ok(est) => {
-            let ch = conn.client_hello.take().map(|b| *b);
+            let ch = conn.client_hello.take().map(Arc::unwrap_or_clone);
             let Some(ch) = ch else {
                 return Err(TlsError {
                     kind: TlsErrorKind::Internal {
@@ -314,7 +314,10 @@ async fn accept_inner<S: rsh_base::Io>(
             Err(TlsError {
                 kind: fail.kind,
                 client_bytes: std::mem::take(&mut conn.captured),
-                client_hello: conn.client_hello.take(),
+                client_hello: conn
+                    .client_hello
+                    .take()
+                    .map(|ch| Box::new(Arc::unwrap_or_clone(ch))),
                 client_hello_raw: conn.client_hello_raw.take(),
                 alert_sent: conn.alert_sent,
             })
@@ -474,7 +477,8 @@ async fn run<S: rsh_base::Io>(
         })?;
         conn.hello_version = stated;
         check_framing(persona, &ch)?;
-        conn.client_hello = Some(Box::new(ch.clone()));
+        let ch = Arc::new(ch);
+        conn.client_hello = Some(ch.clone());
         let version = choose_version(persona, &ch)?;
         check_oddities(conn, &ch, version)?;
         check_extensions_block(conn, &ch, version)?;
@@ -557,7 +561,8 @@ async fn run<S: rsh_base::Io>(
             return Err(fail);
         }
     };
-    conn.client_hello = Some(Box::new(ch.clone()));
+    let ch = Arc::new(ch);
+    conn.client_hello = Some(ch.clone());
     check_framing(persona, &ch)?;
     conn.hello_version = stated.or(conn.hello_version);
 

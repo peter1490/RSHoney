@@ -1,5 +1,6 @@
 //! The work a hello asks for grows with its size, not with the product of two counts its
-//! sender chooses: lists repeated as far as their length fields allow, side by side.
+//! sender chooses: lists repeated as far as their length fields allow, side by side. The
+//! memory a parsed hello holds is bounded too.
 //!
 //! The bounds are generous (they hold on a loaded machine), and what they guard against takes
 //! many times as long.
@@ -7,9 +8,9 @@
 use std::time::{Duration, Instant};
 
 use crate::codes::ext;
-use crate::hello::{ClientHelloInfo, HelloAnomaly};
+use crate::hello::{ClientHelloInfo, HelloAnomaly, MAX_LISTED_ENTRIES};
 use crate::negotiate as neg;
-use crate::persona::{Reaction, TlsPersona};
+use crate::persona::{Preference, Reaction, TlsPersona};
 use crate::scenario_tests::{identity, interop};
 
 const BOUND: Duration = Duration::from_secs(5);
@@ -142,7 +143,8 @@ fn server_names_beside_protocols_cost_no_product() {
     );
     within_bound("names by protocols", || {
         let hello = parse(&body);
-        assert_eq!(hello.alpn.len(), 10_000);
+        assert_eq!(hello.alpn_names().count(), 10_000);
+        assert_eq!(hello.alpn.len(), MAX_LISTED_ENTRIES);
         assert_eq!(
             hello.anomalies,
             [HelloAnomaly::InvalidServerName, HelloAnomaly::NonUtf8Alpn]
@@ -210,4 +212,144 @@ fn a_flight_of_many_records_is_read_once() {
     let (flight, _, used) = read.expect("a flight");
     assert_eq!((flight.record_sizes.len(), used), (8015, answer.len()));
     assert!(took < BOUND, "{took:?}");
+}
+
+/// Heap bytes a parsed hello holds. Every field is named, so that a new one has to be counted.
+pub(crate) fn held(ch: &ClientHelloInfo) -> usize {
+    let ClientHelloInfo {
+        record_version: _,
+        legacy_version: _,
+        random,
+        session_id,
+        cipher_suites,
+        compression_methods,
+        extensions,
+        supported_versions,
+        supported_groups,
+        ec_point_formats,
+        signature_algorithms,
+        signature_algorithms_cert,
+        sni,
+        alpn,
+        key_shares,
+        psk_key_exchange_modes,
+        max_fragment_length: _,
+        anomalies,
+        has_extension_block: _,
+        oddities: _,
+    } = ch;
+    // What an allocation of a few bytes costs at least.
+    let block = |capacity: usize| if capacity == 0 { 0 } else { capacity.max(32) };
+    fn slots<T>(list: &Vec<T>) -> usize {
+        list.capacity() * size_of::<T>()
+    }
+    block(random.capacity())
+        + block(session_id.capacity())
+        + slots(cipher_suites)
+        + block(compression_methods.capacity())
+        + slots(extensions)
+        + extensions
+            .iter()
+            .map(|e| block(e.data.capacity()))
+            .sum::<usize>()
+        + slots(supported_versions)
+        + slots(supported_groups)
+        + block(ec_point_formats.capacity())
+        + slots(signature_algorithms)
+        + slots(signature_algorithms_cert)
+        + sni.as_ref().map_or(0, |s| block(s.capacity()))
+        + slots(alpn)
+        + alpn.iter().map(|a| block(a.capacity())).sum::<usize>()
+        + slots(key_shares)
+        + key_shares
+            .iter()
+            .map(|k| block(k.key_exchange.capacity()))
+            .sum::<usize>()
+        + block(psk_key_exchange_modes.capacity())
+        + slots(anomalies)
+}
+
+/// An ALPN extension with these names.
+fn alpn_of<'a>(names: impl Iterator<Item = &'a str>) -> (u16, Vec<u8>) {
+    let list: Vec<u8> = names
+        .flat_map(|n| [&[n.len() as u8][..], n.as_bytes()].concat())
+        .collect();
+    (ext::ALPN, vec16(&list))
+}
+
+/// A key share extension with a one-byte key for each group.
+fn shares_of(groups: impl Iterator<Item = u16>) -> (u16, Vec<u8>) {
+    let list: Vec<u8> = groups
+        .flat_map(|g| [&g.to_be_bytes()[..], &[0, 1, 9]].concat())
+        .collect();
+    (ext::KEY_SHARE, vec16(&list))
+}
+
+#[test]
+fn a_maximum_size_hello_holds_little_more_than_its_bytes() {
+    let names = alpn_of(std::iter::repeat_n("a", 31_000));
+    let shares = shares_of((0..13_000).map(|i| 0x1000 + i));
+    for (what, extension) in [("ALPN names", names), ("key shares", shares)] {
+        let hello = body(&[0x002f], &[extension]);
+        assert!(hello.len() > 60_000, "{what}");
+        let parsed = parse(&hello);
+        let bytes = held(&parsed);
+        assert!(bytes < 2 * hello.len(), "{what}: {bytes}");
+        assert!(parsed.alpn.len() <= MAX_LISTED_ENTRIES, "{what}");
+        assert!(parsed.key_shares.len() <= MAX_LISTED_ENTRIES, "{what}");
+    }
+    // Each extension is kept by itself, at up to 64 bytes for 5 on the wire: the most a hello
+    // can make the parsed fields hold.
+    for data in [&[][..], &[7][..]] {
+        let count = 0xffff_usize / (4 + data.len());
+        let extensions: Vec<(u16, Vec<u8>)> = (0..count)
+            .map(|i| (0x1000 + i as u16, data.to_vec()))
+            .collect();
+        let bytes = held(&parse(&body(&[0x002f], &extensions)));
+        assert!(bytes < 1 << 20, "{count} extensions: {bytes}");
+    }
+}
+
+/// The lists copied into the parsed fields are cut; what is negotiated is read from all of
+/// each.
+#[test]
+fn an_entry_past_the_copied_ones_still_counts() {
+    let mut persona = interop();
+    persona.alpn.protocols = vec!["h2".to_owned(), "http/1.1".to_owned()];
+    let names = std::iter::repeat_n("zz", 100).chain(["http/1.1", "h2"]);
+    let groups = body(&[0x1301], &[alpn_of(names)]);
+    let parsed = parse(&groups);
+    assert_eq!(parsed.alpn.len(), MAX_LISTED_ENTRIES);
+    for (preference, want) in [(Preference::Server, "h2"), (Preference::Client, "http/1.1")] {
+        persona.alpn.preference = preference;
+        let Ok((picked, _)) = neg::pick_alpn(&persona, &parsed) else {
+            panic!("no overlap");
+        };
+        assert_eq!(picked.as_deref(), Some(want.as_bytes()), "{preference:?}");
+    }
+
+    // A hundred shares of groups nobody implements, then x25519.
+    let unknown = || (0..100).map(|i| 0x1000 + i);
+    let listed = |groups: Vec<u16>| (ext::SUPPORTED_GROUPS, list16(groups.into_iter()));
+    let all: Vec<u16> = unknown().chain([29]).collect();
+    let hello = parse(&body(
+        &[0x1301],
+        &[listed(all), shares_of(unknown().chain([29]))],
+    ));
+    assert_eq!(hello.key_shares.len(), MAX_LISTED_ENTRIES);
+    assert!(matches!(
+        crate::tls13::decide_group(&persona, &hello),
+        crate::tls13::GroupDecision::Share(29)
+    ));
+    persona.reactions.unlisted_key_share = Some(Reaction::Close);
+    assert!(crate::tls13::check_key_shares(&persona, &hello).is_ok());
+    // The one share of a group the hello does not list comes last.
+    let hello = parse(&body(
+        &[0x1301],
+        &[
+            listed(unknown().collect()),
+            shares_of(unknown().chain([29])),
+        ],
+    ));
+    assert!(crate::tls13::check_key_shares(&persona, &hello).is_err());
 }

@@ -2,6 +2,7 @@
 //! resumption (`psk_dhe_ke`) when the persona asks for it. 0-RTT is refused.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use crate::codec::{Writer, handshake_message};
 use crate::codes::ExtensionType;
@@ -118,7 +119,7 @@ pub(crate) fn decide_group(persona: &TlsPersona, ch: &ClientHelloInfo) -> GroupD
         return decide_by_tuples(persona, ch);
     }
     let common = neg::common_groups(persona, ch);
-    let shares: Vec<u16> = ch.key_shares.iter().map(|k| k.group.0).collect();
+    let shares: Vec<u16> = ch.offered_shares().map(|(g, _)| g).collect();
     let Some(best) = common.first().copied() else {
         return GroupDecision::None;
     };
@@ -158,7 +159,7 @@ fn decide_by_tuples(persona: &TlsPersona, ch: &ClientHelloInfo) -> GroupDecision
             .map(|g| vec![g.0]),
     );
     let listed: Vec<u16> = ch.supported_groups.iter().map(|g| g.0).collect();
-    let shares: Vec<u16> = ch.key_shares.iter().map(|k| k.group.0).collect();
+    let shares: Vec<u16> = ch.offered_shares().map(|(g, _)| g).collect();
     let order = neg::equal_order(persona);
     for tuple in &tuples {
         let candidates = neg::ordered_common(tuple, &listed, order);
@@ -214,7 +215,7 @@ pub(crate) fn check_key_shares(persona: &TlsPersona, ch: &ClientHelloInfo) -> Re
         Some(reaction) if *reaction != Reaction::Continue => {
             // Both lists are the client's: a set, so that the work is their sum.
             let listed: HashSet<u16> = ch.supported_groups.iter().map(|g| g.0).collect();
-            if ch.key_shares.iter().all(|k| listed.contains(&k.group.0)) {
+            if ch.offered_shares().all(|(g, _)| listed.contains(&g)) {
                 Ok(())
             } else {
                 Err(Fail::react(TlsErrorKind::BadKeyExchange, reaction))
@@ -288,7 +289,7 @@ fn ends_its_record<S: rsh_base::Io>(conn: &Conn<'_, S>) -> Result<(), Fail> {
 pub(crate) async fn handshake<S: rsh_base::Io>(
     conn: &mut Conn<'_, S>,
     identity: &ServerIdentity,
-    first: ClientHelloInfo,
+    first: Arc<ClientHelloInfo>,
     cache: Option<&SessionCache>,
 ) -> Result<Established, Fail> {
     let persona = conn.persona;
@@ -386,8 +387,9 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
             let ch2 =
                 crate::server::parse_hello(persona, raw2.get(4..).unwrap_or(&[]), record_version)
                     .map_err(|(fail, _)| fail)?;
+            let ch2 = Arc::new(ch2);
             conn.early_data_budget = 0;
-            conn.client_hello = Some(Box::new(ch2.clone()));
+            conn.client_hello = Some(ch2.clone());
             conn.client_hello_raw = Some(raw2.clone());
             ends_its_record(conn)?;
             // What is refused of a first ClientHello is refused of the second.
@@ -402,7 +404,7 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
                     &persona.reactions.bad_key_exchange,
                 )
             };
-            if !ch2.key_shares.iter().any(|k| k.group.0 == g)
+            if !ch2.offered_shares().any(|(k, _)| k == g)
                 || !ch2.supported_versions.iter().any(|v| v.0 == 0x0304)
                 || !ch2.offers_suite(suite.code)
             {
@@ -455,10 +457,9 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
         }
     };
 
-    let share = ch
-        .key_shares
-        .iter()
-        .find(|k| k.group.0 == group)
+    let (_, share) = ch
+        .offered_shares()
+        .find(|(g, _)| *g == group)
         .ok_or_else(|| {
             Fail::react(
                 TlsErrorKind::BadKeyExchange,
@@ -473,13 +474,12 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
         .as_ref()
         .map(|d| usize::from(d.exponent_bits))
         .unwrap_or(0);
-    let (server_share, shared) = kx::respond13(group, &share.key_exchange, exponent_bits, env)
-        .map_err(|_| {
-            Fail::react(
-                TlsErrorKind::BadKeyExchange,
-                &persona.reactions.bad_key_exchange,
-            )
-        })?;
+    let (server_share, shared) = kx::respond13(group, share, exponent_bits, env).map_err(|_| {
+        Fail::react(
+            TlsErrorKind::BadKeyExchange,
+            &persona.reactions.bad_key_exchange,
+        )
+    })?;
 
     let mut server_random = [0u8; 32];
     env.fill_random(&mut server_random);
@@ -839,9 +839,6 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
     if let Some(l) = rsl {
         // RFC 8449: the limit counts the content type byte in TLS 1.3.
         max_fragment = max_fragment.min(l.saturating_sub(1));
-    }
-    if hello_retry {
-        conn.client_hello = Some(Box::new(ch.clone()));
     }
     Ok(Established {
         version: 0x0304,

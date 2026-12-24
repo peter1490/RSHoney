@@ -151,13 +151,12 @@ pub(crate) fn pick_alpn(
     let pick = match rules.preference {
         Preference::Server => ours
             .iter()
-            .find(|p| ch.alpn_raw.iter().any(|c| c == *p))
+            .find(|p| ch.alpn_names().any(|c| c == **p))
             .map(|p| p.to_vec()),
         Preference::Client => ch
-            .alpn_raw
-            .iter()
-            .find(|c| ours.contains(&c.as_slice()))
-            .cloned(),
+            .alpn_names()
+            .find(|c| ours.contains(c))
+            .map(<[u8]>::to_vec),
     };
     let mut warning = None;
     if pick.is_none() {

@@ -57,7 +57,14 @@ pub enum HelloAnomaly {
     },
 }
 
-/// A parsed ClientHello. Everything an attacker sent, in the order they sent it.
+/// Entries of one list a client chooses the length of that are copied into the parsed fields
+/// ([`ClientHelloInfo::alpn`], [`ClientHelloInfo::key_shares`]). A copy costs many times what
+/// an entry takes on the wire; real clients send a handful.
+pub const MAX_LISTED_ENTRIES: usize = 64;
+
+/// A parsed ClientHello: what the client sent, in the order it sent it. `extensions` has every
+/// extension whole; of the lists read out of their bodies, `alpn` and `key_shares` stop after
+/// [`MAX_LISTED_ENTRIES`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHelloInfo {
     /// Version in the header of the first record.
@@ -90,9 +97,10 @@ pub struct ClientHelloInfo {
     pub signature_algorithms_cert: Vec<SignatureScheme>,
     /// First `host_name` of `server_name`, when it is valid UTF-8.
     pub sni: Option<String>,
-    /// ALPN protocol names (lossy UTF-8; raw bytes are in `extensions`).
+    /// ALPN protocol names (lossy UTF-8; raw bytes are in `extensions`), the first
+    /// [`MAX_LISTED_ENTRIES`] of them.
     pub alpn: Vec<String>,
-    /// TLS 1.3 key shares in wire order.
+    /// TLS 1.3 key shares in wire order, the first [`MAX_LISTED_ENTRIES`] of them.
     pub key_shares: Vec<KeyShareEntry>,
     /// `psk_key_exchange_modes` in wire order.
     #[serde(with = "hexser::bytes")]
@@ -101,9 +109,6 @@ pub struct ClientHelloInfo {
     pub max_fragment_length: Option<u8>,
     /// Oddities that did not prevent parsing.
     pub anomalies: Vec<HelloAnomaly>,
-    /// ALPN protocol names as raw bytes (not serialised: in `extensions`).
-    #[serde(skip)]
-    pub(crate) alpn_raw: Vec<Vec<u8>>,
     /// The hello had an extensions block, possibly an empty one.
     #[serde(skip)]
     pub(crate) has_extension_block: bool,
@@ -194,6 +199,21 @@ impl ClientHelloInfo {
             .map(|e| e.data.as_slice())
     }
 
+    /// Every ALPN protocol name as sent, read from the extension: what is negotiated from a
+    /// list of any length costs no memory beyond the bytes of the hello.
+    pub(crate) fn alpn_names(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        let mut extension = Reader::new(self.extension(ext::ALPN).unwrap_or(&[]));
+        let mut names = Reader::new(extension.vec16().unwrap_or(&[]));
+        std::iter::from_fn(move || names.vec8())
+    }
+
+    /// Every key share as sent, group and public key, read from the extension.
+    pub(crate) fn offered_shares(&self) -> impl Iterator<Item = (u16, &[u8])> + '_ {
+        let mut extension = Reader::new(self.extension(ext::KEY_SHARE).unwrap_or(&[]));
+        let mut shares = Reader::new(extension.vec16().unwrap_or(&[]));
+        std::iter::from_fn(move || Some((shares.u16()?, shares.vec16()?)))
+    }
+
     pub(crate) fn offers_suite(&self, s: u16) -> bool {
         self.cipher_suites.iter().any(|c| c.0 == s)
     }
@@ -264,7 +284,6 @@ impl ClientHelloInfo {
             psk_key_exchange_modes: Vec::new(),
             max_fragment_length: None,
             anomalies: vec![HelloAnomaly::Sslv2Framing],
-            alpn_raw: Vec::new(),
             has_extension_block: false,
             oddities: Oddities::default(),
         })
@@ -319,7 +338,6 @@ impl ClientHelloInfo {
             psk_key_exchange_modes: Vec::new(),
             max_fragment_length: None,
             anomalies: Vec::new(),
-            alpn_raw: Vec::new(),
             has_extension_block: false,
             oddities: Oddities::default(),
         };
@@ -477,8 +495,9 @@ impl ClientHelloInfo {
                     if std::str::from_utf8(p).is_err() {
                         self.note(HelloAnomaly::NonUtf8Alpn);
                     }
-                    self.alpn.push(String::from_utf8_lossy(p).into_owned());
-                    self.alpn_raw.push(p.to_vec());
+                    if self.alpn.len() < MAX_LISTED_ENTRIES {
+                        self.alpn.push(String::from_utf8_lossy(p).into_owned());
+                    }
                 }
             }
             ext::SUPPORTED_VERSIONS => {
@@ -504,10 +523,12 @@ impl ClientHelloInfo {
                     if key.is_empty() {
                         return Err(bad());
                     }
-                    self.key_shares.push(KeyShareEntry {
-                        group: NamedGroup(group),
-                        key_exchange: key.to_vec(),
-                    });
+                    if self.key_shares.len() < MAX_LISTED_ENTRIES {
+                        self.key_shares.push(KeyShareEntry {
+                            group: NamedGroup(group),
+                            key_exchange: key.to_vec(),
+                        });
+                    }
                 }
             }
             ext::PSK_KEY_EXCHANGE_MODES => {

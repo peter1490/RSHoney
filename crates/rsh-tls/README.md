@@ -30,10 +30,11 @@ SessionCache::new(capacity);   // shared, FIFO-evicted: TLS ≤ 1.2 sessions and
 
 // TlsStream<S>: AsyncRead + AsyncWrite. Also summary(), get_ref(), get_mut(),
 //   renegotiations() -> &[RenegotiationEvent] (raw and parsed ClientHello, outcome, and
-//   `server_requested`: it answers our HelloRequest), renegotiation_count().
+//   `server_requested`: it answers our HelloRequest; bounded, see "What a hello can make the
+//   engine hold"), renegotiation_count().
 // HandshakeInfo (Serialize): client_hello_raw, client_hello: ClientHelloInfo (every field in
-//   wire order: versions, suites, extensions, groups, sig algs, SNI, ALPN, key shares,
-//   anomalies), initial_client_hello_raw (after HRR), server_hello_raw, hello_retry, version,
+//   wire order: versions, suites, extensions, groups, sig algs, SNI, the first 64 ALPN names
+//   and key shares, anomalies), initial_client_hello_raw (after HRR), server_hello_raw, hello_retry, version,
 //   cipher_suite, group, signature_scheme, alpn, sni, sni_matched, extended_master_secret,
 //   resumed, secure_renegotiation, summary: rsh_base::TlsSummary. For a hello in the SSL 2.0
 //   framing client_hello_raw is the whole record with its two-byte header, and
@@ -243,6 +244,17 @@ A session whose server name is over 255 bytes is not kept, so it never resumes. 
 shared by all clients: one that makes enough handshakes pushes out everyone's sessions, and an
 older ticket then gets a full handshake. A server that keeps the session inside the ticket
 would still resume it, so a client can tell the two apart.
+
+### What a hello can make the engine hold
+
+- ALPN names and key shares are copied into `ClientHelloInfo` up to 64 of each
+  (`hello::MAX_LISTED_ENTRIES`); all of them are in `extensions`, and negotiation reads all of
+  them from there. The parsed hello is shared during the handshake, not copied.
+- Extensions are kept one by one: a hello made of thousands of tiny ones holds up to about
+  1 MiB of parsed fields until the handshake ends.
+- A stream keeps at most 32 renegotiation events, with 16 KiB (`stream::MAX_EVENT_BYTES`) of
+  ClientHello between them. An event past that budget keeps what of its hello still fits and
+  no parsed fields. The observer is told each one whole.
 
 ### Record boundaries, and alerts about the client's flight
 
