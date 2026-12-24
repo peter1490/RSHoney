@@ -46,6 +46,11 @@ pub const BUILTINS: &[&str] = &[
     "tr",
     "awk",
     "base64",
+    "base32",
+    "truncate",
+    "shred",
+    "su",
+    "sudo",
     "touch",
     "mkdir",
     "rm",
@@ -96,11 +101,73 @@ pub const BUILTINS: &[&str] = &[
     "sha256sum",
     "od",
     "hexdump",
+    "xxd",
+    "strings",
     "umask",
     "ulimit",
     "alias",
     "unalias",
     "date",
+    "uname",
+    "whoami",
+    "id",
+    "groups",
+    "hostname",
+    "nproc",
+    "getconf",
+    "free",
+    "df",
+    "du",
+    "uptime",
+    "mount",
+    "w",
+    "who",
+    "users",
+    "ps",
+    "top",
+    "pgrep",
+    "pidof",
+    "pkill",
+    "killall",
+    "find",
+    "chpasswd",
+    "passwd",
+    "useradd",
+    "adduser",
+    "openssl",
+    "userdel",
+    "usermod",
+    "groupadd",
+    "getent",
+    "crontab",
+    "chown",
+    "chgrp",
+    "chattr",
+    "lsattr",
+    "basename",
+    "dirname",
+    "readlink",
+    "realpath",
+    "rev",
+    "tac",
+    "nl",
+    "paste",
+    "cksum",
+    "timeout",
+    "nice",
+    "setsid",
+    "stdbuf",
+    "ionice",
+    "mktemp",
+    "sync",
+    "clear",
+    "yes",
+    "printenv",
+    "arch",
+    "logname",
+    "times",
+    "shopt",
+    "time",
 ];
 
 /// A shell dialect (bash on a distribution, busybox `ash` on an appliance…).
@@ -268,6 +335,10 @@ pub struct LsSpec {
     /// Blank line between directory listings.
     #[serde(default = "yes")]
     pub blank_between: bool,
+    /// `-h` sizes with one decimal, rounded to nearest, at every magnitude (BusyBox),
+    /// rather than GNU's two significant digits rounded up.
+    #[serde(default)]
+    pub human_one_decimal: bool,
 }
 
 fn yes() -> bool {
@@ -286,6 +357,8 @@ pub struct EchoSpec {
     pub hex_escapes: bool,
     /// `\NNN` is an octal escape, without the leading `0` of `\0NNN`.
     pub octal_without_zero: bool,
+    /// The letters that are options (all of `neE` when unset; dash takes only `n`).
+    pub option_letters: Option<String>,
 }
 
 impl Default for EchoSpec {
@@ -295,6 +368,7 @@ impl Default for EchoSpec {
             options: true,
             hex_escapes: true,
             octal_without_zero: false,
+            option_letters: None,
         }
     }
 }

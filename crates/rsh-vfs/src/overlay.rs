@@ -5,7 +5,7 @@
 //! recreated directories stay opaque (`lower: None`) and how renamed base directories keep
 //! their content (`lower` points at the original). A whiteout hides a lower entry.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use base64::Engine as _;
 use bytes::Bytes;
@@ -782,6 +782,24 @@ impl OverlayState {
     }
 
     /// Number of entries a copy-up of `keys` would add (upper bound for quota checks).
+    /// Copies of the file contents above `limit` that the blob store has not been given.
+    pub(crate) fn unstored_content(&self, limit: u64) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        let mut take = |f: &OvFile| {
+            if let FileContent::Owned(v) = &f.content
+                && len64(v.len()) > limit
+                && f.stored_as.is_none()
+            {
+                out.push(Bytes::copy_from_slice(v));
+            }
+        };
+        collect_files(&self.root, &[], &mut |_, f| take(f));
+        for inode in self.inodes.values() {
+            take(&inode.file);
+        }
+        out
+    }
+
     pub(crate) fn copy_up_cost(&self, keys: &[String]) -> u64 {
         let mut cur = &self.root;
         for (i, k) in keys.iter().enumerate() {
@@ -1251,16 +1269,28 @@ fn snap_streams(streams: &Option<StreamMap>) -> Option<Vec<SnapStream>> {
     })
 }
 
-/// Saves owned content above `limit` to the blob store (once per content).
-async fn externalise(f: &mut OvFile, limit: u64, blobs: &dyn BlobStore) -> Result<(), String> {
+/// Saves owned content above `limit` to the blob store (once per content). What `stored`
+/// names is already there.
+async fn externalise(
+    f: &mut OvFile,
+    limit: u64,
+    blobs: &dyn BlobStore,
+    stored: &HashSet<Sha256>,
+) -> Result<(), String> {
     if let FileContent::Owned(v) = &f.content
         && len64(v.len()) > limit
         && f.stored_as.is_none()
     {
-        let sha = blobs
-            .put(Bytes::copy_from_slice(v))
-            .await
-            .map_err(|e| e.to_string())?;
+        let known = (!stored.is_empty())
+            .then(|| Sha256::digest(v))
+            .filter(|sha| stored.contains(sha));
+        let sha = match known {
+            Some(sha) => sha,
+            None => blobs
+                .put(Bytes::copy_from_slice(v))
+                .await
+                .map_err(|e| e.to_string())?,
+        };
         f.stored_as = Some(sha);
     }
     Ok(())
@@ -1274,6 +1304,7 @@ pub(crate) async fn snapshot(
     world: &str,
     externalise_over: Option<u64>,
     blobs: &dyn BlobStore,
+    stored: &HashSet<Sha256>,
 ) -> Result<OverlaySnapshot, String> {
     // Externalise first (needs mutable access to remember what was stored).
     if let Some(limit) = externalise_over {
@@ -1292,11 +1323,11 @@ pub(crate) async fn snapshot(
                 ..
             }) = st.node_mut(base, &path)
             {
-                externalise(f, limit, blobs).await?;
+                externalise(f, limit, blobs, stored).await?;
             }
         }
         for inode in st.inodes.values_mut() {
-            externalise(&mut inode.file, limit, blobs).await?;
+            externalise(&mut inode.file, limit, blobs, stored).await?;
         }
     }
     let mut entries = Vec::new();

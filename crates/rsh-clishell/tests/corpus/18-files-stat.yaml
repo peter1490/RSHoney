@@ -1,0 +1,55 @@
+# Looking at files.
+group: files
+cases:
+  - ls
+  - ls -a
+  - ls -la /etc/ssh
+  - ls -l /etc/passwd /etc/shadow /etc/group
+  - ls -1 /
+  - ls -d /tmp /var/tmp /dev/shm
+  - ls -ld /tmp
+  - ls -lh /usr/bin/bash
+  - ls -l /bin /sbin /lib
+  - ls -t /etc | head -n 1 | wc -l
+  - ls -S /etc | head -n 3
+  - ls -r /etc/ssh
+  - ls -R /etc/ssh
+  - ls -i /etc/hostname | awk '{print $2}'
+  - ls -m /etc/ssh
+  - ls -F /etc/ssh
+  - ls /dev/null /dev/zero /dev/urandom /dev/shm
+  - ls -l /dev/null
+  - cat /dev/null
+  - stat /etc/passwd
+  - stat -c '%a' /etc/shadow
+  - stat -c '%U %G %s %y' /etc/hostname
+  - stat -c '%i %h %F %A' /etc/hostname
+  - 'stat --format=''%n: %s bytes'' /etc/hostname'
+  - stat -c '%Y' /etc/hostname
+  - stat -f /
+  - stat -f -c '%T %s %b' /
+  - stat -L -c '%N' /bin/sh
+  - stat -c '%N' /bin
+  - stat -t /etc/hostname
+  - file /etc/passwd
+  - file /usr/bin/bash
+  - "file -b /etc/hostname"
+  - "test -L /bin && echo link"
+  - "ls -l /proc/self/exe | awk '{print $NF}'"
+  - "du -sh /etc/ssh"
+  - "df -P / | tail -1 | awk '{print $6}'"
+  - "umask"
+  - "umask -S"
+  - "umask 077; touch /tmp/u; ls -l /tmp/u | cut -c1-10"
+  - "mkdir /tmp/d1; ls -ld /tmp/d1 | cut -c1-10"
+  - "chmod u+s /tmp/x 2>/dev/null; touch /tmp/y; chmod 4755 /tmp/y; ls -l /tmp/y | cut -c1-10"
+  - "chmod -v 700 /tmp/d1 2>/dev/null; mkdir -p /tmp/d1; chmod -v 700 /tmp/d1"
+  - "cp -r /etc/ssh /tmp/sshcopy && ls /tmp/sshcopy"
+  - "mv /etc/hostname /tmp/hn && cat /tmp/hn"
+  - "ln /tmp/hn2 /tmp/l; echo $?"
+  - "touch /tmp/a; ln /tmp/a /tmp/b; stat -c %h /tmp/a; rm /tmp/b; stat -c %h /tmp/a"
+  - "tar -czf /tmp/e.tgz -C /etc hostname && tar -tzf /tmp/e.tgz"
+  - "truncate -s 0 /tmp/t && stat -c %s /tmp/t"
+  - "dd if=/dev/zero of=/tmp/z bs=1024 count=4 2>&1 | tail -n 1 | cut -d, -f1"
+  - "mktemp | grep -c '^/tmp/tmp\\.'"
+  - "mktemp -d | grep -c ."

@@ -1,0 +1,26 @@
+# New accounts and changed passwords.
+group: persist_accounts
+cases:
+  - echo "root:J4kx9Pq2Lm" | chpasswd
+  - echo -e "root:sEcr3t\n" | chpasswd; echo $?
+  - echo "root:P@ss" | chpasswd | bash
+  - echo "nosuchuser:x" | chpasswd
+  - echo "badline" | chpasswd; echo $?
+  - printf 'root:abc\n' | chpasswd -e; echo $?
+  - echo -e "newpass\nnewpass" | passwd root
+  - echo -e "a1\nb2" | passwd root; echo $?
+  - passwd -S root
+  - useradd -m -s /bin/bash sysadm; echo $?; tail -n 1 /etc/passwd
+  - useradd -m -G sudo -s /bin/bash ftpuser && echo 'ftpuser:pw123' | chpasswd && id ftpuser && ls /home
+  - useradd root; echo $?
+  - useradd -o -u 0 -g 0 -M toor; grep toor /etc/passwd
+  - adduser --disabled-password --gecos "" backup2 >/dev/null 2>&1; echo $?; grep -c backup2 /etc/passwd
+  - usermod -aG sudo nobody; echo $?; groups nobody
+  - userdel -r sysadm; echo $?
+  - userdel nosuchuser; echo $?
+  - groupadd ops && getent group ops
+  - openssl passwd -1 -salt abcd password
+  - openssl passwd -6 -salt abcd password | cut -c1-12
+  - echo 'x ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers.d/x; cat /etc/sudoers.d/x
+  - grep -c . /etc/shadow
+  - 'awk -F: ''$2 !~ /^[*!]/ {print $1}'' /etc/shadow'

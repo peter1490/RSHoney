@@ -319,6 +319,10 @@ impl ShellEngine {
                         result.extend(matches);
                         continue;
                     }
+                    // `shopt -s nullglob`: a pattern that matches nothing is no word.
+                    if self.shopts.get("nullglob") == Some(&true) {
+                        continue;
+                    }
                 }
                 result.push(f.bytes);
             }
@@ -636,7 +640,18 @@ impl ShellEngine {
     /// Evaluates an expanded arithmetic expression; `None` after an error (reported).
     pub(super) async fn arith_eval(&mut self, src: &str, out: &mut Response) -> Option<i64> {
         let depth = self.ctx.limits.max_syntax_depth;
-        let r = arith::eval(src, &mut ArithVars(self), depth);
+        // `**` is no operator of every shell (option `arith.power`).
+        let power = self
+            .d
+            .option("arith", "power")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false);
+        let r = match src.find("**") {
+            Some(at) if !power => Err(ArithError::Syntax {
+                token: src.get(at..).unwrap_or_default().to_owned(),
+            }),
+            _ => arith::eval(src, &mut ArithVars(self), depth),
+        };
         match r {
             Ok(v) => Some(v),
             Err(e) => {
@@ -657,6 +672,7 @@ impl ShellEngine {
         }
         let mut x = BTreeMap::new();
         x.insert("expr", Value::from(src.trim().to_owned()));
+        x.insert("raw", Value::from(src.to_owned()));
         x.insert("token", Value::from(e.token().to_owned()));
         let key = format!("arith_{}", e.key());
         self.expansion_error(&key, x, out).await;

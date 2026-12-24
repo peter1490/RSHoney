@@ -1,0 +1,42 @@
+# What is running, and what competes for the machine.
+group: survey_processes
+cases:
+  - ps
+  - ps aux
+  - ps -ef
+  - ps -aux
+  - ps x
+  - ps -e -o pid,comm
+  - ps aux | grep -v grep | grep -i miner
+  - ps -ef | grep '[s]shd' | awk '{print $2}'
+  - ps aux --sort=-%cpu | head -n 4
+  - ps -eo pid,ppid,%cpu,cmd --sort=-%cpu | head -n 3
+  - ps -p $$ -o comm=
+  - ps -p 1 -o comm=
+  - ps aux | wc -l
+  - top -bn1 | head -n 5
+  - top -b -n 1 | head -12
+  - top
+  - htop
+  - pidof sshd
+  - pidof xmrig; echo $?
+  - pgrep -f xmrig; echo $?
+  - pgrep sshd
+  - pkill -9 xmrig; echo $?
+  - killall -9 kinsing; echo $?
+  - kill -9 999999; echo $?
+  - kill -l
+  - kill -0 $$; echo $?
+  - lsof -i :22
+  - systemctl status sshd
+  - systemctl list-units --type=service | head -3
+  - service --status-all
+  - crontab -l
+  - ls -la /etc/cron.d /etc/cron.daily
+  - cat /etc/crontab
+  - docker ps
+  - cat /proc/1/cgroup
+  - cat /proc/1/cmdline | tr '\0' ' '
+  - ls /proc/$$/exe
+  - ls -l /proc/self/cwd
+  - cat /proc/self/status | head -n 3

@@ -236,8 +236,16 @@ descriptor supplies them all (rule R1).
   is charged once. The file lives until its last name is removed and its last handle
   closed. `link` follows a symbolic link in the source (Windows `CreateHardLink`, Linux
   `AT_SYMLINK_FOLLOW`); linking a directory is refused.
+- **Order of errors (Unix flavour).** As captured from Linux: a path operation looks its
+  paths up before it refuses a read-only file system, so a missing source is `NotFound` and
+  an existing destination `AlreadyExists` there too; `link` of a directory onto an existing
+  name is `AlreadyExists`; a new hard-link name ending in `/` is `NotFound`; `set_len` on a
+  handle not open for writing is `InvalidArgument` (`EINVAL`). The Windows flavour refuses
+  a read-only file system first, as before.
 - **Open handles.** Permissions are checked at `open`. Closing a handle that wrote reports
-  the upload under the path it was opened with. `end_session` closes the handles opened with
+  the upload under the path it was opened with. A read through a read-only handle on an
+  unchanged base file that moves the access time makes the file the overlay's, as opening
+  it for writing does. `end_session` closes the handles opened with
   the same actor and session identifier. At most `max_open_handles` per world, and in a
   shared world at most `max_open_handles_per_actor` of them for one actor (default: a
   quarter).
@@ -246,8 +254,13 @@ descriptor supplies them all (rule R1).
   file of its own by `stat`; `list` does not show streams, `list_streams` does. A
   directory's read-only attribute does not protect its streams. Removing a directory drops
   them.
-- **Blob reads.** `read` and `read_at` release the world before fetching a blob, and readers
-  of one blob share the fetch.
+- **Blobs.** The world is not held while the blob store is used: `read` and `read_at`
+  release it before fetching, an edit that copies a blob-backed file up fetches the blob
+  before it locks the world, and a save puts large file contents into the store with the
+  world released (one save at a time per world). Readers of one blob share the fetch.
+- **Access times.** `atime` follows `VfsConfig::atime` for reads by path and through
+  handles (a read of no bytes is not an access, as on ext4), directory listings and
+  `read_link`; `stat`, `open` and lookups do not move it.
 - **Uploads.** One `Upload { path, sha256, size, created }` event is emitted per finished
   write: on `finish_write`, `write_file` or `end_session`, before an overwrite or delete, and
   at eviction or expiry. A file the actor never changed is not reported.
@@ -277,8 +290,16 @@ Property tests cover the following:
 
 ## What is verified and what is not
 
-**Not verified against a real system.** Every value in the fixtures and every error choice
-was written from documentation knowledge, not captured from a reference system:
+**Compared with Linux** (`tests/reference_fs.rs`, capture in
+`tests/fixtures/captured-linux/` with its `PROVENANCE.md`): the results of hard-link,
+removal, rename, open, handle and read-only operations of the Unix flavour run as root, and
+when reads move the access time under `relatime`, `strictatime` and `noatime`, on ext4.
+Each scenario runs with its files in the base tree and again with files made in the
+overlay; the differences that remain are listed in that test with their reasons.
+`tests/reference/capture.sh` takes the capture again (Docker, privileged container).
+
+**Not verified against a real system.** Every value in the fixtures and every other error
+choice was written from documentation knowledge, not captured from a reference system:
 - Windows normalisation order: reserved names vs stream suffix vs trailing dots, `..`
   followed by spaces, and `\\?\` handling.
 - The 8.3 algorithm. Only the `~n` form is implemented: there is no hash form after `~4`,
@@ -301,16 +322,23 @@ captures (the fidelity loop in `docs/03-fidelity-engine.md`).
   of an actor without a session identifier is closed only by `close`).
 - Handles cannot be opened on a directory's streams (`IsADirectory`); use the path.
 - A read-only open of an overlay-owned file promotes it to a shared inode (cheap, but it
-  shows in snapshots as a link entry). Reads through a handle on an unchanged base file do
-  not update its access time.
+  shows in snapshots as a link entry).
+- Following a symbolic link does not move the link's access time (Linux does under
+  `relatime` and `strictatime`): every link a path passes through, `/bin` among them, would
+  be copied up.
+- `VfsError` has no bad-descriptor kind: a handle used against its mode is
+  `PermissionDenied` and a closed one `InvalidArgument`, where Linux answers `EBADF`.
 - Descriptors are opaque: permission checks use `mode` and the read-only attribute, nothing
   is inherited, and entries actors create have none.
-- Writes that copy a blob-backed file up, and overlay restore and save, still fetch or store
-  blobs while holding the world.
+- Overlay restore fetches externalised blobs while the world it loads is locked (nothing
+  can use that world before it is loaded), eviction and `persist_all` store blobs with the
+  world locked, and generated content is produced under the lock so that a world mints
+  once.
+- A blob fetched ahead of a copy-up is fetched again under the lock when the file named has
+  changed in between.
 - Symbolic-link targets are bounded per link (`max_symlink_target_len`) and by `max_nodes`,
   not by the byte quota.
-- `atime` updates on read follow `VfsConfig::atime`; listings and `stat` do not update it,
-  and the update is skipped when the node quota refuses the copy-up.
+- An access-time update is skipped when the node quota refuses the copy-up it needs.
 - Restore is all-or-nothing unless `persist.partial_restore` is set; then entries that fail
   validation (and everything below a dropped directory) are left out and reported in
   `OverlayPartiallyRestored`. A snapshot of another version, filesystem or world is always
@@ -322,8 +350,8 @@ captures (the fidelity loop in `docs/03-fidelity-engine.md`).
 - `remove_all` checks permissions only on the parent of the root it removes.
 - Every public async method returns a `Send` future; `fs.rs` holds a compile-time guard
   (`_assert_send_futures`) so `cargo check` catches a regression.
-- How Windows treats streams on directories, access times through handles and the errors of
-  hard-link operations are from documentation knowledge, not from a reference system.
+- How Windows treats streams on directories, access times and the errors of hard-link
+  operations are from documentation knowledge, not from a reference system.
 
 ## Tests
 
@@ -343,5 +371,6 @@ cd crates/rsh-vfs && cargo test && cargo clippy --all-targets -- -D warnings && 
 | `tests/links_handles.rs` | Hard links (base and new, counts, rename, persistence, uploads, honeytokens) and open handles (rename and removal, modes and errors, bounds, session end, read-only mode) |
 | `tests/streams.rs` | Named streams of files and directories: manifest, write, delete, rename, restart, limits, handles |
 | `tests/shared_quota.rs` | Per-actor quotas, partial restore, and proptests: random operations of two actors with handles, links, streams and restarts keep the accounting exact; damaged snapshots restore consistently or not at all |
-| `tests/blob_reads.rs` | A blob fetch does not hold the world, is shared, is taken over when abandoned and retried after a failure |
+| `tests/blob_reads.rs` | A blob fetch does not hold the world, is shared, is taken over when abandoned and retried after a failure; neither does a copy-up or a save that stores a blob |
+| `tests/reference_fs.rs` | The scenarios of `tests/reference/scenarios.txt` against the capture from Linux |
 | `tests/security.rs` | Descriptors seeded from manifests, one per linked file, bounded in all; arbitrary manifest text |

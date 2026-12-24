@@ -292,6 +292,14 @@ pub struct SimpleCmd {
     /// empty and `redirs` apply to the whole compound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compound: Option<Box<Compound>>,
+    /// The line of the source the command starts on, from 2 on; 0 on the first line.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub line: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Compound commands.
@@ -657,6 +665,11 @@ struct Lexer<'a> {
     heredoc_eof: Vec<String>,
     /// Where the line begins that opened the first here-document left unfinished.
     open_line: Option<usize>,
+    /// The newline bytes before [`Self::lines_at`].
+    lines_counted: u32,
+    lines_at: usize,
+    /// For each newline token, the line of the source that follows it.
+    newline_lines: Vec<u32>,
     /// Where each line after the first begins.
     line_starts: Vec<usize>,
 }
@@ -733,6 +746,9 @@ impl<'a> Lexer<'a> {
             heredoc_eof: Vec::new(),
             open_line: None,
             line_starts: Vec::new(),
+            lines_counted: 0,
+            lines_at: 0,
+            newline_lines: Vec::new(),
         }
     }
 
@@ -780,6 +796,14 @@ impl<'a> Lexer<'a> {
                         self.read_heredocs()?;
                     }
                     self.line_starts.push(self.i);
+                    let passed = self.s.get(self.lines_at..self.i).unwrap_or_default();
+                    let more = passed.iter().filter(|c| **c == b'\n').count();
+                    self.lines_counted = self
+                        .lines_counted
+                        .saturating_add(u32::try_from(more).unwrap_or(u32::MAX));
+                    self.lines_at = self.i;
+                    self.newline_lines
+                        .push(self.lines_counted.saturating_add(1));
                 }
                 b';' => {
                     if self.peek_at(1) == Some(b';') {
@@ -848,7 +872,11 @@ impl<'a> Lexer<'a> {
                         && self.prev_is_word_char()
                     {
                         if !self.g.arrays {
-                            return Err(ParseError::Unsupported("array assignment".into()));
+                            return Err(if self.g.posix {
+                                ParseError::Unexpected("(".into())
+                            } else {
+                                ParseError::Unsupported("array assignment".into())
+                            });
                         }
                         let target = match out.last() {
                             Some(Tok::Word(w)) => array_target(w),
@@ -1076,8 +1104,10 @@ impl<'a> Lexer<'a> {
                 Some(b'<') => {
                     self.i += 1;
                     if self.peek() == Some(b'<') {
+                        // A POSIX shell without here-strings reads `<<` and then a
+                        // redirection where the delimiter should be.
                         if !self.g.here_strings {
-                            return Err(ParseError::Unsupported("<<<".into()));
+                            return Err(ParseError::Unexpected("<<<".into()));
                         }
                         self.i += 1;
                         return Ok(Tok::Redir(fd, RedirOp::HereString));
@@ -2048,6 +2078,8 @@ enum Head {
 
 struct Parser {
     toks: Vec<Tok>,
+    /// The line of each token from the second line on; empty where none is kept.
+    lines_of: Vec<u32>,
     bodies: Vec<Option<Word>>,
     i: usize,
     commands: usize,
@@ -2238,7 +2270,11 @@ impl Parser {
             self.i += 1;
             self.skip_newlines();
             if self.peek().is_none() {
-                self.mark_eof(if logic == Logic::And { "&&" } else { "||" });
+                let what = if logic == Logic::And { "&&" } else { "||" };
+                self.mark_eof(what);
+                return Err(ParseError::UnexpectedEof {
+                    expecting: String::new(),
+                });
             }
             rest.push((logic, self.pipeline()?));
         }
@@ -2269,6 +2305,9 @@ impl Parser {
             self.skip_newlines();
             if self.peek().is_none() {
                 self.mark_eof("|");
+                return Err(ParseError::UnexpectedEof {
+                    expecting: String::new(),
+                });
             }
             cmds.push(self.command()?);
         }
@@ -2656,7 +2695,10 @@ impl Parser {
 
     fn simple(&mut self) -> Result<SimpleCmd, ParseError> {
         self.count()?;
-        let mut cmd = SimpleCmd::default();
+        let mut cmd = SimpleCmd {
+            line: self.lines_of.get(self.i).copied().unwrap_or(0),
+            ..SimpleCmd::default()
+        };
         loop {
             match self.peek().cloned() {
                 Some(Tok::Word(w)) => {
@@ -2664,6 +2706,8 @@ impl Parser {
                         if let Some(p) = w.plain()
                             && let Ok(s) = std::str::from_utf8(p)
                             && RESERVED.contains(&s)
+                            // A POSIX shell without `[[` looks for a command of that name.
+                            && !(s == "[[" && self.g.posix && !self.g.double_bracket)
                         {
                             if !self.g.posix
                                 || NEVER.contains(&s)
@@ -3202,7 +3246,21 @@ pub fn parse_program(src: &[u8], limits: ParseLimits, opts: &ParseOptions) -> Pr
             .map_or(0, |n| n + 1);
         toks.truncate(end);
     }
+    // The line each token is on, for the errors of a script.
+    let mut newlines = lx.newline_lines.iter();
+    let mut line = 0;
+    let lines_of = toks
+        .iter()
+        .map(|t| {
+            let at = line;
+            if *t == Tok::Newline {
+                line = newlines.next().copied().unwrap_or(line);
+            }
+            at
+        })
+        .collect();
     let mut p = Parser {
+        lines_of,
         toks,
         bodies: std::mem::take(&mut lx.bodies),
         i: 0,
@@ -3352,9 +3410,12 @@ mod tests {
             Err(ParseError::Unterminated("single quote"))
         );
         assert_eq!(parse(b"| ls", L), Err(ParseError::Unexpected("|".into())));
+        // As captured: bash, dash and BusyBox ash report the end of the file here.
         assert_eq!(
             parse(b"ls &&", L),
-            Err(ParseError::Unexpected("newline".into()))
+            Err(ParseError::UnexpectedEof {
+                expecting: String::new()
+            })
         );
         assert!(matches!(
             parse(b"for i in 1 2; do echo $i; done", L),

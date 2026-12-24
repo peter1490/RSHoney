@@ -1,6 +1,7 @@
 //! The shell interpreter: expansion, pipelines, redirections and command dispatch.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -18,6 +19,7 @@ use super::input::Measured;
 use super::input::is_stdin_path;
 use super::input::{Stdin, StdinKind};
 use super::octets;
+use super::procfs::{ProcFs, Process};
 use super::scope::{ProcSub, Scope};
 use super::stack;
 use super::syntax::{
@@ -182,6 +184,7 @@ pub(super) struct ChildShell {
     func_depth: usize,
     loop_depth: usize,
     killed: Option<i32>,
+    in_script: bool,
 }
 
 /// Pending control transfer (`break`, `continue`, `return`).
@@ -221,7 +224,7 @@ pub(super) struct ShellOpts {
 pub struct ShellEngine {
     pub(super) d: Arc<CompiledShell>,
     pub(super) ctx: Arc<SessionCtx>,
-    pub(super) fs: Box<dyn ShellFs>,
+    pub(super) fs: ProcFs,
     pub(super) facts: Json,
     facts_v: Value,
     data_v: Value,
@@ -247,6 +250,9 @@ pub struct ShellEngine {
     pub(super) capture: usize,
     pub(super) line: Vec<u8>,
     pub(super) logout: bool,
+    /// The command running was started as a BusyBox applet (`busybox wget`): its texts
+    /// are looked up under `busybox.` first.
+    pub(super) applet: bool,
     pub(super) funcs: IndexMap<String, Arc<SimpleCmd>>,
     /// Saved values of `local` variables, one frame per function call.
     pub(super) locals: Vec<Vec<(String, Saved)>>,
@@ -289,6 +295,11 @@ pub struct ShellEngine {
     writer: String,
     /// What `wc` or a checksum took from the client's stream as it arrived.
     pub(super) measured: Option<Measured>,
+    /// Inodes whose times were set to a whole second (`touch -d`, `-t`): `stat` shows no
+    /// fraction for them.
+    pub(super) exact_times: std::collections::BTreeSet<u64>,
+    /// Seconds `date -s` moved this session's clock by.
+    pub(super) clock_shift: i64,
     /// The standard input of the command running, for what opens it by name.
     pub(super) stdin_file: Option<Vec<u8>>,
     /// The caller's account of the input held.
@@ -314,6 +325,14 @@ pub struct ShellEngine {
     pub(super) redirect: Option<Routing>,
     /// `$0` of a child shell, when it is not the shell's name.
     pub(super) arg0: Option<String>,
+    /// Whether the shell reading now was started for a script file.
+    in_script: bool,
+    /// Set for the child shell about to start for a script file.
+    next_is_script: bool,
+    /// The lines an interactive shell has read: some shells number their errors by it.
+    input_lines: u64,
+    /// The line of its source on which the command running now starts.
+    at_line: u32,
     pub(super) proc_subs: Vec<ProcSub>,
     pub(super) in_trap: bool,
     /// Exit status when a signal ended the shell.
@@ -322,6 +341,12 @@ pub struct ShellEngine {
     pub(super) subst_status: Option<i32>,
     /// Whether the running command writes straight to the response.
     pub(super) direct: bool,
+    /// Processes of the persona's table that a signal of this session ended.
+    pub(super) ended: BTreeSet<u64>,
+    /// Options `shopt` changed, by name.
+    pub(super) shopts: BTreeMap<String, bool>,
+    /// File flags `chattr` set, by path.
+    pub(super) file_flags: BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for ShellEngine {
@@ -376,6 +401,25 @@ impl ShellEngine {
         });
         let facts_v = to_value(&persona.facts);
         let data_v = to_value(&d.dialect.data);
+        let mut fs = ProcFs::new(fs, pid);
+        fs.owner = (user.uid, user.gid);
+        fs.started = ctx.now_secs();
+        fs.cwd = cwd.clone();
+        fs.set_processes(
+            persona
+                .facts
+                .get("processes")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|p| {
+                    Some(Process {
+                        pid: u32::try_from(p.get("pid")?.as_u64()?).ok()?,
+                        comm: p.get("comm")?.as_str()?.to_owned(),
+                        args: p.get("args")?.as_str()?.to_owned(),
+                    })
+                }),
+        );
         let mut e = Self {
             d,
             ctx,
@@ -403,6 +447,7 @@ impl ShellEngine {
             capture: 0,
             line: Vec::new(),
             logout: false,
+            applet: false,
             funcs: IndexMap::new(),
             locals: Vec::new(),
             flow: Flow::None,
@@ -429,6 +474,8 @@ impl ShellEngine {
             gathered: false,
             writer: String::new(),
             measured: None,
+            exact_times: std::collections::BTreeSet::new(),
+            clock_shift: 0,
             stdin_file: None,
             allowance: None,
             last_element: true,
@@ -444,11 +491,18 @@ impl ShellEngine {
             traps: IndexMap::new(),
             redirect: None,
             arg0: None,
+            in_script: false,
+            next_is_script: false,
+            input_lines: 0,
+            at_line: 1,
             proc_subs: Vec::new(),
             in_trap: false,
             killed: None,
             subst_status: None,
             direct: false,
+            ended: BTreeSet::new(),
+            shopts: BTreeMap::new(),
+            file_flags: BTreeMap::new(),
         };
         let env = e.d.dialect.env.clone();
         for (k, t) in env {
@@ -473,17 +527,23 @@ impl ShellEngine {
             e.vars.set_readonly(&k);
         }
         e.has_path = e.vars.get("PATH").is_some();
+        let shell = e.d.dialect.shell_name.clone();
+        let binary = e
+            .find_in_path(&shell)
+            .unwrap_or_else(|| format!("/bin/{shell}"));
+        e.fs.shell_exe = VPath::parse(&binary).unwrap_or_default();
+        e.fs.exe = e.fs.shell_exe.clone();
         Ok(e)
     }
 
     /// The virtual filesystem (to persist the actor's state after the session).
     pub fn fs(&self) -> &dyn ShellFs {
-        self.fs.as_ref()
+        &self.fs
     }
 
     /// Takes the filesystem back.
     pub fn into_fs(self) -> Box<dyn ShellFs> {
-        self.fs
+        self.fs.into_inner()
     }
 
     /// Working directory.
@@ -509,6 +569,37 @@ impl ShellEngine {
     /// Whether the session has a terminal.
     pub fn set_tty(&mut self, tty: bool) {
         self.tty = tty;
+    }
+
+    /// `key` where the dialect has a text of that name for `cmd`, else `otherwise`.
+    pub(super) fn text_key(
+        &self,
+        cmd: &str,
+        key: &'static str,
+        otherwise: &'static str,
+    ) -> &'static str {
+        if self.d.text(cmd, key).is_some() {
+            key
+        } else {
+            otherwise
+        }
+    }
+
+    /// Reads the virtual account files again, after a built-in changed them.
+    pub(super) fn reload_accounts(&mut self) {
+        let max = self.ctx.limits.max_file_bytes;
+        let read = |path: &str| {
+            VPath::parse(path)
+                .ok()
+                .and_then(|p| self.fs.read(&p, max).ok())
+        };
+        if let Some(passwd) = read("/etc/passwd") {
+            let group = read("/etc/group");
+            self.passwd = parse_passwd(&passwd);
+            if let Some(group) = group {
+                self.groups = parse_group(&group);
+            }
+        }
     }
 
     pub(super) fn hostname(&self) -> String {
@@ -547,6 +638,14 @@ impl ShellEngine {
         m.insert("tty", Value::from(self.tty));
         m.insert("cols", Value::from(self.size.cols));
         m.insert("rows", Value::from(self.size.rows));
+        // How a shell names itself in front of its errors.
+        m.insert("interactive", Value::from(self.interactive));
+        if let Some(zero) = &self.arg0 {
+            m.insert("zero", Value::from(zero.clone()));
+        }
+        m.insert("script", Value::from(self.in_script));
+        m.insert("input_line", Value::from(self.input_lines.max(1)));
+        m.insert("at_line", Value::from(self.at_line));
         m.insert("users", to_value(&self.passwd));
         m.insert("groups", to_value(&self.groups));
         m.insert(
@@ -683,11 +782,24 @@ impl ShellEngine {
         key: &str,
         extra: BTreeMap<&'static str, Value>,
     ) -> Option<String> {
+        let cmd = &*self.spoken(cmd, key);
         self.d.text(cmd, key)?;
         if !self.pay_context() {
             return Some(String::new());
         }
         self.render_text(cmd, key, extra)
+    }
+
+    /// The name under which `cmd` finds its text `key`: `busybox.<cmd>` for an applet the
+    /// dialect has a text of its own for.
+    pub(super) fn spoken<'a>(&self, cmd: &'a str, key: &str) -> Cow<'a, str> {
+        if self.applet {
+            let own = format!("busybox.{cmd}");
+            if self.d.dialect.texts.contains_key(&format!("{own}.{key}")) {
+                return Cow::Owned(own);
+            }
+        }
+        Cow::Borrowed(cmd)
     }
 
     /// Charges what [`Self::context`] copies; false when the line must stop.
@@ -742,7 +854,10 @@ impl ShellEngine {
                 }
             }
         }
-        o.status = self.d.status(cmd, key).unwrap_or(default_status);
+        o.status = self
+            .d
+            .status(&self.spoken(cmd, key), key)
+            .unwrap_or(default_status);
     }
 
     /// Shortcut: error about a path.
@@ -1096,6 +1211,9 @@ impl ShellEngine {
             resp.exit_status = self.status;
             return resp;
         }
+        if self.interactive {
+            self.input_lines = self.input_lines.saturating_add(1);
+        }
         let document = self.pending_doc.take().is_some();
         let src: Vec<u8> = if self.pending.is_empty() {
             raw.to_vec()
@@ -1307,7 +1425,28 @@ impl ShellEngine {
         if self.stopped() {
             return None;
         }
-        Some(self.parse_error(error).await)
+        let at = program.rest.min(src.len());
+        let line = src
+            .get(..at)
+            .unwrap_or_default()
+            .iter()
+            .filter(|c| **c == b'\n')
+            .count()
+            + 1;
+        let text = src.get(at..).unwrap_or_default();
+        let text = text.split(|c| *c == b'\n').next().unwrap_or_default();
+        // The end of the text is on the line after its last.
+        let end = src
+            .strip_suffix(b"\n")
+            .unwrap_or(src)
+            .iter()
+            .filter(|c| **c == b'\n')
+            .count()
+            + 2;
+        Some(
+            self.parse_error_at(error, Some((line, end, octets::decode(text))))
+                .await,
+        )
     }
 
     /// Reports the downloads written in text that was not run.
@@ -1327,13 +1466,34 @@ impl ShellEngine {
     }
 
     pub(super) async fn parse_error(&mut self, e: &ParseError) -> Outcome {
+        self.parse_error_at(e, None).await
+    }
+
+    /// [`Self::parse_error`] knowing where it is: the number and text of the failing line,
+    /// and the number of the line the text ends on.
+    async fn parse_error_at(
+        &mut self,
+        e: &ParseError,
+        place: Option<(usize, usize, String)>,
+    ) -> Outcome {
         let shell = self.d.dialect.shell_name.clone();
         let mut o = Outcome::default();
         let (key, reason) = match e {
             ParseError::Unexpected(tok) => {
                 let mut x = BTreeMap::new();
                 x.insert("token", Value::from(tok.clone()));
-                self.fail(&mut o, &shell, "syntax_error", x, 2);
+                if let Some((line, _, text)) = &place {
+                    x.insert("line", Value::from(*line as u64));
+                    x.insert("source_line", Value::from(text.clone()));
+                }
+                // A here-string where there are none is told apart.
+                let key =
+                    if tok == "<<<" && self.d.text(&shell, "syntax_error_redirection").is_some() {
+                        "syntax_error_redirection"
+                    } else {
+                        "syntax_error"
+                    };
+                self.fail(&mut o, &shell, key, x, 2);
                 ("syntax_error", None)
             }
             ParseError::Unterminated(what) => {
@@ -1345,6 +1505,9 @@ impl ShellEngine {
             ParseError::UnexpectedEof { expecting } => {
                 let mut x = BTreeMap::new();
                 x.insert("expecting", Value::from(expecting.clone()));
+                if let Some((_, end, _)) = &place {
+                    x.insert("line", Value::from(*end as u64));
+                }
                 self.fail(&mut o, &shell, "syntax_error_eof", x, 2);
                 ("syntax_error_eof", None)
             }
@@ -1798,7 +1961,14 @@ impl ShellEngine {
                     }
                     Err(e) => {
                         let mut o = Outcome::default();
-                        self.fail_path(&mut o, "redirect", e.key(), &t, 1);
+                        // Some shells word a failure to read apart from one to write.
+                        let own = format!("redirect_in.{}", e.key());
+                        let cmd = if self.d.dialect.texts.contains_key(&own) {
+                            "redirect_in"
+                        } else {
+                            "redirect"
+                        };
+                        self.fail_path(&mut o, cmd, e.key(), &t, 1);
                         return Err(o);
                     }
                 },
@@ -2003,8 +2173,12 @@ impl ShellEngine {
         io: &mut dyn Interaction,
     ) -> (Vec<u8>, i32) {
         self.subst_status = None;
+        let at_line = cmd.line.max(1);
+        self.at_line = at_line;
         let words = self.expand_aliases(&cmd.words);
         let argv = self.expand_words(&words, out, io).await;
+        // A substitution ran commands of its own.
+        self.at_line = at_line;
         if self.expand_failed {
             self.expand_failed = false;
             return (Vec::new(), self.status);
@@ -2582,6 +2756,30 @@ impl ShellEngine {
     // Dispatch
     // -----------------------------------------------------------------------------------
 
+    /// Every file `name` names in `PATH`, as `which -a` and `type -a` list them.
+    pub(super) fn all_in_path(&self, name: &str) -> Vec<String> {
+        let path = self.vars.get("PATH").unwrap_or_default().to_owned();
+        let mut found = Vec::new();
+        for dir in path.split(':').filter(|d| !d.is_empty()).take(64) {
+            if !self
+                .ctx
+                .meter
+                .work(8 + (dir.len() + name.len()) as u64 / 16)
+            {
+                break;
+            }
+            let full = format!("{}/{name}", dir.trim_end_matches('/'));
+            if let Ok(p) = self.path(&full)
+                && let Ok(m) = self.fs.stat(&p)
+                && m.kind != FileKind::Dir
+                && m.mode & 0o111 != 0
+            {
+                found.push(full);
+            }
+        }
+        found
+    }
+
     pub(super) fn find_in_path(&self, name: &str) -> Option<String> {
         let path = self.vars.get("PATH").unwrap_or_default().to_owned();
         for dir in path.split(':').filter(|d| !d.is_empty()).take(64) {
@@ -2727,6 +2925,16 @@ impl ShellEngine {
                 return Outcome::status(127);
             };
             let args: Vec<String> = argv.iter().skip(1).map(|a| octets::decode(a)).collect();
+            // What `/proc/self/exe` names while this runs: the program, or the shell for
+            // what the shell does itself.
+            let program = if self.is_internal(name) {
+                None
+            } else {
+                self.find_in_path(name)
+                    .and_then(|p| VPath::parse(&p).ok())
+                    .and_then(|p| self.fs.canonicalize(&p).ok())
+            };
+            self.fs.exe = program.unwrap_or_else(|| self.fs.shell_exe.clone());
             let mut o = match spec {
                 CommandSpec::Builtin { implementation } => {
                     let imp = implementation.unwrap_or_else(|| name.to_owned());
@@ -2884,6 +3092,8 @@ impl ShellEngine {
         // A child shell inherits no alias; `eval` and `.` run here.
         self.aliases = Arc::default();
         self.opts = std::mem::take(&mut self.child_opts);
+        // A new shell starts with `$?` of 0.
+        self.status = 0;
         self.positional = self.bounded_args(args);
         self.arg0 = arg0;
         self.redirect = None;
@@ -2894,7 +3104,9 @@ impl ShellEngine {
             func_depth: std::mem::take(&mut self.func_depth),
             loop_depth: std::mem::take(&mut self.loop_depth),
             killed: self.killed.take(),
+            in_script: self.in_script,
         };
+        self.in_script = std::mem::take(&mut self.next_is_script);
         self.depth += 1;
         saved
     }
@@ -2913,6 +3125,7 @@ impl ShellEngine {
         self.locals = saved.locals;
         self.func_depth = saved.func_depth;
         self.loop_depth = saved.loop_depth;
+        self.in_script = saved.in_script;
     }
 
     pub(super) async fn interpret(
@@ -3061,7 +3274,13 @@ impl ShellEngine {
             Ok(x) => x,
             Err(_) => {
                 report(self, None, "other", None, "not_found");
-                self.fail_path(&mut o, &shell, "exec_not_found", path_s, 127);
+                // A shell given a script that is not there may say it its own way.
+                let key = if via.is_some() && self.d.text(&shell, "script_not_found").is_some() {
+                    "script_not_found"
+                } else {
+                    "exec_not_found"
+                };
+                self.fail_path(&mut o, &shell, key, path_s, 127);
                 return o;
             }
         };
@@ -3160,9 +3379,12 @@ impl ShellEngine {
             report(self, Some(sha), kind_name, detail, "interpreted");
             let args = argv_s.iter().skip(1).cloned().collect();
             self.direct = false;
-            return self
+            self.next_is_script = true;
+            let o = self
                 .interpret(&data, args, Some(path_s.to_owned()), out, io, false)
                 .await;
+            self.next_is_script = false;
+            return o;
         }
         let key = match &kind {
             ExecKind::Script { .. } if is_shell_script => "exec_script",

@@ -281,10 +281,7 @@ async fn sed_commands_it_does_not_have_are_misses() {
     // One that no sed has is answered; one that a real one has is a miss.
     s.run("echo x | sed k").await;
     assert_eq!(misses(&s), 0);
-    for (n, line) in ["sed y/x/z/", "sed 'N;P'", "sed 's/x/y/w /tmp/o'"]
-        .iter()
-        .enumerate()
-    {
+    for (n, line) in ["sed e", "sed 's/x/id/e'"].iter().enumerate() {
         s.run(&format!("echo x | {line}")).await;
         assert_eq!(misses(&s), n + 1, "{line}");
     }

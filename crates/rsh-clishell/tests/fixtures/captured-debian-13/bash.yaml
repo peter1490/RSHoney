@@ -1,0 +1,938 @@
+# Captured dialect of GNU bash 5.2.37 as Debian 13 runs it for an OpenSSH login and for
+# `ssh host command`. Provenance, and what is assumed: PROVENANCE.md beside this file.
+name: debian13-bash
+provenance:
+  source: "bash 5.2.37-2+b10, debian:trixie-20261123-slim; see PROVENANCE.md"
+  verified: true
+terminal:
+  newline: "\r\n"
+  submit_echo: "\r\n"
+  swallow_after_cr: [10, 0]
+  keymap:
+    "\r": submit
+    "\n": submit
+    "\x7f": erase
+    "\b": erase
+    "\x15": kill_line
+    "\x17": kill_word
+    "\x0b": kill_to_end
+    "\x01": home
+    "\x05": end
+    "\e[D": left
+    "\e[C": right
+    "\e[A": history_prev
+    "\e[B": history_next
+    "\e[H": home
+    "\e[F": end
+    "\e[3~": delete_forward
+    "\t": complete
+    "\x03": interrupt
+    "\x04": eof
+    "\x1a": ignore
+    "\x0c": redraw
+  texts:
+    erase: "\b \b"
+    left: "\b"
+    bell: "\a"
+    interrupt: "^C\r\n"
+    eof: "\r\n"
+    redraw: "\e[H\e[2J"
+  default_size: {cols: 80, rows: 24}
+prompt: "{{ user }}@{{ hostname }}:{{ cwd_tilde }}{{ '#' if uid == 0 else '$' }} "
+banner: "Linux {{ hostname }} {{ facts.kernel }} {{ facts.kernel_version }} {{ facts.machine }}\n\nThe programs included with the Debian GNU/Linux system are free software;\nthe exact distribution terms for each program are described in the\nindividual files in /usr/share/doc/*/copyright.\n\nDebian GNU/Linux comes with ABSOLUTELY NO WARRANTY, to the extent\npermitted by applicable law.\n{% if facts.last_login %}Last login: {{ facts.last_login }}\n{% endif %}"
+logout_text: "logout\n"
+shell_name: bash
+continuation_prompt: "> "
+grammar:
+  posix: true
+  brace_expansion: true
+  here_strings: true
+  arith_command: true
+  function_keyword: true
+  bash_parameter_ops: true
+  case_fallthrough: true
+  ansi_c_quotes: true
+  background_jobs: true
+  double_bracket: true
+  arrays: true
+  process_substitution: true
+  amp_redirect: true
+  select: true
+bin_dirs: [/usr/bin, /usr/sbin, /bin, /sbin, /usr/local/bin, /usr/local/sbin]
+commands_complete: true
+env:
+  SHELL: /bin/bash
+  PWD: "{{ cwd }}"
+  LOGNAME: "{{ user }}"
+  MOTD_SHOWN: pam
+  HOME: "{{ home }}"
+  SSH_CONNECTION: "{{ facts.ssh_connection }}"
+  USER: "{{ user }}"
+  SHLVL: "1"
+  SSH_CLIENT: "{{ facts.ssh_client }}"
+  PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+variables:
+  BASH_VERSION: "5.2.37(1)-release"
+  UID: "{{ uid }}"
+  EUID: "{{ uid }}"
+  TERM: dumb
+  PPID: "{{ pid - 1 }}"
+  HOSTNAME: "{{ hostname }}"
+  HOSTTYPE: "{{ facts.machine }}"
+  OSTYPE: linux-gnu
+readonly_variables: [UID, EUID]
+computed: {random: RANDOM, random_max: 32767, pipeline_status: PIPESTATUS}
+commands:
+  "cd": {kind: builtin}
+  "pwd": {kind: builtin}
+  "echo": {kind: builtin}
+  "printf": {kind: builtin}
+  "export": {kind: builtin}
+  "unset": {kind: builtin}
+  "env": {kind: builtin}
+  "true": {kind: builtin}
+  "false": {kind: builtin}
+  "exit": {kind: builtin}
+  "command": {kind: builtin}
+  "sleep": {kind: builtin}
+  "ls": {kind: builtin}
+  "cat": {kind: builtin}
+  "head": {kind: builtin}
+  "tail": {kind: builtin}
+  "wc": {kind: builtin}
+  "grep": {kind: builtin}
+  "sort": {kind: builtin}
+  "uniq": {kind: builtin}
+  "cut": {kind: builtin}
+  "tr": {kind: builtin}
+  "awk": {kind: builtin}
+  "base64": {kind: builtin}
+  "touch": {kind: builtin}
+  "mkdir": {kind: builtin}
+  "rm": {kind: builtin}
+  "rmdir": {kind: builtin}
+  "cp": {kind: builtin}
+  "mv": {kind: builtin}
+  "chmod": {kind: builtin}
+  "ln": {kind: builtin}
+  "wget": {kind: builtin}
+  "curl": {kind: builtin}
+  "sh": {kind: builtin}
+  "busybox": {kind: builtin}
+  "nohup": {kind: builtin}
+  "test": {kind: builtin}
+  "read": {kind: builtin}
+  "local": {kind: builtin}
+  "readonly": {kind: builtin}
+  "return": {kind: builtin}
+  "shift": {kind: builtin}
+  "set": {kind: builtin}
+  "break": {kind: builtin}
+  "continue": {kind: builtin}
+  "eval": {kind: builtin}
+  "jobs": {kind: builtin}
+  "wait": {kind: builtin}
+  "seq": {kind: builtin}
+  "expr": {kind: builtin}
+  "trap": {kind: builtin}
+  "kill": {kind: builtin}
+  "exec": {kind: builtin}
+  "fg": {kind: builtin}
+  "bg": {kind: builtin}
+  "stat": {kind: builtin}
+  "dd": {kind: builtin}
+  "tee": {kind: builtin}
+  "xargs": {kind: builtin}
+  "sed": {kind: builtin}
+  "md5sum": {kind: builtin}
+  "sha1sum": {kind: builtin}
+  "sha256sum": {kind: builtin}
+  "od": {kind: builtin}
+  "umask": {kind: builtin}
+  "ulimit": {kind: builtin}
+  "alias": {kind: builtin}
+  "unalias": {kind: builtin}
+  "date": {kind: builtin}
+  "getopts": {kind: builtin}
+  "uname": {kind: builtin}
+  "whoami": {kind: builtin}
+  "id": {kind: builtin}
+  "groups": {kind: builtin}
+  "hostname": {kind: builtin}
+  "nproc": {kind: builtin}
+  "free": {kind: builtin}
+  "df": {kind: builtin}
+  "uptime": {kind: builtin}
+  "mount": {kind: builtin}
+  "w": {kind: builtin}
+  "who": {kind: builtin}
+  "users": {kind: builtin}
+  "ps": {kind: builtin}
+  "pgrep": {kind: builtin}
+  "pidof": {kind: builtin}
+  "pkill": {kind: builtin}
+  "killall": {kind: builtin}
+  "find": {kind: builtin}
+  "chpasswd": {kind: builtin}
+  "passwd": {kind: builtin}
+  "useradd": {kind: builtin}
+  "userdel": {kind: builtin}
+  "usermod": {kind: builtin}
+  "groupadd": {kind: builtin}
+  "crontab": {kind: builtin}
+  "chattr": {kind: builtin}
+  "lsattr": {kind: builtin}
+  "getent": {kind: builtin}
+  "basename": {kind: builtin}
+  "dirname": {kind: builtin}
+  "readlink": {kind: builtin}
+  "realpath": {kind: builtin}
+  "rev": {kind: builtin}
+  "tac": {kind: builtin}
+  "nl": {kind: builtin}
+  "paste": {kind: builtin}
+  "cksum": {kind: builtin}
+  "timeout": {kind: builtin}
+  "nice": {kind: builtin}
+  "setsid": {kind: builtin}
+  "stdbuf": {kind: builtin}
+  "ionice": {kind: builtin}
+  "mktemp": {kind: builtin}
+  "sync": {kind: builtin}
+  "clear": {kind: builtin}
+  "yes": {kind: builtin}
+  "printenv": {kind: builtin}
+  "arch": {kind: builtin}
+  "logname": {kind: builtin}
+  "du": {kind: builtin}
+  "chown": {kind: builtin}
+  "chgrp": {kind: builtin}
+  "times": {kind: builtin}
+  "top": {kind: builtin}
+  "history": {kind: builtin}
+  "which": {kind: builtin}
+  "type": {kind: builtin}
+  "source": {kind: builtin}
+  "declare": {kind: builtin}
+  "let": {kind: builtin}
+  "mapfile": {kind: builtin}
+  "readarray": {kind: builtin}
+  "shopt": {kind: builtin}
+  "time": {kind: builtin}
+  ".": {kind: builtin, impl: source}
+  "[": {kind: builtin, impl: test}
+  ":": {kind: builtin, impl: "true"}
+  typeset: {kind: builtin, impl: declare}
+  dash: {kind: builtin, impl: sh}
+  bash: {kind: builtin, impl: sh}
+  egrep: {kind: alias, to: [grep, -E]}
+  fgrep: {kind: alias, to: [grep, -F]}
+  logout: {kind: template, variants: [{args_regex: ".*", template: logout, status: 1, stderr: true}]}
+  lscpu: {kind: template, variants: [{args: [], template: lscpu}]}
+  ifconfig:
+    kind: template
+    variants:
+      - {args_regex: "(-a|eth0|lo)?", template: ifconfig}
+      - {args_regex: "nosuch.*", template: ifconfig_missing, status: 1, stderr: true}
+  ip:
+    kind: template
+    variants:
+      - {args_regex: "(-4 )?(a|addr|address|ad)( show| list)?( (eth0|lo))?", template: ip_addr}
+      - {args_regex: "-o( -4)? (a|addr|address)( show)?", template: ip_addr_oneline}
+      - {args_regex: "(l|link)( show)?", template: ip_link}
+      - {args_regex: "(r|route)( show| list)?", template: ip_route}
+      - {args_regex: "(r|route) (show|list) default", template: empty}
+      - {args_regex: "(n|neigh|neighbor|neighbour)( show)?", template: empty}
+  route:
+    kind: template
+    variants:
+      - {args_regex: "-n", template: route_n}
+  netstat:
+    kind: template
+    variants:
+      - {args_regex: "-rn?", template: netstat_route}
+      - {args_regex: "-[tunp]*l[tunp]*", template: netstat_listen}
+      - {args_regex: "-[tunpel]*a[tunpel]*", template: netstat_all}
+  ss:
+    kind: template
+    variants: [{args_regex: "-[tulnpH]+", template: ss}]
+  last: {kind: template, variants: [{args_regex: ".*", template: last_no_db, status: 1, stderr: true}]}
+  getconf: {kind: builtin}
+  locale: {kind: template, variants: [{args: [], template: locale}]}
+  enable: {kind: template, variants: [{args: [], template: enable}]}
+  openssl: {kind: builtin}
+  adduser: {kind: builtin}
+  base32: {kind: builtin}
+  truncate: {kind: builtin}
+  shred: {kind: builtin}
+  su: {kind: builtin}
+  sudo: {kind: builtin}
+templates:
+  ls_long: |
+    {% if is_dir %}
+    total {{ total_h if flags.h else total }}
+    {% endif %}
+    {% for e in entries %}
+    {% if e.kind in ['char_device', 'block_device'] %}
+    {{ e.mode }} {{ e.nlink|rjust(widths.nlink) }} {{ e.owner|ljust(widths.owner) }} {{ e.group|ljust(widths.group) }} {{ e.major|string|rjust(widths.dev_major) }}, {{ e.minor|string|rjust(widths.dev_minor) }} {{ e.date }} {{ e.display }}
+    {% else %}
+    {{ e.mode }} {{ e.nlink|rjust(widths.nlink) }} {{ e.owner|ljust(widths.owner) }} {{ e.group|ljust(widths.group) }} {{ (e.size_h if flags.h else e.size)|rjust(widths.size_h if flags.h else widths.size) }} {{ e.date }} {{ e.display }}{{ ' -> ' ~ e.target if e.target else '' }}
+    {% endif %}
+    {% endfor %}
+  logout: |
+    bash: line {{ line|default(1) }}: logout: not login shell: use `exit'
+  lscpu: |
+    {{ facts.lscpu }}
+  ifconfig: |
+    {% for i in facts.interfaces|sort(attribute="name") %}
+    {% if not args or '-a' in args or i.name in args %}
+    {% if i.loopback %}
+    {{ i.name }}: flags=73<UP,LOOPBACK,RUNNING>  mtu {{ i.mtu }}
+    {% for a in i.inet %}
+    {% if loop.first %}
+            inet {{ a.addr }}  netmask {{ a.netmask }}
+    {% endif %}
+    {% endfor %}
+            loop  txqueuelen {{ i.qlen }}  (Local Loopback)
+    {% else %}
+    {{ i.name }}: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>  mtu {{ i.mtu }}
+    {% for a in i.inet %}
+            inet {{ a.addr }}  netmask {{ a.netmask }}  broadcast {{ a.broadcast }}
+    {% endfor %}
+            ether {{ i.mac }}  txqueuelen {{ i.qlen }}  (Ethernet)
+    {% endif %}
+            RX packets {{ i.rx_packets }}  bytes {{ i.rx_bytes }} ({{ i.rx_human }})
+            RX errors 0  dropped 0  overruns 0  frame 0
+            TX packets {{ i.tx_packets }}  bytes {{ i.tx_bytes }} ({{ i.tx_human }})
+            TX errors 0  dropped 0 overruns 0  carrier 0  collisions 0
+
+    {% endif %}
+    {% endfor %}
+  ifconfig_missing: |
+    {{ args[0] }}: error fetching interface information: Device not found
+  ip_addr: |
+    {% set v4only = '-4' in args %}
+    {% set which = args[-1] if args and args[-1] in facts.interface_names else none %}
+    {% for i in facts.interfaces %}
+    {% if not which or which == i.name %}
+    {{ i.index }}: {{ i.name }}{{ i.link_suffix }}: <{{ i.flags }}> mtu {{ i.mtu }} qdisc {{ i.qdisc }} state {{ i.state }} group default {{ 'qlen ' ~ i.qlen if i.qlen else '' }}{{ i.link_netns if v4only else '' }}
+    {% if not v4only %}
+        link/{{ i.link_type }} {{ i.mac }} brd {{ i.mac_brd }}{{ i.link_netns }}
+    {% endif %}
+    {% for a in i.inet %}
+        inet {{ a.addr }}/{{ a.prefix }}{{ ' brd ' ~ a.broadcast if a.broadcast else '' }} scope {{ a.scope }} {{ i.name }}
+           valid_lft forever preferred_lft forever
+    {% endfor %}
+    {% endif %}
+    {% endfor %}
+  ip_addr_oneline: |
+    {% for i in facts.interfaces %}
+    {% for a in i.inet %}
+    {{ i.index }}: {{ i.name }}    inet {{ a.addr }}/{{ a.prefix }}{{ ' brd ' ~ a.broadcast if a.broadcast else '' }} scope {{ a.scope }} {{ i.name }}\       valid_lft forever preferred_lft forever
+    {% endfor %}
+    {% endfor %}
+  ip_link: |
+    {% for i in facts.interfaces %}
+    {{ i.index }}: {{ i.name }}{{ i.link_suffix }}: <{{ i.flags }}> mtu {{ i.mtu }} qdisc {{ i.qdisc }} state {{ i.state }} mode DEFAULT group default {{ 'qlen ' ~ i.qlen if i.qlen else '' }}
+        link/{{ i.link_type }} {{ i.mac }} brd {{ i.mac_brd }}{{ i.link_netns }}
+    {% endfor %}
+  ip_route: |
+    {% for r in facts.routes %}
+    {{ r.ip_text }}
+    {% endfor %}
+  netstat_route: |
+    Kernel IP routing table
+    Destination     Gateway         Genmask         Flags   MSS Window  irtt Iface
+    {% for r in facts.routes %}
+    {{ r.destination|ljust(16) }}{{ r.gateway|ljust(16) }}{{ r.genmask|ljust(16) }}{{ r.flags|ljust(8) }}{{ '0 0'|rjust(3) }}{{ '0'|rjust(11) }} {{ r.iface }}
+    {% endfor %}
+  route_n: |
+    Kernel IP routing table
+    Destination     Gateway         Genmask         Flags Metric Ref    Use Iface
+    {% for r in facts.routes %}
+    {{ r.destination|ljust(16) }}{{ r.gateway|ljust(16) }}{{ r.genmask|ljust(16) }}{{ r.flags|ljust(6) }}0      0        0 {{ r.iface }}
+    {% endfor %}
+  netstat_listen: |
+    Active Internet connections (only servers)
+    Proto Recv-Q Send-Q Local Address           Foreign Address         State      {{ ' PID/Program name    ' if 'p' in args|join('') else '' }}
+    {% for c in facts.sockets|sort(attribute="proto") %}
+    {% if c.state == 'LISTEN' or (c.proto == 'udp' and 'u' in args|join('')) %}
+    {{ c.proto|ljust(5) }}{{ '0'|rjust(7) }}{{ '0'|rjust(7) }} {{ c.local|ljust(23) }} {{ c.peer|ljust(23) }} {{ (c.state if c.proto == 'tcp' else '')|ljust(11) }}{{ (' ' ~ (c.program or '-')|ljust(20)) if 'p' in args|join('') else '' }}
+    {% endif %}
+    {% endfor %}
+  netstat_all: |
+    Active Internet connections (servers and established)
+    Proto Recv-Q Send-Q Local Address           Foreign Address         State      {{ ' PID/Program name    ' if 'p' in args|join('') else '' }}
+    {% for c in facts.sockets|sort(attribute="proto") %}
+    {{ c.proto|ljust(5) }}{{ '0'|rjust(7) }}{{ '0'|rjust(7) }} {{ c.local|ljust(23) }} {{ c.peer|ljust(23) }} {{ (c.state if c.proto == 'tcp' else '')|ljust(11) }}{{ (' ' ~ (c.program or '-')|ljust(20)) if 'p' in args|join('') else '' }}
+    {% endfor %}
+  ss: |
+    {% set flags = args|join('') %}
+    {% set both = 't' in flags and 'u' in flags %}
+    {% set rows = [] %}
+    {% set widths = namespace(la=13, lp=4, pa=12, pp=4) %}
+    {% for c in facts.sockets %}
+    {% if c.state == 'LISTEN' and 't' in flags or c.proto == 'udp' and 'u' in flags %}
+    {% set l = c.ss_local|split(':') %}
+    {% set p = c.ss_peer|split(':') %}
+    {% set widths.la = [widths.la, (l[:-1]|join(':'))|length]|max %}
+    {% set widths.lp = [widths.lp, (l|last)|length]|max %}
+    {% set widths.pa = [widths.pa, (p[:-1]|join(':'))|length]|max %}
+    {% set widths.pp = [widths.pp, (p|last)|length]|max %}
+    {% endif %}
+    {% endfor %}
+    {{ 'Netid ' if both else '' }}State  Recv-Q Send-Q {{ 'Local Address:'|rjust(widths.la + 1) }}{{ 'Port'|ljust(widths.lp) }} {{ 'Peer Address:'|rjust(widths.pa + 1) }}{{ 'Port'|ljust(widths.pp) }}{{ 'Process' if 'p' in flags else '' }}
+    {% for c in facts.sockets %}
+    {% if c.state == 'LISTEN' and 't' in flags or c.proto == 'udp' and 'u' in flags %}
+    {% set l = c.ss_local|split(':') %}
+    {% set p = c.ss_peer|split(':') %}
+    {{ (c.proto|ljust(6)) if both else '' }}{{ ('UNCONN' if c.proto == 'udp' else c.state)|ljust(7) }}{{ '0'|ljust(7) }}{{ (c.backlog|string)|ljust(7) }}{{ (l[:-1]|join(':'))|rjust(widths.la) }}:{{ (l|last)|ljust(widths.lp) }} {{ (p[:-1]|join(':'))|rjust(widths.pa) }}:{{ (p|last)|ljust(widths.pp) }}{{ '       ' if 'p' in flags else '' }}
+    {% endif %}
+    {% endfor %}
+  empty: |
+
+  last_no_db: |
+    open_database_ro: Cannot open database (/var/log/wtmp.db): unable to open database file
+  locale: |
+    LANG={{ env.LANG|default('') }}
+    LANGUAGE=
+    LC_CTYPE="{{ env.LC_ALL or env.LC_CTYPE or env.LANG or 'POSIX' }}"
+    LC_NUMERIC="{{ env.LC_ALL or env.LC_NUMERIC or env.LANG or 'POSIX' }}"
+    LC_TIME="{{ env.LC_ALL or env.LC_TIME or env.LANG or 'POSIX' }}"
+    LC_COLLATE="{{ env.LC_ALL or env.LC_COLLATE or env.LANG or 'POSIX' }}"
+    LC_MONETARY="{{ env.LC_ALL or env.LC_MONETARY or env.LANG or 'POSIX' }}"
+    LC_MESSAGES="{{ env.LC_ALL or env.LC_MESSAGES or env.LANG or 'POSIX' }}"
+    LC_PAPER="{{ env.LC_ALL or env.LC_PAPER or env.LANG or 'POSIX' }}"
+    LC_NAME="{{ env.LC_ALL or env.LC_NAME or env.LANG or 'POSIX' }}"
+    LC_ADDRESS="{{ env.LC_ALL or env.LC_ADDRESS or env.LANG or 'POSIX' }}"
+    LC_TELEPHONE="{{ env.LC_ALL or env.LC_TELEPHONE or env.LANG or 'POSIX' }}"
+    LC_MEASUREMENT="{{ env.LC_ALL or env.LC_MEASUREMENT or env.LANG or 'POSIX' }}"
+    LC_IDENTIFICATION="{{ env.LC_ALL or env.LC_IDENTIFICATION or env.LANG or 'POSIX' }}"
+    LC_ALL={{ env.LC_ALL|default('') }}
+  enable: |
+    enable .
+    enable :
+    enable [
+    enable alias
+    enable bg
+    enable bind
+    enable break
+    enable builtin
+    enable caller
+    enable cd
+    enable command
+    enable compgen
+    enable complete
+    enable compopt
+    enable continue
+    enable declare
+    enable dirs
+    enable disown
+    enable echo
+    enable enable
+    enable eval
+    enable exec
+    enable exit
+    enable export
+    enable false
+    enable fc
+    enable fg
+    enable getopts
+    enable hash
+    enable help
+    enable history
+    enable jobs
+    enable kill
+    enable let
+    enable local
+    enable logout
+    enable mapfile
+    enable popd
+    enable printf
+    enable pushd
+    enable pwd
+    enable read
+    enable readarray
+    enable readonly
+    enable return
+    enable set
+    enable shift
+    enable shopt
+    enable source
+    enable suspend
+    enable test
+    enable times
+    enable trap
+    enable true
+    enable type
+    enable typeset
+    enable ulimit
+    enable umask
+    enable unalias
+    enable unset
+    enable wait
+texts:
+  no_such_file: "{{ cmd }}: {{ path }}: No such file or directory\n"
+  not_a_directory: "{{ cmd }}: {{ path }}: Not a directory\n"
+  is_a_directory: "{{ cmd }}: {{ path }}: Is a directory\n"
+  permission_denied: "{{ cmd }}: {{ path }}: Permission denied\n"
+  file_exists: "{{ cmd }}: {{ path }}: File exists\n"
+  directory_not_empty: "{{ cmd }}: {{ path }}: Directory not empty\n"
+  no_space: "{{ cmd }}: {{ path }}: No space left on device\n"
+  write_error: "{{ cmd }}: write error: No space left on device\n"
+  symlink_loop: "{{ cmd }}: {{ path }}: Too many levels of symbolic links\n"
+  file_too_large: "{{ cmd }}: {{ path }}: File too large\n"
+  invalid_argument: "{{ cmd }}: {{ path }}: Invalid argument\n"
+  read_only: "{{ cmd }}: {{ path }}: Read-only file system\n"
+  invalid_option: "{{ cmd }}: {% if option[:2] == '--' %}unrecognized option '{{ option }}'{% else %}invalid option -- '{{ option[1:] }}'{% endif %}{{ '' }}\nTry '{{ cmd }} --help' for more information.\n"
+  missing_operand: "{{ cmd }}: missing operand\nTry '{{ cmd }} --help' for more information.\n"
+  usage: "Usage: {{ cmd }} [OPTION]... [FILE]...\n"
+  not_captured: ""
+  exhausted: "Killed\n"
+  ls.no_such_file: "ls: cannot access '{{ path }}': No such file or directory\n"
+  ls.cannot_open_dir: "ls: cannot open directory '{{ path }}': Permission denied\n"
+  ls.not_a_directory: "ls: cannot access '{{ path }}': Not a directory\n"
+  cp.no_such_file: "cp: cannot stat '{{ path }}': No such file or directory\n"
+  cp.omitting_directory: "cp: -r not specified; omitting directory '{{ path }}'\n"
+  mv.no_such_file: "mv: cannot stat '{{ path }}': No such file or directory\n"
+  rm.no_such_file: "rm: cannot remove '{{ path }}': No such file or directory\n"
+  rm.is_a_directory: "rm: cannot remove '{{ path }}': Is a directory\n"
+  rm.permission_denied: "rm: cannot remove '{{ path }}': Permission denied\n"
+  rm.preserve_root: "rm: it is dangerous to operate recursively on '/'\nrm: use --no-preserve-root to override this failsafe\n"
+  rmdir.no_such_file: "rmdir: failed to remove '{{ path }}': No such file or directory\n"
+  rmdir.directory_not_empty: "rmdir: failed to remove '{{ path }}': Directory not empty\n"
+  rmdir.not_a_directory: "rmdir: failed to remove '{{ path }}': Not a directory\n"
+  mkdir.file_exists: "mkdir: cannot create directory '{{ path }}': File exists\n"
+  mkdir.no_such_file: "mkdir: cannot create directory '{{ path }}': No such file or directory\n"
+  mkdir.permission_denied: "mkdir: cannot create directory '{{ path }}': Permission denied\n"
+  mkdir.not_a_directory: "mkdir: cannot create directory '{{ path }}': Not a directory\n"
+  mkdir.invalid_mode: "mkdir: invalid mode '{{ mode }}'\n"
+  touch.no_such_file: "touch: cannot touch '{{ path }}': No such file or directory\n"
+  touch.permission_denied: "touch: cannot touch '{{ path }}': Permission denied\n"
+  touch.not_a_directory: "touch: cannot touch '{{ path }}': Not a directory\n"
+  chmod.no_such_file: "chmod: cannot access '{{ path }}': No such file or directory\n"
+  chmod.invalid_mode: "chmod: invalid mode: '{{ mode }}'\nTry 'chmod --help' for more information.\n"
+  chmod.not_permitted: "chmod: changing permissions of '{{ path }}': Operation not permitted\n"
+  chown.no_such_file: "chown: cannot access '{{ path }}': No such file or directory\n"
+  chown.invalid_user: "chown: invalid user: '{{ arg }}'\n"
+  chown.invalid_group: "chown: invalid group: '{{ arg }}'\n"
+  chown.not_permitted: "chown: changing ownership of '{{ path }}': Operation not permitted\n"
+  chgrp.invalid_group: "chgrp: invalid group: '{{ arg }}'\n"
+  ln.file_exists: "ln: failed to create symbolic link '{{ path }}': File exists\n"
+  ln.hard_exists: "ln: failed to create hard link '{{ path }}': File exists\n"
+  ln.no_such_file: "ln: failed to access '{{ path }}': No such file or directory\n"
+  ln.hard_directory: "ln: {{ path }}: hard link not allowed for directory\n"
+  head.no_such_file: "head: cannot open '{{ path }}' for reading: No such file or directory\n"
+  head.permission_denied: "head: cannot open '{{ path }}' for reading: Permission denied\n"
+  head.is_a_directory: "head: error reading '{{ path }}': Is a directory\n"
+  tail.no_such_file: "tail: cannot open '{{ path }}' for reading: No such file or directory\n"
+  tail.permission_denied: "tail: cannot open '{{ path }}' for reading: Permission denied\n"
+  head.file_header: "{{ '' if first else '\\n' }}==> {{ path }} <==\n"
+  head.stdin_name: "standard input"
+  grep.stdin_name: "(standard input)"
+  head.invalid_number: "head: invalid number of lines: '{{ arg }}'\n"
+  tail.invalid_number: "tail: invalid number of lines: '{{ arg }}'\n"
+  wc.line: "{% set w = 7 if (flags.l|int + flags.w|int + flags.c|int) > 1 and not path else 0 %}{% if flags.l %}{{ (counts.lines|string)|rjust(w) }}{% endif %}{% if flags.w %}{{ ' ' if flags.l else '' }}{{ (counts.words|string)|rjust(w) }}{% endif %}{% if flags.c %}{{ ' ' if flags.l or flags.w else '' }}{{ (counts.bytes|string)|rjust(w) }}{% endif %}{% if total %} total{% elif path %} {{ path }}{% endif %}{{ '' }}\n"
+  grep.bad_regex: "grep: {{ pattern }}: Invalid regular expression\n"
+  grep.invalid_option: "Usage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n"
+  cut.invalid_list: "cut: invalid field value '{{ list }}'\nTry 'cut --help' for more information.\n"
+  base64.invalid_input: "base64: invalid input\n"
+  base64.invalid_wrap: "base64: invalid wrap size: '{{ arg }}'\n"
+  stat.no_such_file: "stat: cannot statx '{{ path }}': No such file or directory\n"
+  md5sum.no_such_file: "md5sum: {{ path }}: No such file or directory\n"
+  sed.no_such_file: "sed: can't read {{ path }}: No such file or directory\n"
+  sed.unterminated_command: "sed: -e expression #{{ expression }}, char {{ column }}: unterminated `{{ command }}' command\n"
+  sed.unterminated_y: "sed: -e expression #{{ expression }}, char {{ column }}: unterminated `y' command\n"
+  sed.unterminated_address: "sed: -e expression #{{ expression }}, char {{ column }}: unterminated address regex\n"
+  sed.unknown_command: "sed: -e expression #{{ expression }}, char {{ column }}: unknown command: `{{ command }}'\n"
+  sed.bad_flag: "sed: -e expression #{{ expression }}, char {{ column }}: unknown option to `s'\n"
+  sed.bad_reference: "sed: -e expression #{{ expression }}, char {{ column }}: invalid reference \\{{ command }} on `s' command's RHS\n"
+  sed.missing_command: "sed: -e expression #{{ expression }}, char {{ column }}: missing command\n"
+  sed.unexpected_comma: "sed: -e expression #{{ expression }}, char {{ column }}: unexpected `,'\n"
+  sed.unexpected_brace: "sed: -e expression #{{ expression }}, char {{ column }}: unexpected `}'\n"
+  sed.unmatched_brace: "sed: -e expression #{{ expression }}, char {{ column }}: unmatched `{'\n"
+  sed.lacks_label: "sed: -e expression #{{ expression }}, char {{ column }}: \":\" lacks a label\n"
+  sed.no_label: "sed: can't find label for jump to `{{ command }}'\n"
+  sed.extra_characters: "sed: -e expression #{{ expression }}, char {{ column }}: extra characters after command\n"
+  sed.no_filename: "sed: -e expression #{{ expression }}, char {{ column }}: missing filename in r/R/w/W commands\n"
+  sed.expected_backslash: "sed: -e expression #{{ expression }}, char {{ column }}: expected \\ after `a', `c' or `i'\n"
+  sed.multiple_negation: "sed: -e expression #{{ expression }}, char {{ column }}: multiple `!'s\n"
+  sed.address_zero: "sed: -e expression #{{ expression }}, char {{ column }}: invalid usage of line address 0\n"
+  sed.y_length: "sed: -e expression #{{ expression }}, char {{ column }}: strings for `y' command are different lengths\n"
+  sed.no_script_file: "sed: couldn't open file {{ path }}: No such file or directory\n"
+  sed.no_input_files: "sed: no input files\n"
+  awk.cannot_open: "awk: cannot open \"{{ path }}\" (No such file or directory)\n"
+  awk.no_such_file: "awk: cannot open \"{{ path }}\" (No such file or directory)\n"
+  awk.unterminated: "awk: line {{ line }}: missing } near end of file\n"
+  awk.undefined_function: "awk: line {{ line }}: function {{ name }} never defined\n"
+  awk.cannot_write: "awk: cannot open \"{{ path }}\" for output (No such file or directory)\n"
+  sleep.invalid_number: "sleep: invalid time interval '{{ arg }}'\nTry 'sleep --help' for more information.\n"
+  sleep.missing_operand: "sleep: missing operand\nTry 'sleep --help' for more information.\n"
+  uname.invalid_option: "uname: invalid option -- '{{ option[1:] }}'\nTry 'uname --help' for more information.\n"
+  id.no_such_user: "id: '{{ user_arg }}': no such user\n"
+  logname.no_login: "logname: no login name\n"
+  crontab.no_crontab: "no crontab for {{ user_arg }}\n"
+  crontab.bad_minute: "\"{{ file }}\":{{ line_no }}: bad minute\nerrors in crontab file, can't install.\n"
+  crontab.not_allowed: "must be privileged to use -u\n"
+  crontab.unknown_user: "crontab:  user `{{ user_arg }}' unknown\n"
+  chpasswd.missing_password: "chpasswd: line {{ line_no }}: missing new password\n"
+  chpasswd.failed: "chpasswd: (user {{ user_arg }}) pam_chauthtok() failed, error:\nAuthentication token manipulation error\nchpasswd: (line {{ line_no }}, user {{ user_arg }}) password not changed\n"
+  chpasswd.status_text: ""
+  passwd.prompt_new: "New password: "
+  passwd.prompt_retype: "Retype new password: "
+  passwd.mismatch: "Sorry, passwords do not match.\npasswd: Authentication token manipulation error\npasswd: password unchanged\n"
+  passwd.success: "passwd: password updated successfully\n"
+  passwd.unknown_user: "passwd: user '{{ user_arg }}' does not exist\n"
+  useradd.exists: "useradd: user '{{ user_arg }}' already exists\n"
+  useradd.uid_range: "useradd warning: {{ user_arg }}'s uid {{ uid_arg }} outside of the UID_MIN 1000 and UID_MAX 60000 range.\n"
+  useradd.group_missing: "useradd: group '{{ group_arg }}' does not exist\n"
+  userdel.missing: "userdel: user '{{ user_arg }}' does not exist\n"
+  usermod.missing: "usermod: user '{{ user_arg }}' does not exist\n"
+  usermod.group_missing: "usermod: group '{{ group_arg }}' does not exist\n"
+  groupadd.exists: "groupadd: group '{{ group_arg }}' already exists\n"
+  getent.unknown_database: "getent: Unknown database: {{ arg }}\n"
+  chattr.no_such_file: "chattr: No such file or directory while trying to stat {{ path }}\n"
+  chattr.not_permitted: "chattr: Operation not permitted while setting flags on {{ path }}\n"
+  lsattr.line: "{{ flags_text }} {{ path }}\n"
+  lsattr.no_such_file: "lsattr: No such file or directory while trying to stat {{ path }}\n"
+  find.no_such_file: "find: '{{ path }}': No such file or directory\n"
+  find.permission_denied: "find: '{{ path }}': Permission denied\n"
+  find.unknown_predicate: "find: unknown predicate `{{ arg }}'\n"
+  find.missing_argument: "find: missing argument to `{{ arg }}'\n"
+  find.bad_argument: "find: Invalid argument `{{ arg }}' to -{{ test }}\n"
+  killall.no_process: "{{ arg }}: no process found\n"
+  pidof.none: ""
+  free.invalid_option: "free: invalid option -- '{{ option[1:] }}'\n"
+  readlink.no_such_file: ""
+  realpath.no_such_file: "realpath: {{ path }}: No such file or directory\n"
+  mktemp.failed: "mktemp: failed to create {{ 'directory' if directory else 'file' }} via template '{{ path }}': No such file or directory\n"
+  timeout.invalid: "timeout: invalid time interval '{{ arg }}'\nTry 'timeout --help' for more information.\n"
+  du.no_such_file: "du: cannot access '{{ path }}': No such file or directory\n"
+  gzip.no_such_file: "gzip: {{ path }}: No such file or directory\n"
+  nohup.notice: "nohup: ignoring input and appending output to '{{ file }}'\n"
+  nohup.ignoring: "nohup: ignoring input\n"
+  curl.progress: "  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current\n                                 Dload  Upload   Total   Spent    Left  Speed\n\r  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0\r100 {{ size|string|rjust(5) }}  100 {{ size|string|rjust(5) }}    0     0  {{ '99999'|rjust(5) }}      0 --:--:-- --:--:-- --:--:-- {{ '99999'|rjust(5) }}\n"
+  curl.headers: "HTTP/1.1 {{ status }} {{ reason }}\r\nContent-Type: {{ content_type or 'application/octet-stream' }}\r\nContent-Length: {{ size|default(0) }}\r\n\r\n"
+  curl.bad_url: "curl: (3) URL rejected: No host part in the URL\n"
+  curl.missing_url: "curl: try 'curl --help' or 'curl --manual' for more information\n"
+  curl.resolve_failed: "curl: (6) Could not resolve host: {{ host }}\n"
+  curl.connection_refused: "curl: (7) Failed to connect to {{ host }} port {{ port or 80 }} after 0 ms: Could not connect to server\n"
+  curl.timed_out: "curl: (28) Failed to connect to {{ host }} port {{ port or 80 }} after 134000 ms: Couldn't connect to server\n"
+  curl.http_error: "curl: (22) The requested URL returned error: {{ status }}\n"
+  curl.no_remote_name: "curl: Remote file name has no length!\n"
+  curl.unsupported: "curl: (1) Protocol \"{{ scheme }}\" not supported\n"
+  wget.missing_url: "wget: missing URL\nUsage: wget [OPTION]... [URL]...\n\nTry `wget --help' for more options.\n"
+  wget.bad_url: "{{ url }}: Invalid URL {{ url }}: Unsupported scheme.\n"
+  wget.default_name: "index.html"
+  wget.prepended: "Prepended http:// to '{{ url }}'\n"
+  wget.fetched: "--{{ now|strftime('%Y-%m-%d %H:%M:%S', facts.tz_offset, facts.tz_name) }}--  {{ url }}\nConnecting to {{ host }}:{{ port or 80 }}... connected.\nHTTP request sent, awaiting response... {{ status }} OK\nLength: {{ size }}{% if content_type %} [{{ content_type }}]{% endif %}{{ '' }}\nSaving to: '{{ file }}'\n\n     0K                                                       100% 1.00M=0s\n\n{{ now|strftime('%Y-%m-%d %H:%M:%S', facts.tz_offset, facts.tz_name) }} (1.00 MB/s) - '{{ file }}' saved [{{ size }}/{{ size }}]\n\n"
+  wget.resolve_failed: "--{{ now|strftime('%Y-%m-%d %H:%M:%S', facts.tz_offset, facts.tz_name) }}--  {{ url }}\nResolving {{ host }} ({{ host }})... failed: Temporary failure in name resolution.\nwget: unable to resolve host address '{{ host }}'\n"
+  wget.connection_refused: "--{{ now|strftime('%Y-%m-%d %H:%M:%S', facts.tz_offset, facts.tz_name) }}--  {{ url }}\nConnecting to {{ host }}:{{ port or 80 }}... failed: Connection refused.\n"
+  wget.timed_out: "--{{ now|strftime('%Y-%m-%d %H:%M:%S', facts.tz_offset, facts.tz_name) }}--  {{ url }}\nConnecting to {{ host }}:{{ port or 80 }}... failed: Connection timed out.\nRetrying.\n\n"
+  wget.http_error: "--{{ now|strftime('%Y-%m-%d %H:%M:%S', facts.tz_offset, facts.tz_name) }}--  {{ url }}\nConnecting to {{ host }}:{{ port or 80 }}... connected.\nHTTP request sent, awaiting response... {{ status }} {{ reason }}\n{{ now|strftime('%Y-%m-%d %H:%M:%S', facts.tz_offset, facts.tz_name) }} ERROR {{ status }}: {{ reason }}.\n\n"
+  wget.unsupported: "{{ url }}: Unsupported scheme.\n"
+  tftp.fetched: ""
+  busybox.applet_not_found: "{{ applet }}: applet not found\n"
+  command_not_found: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ name }}: command not found\n"
+  syntax_error: "{% if interactive %}-bash: syntax error near unexpected token `{{ token }}'\n{% else %}bash: -c: line {{ line|default(1) }}: syntax error near unexpected token `{{ token }}'\nbash: -c: line {{ line|default(1) }}: `{{ source_line|default('') }}'\n{% endif %}"
+  unterminated: "bash: -c: line {{ line|default(1) }}: unexpected EOF while looking for matching `{% if what == 'single quote' %}'{% elif what == 'double quote' %}\"{% elif what == 'backquote' %}`{% else %}){% endif %}'\n"
+  syntax_error_eof: "bash: -c: line {{ line|default(2) }}: syntax error: unexpected end of file\n"
+  heredoc_eof: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}warning: here-document at line {{ line|default(1) }} delimited by end-of-file (wanted `{{ delimiter }}')\n"
+  ambiguous_redirect: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ path }}: ambiguous redirect\n"
+  bad_descriptor: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ fd }}: Bad file descriptor\n"
+  exec_not_found: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ path }}: No such file or directory\n"
+  exec_is_directory: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ path }}: Is a directory\n"
+  exec_permission_denied: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ path }}: Permission denied\n"
+  cannot_execute_binary: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ path }}: cannot execute binary file: Exec format error\n"
+  exec_script: ""
+  exec_script_other: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ path }}: cannot execute: required file not found\n"
+  exec_elf: ""
+  exec_elf_foreign: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ path }}: cannot execute binary file: Exec format error\n"
+  exec_other: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ path }}: cannot execute binary file: Exec format error\n"
+  redirect.no_such_file: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ path }}: No such file or directory\n"
+  redirect.not_a_directory: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ path }}: Not a directory\n"
+  redirect.permission_denied: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ path }}: Permission denied\n"
+  redirect.is_a_directory: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ path }}: Is a directory\n"
+  cd.no_such_file: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}cd: {{ path }}: No such file or directory\n"
+  cd.not_a_directory: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}cd: {{ path }}: Not a directory\n"
+  cd.permission_denied: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}cd: {{ path }}: Permission denied\n"
+  cd.too_many: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}cd: too many arguments\n"
+  cd.oldpwd_not_set: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}cd: OLDPWD not set\n"
+  export.list: "{% for k, v in env|items %}declare -x {{ k }}=\"{{ v }}\"\n{% endfor %}"
+  export.invalid_identifier: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}export: `{{ name }}': not a valid identifier\n"
+  exit.numeric_required: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}exit: {{ arg }}: numeric argument required\n"
+  return.outside: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}return: can only `return' from a function or sourced script\n"
+  break.outside: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ cmd }}: only meaningful in a `for', `while', or `until' loop\n"
+  shift.count: ""
+  history.line: "{{ (n|string)|rjust(5) }}  {{ line }}\n"
+  which.not_found: ""
+  type.builtin: "{{ name }} is a shell builtin\n"
+  type.keyword: "{{ name }} is a shell keyword\n"
+  type.file: "{{ name }} is {{ path }}\n"
+  type.not_found: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}type: {{ name }}: not found\n"
+  type.alias: "{{ name }} is aliased to `{{ value }}'\n"
+  type.function: "{{ name }} is a function\n"
+  alias.line: "alias {{ name }}='{{ value }}'\n"
+  alias.not_found: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}alias: {{ name }}: not found\n"
+  unalias.not_found: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}unalias: {{ name }}: not found\n"
+  command.alias: "alias {{ name }}='{{ value }}'\n"
+  readonly_variable: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ name }}: readonly variable\n"
+  readonly.line: "declare -r {{ name }}=\"{{ value }}\"\n"
+  parameter_null: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ name }}: {{ message or ('parameter not set' if unset else 'parameter null or not set') }}\n"
+  parameter_unset: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ name }}: unbound variable\n"
+  parameter_assign: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ name }}: cannot assign in this way\n"
+  bad_substitution: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}${{ name }}: bad substitution\n"
+  substring_negative: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}substring expression < 0\n"
+  nesting_limit: "Segmentation fault\n"
+  arith_syntax_error: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ expr }}: syntax error: operand expected (error token is \"{{ token }}\")\n"
+  arith_division_by_zero: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ expr }}: division by 0 (error token is \"{{ token }}\")\n"
+  arith_recursion_limit: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}expression recursion level exceeded\n"
+  test.integer_expected: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}[: {{ arg }}: integer expression expected\n"
+  kill.no_such_process: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}kill: ({{ pid }}) - No such process\n"
+  kill.bad_job: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}kill: {{ arg }}: arguments must be process or job IDs\n"
+  kill.no_such_job: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}kill: {{ arg }}: no such job\n"
+  wait.not_child: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}wait: pid {{ pid }} is not a child of this shell\n"
+  printf.invalid_number: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}printf: {{ arg }}: invalid number\n"
+  getopts.illegal_option: "{{ arg0 }}: illegal option -- {{ option }}\n"
+  getopts.missing_argument: "{{ arg0 }}: option requires an argument -- {{ option }}\n"
+  select.item: "{{ n }}) {{ word }}\n"
+  select.prompt: "#? "
+  select.eof: "\n"
+  umask.value: "{{ mask }}\n"
+  umask.symbolic: "u={{ u }},g={{ g }},o={{ o }}\n"
+  umask.invalid: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}umask: {{ arg }}: octal number out of range\n"
+  ulimit.all: "real-time non-blocking time  (microseconds, -R) {{ v.R }}\ncore file size              (blocks, -c) {{ v.c }}\ndata seg size               (kbytes, -d) {{ v.d }}\nscheduling priority                 (-e) {{ v.e }}\nfile size                   (blocks, -f) {{ v.f }}\npending signals                     (-i) {{ v.i }}\nmax locked memory           (kbytes, -l) {{ v.l }}\nmax memory size             (kbytes, -m) {{ v.m }}\nopen files                          (-n) {{ v.n }}\npipe size                (512 bytes, -p) {{ v.p }}\nPOSIX message queues         (bytes, -q) {{ v.q }}\nreal-time priority                  (-r) {{ v.r }}\nstack size                  (kbytes, -s) {{ v.s }}\ncpu time                   (seconds, -t) {{ v.t }}\nmax user processes                  (-u) {{ v.u }}\nvirtual memory              (kbytes, -v) {{ v.v }}\nfile locks                          (-x) {{ v.x }}\n"
+  ulimit.not_permitted: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}ulimit: open files: cannot modify limit: Operation not permitted\n"
+  ulimit.invalid_number: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}ulimit: {{ arg }}: invalid number\n"
+  jobs.running: "[{{ id }}]{{ mark }}  Running                 {{ command }} &\n"
+  jobs.done: "[{{ id }}]{{ mark }}  Done                    {{ command }}\n"
+  shopt.line: "{{ name|ljust(15) }}\t{{ 'on' if on else 'off' }}\n"
+  shopt.invalid: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}shopt: {{ name }}: invalid shell option name\n"
+  times.output: "0m0.000s 0m0.000s\n0m0.000s 0m0.000s\n"
+  time.report: "\nreal\t{{ real }}\nuser\t0m0.000s\nsys\t0m0.000s\n"
+  time.posix: "real {{ real_s }}\nuser 0.00\nsys 0.00\n"
+  set.invalid_option: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}set: {{ option }}: invalid option\nset: usage: set [-abefhkmnptuvxBCEHPT] [-o option-name] [--] [-] [arg ...]\n"
+  source.no_such_file: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}{{ path }}: No such file or directory\n"
+  read.usage: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}read: usage\n"
+  stat.default: "  File: {{ file }}{% if target %} -> {{ target }}{% endif %}{{ '' }}\n  Size: {{ size|ljust(10) }}\tBlocks: {{ blocks|ljust(10) }} IO Block: {{ io_block|ljust(6) }} {{ kind }}\nDevice: {{ device_major }},{{ device_minor }}\tInode: {{ inode|ljust(11) }} Links: {{ nlink if not is_device else nlink|ljust(5) }}{% if is_device %} Device type: {{ major }},{{ minor }}{% endif %}{{ '' }}\nAccess: ({{ mode_octal }}/{{ mode_string }})  Uid: ({{ uid|rjust(5) }}/{{ owner|rjust(8) }})   Gid: ({{ gid|rjust(5) }}/{{ group|rjust(8) }})\nAccess: {{ time }}\nModify: {{ time }}\nChange: {{ time }}\n Birth: {{ time }}\n"
+  stat.kind_file: "regular file"
+  stat.kind_empty_file: "regular empty file"
+  stat.kind_dir: "directory"
+  stat.kind_symlink: "symbolic link"
+  stat.kind_char_device: "character special file"
+  stat.kind_block_device: "block special file"
+  stat.kind_fifo: "fifo"
+  stat.kind_socket: "socket"
+  stat.quoted_name: "'{{ file }}'{% if target %} -> '{{ target }}'{% endif %}"
+  stat.filesystem: "  File: \"{{ file }}\"\n    ID: {{ id }} Namelen: {{ namelen|ljust(7) }} Type: {{ type }}\nBlock size: {{ block_size|ljust(10) }} Fundamental block size: {{ fundamental }}\nBlocks: Total: {{ blocks|ljust(10) }} Free: {{ free|ljust(10) }} Available: {{ available }}\nInodes: Total: {{ inodes|ljust(10) }} Free: {{ inodes_free }}\n"
+  date.invalid_date: "date: invalid date '{{ arg }}'\n"
+  touch.invalid_date: "touch: invalid date format '{{ arg }}'\n"
+  date.cannot_set: "date: cannot set date: Operation not permitted\n"
+  useradd.missing_argument: "useradd: option requires an argument -- 'Z'\nUsage: useradd [options] LOGIN\n       useradd -D\n       useradd -D [options]\n\nOptions:\n      --badname                 do not check for bad names (DEPRECATED)\n  -b, --base-dir BASE_DIR       base directory for the home directory of the\n                                new account\n      --btrfs-subvolume-home    use BTRFS subvolume for home directory\n  -c, --comment COMMENT         GECOS field of the new account\n  -d, --home-dir HOME_DIR       home directory of the new account\n  -D, --defaults                print or change default useradd configuration\n  -e, --expiredate EXPIRE_DATE  expiration date of the new account\n  -f, --inactive INACTIVE       password inactivity period of the new account\n  -F, --add-subids-for-system   add entries to sub[ud]id even when adding a system user\n  -g, --gid GROUP               name or ID of the primary group of the new\n                                account\n  -G, --groups GROUPS           list of supplementary groups of the new\n                                account\n  -h, --help                    display this help message and exit\n  -k, --skel SKEL_DIR           use this alternative skeleton directory\n  -K, --key KEY=VALUE           override /etc/login.defs defaults\n  -m, --create-home             create the user's home directory\n  -M, --no-create-home          do not create the user's home directory\n  -N, --no-user-group           do not create a group with the same name as\n                                the user\n  -o, --non-unique              allow to create users with duplicate\n                                (non-unique) UID\n  -p, --password PASSWORD       encrypted password of the new account\n  -r, --system                  create a system account\n  -R, --root CHROOT_DIR         directory to chroot into\n  -P, --prefix PREFIX_DIR       prefix directory where are located the /etc/* files\n  -s, --shell SHELL             login shell of the new account\n  -u, --uid UID                 user ID of the new account\n  -U, --user-group              create a group with the same name as the user\n  -Z, --selinux-user SEUSER     use a specific SEUSER for the SELinux user mapping\n      --selinux-range SERANGE   use a specific MLS range for the SELinux user mapping\n\n"
+  useradd.usage: "Usage: useradd [options] LOGIN\n       useradd -D\n       useradd -D [options]\n\nOptions:\n      --badname                 do not check for bad names (DEPRECATED)\n  -b, --base-dir BASE_DIR       base directory for the home directory of the\n                                new account\n      --btrfs-subvolume-home    use BTRFS subvolume for home directory\n  -c, --comment COMMENT         GECOS field of the new account\n  -d, --home-dir HOME_DIR       home directory of the new account\n  -D, --defaults                print or change default useradd configuration\n  -e, --expiredate EXPIRE_DATE  expiration date of the new account\n  -f, --inactive INACTIVE       password inactivity period of the new account\n  -F, --add-subids-for-system   add entries to sub[ud]id even when adding a system user\n  -g, --gid GROUP               name or ID of the primary group of the new\n                                account\n  -G, --groups GROUPS           list of supplementary groups of the new\n                                account\n  -h, --help                    display this help message and exit\n  -k, --skel SKEL_DIR           use this alternative skeleton directory\n  -K, --key KEY=VALUE           override /etc/login.defs defaults\n  -m, --create-home             create the user's home directory\n  -M, --no-create-home          do not create the user's home directory\n  -N, --no-user-group           do not create a group with the same name as\n                                the user\n  -o, --non-unique              allow to create users with duplicate\n                                (non-unique) UID\n  -p, --password PASSWORD       encrypted password of the new account\n  -r, --system                  create a system account\n  -R, --root CHROOT_DIR         directory to chroot into\n  -P, --prefix PREFIX_DIR       prefix directory where are located the /etc/* files\n  -s, --shell SHELL             login shell of the new account\n  -u, --uid UID                 user ID of the new account\n  -U, --user-group              create a group with the same name as the user\n  -Z, --selinux-user SEUSER     use a specific SEUSER for the SELinux user mapping\n      --selinux-range SERANGE   use a specific MLS range for the SELinux user mapping\n\n"
+  trap.line: "trap -- '{{ command }}' {{ '' if signal in ['EXIT', 'ERR', 'DEBUG', 'RETURN'] else 'SIG' }}{{ signal }}\n"
+  jobs.line: "[{{ n }}]{{ mark }}  {{ ('Running' if running else 'Done')|ljust(24) }}{{ command }}{{ ' &' if running else '' }}\n"
+  bash.xtrace_prefix: "+ "
+  xtrace_prefix: "+ "
+  printf.invalid_character: "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}printf: `{{ char }}': invalid format character\n"
+  kill.list: " 1) SIGHUP\t 2) SIGINT\t 3) SIGQUIT\t 4) SIGILL\t 5) SIGTRAP\n 6) SIGABRT\t 7) SIGBUS\t 8) SIGFPE\t 9) SIGKILL\t10) SIGUSR1\n11) SIGSEGV\t12) SIGUSR2\t13) SIGPIPE\t14) SIGALRM\t15) SIGTERM\n16) SIGSTKFLT\t17) SIGCHLD\t18) SIGCONT\t19) SIGSTOP\t20) SIGTSTP\n21) SIGTTIN\t22) SIGTTOU\t23) SIGURG\t24) SIGXCPU\t25) SIGXFSZ\n26) SIGVTALRM\t27) SIGPROF\t28) SIGWINCH\t29) SIGIO\t30) SIGPWR\n31) SIGSYS\t34) SIGRTMIN\t35) SIGRTMIN+1\t36) SIGRTMIN+2\t37) SIGRTMIN+3\n38) SIGRTMIN+4\t39) SIGRTMIN+5\t40) SIGRTMIN+6\t41) SIGRTMIN+7\t42) SIGRTMIN+8\n43) SIGRTMIN+9\t44) SIGRTMIN+10\t45) SIGRTMIN+11\t46) SIGRTMIN+12\t47) SIGRTMIN+13\n48) SIGRTMIN+14\t49) SIGRTMIN+15\t50) SIGRTMAX-14\t51) SIGRTMAX-13\t52) SIGRTMAX-12\n53) SIGRTMAX-11\t54) SIGRTMAX-10\t55) SIGRTMAX-9\t56) SIGRTMAX-8\t57) SIGRTMAX-7\n58) SIGRTMAX-6\t59) SIGRTMAX-5\t60) SIGRTMAX-4\t61) SIGRTMAX-3\t62) SIGRTMAX-2\n63) SIGRTMAX-1\t64) SIGRTMAX\t\n"
+  w.header: "USER     TTY      FROM             LOGIN@   IDLE   JCPU   PCPU  WHAT\n"
+  busybox.usage: "BusyBox v1.37.0 (Debian 1:1.37.0-6+b9) multi-call binary.\nBusyBox is copyrighted by many authors between 1998-2015.\nLicensed under GPLv2. See source distribution for detailed\ncopyright notices.\n\nUsage: busybox [function [arguments]...]\n   or: busybox --list[-full]\n   or: busybox --install [-s] [DIR]\n   or: function [arguments]...\n\n\tBusyBox is a multi-call binary that combines many common Unix\n\tutilities into a single executable.  Most people will create a\n\tlink to busybox for each function they wish to use and BusyBox\n\twill act like whatever it was invoked as.\n\nCurrently defined functions:\n\t[, [[, acpid, adjtimex, ar, arch, arp, arping, ascii, ash, awk, base64,\n\tbasename, bc, blkdiscard, blkid, blockdev, brctl, bunzip2, bzcat,\n\tbzip2, cal, cat, chgrp, chmod, chown, chroot, chvt, clear, cmp, cp,\n\tcpio, crc32, crond, crontab, cttyhack, cut, date, dc, dd, deallocvt,\n\tdepmod, devmem, df, diff, dirname, dmesg, dnsdomainname, dos2unix,\n\tdpkg, dpkg-deb, du, dumpkmap, dumpleases, echo, ed, egrep, env, expand,\n\texpr, factor, fallocate, false, fatattr, fdisk, fgrep, find, findfs,\n\tfold, free, freeramdisk, fsfreeze, fstrim, ftpget, ftpput, getfattr,\n\tgetopt, getty, grep, groups, gunzip, gzip, halt, head, hexdump, hostid,\n\thostname, httpd, hwclock, i2cdetect, i2cdump, i2cget, i2cset,\n\ti2ctransfer, id, ifconfig, ifdown, ifup, init, insmod, install, ionice,\n\tip, ipcalc, kill, killall, klogd, last, less, link, linux32, linux64,\n\tlinuxrc, ln, loadfont, loadkmap, logger, login, logname, logread,\n\tlosetup, ls, lsmod, lsscsi, lzcat, lzma, lzop, md5sum, mdev, microcom,\n\tmim, mkdir, mkdosfs, mke2fs, mkfifo, mknod, mkpasswd, mkswap, mktemp,\n\tmodinfo, modprobe, more, mount, mt, mv, nameif, nbd-client, nc,\n\tnetstat, nl, nologin, nproc, nsenter, nslookup, nuke, od, openvt,\n\tpartprobe, passwd, paste, patch, pidof, ping, ping6, pivot_root,\n\tpoweroff, printf, ps, pwd, rdate, readlink, realpath, reboot, renice,\n\treset, resume, rev, rm, rmdir, rmmod, route, rpm, rpm2cpio, run-init,\n\trun-parts, sed, seq, setkeycodes, setpriv, setsid, sh, sha1sum,\n\tsha256sum, sha3sum, sha512sum, shred, shuf, sleep, sort, ssl_client,\n\tstart-stop-daemon, stat, strings, stty, su, sulogin, svc, svok,\n\tswapoff, swapon, switch_root, sync, sysctl, syslogd, tac, tail, tar,\n\ttaskset, tc, tee, telnet, test, tftp, time, timeout, top, touch, tr,\n\ttraceroute, traceroute6, true, truncate, ts, tty, tunctl, ubirename,\n\tudhcpc, udhcpc6, udhcpd, uevent, umount, uname, uncompress, unexpand,\n\tuniq, unix2dos, unlink, unlzma, unshare, unxz, unzip, uptime, usleep,\n\tuudecode, uuencode, vconfig, vi, w, watch, watchdog, wc, wget, which,\n\twho, whoami, xargs, xxd, xz, xzcat, yes, zcat\n"
+  getconf.unrecognized: "getconf: Unrecognized variable name '{{ arg }}'\n"
+  getconf.usage: "Usage: getconf [-v specification] variable_name [path]\n"
+  "[.integer_expected": "{% if interactive %}-bash: {% else %}{{ zero|default('bash') }}: line {{ line|default(at_line|default(1)) }}: {% endif %}[: {{ arg }}: integer expression expected\n"
+  su.unknown_user: "su: user {{ user }} does not exist or the user entry does not contain all the required fields\n"
+  shred.no_such_file: "shred: {{ path }}: failed to open for writing: No such file or directory\n"
+  sudo.list: "Matching Defaults entries for {{ user }} on {{ host }}:\n    env_reset, mail_badpass,\n    secure_path=/usr/local/sbin\\:/usr/local/bin\\:/usr/sbin\\:/usr/bin\\:/sbin\\:/bin,\n    use_pty\n\nUser {{ user }} may run the following commands on {{ host }}:\n    (ALL : ALL) ALL\n"
+  sudo.unknown_user: "sudo: unknown user {{ user }}\nsudo: error initializing audit plugin sudoers_audit\n"
+  sudo.usage: "usage: sudo -h | -K | -k | -V\nusage: sudo -v [-ABkNnS] [-g group] [-h host] [-p prompt] [-u user]\nusage: sudo -l [-ABkNnS] [-g group] [-h host] [-p prompt] [-U user] [-u user] [command [arg ...]]\nusage: sudo [-ABbEHkNnPS] [-r role] [-t type] [-C num] [-D directory] [-g group] [-h host] [-p prompt] [-R directory] [-T timeout] [-u user] [VAR=value] [-i | -s] [command [arg ...]]\nusage: sudo -e [-ABkNnS] [-r role] [-t type] [-C num] [-D directory] [-g group] [-h host] [-p prompt] [-R directory] [-T timeout] [-u user] file ...\n"
+  md5sum.checked: "{{ path }}: {{ result }}\n"
+  md5sum.bad_lines: "md5sum: WARNING: {{ count }} {{ 'line is' if count == 1 else 'lines are' }} improperly formatted\n"
+  md5sum.unread_count: "md5sum: WARNING: {{ count }} listed {{ 'file' if count == 1 else 'files' }} could not be read\n"
+  md5sum.failed_count: "md5sum: WARNING: {{ count }} computed {{ 'checksum' if count == 1 else 'checksums' }} did NOT match\n"
+  md5sum.no_lines: "md5sum: {{ path }}: no properly formatted checksum lines found\n"
+  sha1sum.checked: "{{ path }}: {{ result }}\n"
+  sha1sum.bad_lines: "sha1sum: WARNING: {{ count }} {{ 'line is' if count == 1 else 'lines are' }} improperly formatted\n"
+  sha1sum.unread_count: "sha1sum: WARNING: {{ count }} listed {{ 'file' if count == 1 else 'files' }} could not be read\n"
+  sha1sum.failed_count: "sha1sum: WARNING: {{ count }} computed {{ 'checksum' if count == 1 else 'checksums' }} did NOT match\n"
+  sha1sum.no_lines: "sha1sum: {{ path }}: no properly formatted checksum lines found\n"
+  sha256sum.checked: "{{ path }}: {{ result }}\n"
+  sha256sum.bad_lines: "sha256sum: WARNING: {{ count }} {{ 'line is' if count == 1 else 'lines are' }} improperly formatted\n"
+  sha256sum.unread_count: "sha256sum: WARNING: {{ count }} listed {{ 'file' if count == 1 else 'files' }} could not be read\n"
+  sha256sum.failed_count: "sha256sum: WARNING: {{ count }} computed {{ 'checksum' if count == 1 else 'checksums' }} did NOT match\n"
+  sha256sum.no_lines: "sha256sum: {{ path }}: no properly formatted checksum lines found\n"
+  chmod.not_accessed: "'{{ path }}' could not be accessed\n"
+  chmod.changed: "mode of '{{ path }}' changed from {{ old }} ({{ old_text }}) to {{ new }} ({{ new_text }})\n"
+  chmod.retained: "mode of '{{ path }}' retained as {{ new }} ({{ new_text }})\n"
+  adduser.exists: "fatal: The user `{{ user_arg }}' already exists.\n"
+  adduser.group_missing: "fatal: The group `{{ group_arg }}' does not exist.\n"
+  adduser.user_missing: "fatal: The user `{{ user_arg }}' does not exist.\n"
+  adduser.member: "warn: The user `{{ user_arg }}' is already a member of `{{ group_arg }}'.\n"
+  adduser.two_names: "fatal: Only one or two names allowed.\n"
+  adduser.bad_option: "Unknown option: {{ option }}\n"
+  adduser.usage: "adduser [--uid id] [--firstuid id] [--lastuid id]\n        [--gid id] [--firstgid id] [--lastgid id] [--ingroup group]\n        [--add-extra-groups] [--shell shell]\n        [--comment comment] [--home dir] [--no-create-home]\n        [--allow-all-names] [--allow-bad-names]\n        [--disabled-password] [--disabled-login]\n        [--conf file] [--quiet] [--verbose] [--debug]\n        user\n    Add a regular user\n\nadduser --system\n        [--uid id] [--group] [--ingroup group] [--gid id]\n        [--shell shell] [--comment comment] [--home dir] [--no-create-home]\n        [--conf file] [--quiet] [--verbose] [--debug]\n        user\n   Add a system user\n\nadduser --group\n        [--gid ID] [--firstgid id] [--lastgid id]\n        [--conf file] [--quiet] [--verbose] [--debug]\n        group\naddgroup\n        [--gid ID] [--firstgid id] [--lastgid id]\n        [--conf file] [--quiet] [--verbose] [--debug]\n        group\n   Add a user group\n\naddgroup --system\n        [--gid id]\n        [--conf file] [--quiet] [--verbose] [--debug]\n        group\n   Add a system group\n\nadduser USER GROUP\n   Add an existing user to an existing group\n"
+  adduser.done: "usermod: no changes\n"
+  uname.help: "Usage: uname [OPTION]...\nPrint certain system information.  With no OPTION, same as -s.\n\n  -a, --all                print all information, in the following order,\n                             except omit -p and -i if unknown:\n  -s, --kernel-name        print the kernel name\n  -n, --nodename           print the network node hostname\n  -r, --kernel-release     print the kernel release\n  -v, --kernel-version     print the kernel version\n  -m, --machine            print the machine hardware name\n  -p, --processor          print the processor type (non-portable)\n  -i, --hardware-platform  print the hardware platform (non-portable)\n  -o, --operating-system   print the operating system\n      --help        display this help and exit\n      --version     output version information and exit\n\nGNU coreutils online help: <https://www.gnu.org/software/coreutils/>\nReport any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/uname>\nor available locally via: info '(coreutils) uname invocation'\n"
+  dd.records: "{{ in_full }}+{{ in_partial }} records in\n{{ out_full }}+{{ out_partial }} records out\n"
+  dd.summary: "{{ bytes }} bytes{% if bytes >= 1000 %} ({{ si }}{% if bytes >= 1024 %}, {{ iec }}{% endif %}){% endif %} copied, {{ seconds }} s, {{ rate }}/s\n"
+  dd.no_such_file: "dd: failed to open '{{ path }}': No such file or directory\n"
+  clear.no_term: "TERM environment variable not set.\n"
+  clear.output: "{% if env.TERM in ['vt100', 'screen'] %}\u001b[H\u001b[J{% elif env.TERM == 'linux' %}\u001b[H\u001b[J\u001b[3J{% else %}\u001b[H\u001b[2J\u001b[3J{% endif %}"
+  curl.resolve_failed_meter: "  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current\n                                 Dload  Upload   Total   Spent    Left  Speed\n\r  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0"
+  curl.connection_refused_meter: "  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current\n                                 Dload  Upload   Total   Spent    Left  Speed\n\r  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0\r  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0\n"
+  busybox.wget.fetched: "Connecting to {{ host }} ({{ host }}:{{ port or 80 }})\nsaving to '{{ file }}'\n{% set base = file|split('/')|last %}{{ base[:20]|ljust(20) }} 100% |********************************|{{ size|string|rjust(6) }}  0:00:00 ETA\n'{{ file }}' saved\n"
+  busybox.wget.resolve_failed: "wget: bad address '{{ host }}'\n"
+  busybox.wget.connection_refused: "Connecting to {{ host }} ({{ host }}:{{ port or 80 }})\nwget: can't connect to remote host ({{ host }}): Connection refused\n"
+  busybox.wget.connection_refused_quiet: "wget: can't connect to remote host ({{ host }}): Connection refused\n"
+  busybox.wget.timed_out: "Connecting to {{ host }} ({{ host }}:{{ port or 80 }})\nwget: download timed out\n"
+  busybox.wget.timed_out_quiet: "wget: download timed out\n"
+  busybox.wget.http_error: "Connecting to {{ host }} ({{ host }}:{{ port or 80 }})\nwget: server returned error: HTTP/1.1 {{ status }} {{ reason }}\n"
+  busybox.wget.http_error_quiet: "wget: server returned error: HTTP/1.1 {{ status }} {{ reason }}\n"
+  busybox.wget.missing_url: "BusyBox v1.37.0 (Debian 1:1.37.0-6+b9) multi-call binary.\n\nUsage: wget [-cqS] [--spider] [-O FILE] [-o LOGFILE] [--header STR]\n\t[--post-data STR | --post-file FILE] [-Y on/off]\n\t[--no-check-certificate] [-P DIR] [-U AGENT] [-T SEC] URL...\n\nRetrieve files via HTTP or FTP\n\n\t--spider\tOnly check URL existence: $? is 0 if exists\n\t--header STR\tAdd STR (of form 'header: value') to headers\n\t--post-data STR\tSend STR using POST method\n\t--post-file FILE\tSend FILE using POST method\n\t--no-check-certificate\tDon't validate the server's certificate\n\t-c\t\tContinue retrieval of aborted transfer\n\t-q\t\tQuiet\n\t-P DIR\t\tSave to DIR (default .)\n\t-S    \t\tShow server response\n\t-T SEC\t\tNetwork read timeout is SEC seconds\n\t-O FILE\t\tSave to FILE ('-' for stdout)\n\t-o LOGFILE\tLog messages to FILE\n\t-U STR\t\tUse STR for User-Agent header\n\t-Y on/off\tUse proxy\n"
+  busybox.tftp.connection_refused: "tftp: timeout\n"
+  busybox.tftp.timed_out: "tftp: timeout\n"
+  busybox.tftp.resolve_failed: "tftp: bad address '{{ host }}'\n"
+  busybox.ftpget.connection_refused: "ftpget: can't connect to remote host ({{ host }}): Connection refused\n"
+  busybox.ftpget.resolve_failed: "ftpget: bad address '{{ host }}'\n"
+  busybox.tftp.usage: "BusyBox v1.37.0 (Debian 1:1.37.0-6+b9) multi-call binary.\n\nUsage: tftp [OPTIONS] HOST [PORT]\n\nTransfer a file from/to tftp server\n\n\t-l FILE\tLocal FILE\n\t-r FILE\tRemote FILE\n\t-g\tGet file\n\t-p\tPut file\n\t-b SIZE\tTransfer blocks in bytes\n"
+  busybox.ftpget.usage: "BusyBox v1.37.0 (Debian 1:1.37.0-6+b9) multi-call binary.\n\nUsage: ftpget [OPTIONS] HOST [LOCAL_FILE] REMOTE_FILE\n\nDownload a file via FTP\n\n\t-c\tContinue previous transfer\n\t-v\tVerbose\n\t-u USER\tUsername\n\t-p PASS\tPassword\n\t-P PORT\n"
+  busybox.ftpget.connecting: "Connecting to {{ host }} ({{ host }}:{{ port or 21 }})\n"
+  busybox.tftp.fetched: ""
+  busybox.ftpget.fetched: ""
+  openssl.version: "OpenSSL 3.5.9 29 Sep 2026 (Library: OpenSSL 3.5.9 29 Sep 2026)\n"
+  openssl.invalid_command: "Invalid command '{{ command }}'; type \"help\" for a list.\n"
+  openssl.no_such_file: "{{ path }}: No such file or directory\n"
+  set.line: "{{ name }}={{ value }}\n"
+statuses:
+  exhausted: 137
+  syntax_error: 2
+  syntax_error_eof: 2
+  unterminated: 2
+  exec_not_found: 127
+  exec_is_directory: 126
+  exec_permission_denied: 126
+  cannot_execute_binary: 126
+  exec_elf_foreign: 126
+  exec_elf: 0
+  exec_other: 126
+  curl.resolve_failed: 6
+  curl.connection_refused: 7
+  curl.timed_out: 28
+  curl.http_error: 22
+  curl.unsupported: 1
+  curl.bad_url: 3
+  wget.resolve_failed: 4
+  wget.connection_refused: 4
+  wget.timed_out: 4
+  wget.http_error: 8
+  wget.missing_url: 1
+  grep.invalid_option: 2
+  ls.no_such_file: 2
+  ls.invalid_option: 2
+  sed.no_such_file: 2
+  awk.cannot_open: 2
+  awk.no_such_file: 2
+  awk.unterminated: 2
+  awk.undefined_function: 2
+  awk.cannot_write: 2
+  sed.no_label: 4
+  sed.no_script_file: 4
+  sed.no_input_files: 4
+  interrupted: 130
+  parameter_unset: 127
+  parameter_null: 127
+  readonly_variable: 1
+  arith_syntax_error: 1
+  arith_division_by_zero: 1
+  cd.too_many: 1
+  cd.no_such_file: 1
+  cd.not_a_directory: 1
+  redirect.no_such_file: 1
+  redirect.is_a_directory: 1
+  redirect.permission_denied: 1
+  redirect.not_a_directory: 1
+  date.invalid_date: 1
+  printf.invalid_character: 1
+  ulimit.not_permitted: 1
+  getconf.unrecognized: 2
+  getconf.usage: 2
+  su.unknown_user: 1
+  adduser.exists: 11
+  adduser.group_missing: 12
+  adduser.user_missing: 12
+  adduser.two_names: 51
+  adduser.usage: 51
+  clear.no_term: 1
+  busybox.wget.resolve_failed: 1
+  busybox.wget.connection_refused: 1
+  busybox.wget.timed_out: 1
+  busybox.wget.http_error: 1
+  busybox.wget.missing_url: 1
+  busybox.tftp.connection_refused: 1
+  busybox.tftp.timed_out: 1
+  busybox.tftp.resolve_failed: 1
+  busybox.ftpget.connection_refused: 1
+  busybox.ftpget.resolve_failed: 1
+  busybox.tftp.usage: 1
+  busybox.ftpget.usage: 1
+  openssl.invalid_command: 1
+  return.outside: 2
+options:
+  set.errexit_in_substitution: false
+  set.nounset_in_arithmetic: true
+  set.substitution_sets_status: true
+  trap.err: true
+  local.inherit: false
+  readonly_exits: false
+  printf.assign: true
+  alias.in_scripts: false
+  bash.script_input: "line"
+  date.format: "%a %b %e %H:%M:%S %Z %Y"
+  history.base: 1
+  type.builtins: [".", ":", "[", "alias", "bg", "bind", "break", "builtin", "caller", "cd", "command", "compgen", "complete", "compopt", "continue", "declare", "dirs", "disown", "echo", "enable", "eval", "exec", "exit", "export", "false", "fc", "fg", "getopts", "hash", "help", "history", "jobs", "kill", "let", "local", "logout", "mapfile", "popd", "printf", "pushd", "pwd", "read", "readarray", "readonly", "return", "set", "shift", "shopt", "source", "suspend", "test", "times", "trap", "true", "type", "typeset", "ulimit", "umask", "unalias", "unset", "wait"]
+  ulimit.values: {"R": "unlimited", "c": "0", "d": "unlimited", "e": "0", "f": "unlimited", "i": "64266", "l": "8192", "m": "unlimited", "n": "20000", "p": "8", "q": "819200", "r": "0", "s": "8192", "t": "unlimited", "u": "64266", "v": "unlimited", "x": "unlimited"}
+  ulimit.max: {"n": 20000}
+  busybox.applets: ["[", "[[", "acpid", "adjtimex", "ar", "arch", "arp", "arping", "ascii", "ash", "awk", "base64", "basename", "bc", "blkdiscard", "blkid", "blockdev", "brctl", "bunzip2", "bzcat", "bzip2", "cal", "cat", "chgrp", "chmod", "chown", "chroot", "chvt", "clear", "cmp", "cp", "cpio", "crc32", "crond", "crontab", "cttyhack", "cut", "date", "dc", "dd", "deallocvt", "depmod", "devmem", "df", "diff", "dirname", "dmesg", "dnsdomainname", "dos2unix", "dpkg", "dpkg-deb", "du", "dumpkmap", "dumpleases", "echo", "ed", "egrep", "env", "expand", "expr", "factor", "fallocate", "false", "fatattr", "fdisk", "fgrep", "find", "findfs", "fold", "free", "freeramdisk", "fsfreeze", "fstrim", "ftpget", "ftpput", "getfattr", "getopt", "getty", "grep", "groups", "gunzip", "gzip", "halt", "head", "hexdump", "hostid", "hostname", "httpd", "hwclock", "i2cdetect", "i2cdump", "i2cget", "i2cset", "i2ctransfer", "id", "ifconfig", "ifdown", "ifup", "init", "insmod", "install", "ionice", "ip", "ipcalc", "kill", "killall", "klogd", "last", "less", "link", "linux32", "linux64", "linuxrc", "ln", "loadfont", "loadkmap", "logger", "login", "logname", "logread", "losetup", "ls", "lsmod", "lsscsi", "lzcat", "lzma", "lzop", "md5sum", "mdev", "microcom", "mim", "mkdir", "mkdosfs", "mke2fs", "mkfifo", "mknod", "mkpasswd", "mkswap", "mktemp", "modinfo", "modprobe", "more", "mount", "mt", "mv", "nameif", "nbd-client", "nc", "netstat", "nl", "nologin", "nproc", "nsenter", "nslookup", "nuke", "od", "openvt", "partprobe", "passwd", "paste", "patch", "pidof", "ping", "ping6", "pivot_root", "poweroff", "printf", "ps", "pwd", "rdate", "readlink", "realpath", "reboot", "renice", "reset", "resume", "rev", "rm", "rmdir", "rmmod", "route", "rpm", "rpm2cpio", "run-init", "run-parts", "sed", "seq", "setkeycodes", "setpriv", "setsid", "sh", "sha1sum", "sha256sum", "sha3sum", "sha512sum", "shred", "shuf", "sleep", "sort", "ssl_client", "start-stop-daemon", "stat", "strings", "stty", "su", "sulogin", "svc", "svok", "swapoff", "swapon", "switch_root", "sync", "sysctl", "syslogd", "tac", "tail", "tar", "taskset", "tc", "tee", "telnet", "test", "tftp", "time", "timeout", "top", "touch", "tr", "traceroute", "traceroute6", "true", "truncate", "ts", "tty", "tunctl", "ubirename", "udhcpc", "udhcpc6", "udhcpd", "uevent", "umount", "uname", "uncompress", "unexpand", "uniq", "unix2dos", "unlink", "unlzma", "unshare", "unxz", "unzip", "uptime", "usleep", "uudecode", "uuencode", "vconfig", "vi", "w", "watch", "watchdog", "wc", "wget", "which", "who", "whoami", "xargs", "xxd", "xz", "xzcat", "yes", "zcat"]
+  wget.existing: "suffix"
+  nohup.file: "nohup.out"
+  shopt.interactive: ["expand_aliases", "login_shell"]
+  shopt.names: [["autocd", false], ["assoc_expand_once", false], ["cdable_vars", false], ["cdspell", false], ["checkhash", false], ["checkjobs", false], ["checkwinsize", true], ["cmdhist", true], ["compat31", false], ["compat32", false], ["compat40", false], ["compat41", false], ["compat42", false], ["compat43", false], ["compat44", false], ["complete_fullquote", true], ["direxpand", false], ["dirspell", false], ["dotglob", false], ["execfail", false], ["expand_aliases", false], ["extdebug", false], ["extglob", false], ["extquote", true], ["failglob", false], ["force_fignore", true], ["globasciiranges", true], ["globskipdots", true], ["globstar", false], ["gnu_errfmt", false], ["histappend", false], ["histreedit", false], ["histverify", false], ["hostcomplete", true], ["huponexit", false], ["inherit_errexit", false], ["interactive_comments", true], ["lastpipe", false], ["lithist", false], ["localvar_inherit", false], ["localvar_unset", false], ["login_shell", false], ["mailwarn", false], ["no_empty_cmd_completion", false], ["nocaseglob", false], ["nocasematch", false], ["noexpand_translation", false], ["nullglob", false], ["patsub_replacement", true], ["progcomp", true], ["progcomp_alias", false], ["promptvars", true], ["restricted_shell", false], ["shift_verbose", false], ["sourcepath", true], ["varredir_close", false], ["xpg_echo", false]]
+  stat.terse_format: "%n %s %b %f %u %g %D %i %h %t %T %X %Y %Z %W %o"
+  stat.birth: true
+  stat.time_format: "%Y-%m-%d %H:%M:%S.%N %z"
+  stat.block_unit: 512
+  stat.io_block: 4096
+  stat.device: 146
+  type.options: "tapP"
+  type.alias_interactive_only: true
+  command.alias_interactive_only: true
+  trap.print_flag: true
+  type.keywords: ["if", "then", "else", "elif", "fi", "case", "esac", "for", "while", "until", "do", "done", "in", "{", "}", "!", "[[", "]]", "function", "select", "time", "coproc"]
+  printf.quote: "bash"
+  awk.ieee_division: true
+  uniq.count_format: "%7u "
+  getconf.values: {"LONG_BIT": "64", "PAGE_SIZE": "4096", "PAGESIZE": "4096", "ARG_MAX": "2097152", "CHILD_MAX": "64266", "OPEN_MAX": "20000", "CLK_TCK": "100"}
+  adduser.password_flags: ["--disabled-password", "--disabled-login"]
+  adduser.flags: ["--quiet", "-q", "--system", "--no-create-home"]
+  adduser.valued: ["--gecos", "--comment", "--home", "--shell", "--ingroup", "--uid", "--gid"]
+  adduser.shell: "/bin/bash"
+  adduser.system_shell: "/usr/sbin/nologin"
+  adduser.extra_groups: "users"
+  adduser.home_mode: "0700"
+  dd.bytes_per_second: 120000000
+  env.underscore: true
+  echo.applet: {"escapes_by_default": false, "options": true, "hex_escapes": true, "octal_without_zero": true}
+  busybox.own_downloaders: true
+  openssl.commands: ["asn1parse", "ca", "ciphers", "cmp", "cms", "crl", "crl2pkcs7", "dgst", "dhparam", "dsa", "dsaparam", "ec", "ecparam", "enc", "engine", "errstr", "fipsinstall", "gendsa", "genpkey", "genrsa", "help", "info", "kdf", "list", "mac", "nseq", "ocsp", "passwd", "pkcs12", "pkcs7", "pkcs8", "pkey", "pkeyparam", "pkeyutl", "prime", "rand", "rehash", "req", "rsa", "rsautl", "s_client", "s_server", "s_time", "sess_id", "skeyutl", "smime", "speed", "spkac", "srp", "storeutl", "ts", "verify", "version", "x509", "blake2b512", "blake2s256", "md5", "rmd160", "sha1", "sha224", "sha256", "sha3-224", "sha3-256", "sha3-384", "sha3-512", "sha384", "sha512", "sha512-224", "sha512-256", "shake128", "shake256", "sm3"]
+  set.ignored_names: ["ignoreeof", "monitor", "verbose", "vi", "emacs", "noclobber", "allexport", "notify", "history", "histexpand", "hashall", "braceexpand", "interactive-comments", "posix", "errtrace", "functrace", "keyword", "physical", "onecmd", "privileged"]
+  history.interactive_only: true
+ls:
+  long_template: ls_long
+  date_recent: "%b %e %H:%M"
+  date_old: "%b %e  %Y"
+  recent_secs: 15778476
+  sort: bytewise
+  column_gap: 2
+  dir_header: "{{ path }}:\n"
+echo: {escapes_by_default: false, options: true, hex_escapes: true, octal_without_zero: false}
+exec: {script: interpret, shells: [sh, bash, dash]}

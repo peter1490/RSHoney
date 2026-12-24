@@ -1,0 +1,73 @@
+# What goes wrong, and how each shell and tool says so.
+group: errors
+cases:
+  - nosuchcommand
+  - nosuchcommand; echo $?
+  - ./nosuchfile
+  - /usr/bin/nosuchfile
+  - cat /nonexistent
+  - cat /etc/shadow /nonexistent
+  - ls /nonexistent
+  - ls -l /root/nonexistent
+  - cd /nonexistent; echo $?
+  - cd /etc/passwd
+  - cd a b c
+  - rm /nonexistent
+  - rm /etc
+  - rmdir /etc
+  - mkdir /etc
+  - mkdir /a/b/c
+  - touch /nonexist/x
+  - cp /nonexist /tmp
+  - mv /nonexist /tmp
+  - chmod +x /nonexist
+  - chown nobody /nonexist
+  - chown nosuchuser /tmp
+  - ln -s /x /etc/passwd
+  - "> /nonexist/x"
+  - "echo x > /etc"
+  - "cat < /nonexist"
+  - /etc/passwd
+  - /tmp
+  - head /nonexist
+  - grep x /nonexist
+  - grep -Z
+  - ls -Q9
+  - cat -Z
+  - "echo 'unterminated"
+  - 'echo "unterminated'
+  - "if then fi"
+  - ") echo"
+  - "echo a ;; b"
+  - "for do done"
+  - "while"
+  - "echo |"
+  - "&& echo"
+  - 'echo $((1+))'
+  - 'echo $((1/0))'
+  - '[ 1 -eq a ]; echo $?'
+  - 'x=${y?missing}; echo'
+  - 'readonly r=1; r=2; echo $?'
+  - "exit abc"
+  - "return"
+  - "break"
+  - "shift 5; echo $?"
+  - "sleep abc"
+  - "kill abc"
+  - "wait 12345; echo $?"
+  - "su nosuchuser -c id"
+  - "useradd -Z"
+  - "stat /nonexist"
+  - "readlink /nonexist; echo $?"
+  - "wc -l /nonexist"
+  - "md5sum /nonexist"
+  - "sed -n p /nonexist"
+  - "awk '{print}' /nonexist"
+  - "awk 'BEGIN{'"
+  - "sed 's/a/b'"
+  - "tar -xzf /tmp/nonexist.tar.gz"
+  - "gzip -d /nonexist.gz"
+  - "vi --version | head -n 1"
+  - "nano --version"
+  - "gdb"
+  - "make"

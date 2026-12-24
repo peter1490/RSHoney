@@ -191,9 +191,10 @@ async fn link_errors() {
         v.link(&a, &cwd, "/plain", "/no/where").await,
         Err(VfsError::ParentNotFound)
     );
+    // As Linux answers (`link_new_slash` in tests/fixtures/captured-linux).
     assert_eq!(
         v.link(&a, &cwd, "/plain", "/tmp/x/").await,
-        Err(VfsError::NotADirectory)
+        Err(VfsError::NotFound)
     );
     // A symbolic link is followed.
     v.link(&a, &cwd, "/sym", "/tmp/via").await.unwrap();
@@ -450,7 +451,9 @@ async fn open_modes_and_errors() {
         v.write_at(&a, &h, Some(0), b"x").await,
         Err(VfsError::PermissionDenied)
     );
-    assert_eq!(v.set_len(&a, &h, 0).await, Err(VfsError::PermissionDenied));
+    // `ftruncate` on such a descriptor is EINVAL (`ftrunc_read_only` in
+    // tests/fixtures/captured-linux).
+    assert_eq!(v.set_len(&a, &h, 0).await, Err(VfsError::InvalidArgument));
     v.close(&a, &h).await.unwrap();
 
     let append = OpenOptions {

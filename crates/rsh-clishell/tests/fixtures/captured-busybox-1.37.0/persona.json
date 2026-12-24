@@ -1,0 +1,198 @@
+{
+ "login": "root",
+ "pid": 1234,
+ "facts": {
+  "hostname": "web01",
+  "kernel_name": "Linux",
+  "kernel": "6.12.57+deb13-amd64",
+  "kernel_version": "#1 SMP PREEMPT_DYNAMIC Debian 6.12.57-1 (2025-11-05)",
+  "machine": "x86_64",
+  "processor": "unknown",
+  "hardware_platform": "unknown",
+  "operating_system": "GNU/Linux",
+  "tz_offset": 0,
+  "tz_name": "UTC",
+  "elf_machine": 62,
+  "ssh_connection": "10.66.0.1 51000 10.66.0.2 22",
+  "ssh_client": "10.66.0.1 51000 22",
+  "interfaces": [
+   {
+    "index": 1,
+    "name": "lo",
+    "link_suffix": "",
+    "flags": "LOOPBACK,UP,LOWER_UP",
+    "mtu": 65536,
+    "qdisc": "noqueue",
+    "state": "",
+    "qlen": 1000,
+    "link_type": "loopback",
+    "mac": "00:00:00:00:00:00",
+    "mac_brd": "00:00:00:00:00:00",
+    "link_netns": "",
+    "loopback": true,
+    "inet": [
+     {
+      "addr": "127.0.0.1",
+      "prefix": 8,
+      "broadcast": "",
+      "scope": "host",
+      "netmask": "255.0.0.0"
+     },
+     {
+      "addr": "198.51.100.23",
+      "prefix": 32,
+      "broadcast": "",
+      "scope": "global",
+      "netmask": "255.255.255.255"
+     },
+     {
+      "addr": "198.51.100.24",
+      "prefix": 32,
+      "broadcast": "",
+      "scope": "global",
+      "netmask": "255.255.255.255"
+     }
+    ],
+    "rx_packets": 0,
+    "tx_packets": 0,
+    "rx_bytes": 0,
+    "tx_bytes": 0,
+    "rx_human": "0.0 B",
+    "tx_human": "0.0 B"
+   },
+   {
+    "index": 2,
+    "name": "eth0",
+    "link_suffix": "@if6405",
+    "flags": "BROADCAST,MULTICAST,UP,LOWER_UP,M-DOWN",
+    "mtu": 1500,
+    "qdisc": "noqueue",
+    "state": "",
+    "qlen": 0,
+    "link_type": "ether",
+    "mac": "4e:3e:39:0f:28:00",
+    "mac_brd": "ff:ff:ff:ff:ff:ff",
+    "link_netns": "",
+    "loopback": false,
+    "inet": [
+     {
+      "addr": "10.66.0.2",
+      "prefix": 24,
+      "broadcast": "10.66.0.255",
+      "scope": "global",
+      "netmask": "255.255.255.0"
+     }
+    ],
+    "rx_packets": 0,
+    "tx_packets": 3,
+    "rx_bytes": 0,
+    "tx_bytes": 126,
+    "rx_human": "0.0 B",
+    "tx_human": "126.0 B"
+   }
+  ],
+  "interface_names": [
+   "lo",
+   "eth0"
+  ],
+  "routes": [
+   {
+    "ip_text": "10.66.0.0/24 dev eth0 scope link  src 10.66.0.2 ",
+    "destination": "10.66.0.0",
+    "gateway": "0.0.0.0",
+    "genmask": "255.255.255.0",
+    "flags": "U",
+    "iface": "eth0"
+   }
+  ],
+  "sockets": [],
+  "filesystems": [
+   {
+    "source": "overlay",
+    "type": "overlay",
+    "total_kib": 8236572,
+    "used_kib": 40,
+    "available_kib": 8236532,
+    "mount": "/",
+    "stat_type": "UNKNOWN",
+    "fsid": "5483bfac6a85912f",
+    "namelen": 255,
+    "block_size": 4096,
+    "inodes": 2059143,
+    "inodes_free": 2059125
+   },
+   {
+    "source": "tmpfs",
+    "type": "tmpfs",
+    "total_kib": 65536,
+    "used_kib": 0,
+    "available_kib": 65536,
+    "mount": "/dev"
+   },
+   {
+    "source": "shm",
+    "type": "tmpfs",
+    "total_kib": 8236572,
+    "used_kib": 0,
+    "available_kib": 8236572,
+    "mount": "/dev/shm"
+   },
+   {
+    "source": "shm",
+    "type": "tmpfs",
+    "total_kib": 8236572,
+    "used_kib": 0,
+    "available_kib": 8236572,
+    "mount": "/dev/shm"
+   }
+  ],
+  "sessions": [],
+  "processes": [
+   {
+    "pid": 1,
+    "ppid": 0,
+    "user": "root",
+    "tty": "?",
+    "stat": "Ss",
+    "start": "Dec20",
+    "time": 4,
+    "vsz": 22000,
+    "rss": 13000,
+    "cpu": "0.0",
+    "mem": "0.0",
+    "comm": "systemd",
+    "args": "/sbin/init"
+   },
+   {
+    "pid": 512,
+    "ppid": 1,
+    "user": "root",
+    "tty": "?",
+    "stat": "Ss",
+    "start": "Dec20",
+    "time": 0,
+    "vsz": 11000,
+    "rss": 8000,
+    "cpu": "0.0",
+    "mem": "0.0",
+    "comm": "sshd",
+    "args": "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups"
+   },
+   {
+    "pid": 640,
+    "ppid": 1,
+    "user": "root",
+    "tty": "?",
+    "stat": "Ss",
+    "start": "Dec20",
+    "time": 1,
+    "vsz": 3900,
+    "rss": 2800,
+    "cpu": "0.0",
+    "mem": "0.0",
+    "comm": "cron",
+    "args": "/usr/sbin/cron -f"
+   }
+  ]
+ }
+}

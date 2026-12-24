@@ -1,0 +1,892 @@
+# Captured dialect of BusyBox 1.37.0 ash (the pinned `busybox:1.37.0` image), invoked as
+# `sh`. Provenance, and what is assumed: PROVENANCE.md beside this file.
+name: busybox-1.37.0-ash
+provenance:
+  source: "BusyBox 1.37.0, busybox:1.37.0 image; see PROVENANCE.md"
+  verified: true
+terminal:
+  newline: "\r\n"
+  submit_echo: "\r\n"
+  swallow_after_cr: [10, 0]
+  keymap:
+    "\r": submit
+    "\n": submit
+    "\x7f": erase
+    "\b": erase
+    "\x15": kill_line
+    "\x17": kill_word
+    "\x0b": kill_to_end
+    "\x01": home
+    "\x05": end
+    "\e[D": left
+    "\e[C": right
+    "\e[A": history_prev
+    "\e[B": history_next
+    "\e[H": home
+    "\e[F": end
+    "\e[3~": delete_forward
+    "\t": complete
+    "\x03": interrupt
+    "\x04": eof
+    "\x1a": ignore
+    "\x0c": redraw
+  texts:
+    erase: "\b \b"
+    left: "\b"
+    bell: "\a"
+    interrupt: "^C\r\n"
+    eof: "\r\n"
+    redraw: "\e[H\e[2J"
+  default_size: {cols: 80, rows: 24}
+prompt: "{{ cwd_tilde }} {{ '#' if uid == 0 else '$' }} "
+banner: "\n\nBusyBox v1.37.0 (2024-09-26 21:31:42 UTC) built-in shell (ash)\nEnter 'help' for a list of built-in commands.\n\n"
+shell_name: sh
+continuation_prompt: "> "
+grammar:
+  posix: true
+  ansi_c_quotes: true
+  amp_redirect: true
+  bash_parameter_ops: true
+  background_jobs: true
+  double_bracket: true
+  function_keyword: true
+bin_dirs: [/usr/bin, /usr/sbin, /bin, /sbin, /usr/local/bin, /usr/local/sbin]
+commands_complete: true
+env:
+  SHELL: /bin/sh
+  PWD: "{{ cwd }}"
+  LOGNAME: "{{ user }}"
+  HOME: "{{ home }}"
+  SSH_CONNECTION: "{{ facts.ssh_connection }}"
+  USER: "{{ user }}"
+  SSH_CLIENT: "{{ facts.ssh_client }}"
+  SHLVL: "1"
+  PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+variables:
+  FUNCNAME: ""
+  HOSTNAME: "{{ hostname }}"
+  LINENO: ""
+  OPTIND: "1"
+  PPID: "{{ pid - 1 }}"
+  PS2: "> "
+  PS4: "+ "
+computed: {random: RANDOM, random_max: 32767}
+commands:
+  "cd": {kind: builtin}
+  "pwd": {kind: builtin}
+  "echo": {kind: builtin}
+  "printf": {kind: builtin}
+  "export": {kind: builtin}
+  "unset": {kind: builtin}
+  "env": {kind: builtin}
+  "true": {kind: builtin}
+  "false": {kind: builtin}
+  "exit": {kind: builtin}
+  "command": {kind: builtin}
+  "sleep": {kind: builtin}
+  "ls": {kind: builtin}
+  "cat": {kind: builtin}
+  "head": {kind: builtin}
+  "tail": {kind: builtin}
+  "wc": {kind: builtin}
+  "grep": {kind: builtin}
+  "sort": {kind: builtin}
+  "uniq": {kind: builtin}
+  "cut": {kind: builtin}
+  "tr": {kind: builtin}
+  "awk": {kind: builtin}
+  "base64": {kind: builtin}
+  "touch": {kind: builtin}
+  "mkdir": {kind: builtin}
+  "rm": {kind: builtin}
+  "rmdir": {kind: builtin}
+  "cp": {kind: builtin}
+  "mv": {kind: builtin}
+  "chmod": {kind: builtin}
+  "ln": {kind: builtin}
+  "wget": {kind: builtin}
+  "sh": {kind: builtin}
+  "busybox": {kind: builtin}
+  "nohup": {kind: builtin}
+  "test": {kind: builtin}
+  "read": {kind: builtin}
+  "local": {kind: builtin}
+  "readonly": {kind: builtin}
+  "return": {kind: builtin}
+  "shift": {kind: builtin}
+  "set": {kind: builtin}
+  "break": {kind: builtin}
+  "continue": {kind: builtin}
+  "eval": {kind: builtin}
+  "jobs": {kind: builtin}
+  "wait": {kind: builtin}
+  "seq": {kind: builtin}
+  "expr": {kind: builtin}
+  "trap": {kind: builtin}
+  "kill": {kind: builtin}
+  "exec": {kind: builtin}
+  "fg": {kind: builtin}
+  "bg": {kind: builtin}
+  "stat": {kind: builtin}
+  "dd": {kind: builtin}
+  "tee": {kind: builtin}
+  "xargs": {kind: builtin}
+  "sed": {kind: builtin}
+  "md5sum": {kind: builtin}
+  "sha1sum": {kind: builtin}
+  "sha256sum": {kind: builtin}
+  "od": {kind: builtin}
+  "umask": {kind: builtin}
+  "ulimit": {kind: builtin}
+  "alias": {kind: builtin}
+  "unalias": {kind: builtin}
+  "date": {kind: builtin}
+  "getopts": {kind: builtin}
+  "uname": {kind: builtin}
+  "whoami": {kind: builtin}
+  "id": {kind: builtin}
+  "groups": {kind: builtin}
+  "hostname": {kind: builtin}
+  "nproc": {kind: builtin}
+  "free": {kind: builtin}
+  "df": {kind: builtin}
+  "uptime": {kind: builtin}
+  "mount": {kind: builtin}
+  "w": {kind: builtin}
+  "who": {kind: builtin}
+  "users": {kind: builtin}
+  "ps": {kind: builtin}
+  "pgrep": {kind: builtin}
+  "pidof": {kind: builtin}
+  "pkill": {kind: builtin}
+  "killall": {kind: builtin}
+  "find": {kind: builtin}
+  "chpasswd": {kind: builtin}
+  "passwd": {kind: builtin}
+  "crontab": {kind: builtin}
+  "chattr": {kind: builtin}
+  "lsattr": {kind: builtin}
+  "basename": {kind: builtin}
+  "dirname": {kind: builtin}
+  "readlink": {kind: builtin}
+  "realpath": {kind: builtin}
+  "rev": {kind: builtin}
+  "tac": {kind: builtin}
+  "nl": {kind: builtin}
+  "paste": {kind: builtin}
+  "cksum": {kind: builtin}
+  "timeout": {kind: builtin}
+  "nice": {kind: builtin}
+  "setsid": {kind: builtin}
+  "ionice": {kind: builtin}
+  "mktemp": {kind: builtin}
+  "sync": {kind: builtin}
+  "clear": {kind: builtin}
+  "yes": {kind: builtin}
+  "printenv": {kind: builtin}
+  "arch": {kind: builtin}
+  "logname": {kind: builtin}
+  "du": {kind: builtin}
+  "chown": {kind: builtin}
+  "chgrp": {kind: builtin}
+  "times": {kind: builtin}
+  "top": {kind: builtin}
+  "getconf": {kind: builtin}
+  "time": {kind: builtin}
+  "history": {kind: builtin}
+  "which": {kind: builtin}
+  "type": {kind: builtin}
+  "source": {kind: builtin}
+  "let": {kind: builtin}
+  "hexdump": {kind: builtin}
+  "tftp": {kind: builtin}
+  "ftpget": {kind: builtin}
+  ".": {kind: builtin, impl: source}
+  "[": {kind: builtin, impl: test}
+  ":": {kind: builtin, impl: "true"}
+  ash: {kind: builtin, impl: sh}
+  egrep: {kind: alias, to: [grep, -E]}
+  fgrep: {kind: alias, to: [grep, -F]}
+  ifconfig:
+    kind: template
+    variants:
+      - {args_regex: "(-a|eth0|lo)?", template: ifconfig}
+      - {args_regex: "nosuch.*", template: ifconfig_missing, status: 1, stderr: true}
+  ip:
+    kind: template
+    variants:
+      - {args_regex: "(-4 )?(a|addr|address|ad)( show| list)?( (eth0|lo))?", template: ip_addr}
+      - {args_regex: "-o( -4)? (a|addr|address)( show)?", template: ip_addr_oneline}
+      - {args_regex: "(l|link)( show)?", template: ip_link}
+      - {args_regex: "(r|route)( show| list)?", template: ip_route}
+      - {args_regex: "(r|route) (show|list) default", template: ip_route}
+      - {args_regex: "(n|neigh|neighbor|neighbour)( show)?", template: empty}
+  route:
+    kind: template
+    variants:
+      - {args_regex: "-n", template: route_n}
+  netstat:
+    kind: template
+    variants:
+      - {args_regex: "-rn?", template: netstat_route}
+      - {args_regex: "-[tunp]*l[tunp]*", template: netstat_listen}
+      - {args_regex: "-[tunpel]*a[tunpel]*", template: netstat_all}
+  last:
+    kind: template
+    variants:
+      - {args_regex: "(-[HW]+)?", template: last_wtmp, status: 1, stderr: true}
+      - {args_regex: "-n.*", template: last_option, status: 1, stderr: true}
+  nc:
+    kind: template
+    variants:
+      - {args_regex: "-h", template: nc_usage, status: 1, stderr: true}
+  vi:
+    kind: template
+    variants:
+      - {args_regex: "--version", template: vi_usage, status: 1, stderr: true}
+  hexdump: {kind: builtin}
+  xxd: {kind: builtin}
+  strings: {kind: builtin}
+  adduser: {kind: builtin}
+  base32: {kind: builtin}
+  truncate: {kind: builtin}
+  shred: {kind: builtin}
+  su: {kind: builtin}
+templates:
+  ls_long: |
+    {% if is_dir %}
+    total {{ total_h if flags.h else total }}
+    {% endif %}
+    {% for e in entries %}
+    {% if e.kind in ['char_device', 'block_device'] %}
+    {{ e.mode }}{{ e.nlink|rjust(5) }} {{ e.owner|ljust(8) }} {{ e.group|ljust(8) }} {{ e.major|rjust(4) }},{{ e.minor|rjust(4) }} {{ e.date }} {{ e.display }}
+    {% else %}
+    {{ e.mode }}{{ e.nlink|rjust(5) }} {{ e.owner|ljust(8) }} {{ e.group|ljust(8) }} {{ (e.size_h|rjust(7)) if flags.h else (e.size|rjust(9)) }} {{ e.date }} {{ e.display }}{{ ' -> ' ~ e.target if e.target else '' }}
+    {% endif %}
+    {% endfor %}
+  empty: |
+
+  ifconfig: |
+    {% for i in facts.interfaces|sort(attribute="name") %}
+    {% if not args or '-a' in args or i.name in args %}
+    {% if i.loopback %}
+    {{ i.name|ljust(10) }}Link encap:Local Loopback  
+    {% for a in i.inet %}
+    {% if loop.first %}
+              inet addr:{{ a.addr }}  Mask:{{ a.netmask }}
+    {% endif %}
+    {% endfor %}
+              UP LOOPBACK RUNNING  MTU:{{ i.mtu }}  Metric:1
+    {% else %}
+    {{ i.name|ljust(10) }}Link encap:Ethernet  HWaddr {{ i.mac|upper }}  
+    {% for a in i.inet %}
+              inet addr:{{ a.addr }}  Bcast:{{ a.broadcast }}  Mask:{{ a.netmask }}
+    {% endfor %}
+              UP BROADCAST RUNNING MULTICAST  MTU:{{ i.mtu }}  Metric:1
+    {% endif %}
+              RX packets:{{ i.rx_packets }} errors:0 dropped:0 overruns:0 frame:0
+              TX packets:{{ i.tx_packets }} errors:0 dropped:0 overruns:0 carrier:0
+              collisions:0 txqueuelen:{{ i.qlen }} 
+              RX bytes:{{ i.rx_bytes }} ({{ i.rx_human }})  TX bytes:{{ i.tx_bytes }} ({{ i.tx_human }})
+
+    {% endif %}
+    {% endfor %}
+  ifconfig_missing: |
+    ifconfig: {{ args[0] }}: error fetching interface information: Device not found
+  ip_addr: |
+    {% set v4only = '-4' in args %}
+    {% set which = args[-1] if args and args[-1] in facts.interface_names else none %}
+    {% for i in facts.interfaces %}
+    {% if not which or which == i.name %}
+    {{ i.index }}: {{ i.name }}{{ i.link_suffix }}: <{{ i.flags }}> mtu {{ i.mtu }} qdisc {{ i.qdisc }} {{ 'qlen ' ~ i.qlen if i.qlen else '' }}
+    {% if not v4only %}
+        link/{{ i.link_type }} {{ i.mac }} brd {{ i.mac_brd }}
+    {% endif %}
+    {% for a in i.inet %}
+        inet {{ a.addr }}/{{ a.prefix }}{{ ' brd ' ~ a.broadcast if a.broadcast else '' }} scope {{ a.scope }} {{ i.name }}
+           valid_lft forever preferred_lft forever
+    {% endfor %}
+    {% endif %}
+    {% endfor %}
+  ip_addr_oneline: |
+    {% for i in facts.interfaces %}
+    {% for a in i.inet %}
+    {{ i.index }}: {{ i.name }}    inet {{ a.addr }}/{{ a.prefix }}{{ ' brd ' ~ a.broadcast if a.broadcast else '' }} scope {{ a.scope }} {{ i.name }}\       valid_lft forever preferred_lft forever
+    {% endfor %}
+    {% endfor %}
+  ip_link: |
+    {% for i in facts.interfaces %}
+    {{ i.index }}: {{ i.name }}{{ i.link_suffix }}: <{{ i.flags }}> mtu {{ i.mtu }} qdisc {{ i.qdisc }} {{ 'qlen ' ~ i.qlen if i.qlen else '' }}
+        link/{{ i.link_type }} {{ i.mac }} brd {{ i.mac_brd }}
+    {% endfor %}
+  ip_route: |
+    {% for r in facts.routes %}
+    {{ r.ip_text }}
+    {% endfor %}
+  netstat_route: |
+    Kernel IP routing table
+    Destination     Gateway         Genmask         Flags   MSS Window  irtt Iface
+    {% for r in facts.routes %}
+    {{ r.destination|ljust(16) }}{{ r.gateway|ljust(16) }}{{ r.genmask|ljust(16) }}{{ r.flags|ljust(8) }}{{ '0 0'|rjust(3) }}{{ '0'|rjust(11) }} {{ r.iface }}
+    {% endfor %}
+  route_n: |
+    Kernel IP routing table
+    Destination     Gateway         Genmask         Flags Metric Ref    Use Iface
+    {% for r in facts.routes %}
+    {{ r.destination|ljust(16) }}{{ r.gateway|ljust(16) }}{{ r.genmask|ljust(16) }}{{ r.flags|ljust(6) }}0      0        0 {{ r.iface }}
+    {% endfor %}
+  netstat_listen: |
+    Active Internet connections (only servers)
+    Proto Recv-Q Send-Q Local Address           Foreign Address         State      {{ ' PID/Program name    ' if 'p' in args|join('') else '' }}
+    {% for c in facts.sockets|sort(attribute="proto") %}
+    {% if c.state == 'LISTEN' or (c.proto == 'udp' and 'u' in args|join('')) %}
+    {{ c.proto|ljust(5) }}{{ '0'|rjust(7) }}{{ '0'|rjust(7) }} {{ c.local|ljust(23) }} {{ c.peer|ljust(23) }} {{ (c.state if c.proto == 'tcp' else '')|ljust(11) }}{{ (' ' ~ (c.program or '-')|ljust(20)) if 'p' in args|join('') else '' }}
+    {% endif %}
+    {% endfor %}
+  netstat_all: |
+    Active Internet connections (servers and established)
+    Proto Recv-Q Send-Q Local Address           Foreign Address         State      {{ ' PID/Program name    ' if 'p' in args|join('') else '' }}
+    {% for c in facts.sockets|sort(attribute="proto") %}
+    {{ c.proto|ljust(5) }}{{ '0'|rjust(7) }}{{ '0'|rjust(7) }} {{ c.local|ljust(23) }} {{ c.peer|ljust(23) }} {{ (c.state if c.proto == 'tcp' else '')|ljust(11) }}{{ (' ' ~ (c.program or '-')|ljust(20)) if 'p' in args|join('') else '' }}
+    {% endfor %}
+  ss: |
+    {% set flags = args|join('') %}
+    {% set both = 't' in flags and 'u' in flags %}
+    {% set rows = [] %}
+    {% set widths = namespace(la=13, lp=4, pa=12, pp=4) %}
+    {% for c in facts.sockets %}
+    {% if c.state == 'LISTEN' and 't' in flags or c.proto == 'udp' and 'u' in flags %}
+    {% set l = c.ss_local|split(':') %}
+    {% set p = c.ss_peer|split(':') %}
+    {% set widths.la = [widths.la, (l[:-1]|join(':'))|length]|max %}
+    {% set widths.lp = [widths.lp, (l|last)|length]|max %}
+    {% set widths.pa = [widths.pa, (p[:-1]|join(':'))|length]|max %}
+    {% set widths.pp = [widths.pp, (p|last)|length]|max %}
+    {% endif %}
+    {% endfor %}
+    {{ 'Netid ' if both else '' }}State  Recv-Q Send-Q {{ 'Local Address:'|rjust(widths.la + 1) }}{{ 'Port'|ljust(widths.lp) }} {{ 'Peer Address:'|rjust(widths.pa + 1) }}{{ 'Port'|ljust(widths.pp) }}{{ 'Process' if 'p' in flags else '' }}
+    {% for c in facts.sockets %}
+    {% if c.state == 'LISTEN' and 't' in flags or c.proto == 'udp' and 'u' in flags %}
+    {% set l = c.ss_local|split(':') %}
+    {% set p = c.ss_peer|split(':') %}
+    {{ (c.proto|ljust(6)) if both else '' }}{{ ('UNCONN' if c.proto == 'udp' else c.state)|ljust(7) }}{{ '0'|ljust(7) }}{{ (c.backlog|string)|ljust(7) }}{{ (l[:-1]|join(':'))|rjust(widths.la) }}:{{ (l|last)|ljust(widths.lp) }} {{ (p[:-1]|join(':'))|rjust(widths.pa) }}:{{ (p|last)|ljust(widths.pp) }}{{ '       ' if 'p' in flags else '' }}
+    {% endif %}
+    {% endfor %}
+  last_no_db: |
+    open_database_ro: Cannot open database (/var/log/wtmp.db): unable to open database file
+  last_wtmp: |
+    last: can't open '/var/log/wtmp': No such file or directory
+  last_option: |
+    last: invalid option -- 'n'
+    {{ data.usage.last|trim }}
+  nc_usage: |
+    nc: invalid option -- 'h'
+    {{ data.usage.nc|trim }}
+  vi_usage: |
+    vi: unrecognized option '--version'
+    {{ data.usage.vi|trim }}
+  locale: |
+    LANG={{ env.LANG|default('') }}
+    LANGUAGE=
+    LC_CTYPE="{{ env.LC_ALL or env.LC_CTYPE or env.LANG or 'POSIX' }}"
+    LC_NUMERIC="{{ env.LC_ALL or env.LC_NUMERIC or env.LANG or 'POSIX' }}"
+    LC_TIME="{{ env.LC_ALL or env.LC_TIME or env.LANG or 'POSIX' }}"
+    LC_COLLATE="{{ env.LC_ALL or env.LC_COLLATE or env.LANG or 'POSIX' }}"
+    LC_MONETARY="{{ env.LC_ALL or env.LC_MONETARY or env.LANG or 'POSIX' }}"
+    LC_MESSAGES="{{ env.LC_ALL or env.LC_MESSAGES or env.LANG or 'POSIX' }}"
+    LC_PAPER="{{ env.LC_ALL or env.LC_PAPER or env.LANG or 'POSIX' }}"
+    LC_NAME="{{ env.LC_ALL or env.LC_NAME or env.LANG or 'POSIX' }}"
+    LC_ADDRESS="{{ env.LC_ALL or env.LC_ADDRESS or env.LANG or 'POSIX' }}"
+    LC_TELEPHONE="{{ env.LC_ALL or env.LC_TELEPHONE or env.LANG or 'POSIX' }}"
+    LC_MEASUREMENT="{{ env.LC_ALL or env.LC_MEASUREMENT or env.LANG or 'POSIX' }}"
+    LC_IDENTIFICATION="{{ env.LC_ALL or env.LC_IDENTIFICATION or env.LANG or 'POSIX' }}"
+    LC_ALL={{ env.LC_ALL|default('') }}
+texts:
+  no_such_file: "{{ cmd }}: {{ path }}: No such file or directory\n"
+  not_a_directory: "{{ cmd }}: {{ path }}: Not a directory\n"
+  is_a_directory: "{{ cmd }}: {{ path }}: Is a directory\n"
+  permission_denied: "{{ cmd }}: {{ path }}: Permission denied\n"
+  file_exists: "{{ cmd }}: {{ path }}: File exists\n"
+  directory_not_empty: "{{ cmd }}: {{ path }}: Directory not empty\n"
+  no_space: "{{ cmd }}: {{ path }}: No space left on device\n"
+  write_error: "{{ cmd }}: write error: No space left on device\n"
+  symlink_loop: "{{ cmd }}: {{ path }}: Too many levels of symbolic links\n"
+  file_too_large: "{{ cmd }}: {{ path }}: File too large\n"
+  invalid_argument: "{{ cmd }}: {{ path }}: Invalid argument\n"
+  read_only: "{{ cmd }}: {{ path }}: Read-only file system\n"
+  invalid_option: "{{ cmd }}: {% if option[:2] == '--' %}unrecognized option '{{ option }}'{% else %}invalid option -- '{{ option[1:] }}'{% endif %}{{ '' }}\n{{ data.usage[cmd] }}"
+  missing_operand: "{{ data.usage[cmd] }}"
+  usage: "{{ data.usage[cmd] }}"
+  not_captured: ""
+  exhausted: "Killed\n"
+  cat.no_such_file: "cat: can't open '{{ path }}': No such file or directory\n"
+  cat.permission_denied: "cat: can't open '{{ path }}': Permission denied\n"
+  cp.no_such_file: "cp: can't stat '{{ path }}': No such file or directory\n"
+  cp.omitting_directory: "cp: omitting directory '{{ path }}'\n"
+  mv.no_such_file: "mv: can't rename '{{ path }}': No such file or directory\n"
+  rm.no_such_file: "rm: can't remove '{{ path }}': No such file or directory\n"
+  rm.is_a_directory: "rm: '{{ path }}' is a directory\n"
+  rm.permission_denied: "rm: can't remove '{{ path }}': Permission denied\n"
+  rm.preserve_root: "rm: can't remove '/': Device or resource busy\n"
+  rmdir.no_such_file: "rmdir: '{{ path }}': No such file or directory\n"
+  rmdir.directory_not_empty: "rmdir: '{{ path }}': Directory not empty\n"
+  mkdir.file_exists: "mkdir: can't create directory '{{ path }}': File exists\n"
+  mkdir.no_such_file: "mkdir: can't create directory '{{ path }}': No such file or directory\n"
+  mkdir.permission_denied: "mkdir: can't create directory '{{ path }}': Permission denied\n"
+  touch.no_such_file: "touch: {{ path }}: No such file or directory\n"
+  chmod.no_such_file: "chmod: {{ path }}: No such file or directory\n"
+  chown.no_such_file: "chown: {{ path }}: No such file or directory\n"
+  chown.invalid_user: "chown: unknown user {{ arg }}\n"
+  chown.invalid_group: "chown: unknown group {{ arg }}\n"
+  ln.file_exists: "ln: {{ path }}: File exists\n"
+  ln.hard_exists: "ln: {{ path }}: File exists\n"
+  ln.no_such_file: "ln: {{ path }}: No such file or directory\n"
+  head.no_such_file: "head: {{ path }}: No such file or directory\n"
+  tail.no_such_file: "tail: can't open '{{ path }}': No such file or directory\ntail: no files\n"
+  md5sum.no_such_file: "md5sum: can't open '{{ path }}': No such file or directory\n"
+  sha1sum.no_such_file: "sha1sum: can't open '{{ path }}': No such file or directory\n"
+  sha256sum.no_such_file: "sha256sum: can't open '{{ path }}': No such file or directory\n"
+  stat.no_such_file: "stat: can't stat '{{ path }}': No such file or directory\n"
+  sed.no_such_file: "sed: {{ path }}: No such file or directory\n"
+  sed.unterminated_command: "sed: unmatched '/'\n"
+  sed.unterminated_y: "sed: unmatched '/'\n"
+  sed.unterminated_address: "sed: unmatched '/'\n"
+  sed.unknown_command: "sed: unsupported command {{ command }}\n"
+  sed.bad_flag: "sed: bad option in substitution expression\n"
+  sed.missing_command: "sed: missing command\n"
+  sed.unexpected_comma: "sed: no address after comma\n"
+  sed.no_label: "sed: can't find label for jump to '{{ command }}'\n"
+  sed.no_filename: "sed: empty filename\n"
+  sed.no_script_file: "sed: {{ path }}: No such file or directory\n"
+  sed.no_input_files: "sed: -i requires an argument\n"
+  awk.cannot_open: "awk: {{ path }}: No such file or directory\n"
+  awk.no_such_file: "awk: {{ path }}: No such file or directory\n"
+  awk.unterminated: "awk: cmd. line:1: Unexpected token\n"
+  awk.undefined_function: "awk: cmd. line:1: Call to undefined function\n"
+  awk.cannot_write: "awk: can't open '{{ path }}': No such file or directory\n"
+  awk.division_by_zero: "awk: cmd. line:1: Division by zero\n"
+  ls.no_such_file: "ls: {{ path }}: No such file or directory\n"
+  ls.cannot_open_dir: "ls: can't open '{{ path }}': Permission denied\n"
+  find.no_such_file: "find: {{ path }}: No such file or directory\n"
+  find.unknown_predicate: "find: unrecognized: {{ arg }}\n{{ data.usage.find }}"
+  grep.invalid_option: "grep: invalid option -- '{{ option[1:] }}'\n{{ data.usage.grep }}"
+  sleep.invalid_number: "sleep: invalid number '{{ arg }}'\n"
+  uname.invalid_option: "uname: invalid option -- '{{ option[1:] }}'\n{{ data.usage.uname }}"
+  id.no_such_user: "id: unknown user {{ user_arg }}\n"
+  logname.no_login: "logname: getlogin: Inappropriate ioctl for device\n"
+  killall.no_process: "killall: {{ arg }}: no process killed\n"
+  command_not_found: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ name }}: not found\n"
+  syntax_error: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}syntax error: unexpected \"{{ token }}\"\n"
+  unterminated: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}syntax error: unterminated quoted string\n"
+  syntax_error_eof: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}syntax error: unexpected end of file{% if expecting %} (expecting \"{{ expecting }}\"){% endif %}{{ '' }}\n"
+  heredoc_eof: ""
+  ambiguous_redirect: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ path }}: ambiguous redirect\n"
+  bad_descriptor: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ fd }}: Bad file descriptor\n"
+  exec_not_found: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ path }}: not found\n"
+  exec_is_directory: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ path }}: Permission denied\n"
+  exec_permission_denied: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ path }}: Permission denied\n"
+  cannot_execute_binary: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ path }}: Exec format error\n"
+  exec_script: ""
+  exec_script_other: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ path }}: not found\n"
+  exec_elf: ""
+  exec_elf_foreign: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ path }}: not found\n"
+  exec_other: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ path }}: Exec format error\n"
+  redirect.no_such_file: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}can't create {{ path }}: nonexistent directory\n"
+  redirect.not_a_directory: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}can't create {{ path }}: nonexistent directory\n"
+  redirect.permission_denied: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}can't create {{ path }}: Permission denied\n"
+  redirect.is_a_directory: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}can't create {{ path }}: Is a directory\n"
+  redirect_in.no_such_file: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}can't open {{ path }}: no such file\n"
+  redirect_in.permission_denied: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}can't open {{ path }}: Permission denied\n"
+  cd.no_such_file: "{% if interactive %}-sh: cd: {% elif script %}{{ zero }}: cd: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: cd: line 0: {% endif %}can't cd to {{ path }}: No such file or directory\n"
+  cd.not_a_directory: "{% if interactive %}-sh: cd: {% elif script %}{{ zero }}: cd: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: cd: line 0: {% endif %}can't cd to {{ path }}: Not a directory\n"
+  cd.permission_denied: "{% if interactive %}-sh: cd: {% elif script %}{{ zero }}: cd: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: cd: line 0: {% endif %}can't cd to {{ path }}: Permission denied\n"
+  cd.oldpwd_not_set: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}cd: OLDPWD not set\n"
+  export.list: "{% for k, v in env|items %}export {{ k }}='{{ v }}'\n{% endfor %}"
+  export.invalid_identifier: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}export: line 0: {{ name }}: bad variable name\n"
+  exit.numeric_required: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}exit: line 0: Illegal number: {{ arg }}\n"
+  history.line: "{{ (n|string)|rjust(4) }} {{ line }}\n"
+  which.not_found: ""
+  type.builtin: "{{ name }} is a shell builtin\n"
+  type.keyword: "{{ name }} is a shell keyword\n"
+  type.file: "{{ name }} is {{ path }}\n"
+  type.not_found: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}type: {{ name }}: not found\n"
+  type.alias: "{{ name }} is an alias for {{ value }}\n"
+  type.function: "{{ name }} is a function\n"
+  alias.line: "{{ name }}='{{ value }}'\n"
+  alias.not_found: "alias: {{ name }} not found\n"
+  unalias.not_found: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}unalias: {{ name }}: not found\n"
+  command.alias: "alias {{ name }}='{{ value }}'\n"
+  readonly_variable: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ name }}: is read only\n"
+  readonly.line: "readonly {{ name }}='{{ value }}'\n"
+  parameter_null: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ name }}: {{ message or ('parameter not set' if unset else 'parameter not set or null') }}\n"
+  parameter_unset: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ name }}: parameter not set\n"
+  parameter_assign: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ name }}: bad variable name\n"
+  bad_substitution: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}syntax error: bad substitution\n"
+  substring_negative: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}syntax error: bad substitution\n"
+  nesting_limit: "Segmentation fault\n"
+  arith_syntax_error: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}arithmetic syntax error\n"
+  arith_division_by_zero: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}divide by zero\n"
+  arith_recursion_limit: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}expression recursion loop detected\n"
+  test.integer_expected: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ arg }}: bad number\n"
+  kill.no_such_process: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}can't kill pid {{ pid }}: No such process\n"
+  kill.bad_job: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}invalid number '{{ arg }}'\n"
+  kill.no_such_job: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}can't kill pid {{ arg }}: No such job\n"
+  printf.invalid_number: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}invalid number '{{ arg }}'\n"
+  printf.invalid_directive: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ format }}: invalid format\n"
+  set.invalid_option: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}set: line 0: illegal option {{ option }}\n"
+  trap.invalid_option: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}trap: line 0: illegal option {{ option }}\n"
+  getopts.illegal_option: "Illegal option -{{ option }}\n"
+  getopts.missing_argument: "No arg for -{{ option }} option\n"
+  umask.value: "{{ mask }}\n"
+  umask.symbolic: "u={{ u }},g={{ g }},o={{ o }}\n"
+  umask.invalid: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}umask: Illegal mode: {{ arg }}\n"
+  ulimit.all: "core file size (blocks)         (-c) {{ v.c }}\ndata seg size (kb)              (-d) {{ v.d }}\nscheduling priority             (-e) {{ v.e }}\nfile size (blocks)              (-f) {{ v.f }}\npending signals                 (-i) {{ v.i }}\nmax locked memory (kb)          (-l) {{ v.l }}\nmax memory size (kb)            (-m) {{ v.m }}\nopen files                      (-n) {{ v.n }}\nPOSIX message queues (bytes)    (-q) {{ v.q }}\nreal-time priority              (-r) {{ v.r }}\nstack size (kb)                 (-s) {{ v.s }}\ncpu time (seconds)              (-t) {{ v.t }}\nmax user processes              (-u) {{ v.u }}\nvirtual memory (kb)             (-v) {{ v.v }}\nfile locks                      (-x) {{ v.x }}\n"
+  ulimit.not_permitted: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}error setting limit: Operation not permitted\n"
+  ulimit.invalid_number: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}invalid limit '{{ arg }}'\n"
+  jobs.running: "[{{ id }}]{{ mark }}  Running                    {{ command }}\n"
+  jobs.done: "[{{ id }}]{{ mark }}  Done                       {{ command }}\n"
+  source.no_such_file: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ word }}: line 0: can't open '{{ path }}': No such file or directory\n"
+  chpasswd.missing_password: "chpasswd: missing new password\n"
+  chpasswd.failed: "chpasswd: unknown user {{ user_arg }}\n"
+  chpasswd.changed: "chpasswd: password for '{{ user_arg }}' changed\n"
+  passwd.intro: "Changing password for {{ user_arg }}\n"
+  passwd.prompt_new: "New password: \n"
+  passwd.weak: "Bad password: {{ reason }}\n"
+  passwd.prompt_retype: "Retype password: \n"
+  passwd.mismatch: "Passwords don't match\npasswd: password for {{ user_arg }} is unchanged\n"
+  passwd.success: "passwd: password for {{ user_arg }} changed by {{ by }}\n"
+  passwd.unknown_user: "passwd: unknown user {{ user_arg }}\n"
+  crontab.no_crontab: "crontab: can't open '{{ user_arg }}': No such file or directory\n"
+  crontab.unknown_user: "crontab: unknown user {{ user_arg }}\n"
+  chattr.no_such_file: "chattr: can't stat '{{ path }}': No such file or directory\n"
+  chattr.not_permitted: "chattr: setting flags on {{ path }}: Operation not permitted\n"
+  lsattr.line: "{{ flags_text }} {{ path }}\n"
+  wget.fetched: "Connecting to {{ host }} ({{ host }}:{{ port or 80 }})\nsaving to '{{ file }}'\n{% set base = file|split('/')|last %}{{ base[:20]|ljust(20) }} 100% |********************************|{{ size|string|rjust(6) }}  0:00:00 ETA\n'{{ file }}' saved\n"
+  wget.resolve_failed: "wget: bad address '{{ host }}'\n"
+  wget.connection_refused: "Connecting to {{ host }} ({{ host }}:{{ port or 80 }})\nwget: can't connect to remote host ({{ host }}): Connection refused\n"
+  wget.timed_out: "Connecting to {{ host }} ({{ host }}:{{ port or 80 }})\nwget: download timed out\n"
+  wget.http_error: "Connecting to {{ host }} ({{ host }}:{{ port or 80 }})\nwget: server returned error: HTTP/1.1 {{ status }} {{ reason }}\n"
+  wget.unsupported: "wget: not an http or ftp url: {{ url }}\n"
+  wget.missing_url: "{{ data.usage.wget }}"
+  tftp.connection_refused: "tftp: timeout\n"
+  tftp.timed_out: "tftp: timeout\n"
+  tftp.resolve_failed: "tftp: bad address '{{ host }}'\n"
+  tftp.fetched: ""
+  ftpget.connection_refused: "ftpget: can't connect to remote host ({{ host }}): Connection refused\n"
+  ftpget.resolve_failed: "ftpget: bad address '{{ host }}'\n"
+  ftpget.fetched: ""
+  nohup.notice: "nohup: appending output to {{ file }}\n"
+  busybox.applet_not_found: "{{ applet }}: applet not found\n"
+  wc.line: "{% set w = 9 if (flags.l|int + flags.w|int + flags.c|int) > 1 else 0 %}{% if flags.l %}{{ (counts.lines|string)|rjust(w) }}{% endif %}{% if flags.w %}{{ ' ' if flags.l else '' }}{{ (counts.words|string)|rjust(w) }}{% endif %}{% if flags.c %}{{ ' ' if flags.l or flags.w else '' }}{{ (counts.bytes|string)|rjust(w) }}{% endif %}{% if total %} total{% elif path %} {{ path }}{% endif %}{{ '' }}\n"
+  head.file_header: "{{ '' if first else '\\n' }}==> {{ path }} <==\n"
+  dd.records: "{{ in_full }}+{{ in_partial }} records in\n{{ out_full }}+{{ out_partial }} records out\n"
+  dd.summary: "{{ bytes }} bytes ({{ short }}) copied, {{ seconds_fixed }} seconds, {{ rate_short }}/s\n"
+  dd.no_such_file: "dd: can't open '{{ path }}': No such file or directory\n"
+  timeout.expired: "Terminated\n"
+  ftpget.connecting: "Connecting to {{ host }} ({{ host }}:{{ port or 21 }})\n"
+  set.invalid_option_name: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}set: line 0: illegal option {{ sign }}o {{ option }}\n"
+  sh.script_not_found: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}can't open '{{ path }}': No such file or directory\n"
+  clear.output: "\u001b[H\u001b[J"
+  wget.http_error_quiet: "wget: server returned error: HTTP/1.1 {{ status }} {{ reason }}\n"
+  wget.connection_refused_quiet: "wget: can't connect to remote host ({{ host }}): Connection refused\n"
+  wget.timed_out_quiet: "wget: download timed out\n"
+  stat.default: "  File: {{ file }}{% if target %} -> {{ target }}{% endif %}{{ '' }}\n  Size: {{ size|ljust(10) }}\tBlocks: {{ blocks|ljust(10) }} IO Block: {{ io_block|ljust(6) }} {{ kind }}\nDevice: {{ device_hex }}h/{{ device }}d\tInode: {{ inode|ljust(11) }} Links: {{ nlink if not is_device else nlink|ljust(5) }}{% if is_device %} Device type: {{ major }},{{ minor }}{% endif %}{{ '' }}\nAccess: ({{ mode_octal }}/{{ mode_string }})  Uid: ({{ uid|rjust(5) }}/{{ owner|rjust(8) }})   Gid: ({{ gid|rjust(5) }}/{{ group|rjust(8) }})\nAccess: {{ time }}\nModify: {{ time }}\nChange: {{ time }}\n"
+  stat.kind_file: "regular file"
+  stat.kind_empty_file: "regular empty file"
+  stat.kind_dir: "directory"
+  stat.kind_symlink: "symbolic link"
+  stat.kind_char_device: "character special file"
+  stat.kind_block_device: "block special file"
+  stat.kind_fifo: "fifo"
+  stat.kind_socket: "socket"
+  stat.quoted_name: "{{ file }}{% if target %} -> {{ target }}{% endif %}"
+  stat.filesystem: "  File: \"{{ file }}\"\n    ID: {{ id }} Namelen: {{ namelen|ljust(7) }} Type: UNKNOWN\nBlock size: {{ block_size|ljust(10) }}\nBlocks: Total: {{ blocks|ljust(10) }} Free: {{ free|ljust(10) }} Available: {{ available }}\nInodes: Total: {{ inodes|ljust(10) }} Free: {{ inodes_free }}\n"
+  date.invalid_date: "date: invalid date '{{ arg }}'\n"
+  touch.invalid_date: "touch: invalid date format '{{ arg }}'\n"
+  date.cannot_set: "date: cannot set date: Operation not permitted\n"
+  trap.line: "trap -- '{{ command }}' {{ signal }}\n"
+  jobs.line: "[{{ n }}]{{ mark }}  {{ 'Running' if running else 'Done   ' }}                    \n"
+  time.report: "real\t{{ real_bb }}\nuser\t0m 0.00s\nsys\t0m 0.00s\n"
+  time.posix: "real {{ real_s }}\nuser 0.00\nsys 0.00\n"
+  sh.xtrace_prefix: "+ "
+  xtrace_prefix: "+ "
+  kill.list: " 1) HUP\n 2) INT\n 3) QUIT\n 4) ILL\n 5) TRAP\n 6) ABRT\n 7) BUS\n 8) FPE\n 9) KILL\n10) USR1\n11) SEGV\n12) USR2\n13) PIPE\n14) ALRM\n15) TERM\n16) STKFLT\n17) CHLD\n18) CONT\n19) STOP\n20) TSTP\n21) TTIN\n22) TTOU\n23) URG\n24) XCPU\n25) XFSZ\n26) VTALRM\n27) PROF\n28) WINCH\n29) POLL\n30) PWR\n31) SYS\n34) RTMIN\n64) RTMAX\n"
+  w.header: "USER\t\tTTY\t\tIDLE\tTIME\t\t HOST\n"
+  "[.integer_expected": "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ arg }}: bad number\n"
+  busybox.usage: "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\nBusyBox is copyrighted by many authors between 1998-2015.\nLicensed under GPLv2. See source distribution for detailed\ncopyright notices.\n\nUsage: busybox [function [arguments]...]\n   or: busybox --list[-full]\n   or: busybox --show SCRIPT\n   or: busybox --install [-s] [DIR]\n   or: function [arguments]...\n\n\tBusyBox is a multi-call binary that combines many common Unix\n\tutilities into a single executable.  Most people will create a\n\tlink to busybox for each function they wish to use and BusyBox\n\twill act like whatever it was invoked as.\n\nCurrently defined functions:\n\t[, [[, acpid, add-shell, addgroup, adduser, adjtimex, ar, arch, arp,\n\tarping, ascii, ash, awk, base32, base64, basename, bc, beep,\n\tblkdiscard, blkid, blockdev, bootchartd, brctl, bunzip2, bzcat, bzip2,\n\tcal, cat, chat, chattr, chgrp, chmod, chown, chpasswd, chpst, chroot,\n\tchrt, chvt, cksum, clear, cmp, comm, conspy, cp, cpio, crc32, crond,\n\tcrontab, cryptpw, cttyhack, cut, date, dc, dd, deallocvt, delgroup,\n\tdeluser, depmod, devmem, df, dhcprelay, diff, dirname, dmesg, dnsd,\n\tdnsdomainname, dos2unix, dpkg, dpkg-deb, du, dumpkmap, dumpleases,\n\techo, ed, egrep, eject, env, envdir, envuidgid, ether-wake, expand,\n\texpr, factor, fakeidentd, fallocate, false, fatattr, fbset, fbsplash,\n\tfdflush, fdformat, fdisk, fgconsole, fgrep, find, findfs, flock, fold,\n\tfree, freeramdisk, fsck, fsck.minix, fsfreeze, fstrim, fsync, ftpd,\n\tftpget, ftpput, fuser, getfattr, getopt, getty, grep, groups, gunzip,\n\tgzip, halt, hd, hdparm, head, hexdump, hexedit, hostid, hostname,\n\thttpd, hush, hwclock, i2cdetect, i2cdump, i2cget, i2cset, i2ctransfer,\n\tid, ifconfig, ifdown, ifenslave, ifplugd, ifup, inetd, init, inotifyd,\n\tinsmod, install, ionice, iostat, ip, ipaddr, ipcalc, ipcrm, ipcs,\n\tiplink, ipneigh, iproute, iprule, iptunnel, kbd_mode, kill, killall,\n\tkillall5, klogd, last, less, link, linux32, linux64, linuxrc, ln,\n\tloadfont, loadkmap, logger, login, logname, logread, losetup, lpd, lpq,\n\tlpr, ls, lsattr, lsmod, lsof, lspci, lsscsi, lsusb, lzcat, lzma, lzop,\n\tmakedevs, makemime, man, md5sum, mdev, mesg, microcom, mim, mkdir,\n\tmkdosfs, mke2fs, mkfifo, mkfs.ext2, mkfs.minix, mkfs.vfat, mknod,\n\tmkpasswd, mkswap, mktemp, modinfo, modprobe, more, mount, mountpoint,\n\tmpstat, mt, mv, nameif, nanddump, nandwrite, nbd-client, nc, netstat,\n\tnice, nl, nmeter, nohup, nologin, nproc, nsenter, nslookup, ntpd, od,\n\topenvt, partprobe, passwd, paste, patch, pgrep, pidof, ping, ping6,\n\tpipe_progress, pivot_root, pkill, pmap, popmaildir, poweroff, powertop,\n\tprintenv, printf, ps, pscan, pstree, pwd, pwdx, raidautorun, rdate,\n\trdev, readahead, readlink, readprofile, realpath, reboot, reformime,\n\tremove-shell, renice, reset, resize, resume, rev, rm, rmdir, rmmod,\n\troute, rpm, rpm2cpio, rtcwake, run-init, run-parts, runlevel, runsv,\n\trunsvdir, rx, script, scriptreplay, sed, seedrng, sendmail, seq,\n\tsetarch, setconsole, setfattr, setfont, setkeycodes, setlogcons,\n\tsetpriv, setserial, setsid, setuidgid, sh, sha1sum, sha256sum, sha3sum,\n\tsha512sum, showkey, shred, shuf, slattach, sleep, smemcap, softlimit,\n\tsort, split, ssl_client, start-stop-daemon, stat, strings, stty, su,\n\tsulogin, sum, sv, svc, svlogd, svok, swapoff, swapon, switch_root,\n\tsync, sysctl, syslogd, tac, tail, tar, taskset, tc, tcpsvd, tee,\n\ttelnet, telnetd, test, tftp, tftpd, time, timeout, top, touch, tr,\n\ttraceroute, traceroute6, tree, true, truncate, ts, tsort, tty, ttysize,\n\ttunctl, ubiattach, ubidetach, ubimkvol, ubirename, ubirmvol, ubirsvol,\n\tubiupdatevol, udhcpc, udhcpc6, udhcpd, udpsvd, uevent, umount, uname,\n\tunexpand, uniq, unix2dos, unlink, unlzma, unshare, unxz, unzip, uptime,\n\tusers, usleep, uudecode, uuencode, vconfig, vi, vlock, volname, w,\n\twall, watch, watchdog, wc, wget, which, who, whoami, whois, xargs, xxd,\n\txz, xzcat, yes, zcat, zcip\n"
+  getconf.unrecognized: "getconf: {{ arg }}: unknown variable\n"
+  syntax_error_redirection: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}syntax error: unexpected redirection\n"
+  su.unknown_user: "su: unknown user {{ user }}\n"
+  shred.no_such_file: "shred: can't open '{{ path }}': No such file or directory\n"
+  md5sum.checked: "{{ path }}: {{ result }}\n"
+  md5sum.bad_lines: "md5sum: WARNING: {{ count }} {{ 'line is' if count == 1 else 'lines are' }} improperly formatted\n"
+  md5sum.unread_count: "md5sum: WARNING: {{ count }} listed {{ 'file' if count == 1 else 'files' }} could not be read\n"
+  md5sum.failed_count: "md5sum: WARNING: {{ count }} computed {{ 'checksum' if count == 1 else 'checksums' }} did NOT match\n"
+  md5sum.no_lines: "md5sum: {{ path }}: no properly formatted checksum lines found\n"
+  sha1sum.checked: "{{ path }}: {{ result }}\n"
+  sha1sum.bad_lines: "sha1sum: WARNING: {{ count }} {{ 'line is' if count == 1 else 'lines are' }} improperly formatted\n"
+  sha1sum.unread_count: "sha1sum: WARNING: {{ count }} listed {{ 'file' if count == 1 else 'files' }} could not be read\n"
+  sha1sum.failed_count: "sha1sum: WARNING: {{ count }} computed {{ 'checksum' if count == 1 else 'checksums' }} did NOT match\n"
+  sha1sum.no_lines: "sha1sum: {{ path }}: no properly formatted checksum lines found\n"
+  sha256sum.checked: "{{ path }}: {{ result }}\n"
+  sha256sum.bad_lines: "sha256sum: WARNING: {{ count }} {{ 'line is' if count == 1 else 'lines are' }} improperly formatted\n"
+  sha256sum.unread_count: "sha256sum: WARNING: {{ count }} listed {{ 'file' if count == 1 else 'files' }} could not be read\n"
+  sha256sum.failed_count: "sha256sum: WARNING: {{ count }} computed {{ 'checksum' if count == 1 else 'checksums' }} did NOT match\n"
+  sha256sum.no_lines: "sha256sum: {{ path }}: no properly formatted checksum lines found\n"
+  chmod.changed: "mode of '{{ path }}' changed to {{ new }} ({{ new_text }})\n"
+  chmod.retained: "mode of '{{ path }}' retained as {{ new }} ({{ new_text }})\n"
+  source.not_in_path: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ word }}: line 0: {{ path }}: not found\n"
+  adduser.exists: "adduser: user '{{ user_arg }}' in use\n"
+  adduser.group_missing: "addgroup: unknown group {{ group_arg }}\n"
+  adduser.bad_option: "adduser: unrecognized option '--{{ option }}'\n"
+  adduser.usage: "{{ data.usage.adduser }}"
+  hexdump.no_such_file: "hexdump: {{ path }}: No such file or directory\n"
+  xxd.no_such_file: "xxd: {{ path }}: No such file or directory\n"
+  xxd.cannot_open: "xxd: can't open '{{ path }}': No such file or directory\n"
+  xxd.stdin_seek: "xxd: stdin: Illegal seek\n"
+  xxd.invalid_number: "xxd: invalid number '{{ value }}'\n"
+  xxd.needs_argument: "xxd: option requires an argument -- '{{ option }}'\n{{ data.usage.xxd }}"
+  strings.no_such_file: "strings: {{ path }}: No such file or directory\n"
+  strings.invalid_number: "strings: number {{ value }} is not in 1..2147483647 range\n"
+  hexdump.bad_format: "hexdump: bad format {{ '{' }}{{ format }}{{ '}' }}\n"
+  set.line: "{{ name }}='{{ value }}'\n"
+statuses:
+  exhausted: 137
+  syntax_error: 2
+  syntax_error_eof: 2
+  unterminated: 2
+  exec_not_found: 127
+  exec_is_directory: 126
+  exec_permission_denied: 126
+  cannot_execute_binary: 126
+  exec_elf_foreign: 126
+  exec_elf: 0
+  exec_other: 126
+  curl.resolve_failed: 6
+  curl.connection_refused: 7
+  curl.timed_out: 28
+  curl.http_error: 22
+  curl.unsupported: 1
+  curl.bad_url: 3
+  wget.resolve_failed: 1
+  wget.connection_refused: 1
+  wget.timed_out: 1
+  wget.http_error: 1
+  wget.missing_url: 1
+  grep.invalid_option: 2
+  ls.no_such_file: 1
+  ls.invalid_option: 1
+  sed.no_such_file: 1
+  awk.cannot_open: 1
+  awk.no_such_file: 1
+  awk.unterminated: 1
+  awk.undefined_function: 1
+  awk.cannot_write: 1
+  sed.no_label: 1
+  sed.no_script_file: 1
+  sed.no_input_files: 1
+  interrupted: 130
+  parameter_unset: 2
+  parameter_null: 2
+  readonly_variable: 2
+  arith_syntax_error: 2
+  arith_division_by_zero: 2
+  cd.no_such_file: 2
+  cd.not_a_directory: 2
+  redirect.no_such_file: 1
+  redirect.is_a_directory: 1
+  redirect.permission_denied: 1
+  redirect.not_a_directory: 1
+  redirect_in.no_such_file: 1
+  redirect_in.permission_denied: 1
+  exit.numeric_required: 2
+  ulimit.not_permitted: 1
+  printf.invalid_directive: 1
+  set.invalid_option: 2
+  trap.invalid_option: 2
+  awk.division_by_zero: 1
+  tftp.connection_refused: 1
+  tftp.timed_out: 1
+  tftp.resolve_failed: 1
+  ftpget.connection_refused: 1
+  ftpget.resolve_failed: 1
+  kill.no_such_process: 1
+  kill.bad_job: 1
+  timeout.expired: 143
+  set.invalid_option_name: 1
+  sh.script_not_found: 2
+  chattr.no_such_file: 0
+  date.invalid_date: 1
+  syntax_error_redirection: 2
+  su.unknown_user: 1
+  source.no_such_file: 2
+  source.not_in_path: 2
+  adduser.exists: 1
+  adduser.group_missing: 1
+  adduser.usage: 1
+  hexdump.no_such_file: 1
+  xxd.no_such_file: 1
+  xxd.cannot_open: 1
+  xxd.stdin_seek: 1
+  xxd.invalid_number: 1
+  xxd.needs_argument: 1
+  strings.no_such_file: 1
+  strings.invalid_number: 1
+  hexdump.bad_format: 1
+options:
+  sed.gnu: false
+  sed.lenient: true
+  uniq.count_format: "%7u "
+  date.format: "%a %b %e %H:%M:%S %Z %Y"
+  type.builtins: [".", ":", "[", "[[", "alias", "bg", "break", "cd", "chdir", "command", "continue", "echo", "eval", "exec", "exit", "export", "false", "fg", "getopts", "hash", "help", "history", "jobs", "kill", "let", "local", "printf", "pwd", "read", "readonly", "return", "set", "shift", "source", "test", "times", "trap", "true", "type", "ulimit", "umask", "unalias", "unset", "wait"]
+  ulimit.values: {"c": "0", "d": "unlimited", "e": "0", "f": "unlimited", "i": "64266", "l": "8192", "m": "unlimited", "n": "20000", "q": "819200", "r": "0", "s": "8192", "t": "unlimited", "u": "64266", "v": "unlimited", "x": "unlimited"}
+  ulimit.max: {"n": 20000}
+  busybox.applets: ["[", "[[", "acpid", "add-shell", "addgroup", "adduser", "adjtimex", "ar", "arch", "arp", "arping", "ascii", "ash", "awk", "base32", "base64", "basename", "bc", "beep", "blkdiscard", "blkid", "blockdev", "bootchartd", "brctl", "bunzip2", "bzcat", "bzip2", "cal", "cat", "chat", "chattr", "chgrp", "chmod", "chown", "chpasswd", "chpst", "chroot", "chrt", "chvt", "cksum", "clear", "cmp", "comm", "conspy", "cp", "cpio", "crc32", "crond", "crontab", "cryptpw", "cttyhack", "cut", "date", "dc", "dd", "deallocvt", "delgroup", "deluser", "depmod", "devmem", "df", "dhcprelay", "diff", "dirname", "dmesg", "dnsd", "dnsdomainname", "dos2unix", "dpkg", "dpkg-deb", "du", "dumpkmap", "dumpleases", "echo", "ed", "egrep", "eject", "env", "envdir", "envuidgid", "ether-wake", "expand", "expr", "factor", "fakeidentd", "fallocate", "false", "fatattr", "fbset", "fbsplash", "fdflush", "fdformat", "fdisk", "fgconsole", "fgrep", "find", "findfs", "flock", "fold", "free", "freeramdisk", "fsck", "fsck.minix", "fsfreeze", "fstrim", "fsync", "ftpd", "ftpget", "ftpput", "fuser", "getfattr", "getopt", "getty", "grep", "groups", "gunzip", "gzip", "halt", "hd", "hdparm", "head", "hexdump", "hexedit", "hostid", "hostname", "httpd", "hush", "hwclock", "i2cdetect", "i2cdump", "i2cget", "i2cset", "i2ctransfer", "id", "ifconfig", "ifdown", "ifenslave", "ifplugd", "ifup", "inetd", "init", "inotifyd", "insmod", "install", "ionice", "iostat", "ip", "ipaddr", "ipcalc", "ipcrm", "ipcs", "iplink", "ipneigh", "iproute", "iprule", "iptunnel", "kbd_mode", "kill", "killall", "killall5", "klogd", "last", "less", "link", "linux32", "linux64", "linuxrc", "ln", "loadfont", "loadkmap", "logger", "login", "logname", "logread", "losetup", "lpd", "lpq", "lpr", "ls", "lsattr", "lsmod", "lsof", "lspci", "lsscsi", "lsusb", "lzcat", "lzma", "lzop", "makedevs", "makemime", "man", "md5sum", "mdev", "mesg", "microcom", "mim", "mkdir", "mkdosfs", "mke2fs", "mkfifo", "mkfs.ext2", "mkfs.minix", "mkfs.vfat", "mknod", "mkpasswd", "mkswap", "mktemp", "modinfo", "modprobe", "more", "mount", "mountpoint", "mpstat", "mt", "mv", "nameif", "nanddump", "nandwrite", "nbd-client", "nc", "netstat", "nice", "nl", "nmeter", "nohup", "nologin", "nproc", "nsenter", "nslookup", "ntpd", "od", "openvt", "partprobe", "passwd", "paste", "patch", "pgrep", "pidof", "ping", "ping6", "pipe_progress", "pivot_root", "pkill", "pmap", "popmaildir", "poweroff", "powertop", "printenv", "printf", "ps", "pscan", "pstree", "pwd", "pwdx", "raidautorun", "rdate", "rdev", "readahead", "readlink", "readprofile", "realpath", "reboot", "reformime", "remove-shell", "renice", "reset", "resize", "resume", "rev", "rm", "rmdir", "rmmod", "route", "rpm", "rpm2cpio", "rtcwake", "run-init", "run-parts", "runlevel", "runsv", "runsvdir", "rx", "script", "scriptreplay", "sed", "seedrng", "sendmail", "seq", "setarch", "setconsole", "setfattr", "setfont", "setkeycodes", "setlogcons", "setpriv", "setserial", "setsid", "setuidgid", "sh", "sha1sum", "sha256sum", "sha3sum", "sha512sum", "showkey", "shred", "shuf", "slattach", "sleep", "smemcap", "softlimit", "sort", "split", "ssl_client", "start-stop-daemon", "stat", "strings", "stty", "su", "sulogin", "sum", "sv", "svc", "svlogd", "svok", "swapoff", "swapon", "switch_root", "sync", "sysctl", "syslogd", "tac", "tail", "tar", "taskset", "tc", "tcpsvd", "tee", "telnet", "telnetd", "test", "tftp", "tftpd", "time", "timeout", "top", "touch", "tr", "traceroute", "traceroute6", "tree", "true", "truncate", "ts", "tsort", "tty", "ttysize", "tunctl", "ubiattach", "ubidetach", "ubimkvol", "ubirename", "ubirmvol", "ubirsvol", "ubiupdatevol", "udhcpc", "udhcpc6", "udhcpd", "udpsvd", "uevent", "umount", "uname", "unexpand", "uniq", "unix2dos", "unlink", "unlzma", "unshare", "unxz", "unzip", "uptime", "users", "usleep", "uudecode", "uuencode", "vconfig", "vi", "vlock", "volname", "w", "wall", "watch", "watchdog", "wc", "wget", "which", "who", "whoami", "whois", "xargs", "xxd", "xz", "xzcat", "yes", "zcat", "zcip"]
+  help_applets: ["adduser", "awk", "base64", "basename", "cat", "chattr", "chmod", "chown", "chpasswd", "cksum", "cp", "crontab", "cut", "date", "dd", "df", "dirname", "env", "expr", "find", "free", "ftpget", "grep", "head", "hexdump", "hostname", "id", "ionice", "killall", "last", "ln", "ls", "lsattr", "md5sum", "mkdir", "mktemp", "mv", "nc", "nice", "nl", "nproc", "od", "passwd", "paste", "pgrep", "pidof", "pkill", "ps", "readlink", "realpath", "rev", "rm", "rmdir", "sed", "seq", "setsid", "sha1sum", "sha256sum", "sleep", "sort", "stat", "strings", "tac", "tail", "tee", "tftp", "timeout", "touch", "tr", "uname", "uniq", "uptime", "vi", "w", "wc", "wget", "who", "whoami", "xargs", "xxd"]
+  free.style: "busybox"
+  free.used: "total_free_cache"
+  free.round: "nearest"
+  df.style: "busybox"
+  df.round: "nearest"
+  ps.style: "busybox"
+  ls.flags: "laAhd1trSinFRQ"
+  w.style: "busybox"
+  w.flags: ""
+  uptime.flags: ""
+  who.no_operands: true
+  users.empty_line: true
+  groups.plain: true
+  hostname.flags: "sidfF"
+  crontab.style: "busybox"
+  crontab.validate: false
+  passwd.flags: "adlu"
+  base64.flags: "dw"
+  base64.lenient: true
+  grep.flags: "HhnlLoqvsrRiwFEmABCxefzc"
+  find.unsupported: ["-printf"]
+  wget.quiet_errors: true
+  return.exits_shell: true
+  dd.bytes_per_second: 40000000
+  getconf.values: {"LONG_BIT": "64", "PAGE_SIZE": "4096", "PAGESIZE": "4096"}
+  wget.existing: "error"
+  nohup.file: "nohup.out"
+  trap.fatal: true
+  clear.needs_terminal: false
+  lsattr.flag_order: "suSDiadAcEjItTeCxFNP"
+  xargs.flags: "0aortpEeInsPx"
+  stat.terse_format: "%n %s %b %f %u %g %D %i %h %t %T %X %Y %Z %o"
+  stat.long_options: false
+  date.relative: false
+  stat.time_format: "%Y-%m-%d %H:%M:%S.%N %z"
+  stat.block_unit: 512
+  stat.io_block: 4096
+  stat.device: 70
+  trap.print_flag: false
+  type.options: "t"
+  type.kind_is_path: true
+  type.keywords: ["if", "then", "else", "elif", "fi", "case", "esac", "for", "while", "until", "do", "done", "in", "{", "}", "!"]
+  free.label_width: 7
+  command.first_only: true
+  source.fatal: true
+  adduser.password_flags: ["-D", "--disabled-password", "--empty-password"]
+  adduser.flags: ["-H", "-S", "--system", "--no-create-home"]
+  adduser.valued: ["-h", "-g", "-s", "-G", "-u", "-k", "--gecos", "--home", "--shell", "--ingroup", "--uid"]
+  adduser.shell: "/bin/sh"
+  adduser.gecos: "Linux User,,,"
+  adduser.home_mode: "2755"
+  set.ignored_names: ["ignoreeof", "monitor", "verbose", "vi", "emacs", "noclobber", "allexport", "notify", "interactive", "noexec", "stdin", "nolog", "debug"]
+  history.interactive_only: true
+ls:
+  long_template: ls_long
+  date_recent: "%b %e %H:%M"
+  date_old: "%b %e  %Y"
+  recent_secs: 15778476
+  sort: bytewise
+  human_one_decimal: true
+  column_gap: 2
+  dir_header: "{{ path }}:\n"
+data:
+  usage:
+    "cat": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: cat [-nbvteA] [FILE]...\n\nPrint FILEs to stdout\n\n\t-n\tNumber output lines\n\t-b\tNumber nonempty lines\n\t-v\tShow nonprinting characters as ^x or M-x\n\t-t\t...and tabs as ^I\n\t-e\t...and end lines with $\n\t-A\tSame as -vte\n"
+    "ls": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: ls [-1AaCxdLHRFplinshrSXvctu] [-w WIDTH] [FILE]...\n\nList directory contents\n\n\t-1\tOne column output\n\t-a\tInclude names starting with .\n\t-A\tLike -a, but exclude . and ..\n\t-x\tList by lines\n\t-d\tList directory names, not contents\n\t-L\tFollow symlinks\n\t-H\tFollow symlinks on command line\n\t-R\tRecurse\n\t-p\tAppend / to directory names\n\t-F\tAppend indicator (one of */=@|) to names\n\t-l\tLong format\n\t-i\tList inode numbers\n\t-n\tList numeric UIDs and GIDs instead of names\n\t-s\tList allocated blocks\n\t-lc\tList ctime\n\t-lu\tList atime\n\t--full-time\tList full date/time\n\t-h\tHuman readable sizes (1K 243M 2G)\n\t--group-directories-first\n\t-S\tSort by size\n\t-X\tSort by extension\n\t-v\tSort by version\n\t-t\tSort by mtime\n\t-tc\tSort by ctime\n\t-tu\tSort by atime\n\t-r\tReverse sort order\n\t-w N\tFormat N columns wide\n\t--color[={always,never,auto}]\n"
+    "cp": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: cp [-arPLHpfinlsTu] SOURCE DEST\nor: cp [-arPLHpfinlsu] SOURCE... { -t DIRECTORY | DIRECTORY }\n\nCopy SOURCEs to DEST\n\n\t-a\tSame as -dpR\n\t-R,-r\tRecurse\n\t-d,-P\tPreserve symlinks (default if -R)\n\t-L\tFollow all symlinks\n\t-H\tFollow symlinks on command line\n\t-p\tPreserve file attributes if possible\n\t-f\tOverwrite\n\t-i\tPrompt before overwrite\n\t-n\tDon't overwrite\n\t-l,-s\tCreate (sym)links\n\t-T\tRefuse to copy if DEST is a directory\n\t-t DIR\tCopy all SOURCEs into DIR\n\t-u\tCopy only newer files\n"
+    "mv": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: mv [-finT] SOURCE DEST\nor: mv [-fin] SOURCE... { -t DIRECTORY | DIRECTORY }\n\nRename SOURCE to DEST, or move SOURCEs to DIRECTORY\n\n\t-f\tDon't prompt before overwriting\n\t-i\tInteractive, prompt before overwrite\n\t-n\tDon't overwrite an existing file\n\t-T\tRefuse to move if DEST is a directory\n\t-t DIR\tMove all SOURCEs into DIR\n"
+    "rm": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: rm [-irf] FILE...\n\nRemove (unlink) FILEs\n\n\t-i\tAlways prompt before removing\n\t-f\tNever prompt\n\t-R,-r\tRecurse\n"
+    "rmdir": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: rmdir [-p] DIRECTORY...\n\nRemove DIRECTORY if it is empty\n\n\t-p\tInclude parents\n\t--ignore-fail-on-non-empty\n"
+    "mkdir": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: mkdir [-m MODE] [-p] DIRECTORY...\n\nCreate DIRECTORY\n\n\t-m MODE\tMode\n\t-p\tNo error if exists; make parent directories as needed\n"
+    "touch": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: touch [-cham] [-d DATE] [-t DATE] [-r FILE] FILE...\n\nUpdate mtime of FILEs\n\n\t-c\tDon't create files\n\t-h\tDon't follow links\n\t-a\tChange only atime\n\t-m\tChange only mtime\n\t-d DT\tDate/time to use\n\t-t DT\tDate/time to use\n\t-r FILE\tUse FILE's date/time\n"
+    "chmod": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: chmod [-Rcvf] MODE[,MODE]... FILE...\n\nMODE is octal number (bit pattern sstrwxrwxrwx) or [ugoa]{+|-|=}[rwxXst]\n\n\t-R\tRecurse\n\t-c\tList changed files\n\t-v\tVerbose\n\t-f\tHide errors\n"
+    "chown": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: chown [-RhLHPcvf]... USER[:[GRP]] FILE...\n\nChange the owner and/or group of FILEs to USER and/or GRP\n\n\t-h\tAffect symlinks instead of symlink targets\n\t-L\tTraverse all symlinks to directories\n\t-H\tTraverse symlinks on command line only\n\t-P\tDon't traverse symlinks (default)\n\t-R\tRecurse\n\t-c\tList changed files\n\t-v\tVerbose\n\t-f\tHide errors\n"
+    "ln": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: ln [-sfnbtv] [-S SUF] TARGET... LINK|DIR\n\nCreate a link LINK or DIR/TARGET to the specified TARGET(s)\n\n\t-s\tMake symlinks instead of hardlinks\n\t-f\tRemove existing destinations\n\t-n\tDon't dereference symlinks - treat like normal file\n\t-b\tMake a backup of the target (if exists) before link operation\n\t-S SUF\tUse suffix instead of ~ when making backup files\n\t-T\tTreat LINK as a file, not DIR\n\t-v\tVerbose\n"
+    "head": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: head [OPTIONS] [FILE]...\n\nPrint first 10 lines of FILEs (or stdin).\nWith more than one FILE, precede each with a filename header.\n\n\t-n N[bkm]\tPrint first N lines\n\t-n -N[bkm]\tPrint all except N last lines\n\t-c [-]N[bkm]\tPrint first N bytes\n\t\t\t(b:*512 k:*1024 m:*1024^2)\n\t-q\t\tNever print headers\n\t-v\t\tAlways print headers\n"
+    "tail": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: tail [OPTIONS] [FILE]...\n\nPrint last 10 lines of FILEs (or stdin) to.\nWith more than one FILE, precede each with a filename header.\n\n\t-c [+]N[bkm]\tPrint last N bytes\n\t-n N[bkm]\tPrint last N lines\n\t-n +N[bkm]\tStart on Nth line and print the rest\n\t\t\t(b:*512 k:*1024 m:*1024^2)\n\t-q\t\tNever print headers\n\t-v\t\tAlways print headers\n\t-f\t\tPrint data as file grows\n\t-F\t\tSame as -f, but keep retrying\n\t-s SECONDS\tWait SECONDS between reads with -f\n"
+    "wc": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: wc [-cmlwL] [FILE]...\n\nCount lines, words, and bytes for FILEs (or stdin)\n\n\t-c\tCount bytes\n\t-m\tCount characters\n\t-l\tCount newlines\n\t-w\tCount words\n\t-L\tPrint longest line length\n"
+    "grep": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: grep [-HhnlLoqvsrRiwFE] [-m N] [-A|B|C N] { PATTERN | -e PATTERN... | -f FILE... } [FILE]...\n\nSearch for PATTERN in FILEs (or stdin)\n\n\t-H\tAdd 'filename:' prefix\n\t-h\tDo not add 'filename:' prefix\n\t-n\tAdd 'line_no:' prefix\n\t-l\tShow only names of files that match\n\t-L\tShow only names of files that don't match\n\t-c\tShow only count of matching lines\n\t-o\tShow only the matching part of line\n\t-q\tQuiet. Return 0 if PATTERN is found, 1 otherwise\n\t-v\tSelect non-matching lines\n\t-s\tSuppress open and read errors\n\t-r\tRecurse\n\t-R\tRecurse and dereference symlinks\n\t-i\tIgnore case\n\t-w\tMatch whole words only\n\t-x\tMatch whole lines only\n\t-F\tPATTERN is a literal (not regexp)\n\t-E\tPATTERN is an extended regexp\n\t-m N\tMatch up to N times per file\n\t-A N\tPrint N lines of trailing context\n\t-B N\tPrint N lines of leading context\n\t-C N\tSame as '-A N -B N'\n\t-e PTRN\tPattern to match\n\t-f FILE\tRead pattern from file\n"
+    "sort": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: sort [-nrughMcszbdfiokt] [-o FILE] [-k START[.OFS][OPTS][,END[.OFS][OPTS]] [-t CHAR] [FILE]...\n\nSort lines of text\n\n\t-o FILE\tOutput to FILE\n\t-c\tCheck whether input is sorted\n\t-b\tIgnore leading blanks\n\t-f\tIgnore case\n\t-i\tIgnore unprintable characters\n\t-d\tDictionary order (blank or alphanumeric only)\n\t-n\tSort numbers\n\t-g\tGeneral numerical sort\n\t-h\tSort human readable numbers (2K 1G)\n\t-M\tSort month\n\t-V\tSort version\n\t-t CHAR\tField separator\n\t-k N[,M] Sort by Nth field\n\t-r\tReverse sort order\n\t-s\tStable (don't sort ties alphabetically)\n\t-u\tSuppress duplicate lines\n\t-z\tNUL terminated input and output\n"
+    "uniq": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: uniq [-cduiz] [-f,s,w N] [FILE [OUTFILE]]\n\nDiscard duplicate lines\n\n\t-c\tPrefix lines by the number of occurrences\n\t-d\tOnly print duplicate lines\n\t-u\tOnly print unique lines\n\t-i\tIgnore case\n\t-z\tNUL terminated output\n\t-f N\tSkip first N fields\n\t-s N\tSkip first N chars (after any skipped fields)\n\t-w N\tCompare N characters in line\n"
+    "cut": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: cut [OPTIONS] [FILE]...\n\nPrint selected fields from FILEs to stdout\n\n\t-b LIST\tOutput only bytes from LIST\n\t-c LIST\tOutput only characters from LIST\n\t-d SEP\tField delimiter for input (default -f TAB, -F run of whitespace)\n\t-O SEP\tField delimeter for output (default = -d for -f, one space for -F)\n\t-D\tDon't sort/collate sections or match -fF lines without delimeter\n\t-f LIST\tPrint only these fields (-d is single char)\n\t-F LIST\tPrint only these fields (-d is regex)\n\t-s\tOutput only lines containing delimiter\n\t-n\tIgnored\n"
+    "tr": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: tr [-cds] STRING1 [STRING2]\n\nTranslate, squeeze, or delete characters from stdin, writing to stdout\n\n\t-c\tTake complement of STRING1\n\t-d\tDelete input characters coded STRING1\n\t-s\tSqueeze multiple output characters of STRING2 into one character\n"
+    "awk": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: awk [OPTIONS] [AWK_PROGRAM] [FILE]...\n\n\t-v VAR=VAL\tSet variable\n\t-F SEP\t\tUse SEP as field separator\n\t-f/-E FILE\tRead program from FILE\n\t-e AWK_PROGRAM\n"
+    "base64": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: base64 [-d] [-w COL] [FILE]\n\nBase64 encode or decode FILE to standard output\n\n\t-d\tDecode data\n\t-w COL\tWrap lines at COL (default 76, 0 disables)\n"
+    "sed": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: sed [-i[SFX]] [-nrE] [-f FILE]... [-e CMD]... [FILE]...\nor: sed [-i[SFX]] [-nrE] CMD [FILE]...\n\n\t-e CMD\tAdd CMD to sed commands to be executed\n\t-f FILE\tAdd FILE contents to sed commands to be executed\n\t-i[SFX]\tEdit files in-place (otherwise write to stdout)\n\t\tOptionally back files up, appending SFX\n\t-n\tSuppress automatic printing of pattern space\n\t-r,-E\tUse extended regex syntax\n\nIf no -e or -f, the first non-option argument is the sed command string.\nRemaining arguments are input files (stdin if none).\n"
+    "md5sum": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: md5sum [-c[sw]] [FILE]...\n\nPrint or check MD5 checksums\n\n\t-c\tCheck sums against list in FILEs\n\t-s\tDon't output anything, status code shows success\n\t-w\tWarn about improperly formatted checksum lines\n"
+    "sha1sum": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: sha1sum [-c[sw]] [FILE]...\n\nPrint or check SHA1 checksums\n\n\t-c\tCheck sums against list in FILEs\n\t-s\tDon't output anything, status code shows success\n\t-w\tWarn about improperly formatted checksum lines\n"
+    "sha256sum": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: sha256sum [-c[sw]] [FILE]...\n\nPrint or check SHA256 checksums\n\n\t-c\tCheck sums against list in FILEs\n\t-s\tDon't output anything, status code shows success\n\t-w\tWarn about improperly formatted checksum lines\n"
+    "od": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: od [-abcdfhilovxs] [-t TYPE] [-A RADIX] [-N SIZE] [-j SKIP] [-S MINSTR] [-w WIDTH] [FILE]...\n\nPrint FILEs (or stdin) unambiguously, as octal bytes by default\n"
+    "hexdump": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: hexdump [-bcdoxCv] [-e FMT] [-f FMT_FILE] [-n LEN] [-s OFS] [FILE]...\n\nDisplay FILEs (or stdin) in a user specified format\n\n\t-b\t\t1-byte octal display\n\t-c\t\t1-byte character display\n\t-d\t\t2-byte decimal display\n\t-o\t\t2-byte octal display\n\t-x\t\t2-byte hex display\n\t-C\t\thex+ASCII 16 bytes per line\n\t-v\t\tShow all (no dup folding)\n\t-e FORMAT_STR\tExample: '16/1 \"%02x|\"\"\\n\"'\n\t-f FORMAT_FILE\n\t-n LENGTH\tShow only first LENGTH bytes\n\t-s OFFSET\tSkip OFFSET bytes\n"
+    "date": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: date [OPTIONS] [+FMT] [[-s] TIME]\n\nDisplay time (using +FMT), or set time\n\n\t-u\t\tWork in UTC (don't convert to local time)\n\t[-s] TIME\tSet time to TIME\n\t-d TIME\t\tDisplay TIME, not 'now'\n\t-D FMT\t\tFMT (strptime format) for -s/-d TIME conversion\n\t-r FILE\t\tDisplay last modification time of FILE\n\t-R\t\tOutput RFC-2822 date\n\t-I[SPEC]\tOutput ISO-8601 date\n\t\t\tSPEC=date (default), hours, minutes, seconds or ns\n\nRecognized TIME formats:\n\t@seconds_since_1970\n\thh:mm[:ss]\n\t[YYYY.]MM.DD-hh:mm[:ss]\n\tYYYY-MM-DD hh:mm[:ss]\n\t[[[[[YY]YY]MM]DD]hh]mm[.ss]\n\t'date TIME' form accepts MMDDhhmm[[YY]YY][.ss] instead\n"
+    "stat": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: stat [-ltf] [-c FMT] FILE...\n\nDisplay file (default) or filesystem status\n\n\t-c FMT\tUse the specified format\n\t-f\tDisplay filesystem status\n\t-L\tFollow links\n\t-t\tTerse display\n\nFMT sequences for files:\n %a\tAccess rights in octal\n %A\tAccess rights in human readable form\n %b\tNumber of blocks allocated (see %B)\n %B\tSize in bytes of each block reported by %b\n %d\tDevice number in decimal\n %D\tDevice number in hex\n %f\tRaw mode in hex\n %F\tFile type\n %g\tGroup ID\n %G\tGroup name\n %h\tNumber of hard links\n %i\tInode number\n %n\tFile name\n %N\tFile name, with -> TARGET if symlink\n %o\tI/O block size\n %s\tTotal size in bytes\n %t\tMajor device type in hex\n %T\tMinor device type in hex\n %u\tUser ID\n %U\tUser name\n %x\tTime of last access\n %X\tTime of last access as seconds since Epoch\n %y\tTime of last modification\n %Y\tTime of last modification as seconds since Epoch\n %z\tTime of last change\n %Z\tTime of last change as seconds since Epoch\n\nFMT sequences for file systems:\n %a\tFree blocks available to non-superuser\n %b\tTotal data blocks\n %c\tTotal file nodes\n %d\tFree file nodes\n %f\tFree blocks\n %i\tFile System ID in hex\n %l\tMaximum length of filenames\n %n\tFile name\n %s\tBlock size (for faster transfer)\n %S\tFundamental block size (for block counts)\n %t\tType in hex\n %T\tType in human readable form\n"
+    "dd": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: dd [if=FILE] [of=FILE] [ibs=N obs=N/bs=N] [count=N] [skip=N] [seek=N]\n\t[conv=notrunc|noerror|sync|fsync]\n\t[iflag=skip_bytes|count_bytes|fullblock|direct] [oflag=seek_bytes|append|direct]\n\nCopy a file with converting and formatting\n\n\tif=FILE\t\tRead from FILE instead of stdin\n\tof=FILE\t\tWrite to FILE instead of stdout\n\tbs=N\t\tRead and write N bytes at a time\n\tibs=N\t\tRead N bytes at a time\n\tobs=N\t\tWrite N bytes at a time\n\tcount=N\t\tCopy only N input blocks\n\tskip=N\t\tSkip N input blocks\n\tseek=N\t\tSkip N output blocks\n\tconv=notrunc\tDon't truncate output file\n\tconv=noerror\tContinue after read errors\n\tconv=sync\tPad blocks with zeros\n\tconv=fsync\tPhysically write data out before finishing\n\tconv=swab\tSwap every pair of bytes\n\tiflag=skip_bytes\tskip=N is in bytes\n\tiflag=count_bytes\tcount=N is in bytes\n\toflag=seek_bytes\tseek=N is in bytes\n\tiflag=direct\tO_DIRECT input\n\toflag=direct\tO_DIRECT output\n\tiflag=fullblock\tRead full blocks\n\toflag=append\tOpen output in append mode\n\tstatus=noxfer\tSuppress rate output\n\tstatus=none\tSuppress all output\n\nN may be suffixed by c (1), w (2), b (512), kB (1000), k (1024), MB, M, GB, G\n"
+    "tee": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: tee [-ai] [FILE]...\n\nCopy stdin to each FILE, and also to stdout\n\n\t-a\tAppend to the given FILEs, don't overwrite\n\t-i\tIgnore interrupt signals (SIGINT)\n"
+    "xargs": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: xargs [OPTIONS] [PROG ARGS]\n\nRun PROG on every item given by stdin\n\n\t-0\tNUL terminated input\n\t-a FILE\tRead from FILE instead of stdin\n\t-o\tReopen stdin as /dev/tty\n\t-r\tDon't run command if input is empty\n\t-t\tPrint the command on stderr before execution\n\t-p\tAsk user whether to run each command\n\t-E STR,-e[STR]\tSTR stops input processing\n\t-I STR\tReplace STR within PROG ARGS with input line\n\t-n N\tPass no more than N args to PROG\n\t-s N\tPass command line of no more than N bytes\n\t-P N\tRun up to N PROGs in parallel\n\t-x\tExit if size is exceeded\n"
+    "id": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: id [-ugGnr] [USER]\n\nPrint information about USER or the current user\n\n\t-u\tUser ID\n\t-g\tGroup ID\n\t-G\tSupplementary group IDs\n\t-n\tPrint names instead of numbers\n\t-r\tPrint real ID instead of effective ID\n"
+    "whoami": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: whoami\n\nPrint the user name associated with the current effective user id\n"
+    "uname": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: uname [-amnrspvio]\n\nPrint system information\n\n\t-a\tPrint all\n\t-m\tMachine (hardware) type\n\t-n\tHostname\n\t-r\tKernel release\n\t-s\tKernel name (default)\n\t-p\tProcessor type\n\t-v\tKernel version\n\t-i\tHardware platform\n\t-o\tOS name\n"
+    "hostname": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: hostname [-sidf] [HOSTNAME | -F FILE]\n\nShow or set hostname or DNS domain name\n\n\t-s\tShort\n\t-i\tAddresses for the hostname\n\t-d\tDNS domain name\n\t-f\tFully qualified domain name\n\t-F FILE\tUse FILE's content as hostname\n"
+    "nproc": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: nproc [--all] [--ignore=N]\n\nPrint number of available CPUs\n\n\t--all\t\tNumber of installed CPUs\n\t--ignore=N\tExclude N CPUs\n"
+    "free": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: free [-bkmgh]\n\nDisplay free and used memory\n"
+    "df": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: df [-PkmhTai] [-B SIZE] [-t TYPE] [FILESYSTEM]...\n\nPrint filesystem usage statistics\n\n\t-P\tPOSIX output format\n\t-k\t1024-byte blocks (default)\n\t-m\t1M-byte blocks\n\t-h\tHuman readable (e.g. 1K 243M 2G)\n\t-T\tPrint filesystem type\n\t-t TYPE\tPrint only mounts of this type\n\t-a\tShow all filesystems\n\t-i\tInodes\n\t-B SIZE\tBlocksize\n"
+    "uptime": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: uptime\n\nDisplay the time since the last boot\n"
+    "w": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: w\n\nShow who is logged on\n"
+    "who": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: who [-aH]\n\nShow who is logged on\n\n\t-a\tShow all\n\t-H\tPrint column headers\n"
+    "ps": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: ps [-o COL1,COL2=HEADER] [-T]\n\nShow list of processes\n\n\t-o COL1,COL2=HEADER\tSelect columns for display\n\t-T\t\t\tShow threads\n"
+    "find": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: find [-HL] [PATH]... [OPTIONS] [ACTIONS]\n\nSearch for files and perform actions on them.\nFirst failed action stops processing of current file.\nDefaults: PATH is current directory, action is '-print'\n\n\t-L,-follow\tFollow symlinks\n\t-H\t\t...on command line only\n\t-xdev\t\tDon't descend directories on other filesystems\n\t-maxdepth N\tDescend at most N levels. -maxdepth 0 applies\n\t\t\tactions to command line arguments only\n\t-mindepth N\tDon't act on first N levels\n\t-depth\t\tAct on directory *after* traversing it\n\nActions:\n\t( ACTIONS )\tGroup actions for -o / -a\n\t! ACT\t\tInvert ACT's success/failure\n\tACT1 [-a] ACT2\tIf ACT1 fails, stop, else do ACT2\n\tACT1 -o ACT2\tIf ACT1 succeeds, stop, else do ACT2\n\t\t\tNote: -a has higher priority than -o\n\t-name PATTERN\tMatch file name (w/o directory name) to PATTERN\n\t-iname PATTERN\tCase insensitive -name\n\t-path PATTERN\tMatch path to PATTERN\n\t-ipath PATTERN\tCase insensitive -path\n\t-regex PATTERN\tMatch path to regex PATTERN\n\t-type X\t\tFile type is X (one of: f,d,l,b,c,s,p)\n\t-executable\tFile is executable\n\t-perm MASK\tAt least one mask bit (+MASK), all bits (-MASK),\n\t\t\tor exactly MASK bits are set in file's mode\n\t-mtime DAYS\tmtime is greater than (+N), less than (-N),\n\t\t\tor exactly N days in the past\n\t-atime DAYS\tatime +N/-N/N days in the past\n\t-ctime DAYS\tctime +N/-N/N days in the past\n\t-mmin MINS\tmtime is greater than (+N), less than (-N),\n\t\t\tor exactly N minutes in the past\n\t-amin MINS\tatime +N/-N/N minutes in the past\n\t-cmin MINS\tctime +N/-N/N minutes in the past\n\t-newer FILE\tmtime is more recent than FILE's\n\t-inum N\t\tFile has inode number N\n\t-samefile FILE\tFile is same as FILE\n\t-user NAME/ID\tFile is owned by given user\n\t-group NAME/ID\tFile is owned by given group\n\t-size N[bck]\tFile size is N (c:bytes,k:kbytes,b:512 bytes(def.))\n\t\t\t+/-N: file size is bigger/smaller than N\n\t-links N\tNumber of links is greater than (+N), less than (-N),\n\t\t\tor exactly N\n\t-empty\t\tMatch empty file/directory\n\t-prune\t\tIf current file is directory, don't descend into it\nIf none of the following actions is specified, -print is assumed\n\t-print\t\tPrint file name\n\t-print0\t\tPrint file name, NUL terminated\n\t-exec CMD ARG ;\tRun CMD with all instances of {} replaced by\n\t\t\tfile name. Fails if CMD exits with nonzero\n\t-exec CMD ARG + Run CMD with {} replaced by list of file names\n\t-ok CMD ARG ;   Prompt and run CMD with {} replaced\n\t-delete\t\tDelete current file/directory. Turns on -depth option\n\t-quit\t\tExit\n"
+    "chpasswd": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: chpasswd [-me] [-c ALG] [-R DIR]\n\nRead user:password from stdin and update /etc/passwd\n\n\t-e\tSupplied passwords are in encrypted form\n\t-m\tEncrypt using md5, not des\n\t-c ALG\tdes,md5,sha256/512 (default des)\n\t-R DIR\tDirectory to chroot into\n"
+    "passwd": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: passwd [-a ALG] [-dlu] [USER]\n\nChange USER's password (default: current user)\n\n\t-a ALG\tdes,md5,sha256/512 (default des)\n\t-d\tSet password to ''\n\t-l\tLock (disable) account\n\t-u\tUnlock (enable) account\n"
+    "crontab": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: crontab [-c DIR] [-u USER] [-ler]|[FILE]\n\n\t-c\tCrontab directory\n\t-u\tUser\n\t-l\tList crontab\n\t-e\tEdit crontab\n\t-r\tDelete crontab\n\tFILE\tReplace crontab by FILE ('-': stdin)\n"
+    "chattr": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: chattr [-R] [-v VERSION] [-p PROJID] [-+=AacDdijsStTu] FILE...\n\nChange ext2 file attributes\n\n\t-R\tRecurse\n\t-v NUM\tSet version/generation number\n\t-p NUM\tSet project number\nModifiers:\n\t-,+,=\tRemove/add/set attributes\nAttributes:\n\tA\tNo atime\n\ta\tAppend only\n\tC\tNo copy-on-write\n\tc\tCompressed\n\tD\tSynchronous dir updates\n\td\tDon't backup with dump\n\tE\tEncrypted\n\te\tFile uses extents\n\tF\tCase-insensitive dir\n\tI\tIndexed dir\n\ti\tImmutable\n\tj\tWrite data to journal first\n\tN\tFile is stored in inode\n\tP\tHierarchical project ID dir\n\tS\tSynchronous file updates\n\ts\tZero storage when deleted\n\tT\tTop of dir hierarchy\n\tt\tDon't tail-merge with other files\n\tu\tAllow undelete\n\tV\tVerity\n"
+    "lsattr": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: lsattr [-Radlpv] [FILE]...\n\nList ext2 file attributes\n\n\t-R\tRecurse\n\t-a\tInclude names starting with .\n\t-d\tList directory names, not contents\n\t-l\tList long flag names\n\t-p\tList project ID\n\t-v\tList version/generation number\n"
+    "basename": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: basename FILE [SUFFIX] | -a FILE... | -s SUFFIX FILE...\n\nStrip directory path and SUFFIX from FILE\n\n\t-a\t\tAll arguments are FILEs\n\t-s SUFFIX\tRemove SUFFIX (implies -a)\n"
+    "dirname": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: dirname FILENAME\n\nStrip non-directory suffix from FILENAME\n"
+    "readlink": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: readlink [-fnv] FILE\n\nDisplay the value of a symlink\n\n\t-n\tDon't add newline\n\t-f\tCanonicalize by following all symlinks\n\t-v\tVerbose\n"
+    "realpath": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: realpath FILE...\n\nPrint absolute pathnames of FILEs\n"
+    "rev": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: rev [FILE]...\n\nReverse lines of FILE\n"
+    "tac": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: tac [FILE]...\n\nConcatenate FILEs and print them in reverse\n"
+    "nl": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: nl [OPTIONS] [FILE]...\n\nWrite FILEs to standard output with line numbers added\n\n\t-b STYLE\tWhich lines to number - a: all, t: nonempty, n: none\n\t-i N\t\tLine number increment\n\t-s STRING\tUse STRING as line number separator\n\t-v N\t\tStart from N\n\t-w N\t\tWidth of line numbers\n"
+    "paste": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: paste [-d LIST] [-s] [FILE]...\n\nPaste lines from each input file, separated with tab\n\n\t-d LIST\tUse delimiters from LIST, not tab\n\t-s      Serial: one file at a time\n"
+    "cksum": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: cksum FILE...\n\nCalculate CRC32 checksum of FILEs\n"
+    "wget": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: wget [-cqS] [--spider] [-O FILE] [-o LOGFILE] [--header STR]\n\t[--post-data STR | --post-file FILE] [-Y on/off]\n\t[--no-check-certificate] [-P DIR] [-U AGENT] [-T SEC] URL...\n\nRetrieve files via HTTP or FTP\n\n\t--spider\tOnly check URL existence: $? is 0 if exists\n\t--header STR\tAdd STR (of form 'header: value') to headers\n\t--post-data STR\tSend STR using POST method\n\t--post-file FILE\tSend FILE using POST method\n\t--no-check-certificate\tDon't validate the server's certificate\n\t-c\t\tContinue retrieval of aborted transfer\n\t-q\t\tQuiet\n\t-P DIR\t\tSave to DIR (default .)\n\t-S    \t\tShow server response\n\t-T SEC\t\tNetwork read timeout is SEC seconds\n\t-O FILE\t\tSave to FILE ('-' for stdout)\n\t-o LOGFILE\tLog messages to FILE\n\t-U STR\t\tUse STR for User-Agent header\n\t-Y on/off\tUse proxy\n"
+    "tftp": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: tftp [OPTIONS] HOST [PORT]\n\nTransfer a file from/to tftp server\n\n\t-l FILE\tLocal FILE\n\t-r FILE\tRemote FILE\n\t-g\tGet file\n\t-p\tPut file\n\t-b SIZE\tTransfer blocks in bytes\n"
+    "ftpget": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: ftpget [OPTIONS] HOST [LOCAL_FILE] REMOTE_FILE\n\nDownload a file via FTP\n\n\t-c\tContinue previous transfer\n\t-v\tVerbose\n\t-u USER\tUsername\n\t-p PASS\tPassword\n\t-P PORT\n"
+    "sleep": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: sleep [N]...\n\nPause for a time equal to the total of the args given, where each arg can\nhave an optional suffix of (s)econds, (m)inutes, (h)ours, or (d)ays\n"
+    "env": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: env [-i0] [-u NAME]... [-] [NAME=VALUE]... [PROG ARGS]\n\nPrint current environment or run PROG after setting up environment\n\n\t-, -i\tStart with empty environment\n\t-0\tNUL terminated output\n\t-u NAME\tRemove variable from environment\n"
+    "seq": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: seq [-w] [-s SEP] [FIRST [INC]] LAST\n\nPrint numbers from FIRST to LAST, in steps of INC.\nFIRST, INC default to 1.\n\n\t-w\tPad with leading zeros\n\t-s SEP\tString separator\n"
+    "expr": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: expr EXPRESSION\n\nPrint the value of EXPRESSION\n\nEXPRESSION may be:\n\tARG1 | ARG2\tARG1 if it is neither null nor 0, otherwise ARG2\n\tARG1 & ARG2\tARG1 if neither argument is null or 0, otherwise 0\n\tARG1 < ARG2\t1 if ARG1 is less than ARG2, else 0. Similarly:\n\tARG1 <= ARG2\n\tARG1 = ARG2\n\tARG1 != ARG2\n\tARG1 >= ARG2\n\tARG1 > ARG2\n\tARG1 + ARG2\tSum of ARG1 and ARG2. Similarly:\n\tARG1 - ARG2\n\tARG1 * ARG2\n\tARG1 / ARG2\n\tARG1 % ARG2\n\tSTRING : REGEXP\t\tAnchored pattern match of REGEXP in STRING\n\tmatch STRING REGEXP\tSame as STRING : REGEXP\n\tsubstr STRING POS LEN\tSubstring of STRING, POS counts from 1\n\tindex STRING CHARS\tIndex in STRING where any CHARS is found, or 0\n\tlength STRING\t\tLength of STRING\n\tquote TOKEN\t\tInterpret TOKEN as a string, even if\n\t\t\t\tit is a keyword like 'match' or an\n\t\t\t\toperator like '/'\n\t(EXPRESSION)\t\tValue of EXPRESSION\n\nBeware that many operators need to be escaped or quoted for shells.\nComparisons are arithmetic if both ARGs are numbers, else\nlexicographical. Pattern matches return the string matched between\n\\( and \\) or null; if \\( and \\) are not used, they return the number\nof characters matched or 0.\n"
+    "kill": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: kill [-l] [-SIG] PID...\n\nSend a signal (default: TERM) to given PIDs\n\n\t-l\tList all signal names and numbers\n"
+    "killall": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: killall [-lq] [-SIG] PROCESS_NAME...\n\nSend a signal (default: TERM) to given processes\n\n\t-l\tList all signal names and numbers\n\t-q\tDon't complain if no processes were killed\n"
+    "pidof": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: pidof [-s] [-o PID] [NAME]...\n\nList PIDs of all processes with names that match NAMEs\n\n\t-s\tShow only one PID\n\t-o PID\tOmit given pid\n\t\tUse %PPID to omit pid of pidof's parent\n"
+    "pgrep": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: pgrep [-flanovx] [-s SID|-P PPID|PATTERN]\n\nDisplay process(es) selected by regex PATTERN\n\n\t-l\tShow command name too\n\t-a\tShow command line too\n\t-f\tMatch against entire command line\n\t-n\tShow the newest process only\n\t-o\tShow the oldest process only\n\t-v\tNegate the match\n\t-x\tMatch whole name (not substring)\n\t-s\tMatch session ID (0 for current)\n\t-P\tMatch parent process ID\n"
+    "pkill": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: pkill [-l|-SIGNAL] [-xfvnoe] [-s SID|-P PPID|PATTERN]\n\nSend signal to processes selected by regex PATTERN\n\n\t-l\tList all signals\n\t-x\tMatch whole name (not substring)\n\t-f\tMatch against entire command line\n\t-s SID\tMatch session ID (0 for current)\n\t-P PPID\tMatch parent process ID\n\t-v\tNegate the match\n\t-n\tSignal the newest process only\n\t-o\tSignal the oldest process only\n\t-e\tDisplay name and PID of the process being killed\n"
+    "timeout": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: timeout [-s SIG] [-k KILL_SECS] SECS PROG ARGS\n\nRun PROG. Send SIG to it if it is not gone in SECS seconds.\nDefault SIG: TERM.If it still exists in KILL_SECS seconds, send KILL.\n"
+    "nice": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: nice [-n ADJUST] [PROG ARGS]\n\nChange scheduling priority, run PROG\n\n\t-n ADJUST\tAdjust priority by ADJUST\n"
+    "setsid": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: setsid [-c] PROG ARGS\n\nRun PROG in a new session. PROG will have no controlling terminal\nand will not be affected by keyboard signals (^C etc).\n\n\t-c\tSet controlling terminal to stdin\n"
+    "ionice": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: ionice [-c 1-3] [-n 0-7] [-t] { -p PID | PROG ARGS }\n\nChange I/O priority and class\n\n\t-c N\tClass. 1:realtime 2:best-effort 3:idle\n\t-n N\tPriority\n\t-t\tIgnore errors\n"
+    "mktemp": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: mktemp [-dt] [-p DIR] [TEMPLATE]\n\nCreate a temporary file with name based on TEMPLATE and print its name.\nTEMPLATE must end with XXXXXX (e.g. [/dir/]nameXXXXXX).\nWithout TEMPLATE, -t tmp.XXXXXX is assumed.\n\n\t-d\tMake directory, not file\n\t-q\tFail silently on errors\n\t-t\tPrepend base directory name to TEMPLATE\n\t-p DIR\tUse DIR as a base directory (implies -t)\n\t-u\tDo not create anything; print a name\n\nBase directory is: -p DIR, else $TMPDIR, else /tmp\n"
+    "xxd": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: xxd [-pri] [-g N] [-c N] [-l LEN] [-s OFS] [-o OFS] [FILE]\n\nHex dump FILE (or stdin)\n\n\t-g N\t\tBytes per group\n\t-c N\t\tBytes per line\n\t-p\t\tShow only hex bytes, assumes -c30\n\t-i\t\tC include file style\n\t-l LENGTH\tShow only first LENGTH bytes\n\t-s OFFSET\tSkip OFFSET bytes\n\t-o OFFSET\tAdd OFFSET to displayed offset\n\t-r\t\tReverse (with -p, assumes no offsets in input)\n"
+    "strings": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: strings [-fo] [-t o|d|x] [-n LEN] [FILE]...\n\nDisplay printable strings in a binary file\n\n\t-f\t\tPrecede strings with filenames\n\t-o\t\tPrecede strings with octal offsets\n\t-t o|d|x\tPrecede strings with offsets in base 8/10/16\n\t-n LEN\t\tAt least LEN characters form a string (default 4)\n"
+    "adduser": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: adduser [OPTIONS] USER [GROUP]\n\nCreate new user, or add USER to GROUP\n\n\t-h DIR\t\tHome directory\n\t-g GECOS\tGECOS field\n\t-s SHELL\tLogin shell\n\t-G GRP\t\tGroup\n\t-S\t\tCreate a system user\n\t-D\t\tDon't assign a password\n\t-H\t\tDon't create home directory\n\t-u UID\t\tUser id\n\t-k SKEL\t\tSkeleton directory (/etc/skel)\n"
+    "last": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: last [-HW] [-f FILE]\n\nShow listing of the last users that logged into the system\n\n\t-W\tDisplay with no host column truncation\n\t-f FILE Read from FILE instead of /var/log/wtmp\n"
+    "nc": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: nc [OPTIONS] HOST PORT  - connect\nnc [OPTIONS] -l -p PORT [HOST] [PORT]  - listen\n\n\t-e PROG\tRun PROG after connect (must be last)\n\t-l\tListen mode, for inbound connects\n\t-lk\tWith -e, provides persistent server\n\t-p PORT\tLocal port\n\t-s ADDR\tLocal address\n\t-w SEC\tTimeout for connects and final net reads\n\t-i SEC\tDelay interval for lines sent\n\t-n\tDon't do DNS resolution\n\t-u\tUDP mode\n\t-b\tAllow broadcasts\n\t-v\tVerbose\n\t-o FILE\tHex dump traffic\n\t-z\tZero-I/O mode (scanning)\n"
+    "vi": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: vi [-c CMD] [-R] [-H] [FILE]...\n\nEdit FILE\n\n\t-c CMD\tInitial command to run ($EXINIT and ~/.exrc also available)\n\t-R\tRead-only\n\t-H\tList available features\n"
+echo: {escapes_by_default: false, options: true, hex_escapes: true, octal_without_zero: true}
+exec: {script: interpret, shells: [sh, ash]}

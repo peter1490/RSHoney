@@ -1,0 +1,60 @@
+# Lines of the corpus this shell answers differently from the reference, each
+# with the reason. Written by CORPUS_WRITE_DIFFERENCES=1 (see tests/corpus.rs),
+# which keeps the reasons already given.
+"uptime" # load and uptime are live values of the capture machine
+"env | grep -c =" # the shell of the capture has a few more variables than the dialect declares
+"set | grep -c ." # the shell of the capture has a few more variables than the dialect declares
+"free" # memory and disk use are live values of the capture machine
+"free -m" # memory and disk use are live values of the capture machine
+"free -h" # memory and disk use are live values of the capture machine
+"free -b | head -n 2" # memory and disk use are live values of the capture machine
+"free -m | grep Mem | awk '{print $2 ,$3, $4, $5, $6, $7}'" # memory and disk use are live values of the capture machine
+"df -m /tmp | tail -1 | awk '{print $4}'" # memory and disk use are live values of the capture machine
+"lspci" # lspci; the capture's devices are the capture machine's own is not emulated: the line is a miss
+"ls -la /root" # link counts, directory sizes and the capture's own directories are the overlay's and the harness's
+"ls -la ~" # link counts, directory sizes and the capture's own directories are the overlay's and the harness's
+"netstat -an | head -n 5" # the capture lists the sockets of its own container and its missing IPv6 tables; the BusyBox persona records no socket, so the emulator prints the headings only
+"netstat -tulpn" # the capture lists the sockets of its own container and its missing IPv6 tables; the BusyBox persona records no socket, so the emulator prints the headings only
+"netstat -lntp" # the capture lists the sockets of its own container and its missing IPv6 tables; the BusyBox persona records no socket, so the emulator prints the headings only
+"netstat -antp | grep ESTABLISHED" # the capture container has no IPv6 tables, and BusyBox netstat says so
+"ping -c 1 8.8.8.8" # ping is not emulated: the line is a miss
+"ps" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"ps aux" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"ps -ef" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"ps x" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"ps -e -o pid,comm" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"ps -ef | grep '[s]shd' | awk '{print $2}'" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"top -bn1 | head -n 5" # process and load figures are live values; BusyBox top is not emulated on ash
+"top -b -n 1 | head -12" # process and load figures are live values; BusyBox top is not emulated on ash
+"top" # process and load figures are live values; BusyBox top is not emulated on ash
+"pidof sshd" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"pgrep -f xmrig; echo $?" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"pgrep sshd" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"lsof -i :22" # lsof: the capture lists the files of the capture's own processes
+"cat /proc/1/cmdline | tr '\\0' ' '" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"ls /proc/$$/exe" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"cd ~ && rm -rf .ssh && mkdir .ssh && echo \"ssh-rsa AAAAB3NzaC1yc2EAAAABJQAAAQEAexample mdrfckr\">>.ssh/authorized_keys && chmod -R go= ~/.ssh && cd ~; ls -la .ssh" # link counts, directory sizes and the capture's own directories are the overlay's and the harness's
+"cd ~; chattr -ia .ssh; lockr -ia .ssh" # the capture's overlay file system refuses chattr and prints its own lsattr flags; the emulator behaves as on ext4
+"chattr +i ~/.ssh/authorized_keys; lsattr ~/.ssh/authorized_keys" # the capture's overlay file system refuses chattr and prints its own lsattr flags; the emulator behaves as on ext4
+"chattr -i /etc/passwd; echo $?" # the capture's overlay file system refuses chattr and prints its own lsattr flags; the emulator behaves as on ext4
+"echo \"root:P@ss\" | chpasswd | bash" # the two sides of the pipe write their errors in the order the scheduler ran them
+"echo -e \"newpass\\nnewpass\" | passwd root" # BusyBox passwd's complaints about weak passwords are not emulated
+"echo -e \"a1\\nb2\" | passwd root; echo $?" # BusyBox passwd's complaints about weak passwords are not emulated
+"echo \"aWQK\" | base64 --decode | bash" # the two sides of the pipe write their errors in the order the scheduler ran them
+"/bin/busybox ps" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"export HISTFILE=/dev/null HISTSIZE=0; env | grep HIST" # the order of the environment follows bash's and ash's hash tables
+"kill -9 $PPID" # killing the parent ends the capture's sandbox; the emulator has no such process
+"netstat -antp | grep ':3333' | awk '{print $7}' | cut -d/ -f1 | xargs -r kill -9; echo $?" # in that capture run a port of the container's own resolver held ':3333', so xargs ran kill on the '-' of the program column
+"echo '1+2' | bc" # bc is not emulated: the line is a miss
+"find / -maxdepth 2 -name passwd 2>/dev/null" # directory order is the capture file system's
+"times" # CPU times of the capture run
+"watch -n1 id 2>&1 | head -n 1" # the full-screen watch program is not emulated: the line is a miss
+"for do done" # the syntax error does not say what was expected
+"tar -xzf /tmp/nonexist.tar.gz" # tar/gzip is not emulated: the line is a miss
+"gzip -d /nonexist.gz" # tar/gzip is not emulated: the line is a miss
+"ls -la /etc/ssh" # link counts, directory sizes and the capture's own directories are the overlay's and the harness's
+"ls -1 /" # link counts, directory sizes and the capture's own directories are the overlay's and the harness's
+"stat /etc/passwd" # inode numbers and device ids are those of the capture's file system
+"stat -c '%i %h %F %A' /etc/hostname" # inode numbers and device ids are those of the capture's file system
+"stat -t /etc/hostname" # inode numbers and device ids are those of the capture's file system
+"tar -czf /tmp/e.tgz -C /etc hostname && tar -tzf /tmp/e.tgz" # tar/gzip is not emulated: the line is a miss

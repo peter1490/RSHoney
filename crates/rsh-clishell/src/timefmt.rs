@@ -207,6 +207,13 @@ fn strftime_depth(
                 out.push_str(&format!("{sign}{:02}{:02}", a / 3600, (a % 3600) / 60));
             }
             'Z' => out.push_str(tz_name),
+            // GNU's `%:z`.
+            ':' if chars.clone().next() == Some('z') => {
+                chars.next();
+                let sign = if tz_offset_secs < 0 { '-' } else { '+' };
+                let a = tz_offset_secs.unsigned_abs();
+                out.push_str(&format!("{sign}{:02}:{:02}", a / 3600, (a % 3600) / 60));
+            }
             '%' => out.push('%'),
             other => {
                 out.push('%');

@@ -5,11 +5,13 @@
 //! Every loop iteration spends the line's command budget, nesting is bounded by
 //! `max_call_depth`, and every message is a dialect text.
 
+use super::fs::ShellFs as _;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use minijinja::value::Value;
 use rsh_base::BoxFuture;
+use serde_json::Value as Json;
 
 use super::engine::{Dest, Flow, Job, Outcome, Routing, ShellEngine};
 use super::expand::list_cost;
@@ -684,7 +686,13 @@ impl ShellEngine {
                 match found {
                     Some(j) => v.push(j.clone()),
                     None => {
-                        self.fail(&mut o, name, "no_such_job", x1("job", a.clone()), 127);
+                        if let Ok(pid) = a.parse::<u64>()
+                            && self.d.text(name, "not_child").is_some()
+                        {
+                            self.fail(&mut o, name, "not_child", x1("pid", pid), 127);
+                        } else {
+                            self.fail(&mut o, name, "no_such_job", x1("job", a.clone()), 127);
+                        }
                         return o;
                     }
                 }
@@ -953,8 +961,11 @@ impl ShellEngine {
 
     fn b_return(&mut self, name: &str, args: &[String]) -> Outcome {
         let mut o = Outcome::status(self.status);
-        if self.func_depth == 0 && self.depth == 0 {
-            self.fail(&mut o, name, "not_in_function", BTreeMap::new(), 1);
+        // In the shells of POSIX, `return` outside a function ends the shell.
+        let leaves = self.d.option(name, "exits_shell").and_then(Json::as_bool) == Some(true);
+        if self.func_depth == 0 && self.depth == 0 && !leaves {
+            let key = self.text_key(name, "outside", "not_in_function");
+            self.fail(&mut o, name, key, BTreeMap::new(), 1);
             return o;
         }
         if let Some(a) = args.first() {
@@ -964,6 +975,9 @@ impl ShellEngine {
                     self.fail(&mut o, name, "numeric_required", x1("arg", a.clone()), 2);
                 }
             }
+        }
+        if self.func_depth == 0 && self.depth == 0 {
+            self.logout = true;
         }
         self.flow = Flow::Return;
         o
@@ -982,7 +996,8 @@ impl ShellEngine {
             },
         };
         if self.loop_depth == 0 {
-            self.say(&mut o, name, "not_in_loop", BTreeMap::new(), 0, true, true);
+            let key = self.text_key(name, "outside", "not_in_loop");
+            self.say(&mut o, name, key, x1("cmd", imp.to_owned()), 0, true, true);
             return o;
         }
         let n = n.min(self.loop_depth);
@@ -992,6 +1007,14 @@ impl ShellEngine {
             Flow::Continue(n)
         };
         o
+    }
+
+    /// A special built-in that fails ends a script of a POSIX shell (option `<name>.fatal`).
+    pub(super) fn special_failed(&mut self, name: &str) {
+        let fatal = self.d.option(name, "fatal").and_then(Json::as_bool) == Some(true);
+        if fatal && !self.interactive {
+            self.logout = true;
+        }
     }
 
     fn b_shift(&mut self, name: &str, args: &[String]) -> Outcome {
@@ -1007,7 +1030,9 @@ impl ShellEngine {
             },
         };
         if n > self.positional.len() {
-            self.fail(&mut o, name, "out_of_range", x1("count", n), 1);
+            let key = self.text_key(name, "count", "out_of_range");
+            self.fail(&mut o, name, key, x1("count", n), 1);
+            self.special_failed(name);
             return o;
         }
         self.positional.drain(..n);
@@ -1057,15 +1082,24 @@ impl ShellEngine {
                             "xtrace" => &mut self.opts.xtrace,
                             "noglob" => &mut self.opts.noglob,
                             "pipefail" => &mut self.opts.pipefail,
+                            // Names the shell knows whose option changes nothing here.
+                            other
+                                if self
+                                    .d
+                                    .option(name, "ignored_names")
+                                    .and_then(Json::as_array)
+                                    .is_some_and(|l| {
+                                        l.iter().any(|n| n.as_str() == Some(other))
+                                    }) =>
+                            {
+                                continue;
+                            }
                             other => {
                                 let other = other.to_owned();
-                                self.fail(
-                                    &mut o,
-                                    name,
-                                    "invalid_option_name",
-                                    x1("option", other),
-                                    1,
-                                );
+                                let mut x = x1("option", other);
+                                x.insert("sign", Value::from(if on { "-" } else { "+" }));
+                                self.fail(&mut o, name, "invalid_option_name", x, 1);
+                                self.special_failed(name);
                                 return o;
                             }
                         };
@@ -1628,43 +1662,62 @@ impl ShellEngine {
         let mut o = Outcome::default();
         let mut sep = "\n".to_owned();
         let mut width = false;
+        let mut format: Option<String> = None;
         let mut nums = Vec::new();
         let mut i = 0;
         while let Some(a) = args.get(i) {
             i += 1;
             match a.as_str() {
-                "-s" => {
+                "-s" | "--separator" => {
                     sep = args.get(i).cloned().unwrap_or_default();
                     i += 1;
                 }
-                "-w" => width = true,
+                "-f" | "--format" => {
+                    format = args.get(i).cloned();
+                    i += 1;
+                }
+                "-w" | "--equal-width" => width = true,
+                s if s.starts_with("-s") => sep = s[2..].to_owned(),
+                s if s.starts_with("-f") => format = Some(s[2..].to_owned()),
+                s if s.starts_with("--separator=") => sep = s[12..].to_owned(),
+                s if s.starts_with("--format=") => format = Some(s[9..].to_owned()),
                 s if s.starts_with('-') && s.parse::<f64>().is_err() => {
                     return self.bad_option_outcome(name, s);
                 }
                 s => nums.push(s.to_owned()),
             }
         }
+        // Decimals are counted in units of the finest one written.
+        let decimals = nums
+            .iter()
+            .take(nums.len().saturating_sub(usize::from(nums.len() > 1)))
+            .map(|s| s.split_once('.').map_or(0, |(_, f)| f.len()))
+            .max()
+            .unwrap_or(0)
+            .min(9);
+        let scale = 10i64.pow(u32::try_from(decimals).unwrap_or(0));
+        let scaled = |s: &str| -> Option<i64> {
+            if let Ok(n) = s.parse::<i64>() {
+                return n.checked_mul(scale);
+            }
+            let f = s.parse::<f64>().ok().filter(|f| f.is_finite())?;
+            let v = (f * scale as f64).round();
+            (v.abs() < 9e15).then_some(v as i64)
+        };
         let parsed: Result<Vec<i64>, String> = nums
             .iter()
-            .map(|s| s.parse::<i64>().map_err(|_| s.clone()))
+            .map(|s| scaled(s).ok_or_else(|| s.clone()))
             .collect();
         let v = match parsed {
             Ok(v) => v,
             Err(bad) => {
-                if nums
-                    .iter()
-                    .any(|s| s.parse::<f64>().is_ok() && s.parse::<i64>().is_err())
-                {
-                    o.missing = Some(crate::event::MissReason::UnsupportedArguments);
-                    return o;
-                }
                 self.fail(&mut o, name, "invalid_number", x1("arg", bad), 1);
                 return o;
             }
         };
         let (first, step, last) = match v.as_slice() {
-            [l] => (1, 1, *l),
-            [f, l] => (*f, 1, *l),
+            [l] => (scale, scale, *l),
+            [f, l] => (*f, scale, *l),
             [f, s, l] => (*f, *s, *l),
             _ => {
                 self.fail(&mut o, name, "missing_operand", BTreeMap::new(), 1);
@@ -1675,8 +1728,18 @@ impl ShellEngine {
             self.fail(&mut o, name, "zero_increment", BTreeMap::new(), 1);
             return o;
         }
+        let shown = |n: i64| {
+            if decimals == 0 {
+                n.to_string()
+            } else {
+                let sign = if n < 0 { "-" } else { "" };
+                let n = n.unsigned_abs();
+                let scale = scale.unsigned_abs();
+                format!("{sign}{}.{:0decimals$}", n / scale, n % scale)
+            }
+        };
         let w = if width {
-            first.to_string().len().max(last.to_string().len())
+            shown(first).len().max(shown(last).len())
         } else {
             0
         };
@@ -1686,7 +1749,20 @@ impl ShellEngine {
         let mut any = false;
         // Built item by item: the separator is the caller's and may be of any length.
         while (step > 0 && cur <= last) || (step < 0 && cur >= last) {
-            let item = format!("{cur:0>w$}");
+            let mut item = shown(cur);
+            if let Some(f) = &format {
+                let value = if decimals == 0 {
+                    item.clone()
+                } else {
+                    format!("{}", cur as f64 / scale as f64)
+                };
+                let made = super::printf::printf(f.as_bytes(), &[value.into_bytes()], 4096);
+                item = String::from_utf8_lossy(&made).into_owned();
+            } else if item.len() < w {
+                let pad = "0".repeat(w - item.len());
+                let at = usize::from(item.starts_with('-'));
+                item.insert_str(at, &pad);
+            }
             let gap: &[u8] = if any { sep.as_bytes() } else { b"" };
             if text
                 .len()
@@ -2241,8 +2317,21 @@ pub(super) fn reads_stdin(imp: &str, args: &[String]) -> bool {
         "source" => return args.first().is_some_and(|a| is_stdin_path(a)),
         "cat" | "wc" | "sh" | "md5sum" | "sha1sum" | "sha256sum" => "",
         "od" => "AtNj",
-        "hexdump" => "ns",
+        "hexdump" => "nse",
+        "xxd" => "gclso",
+        "strings" => "nt",
         "sed" => "e",
+        "rev" | "tac" => "s",
+        "nl" => "bnwsvi",
+        "paste" => "d",
+        "cksum" => "",
+        "chpasswd" => return true,
+        "passwd" => return args.iter().all(|a| !a.starts_with('-')),
+        "crontab" => {
+            return !args
+                .iter()
+                .any(|a| a.len() > 1 && a.starts_with('-') && a.contains(['l', 'r', 'e']));
+        }
         _ => return false,
     };
     let mut operands = Vec::new();

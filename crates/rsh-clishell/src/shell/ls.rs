@@ -65,6 +65,21 @@ pub fn human_size(size: u64) -> String {
     }
 }
 
+/// BusyBox's `-h`: bytes below 1024, then one decimal, rounded to nearest.
+pub fn human_one_decimal(size: u64) -> String {
+    if size < 1024 {
+        return size.to_string();
+    }
+    let units = ['K', 'M', 'G', 'T', 'P', 'E'];
+    let mut v = size as f64 / 1024.0;
+    let mut u = 0;
+    while v >= 1024.0 && u + 1 < units.len() {
+        v /= 1024.0;
+        u += 1;
+    }
+    format!("{v:.1}{}", units.get(u).copied().unwrap_or('E'))
+}
+
 fn fold_key(name: &str) -> Vec<u8> {
     name.bytes()
         .filter(|b| b.is_ascii_alphanumeric() || *b >= 0x80)
@@ -82,6 +97,31 @@ pub fn sort_names<T>(items: &mut [T], name: impl Fn(&T) -> &str, sort: LsSort) {
                 .then_with(|| name(a).as_bytes().cmp(name(b).as_bytes()))
         }),
     }
+}
+
+/// Lays out names as `ls -m` does: separated by commas, a new line before `width` is reached
+/// (0: one line).
+pub fn commas(names: &[String], width: usize) -> String {
+    let mut out = String::new();
+    let mut at = 0usize;
+    for (i, name) in names.iter().enumerate() {
+        let len = name.chars().count();
+        if i > 0 {
+            if width == 0 || at.saturating_add(len).saturating_add(2) < width {
+                out.push_str(", ");
+                at = at.saturating_add(2);
+            } else {
+                out.push_str(",\n");
+                at = 0;
+            }
+        }
+        out.push_str(name);
+        at = at.saturating_add(len);
+    }
+    if !names.is_empty() {
+        out.push('\n');
+    }
+    out
 }
 
 /// Lays out names in columns, filled top to bottom, as wide as `width` allows.

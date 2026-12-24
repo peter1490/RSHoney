@@ -1,0 +1,23 @@
+# Covering tracks: history, logs, environment.
+group: history_evasion
+cases:
+  - unset HISTFILE; echo "[$HISTFILE]"
+  - export HISTFILE=/dev/null; echo $HISTFILE
+  - HISTSIZE=0; HISTFILESIZE=0; echo $HISTSIZE $HISTFILESIZE
+  - export HISTFILE=/dev/null HISTSIZE=0; env | grep HIST
+  - set +o history; echo $?
+  - history -c; echo $?
+  - history
+  - history | tail -n 1
+  - ln -sf /dev/null ~/.bash_history; ls -l ~/.bash_history
+  - rm -rf ~/.bash_history; ls ~/.bash_history
+  - cat /dev/null > ~/.bash_history; wc -c ~/.bash_history
+  - echo > /var/log/wtmp; wc -c /var/log/wtmp
+  - 'echo "" > /var/log/auth.log; ls -l /var/log/auth.log'
+  - rm -rf /var/log/*; ls -A /var/log | wc -l
+  - shred -u /tmp/nothing
+  - touch -r /etc/passwd /tmp/t; stat -c '%y' /tmp/t | cut -c1-4
+  - touch -d '2020-01-01 00:00' /tmp/o; stat -c '%y' /tmp/o
+  - export HISTCONTROL=ignorespace; echo $HISTCONTROL
+  - kill -9 $PPID
+  - logout
