@@ -43,8 +43,8 @@ pub mod transcript;
 pub mod verify;
 
 pub use checkpoint::{
-    ChainCheckpoint, CheckpointStore, FileCheckpointStore, MemoryCheckpointStore, RecoveryReport,
-    recover_chain,
+    ChainCheckpoint, CheckpointClaim, CheckpointStore, FileCheckpointStore, MAX_RECORDED_HEADS,
+    MemoryCheckpointStore, RecoveryReport, recover_chain,
 };
 pub use config::{
     CloseAction, FailurePolicy, RecorderConfig, RecordingLimits, SpillConfig, SynthesisConfig,

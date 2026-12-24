@@ -50,6 +50,7 @@ pub use enricher::HttpProviderEntry;
 pub use enricher::{
     CacheConfig, EnrichConfig, EnrichError, Enricher, EnricherBuilder, ProvidersConfig,
 };
+pub use listfmt::ListLine;
 pub use lists::{ListClass, ListEngine, ListHit, ListMatch, ListMeta, NetList};
 pub use mmdb::{MmdbConfig, MmdbDatabase};
 pub use provider::{

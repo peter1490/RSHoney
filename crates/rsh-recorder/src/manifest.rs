@@ -26,6 +26,7 @@ use rsh_base::{ConnInfo, Env};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::checkpoint::CheckpointClaim;
 use crate::config::RecordingLimits;
 use crate::sink::Sha256Digest;
 use crate::stamp::WallTime;
@@ -573,6 +574,8 @@ pub struct ManifestChain {
     /// Sealed manifests being stored (the write-ahead part of a checkpoint).
     pending: Mutex<HashMap<String, ChainHead>>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Keeps the checkpoint store these heads came from to one recorder.
+    claim: Option<CheckpointClaim>,
 }
 
 impl ManifestChain {
@@ -591,6 +594,14 @@ impl ManifestChain {
             }
         }
         chain
+    }
+
+    pub(crate) fn holds_claim(&self) -> bool {
+        self.claim.is_some()
+    }
+
+    pub(crate) fn set_claim(&mut self, claim: Option<CheckpointClaim>) {
+        self.claim = claim;
     }
 
     /// Current heads, for checkpointing.

@@ -10,6 +10,7 @@
 //! A JetStream domain or API prefix ([`NatsConfig::jetstream_domain`],
 //! [`NatsConfig::jetstream_api_prefix`]) applies to every API call and key-value write.
 
+mod atomic;
 mod config;
 mod kv;
 
@@ -39,10 +40,12 @@ use crate::config::{
 use crate::error::BusError;
 use crate::message::{
     Acker, DeadLetterReason, Delivery, DeliveryParts, Headers, OutboundMessage, PublishAck,
-    dead_letter_message,
+    dead_letter_message, header,
 };
 use crate::telemetry::{BusEvent, Telemetry};
-use crate::traits::{Consumer, ConsumerSource, KvSource, KvStore, Provisioner, Publisher};
+use crate::traits::{Attempt, Consumer, ConsumerSource, KvSource, KvStore, Provisioner, Publisher};
+
+use self::atomic::{AtomicState, Ordered};
 
 /// Consumer metadata key holding the delivery limit enforced by this crate.
 pub const META_MAX_DELIVERIES: &str = "rsh.max_deliveries";
@@ -97,16 +100,29 @@ pub(crate) fn to_nats_headers(h: &Headers) -> Result<HeaderMap, BusError> {
     Ok(map)
 }
 
+/// The headers of a stored message, without the ones the server's own protocols leave on it
+/// (`Nats-Batch-Id` and the like on a message that came in a batch): they are not part of the
+/// message, and a message dead-lettered or replayed with them would be refused.
 pub(crate) fn from_nats_headers(map: Option<&HeaderMap>) -> Headers {
     let mut h = Headers::new();
     if let Some(map) = map {
         for (name, values) in map.iter() {
+            let name = AsRef::<str>::as_ref(name);
+            if is_server_header(name) {
+                continue;
+            }
             for v in values {
-                h.append(AsRef::<str>::as_ref(name), v.as_str());
+                h.append(name, v.as_str());
             }
         }
     }
     h
+}
+
+fn is_server_header(name: &str) -> bool {
+    name.get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("nats-"))
+        && name != header::IDEMPOTENCY_KEY
 }
 
 /// Maps a publish error. `limit` is the best limit known (the server's largest payload, or a
@@ -207,6 +223,7 @@ pub struct JetStreamPublisher {
     client: async_nats::Client,
     js: jetstream::Context,
     settings: PublishSettings,
+    atomic: Arc<AtomicState>,
 }
 
 impl std::fmt::Debug for JetStreamPublisher {
@@ -226,6 +243,7 @@ impl JetStreamPublisher {
             client,
             js,
             settings,
+            atomic: Arc::default(),
         })
     }
 
@@ -240,6 +258,16 @@ impl JetStreamPublisher {
             client,
             js,
             settings,
+            atomic: Arc::default(),
+        }
+    }
+
+    fn ordered(&self) -> Ordered<'_> {
+        Ordered {
+            client: &self.client,
+            js: &self.js,
+            settings: &self.settings,
+            state: &self.atomic,
         }
     }
 }
@@ -248,6 +276,14 @@ impl JetStreamPublisher {
 impl Publisher for JetStreamPublisher {
     async fn publish(&self, msg: OutboundMessage) -> Result<PublishAck, BusError> {
         publish_with_retry(&self.js, &msg, &self.settings).await
+    }
+
+    async fn publish_ordered(&self, messages: &[OutboundMessage], step: Duration) -> Vec<Attempt> {
+        self.ordered().publish(messages, step).await
+    }
+
+    fn batches_in_order(&self) -> bool {
+        self.ordered().batches()
     }
 
     fn is_connected(&self) -> bool {
@@ -263,6 +299,7 @@ pub struct JetStreamBus {
     telemetry: Telemetry,
     settings: PublishSettings,
     api_prefix: Option<String>,
+    atomic: Arc<AtomicState>,
 }
 
 impl std::fmt::Debug for JetStreamBus {
@@ -297,6 +334,7 @@ impl JetStreamBus {
             telemetry,
             settings: PublishSettings::default(),
             api_prefix,
+            atomic: Arc::default(),
         })
     }
 
@@ -313,6 +351,7 @@ impl JetStreamBus {
             telemetry,
             settings: PublishSettings::default(),
             api_prefix: None,
+            atomic: Arc::default(),
         }
     }
 
@@ -324,6 +363,15 @@ impl JetStreamBus {
     /// The JetStream context.
     pub fn context(&self) -> &jetstream::Context {
         &self.js
+    }
+
+    fn ordered(&self) -> Ordered<'_> {
+        Ordered {
+            client: &self.client,
+            js: &self.js,
+            settings: &self.settings,
+            state: &self.atomic,
+        }
     }
 }
 
@@ -477,9 +525,13 @@ impl Provisioner for JetStreamBus {
     async fn provision(&self, topology: &Topology) -> Result<ProvisionReport, BusError> {
         topology.validate()?;
         let mut report = ProvisionReport::default();
+        // Atomic batches (see `publish_ordered`): a field servers before 2.12 do not know.
+        let atomic = self.client.is_server_compatible(2, 12, 0);
         for spec in &topology.streams {
+            let mut config = stream_config(spec);
+            config.allow_atomic_publish = atomic;
             self.js
-                .create_or_update_stream(stream_config(spec))
+                .create_or_update_stream(config)
                 .await
                 .map_err(|e| BusError::Backend(format!("stream {}: {e}", spec.name)))?;
             report.streams.push(spec.name.clone());
@@ -508,6 +560,14 @@ impl Provisioner for JetStreamBus {
 impl Publisher for JetStreamBus {
     async fn publish(&self, msg: OutboundMessage) -> Result<PublishAck, BusError> {
         publish_with_retry(&self.js, &msg, &self.settings).await
+    }
+
+    async fn publish_ordered(&self, messages: &[OutboundMessage], step: Duration) -> Vec<Attempt> {
+        self.ordered().publish(messages, step).await
+    }
+
+    fn batches_in_order(&self) -> bool {
+        self.ordered().batches()
     }
 
     fn is_connected(&self) -> bool {

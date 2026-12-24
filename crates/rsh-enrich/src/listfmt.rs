@@ -435,12 +435,67 @@ fn parse_token(token: &str, bare_asn: bool, limits: &ParseLimits) -> Option<Pars
 
 /// Parses a text list. Never panics; see the module documentation for accepted forms.
 pub fn parse_list(text: &str, format: ListFormat, limits: &ParseLimits) -> ParseReport {
+    parse_seen(text, format, limits, &mut |_, _, _| {})
+}
+
+/// One entry of a list as its source wrote it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListLine {
+    /// Name of the list.
+    pub list: String,
+    /// 1-based number of the line (of the first line of a CSV record).
+    pub line: usize,
+    /// The line as written.
+    pub text: String,
+}
+
+/// What one line of a list added.
+pub(crate) enum Entries<'a> {
+    Nets(&'a [IpNet]),
+    Asn(u32),
+}
+
+/// The lines of a list whose entry holds `ip`, or names `asn`: at most `max` of them, with
+/// their numbers, read as [`parse_list`] reads them.
+pub(crate) fn lines_holding(
+    text: &str,
+    format: ListFormat,
+    limits: &ParseLimits,
+    ip: IpAddr,
+    asn: Option<u32>,
+    max: usize,
+) -> Vec<(usize, String)> {
+    let ip = crate::prefix::canonical_net(IpNet::from(ip)).addr();
+    let mut out = Vec::new();
+    parse_seen(text, format, limits, &mut |number, line, entries| {
+        let holds = match entries {
+            Entries::Nets(nets) => nets
+                .iter()
+                .any(|n| crate::prefix::canonical_net(*n).contains(&ip)),
+            Entries::Asn(a) => asn == Some(a),
+        };
+        if holds && out.len() < max {
+            out.push((number, line.to_owned()));
+        }
+    });
+    out
+}
+
+/// [`parse_list`], telling `seen` what each line added.
+fn parse_seen(
+    text: &str,
+    format: ListFormat,
+    limits: &ParseLimits,
+    seen: &mut dyn FnMut(usize, &str, Entries<'_>),
+) -> ParseReport {
     match format {
-        ListFormat::Auto => parse_with(text, limits, false, None, |l| {
+        ListFormat::Auto => parse_with(text, limits, false, None, seen, |l| {
             Extract::Token(first_field(l))
         }),
-        ListFormat::Asn => parse_with(text, limits, true, None, |l| Extract::Token(first_field(l))),
-        ListFormat::TorExitAddresses => parse_with(text, limits, false, None, |l| {
+        ListFormat::Asn => parse_with(text, limits, true, None, seen, |l| {
+            Extract::Token(first_field(l))
+        }),
+        ListFormat::TorExitAddresses => parse_with(text, limits, false, None, seen, |l| {
             let mut fields = l.split_whitespace();
             match fields.next() {
                 Some("ExitAddress") => match fields.next() {
@@ -453,30 +508,37 @@ pub fn parse_list(text: &str, format: ListFormat, limits: &ParseLimits) -> Parse
         ListFormat::Csv(c) => {
             let column = c.column.saturating_sub(1);
             let mut header_pending = c.header;
-            parse_with(text, limits, c.bare_asn, Some(c.delimiter), move |l| {
-                let t = l.trim();
-                if t.is_empty() || t.starts_with('#') {
-                    return Extract::Skip;
-                }
-                if header_pending {
-                    header_pending = false;
-                    return Extract::Skip;
-                }
-                if c.column == 0 {
-                    return Extract::Invalid;
-                }
-                match csv_field(l, c.delimiter, column) {
-                    Ok(Some(f)) => {
-                        let f = f.trim();
-                        if f.is_empty() {
-                            Extract::Invalid
-                        } else {
-                            Extract::Token(Cow::Owned(f.to_owned()))
-                        }
+            parse_with(
+                text,
+                limits,
+                c.bare_asn,
+                Some(c.delimiter),
+                seen,
+                move |l| {
+                    let t = l.trim();
+                    if t.is_empty() || t.starts_with('#') {
+                        return Extract::Skip;
                     }
-                    Ok(None) | Err(()) => Extract::Invalid,
-                }
-            })
+                    if header_pending {
+                        header_pending = false;
+                        return Extract::Skip;
+                    }
+                    if c.column == 0 {
+                        return Extract::Invalid;
+                    }
+                    match csv_field(l, c.delimiter, column) {
+                        Ok(Some(f)) => {
+                            let f = f.trim();
+                            if f.is_empty() {
+                                Extract::Invalid
+                            } else {
+                                Extract::Token(Cow::Owned(f.to_owned()))
+                            }
+                        }
+                        Ok(None) | Err(()) => Extract::Invalid,
+                    }
+                },
+            )
         }
     }
 }
@@ -486,6 +548,7 @@ fn parse_with(
     limits: &ParseLimits,
     bare_asn: bool,
     quoting: Option<char>,
+    seen: &mut dyn FnMut(usize, &str, Entries<'_>),
     mut extract: impl FnMut(&str) -> Extract<'_>,
 ) -> ParseReport {
     let mut report = ParseReport::default();
@@ -528,22 +591,32 @@ fn parse_with(
                 if cleared {
                     report.issue(limits, lineno, IssueKind::HostBitsCleared, token);
                 }
+                seen(lineno, line, Entries::Nets(&[net]));
                 report.prefixes.push(net);
             }
             Some(Parsed::Range(nets)) => {
                 let room = limits.max_entries.saturating_sub(report.entries());
                 if nets.len() > room {
                     report.truncated = true;
+                    seen(
+                        lineno,
+                        line,
+                        Entries::Nets(nets.get(..room).unwrap_or(&nets)),
+                    );
                     report.prefixes.extend(nets.into_iter().take(room));
                     report.issue(limits, lineno, IssueKind::EntryLimitReached, token);
                     break;
                 }
+                seen(lineno, line, Entries::Nets(&nets));
                 report.prefixes.extend(nets);
             }
             Some(Parsed::RangeTooWide) => {
                 report.issue(limits, lineno, IssueKind::RangeTooWide, token);
             }
-            Some(Parsed::Asn(asn)) => report.asns.push(asn),
+            Some(Parsed::Asn(asn)) => {
+                seen(lineno, line, Entries::Asn(asn));
+                report.asns.push(asn);
+            }
             None => report.issue(limits, lineno, IssueKind::Invalid, token),
         }
     }
@@ -727,6 +800,10 @@ pub struct ListSource {
     /// Files larger than this are refused.
     #[serde(default = "default_max_list_bytes")]
     pub max_bytes: u64,
+    /// The text of a list no larger than this is kept, so that the lines behind a match can
+    /// be shown as the source wrote them (`Enricher::list_lines`). 0 keeps nothing.
+    #[serde(default = "default_keep_lines_bytes")]
+    pub keep_lines_bytes: u64,
     /// Scheduled refresh through a caller-supplied fetcher ([`crate::refresh`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh: Option<crate::refresh::RefreshSpec>,
@@ -736,12 +813,24 @@ fn default_max_list_bytes() -> u64 {
     512 * 1024 * 1024
 }
 
+fn default_keep_lines_bytes() -> u64 {
+    16 * 1024 * 1024
+}
+
 /// Reads and parses a list file. When the configuration gives no `updated_at`, the file's
 /// modification time is used as the list's freshness. Invalid UTF-8 is replaced, not fatal.
 pub fn load_list(
     source: &ListSource,
     limits: &ParseLimits,
 ) -> Result<(NetList, ParseReport), ListError> {
+    load_list_and_text(source, limits).map(|(list, report, _)| (list, report))
+}
+
+/// [`load_list`], with the text the list was read from.
+pub(crate) fn load_list_and_text(
+    source: &ListSource,
+    limits: &ParseLimits,
+) -> Result<(NetList, ParseReport, String), ListError> {
     let read_err = |e: std::io::Error| ListError::Read {
         name: source.meta.name.clone(),
         reason: e.to_string(),
@@ -754,7 +843,7 @@ pub fn load_list(
         });
     }
     let bytes = read_bounded(&source.path, source.max_bytes).map_err(read_err)?;
-    let text = String::from_utf8_lossy(&bytes);
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     let report = parse_list(&text, source.format, limits);
     let mut meta = source.meta.clone();
     if meta.updated_at.is_none() {
@@ -765,7 +854,7 @@ pub fn load_list(
         prefixes: report.prefixes.clone(),
         asns: report.asns.clone(),
     };
-    Ok((list, report))
+    Ok((list, report, text))
 }
 
 fn read_bounded(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {

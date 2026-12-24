@@ -15,21 +15,57 @@
 //! follows its decoy's head, checks the object store: if the manifest is there (re-hashed to
 //! its digest) the head advances to it (repaired); otherwise the entry is dropped (the
 //! manifest was never stored). Either way the next manifest gets the right sequence number.
+//!
+//! **A checkpoint store that was failing.** When a save fails, the recorder stores the
+//! manifest all the same and then tells the object store its head
+//! ([`crate::ObjectSink::record_chain_head`]). `recover_chain` takes such a head when it is
+//! newer than the checkpoint's and the stored manifests lead from it back to the
+//! checkpoint's head.
+//!
+//! **One recorder per store.** Two recorders writing one checkpoint overwrite each other's
+//! heads, so [`CheckpointStore::claim`] is taken before the checkpoint is read and held for
+//! as long as the chain read from it lives.
 
+use std::any::Any;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 use rsh_base::BoxFuture;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::manifest::{ChainHead, ManifestChain};
-use crate::sink::{ObjectSource, StorageError, rehash, sync_dir};
+use crate::refs::MAX_MANIFEST_BYTES;
+use crate::sink::{ObjectSource, Sha256Digest, StorageError, rehash, sync_dir};
 
 /// Largest checkpoint file read back (bounded memory).
 pub const MAX_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Most heads recorded by the object store that [`recover_chain`] reads.
+pub const MAX_RECORDED_HEADS: usize = 4096;
+
+/// Most manifests [`recover_chain`] reads to get from a recorded head back to the
+/// checkpoint's.
+const MAX_CHAIN_WALK: usize = 4096;
+
+/// Held by the one recorder that may write a checkpoint store; dropping it gives the store up.
+pub struct CheckpointClaim(#[allow(dead_code)] Box<dyn Any + Send + Sync>);
+
+impl CheckpointClaim {
+    /// A claim that lasts as long as `guard`.
+    pub fn new(guard: impl Any + Send + Sync) -> Self {
+        Self(Box::new(guard))
+    }
+}
+
+impl fmt::Debug for CheckpointClaim {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CheckpointClaim")
+    }
+}
 
 /// What a checkpoint holds: the head of every decoy's chain, and manifests being stored.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +89,12 @@ pub trait CheckpointStore: Send + Sync + 'static {
         &'a self,
         checkpoint: &'a ChainCheckpoint,
     ) -> BoxFuture<'a, Result<(), StorageError>>;
+    /// Makes the caller the only recorder writing this store until the returned claim is
+    /// dropped, and fails while another holds it. A store that cannot be opened twice needs
+    /// none, which is the default. Reading ([`CheckpointStore::load`]) needs no claim.
+    fn claim(&self) -> Result<Option<CheckpointClaim>, StorageError> {
+        Ok(None)
+    }
 }
 
 /// Keeps the checkpoint in memory (tests; or a caller that persists it by other means).
@@ -115,18 +157,42 @@ impl FileCheckpointStore {
         &self.path
     }
 
-    fn tmp_path(&self) -> PathBuf {
+    fn sibling(&self, suffix: &str) -> PathBuf {
         let mut name = self
             .path
             .file_name()
             .map(|n| n.to_os_string())
             .unwrap_or_else(|| "checkpoint".into());
-        name.push(".tmp");
+        name.push(suffix);
         self.path.with_file_name(name)
+    }
+
+    fn tmp_path(&self) -> PathBuf {
+        self.sibling(".tmp")
     }
 }
 
 impl CheckpointStore for FileCheckpointStore {
+    /// An exclusive lock (`flock`) on `<file>.lock`, which the operating system releases
+    /// with the process, so that a crash leaves no stale claim. Refused to a second holder,
+    /// in this process or another.
+    fn claim(&self) -> Result<Option<CheckpointClaim>, StorageError> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.sibling(".lock"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(CheckpointClaim::new(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Err(StorageError::Backend(format!(
+                "checkpoint {} is in use by another recorder",
+                self.path.display()
+            ))),
+            Err(std::fs::TryLockError::Error(e)) => Err(StorageError::Io(e)),
+        }
+    }
+
     fn load(&self) -> BoxFuture<'_, Result<Option<ChainCheckpoint>, StorageError>> {
         Box::pin(async move {
             let meta = match tokio::fs::metadata(&self.path).await {
@@ -191,13 +257,82 @@ pub struct RecoveryReport {
     pub discarded: Vec<ChainHead>,
 }
 
-/// Loads the checkpoint from `store`, repairs it against `source` (the object store the
+/// The fields of a stored manifest that place it in its chain.
+#[derive(Deserialize)]
+struct Placed {
+    decoy_id: String,
+    chain: PlacedLink,
+}
+
+#[derive(Deserialize)]
+struct PlacedLink {
+    sequence: u64,
+    #[serde(default)]
+    prev_manifest_sha256: Option<Sha256Digest>,
+}
+
+/// The manifest stored under `digest`, if it is there, unchanged and no larger than
+/// [`MAX_MANIFEST_BYTES`].
+async fn placed(
+    source: &dyn ObjectSource,
+    digest: &Sha256Digest,
+) -> Result<Option<Placed>, StorageError> {
+    let Some(reader) = source.open(digest).await? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_MANIFEST_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() > MAX_MANIFEST_BYTES || Sha256Digest::of(&bytes) != *digest {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice(&bytes).ok())
+}
+
+/// Whether the stored manifest `head` names follows `current`: it is stored, and the
+/// manifests before it lead back to `current` (with no `current`, its own is enough).
+async fn follows(
+    source: &dyn ObjectSource,
+    head: &ChainHead,
+    current: Option<&ChainHead>,
+) -> Result<bool, StorageError> {
+    let mut digest = head.manifest_sha256;
+    let mut sequence = head.sequence;
+    for _ in 0..MAX_CHAIN_WALK {
+        let Some(m) = placed(source, &digest).await? else {
+            return Ok(false);
+        };
+        if m.decoy_id != head.decoy_id || m.chain.sequence != sequence {
+            return Ok(false);
+        }
+        let Some(current) = current else {
+            return Ok(true);
+        };
+        let Some(prev) = m.chain.prev_manifest_sha256 else {
+            return Ok(false);
+        };
+        let Some(before) = sequence.checked_sub(1) else {
+            return Ok(false);
+        };
+        if before == current.sequence {
+            return Ok(prev == current.manifest_sha256);
+        }
+        digest = prev;
+        sequence = before;
+    }
+    Ok(false)
+}
+
+/// Claims `store`, loads the checkpoint, repairs it against `source` (the object store the
 /// manifests are written to), saves the repaired checkpoint and returns the chain state to
-/// give [`crate::Recorder::with_checkpoint`].
+/// give [`crate::Recorder::with_checkpoint`]. Fails while another recorder holds `store`.
 pub async fn recover_chain(
     store: &dyn CheckpointStore,
     source: &dyn ObjectSource,
 ) -> Result<(ManifestChain, RecoveryReport), StorageError> {
+    let claim = store.claim()?;
     let checkpoint = store.load().await?.unwrap_or_default();
     let mut heads: BTreeMap<String, ChainHead> = checkpoint
         .heads
@@ -230,10 +365,31 @@ pub async fn recover_chain(
             report.discarded.push(p);
         }
     }
+    // Heads of manifests stored while the checkpoint could not be written.
+    let mut recorded = source.recorded_heads(MAX_RECORDED_HEADS).await?;
+    recorded.sort_by(|a, b| {
+        a.decoy_id
+            .cmp(&b.decoy_id)
+            .then(a.sequence.cmp(&b.sequence))
+    });
+    for r in recorded {
+        let current = heads.get(&r.decoy_id);
+        if current.is_some_and(|c| c.sequence >= r.sequence) {
+            continue;
+        }
+        if follows(source, &r, current).await? {
+            heads.insert(r.decoy_id.clone(), r.clone());
+            report.advanced.push(r);
+        } else {
+            report.discarded.push(r);
+        }
+    }
     let repaired = ChainCheckpoint {
         heads: heads.into_values().collect(),
         pending: Vec::new(),
     };
     store.save(&repaired).await?;
-    Ok((ManifestChain::with_heads(repaired.heads), report))
+    let mut chain = ManifestChain::with_heads(repaired.heads);
+    chain.set_claim(claim);
+    Ok((chain, report))
 }

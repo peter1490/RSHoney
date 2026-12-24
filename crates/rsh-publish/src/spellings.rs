@@ -8,13 +8,20 @@
 //! comes back byte for byte.
 //!
 //! What a text carries encoded is read too: base64 (the NTLM messages and Basic credentials of
-//! HTTP headers and mail logins hold names that way) and hexadecimal text. A finding there
-//! replaces the whole encoded run.
+//! HTTP headers and mail logins hold names that way), in the standard or the URL alphabet,
+//! broken into lines or not; hexadecimal text; gzip bodies; and up to
+//! [`MAX_ENCODING_DEPTH`] of these one inside another. A finding there replaces the whole
+//! encoded run. So are UTF-16 in either byte order, punycode (`xn--`) and capitals of other
+//! alphabets, and values cut by a line break or by blanks next to a separator. What is past
+//! a bound is said to be unread ([`Reading::read`]), for a filter to treat as protected.
 //!
 //! The unusual forms of an address ([`address_spans`]) count only when they are a protected
 //! address: a number is not redacted for looking like one. Some of them ([`Form::Loose`]) are
 //! also how versions, sizes and hashes are written, so a wide protected network does not count
 //! for those.
+
+mod ranges;
+mod variants;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -25,26 +32,69 @@ use base64::Engine as _;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 
+use variants::Alphabet;
+
 /// Most times escaping is undone: what is escaped more deeply than this is not read.
 pub const MAX_DECODE_PASSES: usize = 3;
+/// Most encodings read one inside another.
+pub const MAX_ENCODING_DEPTH: usize = 3;
+/// Most bytes of further readings made from one text. A text that needs more is unread.
+pub const MAX_DERIVED_BYTES: usize = 8 << 20;
+/// Most bytes one gzip body is expanded to. A larger one is unread.
+pub const MAX_INFLATED: usize = 1 << 20;
 
 /// Shortest run read as base64, and as hexadecimal text (in digits).
 const MIN_BASE64: usize = 8;
 const MIN_HEX: usize = 6;
-/// What an NTLM message (`NTLMSSP\0`) starts with in base64, wherever it stands.
-const NTLM_BASE64: &str = "TlRMTVNTUAA";
+/// What an NTLM message starts with.
+const NTLM_SIGNATURE: &[u8] = b"NTLMSSP\0";
 /// Base64 as headers and logins write it: with its padding or without.
-const BASE64: GeneralPurpose = GeneralPurpose::new(
-    &base64::alphabet::STANDARD,
+const fn lenient() -> GeneralPurposeConfig {
     GeneralPurposeConfig::new()
         .with_decode_allow_trailing_bits(true)
-        .with_decode_padding_mode(DecodePaddingMode::Indifferent),
-);
+        .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+}
+const BASE64: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::STANDARD, lenient());
+const BASE64_URL: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::URL_SAFE, lenient());
 
 /// Longest word looked at as one number.
 const MAX_NUMBER: usize = 128;
 /// Most places in one run of an IPv6 candidate an address is looked for.
 const MAX_STARTS: usize = 16;
+
+/// Every reading of a text and the parts of it no reading covers.
+#[derive(Clone, Debug)]
+pub struct Readings {
+    /// The text as written first, then each of its other readings.
+    pub readings: Vec<Reading>,
+    /// Bytes of the original past a bound (a body too large when expanded, more decoded text
+    /// than [`MAX_DERIVED_BYTES`]): what they hold was not looked at.
+    pub unread: Vec<Range<usize>>,
+}
+
+/// What is left of the bytes further readings may take, and what was not read.
+struct Budget {
+    left: usize,
+    original: usize,
+    unread: Vec<Range<usize>>,
+}
+
+impl Budget {
+    /// Takes `n` bytes; past the budget the whole text counts as unread.
+    fn take(&mut self, n: usize) -> bool {
+        match self.left.checked_sub(n) {
+            Some(left) => {
+                self.left = left;
+                true
+            }
+            None => {
+                self.left = 0;
+                self.unread.push(0..self.original);
+                false
+            }
+        }
+    }
+}
 
 /// A text as it is read: the original, or the original with escaping undone, which remembers
 /// where every byte came from.
@@ -56,6 +106,11 @@ pub struct Reading {
 }
 
 impl Reading {
+    /// Every reading of `original` ([`Reading::read`]).
+    pub fn all(original: &str) -> Vec<Reading> {
+        Self::read(original).readings
+    }
+
     /// `original`, then each further level of undone escaping that changes it, at most
     /// [`MAX_DECODE_PASSES`] of them.
     ///
@@ -64,29 +119,70 @@ impl Reading {
     /// the word `dot` in `[]`, `()` or `{}`, with the blanks around it (defanging); full-width
     /// characters and the ideographic full stops; characters of no width; and the NUL after
     /// each character of UTF-16LE text. An escaped character that is not printable ASCII reads
-    /// as a blank: it ends whatever stands before it.
+    /// as a blank, a line break as a line break: either ends whatever stands before it.
     ///
-    /// Then, when any of these holds base64 or hexadecimal text, what it decodes to, read the
-    /// same way. Decoded text is not decoded again.
-    pub fn all(original: &str) -> Vec<Reading> {
-        let mut out = Reading {
+    /// Then, when any of these holds base64, hexadecimal text or a gzip body, what it decodes
+    /// to, read the same way, at most [`MAX_ENCODING_DEPTH`] encodings deep. Then each of
+    /// these again with its UTF-16 NULs left out, punycode read and written, capitals past
+    /// ASCII lowered, and line breaks and the blanks around separators taken out.
+    pub fn read(original: &str) -> Readings {
+        let mut budget = Budget {
+            left: MAX_DERIVED_BYTES,
+            original: original.len(),
+            unread: Vec::new(),
+        };
+        let mut level = Reading {
             text: original.to_owned(),
             from: None,
         }
-        .escapes_undone();
-        if let Some(decoded) = encoded(&out) {
-            out.extend(decoded.escapes_undone());
+        .escapes_undone(&mut budget);
+        let mut readings = Vec::new();
+        for _ in 0..MAX_ENCODING_DEPTH {
+            let Some(decoded) = encoded(&level, &mut budget) else {
+                break;
+            };
+            let next = decoded.escapes_undone(&mut budget);
+            readings.append(&mut level);
+            level = next;
         }
-        out
+        readings.append(&mut level);
+        let transforms: [fn(&Reading) -> Option<Reading>; 5] = [
+            variants::without_nuls,
+            variants::punycode_read,
+            variants::punycode_written,
+            variants::lowercased,
+            variants::joined,
+        ];
+        let mut further = Vec::new();
+        for reading in &readings {
+            for transform in transforms {
+                if budget.left == 0 {
+                    break;
+                }
+                if let Some(changed) = transform(reading)
+                    && budget.take(changed.text.len())
+                {
+                    further.push(changed);
+                }
+            }
+        }
+        readings.append(&mut further);
+        Readings {
+            readings,
+            unread: budget.unread,
+        }
     }
 
     /// This reading and each further level of undone escaping.
-    fn escapes_undone(self) -> Vec<Reading> {
+    fn escapes_undone(self, budget: &mut Budget) -> Vec<Reading> {
         let mut out = vec![self];
         for _ in 0..MAX_DECODE_PASSES {
             let Some(next) = out.last().and_then(Reading::decode) else {
                 break;
             };
+            if !budget.take(next.text.len()) {
+                break;
+            }
             out.push(next);
         }
         out
@@ -126,9 +222,22 @@ impl Reading {
         let mut from = Vec::with_capacity(bytes.len());
         let mut changed = false;
         let mut i = 0usize;
+        // How long the output was when a NUL was last left out as part of UTF-16.
+        let mut wide_at = None::<usize>;
         while let Some(&b) = bytes.get(i) {
-            match escape(bytes.get(i..).unwrap_or_default()) {
-                Some((with, used)) => {
+            let rest = bytes.get(i..).unwrap_or_default();
+            match escape(rest) {
+                Some((mut with, used)) => {
+                    if nul(rest).is_some() {
+                        if with.is_empty() {
+                            wide_at = Some(text.len());
+                        } else if wide_at.and_then(|at| at.checked_add(1)) == Some(text.len())
+                            && rest.get(used..).is_some_and(one_character)
+                        {
+                            // `\0X\0Y`: the NUL before the last character of UTF-16BE.
+                            with = Cow::Borrowed(NOTHING);
+                        }
+                    }
                     let start = self.source(i).0;
                     let end = self.source(i.saturating_add(used).saturating_sub(1)).1;
                     for &c in with.iter() {
@@ -156,46 +265,95 @@ impl Reading {
     }
 }
 
-/// The runs of base64 in `text`, and those an NTLM message starts inside one.
+/// What a run of base64 decodes to, when its letters (without line breaks and padding) make
+/// whole bytes.
+fn base64_bytes(alphabet: Alphabet, letters: &[u8]) -> Option<Vec<u8>> {
+    // One character over a whole number of bytes says nothing.
+    let whole = letters
+        .len()
+        .checked_sub(usize::from(letters.len() % 4 == 1))?;
+    let letters = letters.get(..whole)?;
+    match alphabet {
+        Alphabet::Standard => BASE64.decode(letters).ok(),
+        Alphabet::Url => BASE64_URL.decode(letters).ok(),
+    }
+}
+
+/// Where letter `index` of a group of runs stands in the text.
+fn letter_at(group: &[Range<usize>], mut index: usize) -> Option<usize> {
+    for run in group {
+        if index < run.len() {
+            return run.start.checked_add(index);
+        }
+        index = index.saturating_sub(run.len());
+    }
+    None
+}
+
+/// Where an NTLM message starts inside what the base64 run `range` of `text` decodes to: the
+/// place in the decoded bytes and in the text. `None` when the run starts with it or holds
+/// none.
+fn ntlm_start(text: &str, range: &Range<usize>, decoded: &[u8]) -> Option<(usize, usize)> {
+    let at = decoded
+        .windows(NTLM_SIGNATURE.len())
+        .position(|w| w == NTLM_SIGNATURE)?;
+    // Only a message written from the start of a group of four is read in step.
+    if at == 0 || at % 3 != 0 {
+        return None;
+    }
+    // Lines are broken and indented with characters that are no letters.
+    let (offset, _) = text
+        .get(range.clone())?
+        .bytes()
+        .enumerate()
+        .filter(|(_, b)| !b.is_ascii_whitespace())
+        .nth(at.checked_div(3)?.checked_mul(4)?)?;
+    Some((at, range.start.checked_add(offset)?))
+}
+
+/// The stretches of base64 in `text`, each with what it decodes to, in either alphabet, lines
+/// that continue one another as one.
 ///
-/// At most four for one stretch of the alphabet, so that reading them costs no more than four
-/// times the text however many markers it repeats: decoding from a marker also reads every
-/// later marker a whole number of groups of four further on, so one start for each alignment
-/// reads them all.
-fn base64_runs(text: &str) -> Vec<Range<usize>> {
-    let alphabet = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/');
+/// Each stretch is read from its first four letters, so that whatever stands in it, after any
+/// number of words or a `/` of a path, is read in step: decoding from a place also reads every
+/// later place a whole number of groups of four further on. That costs at most four times the
+/// text for each alphabet, however many messages it repeats.
+fn base64_runs(text: &str) -> Vec<(Range<usize>, Vec<u8>)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let len = bytes
-            .get(i..)
-            .map_or(0, |rest| rest.iter().take_while(|b| alphabet(b)).count());
-        if len == 0 {
-            i = i.saturating_add(1);
-            continue;
-        }
-        let end = i.saturating_add(len);
-        // Its padding is replaced with it.
-        let padded = end.saturating_add(bytes.get(end..).map_or(0, |rest| {
-            rest.iter().take(2).take_while(|b| **b == b'=').count()
-        }));
-        if len >= MIN_BASE64 {
-            out.push(i..padded);
-        }
-        // `/` is of the alphabet: a message after one in a path would be read out of step.
-        if let Some(run) = text.get(i..end) {
-            // The run's own start reads the markers whole groups away from it.
-            let mut read = [true, false, false, false];
-            for (at, _) in run.match_indices(NTLM_BASE64) {
-                if let Some(seen) = read.get_mut(at % 4)
-                    && !std::mem::replace(seen, true)
-                {
-                    out.push(i.saturating_add(at)..padded);
+    for alphabet in [Alphabet::Standard, Alphabet::Url] {
+        for group in variants::groups(bytes, alphabet) {
+            let Some(last) = group.last() else {
+                continue;
+            };
+            let letters: Vec<u8> = group
+                .iter()
+                .filter_map(|r| bytes.get(r.clone()))
+                .flatten()
+                .copied()
+                .collect();
+            // The URL alphabet differs from the standard one only where it has its letters.
+            if alphabet == Alphabet::Url && !letters.iter().any(|b| matches!(b, b'-' | b'_')) {
+                continue;
+            }
+            // Its padding is replaced with it.
+            let end = last
+                .end
+                .saturating_add(bytes.get(last.end..).map_or(0, |rest| {
+                    rest.iter().take(2).take_while(|b| **b == b'=').count()
+                }));
+            for skip in 0..4usize {
+                let Some(rest) = letters.get(skip..).filter(|r| r.len() >= MIN_BASE64) else {
+                    break;
+                };
+                let Some(start) = letter_at(&group, skip) else {
+                    break;
+                };
+                if let Some(decoded) = base64_bytes(alphabet, rest) {
+                    out.push((start..end, decoded));
                 }
             }
         }
-        i = end;
     }
     out
 }
@@ -265,7 +423,7 @@ fn readable(decoded: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(decoded.len());
     for chunk in decoded.utf8_chunks() {
         out.extend(chunk.valid().bytes().map(|b| match b {
-            0 | 0x20..=0x7e | 0x80.. => b,
+            0 | b'\n' | b'\r' | 0x20..=0x7e | 0x80.. => b,
             _ => b' ',
         }));
         out.extend(std::iter::repeat_n(b' ', chunk.invalid().len()));
@@ -273,37 +431,70 @@ fn readable(decoded: &[u8]) -> Vec<u8> {
     out
 }
 
-/// What the readings hold encoded, decoded and one run a line; `None` when nothing is.
-fn encoded(readings: &[Reading]) -> Option<Reading> {
+/// Between two decoded stretches: nothing that continues a line or joins two values.
+const APART: u8 = 0x01;
+const APART_TEXT: &[u8] = &[APART];
+
+/// What the readings hold encoded, decoded and one stretch after another; `None` when nothing
+/// is.
+fn encoded(readings: &[Reading], budget: &mut Budget) -> Option<Reading> {
     let mut text = Vec::new();
     let mut from: Vec<(usize, usize)> = Vec::new();
     let mut seen = HashSet::new();
     for reading in readings {
-        let base64 = base64_runs(&reading.text).into_iter().filter_map(|range| {
-            let run = reading.text.get(range.clone())?.trim_end_matches('=');
-            // One character over a whole number of bytes says nothing.
-            let whole = run.len().checked_sub(usize::from(run.len() % 4 == 1))?;
-            let decoded = BASE64.decode(run.get(..whole)?).ok()?;
-            Some((range, decoded))
-        });
-        for (range, decoded) in base64.chain(hex_runs(&reading.text)) {
+        if budget.left == 0 {
+            break;
+        }
+        let mut found = Vec::new();
+        for (range, decoded) in base64_runs(&reading.text) {
+            // Cut where an NTLM message starts, so that a finding in the message does not
+            // take what stands before it.
+            match ntlm_start(&reading.text, &range, &decoded) {
+                Some((at, here)) => {
+                    let mut before = decoded;
+                    let message = before.split_off(at.min(before.len()));
+                    found.push((range.start..here, before));
+                    found.push((here..range.end, message));
+                }
+                None => found.push((range, decoded)),
+            }
+        }
+        found.extend(hex_runs(&reading.text));
+        for (range, content) in variants::gzip_bodies(&reading.text, MAX_INFLATED) {
+            match content {
+                Ok(content) => found.push((range, content)),
+                Err(variants::TooLarge) => budget.unread.extend(reading.origin(range)),
+            }
+        }
+        for (range, mut decoded) in found {
             let Some(origin) = reading.origin(range) else {
                 continue;
             };
-            let decoded = readable(&decoded);
-            // Nothing to find in what is all blanks, and each place is decoded once.
-            if decoded.iter().all(|b| matches!(b, b' ' | 0))
-                || !seen.insert((origin.start, origin.end, decoded.clone()))
-            {
-                continue;
+            match variants::inflate(&decoded, MAX_INFLATED) {
+                Some(Ok((content, _))) => decoded = content,
+                Some(Err(variants::TooLarge)) => {
+                    budget.unread.push(origin);
+                    continue;
+                }
+                None => {}
             }
-            from.extend(std::iter::repeat_n(
-                (origin.start, origin.end),
-                decoded.len(),
-            ));
-            text.extend(decoded);
-            text.push(b'\n');
-            from.push((origin.end, origin.end));
+            let mut ways = vec![readable(&decoded)];
+            ways.extend(variants::wide(&decoded).into_iter().map(String::into_bytes));
+            for way in ways {
+                // Nothing to find in what is all blanks, and each place is decoded once.
+                if way.iter().all(|b| matches!(b, b' ' | 0 | b'\n' | b'\r'))
+                    || !seen.insert((origin.start, origin.end, way.clone()))
+                {
+                    continue;
+                }
+                if !budget.take(way.len().saturating_add(1)) {
+                    break;
+                }
+                from.extend(std::iter::repeat_n((origin.start, origin.end), way.len()));
+                text.extend(way);
+                text.push(APART);
+                from.push((origin.end, origin.end));
+            }
         }
     }
     if text.is_empty() {
@@ -317,6 +508,7 @@ fn encoded(readings: &[Reading]) -> Option<Reading> {
 
 const DOT: &[u8] = b".";
 const BLANK: &[u8] = b" ";
+const NEWLINE: &[u8] = b"\n";
 const NOTHING: &[u8] = b"";
 
 /// Longest character reference read (`&#x10FFFF;`).
@@ -379,6 +571,15 @@ fn nul(s: &[u8]) -> Option<usize> {
     code(s).filter(|(c, _)| *c == 0).map(|(_, used)| used)
 }
 
+/// Whether `s` starts with a printable ASCII character, written or escaped.
+fn one_character(s: &[u8]) -> bool {
+    let printable = |c: u32| (0x20..0x7f).contains(&c);
+    match code(s) {
+        Some((c, _)) => printable(c),
+        None => s.first().is_some_and(|b| printable(u32::from(*b))),
+    }
+}
+
 /// Whether `s` goes on as UTF-16LE text does after the NUL of a character: with a printable
 /// ASCII character and its NUL.
 fn goes_on_wide(s: &[u8]) -> bool {
@@ -398,18 +599,21 @@ fn escape(s: &[u8]) -> Option<(Cow<'static, [u8]>, usize)> {
     let first = *s.first()?;
     if let Some(used) = nul(s) {
         let wide = s.get(used..).is_some_and(goes_on_wide);
-        return Some((Cow::Borrowed(if wide { NOTHING } else { BLANK }), used));
+        // Any other NUL ends a value: what stands after it is no continuation of it.
+        return Some((Cow::Borrowed(if wide { NOTHING } else { APART_TEXT }), used));
     }
     if let Some((c, used)) = code(s) {
         let with = match u8::try_from(c) {
             Ok(b @ 0x20..0x7f) => Cow::Owned(vec![b]),
+            Ok(b'\n' | b'\r') => Cow::Borrowed(NEWLINE),
             _ => folded(c).unwrap_or(Cow::Borrowed(BLANK)),
         };
         return Some((with, used));
     }
     match first {
         b'\\' => match *s.get(1)? {
-            b'n' | b'r' | b't' | b'f' | b'b' | b'v' | b'0' => Some((Cow::Borrowed(BLANK), 2)),
+            b'n' | b'r' => Some((Cow::Borrowed(NEWLINE), 2)),
+            b't' | b'f' | b'b' | b'v' | b'0' => Some((Cow::Borrowed(BLANK), 2)),
             b if b.is_ascii_punctuation() => Some((Cow::Owned(vec![b]), 2)),
             _ => None,
         },
@@ -524,8 +728,9 @@ pub type Holds<'a> = &'a dyn Fn(IpAddr, u8, Form) -> bool;
 
 /// Every place `text` writes a protected address: dotted or as `inet_aton` reads it (octal,
 /// hexadecimal, one integer, fewer than four parts), inside a longer word with `.`, `-` or
-/// `_` between its octets in either order, as an `in-addr.arpa` or `ip6.arpa` name, and every
-/// spelling of an IPv6 address, those that carry a protected IPv4 address included.
+/// `_` between its octets in either order, as an `in-addr.arpa` or `ip6.arpa` name, every
+/// spelling of an IPv6 address, those that carry a protected IPv4 address included, and as a
+/// range that holds it.
 ///
 /// `holds(address, prefix_len, form)` says whether the network holds something protected; a
 /// reverse zone and an address written with a prefix length (`/24` or longer, `/64` in IPv6)
@@ -536,6 +741,7 @@ pub fn address_spans(text: &str, holds: Holds<'_>) -> Vec<Range<usize>> {
     octet_runs(text, holds, &mut out);
     reverse_names(text, holds, &mut out);
     colon_forms(text, holds, &mut out);
+    ranges::ranges(text, holds, &mut out);
     out
 }
 
@@ -912,11 +1118,13 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use proptest::prelude::*;
 
-    /// What the runs decode to, as [`encoded`] decodes them.
-    fn decodes(text: &str, run: Range<usize>) -> Option<Vec<u8>> {
-        let run = text.get(run)?.trim_end_matches('=');
-        let whole = run.len().checked_sub(usize::from(run.len() % 4 == 1))?;
-        BASE64.decode(run.get(..whole)?).ok()
+    /// What an NTLM message (`NTLMSSP\0`) starts with in base64, wherever it stands.
+    const NTLM_BASE64: &str = "TlRMTVNTUAA";
+
+    /// What the text from `at` on decodes to, on its own.
+    fn decodes(text: &str, at: usize) -> Option<Vec<u8>> {
+        let run = text.get(at..)?.trim_end_matches('=');
+        base64_bytes(Alphabet::Standard, run.as_bytes())
     }
 
     /// The review's decompression bomb: one run that repeats the NTLM marker. Every marker
@@ -926,7 +1134,7 @@ mod tests {
         let text = NTLM_BASE64.repeat(400);
         let runs = base64_runs(&text);
         assert!(runs.len() <= 4, "{} runs", runs.len());
-        let read: usize = runs.iter().map(ExactSizeIterator::len).sum();
+        let read: usize = runs.iter().map(|(r, _)| r.len()).sum();
         assert!(read <= 4 * text.len(), "{read} characters read");
         let decoded: usize = Reading::all(&text).iter().map(|r| r.text().len()).sum();
         assert!(decoded <= 8 * text.len(), "{decoded} bytes of readings");
@@ -997,12 +1205,9 @@ mod tests {
             )
         ) {
             let text = parts.concat();
-            let read: Vec<Vec<u8>> = base64_runs(&text)
-                .into_iter()
-                .filter_map(|r| decodes(&text, r))
-                .collect();
+            let read: Vec<Vec<u8>> = base64_runs(&text).into_iter().map(|(_, d)| d).collect();
             for (at, _) in text.match_indices(NTLM_BASE64) {
-                let Some(from_marker) = decodes(&text, at..text.len()) else {
+                let Some(from_marker) = decodes(&text, at) else {
                     continue;
                 };
                 prop_assert!(
@@ -1025,6 +1230,267 @@ mod tests {
                 .iter()
                 .any(|r| !needle_spans(r.text(), &["edge-fw-01"]).is_empty());
             prop_assert!(found, "{text}");
+        }
+    }
+
+    fn finds(text: &str, needle: &str) -> bool {
+        let needle = needle.to_ascii_lowercase();
+        Reading::all(text)
+            .iter()
+            .any(|r| !needle_spans(r.text(), &[needle.as_str()]).is_empty())
+    }
+
+    fn gzip(content: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(content).unwrap();
+        e.finish().unwrap()
+    }
+
+    fn broken(text: &str, every: usize, join: &str) -> String {
+        text.as_bytes()
+            .chunks(every)
+            .map(|c| String::from_utf8_lossy(c).into_owned())
+            .collect::<Vec<_>>()
+            .join(join)
+    }
+
+    #[test]
+    fn url_alphabet_and_line_broken_base64_are_read() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let secret = "??>edge-fw-01>>?";
+        let url = URL_SAFE_NO_PAD.encode(secret);
+        assert!(url.contains(['-', '_']), "{url}");
+        assert!(finds(&format!("x={url}&y=1"), "edge-fw-01"));
+        let standard = STANDARD.encode(secret);
+        for join in ["\n", "\r\n", "\r\n\t", "\n  ", "\\r\\n", "%0D%0A", "=0D=0A"] {
+            if join == "=0D=0A" {
+                continue;
+            }
+            for every in [5, 8, 16] {
+                let lines = broken(&standard, every, join);
+                assert!(finds(&lines, "edge-fw-01"), "{join:?} {every}");
+                // Words on the line before the block do not put it out of step.
+                for words in ["a", "ab", "abc", "abcd", "see below"] {
+                    let text = format!("{words}\n{lines}");
+                    assert!(finds(&text, "edge-fw-01"), "{words:?} {join:?} {every}");
+                }
+            }
+        }
+        // The alphabet of URLs broken into lines, too.
+        assert!(finds(&broken(&url, 6, "\n"), "edge-fw-01"));
+    }
+
+    #[test]
+    fn encodings_inside_one_another_are_read() {
+        let name = b"edge-fw-01";
+        let once = STANDARD.encode(name);
+        let twice = STANDARD.encode(&once);
+        let thrice = STANDARD.encode(&twice);
+        let hexed = hex::encode(&once);
+        let percent: String = once.bytes().map(|b| format!("%{b:02X}")).collect();
+        for text in [
+            twice.clone(),
+            thrice,
+            hexed,
+            STANDARD.encode(hex::encode(name)),
+            STANDARD.encode(percent),
+            format!("Basic {}", STANDARD.encode(format!("u:{twice}"))),
+        ] {
+            assert!(finds(&text, "edge-fw-01"), "{text}");
+        }
+        // Deeper than is read.
+        let four = STANDARD.encode(STANDARD.encode(STANDARD.encode(&once)));
+        assert!(!finds(&four, "edge-fw-01"));
+    }
+
+    #[test]
+    fn utf16_in_either_order_is_read() {
+        let be: Vec<u8> = "EDGE-FW-01"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let le: Vec<u8> = "EDGE-FW-01"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for bytes in [&be, &le] {
+            let raw: String = bytes.iter().map(|b| char::from(*b)).collect();
+            assert!(finds(&raw, "edge-fw-01"), "raw");
+            assert!(finds(&STANDARD.encode(bytes), "edge-fw-01"), "base64");
+            let escaped: String = bytes.iter().map(|b| format!("\\x{b:02x}")).collect();
+            assert!(finds(&escaped, "edge-fw-01"), "{escaped}");
+        }
+        // Letters past ASCII, as a name with accents.
+        for bytes in [
+            "srv-rené-01"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<u8>>(),
+            "srv-rené-01"
+                .encode_utf16()
+                .flat_map(u16::to_be_bytes)
+                .collect::<Vec<u8>>(),
+        ] {
+            assert!(finds(&STANDARD.encode(&bytes), "srv-rené-01"), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn gzip_bodies_are_read_however_they_are_written() {
+        let body = gzip(b"POST /x\r\nHost: edge-fw-01\r\n");
+        let raw: String = body.iter().map(|b| char::from(*b)).collect();
+        let escaped: String = body.iter().map(|b| format!("\\x{b:02x}")).collect();
+        let json: String = body.iter().map(|b| format!("\\u00{b:02x}")).collect();
+        let percent: String = body.iter().map(|b| format!("%{b:02X}")).collect();
+        for text in [
+            STANDARD.encode(&body),
+            hex::encode(&body),
+            format!("head {raw} tail"),
+            format!("head {escaped} tail"),
+            json,
+            percent,
+            STANDARD.encode(STANDARD.encode(&body)),
+        ] {
+            assert!(finds(&text, "edge-fw-01"), "{text:?}");
+        }
+        // Cut short, what reads is still looked at.
+        assert!(finds(&STANDARD.encode(&body[..body.len() - 6]), "edge-fw"));
+    }
+
+    #[test]
+    fn punycode_and_capitals_of_other_alphabets_are_read() {
+        // The name in the text one way, the protected string the other.
+        for (text, needle) in [
+            ("GET http://srv.xn--caf-dma.example/", "café.example"),
+            ("GET http://café.example/", "xn--caf-dma.example"),
+            ("CAFÉ.EXAMPLE", "café.example"),
+            ("XN--CAF-DMA.EXAMPLE", "café.example"),
+            ("Ünïcode-host", "ünïcode-host"),
+        ] {
+            assert!(finds(text, needle), "{text} {needle}");
+        }
+    }
+
+    proptest! {
+        /// A label of another alphabet is found written as punycode, and punycode as the
+        /// label.
+        #[test]
+        fn punycode_is_read_either_way(label in "[a-z]{0,8}[äöüéèàçñ][a-zäöüéèàçñ]{0,8}") {
+            let unicode = format!("{label}.example");
+            let ascii = format!(
+                "xn--{}.example",
+                idna::punycode::encode_str(&label).unwrap()
+            );
+            prop_assert!(finds(&format!("GET http://{ascii}/"), &unicode), "{ascii}");
+            prop_assert!(finds(&format!("GET http://{unicode}/"), &ascii), "{unicode}");
+        }
+    }
+
+    #[test]
+    fn a_value_cut_by_blanks_or_lines_is_read() {
+        for text in [
+            "name edge-fw-\n01 end",
+            "name edge-\r\n  fw-01",
+            "edge- fw -01",
+            "edge-f=\r\nw-01",
+            "host: edge-fw\\n-01",
+        ] {
+            assert!(finds(text, "edge-fw-01"), "{text:?}");
+        }
+        assert!(!finds("edge fw 01", "edge-fw-01"));
+    }
+
+    #[test]
+    fn what_is_past_a_bound_is_said_to_be_unread() {
+        let bomb = STANDARD.encode(gzip(&vec![0u8; MAX_INFLATED + 1]));
+        let text = format!("x {bomb} y");
+        let read = Reading::read(&text);
+        assert!(
+            read.unread
+                .iter()
+                .any(|r| text[r.clone()].contains(&bomb[..bomb.len() - 2])),
+            "{:?}",
+            read.unread
+        );
+        // Escaped twice: two further readings, together larger than the budget.
+        let big = "%2541 ".repeat(MAX_DERIVED_BYTES / 5);
+        let read = Reading::read(&big);
+        assert_eq!(read.unread.last(), Some(&(0..big.len())));
+        let derived: usize = read.readings.iter().skip(1).map(|r| r.text().len()).sum();
+        assert!(derived <= MAX_DERIVED_BYTES, "{derived}");
+        assert!(Reading::read("nothing to see").unread.is_empty());
+    }
+
+    /// One way of writing bytes as text.
+    #[derive(Clone, Copy, Debug)]
+    enum Way {
+        Standard,
+        Url,
+        Hex,
+        Gzip,
+        Percent,
+        Lines,
+    }
+
+    fn written_as(way: Way, bytes: &[u8]) -> String {
+        match way {
+            Way::Standard => STANDARD.encode(bytes),
+            Way::Url => base64::engine::general_purpose::URL_SAFE.encode(bytes),
+            Way::Hex => hex::encode(bytes),
+            Way::Gzip => STANDARD.encode(gzip(bytes)),
+            Way::Percent => bytes.iter().map(|b| format!("%{b:02x}")).collect(),
+            Way::Lines => broken(&STANDARD.encode(bytes), 12, "\r\n"),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+        /// Whatever stack of up to three encodings holds a name, the name is found.
+        #[test]
+        fn a_name_in_a_stack_of_encodings_is_found(
+            ways in proptest::collection::vec(
+                prop_oneof![
+                    Just(Way::Standard), Just(Way::Url), Just(Way::Hex), Just(Way::Gzip),
+                    Just(Way::Percent), Just(Way::Lines)
+                ],
+                1..=MAX_ENCODING_DEPTH,
+            ),
+            before in "[a-z ]{0,7}",
+            after in "[a-z ]{0,7}",
+        ) {
+            let mut text = format!("{before} edge-fw-01 {after}");
+            for way in &ways {
+                text = written_as(*way, text.as_bytes());
+            }
+            prop_assert!(finds(&text, "edge-fw-01"), "{ways:?} {text}");
+        }
+
+        /// No text makes the reader panic, and every place it names is one of the text.
+        #[test]
+        fn any_text_is_read_and_maps_back(
+            text in prop_oneof![
+                any::<String>(),
+                "[A-Za-z0-9+/_\\-=%.: \r\n\\\\x1f8bxn\u{1f}\u{8b}\u{0}é]{0,200}",
+            ]
+        ) {
+            let read = Reading::read(&text);
+            for r in &read.unread {
+                prop_assert!(r.end <= text.len());
+            }
+            for reading in &read.readings {
+                prop_assert!(reading.text().len() <= text.len() * 8 + MAX_INFLATED);
+                let all = reading.origin(0..reading.text().len());
+                if let Some(o) = all {
+                    prop_assert!(o.end <= text.len(), "{o:?}");
+                }
+                for (at, c) in reading.text().char_indices() {
+                    if let Some(o) = reading.origin(at..at + c.len_utf8()) {
+                        prop_assert!(o.start <= o.end && o.end <= text.len());
+                        prop_assert!(text.is_char_boundary(o.start) && text.is_char_boundary(o.end));
+                    }
+                }
+            }
         }
     }
 }

@@ -1,7 +1,7 @@
 //! The object-safe traits every backend implements.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -21,11 +21,57 @@ pub trait Publisher: Send + Sync {
     /// Publishes `msg` and returns once the bus has stored it (or recognised a duplicate).
     async fn publish(&self, msg: OutboundMessage) -> Result<PublishAck, BusError>;
 
+    /// Publishes `messages` so that the bus stores them in the order given: a message is
+    /// stored only when every message before it was stored, or was refused for good (its
+    /// error is not [transient](BusError::is_transient)). Stops at the first transient
+    /// failure.
+    ///
+    /// The result holds one entry per message dealt with, in order. A shorter result ends
+    /// with the failure that stopped it: the messages after it were not stored and can be
+    /// sent again. `step` bounds each wait for the bus.
+    ///
+    /// The default sends one message at a time, so a batch costs one round trip per
+    /// message. A publisher that can do better overrides this and
+    /// [`Publisher::batches_in_order`]; one that wraps another forwards both.
+    async fn publish_ordered(&self, messages: &[OutboundMessage], step: Duration) -> Vec<Attempt> {
+        let mut out = Vec::with_capacity(messages.len());
+        for message in messages {
+            let start = Instant::now();
+            let outcome = tokio::time::timeout(step, self.publish(message.clone()))
+                .await
+                .unwrap_or_else(|_| Err(BusError::Timeout("publish acknowledgement".into())));
+            let stop = matches!(&outcome, Err(e) if e.is_transient());
+            out.push(Attempt {
+                outcome,
+                took: start.elapsed(),
+            });
+            if stop {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Whether [`Publisher::publish_ordered`] costs about one round trip for a whole batch,
+    /// so that keeping the order costs no throughput.
+    fn batches_in_order(&self) -> bool {
+        false
+    }
+
     /// Whether the underlying connection is currently up. Backends without a connection
     /// return `true`.
     fn is_connected(&self) -> bool {
         true
     }
+}
+
+/// What became of one message of [`Publisher::publish_ordered`].
+#[derive(Debug)]
+pub struct Attempt {
+    /// The acknowledgement, or why the message was not stored.
+    pub outcome: Result<PublishAck, BusError>,
+    /// How long the message waited for it.
+    pub took: Duration,
 }
 
 /// A handle on a durable pull consumer.

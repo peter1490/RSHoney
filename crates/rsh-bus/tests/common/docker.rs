@@ -33,6 +33,31 @@ accounts {
 }
 "#;
 
+/// A Docker network of its own, removed when dropped (after its containers).
+pub struct Network {
+    pub name: String,
+}
+
+impl Network {
+    pub fn create() -> Option<Self> {
+        let name = format!(
+            "rsh-bus-test-net-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        docker(&["network", "create", &name])?;
+        Some(Self { name })
+    }
+}
+
+impl Drop for Network {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["network", "rm", &self.name])
+            .output();
+    }
+}
+
 pub struct NatsContainer {
     pub name: String,
     pub port: u16,
@@ -66,29 +91,36 @@ impl NatsContainer {
 
     /// Starts a server with `conf`, which must accept `admin`/`adminpw`.
     pub async fn start_with(conf: &str) -> Option<Self> {
+        Self::start_on(conf, None).await
+    }
+
+    /// Like [`NatsContainer::start_with`], on `network` under the given name.
+    pub async fn start_on(conf: &str, network: Option<(&Network, &str)>) -> Option<Self> {
         if docker(&["info", "--format", "{{.ServerVersion}}"]).is_none() {
-            eprintln!("rsh-bus: Docker unavailable; skipping JetStream tests");
+            eprintln!(
+                "SKIPPED: rsh-bus JetStream tests: no local NATS image (Docker is unavailable)"
+            );
             return None;
         }
         let Some(img) = image() else {
-            eprintln!("rsh-bus: no local NATS image (nats:2.12-alpine); skipping JetStream tests");
+            eprintln!("SKIPPED: rsh-bus JetStream tests: no local nats:2.12-alpine image");
             return None;
         };
-        let started = Self::run(conf, &img).await;
+        let started = Self::run(conf, &img, network).await;
         if started.is_none() {
-            eprintln!("rsh-bus: the NATS container did not start; skipping JetStream tests");
+            eprintln!("SKIPPED: rsh-bus JetStream tests: the NATS container did not start");
         }
         started
     }
 
-    async fn run(conf: &str, img: &str) -> Option<Self> {
+    async fn run(conf: &str, img: &str, network: Option<(&Network, &str)>) -> Option<Self> {
         let name = format!(
             "rsh-bus-test-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         );
         let env = format!("NATS_CONF={conf}");
-        docker(&[
+        let mut args = vec![
             "run",
             "-d",
             "--rm",
@@ -100,12 +132,18 @@ impl NatsContainer {
             "127.0.0.1::4222",
             "-e",
             &env,
+        ];
+        if let Some((network, alias)) = network {
+            args.extend(["--network", &network.name, "--network-alias", alias]);
+        }
+        args.extend([
             "--entrypoint",
             "sh",
             img,
             "-c",
             "printf '%s' \"$NATS_CONF\" > /tmp/nats.conf && exec nats-server -c /tmp/nats.conf",
-        ])?;
+        ]);
+        docker(&args)?;
         // From here on, dropping `container` removes it.
         let mut container = NatsContainer { name, port: 0 };
         let mapped = docker(&["port", &container.name, "4222/tcp"])?;

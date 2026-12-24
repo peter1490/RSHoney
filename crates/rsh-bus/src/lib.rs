@@ -36,6 +36,6 @@ pub use telemetry::{
     BusEvent, BusMetrics, BusObserver, DropReason, HealthSnapshot, Telemetry, prometheus_text,
 };
 pub use traits::{
-    ConnectionState, Consumer, ConsumerSource, KeyListing, KvEntry, KvEvent, KvSource, KvStore,
-    Provisioner, Publisher,
+    Attempt, ConnectionState, Consumer, ConsumerSource, KeyListing, KvEntry, KvEvent, KvSource,
+    KvStore, Provisioner, Publisher,
 };

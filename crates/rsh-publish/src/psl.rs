@@ -3,9 +3,11 @@
 //! The crate embeds no list: a registry-level name (`co.uk`, a hosting provider's shared
 //! suffix) published as a blocking domain would cut off everything registered under it, and a
 //! list written from memory would be both incomplete and stale. The operator downloads the
-//! list from its publisher, reviews it, and points [`PublicSuffixPolicy::file`] at it (or
-//! loads it with [`PublicSuffixList::load`] and hands it to
-//! [`crate::FeedCompiler::with_public_suffix_list`]).
+//! list from its publisher (`scripts/fetch-public-suffix-list.sh`), reviews it, and points
+//! [`PublicSuffixPolicy::file`] at it. A compiler built from such a policy reads the file
+//! again whenever it changes ([`PublicSuffixFile`]); a list loaded with
+//! [`PublicSuffixList::load`] and handed to
+//! [`crate::FeedCompiler::with_public_suffix_list`] stays as it is.
 //!
 //! Format (the publisher's): one rule per line, the rule ends at the first whitespace; lines
 //! starting with `//` are comments; `*.example` is a wildcard rule, `!www.example` an
@@ -18,6 +20,10 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use parking_lot::Mutex;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -253,6 +259,95 @@ impl PublicSuffixList {
         let head = d.get(..d.len().saturating_sub(ps.len()).saturating_sub(1))?;
         let start = head.rfind('.').map_or(0, |i| i.saturating_add(1));
         d.get(start..)
+    }
+}
+
+/// What tells one version of a file from another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    file: u64,
+}
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let file = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let file = 0;
+    Some(Stamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        file,
+    })
+}
+
+struct Loaded {
+    list: Arc<PublicSuffixList>,
+    seen: Option<Stamp>,
+    error: Option<PublicSuffixError>,
+}
+
+/// A public-suffix list that follows its file.
+///
+/// [`PublicSuffixFile::current`] looks at the file's time, size and identity and reads it
+/// again when they changed. A new version that cannot be used (unreadable, malformed,
+/// not the pinned `sha256`, removed) leaves the last good one in place and is reported by
+/// [`PublicSuffixFile::last_error`].
+pub struct PublicSuffixFile {
+    policy: PublicSuffixPolicy,
+    loaded: Mutex<Loaded>,
+}
+
+impl std::fmt::Debug for PublicSuffixFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublicSuffixFile")
+            .field("file", &self.policy.file)
+            .field("list", &self.loaded.lock().list)
+            .finish()
+    }
+}
+
+impl PublicSuffixFile {
+    /// Reads the file for the first time, which must succeed.
+    pub fn open(policy: PublicSuffixPolicy) -> Result<Self, PublicSuffixError> {
+        let seen = stamp(&policy.file);
+        let list = Arc::new(PublicSuffixList::load(&policy)?);
+        Ok(Self {
+            policy,
+            loaded: Mutex::new(Loaded {
+                list,
+                seen,
+                error: None,
+            }),
+        })
+    }
+
+    /// The list of the file as it is now, or the last good one.
+    pub fn current(&self) -> Arc<PublicSuffixList> {
+        let mut loaded = self.loaded.lock();
+        // Taken before reading: a change made meanwhile is seen next time.
+        let now = stamp(&self.policy.file);
+        if now != loaded.seen {
+            loaded.seen = now;
+            match PublicSuffixList::load(&self.policy) {
+                Ok(list) => {
+                    loaded.list = Arc::new(list);
+                    loaded.error = None;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "keeping the previous public-suffix list");
+                    loaded.error = Some(e);
+                }
+            }
+        }
+        Arc::clone(&loaded.list)
+    }
+
+    /// Why the file as it is now is not the list in use.
+    pub fn last_error(&self) -> Option<PublicSuffixError> {
+        self.loaded.lock().error.clone()
     }
 }
 

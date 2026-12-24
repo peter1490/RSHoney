@@ -297,9 +297,12 @@ impl Companion {
         let mut decoded: Vec<u8> = Vec::new();
         let mut buf = vec![0u8; OUT_CHUNK];
         let mut stop: Option<InflateOutcome> = None;
-        while !input.is_empty() {
+        // The decoder holds output back when its window fills: it is called until it gives
+        // nothing more, with or without input left.
+        let mut drain = false;
+        while !input.is_empty() || drain {
             let room = max_output.saturating_sub(d.produced);
-            if room == 0 {
+            if room == 0 && !input.is_empty() {
                 stop = Some(InflateOutcome::OutputLimit);
                 break;
             }
@@ -308,6 +311,7 @@ impl Companion {
             input = input.get(consumed..).unwrap_or(&[]);
             d.consumed = d.consumed.saturating_add(consumed as u64);
             let written = r.bytes_written.min(buf.len());
+            drain = written > 0;
             let keep = usize::try_from(room).unwrap_or(usize::MAX).min(written);
             decoded.extend_from_slice(buf.get(..keep).unwrap_or(&[]));
             d.produced = d.produced.saturating_add(keep as u64);

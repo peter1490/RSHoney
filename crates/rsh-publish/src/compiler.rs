@@ -31,7 +31,7 @@ use crate::net::{
     ProtectedRange, builtin_protected_ranges, domain_matches_suffix, enclosing_net,
 };
 use crate::policy::{AllowCategory, AllowMatcher, FeedPolicy, FeedPurpose, PolicyError};
-use crate::psl::PublicSuffixList;
+use crate::psl::{PublicSuffixFile, PublicSuffixList};
 use crate::timestamp::Timestamp;
 
 /// Which cap removed an entry.
@@ -364,6 +364,8 @@ pub struct FeedCompiler {
     protected_domains: Vec<(String, ProtectedCategory)>,
     allow_domains: Vec<(String, AllowCategory)>,
     public_suffixes: Option<Arc<PublicSuffixList>>,
+    /// The policy's file, followed as it changes.
+    suffix_file: Option<Arc<PublicSuffixFile>>,
 }
 
 impl FeedCompiler {
@@ -393,10 +395,11 @@ impl FeedCompiler {
                 allow_domains.push((c, e.category));
             }
         }
-        let public_suffixes = match &policy.public_suffix {
-            Some(p) => Some(Arc::new(PublicSuffixList::load(p)?)),
+        let suffix_file = match &policy.public_suffix {
+            Some(p) => Some(Arc::new(PublicSuffixFile::open(p.clone())?)),
             None => None,
         };
+        let public_suffixes = suffix_file.as_ref().map(|f| f.current());
         let mut c = Self {
             policy,
             policy_sha256: String::new(),
@@ -404,17 +407,18 @@ impl FeedCompiler {
             protected_domains,
             allow_domains,
             public_suffixes,
+            suffix_file,
         };
-        c.policy_sha256 = c.compute_policy_sha256();
+        c.policy_sha256 = c.compute_policy_sha256(c.public_suffixes.as_deref());
         Ok(c)
     }
 
     /// The policy digest: the policy's JSON, plus the public-suffix list's digest when one is
     /// in use (so a feed records which list refused or let through its domains).
-    fn compute_policy_sha256(&self) -> String {
+    fn compute_policy_sha256(&self, suffixes: Option<&PublicSuffixList>) -> String {
         let mut h = Sha256::new();
         h.update(serde_json::to_vec(&self.policy).unwrap_or_default());
-        if let Some(l) = &self.public_suffixes {
+        if let Some(l) = suffixes {
             h.update(b"|public-suffix-list:");
             h.update(l.sha256().as_bytes());
         }
@@ -424,14 +428,31 @@ impl FeedCompiler {
     /// Uses `list` as the public-suffix list (instead of, or without, the policy's file): one
     /// list loaded once can be shared by many compilers.
     pub fn with_public_suffix_list(mut self, list: Arc<PublicSuffixList>) -> Self {
+        self.suffix_file = None;
+        self.policy_sha256 = self.compute_policy_sha256(Some(&list));
         self.public_suffixes = Some(list);
-        self.policy_sha256 = self.compute_policy_sha256();
         self
     }
 
-    /// The public-suffix list in use, if any.
+    /// Uses the list of `file` as it is at each compilation: one followed file can be shared
+    /// by many compilers.
+    pub fn with_public_suffix_file(mut self, file: Arc<PublicSuffixFile>) -> Self {
+        let list = file.current();
+        self.policy_sha256 = self.compute_policy_sha256(Some(&list));
+        self.public_suffixes = Some(list);
+        self.suffix_file = Some(file);
+        self
+    }
+
+    /// The public-suffix list in use, if any, as it was when the compiler was built. With a
+    /// followed file, [`FeedCompiler::public_suffix_file`] has the current one.
     pub fn public_suffix_list(&self) -> Option<&Arc<PublicSuffixList>> {
         self.public_suffixes.as_ref()
+    }
+
+    /// The followed public-suffix file, if any.
+    pub fn public_suffix_file(&self) -> Option<&Arc<PublicSuffixFile>> {
+        self.suffix_file.as_ref()
     }
 
     /// The policy.
@@ -450,6 +471,12 @@ impl FeedCompiler {
         let mut warnings = Vec::new();
         let mut works: BTreeMap<String, Work> = BTreeMap::new();
         let max_candidates = self.policy.limits.max_candidates;
+        // One list for the whole compilation, whatever happens to its file meanwhile.
+        let suffixes = match &self.suffix_file {
+            Some(file) => Some(file.current()),
+            None => self.public_suffixes.clone(),
+        };
+        let suffixes = suffixes.as_deref();
 
         for (index, cand) in candidates.iter().enumerate() {
             if index >= max_candidates {
@@ -462,7 +489,7 @@ impl FeedCompiler {
                 });
                 continue;
             }
-            match self.check(index, cand, now, &mut warnings) {
+            match self.check(index, cand, now, suffixes, &mut warnings) {
                 Ok(work) => {
                     let key = work.value.key();
                     match works.get_mut(&key) {
@@ -558,7 +585,10 @@ impl FeedCompiler {
                 name: self.policy.name.clone(),
                 purpose: self.policy.purpose,
                 generated_at: now,
-                policy_sha256: self.policy_sha256.clone(),
+                policy_sha256: match &self.suffix_file {
+                    Some(_) => self.compute_policy_sha256(suffixes),
+                    None => self.policy_sha256.clone(),
+                },
                 entries: kept,
             },
             rejected,
@@ -573,6 +603,7 @@ impl FeedCompiler {
         index: usize,
         cand: &IndicatorCandidate,
         now: Timestamp,
+        suffixes: Option<&PublicSuffixList>,
         warnings: &mut Vec<Warning>,
     ) -> Result<Work, (Option<String>, RejectionReason)> {
         let p = &self.policy;
@@ -591,7 +622,7 @@ impl FeedCompiler {
         if let Some(reason) = self.protection(&value) {
             return Err(fail(reason));
         }
-        if let (Some(list), IndicatorValue::Domain { value: d }) = (&self.public_suffixes, &value)
+        if let (Some(list), IndicatorValue::Domain { value: d }) = (suffixes, &value)
             && list.is_public_suffix(d)
         {
             return Err(fail(RejectionReason::PublicSuffix { suffix: d.clone() }));

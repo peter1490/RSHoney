@@ -14,8 +14,8 @@ use rsh_base::{Env, SystemEnv, TestEnv};
 use rsh_bus::memory::MemoryBus;
 use rsh_bus::spool::codec::{self, SpoolRecord};
 use rsh_bus::spool::{
-    FsyncPolicy, Journal, OverflowPolicy, SpoolConfig, SpoolingConfig, SpoolingPublisher,
-    SubmitError,
+    BatchOrder, FsyncPolicy, Journal, OverflowPolicy, SpoolConfig, SpoolingConfig,
+    SpoolingPublisher, SubmitError,
 };
 use rsh_bus::{
     BusEvent, ConsumerSource, DropReason, OutboundMessage, Provisioner, Telemetry, Topology,
@@ -543,4 +543,70 @@ async fn invalid_messages_are_refused_up_front() {
     .await;
     assert!(second.is_err());
     p.shutdown(Duration::from_secs(1)).await.expect("shutdown");
+}
+
+/// Fails the chosen messages once each, as a bus does that loses some of a batch.
+struct LosesSome {
+    inner: rsh_bus::memory::MemoryPublisher,
+    lose: parking_lot::Mutex<std::collections::BTreeSet<u32>>,
+}
+
+#[async_trait::async_trait]
+impl rsh_bus::Publisher for LosesSome {
+    async fn publish(
+        &self,
+        msg: OutboundMessage,
+    ) -> Result<rsh_bus::PublishAck, rsh_bus::BusError> {
+        if self.lose.lock().remove(&num(&msg.payload)) {
+            return Err(rsh_bus::BusError::Disconnected);
+        }
+        self.inner.publish(msg).await
+    }
+}
+
+async fn stored_after_losses(order: BatchOrder, lose: &[u32]) -> (Vec<u32>, u64) {
+    let dir = tempfile::tempdir().expect("tmp");
+    let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let bus = bus(env.clone()).await;
+    let lossy = Arc::new(LosesSome {
+        inner: bus.publisher(),
+        lose: parking_lot::Mutex::new(lose.iter().copied().collect()),
+    });
+    let mut spool = SpoolConfig::new(dir.path());
+    spool.fsync = FsyncPolicy::Never;
+    let mut cfg = spooling_cfg(spool);
+    cfg.order = order;
+    let p = SpoolingPublisher::start(lossy.clone(), cfg, env, Telemetry::default())
+        .await
+        .expect("start");
+    // All queued before the forwarder runs (a single thread): whole batches go out.
+    for i in 0..40 {
+        p.try_submit(ev(i)).expect("submit");
+    }
+    assert!(
+        wait_for(LONG, || bus.stream_len("EV") == Some(40)).await,
+        "{:?}",
+        p.health()
+    );
+    assert!(wait_for(LONG, || p.health().spool_records == 0).await);
+    assert!(lossy.lose.lock().is_empty(), "every loss happened");
+    (drain(&bus).await, p.health().publish_failures)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_partly_failed_batch_keeps_its_order() {
+    // One loss in the first batch, two in a row later (one of them while replaying).
+    let lose = [3, 20, 21];
+    let (stored, failures) = stored_after_losses(BatchOrder::Strict, &lose).await;
+    assert_eq!(stored, (0..40).collect::<Vec<_>>());
+    assert_eq!(failures, 3);
+    // Publishing a batch all at once stores the messages after a lost one before it.
+    let (stored, _) = stored_after_losses(BatchOrder::Relaxed, &lose).await;
+    let mut sorted = stored.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, (0..40).collect::<Vec<_>>());
+    assert_ne!(stored, sorted);
+    // `Auto` follows what the publisher says: this one has no cheap ordered batches.
+    let (auto, _) = stored_after_losses(BatchOrder::Auto, &lose).await;
+    assert_eq!(auto, stored);
 }

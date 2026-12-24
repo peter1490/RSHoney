@@ -7,10 +7,15 @@
 //! address or of an operator-declared sensitive string anywhere in the document. A per-destination
 //! field allow-list then keeps only what that destination needs.
 //!
+//! A value cut in two or more between the strings or numbers of one object or array
+//! (`["198","51","100","10"]`, a host name in two fields) is looked for too and cut from the
+//! parts that hold it.
+//!
 //! Path patterns are dotted: `rshoney.decoy`; `*` matches one key or array index; `**` matches
 //! any number of segments (`**.rshoney.decoy` matches at any depth).
 
 use std::net::IpAddr;
+use std::ops::Range;
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -21,6 +26,18 @@ use crate::spellings::{Form, Reading, address_spans, needle_spans, redact};
 
 /// Replacement for a redacted value or address.
 pub const REDACTED: &str = "[redacted]";
+
+/// Up to this many strings of one object or array are compared pair by pair in both orders;
+/// past it, only neighbours.
+const SPLIT_ALL_PAIRS: usize = 24;
+/// Most strings and numbers of one object or array looked at for a value cut between them.
+const SPLIT_WINDOW: usize = 256;
+/// Most bytes of each side of a cut that are looked at.
+const SPLIT_PART: usize = 96;
+/// Most neighbouring parts a value is looked for across.
+const SPLIT_CHAIN: usize = 8;
+/// Longest text of joined neighbours.
+const SPLIT_JOINED: usize = 256;
 
 /// What happens to a redacted field.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +250,7 @@ impl OpsecFilter {
                 if !allowed_here && out.is_empty() {
                     return None;
                 }
+                self.rejoin(out.values_mut().collect());
                 Some(Value::Object(out))
             }
             Value::Array(a) => {
@@ -249,6 +267,7 @@ impl OpsecFilter {
                 if !allowed_here && out.is_empty() {
                     return None;
                 }
+                self.rejoin(out.iter_mut().collect());
                 Some(Value::Array(out))
             }
             Value::String(s) => allowed_here.then(|| Value::String(self.scrub(s))),
@@ -257,13 +276,14 @@ impl OpsecFilter {
     }
 
     /// Replaces sensor addresses and sensitive strings inside one string, in every spelling
-    /// [`crate::spellings`] reads.
+    /// [`crate::spellings`] reads. What is past a bound of the reader is replaced as well.
     pub fn scrub(&self, s: &str) -> String {
         if self.sensor_networks.is_empty() && self.sensitive.is_empty() {
             return s.to_owned();
         }
-        let mut spans = Vec::new();
-        for reading in Reading::all(s) {
+        let read = Reading::read(s);
+        let mut spans = read.unread;
+        for reading in read.readings {
             let mut found = needle_spans(reading.text(), &self.sensitive);
             if !self.sensor_networks.is_empty() {
                 found.extend(address_spans(reading.text(), &|a, prefix, form| {
@@ -273,6 +293,147 @@ impl OpsecFilter {
             spans.extend(found.into_iter().filter_map(|r| reading.origin(r)));
         }
         redact(s, spans, REDACTED).0
+    }
+
+    /// What `joined` writes, as byte ranges of it: names, and addresses written as they
+    /// usually are (two ordinary numbers side by side are no address).
+    fn found_joined(&self, joined: &str) -> Vec<Range<usize>> {
+        let mut out = Vec::new();
+        for reading in Reading::all(joined) {
+            let mut found = needle_spans(reading.text(), &self.sensitive);
+            if !self.sensor_networks.is_empty() {
+                found.extend(address_spans(reading.text(), &|a, prefix, form| {
+                    form == Form::Plain
+                        && prefix >= if a.is_ipv4() { 32 } else { 128 }
+                        && self.holds_sensor(a, prefix, form)
+                }));
+            }
+            out.extend(found.into_iter().filter_map(|r| reading.origin(r)));
+        }
+        out
+    }
+
+    /// Cuts from `parts` (the values of one object or array) what a value cut between them
+    /// shows.
+    fn rejoin(&self, parts: Vec<&mut Value>) {
+        if self.sensor_networks.is_empty() && self.sensitive.is_empty() {
+            return;
+        }
+        let mut held: Vec<(&mut Value, String)> = parts
+            .into_iter()
+            .filter_map(|v| {
+                let text = match v {
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) => n.to_string(),
+                    _ => return None,
+                };
+                Some((v, text))
+            })
+            .take(SPLIT_WINDOW)
+            .collect();
+        if held.len() < 2 {
+            return;
+        }
+        let texts: Vec<&str> = held.iter().map(|(_, t)| t.as_str()).collect();
+        let mut cuts: Vec<Vec<Range<usize>>> = vec![Vec::new(); texts.len()];
+        self.cut_in_two(&texts, &mut cuts);
+        self.cut_in_more(&texts, &mut cuts);
+        for ((value, text), spans) in held.iter_mut().zip(cuts) {
+            if !spans.is_empty() {
+                **value = Value::String(redact(text, spans, REDACTED).0);
+            }
+        }
+    }
+
+    /// Values cut in two: the end of one part and the start of another, joined directly or
+    /// by a dot.
+    fn cut_in_two(&self, parts: &[&str], cuts: &mut [Vec<Range<usize>>]) {
+        let every = parts.len() <= SPLIT_ALL_PAIRS;
+        for (i, a) in parts.iter().enumerate() {
+            for (j, b) in parts.iter().enumerate() {
+                if i == j || !(every || j == i.saturating_add(1)) {
+                    continue;
+                }
+                let mut from = a.len().saturating_sub(SPLIT_PART);
+                while !a.is_char_boundary(from) {
+                    from = from.saturating_add(1);
+                }
+                let mut to = b.len().min(SPLIT_PART);
+                while !b.is_char_boundary(to) {
+                    to = to.saturating_sub(1);
+                }
+                let (Some(tail), Some(head)) = (a.get(from..), b.get(..to)) else {
+                    continue;
+                };
+                if tail.is_empty() || head.is_empty() {
+                    continue;
+                }
+                for separator in ["", "."] {
+                    let joined = format!("{tail}{separator}{head}");
+                    let second = tail.len().saturating_add(separator.len());
+                    let across = self
+                        .found_joined(&joined)
+                        .into_iter()
+                        .find(|s| s.start < tail.len() && s.end > second);
+                    let Some(span) = across else {
+                        continue;
+                    };
+                    if let Some(c) = cuts.get_mut(i) {
+                        c.push(from.saturating_add(span.start)..a.len());
+                    }
+                    if let Some(c) = cuts.get_mut(j) {
+                        c.push(0..span.end.saturating_sub(second));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Values cut in three or more neighbouring parts (an address octet by octet): the parts
+    /// a finding touches go whole.
+    fn cut_in_more(&self, parts: &[&str], cuts: &mut [Vec<Range<usize>>]) {
+        for start in 0..parts.len() {
+            for width in 3..=SPLIT_CHAIN {
+                let Some(run) = parts.get(start..start.saturating_add(width)) else {
+                    break;
+                };
+                let length: usize = run.iter().map(|p| p.len().saturating_add(1)).sum();
+                if length > SPLIT_JOINED {
+                    break;
+                }
+                for separator in ["", "."] {
+                    let joined = run.join(separator);
+                    // Where each part stands in the joined text.
+                    let mut at = 0usize;
+                    let places: Vec<Range<usize>> = run
+                        .iter()
+                        .map(|p| {
+                            let place = at..at.saturating_add(p.len());
+                            at = place.end.saturating_add(separator.len());
+                            place
+                        })
+                        .collect();
+                    for span in self.found_joined(&joined) {
+                        let touched: Vec<usize> = places
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| p.start < span.end && span.start < p.end)
+                            .map(|(k, _)| k)
+                            .collect();
+                        if touched.len() < 3 {
+                            continue;
+                        }
+                        for k in touched {
+                            let index = start.saturating_add(k);
+                            if let (Some(c), Some(p)) = (cuts.get_mut(index), parts.get(index)) {
+                                c.push(0..p.len());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Whether the network `addr/prefix`, written as `form`, holds a sensor address.
@@ -533,6 +694,125 @@ mod tests {
             f.scrub("NT 10.0; 10.5; 10.592137"),
             "NT 10.0; [redacted]; [redacted]"
         );
+    }
+
+    #[test]
+    fn a_value_cut_between_fields_is_found() {
+        let mut p = OpsecPolicy::none();
+        p.sensor_networks = vec![Cidr::parse("198.51.100.10").unwrap()];
+        p.sensitive_strings = vec!["edge-fw-01".into()];
+        let f = p.compile();
+        for (doc, expected) in [
+            (
+                json!({"a": "host 198.51.", "b": "100.10 up"}),
+                json!({"a": "host [redacted]", "b": "[redacted] up"}),
+            ),
+            (
+                json!(["name edge-", "fw-01 end"]),
+                json!(["name [redacted]", "[redacted] end"]),
+            ),
+            (
+                json!(["198", "51", "100", "10", "x"]),
+                json!(["[redacted]", "[redacted]", "[redacted]", "[redacted]", "x"]),
+            ),
+            (
+                json!({"octets": [198, 51, 100, 10]}),
+                json!({"octets": ["[redacted]", "[redacted]", "[redacted]", "[redacted]"]}),
+            ),
+        ] {
+            assert_eq!(f.apply(&doc), expected, "{doc}");
+        }
+        // Ordinary numbers and words side by side are left alone.
+        let ordinary = json!({"counts": [198, 52, 100, 10], "a": "198.51.", "b": "101.10",
+            "ports": ["443", "80", "22"], "words": ["edge", "of", "fw", "01"]});
+        assert_eq!(f.apply(&ordinary), ordinary);
+    }
+
+    proptest::proptest! {
+        /// A name cut anywhere into parts that stand side by side does not get out, not even
+        /// in part.
+        #[test]
+        fn a_value_cut_into_parts_is_found(
+            cuts in proptest::collection::btree_set(1usize..10, 1..5),
+            before in 0usize..3,
+            after in 0usize..3,
+        ) {
+            let name = "edge-fw-01";
+            let mut p = OpsecPolicy::none();
+            p.sensitive_strings = vec![name.into()];
+            let mut parts = Vec::new();
+            let mut at = 0;
+            for cut in cuts.iter().copied().chain([name.len()]) {
+                parts.push(&name[at..cut]);
+                at = cut;
+            }
+            let mut values: Vec<Value> = (0..before).map(|_| json!("zz")).collect();
+            values.extend(parts.iter().map(|part| json!(part)));
+            values.extend((0..after).map(|_| json!("zz")));
+            let out = p.compile().apply(&Value::Array(values));
+            for (i, value) in out.as_array().unwrap().iter().enumerate() {
+                let text = value.as_str().unwrap();
+                if (before..before + parts.len()).contains(&i) {
+                    proptest::prop_assert!(text.contains(REDACTED), "{parts:?}: {out}");
+                } else {
+                    proptest::prop_assert_eq!(text, "zz");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_past_a_bound_is_replaced() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use std::io::Write as _;
+
+        let mut p = OpsecPolicy::none();
+        p.sensitive_strings = vec!["edge-fw-01".into()];
+        let f = p.compile();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&vec![b'a'; crate::spellings::MAX_INFLATED + 1])
+            .unwrap();
+        let bomb = STANDARD.encode(gz.finish().unwrap());
+        assert_eq!(
+            f.scrub(&format!("body {bomb} end")),
+            "body [redacted] end",
+            "{}",
+            bomb.len()
+        );
+        // More text than the readings may take: all of it.
+        let big = "%2541 ".repeat(crate::spellings::MAX_DERIVED_BYTES / 5);
+        assert_eq!(f.scrub(&big), REDACTED);
+    }
+
+    #[test]
+    fn a_range_that_holds_a_sensor_is_cut() {
+        let mut p = OpsecPolicy::none();
+        p.sensor_networks = vec![
+            Cidr::parse("198.51.100.10").unwrap(),
+            Cidr::parse("2001:db8::20").unwrap(),
+        ];
+        let f = p.compile();
+        for (text, expected) in [
+            ("scan 198.51.100.1-20 now", "scan [redacted] now"),
+            ("198.51.100.1-198.51.100.200", "[redacted]"),
+            ("198.51.100.1 - 198.51.100.200", "[redacted]"),
+            ("nmap 198.51.99-101.* -p 22", "nmap [redacted] -p 22"),
+            ("nmap 198.51.100.*", "nmap [redacted]"),
+            ("2001:db8::1-ff", "[redacted]"),
+            ("2001:db8::1-2001:db8::ffff", "[redacted]"),
+        ] {
+            assert_eq!(f.scrub(text), expected, "{text}");
+        }
+        for text in [
+            "198.51.100.11-20",
+            "198.51.101.1-198.51.101.200",
+            "version 4.2.1-20 of 1.2.3-4",
+            "nmap *.*.*.*",
+            "2001:db8::100-2001:db8::1ff",
+        ] {
+            assert_eq!(f.scrub(text), text);
+        }
     }
 
     #[test]

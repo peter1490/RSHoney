@@ -1,0 +1,185 @@
+* NAMESPACE (("" ".")) NIL NIL
+3 OK Namespace completed (0.001 + 0.000 secs).
+* LIST (\HasNoChildren \Trash) "." Trash
+* LIST (\HasChildren) "." Archive
+* LIST (\HasNoChildren) "." Archive.2025
+* LIST (\HasNoChildren \Sent) "." Sent
+* LIST (\HasNoChildren \Drafts) "." Drafts
+* LIST (\HasNoChildren \Junk) "." Junk
+* LIST (\HasNoChildren) "." INBOX
+4 OK List completed (0.001 + 0.000 secs).
+* FLAGS (\Answered \Flagged \Deleted \Seen \Draft $Forwarded)
+* OK [PERMANENTFLAGS (\Answered \Flagged \Deleted \Seen \Draft $Forwarded \*)] Flags permitted.
+* 6 EXISTS
+* 0 RECENT
+* OK [UNSEEN 3] First unseen.
+* OK [UIDVALIDITY 1773650001] UIDs valid
+* OK [UIDNEXT 8] Predicted next UID
+5 OK [READ-WRITE] Select completed (0.001 + 0.000 secs).
+* 1 FETCH (UID 1 FLAGS (\Seen))
+* 2 FETCH (UID 2 FLAGS (\Answered \Seen))
+* 3 FETCH (UID 3 FLAGS ())
+* 4 FETCH (UID 5 FLAGS (\Flagged \Seen))
+* 5 FETCH (UID 6 FLAGS (\Seen $Forwarded))
+* 6 FETCH (UID 7 FLAGS ())
+6 OK Fetch completed (0.001 + 0.000 secs).
+* 1 FETCH (UID 1 BODY[] {587}
+Return-Path: <mlopez@northwind-trading.example>
+Delivered-To: jsmith@northwind-trading.example
+Date: Mon, 16 Mar 2026 09:14:02 +0000
+From: Maria Lopez <mlopez@northwind-trading.example>
+To: John Smith <jsmith@northwind-trading.example>
+Subject: Welcome to the new mail server
+Message-ID: <20260316091402.A1B2@northwind-trading.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=us-ascii
+Content-Transfer-Encoding: 7bit
+
+Hi John,
+
+The mail migration finished over the weekend. Your folders should look the
+same as before. Tell me if anything is missing.
+
+Maria
+)
+* 2 FETCH (UID 2 BODY[] {992}
+Return-Path: <mlopez@northwind-trading.example>
+Date: Tue, 17 Mar 2026 14:02:51 +0000
+From: Maria Lopez <mlopez@northwind-trading.example>
+To: John Smith <jsmith@northwind-trading.example>
+Cc: Logistics <logistics@northwind-trading.example>, ops@northwind-trading.example
+Subject: Q3 shipping schedule
+Message-ID: <20260317140251.C3D4@northwind-trading.example>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="=_alt-7f3a"
+
+This is a message with several parts in MIME format.
+
+--=_alt-7f3a
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+John,
+
+Please check the Q3 shipping schedule before Friday =E2=80=93 the Rotterda=
+m slot moved.
+
+Maria
+
+--=_alt-7f3a
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+<html><body><p>John,</p>
+<p>Please check the Q3 shipping schedule before Friday =E2=80=93 the Rotte=
+rdam slot moved.</p>
+<p>Maria</p></body></html>
+
+--=_alt-7f3a--
+)
+* 3 FETCH (UID 3 BODY[] {966}
+Return-Path: <accounts@fabrikam.example>
+Date: Wed, 18 Mar 2026 08:45:10 +0100
+From: "Fabrikam Accounts" <accounts@fabrikam.example>
+Sender: billing@fabrikam.example
+Reply-To: accounts@fabrikam.example
+To: jsmith@northwind-trading.example
+Subject: Invoice 2026-118
+Message-ID: <20260318074510.99F1@fabrikam.example>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="----=_Part_118"
+
+------=_Part_118
+Content-Type: text/plain; charset=us-ascii
+Content-Disposition: inline
+
+Dear Mr Smith,
+
+Please find attached invoice 2026-118 for the March delivery.
+
+------=_Part_118
+Content-Type: application/pdf; name="invoice-2026-118.pdf"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="invoice-2026-118.pdf"; size=190
+
+JVBERi0xLjQKJSBGaWN0aW9uYWwgaW52b2ljZSBkb2N1bWVudCBmb3IgdGhlIGxhYiBtYWlsYm94
+CjEgMCBvYmogPDwgL1R5cGUgL0NhdGFsb2cgPj4gZW5kb2JqCnRyYWlsZXIgPDwgL1Jvb3QgMSAw
+IFIgPj4KJSVFT0YK
+
+------=_Part_118--
+)
+* 4 FETCH (UID 5 BODY[] {973}
+Return-Path: <mlopez@northwind-trading.example>
+Date: Thu, 19 Mar 2026 16:30:00 +0000
+From: Maria Lopez <mlopez@northwind-trading.example>
+To: John Smith <jsmith@northwind-trading.example>
+Subject: Fwd: supplier quote
+Message-ID: <20260319163000.E5F6@northwind-trading.example>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="fwd-2026-0319"
+
+--fwd-2026-0319
+Content-Type: text/plain; charset=us-ascii
+
+FYI, the quote we talked about is attached.
+
+--fwd-2026-0319
+Content-Type: message/rfc822
+Content-Disposition: inline
+
+Date: Thu, 19 Mar 2026 10:11:12 +0000
+From: Ahmed Hassan <ahassan@tailwind-supplies.example>
+To: Maria Lopez <mlopez@northwind-trading.example>
+Subject: supplier quote
+Message-ID: <20260319101112.7777@tailwind-supplies.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=us-ascii
+
+Hello Maria,
+
+Our price for 400 pallet wraps is 3.10 per unit, valid for 30 days.
+
+Regards,
+Ahmed
+
+--fwd-2026-0319--
+)
+7 OK Fetch completed (0.001 + 0.000 secs).
+8 OK Fetch completed (0.001 + 0.000 secs).
+9 OK Fetch completed (0.001 + 0.000 secs).
+10 OK Fetch completed (0.001 + 0.000 secs).
+* 5 FETCH (UID 6 BODY[] {495}
+Return-Path: <jdupont@contoso.example>
+Date: Fri, 20 Mar 2026 11:05:33 +0100
+From: =?UTF-8?Q?Jos=C3=A9_Dupont?= <jdupont@contoso.example>
+To: =?utf-8?B?Sm9obiBTbWl0aA==?= <jsmith@northwind-trading.example>
+Subject: =?UTF-8?B?UsOpdW5pb24gZGUgbOKAmcOpcXVpcGU=?=
+Message-ID: <20260320100533.0a0b@contoso.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+Bonjour John,
+
+La réunion est déplacée à mardi. Merci de confirmer.
+
+José
+)
+* 6 FETCH (UID 7 BODY[] {527}
+Return-Path: <ops@northwind-trading.example>
+Date: Mon, 23 Mar 2026 07:58:41 +0000
+From: Operations <ops@northwind-trading.example>
+To: John Smith <jsmith@northwind-trading.example>
+Subject: Re: Q3 shipping schedule
+Message-ID: <20260323075841.1122@northwind-trading.example>
+In-Reply-To: <20260317140251.C3D4@northwind-trading.example>
+References: <20260317140251.C3D4@northwind-trading.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=us-ascii
+
+Confirmed with the haulier: Rotterdam loads on the 6th.
+)
+11 OK Fetch completed (0.001 + 0.000 secs).
+12 OK Fetch completed (0.001 + 0.000 secs).
+* BYE Logging out
+13 OK Logout completed (0.004 + 0.000 + 0.003 secs).

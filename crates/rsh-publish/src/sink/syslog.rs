@@ -1,25 +1,41 @@
-//! Syslog (RFC 5424) over TCP or TLS with octet-counting framing (RFC 6587 §3.4.1, RFC 5425),
-//! with an optional CEF body.
+//! Syslog (RFC 5424) over TCP or TLS with octet-counting framing (RFC 6587 §3.4.1, RFC 5425)
+//! or over RELP, with an optional CEF body.
 //!
 //! Message: `<PRI>1 TIMESTAMP HOSTNAME APP-NAME PROCID MSGID [SD-ID name="value"...] MSG`.
 //! Header fields are restricted to printable US-ASCII and their RFC length limits; PARAM-VALUEs
 //! escape `"`, `\` and `]`; MSG never contains raw control characters or line breaks, so neither
-//! framing nor a downstream line-based parser can be confused by attacker input. Each frame is
-//! `LEN SP MSG`.
+//! framing nor a downstream line-based parser can be confused by attacker input. An
+//! octet-counted frame is `LEN SP MSG`; a RELP frame carries MSG as the data of a `syslog`
+//! command.
 //!
 //! The connection is kept open between batches and re-established after an error. Messages of a
-//! batch already written before an error are not re-sent on retry.
+//! batch already delivered before an error are not re-sent on retry.
+//!
+//! **What "delivered" means depends on the transport.** Syslog over TCP or TLS has no
+//! acknowledgement: a message is counted once the operating system has taken its bytes, and
+//! what a connection still holds when it breaks is lost. The sink narrows this by looking at a
+//! kept connection before writing to it, so that a collector that closed or restarted between
+//! two batches does not take the next one with it; what is in flight when the connection breaks
+//! can still be lost. RELP ([`SyslogTransport::Relp`]) has the collector answer every message,
+//! and a message is counted only then: nothing is lost, and a message whose answer was lost is
+//! sent again (at least once). Use RELP where every alert has to arrive.
 
 use std::collections::BTreeMap;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rsh_base::{BoxFuture, Env};
+use rustls::pki_types::pem::PemObject as _;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
-use super::http::{TlsTrust, rustls_client_config};
+use super::http::{Identity, TlsTrust, client_config};
+use super::relp;
 use super::{
     Batch, DeliveryError, DeliveryItem, Progress, Receipt, ResponseClass, Sink, SinkConfigError,
     template_context,
@@ -29,6 +45,42 @@ use crate::destination::validate_stream_host;
 use crate::escape;
 use crate::template::{Escaper, RenderContext, Template};
 use crate::timestamp::Timestamp;
+
+/// The certificate a client presents, for a collector that asks for one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientIdentity {
+    /// PEM file with the certificate, then any intermediates.
+    pub certificate_file: PathBuf,
+    /// PEM file with its private key.
+    pub key_file: PathBuf,
+}
+
+impl ClientIdentity {
+    /// Reads both files.
+    fn load(&self) -> Result<Identity, SinkConfigError> {
+        let read = |path: &Path| {
+            let mut pem = Vec::new();
+            std::fs::File::open(path)
+                .and_then(|f| f.take(MAX_PEM).read_to_end(&mut pem))
+                .map_err(|e| SinkConfigError::Tls(format!("{}: {e}", path.display())))?;
+            Ok::<_, SinkConfigError>(pem)
+        };
+        let chain = CertificateDer::pem_slice_iter(&read(&self.certificate_file)?)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SinkConfigError::Tls(format!("client certificate: {e}")))?;
+        if chain.is_empty() {
+            return Err(SinkConfigError::Tls("no certificate in PEM".into()));
+        }
+        // The error names no byte of the key file.
+        let key = PrivateKeyDer::from_pem_slice(&read(&self.key_file)?)
+            .map_err(|_| SinkConfigError::Tls("no private key in the key file".into()))?;
+        Ok((chain, key))
+    }
+}
+
+/// Largest certificate or key file read.
+const MAX_PEM: u64 = 1 << 20;
 
 /// Transport.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +96,22 @@ pub enum SyslogTransport {
         /// Trust settings.
         #[serde(default)]
         trust: TlsTrust,
+    },
+    /// RELP over plain TCP: every message is acknowledged by the collector. Alerts travel in
+    /// clear: use only on a protected segment.
+    Relp,
+    /// RELP over TLS.
+    RelpTls {
+        /// Name to verify in the certificate (defaults to the host).
+        #[serde(default)]
+        server_name: Option<String>,
+        /// Trust settings.
+        #[serde(default)]
+        trust: TlsTrust,
+        /// Certificate to present. rsyslog's `imrelp` asks for one unless it is set up not
+        /// to.
+        #[serde(default)]
+        identity: Option<ClientIdentity>,
     },
 }
 
@@ -198,7 +266,43 @@ enum Body {
     },
 }
 
-type Conn = Box<dyn AsyncWrite + Send + Unpin>;
+/// A connection to the collector.
+trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
+
+type Conn = Box<dyn Stream>;
+
+/// A kept connection, and how it is spoken to.
+enum Link {
+    Framed(Conn),
+    Relp(relp::Session<Conn>),
+}
+
+impl Link {
+    /// Whether the collector has closed, or said something it was not asked: nothing is
+    /// expected from it between two batches.
+    async fn is_dead(&mut self) -> bool {
+        // Lets the runtime take in what has arrived since the last batch.
+        tokio::task::yield_now().await;
+        let stream = match self {
+            Link::Framed(stream) => stream,
+            Link::Relp(session) => {
+                if session.has_unread() {
+                    return true;
+                }
+                session.stream()
+            }
+        };
+        std::future::poll_fn(|cx| {
+            let mut byte = [0u8; 1];
+            let mut buf = ReadBuf::new(&mut byte);
+            // One look: an end of stream, an error or unasked bytes all end this connection.
+            std::task::Poll::Ready(Pin::new(&mut *stream).poll_read(cx, &mut buf).is_ready())
+        })
+        .await
+    }
+}
 
 /// The syslog sink.
 pub struct SyslogSink {
@@ -209,7 +313,7 @@ pub struct SyslogSink {
         tokio_rustls::TlsConnector,
         rustls::pki_types::ServerName<'static>,
     )>,
-    conn: tokio::sync::Mutex<Option<Conn>>,
+    conn: tokio::sync::Mutex<Option<Link>>,
     progress: Progress,
     env: Arc<dyn Env>,
 }
@@ -222,6 +326,26 @@ impl std::fmt::Debug for SyslogSink {
             .field("port", &self.cfg.port)
             .finish()
     }
+}
+
+/// The TLS connector and the name to verify.
+fn tls_connector(
+    host: &str,
+    server_name: Option<&str>,
+    trust: &TlsTrust,
+    identity: Option<Identity>,
+) -> Result<
+    (
+        tokio_rustls::TlsConnector,
+        rustls::pki_types::ServerName<'static>,
+    ),
+    SinkConfigError,
+> {
+    let config = client_config(trust, &[], identity)?;
+    let name = server_name.unwrap_or(host).to_owned();
+    let name = rustls::pki_types::ServerName::try_from(name)
+        .map_err(|_| SinkConfigError::Tls("invalid server name".into()))?;
+    Ok((tokio_rustls::TlsConnector::from(Arc::new(config)), name))
 }
 
 /// Length of the header with NILVALUE structured data: `<PRI>1 TIMESTAMP HOST APP - MSGID -`.
@@ -297,13 +421,25 @@ impl SyslogSink {
             }
         };
         let tls = match &cfg.transport {
-            SyslogTransport::Tcp => None,
-            SyslogTransport::Tls { server_name, trust } => {
-                let rc = rustls_client_config(trust, &[])?;
-                let name = server_name.clone().unwrap_or_else(|| cfg.host.clone());
-                let sn = rustls::pki_types::ServerName::try_from(name)
-                    .map_err(|_| SinkConfigError::Tls("invalid server name".into()))?;
-                Some((tokio_rustls::TlsConnector::from(Arc::new(rc)), sn))
+            SyslogTransport::Tcp | SyslogTransport::Relp => None,
+            SyslogTransport::Tls { server_name, trust } => Some(tls_connector(
+                &cfg.host,
+                server_name.as_deref(),
+                trust,
+                None,
+            )?),
+            SyslogTransport::RelpTls {
+                server_name,
+                trust,
+                identity,
+            } => {
+                let identity = identity.as_ref().map(ClientIdentity::load).transpose()?;
+                Some(tls_connector(
+                    &cfg.host,
+                    server_name.as_deref(),
+                    trust,
+                    identity,
+                )?)
             }
         };
         Ok(Self {
@@ -424,51 +560,75 @@ impl SyslogSink {
         }
     }
 
+    async fn open(&self) -> Result<Link, DeliveryError> {
+        let conn = self.connect().await?;
+        Ok(match self.cfg.transport {
+            SyslogTransport::Tcp | SyslogTransport::Tls { .. } => Link::Framed(conn),
+            SyslogTransport::Relp | SyslogTransport::RelpTls { .. } => {
+                let deadline = Duration::from_millis(self.cfg.write_timeout_ms);
+                Link::Relp(relp::Session::open(conn, deadline).await?)
+            }
+        })
+    }
+
     async fn send(&self, batch: &Batch) -> Result<Receipt, DeliveryError> {
         let mut guard = self.conn.lock().await;
-        if guard.is_none() {
-            *guard = Some(self.connect().await?);
+        if let Some(link) = guard.as_mut()
+            && link.is_dead().await
+        {
+            *guard = None;
         }
+        // Taken out while in use: a batch that is abandoned half-way leaves no connection
+        // behind in an unknown state.
+        let mut link = match guard.take() {
+            Some(link) => link,
+            None => self.open().await?,
+        };
         let start = self.progress.get(&batch.id);
         let now = Timestamp::now(self.env.as_ref());
+        let messages = batch
+            .items
+            .iter()
+            .skip(start)
+            .map(|item| self.message(batch, item, now));
         let mut bytes = 0usize;
-        let mut sent = 0usize;
-        let deadline = Duration::from_millis(self.cfg.write_timeout_ms);
-        for (i, item) in batch.items.iter().enumerate().skip(start) {
-            let msg = self.message(batch, item, now);
-            let frame = format!("{} {msg}", msg.len());
-            let Some(conn) = guard.as_mut() else {
-                return Err(DeliveryError::transient(
-                    ResponseClass::Connect,
-                    "no connection",
-                ));
-            };
-            let write = async {
-                conn.write_all(frame.as_bytes()).await?;
-                conn.flush().await
-            };
-            match tokio::time::timeout(deadline, write).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => {
-                    *guard = None;
-                    return Err(DeliveryError::transient(
-                        ResponseClass::Protocol,
-                        "write failed",
-                    ));
-                }
-                Err(_) => {
-                    *guard = None;
-                    return Err(DeliveryError::transient(
-                        ResponseClass::Timeout,
-                        "write timed out",
-                    ));
+        match &mut link {
+            Link::Framed(conn) => {
+                let deadline = Duration::from_millis(self.cfg.write_timeout_ms);
+                for (i, msg) in messages.enumerate() {
+                    let frame = format!("{} {msg}", msg.len());
+                    let write = async {
+                        conn.write_all(frame.as_bytes()).await?;
+                        conn.flush().await
+                    };
+                    match tokio::time::timeout(deadline, write).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => {
+                            return Err(DeliveryError::transient(
+                                ResponseClass::Protocol,
+                                "write failed",
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(DeliveryError::transient(
+                                ResponseClass::Timeout,
+                                "write timed out",
+                            ));
+                        }
+                    }
+                    bytes = bytes.saturating_add(frame.len());
+                    self.progress
+                        .set(&batch.id, start.saturating_add(i).saturating_add(1));
                 }
             }
-            bytes = bytes.saturating_add(frame.len());
-            sent = sent.saturating_add(1);
-            self.progress.set(&batch.id, i.saturating_add(1));
+            Link::Relp(session) => {
+                let taken = |n: usize| self.progress.set(&batch.id, start.saturating_add(n));
+                bytes = session.deliver(messages, taken).await?;
+            }
         }
+        *guard = Some(link);
         self.progress.clear(&batch.id);
+        let sent = batch.items.len().saturating_sub(start);
         Ok(Receipt::new(None, sent, batch.items.len(), bytes))
     }
 }

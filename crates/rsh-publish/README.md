@@ -26,10 +26,10 @@ Two rules drive the design:
 | `indicator`, `net`, `timestamp` | Typed indicators (address, network, URL, domain, file hash, client fingerprint), canonicalisation, protected ranges, millisecond timestamps |
 | `policy`, `compiler`, `diff` | `FeedPolicy` (serde), `FeedCompiler` (guard rails, merge, aggregation, caps), deterministic `CompiledFeed`, `diff` |
 | `format::{plain, csv, jsonl, stix, misp}` | Pure renderers driven by descriptors |
-| `taxii` | TAXII 2.1 server as pure functions: read-only `handle(cfg, store, request)`, and `handle_request(cfg, write_cfg, store, auth, request, now)` with POST of objects, status resources and a `TaxiiAuth` hook (`TokenAuth`: Bearer or Basic, SHA-256 token digests, per-collection grants); in-memory store |
-| `psl` | Public-suffix list read from an operator-supplied file (`FeedPolicy::public_suffix`); no list is embedded |
+| `taxii` | TAXII 2.1 server as pure functions: read-only `handle(cfg, store, request)` (objects, manifest, versions), and `handle_request(cfg, write_cfg, store, auth, request, now)` with POST of objects, DELETE, status resources and a `TaxiiAuth` hook (`TokenAuth`: Bearer or Basic, SHA-256 token digests, per-collection grants); in-memory store |
+| `psl` | Public-suffix list read from an operator-supplied file (`FeedPolicy::public_suffix`) and read again when it changes; no list is embedded, `scripts/fetch-public-suffix-list.sh` fetches one |
 | `escape`, `template` | Per-format escapers; a small safe template language (`{{ path \| filter }}`) |
-| `sink::{webhook, intake, syslog, chat, paging, file}` | One `Sink` trait. HTTP goes through reqwest with rustls only; syslog uses RFC 5424 with octet counting over TCP or TLS, and optional CEF |
+| `sink::{webhook, intake, syslog, chat, paging, file}` | One `Sink` trait. HTTP goes through reqwest with rustls only; syslog uses RFC 5424 with octet counting over TCP or TLS, or RELP (plain or TLS), and optional CEF |
 | `delivery` | Sans-IO `Lane` per destination (bounded queue, batching, backoff with jitter, `Retry-After`, circuit breaker, token bucket) plus the `DeliveryEngine` tokio driver: dead letters, audit log, drain. `delivery::durable`: file-backed `FileDeadLetters` (journal, replay, compaction) and `FileDeliveryLog` (rotated JSON lines) |
 | `delivery::outbox` | A durable queue for destinations created at run time: entries in an `OutboxStore` the caller provides, claims with an expiry (at least once, shared by several processes), retry, dead letters with `retry`, one entry per destination in flight, a bound on what waits for one destination, events that are sent first and given up last |
 | `egress` | `EgressPolicy` and `GuardedHttps` for user-named URLs: HTTPS only, every resolved address checked (an IPv4 address carried in an IPv6 one included), the connection pinned to them, no redirect or proxy |
@@ -60,7 +60,10 @@ let auth = TokenAuth::new(&TokenAuthConfig { realm, principals })?;  // or impl 
 taxii::handle_request(&taxii_cfg, &TaxiiWriteConfig::default(), &mut store, &auth,
     &TaxiiHttpRequest { method, path, query, accept, content_type, authorization, body }, now);
 // Public suffixes: FeedPolicy { public_suffix: Some(PublicSuffixPolicy { file, sha256, .. }), .. }
-FeedCompiler::new(policy)?.with_public_suffix_list(Arc::new(PublicSuffixList::load(&p)?));
+// `FeedCompiler::new` follows the file; `compiler.public_suffix_file()` gives the handle
+// (`current()`, `last_error()`), which can be shared with another compiler:
+FeedCompiler::new(policy)?.with_public_suffix_file(Arc::new(PublicSuffixFile::open(p)?));
+FeedCompiler::new(policy)?.with_public_suffix_list(Arc::new(PublicSuffixList::load(&p)?)); // fixed
 
 // Delivery
 let engine = DeliveryEngine::start(vec![DestinationSpec { sink, opsec, policy, min_severity, kinds }],
@@ -92,7 +95,9 @@ let policy = OutboxPolicy { max_waiting: 500, urgent_events, ..OutboxPolicy::def
 let outbox = Outbox::new(store, transport, env, policy);             // store: impl OutboxStore
 
 // Protected values in free text
-for reading in spellings::Reading::all(text) {
+let read = spellings::Reading::read(text);       // read.unread: what is past a bound
+spans.extend(read.unread);                       // treat it as protected
+for reading in read.readings {                   // or Reading::all(text), the readings only
     let found = spellings::needle_spans(reading.text(), &needles)    // names, lower case, longest first
         .into_iter()
         .chain(spellings::address_spans(reading.text(), &|addr, prefix, form| holds(addr, prefix, form)));
@@ -226,17 +231,29 @@ map only, never from the document. Filters: `default`, `truncate`, `upper`, `low
   writes address and port, as `in-addr.arpa`, `ip6.arpa` or `.ipv6-literal.net` names, and
   every spelling of an IPv6 address, with a port after it or not. An escape right before an
   address does not hide it. A network written with its length (`/24` to `/31`, `/64` to `/127`)
-  is replaced when it holds a protected address. Escaping is undone at most
-  `MAX_DECODE_PASSES` (3) times.
+  is replaced when it holds a protected address, and so is a range (`a.b.c.1-20`, address
+  to address, the octet ranges and wildcards of `nmap`, IPv6 ranges). Escaping is undone at
+  most `MAX_DECODE_PASSES` (3) times. Names are also found as punycode (`xn--`) and with the
+  capitals of other alphabets, and a value cut by a line break, or by blanks next to a
+  separator, is read joined.
 - **Encoded text.** Base64 (the NTLM and SPNEGO messages and Basic credentials of HTTP headers
-  and mail logins, padded or not) and hexadecimal text (digits together, or bytes a blank or a
-  colon apart) are decoded once and read the same way, UTF-16LE included. A finding replaces
-  the whole encoded run. A run of either with nothing protected inside is left as it is.
+  and mail logins; standard or URL alphabet, padded or not, broken into lines or not),
+  hexadecimal text (digits together, or bytes a blank or a colon apart) and gzip bodies are
+  decoded, up to `MAX_ENCODING_DEPTH` (3) of these one inside another, and read the same way,
+  UTF-16 in either byte order included (text in the Latin, Greek, Cyrillic, Armenian, Hebrew
+  and Arabic scripts). A finding replaces the whole encoded run, or, in a run where an NTLM
+  message starts later on, the part from the message on. A run of either with nothing protected inside is left as it is.
   Decoded bytes are read stretch by stretch, so a name with accents keeps them whatever bytes
   that are no text stand around it.
   An NTLM message is also read from where its marker stands inside a run, once for each of the
   four alignments, so the work grows with the length of the text and not with the number of
   markers in it.
+- **Bounds of the reader.** One text gives at most `MAX_DERIVED_BYTES` (8 MiB) of further
+  readings and a gzip body at most `MAX_INFLATED` (1 MiB). What is past a bound is reported
+  as unread (`Readings::unread`), and the opsec filter replaces it rather than let it pass.
+- **Values cut between fields.** The filter also joins the strings and numbers of one object
+  or array: pairs in both orders (up to 24 parts, neighbours beyond) and runs of up to 8
+  neighbours, joined with nothing or a dot, and replaces the parts of a protected value.
 - **Wide networks.** An address with fewer than four numbers, one integer, 32 hexadecimal
   digits and octets in reverse order are also how versions, sizes, digests and other hosts are
   written. They count for a protected host and for a network of `/24` or longer (`/64` in
@@ -286,7 +303,12 @@ map only, never from the document. Filters: `default`, `truncate`, `upper`, `low
 Verified against a local mock only:
 
 - HTTP: axum on port 0;
-- syslog: a TCP listener, and a TLS listener with an rcgen certificate;
+- syslog: a TCP listener, a TLS listener with an rcgen certificate, and a fake RELP
+  collector that stops answering, refuses or drops the connection;
+- RELP against rsyslog 8.2504.0 with `imrelp` (Debian trixie, `tests/relp/Dockerfile`),
+  plain and over TLS with client and server certificates, through a restart between two
+  batches and one in the middle of a batch of 20000 messages (`tests/relp_rsyslog.rs`,
+  `SKIPPED` without the image);
 - file sink: a temporary directory.
 
 Nothing has been checked against a real product. In particular, these are **assumptions**:
@@ -299,8 +321,14 @@ Nothing has been checked against a real product. In particular, these are **assu
   RSHoney's own convention.
 - **Package signatures.** `manifest.sig` (Ed25519 over a domain-separated manifest) is
   RSHoney's own convention, not a standard signature container.
-- **TAXII writes.** The POST envelope, the `202` status resource and the status endpoint
-  follow the TAXII 2.1 specification as read, not a capture from a TAXII client or server.
+- **TAXII, against the OASIS client and reference server.** `tests/taxii_conformance.rs`
+  drives this server and medallion 3.0.0 with taxii2-client 2.3.0 through the same
+  additions, version filters, pages, manifests, versions, deletions and permission cases,
+  and compares what the client saw. The image is built by `tests/taxii/build.sh`; without it
+  the test prints `SKIPPED`. The differences are listed in the test, each with the clause of
+  TAXII 2.1 it follows: an exact duplicate is not a failure (§5.4); the versions resource is
+  in the order versions were added (§3.5); a deleted version or object answers 404, and a
+  `DELETE` without `match[version]` removes every version (§5.7).
 - **Public-suffix matching** follows the publisher's documented algorithm (exceptions,
   wildcards, implicit `*`); it has not been run against the published list.
 - **STIX.**
@@ -318,29 +346,39 @@ Nothing has been checked against a real product. In particular, these are **assu
 
 ## Known gaps
 
-- **Syslog over TCP/TLS has no application acknowledgement.** Bytes accepted by the kernel just
-  before the peer drops the connection can be lost, so syslog is not strictly at-least-once.
+- **Syslog over TCP/TLS has no application acknowledgement.** A connection the collector
+  closed between two batches is noticed before writing, but bytes in flight when a connection
+  breaks can still be lost: these transports are not strictly at-least-once. Use the `relp` or
+  `relp_tls` transport where every alert has to arrive. RELP is at least once: a message
+  whose answer was lost is sent again. `relp_tls` presents a client certificate when
+  `identity: { certificate_file, key_file }` is set, which rsyslog's `imrelp` asks for unless
+  it is set up not to; `tls` has no client certificate. RELP compression is not offered.
 - **TLS provider.** rustls uses the `ring` provider, which has no post-quantum key exchange
   (its constructor is deprecated in rustls 0.23.48; used with `#[allow(deprecated)]`, as in
   sibling crates). Switching to `aws-lc-rs` would bring hybrid key exchange.
 - **Domain policy.** No public-suffix list is embedded: without an operator file
   (`public_suffix`), `min_domain_labels` (default 2) is the only guard against publishing a
-  registry-level domain. The list is read when the compiler is built, not watched.
-- **TAXII.** Writes are processed synchronously (statuses are always `complete`); no object
-  deletion, no versions other than STIX 2.1. `TokenAuth` covers Bearer and Basic only; rate
-  limiting of writers belongs to the HTTP layer. Pagination uses an opaque keyset cursor
-  (`next`).
+  registry-level domain. A followed file is looked at (time, size, identity) at each
+  compilation; a change that keeps all three would be missed. The list is fetched by the
+  operator (cron, a timer): nothing here opens a connection for it.
+- **TAXII.** Writes are processed synchronously (statuses are always `complete`), and STIX
+  2.1 is the only version stored. Deletion needs a store that implements
+  `TaxiiWriteStore::delete_objects` (the in-memory one does) and an HTTP layer that routes
+  `DELETE` and the `versions/` path. `TokenAuth` covers Bearer and Basic only; rate limiting
+  of writers belongs to the HTTP layer. Pagination uses an opaque keyset cursor (`next`).
 - **Packages.** Signing key management (rotation, revocation, distribution of trusted public
   keys) is the caller's; there is no trusted timestamp on signatures.
 - **Persistence.** `FileDeadLetters` and `FileDeliveryLog` write synchronously on the delivery
   path (small appends, optional sync per record; without `sync`, a power loss can lose or
-  reorder the last writes). Crash behaviour is tested by leaving the files as a killed process
-  would, not by killing one. The engine's queues are in memory: queued and re-queued items do
-  not survive a crash (use `delivery::outbox` for that). A database-backed store for many nodes
-  belongs to the integration crate.
-- **The spelling reader** does not undo base64 broken into lines (MIME bodies) or in the URL
-  alphabet, base64 or hexadecimal encoded twice, UTF-16BE or compressed bodies, does not know a range of addresses (`10.0.0.1-20`), does not join a value split over several
-  fields or across blanks, and does not know a name's other forms (punycode, an abbreviation,
-  a part of it).
+  reorder the last writes). `tests/crash.rs` kills a process that is writing both (SIGKILL,
+  five times at different points, with rotation and compaction going on) and reads the files
+  back; power loss is not simulated. The engine's queues are in memory: queued and re-queued
+  items do not survive a crash (use `delivery::outbox` for that). A database-backed store for
+  many nodes belongs to the integration crate.
+- **The spelling reader** does not undo compression other than gzip, an encoding nested more
+  than three deep, or encodings not listed above (base32, quoted-printable, ROT13,
+  encryption), nor UTF-16 text of other scripts (CJK among them) that the encoded bytes hold.
+  It does not join a value cut between different objects, or at a blank with no separator
+  beside it, and does not know an abbreviation of a name or a part of it.
 - **Engine time.** The engine waits on tokio time while lanes read `Env::monotonic`, because
   `rsh_base::Env` has no async sleep. Under a manual `TestEnv` clock, drive `Lane` directly.

@@ -12,10 +12,17 @@
 //! | `/{root}/collections/` | Collections |
 //! | `/{root}/collections/{id}/` | Collection |
 //! | `/{root}/collections/{id}/objects/` | Objects envelope (`added_after`, `limit`, `next`, `match[id]`, `match[type]`, `match[version]`) |
-//! | `/{root}/collections/{id}/objects/{object-id}/` | One object's versions |
+//! | `/{root}/collections/{id}/objects/{object-id}/` | One object (`added_after`, `limit`, `next`, `match[version]`) |
+//! | `/{root}/collections/{id}/objects/{object-id}/versions/` | The versions of one object |
 //! | `/{root}/collections/{id}/manifest/` | Manifest |
 //! | `POST /{root}/collections/{id}/objects/` | Add objects (envelope), [`handle_request`] only; answers `202` with a status resource |
+//! | `DELETE /{root}/collections/{id}/objects/{object-id}/` | Delete an object, or the versions `match[version]` names, [`handle_request`] only; needs both read and write |
 //! | `/{root}/status/{status-id}/` | Status of an earlier POST, for the principal that made it |
+//!
+//! `match[version]` takes `first`, `last` (the default), `all` or the versions themselves,
+//! several with commas. A `DELETE` without it removes every version of the object: after a
+//! successful delete a fetch of the object must not find it (TAXII 2.1 §5.7). The reference
+//! server medallion 3.0.0 removes only the latest version then.
 //!
 //! Pagination is keyset-based: `next` names the position after the last object returned, so
 //! pages stay consistent while objects are added.
@@ -210,6 +217,19 @@ pub trait TaxiiWriteStore: TaxiiStore {
 
     /// A number never returned before by this store (status identifiers derive from it).
     fn next_sequence(&mut self) -> u64;
+
+    /// Removes the objects of a collection with these (`id`, `version`) pairs, as
+    /// [`TaxiiStore::objects`] gives them, and returns how many were removed. `None` (the
+    /// default) for a store that does not delete: the request is answered `405`.
+    fn delete_objects(
+        &mut self,
+        root: &str,
+        collection: &Uuid,
+        versions: &[(String, String)],
+    ) -> Option<usize> {
+        let _ = (root, collection, versions);
+        None
+    }
 }
 
 /// An in-memory store.
@@ -293,7 +313,7 @@ impl MemoryStore {
                     .next()
                     .is_some_and(|(id, _)| *id == o.id)
             } else {
-                index.contains(&(o.id.clone(), o.version.clone()))
+                index.contains(&(o.id.clone(), canonical_version(&o.version)))
             };
             if duplicate {
                 out.push(Ok(false));
@@ -311,7 +331,7 @@ impl MemoryStore {
             {
                 unsorted = true;
             }
-            index.insert((o.id.clone(), o.version.clone()));
+            index.insert((o.id.clone(), canonical_version(&o.version)));
             list.push(o);
             out.push(Ok(true));
         }
@@ -322,6 +342,27 @@ impl MemoryStore {
         }
         out
     }
+}
+
+/// A version as it is compared: the time to the second, then the decimals without trailing
+/// zeros, so that `…:01Z` and `…:01.000Z` are one version and `…:01Z` is before `…:01.5Z`.
+/// Something that is not such a timestamp is compared as it is written.
+fn version_key(v: &str) -> (&str, &str) {
+    let Some(body) = v.strip_suffix('Z') else {
+        return (v, "");
+    };
+    match body.split_once('.') {
+        Some((seconds, fraction)) if fraction.bytes().all(|b| b.is_ascii_digit()) => {
+            (seconds, fraction.trim_end_matches('0'))
+        }
+        Some(_) => (v, ""),
+        None => (body, ""),
+    }
+}
+
+fn canonical_version(v: &str) -> String {
+    let (seconds, fraction) = version_key(v);
+    format!("{seconds}.{fraction}")
 }
 
 /// `modified`, else `created`, as declared by the object.
@@ -375,6 +416,30 @@ impl TaxiiWriteStore for MemoryStore {
         self.sequence = self.sequence.wrapping_add(1);
         self.sequence
     }
+
+    fn delete_objects(
+        &mut self,
+        root: &str,
+        collection: &Uuid,
+        versions: &[(String, String)],
+    ) -> Option<usize> {
+        let key = (root.to_owned(), *collection);
+        let doomed: BTreeSet<(&str, &str)> = versions
+            .iter()
+            .map(|(id, v)| (id.as_str(), v.as_str()))
+            .collect();
+        let Some(list) = self.collections.get_mut(&key) else {
+            return Some(0);
+        };
+        let before = list.len();
+        list.retain(|o| !doomed.contains(&(o.id.as_str(), o.version.as_str())));
+        if let Some(index) = self.index.get_mut(&key) {
+            for (id, v) in versions {
+                index.remove(&(id.clone(), canonical_version(v)));
+            }
+        }
+        Some(before.saturating_sub(list.len()))
+    }
 }
 
 fn respond(status: u16, content_type: &str, body: &Value) -> TaxiiResponse {
@@ -413,7 +478,7 @@ fn accept_ok(accept: Option<&str>) -> bool {
     })
 }
 
-/// Query parameters of an objects or manifest request.
+/// Query parameters of an objects, versions or manifest request.
 #[derive(Default)]
 struct Query {
     added_after: Option<Timestamp>,
@@ -422,15 +487,97 @@ struct Query {
     ids: Vec<String>,
     types: Vec<String>,
     version: VersionFilter,
+    spec_versions: Vec<String>,
+    /// The names of the parameters given.
+    seen: BTreeSet<String>,
 }
 
-#[derive(Default, PartialEq, Eq)]
-enum VersionFilter {
-    #[default]
-    Last,
-    First,
-    All,
+/// What `match[version]` asks for. Nothing at all means the latest version.
+#[derive(Default)]
+struct VersionFilter {
+    all: bool,
+    first: bool,
+    last: bool,
+    /// Versions named, as [`canonical_version`] writes them.
+    named: BTreeSet<String>,
 }
+
+impl VersionFilter {
+    fn parse(value: &str) -> Result<Self, &'static str> {
+        const BAD: &str = "match[version] takes first, last, all or timestamps, each once";
+        let mut out = Self::default();
+        for (n, v) in value.split(',').enumerate() {
+            if n >= MAX_NAMED_VERSIONS {
+                return Err("too many match values");
+            }
+            let new = match v {
+                "all" => !std::mem::replace(&mut out.all, true),
+                "first" => !std::mem::replace(&mut out.first, true),
+                "last" => !std::mem::replace(&mut out.last, true),
+                _ if v.len() <= 64 && Timestamp::parse_rfc3339(v).is_ok() => {
+                    out.named.insert(canonical_version(v))
+                }
+                _ => false,
+            };
+            if !new {
+                return Err(BAD);
+            }
+        }
+        if out.all && (out.first || out.last || !out.named.is_empty()) {
+            return Err("match[version]=all takes no other value");
+        }
+        Ok(out)
+    }
+
+    /// Whether only particular versions are asked for.
+    fn only_named(&self) -> bool {
+        !self.all && !self.first && !self.last && !self.named.is_empty()
+    }
+
+    /// The objects asked for, in their order.
+    fn select<'s>(&self, objects: Vec<&'s StoredObject>) -> Vec<&'s StoredObject> {
+        if self.all {
+            return objects;
+        }
+        let latest = self.last || (!self.first && self.named.is_empty());
+        let mut firsts: BTreeMap<&str, &StoredObject> = BTreeMap::new();
+        let mut lasts: BTreeMap<&str, &StoredObject> = BTreeMap::new();
+        for o in &objects {
+            let key = version_key(&o.version);
+            firsts
+                .entry(o.id.as_str())
+                .and_modify(|cur| {
+                    if key < version_key(&cur.version) {
+                        *cur = o;
+                    }
+                })
+                .or_insert(o);
+            lasts
+                .entry(o.id.as_str())
+                .and_modify(|cur| {
+                    if key > version_key(&cur.version) {
+                        *cur = o;
+                    }
+                })
+                .or_insert(o);
+        }
+        let is = |map: &BTreeMap<&str, &StoredObject>, o: &StoredObject| {
+            map.get(o.id.as_str()).is_some_and(|x| std::ptr::eq(*x, o))
+        };
+        objects
+            .into_iter()
+            .filter(|o| {
+                (self.first && is(&firsts, o))
+                    || (latest && is(&lasts, o))
+                    || (!self.named.is_empty()
+                        && self.named.contains(&canonical_version(&o.version)))
+            })
+            .collect()
+    }
+}
+
+/// Most values of one `match` parameter.
+const MAX_NAMED_VERSIONS: usize = 1000;
 
 /// Keyset cursor: the (`date_added`, `id`, `version`) of the last object served. Opaque to
 /// clients (hex of `millis|id|version`).
@@ -460,6 +607,20 @@ fn parse_query(q: &str, cfg: &TaxiiConfig) -> Result<Query, String> {
     }
     let mut out = Query::default();
     for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+        let known = matches!(
+            k.as_ref(),
+            "added_after"
+                | "limit"
+                | "next"
+                | "match[id]"
+                | "match[type]"
+                | "match[version]"
+                | "match[spec_version]"
+        );
+        // TAXII 2.1 §3.4: each may be given once.
+        if known && !out.seen.insert(k.as_ref().to_owned()) {
+            return Err(format!("{k} is given twice"));
+        }
         match k.as_ref() {
             "added_after" => {
                 out.added_after =
@@ -475,24 +636,44 @@ fn parse_query(q: &str, cfg: &TaxiiConfig) -> Result<Query, String> {
             "next" => out.next = Some(decode_next(&v).ok_or("invalid next")?),
             "match[id]" => out.ids.extend(v.split(',').map(str::to_owned)),
             "match[type]" => out.types.extend(v.split(',').map(str::to_owned)),
-            "match[version]" => {
-                out.version = match v.as_ref() {
-                    "last" => VersionFilter::Last,
-                    "first" => VersionFilter::First,
-                    "all" => VersionFilter::All,
-                    _ => return Err("match[version] supports last, first, all".into()),
-                }
-            }
-            "match[spec_version]" if v.split(',').any(|s| s != "2.1") => {
-                return Err("only spec_version 2.1 is served".into());
+            "match[version]" => out.version = VersionFilter::parse(&v)?,
+            "match[spec_version]" => {
+                out.spec_versions.extend(v.split(',').map(str::to_owned));
             }
             _ => {}
         }
-        if out.ids.len() > 1000 || out.types.len() > 100 {
+        if out.ids.len() > 1000 || out.types.len() > 100 || out.spec_versions.len() > 100 {
             return Err("too many match values".into());
         }
     }
     Ok(out)
+}
+
+/// The STIX specification version of an object; one without the property is a 2.1 object.
+fn spec_version(o: &StoredObject) -> &str {
+    o.object
+        .get("spec_version")
+        .and_then(Value::as_str)
+        .unwrap_or("2.1")
+}
+
+/// The objects a query matches, before pagination.
+fn select<'s>(
+    objects: &'s [StoredObject],
+    q: &Query,
+    forced_id: Option<&str>,
+) -> Vec<&'s StoredObject> {
+    let filtered: Vec<&StoredObject> = objects
+        .iter()
+        .filter(|o| q.added_after.is_none_or(|t| o.date_added > t))
+        .filter(|o| forced_id.is_none_or(|id| o.id == id))
+        .filter(|o| q.ids.is_empty() || q.ids.contains(&o.id))
+        .filter(|o| q.types.is_empty() || q.types.contains(&o.stix_type))
+        .filter(|o| {
+            q.spec_versions.is_empty() || q.spec_versions.iter().any(|v| v == spec_version(o))
+        })
+        .collect();
+    q.version.select(filtered)
 }
 
 /// Selects one page of objects: filters, version selection, keyset pagination.
@@ -502,38 +683,7 @@ fn page<'s>(
     cfg: &TaxiiConfig,
     forced_id: Option<&str>,
 ) -> (Vec<&'s StoredObject>, bool) {
-    let filtered: Vec<&StoredObject> = objects
-        .iter()
-        .filter(|o| q.added_after.is_none_or(|t| o.date_added > t))
-        .filter(|o| forced_id.is_none_or(|id| o.id == id))
-        .filter(|o| q.ids.is_empty() || q.ids.contains(&o.id))
-        .filter(|o| q.types.is_empty() || q.types.contains(&o.stix_type))
-        .collect();
-    let selected: Vec<&StoredObject> = match q.version {
-        VersionFilter::All => filtered,
-        VersionFilter::Last | VersionFilter::First => {
-            let mut best: BTreeMap<&str, &StoredObject> = BTreeMap::new();
-            for o in &filtered {
-                let replace = match best.get(o.id.as_str()) {
-                    None => true,
-                    Some(cur) => match q.version {
-                        VersionFilter::Last => o.version > cur.version,
-                        _ => o.version < cur.version,
-                    },
-                };
-                if replace {
-                    best.insert(o.id.as_str(), o);
-                }
-            }
-            filtered
-                .into_iter()
-                .filter(|o| {
-                    best.get(o.id.as_str())
-                        .is_some_and(|b| std::ptr::eq(*b, *o))
-                })
-                .collect()
-        }
-    };
+    let selected = select(objects, q, forced_id);
     let after: Vec<&StoredObject> = match &q.next {
         None => selected,
         Some((ms, id, version)) => selected
@@ -556,11 +706,11 @@ fn date_headers(resp: &mut TaxiiResponse, items: &[&StoredObject]) {
     if let (Some(first), Some(last)) = (items.first(), items.last()) {
         resp.headers.push((
             "X-TAXII-Date-Added-First".to_owned(),
-            first.date_added.to_rfc3339(),
+            first.date_added.to_rfc3339_micros(),
         ));
         resp.headers.push((
             "X-TAXII-Date-Added-Last".to_owned(),
-            last.date_added.to_rfc3339(),
+            last.date_added.to_rfc3339_micros(),
         ));
     }
 }
@@ -701,6 +851,20 @@ fn route(
                 Some(object_id),
             )
         }
+        [_, "collections", id, "objects", object_id, "versions"] => {
+            let coll = find_coll(id);
+            let readable = coll.is_some_and(|c| access(&root.name, c).0);
+            objects_or_manifest(
+                cfg,
+                store,
+                req,
+                &root.name,
+                coll,
+                readable,
+                "versions",
+                Some(object_id),
+            )
+        }
         [_, "status", sid] => {
             let found = Uuid::parse_str(sid)
                 .ok()
@@ -732,37 +896,64 @@ fn objects_or_manifest(
     if !readable {
         return error(403, "Forbidden", "collection is not readable");
     }
-    let q = match parse_query(req.query, cfg) {
+    let mut q = match parse_query(req.query, cfg) {
         Ok(q) => q,
         Err(e) => return error(400, "Bad request", &e),
     };
     let objects = store.objects(root, &coll.id).unwrap_or(&[]);
-    let (items, more) = page(objects, &q, cfg, object_id);
-    if object_id.is_some() && items.is_empty() && q.next.is_none() {
-        return error(404, "Not found", "no such object");
+    if let Some(id) = object_id {
+        // An object that is not in the collection is not found. One that the filters leave
+        // out is an empty result, unless only versions were asked for that it does not have.
+        let mut versions = objects.iter().filter(|o| o.id == id).peekable();
+        let exists = versions.peek().is_some();
+        let named = q.version.only_named()
+            && !versions.any(|o| q.version.named.contains(&canonical_version(&o.version)));
+        if !exists || named {
+            return error(404, "Not found", "no such object");
+        }
     }
+    if what == "versions" {
+        // Every version is listed: `match[version]` does not apply here.
+        q.version = VersionFilter {
+            all: true,
+            ..VersionFilter::default()
+        };
+    }
+    let (items, more) = page(objects, &q, cfg, object_id);
     let mut body = serde_json::Map::new();
-    body.insert("more".into(), Value::Bool(more));
+    let (key, list): (&str, Vec<Value>) = match what {
+        "manifest" => (
+            "objects",
+            items
+                .iter()
+                .map(|o| {
+                    json!({
+                        "id": o.id,
+                        "date_added": o.date_added.to_rfc3339_micros(),
+                        "version": o.version,
+                        "media_type": STIX_MEDIA_TYPE,
+                    })
+                })
+                .collect(),
+        ),
+        "versions" => (
+            "versions",
+            items
+                .iter()
+                .map(|o| Value::String(o.version.clone()))
+                .collect(),
+        ),
+        _ => ("objects", items.iter().map(|o| o.object.clone()).collect()),
+    };
+    // An empty manifest is an empty object (§5.3.1); the others may say there is no more.
+    if !(list.is_empty() && what == "manifest") {
+        body.insert("more".into(), Value::Bool(more));
+    }
     if more && let Some(last) = items.last() {
         body.insert("next".into(), Value::String(encode_next(last)));
     }
-    let list: Vec<Value> = if what == "manifest" {
-        items
-            .iter()
-            .map(|o| {
-                json!({
-                    "id": o.id,
-                    "date_added": o.date_added.to_rfc3339(),
-                    "version": o.version,
-                    "media_type": STIX_MEDIA_TYPE,
-                })
-            })
-            .collect()
-    } else {
-        items.iter().map(|o| o.object.clone()).collect()
-    };
     if !list.is_empty() {
-        body.insert("objects".into(), Value::Array(list));
+        body.insert(key.into(), Value::Array(list));
     }
     let mut resp = respond(200, TAXII_MEDIA_TYPE, &Value::Object(body));
     date_headers(&mut resp, &items);
@@ -1101,7 +1292,7 @@ impl TaxiiStatus {
         let mut v = json!({
             "id": self.id.hyphenated().to_string(),
             "status": "complete",
-            "request_timestamp": self.request_timestamp.to_rfc3339(),
+            "request_timestamp": self.request_timestamp.to_rfc3339_micros(),
             "total_count": self.total_count,
             "success_count": self.success_count,
             "failure_count": self.failure_count,
@@ -1279,12 +1470,90 @@ pub fn handle_request(
             resp
         }
         "POST" => post_objects(cfg, wcfg, store, &access, &principal, req, now),
+        "DELETE" => delete_object(cfg, store, &access, req),
         _ => {
-            let mut r = error(405, "Method not allowed", "use GET, HEAD or POST");
+            let mut r = error(405, "Method not allowed", "use GET, HEAD, POST or DELETE");
             r.headers
-                .push(("Allow".to_owned(), "GET, HEAD, POST".to_owned()));
+                .push(("Allow".to_owned(), "GET, HEAD, POST, DELETE".to_owned()));
             r
         }
+    }
+}
+
+fn not_allowed(allow: &str, why: &str) -> TaxiiResponse {
+    let mut r = error(405, "Method not allowed", why);
+    r.headers.push(("Allow".to_owned(), allow.to_owned()));
+    r
+}
+
+/// `DELETE /{root}/collections/{id}/objects/{object-id}/` (TAXII 2.1 §5.7).
+fn delete_object(
+    cfg: &TaxiiConfig,
+    store: &mut dyn TaxiiWriteStore,
+    access: &Access<'_>,
+    req: &TaxiiHttpRequest<'_>,
+) -> TaxiiResponse {
+    let segs: Vec<&str> = req
+        .path
+        .strip_prefix('/')
+        .and_then(|p| p.strip_suffix('/'))
+        .map(|p| p.split('/').collect())
+        .unwrap_or_default();
+    let [root, "collections", id, "objects", object_id] = segs.as_slice() else {
+        return not_allowed("GET, HEAD", "DELETE only an object of a collection");
+    };
+    let Some(root) = cfg.api_roots.iter().find(|r| r.name == *root) else {
+        return error(404, "Not found", "unknown API root");
+    };
+    let Some(coll) = Uuid::parse_str(id)
+        .ok()
+        .and_then(|u| root.collections.iter().find(|c| c.id == u))
+    else {
+        return error(404, "Not found", "unknown collection");
+    };
+    // Deleting needs both; a collection the principal can do nothing with is not shown.
+    match access(&root.name, coll) {
+        (true, true) => {}
+        (false, false) => return error(404, "Not found", "unknown collection"),
+        _ => return error(403, "Forbidden", "deleting needs read and write"),
+    }
+    let q = match parse_query(req.query, cfg) {
+        Ok(q) => q,
+        Err(e) => return error(400, "Bad request", &e),
+    };
+    // A filter that is not applied would delete more than was asked for.
+    if q.seen
+        .iter()
+        .any(|k| k != "match[version]" && k != "match[spec_version]")
+    {
+        return error(
+            400,
+            "Bad request",
+            "only match[version] and match[spec_version] apply to DELETE",
+        );
+    }
+    let mut q = q;
+    if !q.seen.contains("match[version]") {
+        q.version.all = true;
+    }
+    let doomed: Vec<(String, String)> = select(
+        store.objects(&root.name, &coll.id).unwrap_or(&[]),
+        &q,
+        Some(object_id),
+    )
+    .iter()
+    .map(|o| (o.id.clone(), o.version.clone()))
+    .collect();
+    if doomed.is_empty() {
+        return error(404, "Not found", "no such object");
+    }
+    match store.delete_objects(&root.name, &coll.id, &doomed) {
+        Some(_) => TaxiiResponse {
+            status: 200,
+            headers: vec![("Content-Type".to_owned(), TAXII_MEDIA_TYPE.to_owned())],
+            body: Vec::new(),
+        },
+        None => not_allowed("GET, HEAD", "this collection does not delete"),
     }
 }
 

@@ -4,7 +4,7 @@
 //! |---|---|---|
 //! | Generic webhook, HMAC-SHA256 signed | [`webhook`] | HTTPS |
 //! | SIEM event intake (JSON array, JSON lines, one object per request) | [`intake`] | HTTPS |
-//! | Syslog RFC 5424, octet-counting framing, optional CEF body | [`syslog`] | TCP, TLS |
+//! | Syslog RFC 5424, optional CEF body | [`syslog`] | TCP or TLS with octet-counting framing; RELP, plain or over TLS |
 //! | Chat webhook with a templated message | [`chat`] | HTTPS |
 //! | Paging through a generic events API | [`paging`] | HTTPS |
 //! | Files for air-gapped export | [`file`] | Local directory |
@@ -18,6 +18,7 @@ pub mod file;
 pub mod http;
 pub mod intake;
 pub mod paging;
+mod relp;
 pub mod syslog;
 pub mod webhook;
 

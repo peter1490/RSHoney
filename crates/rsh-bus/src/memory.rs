@@ -274,6 +274,11 @@ impl Publisher for MemoryBus {
         self.inner.notify.notify_waiters();
         Ok(ack)
     }
+
+    /// One message at a time costs nothing in memory.
+    fn batches_in_order(&self) -> bool {
+        true
+    }
 }
 
 /// Publish-only handle on a [`MemoryBus`].
@@ -286,6 +291,10 @@ pub struct MemoryPublisher {
 impl Publisher for MemoryPublisher {
     async fn publish(&self, msg: OutboundMessage) -> Result<PublishAck, BusError> {
         self.bus.publish(msg).await
+    }
+
+    fn batches_in_order(&self) -> bool {
+        true
     }
 }
 

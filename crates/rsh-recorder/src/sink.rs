@@ -7,7 +7,7 @@
 //! is neither committed nor aborted (task cancelled, process killed) never becomes visible
 //! under a digest: the directory sink writes to a temporary file and renames it at commit.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,8 @@ use rsh_base::BoxFuture;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncWriteExt};
+
+use crate::manifest::ChainHead;
 
 /// A SHA-256 digest; serialised as 64 lower-case hex characters.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -122,6 +124,18 @@ pub trait ObjectSink: Send + Sync + 'static {
         let _ = from;
         self.begin(media_type)
     }
+
+    /// Keeps `head` (the latest of its decoy) next to the objects, for a manifest the chain
+    /// checkpoint could not record; [`ObjectSource::recorded_heads`] gives it back. A sink
+    /// that cannot keep it does nothing, which is the default. A sink that wraps another
+    /// forwards this.
+    fn record_chain_head<'a>(
+        &'a self,
+        head: &'a ChainHead,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        let _ = head;
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// One object being written.
@@ -149,6 +163,13 @@ pub trait ObjectSource: Send + Sync + 'static {
         &'a self,
         digest: &'a Sha256Digest,
     ) -> BoxFuture<'a, Result<Option<ObjectReader>, StorageError>>;
+
+    /// The heads kept by [`ObjectSink::record_chain_head`], at most `max` of them; none by
+    /// default.
+    fn recorded_heads(&self, max: usize) -> BoxFuture<'_, Result<Vec<ChainHead>, StorageError>> {
+        let _ = max;
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -159,6 +180,7 @@ pub trait ObjectSource: Send + Sync + 'static {
 #[derive(Clone, Debug, Default)]
 pub struct MemorySink {
     objects: Arc<Mutex<HashMap<Sha256Digest, Bytes>>>,
+    heads: Arc<Mutex<BTreeMap<String, ChainHead>>>,
 }
 
 impl MemorySink {
@@ -209,6 +231,16 @@ impl ObjectSink for MemorySink {
         };
         Box::pin(async move { Ok(Box::new(up) as Box<dyn ObjectUpload>) })
     }
+
+    fn record_chain_head<'a>(
+        &'a self,
+        head: &'a ChainHead,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        self.heads
+            .lock()
+            .insert(head.decoy_id.clone(), head.clone());
+        Box::pin(async { Ok(()) })
+    }
 }
 
 impl ObjectUpload for MemoryUpload {
@@ -250,6 +282,11 @@ impl ObjectSource for MemorySink {
             async move { Ok(found.map(|b| Box::new(std::io::Cursor::new(b)) as ObjectReader)) },
         )
     }
+
+    fn recorded_heads(&self, max: usize) -> BoxFuture<'_, Result<Vec<ChainHead>, StorageError>> {
+        let heads: Vec<ChainHead> = self.heads.lock().values().take(max).cloned().collect();
+        Box::pin(async move { Ok(heads) })
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -257,7 +294,8 @@ impl ObjectSource for MemorySink {
 // ---------------------------------------------------------------------------------------------
 
 /// Stores objects as files: `<root>/objects/sha256/<first two hex>/<hex>`, written through
-/// `<root>/tmp/` and renamed into place at commit. With `fsync`, the file is synced before the
+/// `<root>/tmp/` and renamed into place at commit. Recorded chain heads are files
+/// `<root>/chain-heads/<SHA-256 of the decoy id>.json`, replaced the same way. With `fsync`, the file is synced before the
 /// rename and the directory holding it (and a newly created prefix directory's parent) after
 /// it, so a committed object survives a crash.
 #[derive(Clone, Debug)]
@@ -296,7 +334,58 @@ impl DirSink {
     pub fn root(&self) -> &Path {
         &self.root
     }
+
+    async fn write_head(&self, head: &ChainHead) -> Result<(), StorageError> {
+        let dir = self.root.join("chain-heads");
+        tokio::fs::create_dir_all(&dir).await?;
+        let bytes = serde_json::to_vec(head)
+            .map_err(|e| StorageError::Backend(format!("chain head encoding: {e}")))?;
+        let name = Sha256Digest::of(head.decoy_id.as_bytes()).to_hex();
+        let n = self.counter.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .root
+            .join("tmp")
+            .join(format!("{}-{n}.head", std::process::id()));
+        let mut file = tokio::fs::File::create(&tmp).await?;
+        file.write_all(&bytes).await?;
+        file.flush().await?;
+        if self.fsync {
+            file.sync_all().await?;
+        }
+        drop(file);
+        tokio::fs::rename(&tmp, dir.join(format!("{name}.json"))).await?;
+        if self.fsync {
+            sync_dir(&dir).await?;
+            sync_dir(&self.root).await?;
+        }
+        Ok(())
+    }
+
+    async fn read_heads(&self, max: usize) -> Result<Vec<ChainHead>, StorageError> {
+        let mut entries = match tokio::fs::read_dir(self.root.join("chain-heads")).await {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(StorageError::Io(e)),
+        };
+        let mut heads = Vec::new();
+        while heads.len() < max
+            && let Some(entry) = entries.next_entry().await?
+        {
+            let path = entry.path();
+            if tokio::fs::metadata(&path).await?.len() > MAX_HEAD_FILE_BYTES {
+                continue;
+            }
+            // A file that is not a head (a stray one) is passed over.
+            if let Ok(head) = serde_json::from_slice::<ChainHead>(&tokio::fs::read(&path).await?) {
+                heads.push(head);
+            }
+        }
+        Ok(heads)
+    }
 }
+
+/// Largest recorded chain head file read back.
+const MAX_HEAD_FILE_BYTES: u64 = 64 * 1024;
 
 struct DirUpload {
     file: Option<tokio::fs::File>,
@@ -350,6 +439,13 @@ impl ObjectSink for DirSink {
                 "could not allocate a temporary file".into(),
             ))
         })
+    }
+
+    fn record_chain_head<'a>(
+        &'a self,
+        head: &'a ChainHead,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(self.write_head(head))
     }
 }
 
@@ -441,6 +537,10 @@ impl ObjectSource for DirSink {
                 Err(e) => Err(StorageError::Io(e)),
             }
         })
+    }
+
+    fn recorded_heads(&self, max: usize) -> BoxFuture<'_, Result<Vec<ChainHead>, StorageError>> {
+        Box::pin(self.read_heads(max))
     }
 }
 
