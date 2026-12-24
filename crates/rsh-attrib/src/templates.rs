@@ -59,8 +59,9 @@ use crate::combine::{Contribution, SourceKind};
 use crate::dsl;
 use crate::field::origin_form;
 use crate::identify::{
-    Open, Place, Postings, Seen, all_words, canonical_bytes, canonical_target, credential_values,
-    distinctive_alnum, has_mark, sends_credential, value_words,
+    Open, Place, Postings, Seen, all_words, alnum, canonical_bytes, canonical_target,
+    credential_values, distinctive_alnum, has_mark, read_all, read_byte, sends_credential,
+    value_words,
 };
 use crate::library::{is_cve, normalize_vuln_id, valid_technique};
 use crate::limits::Limits;
@@ -95,9 +96,9 @@ pub struct TemplateConfig {
     /// checks send (a login, a favicon): it names none of them. For the same reason a
     /// target or a value that more templates than this use identifies none of them.
     pub max_labels: usize,
-    /// Letters and digits a path needs to match without a marker.
+    /// Letters and digits a path needs to match without a marker, percent-decoded.
     pub strong_path_literal: usize,
-    /// Letters and digits from which a path names its template even when each of its words
+    /// Letters and digits (percent-decoded) from which a path names its template even when each of its words
     /// is in many templates; a shorter one needs a word few templates have
     /// (`/administrator/`, `/config.php` and `/index.asp` are anybody's).
     pub long_path_literal: usize,
@@ -263,7 +264,7 @@ pub(crate) enum Tok {
     Lit(Vec<u8>),
     Wild,
     /// A leading `{{BaseURL}}`: the path under which the target is, so any bytes up to the
-    /// query.
+    /// query that a base path can hold ([`base_reach`]).
     Base,
     /// One of a payload list that is too long to expand into separate shapes.
     OneOf(Arc<Alt>),
@@ -380,6 +381,12 @@ struct HttpShape {
     target_marked: bool,
     /// The request sends a password.
     login: bool,
+    /// A traversal to a well-known file and nothing of the template's own (set when the index
+    /// is built): it names no vulnerability and no product.
+    generic_read: bool,
+    /// The target writes a dot segment half-encoded (`.%2e`), which exploits one server's
+    /// decoding: a request that does so too is the check, however common the other words.
+    half_encoded: bool,
     /// Some request of the template marks an exploit, so that only such a request is the
     /// check itself and the others lead up to it (set when the template is read).
     template_marked: bool,
@@ -866,10 +873,6 @@ fn longest_lit(toks: &[Tok]) -> Option<&[u8]> {
         .max_by_key(|l| l.len())
 }
 
-fn alnum(l: &[u8]) -> usize {
-    l.iter().filter(|b| b.is_ascii_alphanumeric()).count()
-}
-
 /// Drops list items that would leave the shape too generic to match on its own; `false` when
 /// nothing distinctive is left.
 fn keep_strong_items(toks: &mut [Tok], min: usize) -> bool {
@@ -997,13 +1000,129 @@ fn bounded(mut at: Vec<usize>) -> Vec<usize> {
     at
 }
 
-/// Whole-string match of the token list: `Wild` matches any bytes, `OneOf` one of its items.
-fn glob_match(toks: &[Tok], s: &[u8]) -> bool {
+/// How far into the target `s` a base URL may reach: it holds no `..` segment (nor `..;`),
+/// no NUL and no empty segment, escaped or not. One pass over `s`.
+fn base_reach(s: &[u8]) -> usize {
+    let mut i = 0usize;
+    // Where the segment being read starts, its dots, and whether it holds anything else.
+    let (mut start, mut dots, mut other) = (0usize, 0usize, false);
+    let mut after_separator = false;
+    loop {
+        let next = read_byte(s, i).filter(|_| s.get(i) != Some(&b'?'));
+        let dot_segment = !other && dots >= 2;
+        let Some((byte, taken)) = next else {
+            return if dot_segment { start } else { s.len() };
+        };
+        match byte {
+            0 | b';' | b'/' | b'\\' if dot_segment => return start,
+            0 => return i,
+            b'/' | b'\\' => {
+                // The base may end with one slash before a literal that starts with one.
+                if after_separator {
+                    return i;
+                }
+                (start, dots, other) = (i.saturating_add(taken), 0, false);
+            }
+            b'.' => dots += 1,
+            _ => other = true,
+        }
+        after_separator = matches!(byte, b'/' | b'\\');
+        i = i.saturating_add(taken);
+    }
+}
+
+/// Files that every list of traversals asks for, and the words of their paths.
+const WELL_KNOWN_FILES: [&str; 8] = [
+    "etc/passwd",
+    "etc/shadow",
+    "etc/hosts",
+    "etc/group",
+    "win.ini",
+    "boot.ini",
+    "proc/self/environ",
+    "web-inf/web.xml",
+];
+const WELL_KNOWN_WORDS: [&str; 17] = [
+    "etc", "passwd", "shadow", "hosts", "group", "windows", "winnt", "system32", "drivers", "c",
+    "win.ini", "boot.ini", "proc", "self", "environ", "web-inf", "web.xml",
+];
+
+/// The `..` segments (`....` too) of a literal: whether one is written all plain or all
+/// escaped, and whether one mixes the two (`.%2e`), as an exploit of one server's decoding
+/// does.
+fn dot_segments(l: &[u8]) -> (bool, bool) {
+    let (mut uniform, mut mixed) = (false, false);
+    let (mut plain, mut escaped, mut other) = (0usize, 0usize, false);
+    let mut i = 0usize;
+    loop {
+        let next = read_byte(l, i);
+        let ends = next.is_none_or(|(b, _)| b"/\\=&?\"'<>(): ,\r\n\0".contains(&b));
+        if ends {
+            if !other && plain + escaped >= 2 {
+                mixed |= plain > 0 && escaped > 0;
+                uniform |= plain == 0 || escaped == 0;
+            }
+            (plain, escaped, other) = (0, 0, false);
+        }
+        let Some((byte, taken)) = next else {
+            return (uniform, mixed);
+        };
+        if !ends {
+            match (byte, taken) {
+                (b'.', 1) => plain += 1,
+                (b'.', _) => escaped += 1,
+                _ => other = true,
+            }
+        }
+        i = i.saturating_add(taken);
+    }
+}
+
+/// The literals of a shape's target, the items of its lists included.
+fn target_literals(toks: &[Tok]) -> impl Iterator<Item = &Vec<u8>> {
+    toks.iter().flat_map(|t| match t {
+        Tok::Lit(l) => std::slice::from_ref(l),
+        Tok::OneOf(alt) => alt.items(),
+        Tok::Wild | Tok::Base => &[],
+    })
+}
+
+/// Whether a shape is a traversal to a well-known file and no more: its target and body hold
+/// no word of their own that few templates have (`rare`). Any traversal list sends such a
+/// request, whichever product's check does too.
+fn generic_traversal(sh: &HttpShape, rare: impl Fn(&[u8]) -> bool) -> bool {
+    let in_target = target_literals(&sh.raw);
+    let (mut traverses, mut file) = (false, false);
+    for lit in in_target.chain(sh.bodies.iter().map(|m| &m.lit)) {
+        let (uniform, mixed) = dot_segments(lit);
+        traverses |= uniform || mixed;
+        let mut read = read_all(lit).to_ascii_lowercase();
+        for b in &mut read {
+            if *b == b'\\' {
+                *b = b'/';
+            }
+        }
+        file |= WELL_KNOWN_FILES
+            .iter()
+            .any(|f| memmem::find(&read, f.as_bytes()).is_some());
+        let own = all_words(&read)
+            .iter()
+            .any(|w| !WELL_KNOWN_WORDS.iter().any(|k| k.as_bytes() == w) && rare(w));
+        if own {
+            return false;
+        }
+    }
+    traverses && file
+}
+
+/// Whole-string match of the token list: `Wild` matches any bytes, `OneOf` one of its items
+/// and `Base` at most `base_end` bytes ([`base_reach`] of `s`).
+fn glob_match(toks: &[Tok], s: &[u8], base_end: usize) -> bool {
     let mut reach = Reach::At(vec![0]);
     let query = || s.iter().position(|b| *b == b'?').unwrap_or(s.len());
     for t in toks {
         reach = match t {
-            Tok::Base => Reach::Until(query()),
+            Tok::Base => Reach::Until(query().min(base_end)),
             Tok::Wild => match reach {
                 Reach::From(m) => Reach::From(m),
                 Reach::Until(_) => Reach::From(0),
@@ -1631,8 +1750,6 @@ impl TemplateIndexBuilder {
         out
     }
 
-    /// Shapes of one request: its target variants combined with its body variants (a login
-    /// sent with each pair of a credential list), within the template's shape budget.
     /// Whether a request is what a browser sends when it opens the address: `GET` or `HEAD`,
     /// no body, and no header of the template's own.
     fn opens_a_page(&self, rr: &RawReq) -> bool {
@@ -1647,6 +1764,8 @@ impl TemplateIndexBuilder {
             })
     }
 
+    /// Shapes of one request: its target variants combined with its body variants (a login
+    /// sent with each pair of a credential list), within the template's shape budget.
     fn http_shapes_for(
         &self,
         rr: &RawReq,
@@ -1775,6 +1894,8 @@ impl TemplateIndexBuilder {
                     whole: false,
                     target_marked,
                     login,
+                    generic_read: false,
+                    half_encoded: false,
                     template_marked: false,
                     template_logs_in: false,
                     whole_check: false,
@@ -2078,6 +2199,7 @@ impl TemplateIndexBuilder {
                 return false;
             }
             let exploit = marked && together_few(sh);
+            sh.half_encoded = target_literals(&sh.raw).any(|l| dot_segments(l).1);
             sh.strong = distinctive_alnum(&sh.raw) >= cfg.strong_path_literal
                 && targets.templates(&target_key(&sh.method, &sh.raw)) <= cfg.max_labels
                 && if login {
@@ -2086,6 +2208,7 @@ impl TemplateIndexBuilder {
                     // The long path of a directory that ends in an unknown name is not its
                     // own: only words that are whole are.
                     exploit
+                        || sh.half_encoded
                         || names_it(&sh.raw)
                         || (!path_has_wildcard(&sh.raw)
                             && distinctive_alnum(&sh.raw) >= cfg.long_path_literal)
@@ -2093,6 +2216,12 @@ impl TemplateIndexBuilder {
             // A page that other templates ask for too is one any client fingerprinting the
             // product loads.
             sh.whole_check &= targets.templates(&target_key(&sh.method, &sh.raw)) <= 1;
+            // A header value of its own tells the check apart whatever the target reads.
+            sh.generic_read = !sh.headers.iter().any(|h| h.identifying)
+                && generic_traversal(sh, |w| {
+                    let word = HashSet::from([w.to_vec()]);
+                    !together.shared_by_more_than(&word, cfg.max_labels)
+                });
             sh.decoded = decode_toks(&sh.raw);
             sh.whole =
                 exploit && (sh.headers.iter().any(|h| !h.lits.is_empty()) || !sh.bodies.is_empty());
@@ -2257,6 +2386,9 @@ impl TemplateIndex {
             let raw = canonical_bytes(target);
             let raw = raw.as_slice();
             let decoded = url_decode(raw, usize::MAX);
+            // Found once here, not per candidate shape.
+            let (raw_base, decoded_base) = (base_reach(raw), base_reach(&decoded));
+            let half_encoded = dot_segments(raw).1;
             let body: std::borrow::Cow<'_, [u8]> = if body.contains(&b'\r') {
                 body.iter().copied().filter(|b| *b != b'\r').collect()
             } else {
@@ -2281,9 +2413,9 @@ impl TemplateIndex {
                 if !sh.method.eq_ignore_ascii_case(&http.method) {
                     continue;
                 }
-                let mut specificity = if glob_match(&sh.raw, raw) {
+                let mut specificity = if glob_match(&sh.raw, raw, raw_base) {
                     literal_len(&sh.raw)
-                } else if glob_match(&sh.decoded, &decoded) {
+                } else if glob_match(&sh.decoded, &decoded, decoded_base) {
                     literal_len(&sh.decoded)
                 } else {
                     continue;
@@ -2344,13 +2476,15 @@ impl TemplateIndex {
                 // A template without a vulnerability number that sends an exploit claims as
                 // much by its own name: the same holds for it. A template that is one fetch
                 // sends nothing else to tell it by.
-                let names = evidence
-                    || sh.whole_check
-                    || (!sh.template_marked
-                        && self
-                            .templates
-                            .get(sh.template as usize)
-                            .is_none_or(|t| t.vulns.is_empty()));
+                let info = self.templates.get(sh.template as usize);
+                // What any traversal list sends is nobody's vulnerability or product.
+                let generic = sh.generic_read
+                    && !(sh.half_encoded && half_encoded)
+                    && info.is_some_and(|t| !t.vulns.is_empty() || t.product.is_some());
+                let names = !generic
+                    && (evidence
+                        || sh.whole_check
+                        || (!sh.template_marked && info.is_none_or(|t| t.vulns.is_empty())));
                 let mut conf = conf.min(self.cfg.max_confidence);
                 // Nothing but the URL: no header or body of the template's, and no exploit.
                 if !own
@@ -2373,10 +2507,13 @@ impl TemplateIndex {
                 };
                 if !names {
                     conf = conf.min(self.cfg.probe_confidence);
-                    why.push_str(
+                    why.push_str(if generic {
+                        "; a traversal to a well-known file that any client may send, so no \
+                         vulnerability is named"
+                    } else {
                         "; the request carries nothing of the check itself, so no \
-                         vulnerability is named",
-                    );
+                         vulnerability is named"
+                    });
                 }
                 record(
                     &mut best,
@@ -2465,6 +2602,11 @@ impl TemplateIndex {
 mod tests {
     use super::*;
 
+    /// [`glob_match`] with what a base URL may cover of `s`.
+    fn glob(t: &[Tok], s: &[u8]) -> bool {
+        glob_match(t, s, base_reach(s))
+    }
+
     fn toks(s: &str) -> Vec<Tok> {
         tokenize(
             s,
@@ -2524,8 +2666,8 @@ mod tests {
         let v = tokenize("/{{p}}{{p}}", &sub);
         assert_eq!(v.len(), 2);
         assert!(v.iter().all(|t| matches!(t.last(), Some(Tok::OneOf(_)))));
-        assert!(glob_match(&v[0], b"//a/b"));
-        assert!(!glob_match(&v[0], b"//c/b"));
+        assert!(glob(&v[0], b"//a/b"));
+        assert!(!glob(&v[0], b"//c/b"));
     }
 
     #[test]
@@ -2539,8 +2681,8 @@ mod tests {
         };
         let v = tokenize("/q={{url_encode(p)}}&x={{rand_int(1,2)}}", &sub);
         assert_eq!(v.len(), 2);
-        assert!(glob_match(&v[0], b"/q=a%20b&x=17"));
-        assert!(glob_match(&v[1], b"/q=c&x="));
+        assert!(glob(&v[0], b"/q=a%20b&x=17"));
+        assert!(glob(&v[1], b"/q=c&x="));
         // A nested placeholder is not evaluated here.
         assert_eq!(
             toks("/{{url_encode('{{interactsh-url}}')}}"),
@@ -2563,24 +2705,24 @@ mod tests {
         // An item that is nothing stays an item.
         let alt = Tok::OneOf(Alt::new(vec![Vec::new(), b"boot/".to_vec()]).unwrap());
         let t = vec![Tok::Lit(b"/".to_vec()), alt, Tok::Lit(b"sys".to_vec())];
-        assert!(glob_match(&t, b"/sys"));
-        assert!(glob_match(&t, b"/boot/sys"));
-        assert!(!glob_match(&t, b"/other/sys"));
+        assert!(glob(&t, b"/sys"));
+        assert!(glob(&t, b"/boot/sys"));
+        assert!(!glob(&t, b"/other/sys"));
     }
 
     #[test]
     fn one_of_matching() {
         let alt = Tok::OneOf(Alt::new(vec![b"/ab".to_vec(), b"/abc".to_vec()]).unwrap());
         let t = vec![alt.clone(), Tok::Lit(b"/z".to_vec())];
-        assert!(glob_match(&t, b"/abc/z"));
-        assert!(glob_match(&t, b"/ab/z"));
-        assert!(!glob_match(&t, b"/x/ab/z"));
+        assert!(glob(&t, b"/abc/z"));
+        assert!(glob(&t, b"/ab/z"));
+        assert!(!glob(&t, b"/x/ab/z"));
         let t = vec![Tok::Wild, alt, Tok::Wild, Tok::Lit(b"z".to_vec())];
-        assert!(glob_match(&t, b"/pre/abc??z"));
-        assert!(!glob_match(&t, b"/pre/abc??y"));
+        assert!(glob(&t, b"/pre/abc??z"));
+        assert!(!glob(&t, b"/pre/abc??y"));
         // Many candidate positions stay bounded and the end of a long target is kept.
         let long = [b"/a".repeat(10_000), b"/abend".to_vec()].concat();
-        assert!(glob_match(
+        assert!(glob(
             &[
                 Tok::Wild,
                 Tok::Lit(b"/a".to_vec()),
@@ -2651,22 +2793,75 @@ mod tests {
     #[test]
     fn globbing() {
         let t = toks("{{BaseURL}}/a/{{x}}/b");
-        assert!(glob_match(&t, b"/a/zz/b"));
-        assert!(glob_match(&t, b"/base/a/zz/b"));
+        assert!(glob(&t, b"/a/zz/b"));
+        assert!(glob(&t, b"/base/a/zz/b"));
         // A base URL is a path: what stands in a query is not under it.
-        assert!(!glob_match(&t, b"/base?u=/a/zz/b"));
-        assert!(glob_match(&toks("{{BaseURL}}"), b"/base/"));
-        assert!(!glob_match(&toks("{{BaseURL}}"), b"/base?x"));
-        assert!(!glob_match(&t, b"/a/zz/b/c"));
+        assert!(!glob(&t, b"/base?u=/a/zz/b"));
+        assert!(glob(&toks("{{BaseURL}}"), b"/base/"));
+        assert!(!glob(&toks("{{BaseURL}}"), b"/base?x"));
+        assert!(!glob(&t, b"/a/zz/b/c"));
         let t = toks("/a/{{x}}/b");
-        assert!(!glob_match(&t, b"/base/a/zz/b"));
-        assert!(glob_match(&t, b"/a//b"));
+        assert!(!glob(&t, b"/base/a/zz/b"));
+        assert!(glob(&t, b"/a//b"));
         let t = toks("/abc");
-        assert!(glob_match(&t, b"/abc"));
-        assert!(!glob_match(&t, b"/abcd"));
+        assert!(glob(&t, b"/abc"));
+        assert!(!glob(&t, b"/abcd"));
         let t = toks("/ab{{x}}ab");
-        assert!(glob_match(&t, b"/abab"));
-        assert!(!glob_match(&t, b"/ab"));
+        assert!(glob(&t, b"/abab"));
+        assert!(!glob(&t, b"/ab"));
+    }
+
+    #[test]
+    fn a_base_url_holds_no_traversal() {
+        let reach = |s: &str| base_reach(s.as_bytes());
+        for (s, end) in [
+            ("/app/x", 6),
+            ("/a/..b/x", 8),
+            ("/a/.../x", 3),
+            ("/a/../x", 3),
+            ("/a/%2e%2E%2fx", 3),
+            ("/a/.%2e/x", 3),
+            ("/%252e%252e/x", 1),
+            ("/a/..;/x", 3),
+            ("/a/..%00/x", 3),
+            ("/a/%00/x", 3),
+            ("/a%00b", 2),
+            ("/a//b", 3),
+            ("/a%2f%2fb", 5),
+            ("//a", 1),
+            ("/a\\..\\b", 3),
+            ("/a/..", 3),
+            ("/a?u=/../x", 10),
+        ] {
+            assert_eq!(reach(s), end, "{s}");
+        }
+        let t = toks("{{BaseURL}}/b.conf");
+        assert!(glob(&t, b"/app/b.conf"));
+        assert!(glob(&t, b"//b.conf"));
+        for s in ["/%00/b.conf", "/..%2f..%2fb.conf", "/a//c/b.conf"] {
+            assert!(!glob(&t, s.as_bytes()), "{s}");
+        }
+    }
+
+    #[test]
+    fn dot_segments_are_read_as_written() {
+        let kind = |s: &str| dot_segments(s.as_bytes());
+        for s in [
+            "/../x",
+            "/%2e%2e/x",
+            "..%2fx",
+            "%252e%252e%252f",
+            "f=a&g=....//x",
+            "..\\x",
+        ] {
+            assert_eq!(kind(s), (true, false), "{s}");
+        }
+        for s in ["/.%2e/x", "/%2e./x"] {
+            assert_eq!(kind(s), (false, true), "{s}");
+        }
+        for s in ["/a/..b", "/a..", "/./x", "/..;/x", "/%%32%65%%32%65/x"] {
+            assert_eq!(kind(s), (false, false), "{s}");
+        }
     }
 
     #[test]

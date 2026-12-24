@@ -145,12 +145,12 @@ this crate does on that traffic; traffic from the internet will differ.
 ### Scanner templates: what can be indexed
 
 `cargo run --release --example template_coverage -- <templates>` over nuclei-templates
-v10.5.4, the release `lab/tools` pins (MIT): of 14 632 templates read, **7 488 (51.2 %)** are
-indexed, with 11 482 HTTP and 187 network shapes.
+v10.5.4, the release `lab/tools` pins (MIT): of 14 632 templates read, **7 458 (51.0 %)** are
+indexed, with 11 409 HTTP and 187 network shapes.
 
 | block | templates | indexed |
 |---|---|---|
-| `http` | 12 500 | 7 366 (58.9 %) |
+| `http` | 12 500 | 7 336 (58.7 %) |
 | `network` / `tcp` | 302 | 117 (38.7 %) |
 | `javascript` | 199 | 17 (8.5 %) |
 | `headless` | 224 | 11 (4.9 %) |
@@ -158,8 +158,8 @@ indexed, with 11 482 HTTP and 187 network shapes.
 | `ssl` | 42 | 1 |
 | `dns`, `file`, `websocket`, `workflow` | 34, 448, 1, 207 | 0 |
 
-The largest reasons for the rest: 2 756 HTTP templates send only generic requests (what tells
-them apart is the response matcher, which a request does not show); 1 207 send nothing that
+The largest reasons for the rest: 2 764 HTTP templates send only generic requests (what tells
+them apart is the response matcher, which a request does not show); 1 229 send nothing that
 identifies them (logins with ordinary values, common paths); 909 are self-contained checks of
 a third-party host; `code`, `file` and `workflow` blocks send no request that could be
 matched. No template text is in the repository except the unchanged MIT templates of
@@ -182,24 +182,24 @@ that is all there is to it (0.7); a value of the template's own matched (0.9).
 
 | | set A: every HTTP template | set B: CVE and vulnerability templates, a separate run |
 |---|---|---|
-| requests (of indexed templates) | 33 985 (17 145) | 8 780 (7 733) |
-| sender among the labels, of the requests of indexed templates | 14 279 (83.3 %) | 6 500 (84.1 %) |
-| the same, of all requests | 42.0 % | 74.0 % |
-| sender among the labels, by template | 5 636 of 6 401 (88.0 %) | 3 703 of 4 397 (84.2 %) |
-| labels that are right | 15 067 of 15 404 (97.8 %) | 6 725 of 6 996 (96.1 %) |
-| right at 0.3 (no vulnerability) | 2 384 of 2 478 (96.2 %) | 1 029 of 1 088 (94.6 %) |
+| requests (of indexed templates) | 33 985 (17 120) | 8 780 (7 710) |
+| sender among the labels, of the requests of indexed templates | 14 217 (83.0 %) | 6 449 (83.6 %) |
+| the same, of all requests | 41.8 % | 73.4 % |
+| sender among the labels, by template | 5 615 of 6 377 (88.1 %) | 3 684 of 4 375 (84.2 %) |
+| labels that are right | 15 001 of 15 314 (98.0 %) | 6 670 of 6 917 (96.4 %) |
+| right at 0.3 (no vulnerability) | 2 422 of 2 516 (96.3 %) | 1 067 of 1 126 (94.8 %) |
 | right at 0.5 (URL alone) | 1 219 of 1 342 (90.8 %) | 154 of 300 (51.3 %) |
-| right at 0.7 / 0.9 | 98.9 % / 99.1 % | 98.9 % / 98.7 % |
-| labels naming a vulnerability that are right | 4 297 of 4 339 (99.0 %) | 4 613 of 4 651 (99.2 %) |
-| requests of templates with a CVE: sender among the labels | 5 065 of 6 075 (83.4 %) | 5 392 of 6 400 (84.2 %) |
-| the same requests: their CVE named | 4 253 (70.0 %) | 4 574 (71.5 %) |
-| requests of unindexed templates that got a label | 105 of 16 840 | 42 of 1 047 |
+| right at 0.7 / 0.9 | 99.2 % / 99.1 % | 99.4 % / 98.7 % |
+| labels naming a vulnerability that are right | 4 242 of 4 267 (99.4 %) | 4 558 of 4 579 (99.5 %) |
+| requests of templates with a CVE: sender among the labels | 5 047 of 6 054 (83.4 %) | 5 374 of 6 379 (84.2 %) |
+| the same requests: their CVE named | 4 200 (69.4 %) | 4 521 (70.9 %) |
+| requests of unindexed templates that got a label | 89 of 16 865 | 26 of 1 070 |
 
 **"Their CVE named" is below "sender among the labels" because a vulnerability is named only
 on evidence of the check.** A check whose request is a login, a form any browser can send or
 a page other checks fetch too is still labelled with its template, at 0.3 and without the
-CVE. The reader before this rule (2026-12-24, same set A) named the CVE on 5 330 of those
-requests, and also a CVE on 128 of 450 password guesses on product login forms (Confluence,
+CVE. The reader before this rule (2026-12-24, same set A) named the CVE on 5 330 of 6 075
+such requests, and also a CVE on 128 of 450 password guesses on product login forms (Confluence,
 FortiOS, Jenkins, Spring, Zabbix, GlobalProtect and Joomla checks), on 21 of 1 593 requests
 of a browser using WordPress and on 60 requests of other scanners.
 
@@ -209,8 +209,8 @@ names from a word list in the query, and is not indexed; `cache-poisoning-fuzz` 
 requests) is not either.
 
 **Requests of indexed templates that no shape of theirs matches.** With the two choosing
-rules off (`min_specificity` 0, no cap on labels) 4 801 of 24 737 requests of set A still get
-no label of their sender (the index built without the cap holds 8 409 templates). The largest
+rules off (`min_specificity` 0, no cap on labels) 4 818 of 24 732 requests of set A still get
+no label of their sender (the index built without the cap holds 8 400 templates). The largest
 groups: `header-command-injection` (2 372), `zip-backup-files` (373), `tongda-auth-bypass`
 (100). Known causes among them are path lists past `max_shapes_per_template` (64 shapes per
 template) and host or base-URL placeholders inside a payload item.
@@ -222,7 +222,7 @@ Any template label on them is wrong, or at best says which page was asked for.
 
 | client | requests | labelled | naming a CVE | distinct templates |
 |---|---|---|---|---|
-| Nikto | 7 013 | 118 | 6 | 83 |
+| Nikto | 7 013 | 114 | 4 | 78 |
 | WhatWeb | 854 | 43 | 0 | 36 |
 | nmap (`-sV`, `http-enum`, `http-form-brute`) | 2 374 | 38 | 3 | 27 |
 | WPScan | 2 470 | 35 | 0 | 12 |
@@ -230,16 +230,16 @@ Any template label on them is wrong, or at best says which page was asked for.
 | curl, wget, python-requests, Go, Chromium, Firefox, urllib, sqlmap, hydra, masscan, zgrab2 and the other login sprays | 518 | 0 | 0 | 0 |
 | hydra on product login forms | 450 | 49 | 0 | 6 |
 | headless Chrome using WordPress | 1 593 | 5 | 0 | 2 |
-| total | 15 344 | 290 | 9 | |
+| total | 15 344 | 286 | 7 | |
 
-Of the nine that name a CVE, five ask for `/etc/passwd`, one includes a remote file, and
-three fetch what a check of one request fetches (`anything.snp`, `rwservlet/showenv`,
-`cgi-bin/config.exp`). Of the 236 labelled requests of the rig (the first six rows), 185 ask
-for exactly a target a template asks for, 46 for that path under a longer base path, 3 for
-one item of a payload list, 1 matches a wildcard inside the path and 1 is the same traversal
-written otherwise: a scanner asking for `/clientaccesspolicy.xml` is told apart from the
-check that asks for it only by what comes before and after, which one request does not show.
-A browser that fetches such a path gets the same label. The 54 labels on the product logins
+Of the seven that name a CVE, three read `/etc/passwd` by an absolute path
+(`/index.php?download=`, `/uir//etc/passwd` twice), one includes a remote file, and three
+fetch what a check of one request fetches (`anything.snp`, `rwservlet/showenv`,
+`cgi-bin/config.exp`). Most of the 232 labelled requests of the rig (the first six rows) ask
+for exactly a target a template asks for, or for that path under a longer base path: a
+scanner asking for `/clientaccesspolicy.xml` is told apart from the check that asks for it
+only by what comes before and after, which one request does not show. A browser that fetches
+such a path gets the same label. The 54 labels on the product logins
 and on WordPress are of login and panel pages, of a default login whose user and password are
 both on the template's lists, of an `admin-ajax.php?action=…` whose value the template
 computes, and of the saving of a post (`jetpack-stored-xss`), none of them with a
@@ -247,9 +247,10 @@ vulnerability.
 
 **What names a template** (`TemplateIndexBuilder::build`, with the whole corpus at hand):
 
-* a target holding a word that at most `max_labels` (5) templates use, or, when no part of
-  its path is unknown, at least `long_path_literal` (16) letters and digits, when at most
-  that many templates send it;
+* a target holding a word that at most `max_labels` (5) templates use, or a half-encoded dot
+  segment (`.%2e`), or, when no part of its path is unknown, at least `long_path_literal` (16)
+  letters and digits (percent-decoded, so an escaped dot or slash counts nothing), when at
+  most that many templates send it;
 * a header or body value with such a word of at least `min_identifying_value` (5) letters
   and digits. Field names (`username=`, `"password":`, XML tags) and words a placeholder may
   continue do not count;
@@ -264,7 +265,9 @@ nor anywhere is a fetch of a file under a random name. A shape with none of the 
 dropped, and a template without any shape left is not indexed and is reported. A request gets
 the label when it carries an identifying value, or when its target identifies the template and
 everything else the template sends is there. A generic header (`generic_headers`) is required
-only when few templates set that value or it holds an exploit.
+only when few templates set that value or it holds an exploit. A leading `{{BaseURL}}` stands
+for a base path only: it never covers a `..` segment (nor `..;`), a NUL or an empty segment,
+escaped or not.
 
 **What names a vulnerability**: an exploit in the request; or, for a template that sends no
 exploit, an identifying value of a header or the body; or the request of a check that is
@@ -272,7 +275,16 @@ nothing but that fetch. Such a check is one `GET` or `HEAD` with no body and no 
 own, in a template that neither logs in nor goes on with a script or another protocol, whose
 response matchers compare no version (`compare_versions`), for a page no other indexed
 template asks for (`…/config.backup.json`). Everything else is named by its template, without
-the CVE (`probe_confidence`). The exception has a cost: a page that is itself the exposure is
+the CVE (`probe_confidence`).
+
+**A traversal to a well-known file names no vulnerability and no product**, whatever its depth
+or escaping, when it is all the check sends: a `..` segment and `etc/passwd`, `etc/shadow`,
+`etc/hosts`, `etc/group`, `win.ini`, `boot.ini`, `proc/self/environ` or `WEB-INF/web.xml`,
+with no header value of the template's own and no other word that at most `max_labels`
+templates use. A half-encoded segment (`.%2e`, as in CVE-2021-41773) is excepted when the
+request writes one too. `tests/traversal.rs` sweeps depths 1 to 17.
+
+The one-fetch exception has a cost: a page that is itself the exposure is
 named for whoever opens it (`GET /playground`, CVE-2026-40293, in the recorded page loads of
 the reviewers of this crate).
 
@@ -292,14 +304,15 @@ must be, so it changes what is indexed. Measured with the reader as it is, "othe
 
 | `min_specificity` | `max_labels` | templates indexed | sender among the labels (of their requests) | labels that are right | labels naming a CVE that are right | other requests labelled / naming a CVE |
 |---|---|---|---|---|---|---|
-| 0 | unlimited | 8 409 | 80.6 % | 49.1 % | 30.6 % | 643 / 86 |
-| 0.9 | unlimited | 8 409 | 80.5 % | 90.1 % | 98.7 % | 643 / 77 |
-| 0 | 5 | 7 488 | 80.4 % | 84.5 % | 86.9 % | 235 / 8 |
-| **0.9** | **5** | **7 488** | **83.3 %** | **97.8 %** | **99.0 %** | **236 / 9** |
-| 0.9 | 10 | 7 632 | 79.6 % | 97.9 % | 98.5 % | 281 / 23 |
-| 0.7 | 5 | 7 488 | 83.3 % | 97.2 % | 98.8 % | 236 / 9 |
+| 0 | unlimited | 8 400 | 80.5 % | 70.2 % | 91.6 % | 633 / 76 |
+| 0.9 | unlimited | 8 400 | 80.4 % | 90.2 % | 99.1 % | 633 / 70 |
+| 0 | 5 | 7 458 | 83.2 % | 95.9 % | 99.1 % | 232 / 7 |
+| **0.9** | **5** | **7 458** | **83.0 %** | **98.0 %** | **99.4 %** | **232 / 7** |
+| 0.9 | 10 | 7 604 | 79.4 % | 98.1 % | 99.4 % | 272 / 16 |
+| 0.7 | 5 | 7 458 | 83.1 % | 97.5 % | 99.3 % | 232 / 7 |
 
-`long_path_literal` (16) was chosen on set B with the runs of the other clients. Set B's
+`long_path_literal` (16) was chosen on set B with the runs of the other clients, before its
+letters were counted percent-decoded; it was not chosen again. Set B's
 templates are among set A's: the sets measure how well the reader reproduces what the engine
 sends, and the choices were not checked on templates of another release. `payload_marks`,
 `credential_fields`, `url_confidence` and `probe_confidence` were set on the same recordings.
@@ -453,12 +466,22 @@ the image, core and certificates that `lab/up.sh wordpress-7.2.0` prepares.
   asks for, a login with ordinary values, header names from a word list) are not indexed or
   not named: see "what names a template".
 * A vulnerability is named only on what one request shows of the check ("What names a
-  vulnerability"): 30 % of the requests of set A's indexed CVE templates do not get their CVE.
+  vulnerability"): 31 % of the requests of set A's indexed CVE templates do not get their CVE.
   An exploit that sits only in a password field and holds no mark is not seen. A detection or
   panel template still labels an ordinary page load (without a vulnerability), and a check
   that is one fetch of its own page names its vulnerability to whoever loads that page. Which
   check is such a fetch depends on the templates given: a page that only one of them asks for
   counts as its own.
+* A check that is only a traversal to a well-known file is not told by its CVE, the product's
+  own scanner included. A file read by an absolute path (`?download=/etc/passwd`) has no
+  `..` and is judged by the ordinary rules, so it can name a CVE.
+* The bare `/hsqldb%0a` probe of CVE-2020-5902 is too short to identify anything once
+  counted percent-decoded, and so are some traversals of nuclei's generic LFI templates
+  (`..%5c` and `%c0%ae` forms, which name no CVE).
+* Ordinary API paths that another product also serves are named too: `GET /api/kernels` (the
+  Jupyter API) reads as CVE-2025-2129 (Mage AI).
+* A template target that starts with a scheme and a host placeholder
+  (`http://{{Hostname}}/x`, `{{Scheme}}://…`) never matches the request the engine sends.
 * A `pitchfork` payload list is matched value by value: a request with a user of one pair and
   a password of another is taken for the template's.
 * What identifies is decided over the templates given: a directory with few templates makes

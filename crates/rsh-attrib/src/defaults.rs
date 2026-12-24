@@ -65,7 +65,8 @@ pub const IDS_UNLABELLED_CONFIDENCE: f64 = 0.3;
 /// to what a honeypot sees.
 pub const TEMPLATE_BASE_CONFIDENCE: f64 = 0.7;
 /// `TemplateConfig::marker_bonus`: added when a header or body value of the template's own
-/// also matched. No request of the recorded other clients got such a label, and on nuclei's
+/// also matched. One of the 15,344 recorded requests of other clients got such a label (a
+/// default log-in whose user and password are both on the template's lists), and on nuclei's
 /// own requests it names a sender 99 % of the time.
 pub const TEMPLATE_MARKER_BONUS: f64 = 0.2;
 /// `TemplateConfig::max_confidence`: ceiling of template matches. Below the 99 % measured,
@@ -80,9 +81,9 @@ pub const TEMPLATE_URL_CONFIDENCE: f64 = 0.5;
 /// although its template has one (the request carries nothing of the check itself). The same as
 /// an IDS alert that names none; below what stores a finding or advances a stage by default.
 pub const TEMPLATE_PROBE_CONFIDENCE: f64 = 0.3;
-/// `TemplateConfig::long_path_literal`: letters and digits from which a path names its
-/// template even when every word of it is common. Chosen on set B and the runs of other
-/// clients (README, "Measured").
+/// `TemplateConfig::long_path_literal`: letters and digits (percent-decoded) from which a
+/// path names its template even when every word of it is common. Chosen on set B and the runs
+/// of other clients, before the count was of decoded letters (README, "Measured").
 pub const TEMPLATE_LONG_PATH_LITERAL: usize = 16;
 /// `TemplateConfig::min_identifying_value`: fewest letters and digits of a body or header
 /// value that can identify a template.

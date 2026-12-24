@@ -362,7 +362,8 @@ like?". How much of the public corpus it covers and how often it is right is in
   spaces). From `headless:` blocks, the URL of each `navigate` step, as a `GET`.
   Requests of `self-contained` templates to a fixed third-party host are not indexed: they
   never reach the scanned system.
-* **Placeholders**: a leading `{{BaseURL}}` matches any path prefix (never into the query); a
+* **Placeholders**: a leading `{{BaseURL}}` matches any path prefix (never into the query, and never one holding a
+  `..` segment, `..;`, a NUL or an empty segment, escaped or not); a
   leading `{{RootURL}}` anchors the path at the root. Constants become literals: `variables`
   (a partly constant one, such as `{{randstr}}.php`, keeps its constant parts), `payloads`
   lists (inline, one item per line, or a file; an empty item is the empty string) and the
@@ -392,9 +393,10 @@ like?". How much of the public corpus it covers and how often it is right is in
   at least `min_body_marker` bytes (at most six).
 * **What identifies** (decided by `build` over all templates, since it is what few of them
   send). A word cut by a wildcard is not a word, and field names do not count.
-  * A target: a word that at most `max_labels` templates use, or, for a path with no unknown
-    part, at least `long_path_literal` (16) letters and digits in path and values, when at
-    most `max_labels` templates send it.
+  * A target: a word that at most `max_labels` templates use, or a half-encoded dot segment
+    (`.%2e`), or, for a path with no unknown part, at least `long_path_literal` (16) letters
+    and digits in path and values (percent-decoded), when at most `max_labels` templates send
+    it.
   * A header or body value: such a word of at least `min_identifying_value` (5) letters and
     digits; or an `X-` header with a constant in its value whose name at most `max_labels`
     templates set.
@@ -428,7 +430,11 @@ like?". How much of the public corpus it covers and how often it is right is in
   a header or body marker that matched); or, for a template that sends no exploit, an
   identifying value of a header or the body matched; or the request is all there is to the
   check. A request that is only a step on the way to the check (the login page, the form, the
-  guess of a common password) does not name it. A check is one fetch when its template makes
+  guess of a common password) does not name it. A shape that holds a `..` segment and a
+  well-known file (`etc/passwd`, `etc/shadow`, `etc/hosts`, `etc/group`, `win.ini`,
+  `boot.ini`, `proc/self/environ`, `WEB-INF/web.xml`), no header value of its own and no
+  other word that at most `max_labels` templates use, names no vulnerability and no product
+  (a half-encoded segment is excepted when the request writes one too). A check is one fetch when its template makes
   one request (the alternatives of one `path:` list count as one), a `GET` or `HEAD` with no
   body and no header of its own (`generic_headers`, `ignored_headers`), marks no exploit,
   sends no credential, has no `headless`, `network`, `tcp`, `javascript`, `code`, `dns`,
@@ -442,6 +448,7 @@ like?". How much of the public corpus it covers and how often it is right is in
   does not name the vulnerability, the contribution carries no vulnerability and no product,
   its evidence says so, and its confidence is at most `probe_confidence` (0.3). The template
   `id` may itself look like a CVE number; `vulns` is what is claimed.
+
 ## 8. Combination
 
 Each source produces `Contribution`s: `pack_signature`, `signature`, `ids`,

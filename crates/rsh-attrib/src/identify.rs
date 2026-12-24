@@ -172,8 +172,43 @@ pub(crate) fn canonical_bytes(target: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-fn alnum(l: &[u8]) -> usize {
-    l.iter().filter(|b| b.is_ascii_alphanumeric()).count()
+/// The byte of a literal at `i` as a server may read it, and the bytes written for it: a
+/// `%XX` escape stands for its byte, and an escape of `%` is followed on (`%252e` is `.`).
+pub(crate) fn read_byte(l: &[u8], i: usize) -> Option<(u8, usize)> {
+    let hex = |at: usize| l.get(at).and_then(|&b| char::from(b).to_digit(16));
+    let mut byte = *l.get(i)?;
+    let mut taken = 1usize;
+    // The digits of the escape of a followed `%` come right after it.
+    while byte == b'%' {
+        let at = i.saturating_add(taken);
+        let (Some(high), Some(low)) = (hex(at), hex(at.saturating_add(1))) else {
+            break;
+        };
+        byte = u8::try_from(high * 16 + low).unwrap_or(b'%');
+        taken = taken.saturating_add(2);
+    }
+    Some((byte, taken))
+}
+
+/// `l` with every escape read ([`read_byte`]).
+pub(crate) fn read_all(l: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(l.len());
+    let mut i = 0usize;
+    while let Some((byte, taken)) = read_byte(l, i) {
+        out.push(byte);
+        i = i.saturating_add(taken);
+    }
+    out
+}
+
+/// Letters and digits of `l`, percent-decoded.
+pub(crate) fn alnum(l: &[u8]) -> usize {
+    let (mut i, mut count) = (0usize, 0usize);
+    while let Some((byte, taken)) = read_byte(l, i) {
+        count += usize::from(byte.is_ascii_alphanumeric());
+        i = i.saturating_add(taken);
+    }
+    count
 }
 
 /// The templates that send each word, to tell how many send a whole request's words.
@@ -208,14 +243,25 @@ impl Postings {
 }
 
 /// Letters and digits that every target of a canonical shape has in its path and in its
-/// query values. Parameter names do not count: any form or API may use them.
+/// query values, percent-decoded: an escaped dot or slash counts nothing. Parameter names do
+/// not count: any form or API may use them.
 pub(crate) fn distinctive_alnum(toks: &[Tok]) -> usize {
     let (mut count, mut name, mut in_query, mut naming) = (0usize, 0usize, false, false);
     for t in toks {
         match t {
             Tok::Lit(l) => {
-                for &b in l {
-                    if !in_query {
+                let mut i = 0usize;
+                while let Some((b, taken)) = read_byte(l, i) {
+                    i = i.saturating_add(taken);
+                    if taken > 1 {
+                        // What is escaped is a byte of a value, never structure.
+                        let one = usize::from(b.is_ascii_alphanumeric());
+                        if naming {
+                            name += one;
+                        } else {
+                            count += one;
+                        }
+                    } else if !in_query {
                         in_query = b == b'?';
                         naming = in_query;
                         count += usize::from(b.is_ascii_alphanumeric());
@@ -505,6 +551,15 @@ mod tests {
         assert_eq!(n("/?username=x&password=y"), 2);
         assert_eq!(n("/signin.php"), 9);
         assert_eq!(n("/i?option=com_x&view"), 1 + 4 + 4);
+        // An escape is the one byte it stands for, however often it is escaped.
+        for t in [
+            "/%2e%2e/%2e%2e/etc/passwd",
+            "/..%2f..%2F..%252fetc%2fpasswd",
+            "/%252e%252e/etc/passwd",
+        ] {
+            assert_eq!(n(t), "etcpasswd".len(), "{t}");
+        }
+        assert_eq!(n("/%41bc?x=%64"), 4);
     }
 
     #[test]
