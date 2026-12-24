@@ -139,3 +139,167 @@ fn a_large_ordinary_document_stays_whole_and_cheap() {
     // In a debug build: a hang, not a slow machine, is what this catches.
     assert!(started.elapsed() < std::time::Duration::from_secs(120));
 }
+
+/// A value cut between fields is found also when a gzip member stands next to the cut that
+/// expands past what a joined text may take: before it, behind it, and in three parts.
+#[test]
+fn a_member_that_expands_too_much_beside_a_cut_does_not_hide_it() {
+    let filter = filter(&["edge-fw-01"], &["198.51.100.10"]);
+    // Short enough to stand with a half of the name in the 96 bytes looked at.
+    let member = expanding_member();
+    assert!(member.len() <= 85, "{}", member.len());
+    let pad = "plain words ".repeat(10);
+    assert!(pad.len() > 96);
+    let behind = |half: &str| format!("{half} {member} {pad}");
+    let ahead = |half: &str| format!("{pad} {member} {half}");
+    for (doc, halves) in [
+        // Hexadecimal text, of a name and of an address.
+        (
+            json!({"a": "656467652d", "b": behind("66772d3031")}),
+            ["656467652d", "66772d3031"],
+        ),
+        (
+            json!({"a": "3139382e3531", "b": behind("2e3130302e3130")}),
+            ["3139382e3531", "2e3130302e3130"],
+        ),
+        (
+            json!({"a": ahead("656467652d"), "b": format!("66772d3031 {pad}")}),
+            ["656467652d", "66772d3031"],
+        ),
+        // Cut by a line break.
+        (json!(["edge-", behind("fw-\n01")]), ["edge-", "fw-"]),
+        (
+            json!([ahead("edge-"), format!("fw-\n01 {pad}")]),
+            ["edge-", "fw-"],
+        ),
+        // In three values.
+        (
+            json!(["65646765", "2d66772d", behind("3031")]),
+            ["65646765", "2d66772d"],
+        ),
+        (
+            json!([format!("{member} 6564"), "67652d66772d", "3031"]),
+            ["67652d66772d", "3031"],
+        ),
+        // As two headers.
+        (
+            json!({"http": {"headers": {"x-a": "656467652d", "x-b": behind("66772d3031")}}}),
+            ["656467652d", "66772d3031"],
+        ),
+    ] {
+        let out = filter.apply(&doc).to_string();
+        for half in halves {
+            assert!(!out.contains(half), "{half} of {doc} -> {out}");
+        }
+    }
+    // With nothing protected across the cut, the value the member starts in goes and the
+    // one beside it stays.
+    assert_eq!(
+        filter.apply(&json!({"a": member, "b": "POST"})),
+        json!({"a": "[redacted]", "b": "POST"})
+    );
+}
+
+/// The base64 of a gzip of the first 120 bytes of a gzip of 500,000 letters: some 80
+/// characters that expand past what a joined text may take (to about 100,000 bytes).
+fn expanding_member() -> String {
+    use base64::Engine as _;
+    use std::io::Write as _;
+    let packed = |content: &[u8]| {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(content).unwrap();
+        gz.finish().unwrap()
+    };
+    let inner = packed(&[b'a'; 500_000]);
+    base64::engine::general_purpose::STANDARD_NO_PAD.encode(packed(&inner[..120]))
+}
+
+/// The cost of ordinary web requests. `cargo test --release --test opsec_joins
+/// ordinary_requests_cost -- --nocapture` prints the figures the README gives.
+#[test]
+fn ordinary_requests_cost_little_and_stay_whole() {
+    // The strict policy, which takes the `host` header out and reads the rest.
+    let filter = OpsecPolicy {
+        sensitive_strings: vec!["edge-fw-01".into()],
+        sensor_networks: vec![Cidr::parse("198.51.100.10").unwrap()],
+        ..OpsecPolicy::strict_default()
+    }
+    .compile();
+    for (label, doc, times) in [
+        ("one event, 5 headers", event(5), 40),
+        ("one event, 16 headers", event(16), 40),
+        (
+            "100 requests of 16 headers",
+            json!({"requests": (0..100).map(|i| request(16, i)).collect::<Vec<_>>()}),
+            1,
+        ),
+    ] {
+        let (started, cpu) = (std::time::Instant::now(), thread_cpu());
+        for _ in 0..times {
+            let out = filter.apply(&doc).to_string();
+            assert!(!out.contains("redacted"), "{label}: {out}");
+        }
+        let spent = match (cpu, thread_cpu()) {
+            (Some(a), Some(b)) => b.saturating_sub(a),
+            _ => started.elapsed(),
+        };
+        println!(
+            "{label}: {} bytes, {:.2?} of CPU each",
+            doc.to_string().len(),
+            spent / times
+        );
+        assert!(spent.as_secs() < 90, "{label}: {spent:?}");
+    }
+}
+
+/// The CPU time of this thread, where the system says it.
+fn thread_cpu() -> Option<std::time::Duration> {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+    let nanos = stat.split_whitespace().next()?.parse().ok()?;
+    Some(std::time::Duration::from_nanos(nanos))
+}
+
+fn request(headers: usize, n: usize) -> serde_json::Value {
+    let all = [
+        ("host", "203.0.113.10"),
+        (
+            "user-agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
+        ),
+        (
+            "accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        ),
+        ("accept-language", "en-US,en;q=0.5"),
+        ("accept-encoding", "gzip, deflate, br, zstd"),
+        (
+            "cookie",
+            "JSESSIONID=0A1B2C3D4E5F60718293A4B5C6D7E8F9; lang=en; theme=dark",
+        ),
+        ("referer", "https://203.0.113.10/login?next=%2Fadmin%2F"),
+        (
+            "sec-ch-ua",
+            "\"Google Chrome\";v=\"143\", \"Chromium\";v=\"143\", \"Not A(Brand\";v=\"24\"",
+        ),
+        ("sec-ch-ua-mobile", "?0"),
+        ("sec-ch-ua-platform", "\"Windows\""),
+        ("sec-fetch-dest", "document"),
+        ("sec-fetch-mode", "navigate"),
+        ("sec-fetch-site", "none"),
+        ("upgrade-insecure-requests", "1"),
+        ("content-type", "application/x-www-form-urlencoded"),
+        ("content-length", "37"),
+    ];
+    let headers: serde_json::Map<String, serde_json::Value> = all
+        .iter()
+        .take(headers)
+        .map(|(k, v)| ((*k).to_owned(), json!(v)))
+        .collect();
+    json!({"method": "POST", "n": n, "headers": headers})
+}
+
+fn event(headers: usize) -> serde_json::Value {
+    json!({"@timestamp": "2026-12-24T05:00:00.000Z",
+        "source": {"ip": "203.0.113.7", "port": 4000},
+        "http": {"request": request(headers, 0)}})
+}

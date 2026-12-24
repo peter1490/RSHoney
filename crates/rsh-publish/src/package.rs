@@ -813,7 +813,8 @@ fn disclosure<W: Write>(
     w: W,
 ) -> Result<Manifest, PackageError> {
     let f = opts.opsec.compile();
-    let t = |s: &str, n: usize| f.scrub(&visible(s, n));
+    // Scrubbed whole, then cut: a name the cut would leave in part is replaced first.
+    let t = |s: &str, n: usize| visible(&f.scrub(s), n);
     let list = |v: &[String]| {
         if v.is_empty() {
             "- none listed\n".to_owned()

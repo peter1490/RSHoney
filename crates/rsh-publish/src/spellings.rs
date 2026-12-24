@@ -68,8 +68,8 @@ const BASE64_URL: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::URL_SA
 
 /// Longest word looked at as one number.
 const MAX_NUMBER: usize = 128;
-/// Most places in one run of an IPv6 candidate an address is looked for.
-const MAX_STARTS: usize = 16;
+/// Longest text of an IPv6 address with a port: 45 bytes of address and `:65535`.
+const MAX_V6_TEXT: usize = 51;
 
 /// Every reading of a text and the parts of it no reading covers.
 #[derive(Clone, Debug)]
@@ -88,6 +88,14 @@ struct Budget {
     unread: Vec<Range<usize>>,
     /// Something was left out for want of budget: the whole text is unread.
     gave_up: bool,
+    /// For a text joined of several values ([`Reading::read_joined`]): where the last of
+    /// them starts. A gzip member that starts there or later stands wholly in that value and
+    /// is left to its own reading.
+    last_value: usize,
+    /// Whether the other gzip members are expanded, or only where they start is noted.
+    expand: bool,
+    /// Where members that were not expanded may start.
+    noted: Vec<Range<usize>>,
     /// Bytes gzip members have expanded to.
     #[cfg(test)]
     inflated: usize,
@@ -100,6 +108,9 @@ impl Budget {
             original,
             unread: Vec::new(),
             gave_up: false,
+            last_value: usize::MAX,
+            expand: true,
+            noted: Vec::new(),
             #[cfg(test)]
             inflated: 0,
         }
@@ -133,6 +144,17 @@ impl Budget {
         if !std::mem::replace(&mut self.gave_up, true) {
             self.unread.push(0..self.original);
         }
+    }
+
+    /// Whether to expand a member that starts somewhere in `from`.
+    fn expands(&mut self, from: &Range<usize>) -> bool {
+        if from.start >= self.last_value {
+            return false;
+        }
+        if !self.expand {
+            self.noted.push(from.clone());
+        }
+        self.expand
     }
 
     /// Reads the gzip member `input` starts with ([`variants::member`]), charged with the
@@ -210,17 +232,38 @@ impl Reading {
         (read, further.saturating_sub(budget.left))
     }
 
+    /// [`Reading::read_bounded`] for a text joined of several values, the last of which
+    /// starts at `last`: a gzip member that starts there or later stands wholly in that
+    /// value and is left to its own reading. The other members are expanded when `expand`
+    /// says so; else they are left out, and where each may start is returned too, so that
+    /// all the rest of the text can be read whatever they hold.
+    pub(crate) fn read_joined(
+        original: &str,
+        further: usize,
+        last: usize,
+        expand: bool,
+    ) -> (Readings, usize, Vec<Range<usize>>) {
+        let mut budget = Budget::new(further, original.len());
+        budget.last_value = last;
+        budget.expand = expand;
+        let (read, budget) = Self::read_with(original, budget);
+        (read, further.saturating_sub(budget.left), budget.noted)
+    }
+
     /// The readings of `original` that `bytes` further bytes allow, and what was spent.
     fn read_within(original: &str, bytes: usize) -> (Readings, Budget) {
-        let mut budget = Budget::new(bytes, original.len());
+        Self::read_with(original, Budget::new(bytes, original.len()))
+    }
+
+    fn read_with(original: &str, mut budget: Budget) -> (Readings, Budget) {
         let mut level = Reading {
             text: original.to_owned(),
             from: None,
         }
         .escapes_undone(&mut budget);
         let mut readings = Vec::new();
-        for _ in 0..MAX_ENCODING_DEPTH {
-            let Some(decoded) = encoded(&level, &mut budget) else {
+        for depth in 0..MAX_ENCODING_DEPTH {
+            let Some(decoded) = encoded(&level, &mut budget, depth == 0) else {
                 break;
             };
             let next = decoded.escapes_undone(&mut budget);
@@ -536,10 +579,18 @@ struct Decoded {
 
 impl Decoded {
     /// Reads `bytes`, decoded from `origin`, and what the gzip members anywhere in them expand
-    /// to, members inside members included.
-    fn add(&mut self, origin: &Range<usize>, bytes: Vec<u8>, budget: &mut Budget) {
-        let mut queue = vec![(bytes, 0usize)];
-        while let Some((bytes, depth)) = queue.pop() {
+    /// to, members inside members included. `place` says where in the original a member at
+    /// one of `bytes` may start, for a reading that leaves some out ([`Budget::expands`]).
+    fn add(
+        &mut self,
+        origin: &Range<usize>,
+        bytes: Vec<u8>,
+        place: &dyn Fn(usize) -> Range<usize>,
+        budget: &mut Budget,
+    ) {
+        // Each with where the member it came from may start.
+        let mut queue = vec![(bytes, 0usize, None::<Range<usize>>)];
+        while let Some((bytes, depth, outer)) = queue.pop() {
             let mut at = 0usize;
             while let Some(found) = bytes.get(at..).and_then(|rest| {
                 rest.windows(variants::GZIP_START.len())
@@ -547,6 +598,10 @@ impl Decoded {
             }) {
                 let start = at.saturating_add(found);
                 at = start.saturating_add(1);
+                let from = outer.clone().unwrap_or_else(|| place(start));
+                if !budget.expands(&from) {
+                    continue;
+                }
                 if depth >= MAX_ENCODING_DEPTH {
                     // Members nested deeper than is read.
                     budget.unread.push(origin.clone());
@@ -569,7 +624,7 @@ impl Decoded {
                             return;
                         }
                         if !content.is_empty() {
-                            queue.push((content, depth.saturating_add(1)));
+                            queue.push((content, depth.saturating_add(1), Some(from)));
                         }
                     }
                 }
@@ -615,13 +670,15 @@ impl Decoded {
 }
 
 /// What the readings hold encoded, decoded and one stretch after another; `None` when nothing
-/// is.
-fn encoded(readings: &[Reading], budget: &mut Budget) -> Option<Reading> {
+/// is. `written`: the readings are those of the text itself, not of what it decodes to, so
+/// that a place in a run says where in the text it stands.
+fn encoded(readings: &[Reading], budget: &mut Budget, written: bool) -> Option<Reading> {
     let mut out = Decoded::default();
     for reading in readings {
         if budget.spent() {
             break;
         }
+        // Each run with what it decodes to, and how many characters write how many bytes.
         let mut found = Vec::new();
         for (range, decoded) in base64_runs(&reading.text) {
             // Cut where an NTLM message starts, so that a finding in the message does not
@@ -630,20 +687,47 @@ fn encoded(readings: &[Reading], budget: &mut Budget) -> Option<Reading> {
                 Some((at, here)) => {
                     let mut before = decoded;
                     let message = before.split_off(at.min(before.len()));
-                    found.push((range.start..here, before));
-                    found.push((here..range.end, message));
+                    found.push((range.start..here, before, (4, 3)));
+                    found.push((here..range.end, message, (4, 3)));
                 }
-                None => found.push((range, decoded)),
+                None => found.push((range, decoded, (4, 3))),
             }
         }
-        found.extend(hex_runs(&reading.text));
-        for (range, decoded) in found {
+        found.extend(hex_runs(&reading.text).into_iter().map(|(range, decoded)| {
+            // Digits together, or bytes with something between them.
+            let apart = reading
+                .text
+                .get(range.clone())
+                .is_some_and(|run| run.contains([' ', ':']));
+            (range, decoded, (if apart { 3 } else { 2 }, 1))
+        }));
+        for (range, decoded, (chars, bytes)) in found {
             if budget.spent() {
                 break;
             }
-            if let Some(origin) = reading.origin(range) {
-                out.add(&origin, decoded, budget);
-            }
+            let Some(origin) = reading.origin(range.clone()) else {
+                continue;
+            };
+            // Where a member at byte `d` of the decoded may start: where the characters
+            // that write it stand, in a run of the text itself; anywhere in the run when
+            // its lines are broken, or it is what something else decodes to.
+            let broken = reading
+                .text
+                .get(range.clone())
+                .is_some_and(|run| run.contains(['\r', '\n']));
+            let place = |d: usize| {
+                if !written {
+                    return origin.clone();
+                }
+                let on = d.saturating_mul(chars).checked_div(bytes).unwrap_or(0);
+                let at = reading.source(range.start.saturating_add(on)).0;
+                at..if broken {
+                    origin.end
+                } else {
+                    at.saturating_add(1)
+                }
+            };
+            out.add(&origin, decoded, &place, budget);
         }
         // The gzip bodies the text writes among its characters.
         let lower = reading.text.to_ascii_lowercase();
@@ -652,6 +736,10 @@ fn encoded(readings: &[Reading], budget: &mut Budget) -> Option<Reading> {
             let most = MAX_INFLATED.saturating_add(1024);
             let mut input = variants::WrittenBytes::new(&reading.text, start, how, most);
             if !input.starts_member() {
+                continue;
+            }
+            let from = reading.source(start).0;
+            if !budget.expands(&(from..from.saturating_add(1))) {
                 continue;
             }
             if budget.spent() {
@@ -666,6 +754,13 @@ fn encoded(readings: &[Reading], budget: &mut Budget) -> Option<Reading> {
                         .extend(reading.origin(start..reading.text.len()));
                     break;
                 }
+                // The member goes on past the bytes that are read of one.
+                Some(Ok(_)) if input.cut_short() => {
+                    budget
+                        .unread
+                        .extend(reading.origin(start..reading.text.len()));
+                    break;
+                }
                 Some(Ok(content)) => {
                     // What a member reads of the text counts too: a false start reads far
                     // before it fails, and the next one is read all the same.
@@ -675,7 +770,8 @@ fn encoded(readings: &[Reading], budget: &mut Budget) -> Option<Reading> {
                     if !content.is_empty()
                         && let Some(origin) = reading.origin(start..input.end())
                     {
-                        out.add(&origin, content, budget);
+                        let from = origin.start..origin.start.saturating_add(1);
+                        out.add(&origin, content, &|_| from.clone(), budget);
                     }
                 }
             }
@@ -837,6 +933,34 @@ fn defanged(s: &[u8]) -> Option<(&'static [u8], usize)> {
         i = i.saturating_add(1);
     }
     (s.get(i) == Some(&close)).then_some((with, i.saturating_add(1)))
+}
+
+/// Whether a reading of `text` can differ from `text` as it is written, other than by what
+/// its runs of base64 and hexadecimal text hold: something in it is escaped, defanged, not
+/// ASCII or punycode, starts a gzip member, or is cut by a line break or by a blank next to
+/// a separator. When none is, only those runs are left to read.
+pub(crate) fn written_otherwise(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let separator = |b: Option<&u8>| matches!(b, Some(b'.' | b'-' | b'_' | b':' | b'@'));
+    let escaped = |i: usize| escape(bytes.get(i..).unwrap_or_default()).is_some();
+    let beside = |i: usize| {
+        i.checked_sub(1).is_some_and(|p| separator(bytes.get(p)))
+            || separator(bytes.get(i.saturating_add(1)))
+    };
+    let at = |(i, b): (usize, &u8)| match b {
+        b'\r' | b'\n' | 0x1f => true,
+        b' ' => beside(i) || escaped(i),
+        b'\t' => beside(i),
+        b'%' | b'\\' | b'&' | b'[' | b'(' | b'{' | 0 => escaped(i),
+        _ => !b.is_ascii(),
+    };
+    let holds = |mark: &[u8]| {
+        bytes
+            .windows(mark.len())
+            .any(|w| w.eq_ignore_ascii_case(mark))
+    };
+    // The one mark of a gzip member that is no escape of its own.
+    bytes.iter().enumerate().any(at) || holds(b"xn--") || holds(b"\\u{1f}")
 }
 
 /// Every place one of `needles` (lower case, longest first) stands in `text`, whatever its
@@ -1272,10 +1396,12 @@ fn colon_forms(text: &str, holds: Holds<'_>, out: &mut Vec<Range<usize>>) {
         if run.matches(':').count() < 2 {
             continue;
         }
-        // The address may follow a label that ends in hexadecimal digits (`ip6:…`).
+        // The address may follow a label that ends in hexadecimal digits (`ip6:…`), and any
+        // number of other groups: it can start only as far from the end as it is long.
+        let end_of_run = run.trim_end_matches('.').len();
         let starts = std::iter::once(0)
             .chain(run.match_indices(':').map(|(i, _)| i.saturating_add(1)))
-            .take(MAX_STARTS);
+            .filter(|start| end_of_run.saturating_sub(*start) <= MAX_V6_TEXT.saturating_add(1));
         for start in starts {
             let mut t = run.get(start..).unwrap_or_default().trim_end_matches('.');
             if t.ends_with(':') && !t.ends_with("::") {

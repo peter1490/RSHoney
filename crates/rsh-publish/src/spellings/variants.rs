@@ -247,6 +247,12 @@ impl<'a> WrittenBytes<'a> {
         self.end
     }
 
+    /// Whether the reader was refused more: the bound is used up, every byte decoded has been
+    /// taken and the text goes on. What a member holds past that was not looked at.
+    pub(super) fn cut_short(&self) -> bool {
+        self.left == 0 && self.used >= self.chunk.len() && self.at < self.text.len()
+    }
+
     /// The next byte the text writes and where it ends; `None` at its end, at a character that
     /// is no byte, or at the bound.
     fn next_byte(&mut self) -> Option<(u8, usize)> {

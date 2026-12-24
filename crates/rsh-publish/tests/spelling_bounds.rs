@@ -206,3 +206,51 @@ fn a_text_that_is_only_false_starts_stays_cheap_and_whole() {
     assert_eq!(filter.scrub(&text), text);
     assert_ne!(filter.scrub(&text), REDACTED);
 }
+
+/// An address after more colon groups than any address has is still found.
+#[test]
+fn an_address_after_many_colon_groups_is_found() {
+    let filter = OpsecPolicy {
+        sensor_networks: vec![rsh_publish::net::Cidr::parse("2001:db8::20").unwrap()],
+        ..OpsecPolicy::none()
+    }
+    .compile();
+    for groups in [1, 15, 16, 17, 40, 400] {
+        for after in ["", ".", ":443", ".443"] {
+            let text = format!("{}2001:db8::20{after}", "a:".repeat(groups));
+            let out = filter.scrub(&text);
+            assert!(!out.contains("2001:db8::20"), "{groups} {after:?}: {out}");
+        }
+    }
+}
+
+/// A member written among the characters of a text is read for so many bytes; one that goes
+/// on past them is unread, not taken for read.
+#[test]
+fn a_written_member_longer_than_is_read_is_unread() {
+    // Empty stored blocks, as many as a member may be long and more, then the name.
+    let mut member = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+    for _ in 0..215_000 {
+        member.extend_from_slice(&[0, 0, 0, 0xff, 0xff]);
+    }
+    let name = format!("host {NAME}");
+    let mut deflate = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+    deflate.write_all(name.as_bytes()).unwrap();
+    member.extend(deflate.finish().unwrap());
+    let mut crc = flate2::Crc::new();
+    crc.update(name.as_bytes());
+    member.extend(crc.sum().to_le_bytes());
+    member.extend(u32::try_from(name.len()).unwrap().to_le_bytes());
+    assert!(member.len() > rsh_publish::spellings::MAX_INFLATED + 1024);
+
+    let text = format!("body={}", percent(&member));
+    let read = Reading::read(&text);
+    assert!(
+        read.unread
+            .iter()
+            .any(|r| r.start <= 5 && r.end == text.len()),
+        "{:?}",
+        read.unread
+    );
+    assert_eq!(filter().scrub(&text), format!("body={REDACTED}"));
+}

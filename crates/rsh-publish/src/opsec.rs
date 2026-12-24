@@ -14,6 +14,10 @@
 //! dates; an address only counts for a sensor host or a network of `/24` (IPv6 `/64`) or
 //! longer.
 //!
+//! Reading is bounded (per string, per joined text, per document). What a bound leaves unread
+//! is replaced: of a string what was not read, of a join the pieces it was made of, and for a
+//! gzip member of a join the value it starts in.
+//!
 //! Path patterns are dotted: `rshoney.decoy`; `*` matches one key or array index; `**` matches
 //! any number of segments (`**.rshoney.decoy` matches at any depth).
 
@@ -28,6 +32,7 @@ use serde_json::{Map, Value};
 use crate::net::Cidr;
 use crate::spellings::{
     Form, MAX_DERIVED_BYTES, Needles, Reading, Readings, address_spans, needle_spans, redact,
+    written_otherwise,
 };
 
 /// Replacement for a redacted value or address.
@@ -247,7 +252,10 @@ pub struct OpsecFilter {
 
 /// One string or number of an object or array, as far as joining it to another goes.
 struct Part {
+    /// As the document has it, before anything was replaced.
     text: String,
+    /// What the value's own reading replaces of it.
+    own: Vec<Range<usize>>,
     /// A text that is no date: a name may be cut from it.
     named: bool,
     /// A JSON number.
@@ -267,6 +275,7 @@ struct Look {
 
 /// What reading one document may still spend past the shares its texts and groups have of
 /// their own: it bounds the time a document takes whatever its values expand to.
+#[cfg_attr(test, derive(Debug, Clone))]
 struct Allowance {
     /// Further bytes of readings of its strings and keys.
     strings: usize,
@@ -276,6 +285,14 @@ struct Allowance {
     joined: usize,
     /// [`SHARE_PER_BYTE`].
     share_per_byte: usize,
+    /// [`OWN_BYTES`], [`OWN_PER_BYTE`] and [`JOIN_PER_BYTE`].
+    own: usize,
+    own_per_byte: usize,
+    join_per_byte: usize,
+    /// The most one string may take ([`MAX_DERIVED_BYTES`]), and one joined text
+    /// ([`JOIN_MOST`]).
+    string_most: usize,
+    join_most: usize,
     /// Further bytes of readings made, in all.
     #[cfg(test)]
     spent: usize,
@@ -288,6 +305,11 @@ impl Default for Allowance {
             joins: MAX_JOINED_DERIVED_BYTES,
             joined: MAX_JOINED_BYTES,
             share_per_byte: SHARE_PER_BYTE,
+            own: OWN_BYTES,
+            own_per_byte: OWN_PER_BYTE,
+            join_per_byte: JOIN_PER_BYTE,
+            string_most: MAX_DERIVED_BYTES,
+            join_most: JOIN_MOST,
             #[cfg(test)]
             spent: 0,
         }
@@ -295,34 +317,45 @@ impl Default for Allowance {
 }
 
 impl Allowance {
-    /// Reads `text` with `given` further bytes, and takes from `pool` what it needed past
-    /// its `own`.
-    fn read(text: &str, own: usize, given: usize, pool: &mut usize) -> (Readings, usize) {
-        let (read, spent) = Reading::read_bounded(text, given);
+    /// Takes from `pool` what a reading needed past its `own`.
+    fn charge(pool: &mut usize, own: usize, spent: usize) {
         *pool = pool.saturating_sub(spent.saturating_sub(own));
-        (read, spent)
     }
 
     /// Reads a string or key of the document.
     fn read_string(&mut self, text: &str) -> Readings {
-        let own = OWN_BYTES.saturating_add(text.len().saturating_mul(OWN_PER_BYTE));
-        let given = own.saturating_add(self.strings).min(MAX_DERIVED_BYTES);
-        let (read, spent) = Self::read(text, own, given, &mut self.strings);
+        let own = self
+            .own
+            .saturating_add(text.len().saturating_mul(self.own_per_byte));
+        let given = own.saturating_add(self.strings).min(self.string_most);
+        let (read, spent) = Reading::read_bounded(text, given);
+        Self::charge(&mut self.strings, own, spent);
         self.count(spent);
         read
     }
 
     /// The own share of a joined text, and what it may take in all.
     fn join_bounds(&self, joined: &str) -> (usize, usize) {
-        let own = OWN_BYTES.saturating_add(joined.len().saturating_mul(JOIN_PER_BYTE));
-        (own, own.saturating_add(self.joins).min(JOIN_MOST))
+        let own = self
+            .own
+            .saturating_add(joined.len().saturating_mul(self.join_per_byte));
+        (own, own.saturating_add(self.joins).min(self.join_most))
     }
 
-    /// Reads a joined text, or one side of it, within `bounds` ([`Allowance::join_bounds`]).
-    fn read_join(&mut self, text: &str, (own, given): (usize, usize)) -> Readings {
-        let (read, spent) = Self::read(text, own, given, &mut self.joins);
+    /// Reads a joined text, or the part of it that needs it, within `bounds`
+    /// ([`Allowance::join_bounds`]); its last value starts at `last`
+    /// ([`Reading::read_joined`]).
+    fn read_join(
+        &mut self,
+        text: &str,
+        (own, given): (usize, usize),
+        last: usize,
+        expand: bool,
+    ) -> (Readings, Vec<Range<usize>>) {
+        let (read, spent, members) = Reading::read_joined(text, given, last, expand);
+        Self::charge(&mut self.joins, own, spent);
         self.count(spent);
-        read
+        (read, members)
     }
 
     #[cfg(test)]
@@ -339,8 +372,6 @@ struct Joining<'a> {
     allowance: &'a mut Allowance,
     /// What is left of the group's own share of joined text.
     share: usize,
-    /// Texts read alone, and whether each could not be read to its end.
-    alone: HashMap<String, bool>,
 }
 
 impl Joining<'_> {
@@ -361,50 +392,30 @@ impl Joining<'_> {
             }
         }
     }
-
-    /// Whether `text`, one of the texts joined, cannot be read to its end alone either,
-    /// within what the joined text had.
-    fn unread_alone(&mut self, text: &str, bounds: (usize, usize)) -> bool {
-        if let Some(known) = self.alone.get(text) {
-            return *known;
-        }
-        let unread = !self.allowance.read_join(text, bounds).unread.is_empty();
-        self.alone.insert(text.to_owned(), unread);
-        unread
-    }
-
-    /// Which of `texts`, joined in this order, go when the joined text could not be read to
-    /// its end. A member that starts in a text before the last may go on into the next one, so
-    /// such a text goes when it cannot be read alone either: without its start the member is
-    /// nothing. One that starts in the last is all there, and was looked at with that value.
-    /// When each text alone can be read, what could not be is what they are only together:
-    /// all go.
-    fn lost_with(&mut self, texts: &[&str], bounds: (usize, usize)) -> Vec<usize> {
-        let Some((last, before)) = texts.split_last() else {
-            return Vec::new();
-        };
-        let heavy: Vec<usize> = before
-            .iter()
-            .enumerate()
-            .filter(|(_, text)| self.unread_alone(text, bounds))
-            .map(|(k, _)| k)
-            .collect();
-        if !heavy.is_empty() {
-            heavy
-        } else if self.unread_alone(last, bounds) {
-            Vec::new()
-        } else {
-            (0..texts.len()).collect()
-        }
-    }
 }
 
-/// What looking at one joined text found.
-struct Found {
-    /// Byte ranges of the joined text, and whether each is a name.
-    spans: Vec<(Range<usize>, bool)>,
-    /// The bounds the text was read within, when it could not be read to its end.
-    unread: Option<(usize, usize)>,
+/// What looking at one joined text came to. What a bound of its reading leaves unread is
+/// replaced, and neither case can be taken for having read it all.
+enum Looked {
+    /// The text was read to its end.
+    Read {
+        /// The byte ranges of it that write something protected, and whether each is a
+        /// name.
+        spans: Vec<(Range<usize>, bool)>,
+        /// Where gzip members of its earlier values may start whose content was not read:
+        /// the values there go, without whose start the members are nothing.
+        unread: Vec<Range<usize>>,
+    },
+    /// The text itself could not be read to its end: what it holds is not known, so every
+    /// piece in it goes.
+    GaveOut,
+}
+
+/// A string of the document that was read, and the bytes of it that its own reading
+/// replaces.
+struct Original<'a> {
+    text: &'a str,
+    own: Vec<Range<usize>>,
 }
 
 /// Whether `s` is a number with one dot: a score, a coordinate, a version.
@@ -444,43 +455,57 @@ fn is_date(s: &str) -> bool {
         && matches!(b.get(10), None | Some(b'T' | b't' | b' ' | b'_'))
 }
 
-/// Whether reading `joined` in every way can find more than looking at it as it is written:
-/// it has something escaped, defanged, in another alphabet or cut by blanks, or a run of
-/// base64 or hexadecimal long enough to hold a name stands across one of the `cuts`.
-fn more_than_written(joined: &str, cuts: &[usize]) -> bool {
-    let bytes = joined.as_bytes();
-    let separator = |b: Option<&u8>| matches!(b, Some(b'.' | b'-' | b'_' | b':' | b'@'));
-    let written = |(i, b): (usize, &u8)| match b {
-        b'%' | b'\\' | b'&' | b'[' | b'(' | b'{' | 0 | b'\r' | b'\n' => true,
-        b' ' | b'\t' => {
-            i.checked_sub(1).is_some_and(|p| separator(bytes.get(p)))
-                || separator(bytes.get(i.saturating_add(1)))
-        }
-        _ => !b.is_ascii(),
-    };
-    bytes.iter().enumerate().any(written)
-        || bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"xn--"))
-        || cuts.iter().any(|cut| encoded_across(bytes, *cut))
+/// What of `joined` has to be read in every way: all of it when something in it reads
+/// otherwise than written ([`written_otherwise`]), else the runs of encoded text that stand
+/// across the `cuts`, where its parts meet; `None` when there is neither, and looking at it
+/// as it is written finds all there is.
+fn beyond_written(joined: &str, cuts: &[usize]) -> Option<Range<usize>> {
+    if written_otherwise(joined) {
+        return Some(0..joined.len());
+    }
+    cuts.iter()
+        .filter_map(|cut| encoded_across(joined.as_bytes(), *cut))
+        .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
 }
 
-fn encoded_across(bytes: &[u8], cut: usize) -> bool {
-    let letter = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_');
+/// The bytes `keep` accepts around `cut`, when some stand on each side of it.
+fn around(bytes: &[u8], cut: usize, keep: fn(&u8) -> bool) -> Option<Range<usize>> {
     let before = bytes
-        .get(..cut)
-        .map_or(0, |h| h.iter().rev().take_while(|b| letter(b)).count());
-    let after = bytes
-        .get(cut..)
-        .map_or(0, |t| t.iter().take_while(|b| letter(b)).count());
-    if before == 0 || after == 0 {
-        return false;
+        .get(..cut)?
+        .iter()
+        .rev()
+        .take_while(|b| keep(b))
+        .count();
+    let after = bytes.get(cut..)?.iter().take_while(|b| keep(b)).count();
+    (before > 0 && after > 0).then(|| cut.saturating_sub(before)..cut.saturating_add(after))
+}
+
+/// The run of base64 or hexadecimal text across `cut` that is long enough to hold a name or
+/// an address.
+fn encoded_across(bytes: &[u8], cut: usize) -> Option<Range<usize>> {
+    let letter = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_');
+    let spaced = |b: &u8| b.is_ascii_hexdigit() || matches!(b, b' ' | b':');
+    if let Some(mut run) = around(bytes, cut, letter) {
+        let digits = around(bytes, cut, u8::is_ascii_hexdigit);
+        let text = bytes.get(run.clone()).unwrap_or_default();
+        let base64 = run.len() >= JOINED_BASE64
+            && text.iter().any(u8::is_ascii_uppercase)
+            && text.iter().any(u8::is_ascii_lowercase);
+        if base64 || digits.is_some_and(|d| d.len() >= JOINED_HEX) {
+            // With its padding.
+            let padding = bytes.get(run.end..).unwrap_or_default();
+            run.end = run
+                .end
+                .saturating_add(padding.iter().take(2).take_while(|b| **b == b'=').count());
+            return Some(run);
+        }
     }
-    let run = bytes
-        .get(cut.saturating_sub(before)..cut.saturating_add(after))
-        .unwrap_or_default();
-    (run.len() >= JOINED_HEX && run.iter().all(u8::is_ascii_hexdigit))
-        || (run.len() >= JOINED_BASE64
-            && run.iter().any(u8::is_ascii_uppercase)
-            && run.iter().any(u8::is_ascii_lowercase))
+    // Bytes a blank or a colon apart.
+    around(bytes, cut, spaced).filter(|run| {
+        let text = bytes.get(run.clone()).unwrap_or_default();
+        let apart = text.iter().filter(|b| matches!(b, b' ' | b':')).count();
+        apart.saturating_add(1) >= JOINED_HEX / 2
+    })
 }
 
 impl OpsecFilter {
@@ -492,21 +517,23 @@ impl OpsecFilter {
     fn apply_within(&self, doc: &Value, allowance: &mut Allowance) -> Value {
         let mut path = Vec::new();
         self.walk(doc, &mut path, false, allowance)
-            .unwrap_or_else(|| Value::Object(Map::new()))
+            .map_or_else(|| Value::Object(Map::new()), |(value, _)| value)
     }
 
-    /// `allowance` is what is left for this document.
-    fn walk(
+    /// The value as it leaves, with what was read of it when it is a string. `allowance` is
+    /// what is left for this document.
+    fn walk<'a>(
         &self,
-        v: &Value,
+        v: &'a Value,
         path: &mut Vec<String>,
         inside_allowed: bool,
         allowance: &mut Allowance,
-    ) -> Option<Value> {
+    ) -> Option<(Value, Option<Original<'a>>)> {
+        let replaced = || (Value::String(REDACTED.to_owned()), None);
         if !path.is_empty() && self.redact.iter().any(|p| matches(p, path)) {
             return match self.mode {
                 RedactionMode::Remove => None,
-                RedactionMode::Replace => Some(Value::String(REDACTED.to_owned())),
+                RedactionMode::Replace => Some(replaced()),
             };
         }
         let allowed_here = match &self.allow {
@@ -514,7 +541,7 @@ impl OpsecFilter {
             Some(pats) => inside_allowed || pats.iter().any(|p| matches(p, path)),
         };
         if path.len() >= self.max_depth {
-            return allowed_here.then(|| Value::String(REDACTED.to_owned()));
+            return allowed_here.then(replaced);
         }
         let visit = |path: &Vec<String>| {
             allowed_here
@@ -526,42 +553,56 @@ impl OpsecFilter {
         match v {
             Value::Object(m) => {
                 let mut out = Map::new();
+                // By the key each value leaves under.
+                let mut read = HashMap::new();
                 for (k, child) in m {
                     path.push(k.clone());
                     if visit(path)
-                        && let Some(sub) = self.walk(child, path, allowed_here, allowance)
+                        && let Some((sub, original)) =
+                            self.walk(child, path, allowed_here, allowance)
                     {
-                        out.insert(self.scrub_within(k, allowance), sub);
+                        let key = redact(k, self.spans_within(k, allowance), REDACTED).0;
+                        read.insert(key.clone(), original);
+                        out.insert(key, sub);
                     }
                     path.pop();
                 }
                 if !allowed_here && out.is_empty() {
                     return None;
                 }
-                self.rejoin(out.values_mut().collect(), allowance);
-                Some(Value::Object(out))
+                let values = out
+                    .iter_mut()
+                    .map(|(k, v)| (v, read.remove(k).flatten()))
+                    .collect();
+                self.rejoin(values, allowance);
+                Some((Value::Object(out), None))
             }
             Value::Array(a) => {
                 let mut out = Vec::with_capacity(a.len());
+                let mut read = Vec::with_capacity(a.len());
                 for (i, child) in a.iter().enumerate() {
                     path.push(i.to_string());
                     if visit(path)
-                        && let Some(sub) = self.walk(child, path, allowed_here, allowance)
+                        && let Some((sub, original)) =
+                            self.walk(child, path, allowed_here, allowance)
                     {
                         out.push(sub);
+                        read.push(original);
                     }
                     path.pop();
                 }
                 if !allowed_here && out.is_empty() {
                     return None;
                 }
-                self.rejoin(out.iter_mut().collect(), allowance);
-                Some(Value::Array(out))
+                self.rejoin(out.iter_mut().zip(read).collect(), allowance);
+                Some((Value::Array(out), None))
             }
-            Value::String(s) => {
-                allowed_here.then(|| Value::String(self.scrub_within(s, allowance)))
-            }
-            other => allowed_here.then(|| other.clone()),
+            Value::String(s) => allowed_here.then(|| {
+                let own = self.spans_within(s, allowance);
+                let out = redact(s, own.clone(), REDACTED).0;
+                (Value::String(out), Some(Original { text: s, own }))
+            }),
+            other => allowed_here.then(|| (other.clone(), None)),
         }
     }
 
@@ -571,26 +612,28 @@ impl OpsecFilter {
         if self.protects_nothing() {
             return s.to_owned();
         }
-        self.scrub_read(s, Reading::read(s))
+        redact(s, self.spans_of(s, Reading::read(s)), REDACTED).0
     }
 
-    /// [`OpsecFilter::scrub`] for a string or key of a document, within the document's share.
-    fn scrub_within(&self, s: &str, allowance: &mut Allowance) -> String {
+    /// The bytes of a string or key of a document that must not leave, read within the
+    /// document's share.
+    fn spans_within(&self, s: &str, allowance: &mut Allowance) -> Vec<Range<usize>> {
         if self.protects_nothing() {
-            return s.to_owned();
+            return Vec::new();
         }
-        self.scrub_read(s, allowance.read_string(s))
+        self.spans_of(s, allowance.read_string(s))
     }
 
     fn protects_nothing(&self) -> bool {
         self.sensor_networks.is_empty() && self.sensitive.is_empty()
     }
 
-    fn scrub_read(&self, s: &str, read: Readings) -> String {
+    /// What must not leave of `s`, read as `read`: what was found and what was not read.
+    fn spans_of(&self, s: &str, read: Readings) -> Vec<Range<usize>> {
         let mut spans = read.unread;
         // All of it goes: there is nothing to look for in what was read of it.
         if spans.iter().any(|r| r.start == 0 && r.end >= s.len()) {
-            return REDACTED.to_owned();
+            return std::iter::once(0..s.len()).collect();
         }
         for reading in read.readings {
             let mut found = needle_spans(reading.text(), &self.sensitive);
@@ -601,47 +644,65 @@ impl OpsecFilter {
             }
             spans.extend(found.into_iter().filter_map(|r| reading.origin(r)));
         }
-        redact(s, spans, REDACTED).0
+        spans
     }
 
     /// Where `joined` writes a name long enough to be cut between values, or a sensor address
-    /// written as addresses usually are (two ordinary numbers side by side are no address):
-    /// byte ranges of `joined`, and whether each is a name. `cuts` are where its parts meet.
-    /// `look` says what could be cut there; a text that writes something in another way is
-    /// read for both, within the bounds of a joined text. `None` when the group's share of
-    /// joined text and the document's are spent.
+    /// written as addresses usually are (two ordinary numbers side by side are no address).
+    /// `cuts` are where its parts meet, in order. `look` says what could be cut there; a
+    /// text that writes something in another way is read for both, within the bounds of a
+    /// joined text. `None` when the group's share of joined text and the document's are
+    /// spent.
     fn found_joined(
         &self,
         joined: &str,
         cuts: &[usize],
         look: Look,
         joining: &mut Joining<'_>,
-    ) -> Option<Found> {
-        let full = more_than_written(joined, cuts);
+    ) -> Option<Looked> {
+        let beyond = beyond_written(joined, cuts);
         let addresses = look.addresses && could_write_address(joined);
-        let mut out = Found {
-            spans: Vec::new(),
-            unread: None,
-        };
-        if !full && !look.names && !addresses {
-            return Some(out);
+        let mut spans = Vec::new();
+        let mut unread = Vec::new();
+        if beyond.is_none() && !look.names && !addresses {
+            return Some(Looked::Read { spans, unread });
         }
+        // What is read in every way counts [`FULL_READ_COST`] times.
+        let again = beyond.as_ref().map_or(0, Range::len);
         joining.take(
             joined
                 .len()
-                .saturating_mul(if full { FULL_READ_COST } else { 1 }),
+                .saturating_add(again.saturating_mul(FULL_READ_COST - 1)),
         )?;
-        let readings = if full {
+        let full = beyond.is_some();
+        // Each reading with where what it reads starts in the joined text.
+        let mut readings = vec![(0, Reading::written(joined))];
+        if let Some(part) = beyond {
+            let Some(text) = joined.get(part.clone()) else {
+                return Some(Looked::GaveOut);
+            };
+            let last = cuts.last().map_or(0, |c| c.saturating_sub(part.start));
             let bounds = joining.allowance.join_bounds(joined);
-            let read = joining.allowance.read_join(joined, bounds);
+            // All but what gzip members hold first, so that nothing a member takes leaves
+            // the rest unread.
+            let (read, members) = joining.allowance.read_join(text, bounds, last, false);
             if !read.unread.is_empty() {
-                out.unread = Some(bounds);
+                return Some(Looked::GaveOut);
             }
-            read.readings
-        } else {
-            vec![Reading::written(joined)]
-        };
-        for reading in readings {
+            // The first reading is the text as it is written, which is looked at already.
+            readings.extend(read.readings.into_iter().skip(1).map(|r| (part.start, r)));
+            if !members.is_empty() {
+                joining.take(part.len().saturating_mul(FULL_READ_COST))?;
+                let (read, _) = joining.allowance.read_join(text, bounds, last, true);
+                if read.unread.is_empty() {
+                    readings.extend(read.readings.into_iter().skip(1).map(|r| (part.start, r)));
+                } else {
+                    let at = |i: usize| i.saturating_add(part.start);
+                    unread.extend(members.into_iter().map(|r| at(r.start)..at(r.end)));
+                }
+            }
+        }
+        for (at, reading) in readings {
             let mut found: Vec<(Range<usize>, bool)> = Vec::new();
             if full || look.names {
                 let names = self.joined_names.spans(reading.text());
@@ -658,30 +719,38 @@ impl OpsecFilter {
                 });
                 found.extend(addresses.into_iter().map(|r| (r, false)));
             }
-            out.spans.extend(
-                found
-                    .into_iter()
-                    .filter_map(|(r, name)| reading.origin(r).map(|o| (o, name))),
-            );
+            spans.extend(found.into_iter().filter_map(|(r, name)| {
+                let o = reading.origin(r)?;
+                Some((o.start.saturating_add(at)..o.end.saturating_add(at), name))
+            }));
         }
-        Some(out)
+        Some(Looked::Read { spans, unread })
     }
 
     /// Cuts from `values` (those of one object or array) what a value cut between them shows.
-    fn rejoin(&self, values: Vec<&mut Value>, allowance: &mut Allowance) {
+    fn rejoin(&self, values: Vec<(&mut Value, Option<Original<'_>>)>, allowance: &mut Allowance) {
         if self.sensor_networks.is_empty() && self.joined_names.is_empty() {
             return;
         }
         let mut held: Vec<(&mut Value, Part)> = values
             .into_iter()
-            .filter_map(|v| {
+            .filter_map(|(v, original)| {
                 let part = match v {
-                    Value::String(s) => Part {
-                        named: !is_date(s),
-                        number: false,
-                        decimal: is_decimal(s),
-                        text: s.clone(),
-                    },
+                    Value::String(s) => {
+                        // Joined as the document has it, so that what a value's own reading
+                        // replaced does not hide the other half of its neighbour.
+                        let (text, own) = match original {
+                            Some(o) => (o.text.to_owned(), o.own),
+                            None => (s.clone(), Vec::new()),
+                        };
+                        Part {
+                            named: !is_date(&text),
+                            number: false,
+                            decimal: is_decimal(&text),
+                            text,
+                            own,
+                        }
+                    }
                     Value::Number(n) => {
                         let text = n.to_string();
                         Part {
@@ -689,6 +758,7 @@ impl OpsecFilter {
                             number: true,
                             decimal: is_decimal(&text),
                             text,
+                            own: Vec::new(),
                         }
                     }
                     _ => return None,
@@ -707,26 +777,27 @@ impl OpsecFilter {
         let mut joining = Joining {
             share: bytes.saturating_mul(allowance.share_per_byte),
             allowance,
-            alone: HashMap::new(),
         };
         let looked = self
             .cut_in_two(&parts, &mut cuts, &mut joining)
             .and_then(|()| self.cut_in_more(&parts, &mut cuts, &mut joining));
-        for ((value, part), spans) in held.iter_mut().zip(cuts) {
+        for ((value, part), mut spans) in held.iter_mut().zip(cuts) {
             if looked.is_none() {
                 // Not looked at to the end: none of them may leave.
                 **value = Value::String(REDACTED.to_owned());
             } else if !spans.is_empty() {
+                spans.extend(part.own.iter().cloned());
                 **value = Value::String(redact(&part.text, spans, REDACTED).0);
             }
         }
     }
 
     /// Values cut in two: the end of one part and the start of another, joined directly or
-    /// by a dot. A joined text that cannot be read to its end takes what
-    /// [`Joining::lost_with`] says with it. Two decimals are two halves of an address only when
-    /// both are texts and the address is a sensor host itself: a number is a score or a
-    /// coordinate. `None` when the budget of joined text is spent.
+    /// by a dot. A joined text that cannot be read to its end takes both pieces with it
+    /// ([`Looked`]). Two
+    /// decimals are two halves of an address only when both are texts and the address is a
+    /// sensor host itself: a number is a score or a coordinate. `None` when the budget of
+    /// joined text is spent.
     fn cut_in_two(
         &self,
         parts: &[&Part],
@@ -781,31 +852,36 @@ impl OpsecFilter {
                 for separator in ["", "."] {
                     let joined = format!("{tail}{separator}{head}");
                     let second = tail.len().saturating_add(separator.len());
-                    let found = self.found_joined(&joined, &[tail.len()], look, joining)?;
-                    if let Some(bounds) = found.unread {
-                        for side in joining.lost_with(&[tail, head], bounds) {
-                            let (part, piece) = match side {
-                                0 => (i, from..a_text.len()),
-                                _ => (j, 0..to),
-                            };
-                            if let Some(c) = cuts.get_mut(part) {
-                                c.push(piece);
+                    match self.found_joined(&joined, &[tail.len()], look, joining)? {
+                        Looked::GaveOut => {
+                            for (part, piece) in [(i, from..a_text.len()), (j, 0..to)] {
+                                if let Some(c) = cuts.get_mut(part) {
+                                    c.push(piece);
+                                }
                             }
+                            break;
+                        }
+                        Looked::Read { spans, unread } => {
+                            if unread.iter().any(|r| r.start < tail.len())
+                                && let Some(c) = cuts.get_mut(i)
+                            {
+                                c.push(from..a_text.len());
+                            }
+                            let across = spans.into_iter().find(|(s, name)| {
+                                (!name || names) && s.start < tail.len() && s.end > second
+                            });
+                            let Some((span, _)) = across else {
+                                continue;
+                            };
+                            if let Some(c) = cuts.get_mut(i) {
+                                c.push(from.saturating_add(span.start)..a_text.len());
+                            }
+                            if let Some(c) = cuts.get_mut(j) {
+                                c.push(0..span.end.saturating_sub(second));
+                            }
+                            break;
                         }
                     }
-                    let across = found.spans.into_iter().find(|(s, name)| {
-                        (!name || names) && s.start < tail.len() && s.end > second
-                    });
-                    let Some((span, _)) = across else {
-                        continue;
-                    };
-                    if let Some(c) = cuts.get_mut(i) {
-                        c.push(from.saturating_add(span.start)..a_text.len());
-                    }
-                    if let Some(c) = cuts.get_mut(j) {
-                        c.push(0..span.end.saturating_sub(second));
-                    }
-                    break;
                 }
             }
         }
@@ -813,8 +889,8 @@ impl OpsecFilter {
     }
 
     /// Values cut in three or more neighbouring parts (an address octet by octet): the parts
-    /// a finding touches go whole, and so does what [`Joining::lost_with`] says of a joined
-    /// text that cannot be read to its end. `None` when the budget is spent.
+    /// a finding touches go whole, and so does what is unread of a joined text ([`Looked`]).
+    /// `None` when the budget is spent.
     fn cut_in_more(
         &self,
         parts: &[&Part],
@@ -858,35 +934,42 @@ impl OpsecFilter {
                         })
                         .collect();
                     let meet: Vec<usize> = places.iter().skip(1).map(|p| p.start).collect();
-                    let found = self.found_joined(&joined, &meet, look, joining)?;
-                    if let Some(bounds) = found.unread {
-                        for k in joining.lost_with(&texts, bounds) {
-                            let index = start.saturating_add(k);
-                            if let (Some(c), Some(p)) = (cuts.get_mut(index), parts.get(index)) {
-                                c.push(0..p.text.len());
-                            }
-                        }
-                    }
-                    for (span, name) in found.spans {
-                        let touched: Vec<usize> = places
+                    // The parts of the run a range of the joined text stands in.
+                    let touched = |range: &Range<usize>| -> Vec<usize> {
+                        places
                             .iter()
                             .enumerate()
-                            .filter(|(_, p)| p.start < span.end && span.start < p.end)
+                            .filter(|(_, p)| p.start < range.end && range.start < p.end)
                             .map(|(k, _)| k)
-                            .collect();
-                        if touched.len() < 3
-                            || (name
-                                && touched
-                                    .iter()
-                                    .any(|k| !run.get(*k).is_some_and(|p| p.named)))
-                        {
-                            continue;
-                        }
-                        for k in touched {
-                            let index = start.saturating_add(k);
-                            if let (Some(c), Some(p)) = (cuts.get_mut(index), parts.get(index)) {
-                                c.push(0..p.text.len());
+                            .collect()
+                    };
+                    let gone: Vec<usize> = match self.found_joined(&joined, &meet, look, joining)? {
+                        Looked::GaveOut => (0..run.len()).collect(),
+                        Looked::Read { spans, unread } => {
+                            let last = run.len().saturating_sub(1);
+                            let mut gone: Vec<usize> = unread
+                                .iter()
+                                .flat_map(touched)
+                                .filter(|k| *k < last)
+                                .collect();
+                            for (span, name) in spans {
+                                let parts_of_it = touched(&span);
+                                let whole = parts_of_it.len() >= 3
+                                    && !(name
+                                        && parts_of_it
+                                            .iter()
+                                            .any(|k| !run.get(*k).is_some_and(|p| p.named)));
+                                if whole {
+                                    gone.extend(parts_of_it);
+                                }
                             }
+                            gone
+                        }
+                    };
+                    for k in gone {
+                        let index = start.saturating_add(k);
+                        if let (Some(c), Some(p)) = (cuts.get_mut(index), parts.get(index)) {
+                            c.push(0..p.text.len());
                         }
                     }
                 }
@@ -923,6 +1006,7 @@ impl OpsecFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::strategy::Strategy as _;
     use serde_json::json;
 
     fn event() -> Value {
@@ -1228,6 +1312,11 @@ mod tests {
         }
     }
 
+    /// The values of a group none of which was replaced by its own reading.
+    fn as_they_are(values: &mut [Value]) -> Vec<(&mut Value, Option<Original<'static>>)> {
+        values.iter_mut().map(|v| (v, None)).collect()
+    }
+
     /// Past the joined bytes a document may take, what was not looked at does not leave.
     #[test]
     fn past_the_joined_budget_the_values_are_replaced() {
@@ -1241,7 +1330,7 @@ mod tests {
             share_per_byte: 0,
             ..Allowance::default()
         };
-        f.rejoin(values.iter_mut().collect(), &mut allowance);
+        f.rejoin(as_they_are(&mut values), &mut allowance);
         assert_eq!(allowance.joined, 0);
         assert!(values.iter().all(|v| v == REDACTED), "{values:?}");
         // With room enough they stay as they are.
@@ -1250,7 +1339,7 @@ mod tests {
             share_per_byte: 0,
             ..Allowance::default()
         };
-        f.rejoin(values.iter_mut().collect(), &mut allowance);
+        f.rejoin(as_they_are(&mut values), &mut allowance);
         assert_eq!(values, [json!("alpha"), json!("bravo"), json!(7)]);
         assert!(allowance.joined < MAX_JOINED_BYTES);
         // A group's own share is enough for its few values, whatever the document has left.
@@ -1259,7 +1348,7 @@ mod tests {
             joined: 0,
             ..Allowance::default()
         };
-        f.rejoin(values.iter_mut().collect(), &mut allowance);
+        f.rejoin(as_they_are(&mut values), &mut allowance);
         assert_eq!(values, [json!("alpha"), json!("bravo"), json!(7)]);
     }
 
@@ -1449,9 +1538,9 @@ mod tests {
     #[test]
     fn one_part_of_a_document_does_not_take_the_joining_of_another() {
         let f = name_and_host();
-        // Values whose joined texts are all read in every way.
+        // Values whose joined texts are all read in every way, for the escape they start with.
         let values: Vec<String> = (0..24)
-            .map(|i| format!("({i:02}) 1.2 {}", "x".repeat(90)))
+            .map(|i| format!("%28{i:02}) 1.2 {}", "x".repeat(90)))
             .collect();
         let doc = json!({
             "http": {"params": [values]},
@@ -1471,6 +1560,295 @@ mod tests {
         assert_eq!(out["tags"], doc["tags"]);
         // With the document's room, the whole of it stays.
         assert_eq!(f.apply(&doc), doc);
+    }
+
+    /// What the documents of the property below are made of: pieces of a protected name and
+    /// address, plain and encoded, gzip members whole (between blanks, so that no run of
+    /// encoded text goes from one of them into the next value) and ordinary text.
+    fn fragments() -> Vec<String> {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let mut all: Vec<String> = [
+            "edge-",
+            "fw-01",
+            "edge-fw-01",
+            "198.51.",
+            "100.10",
+            "198.51.100.10",
+            "%65%64%67%65%2D",
+            "fw%2D01",
+            "198[.]51[.]",
+            "656467652d",
+            "66772d3031",
+            "65 64 67 65 2d ",
+            "66 77 2d 30 31",
+            "ZWRnZS1m",
+            "dy0wMQ==",
+            "MTk4LjUxLjEw",
+            "MC4xMA",
+            "xn--caf-dma",
+            "\u{e9}",
+            "\\x",
+            "\r\n",
+            " ",
+            ".",
+            "-",
+            "=",
+            "a:a:a:",
+            "(x) ",
+            "POST",
+            "r-7",
+            "alpha",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let name = packed(b"host edge-fw-01 up");
+        all.push(format!(" {} ", STANDARD.encode(&name)));
+        let written: String = name.iter().map(|b| format!("\\x{b:02x}")).collect();
+        all.push(format!(" {written} "));
+        all.push(format!(" {} ", STANDARD.encode(packed(&name))));
+        // One that expands past what a joined text may take.
+        all.push(format!(" {} ", STANDARD.encode(packed(&[b'a'; 40_000]))));
+        all.push("plain words ".repeat(9));
+        all
+    }
+
+    /// A budget from nothing to what a document really has, the small ones often.
+    fn budget(full: usize) -> impl proptest::strategy::Strategy<Value = usize> {
+        use proptest::prelude::*;
+        prop_oneof![
+            Just(0),
+            0..=full.min(64),
+            0..=full.min(4096),
+            0..=full.min(200_000),
+            Just(full),
+        ]
+    }
+
+    /// A protected value written one way, cut in two or three neighbouring values, each
+    /// with what may stand before and behind it.
+    fn cut_value() -> impl proptest::strategy::Strategy<Value = Vec<Value>> {
+        use base64::Engine as _;
+        use proptest::prelude::*;
+        let beside = || {
+            prop_oneof![
+                6 => Just(String::new()),
+                2 => proptest::sample::select(fragments()),
+            ]
+        };
+        (
+            proptest::sample::select(vec!["edge-fw-01", "host edge-fw-01 up", "198.51.100.10"]),
+            0usize..6,
+            (1usize..64, 1usize..64),
+            proptest::collection::vec((beside(), beside()), 3),
+        )
+            .prop_map(|(secret, way, (first, second), around)| {
+                let bytes = secret.bytes();
+                let text = match way {
+                    0 => secret.to_owned(),
+                    1 => bytes.map(|b| format!("{b:02x}")).collect(),
+                    2 => bytes.map(|b| format!("{b:02x} ")).collect(),
+                    3 => base64::engine::general_purpose::STANDARD.encode(secret),
+                    4 => bytes.map(|b| format!("%{b:02X}")).collect(),
+                    _ => format!("{}\n{}", &secret[..4], &secret[4..]),
+                };
+                let at = first % (text.len() - 1) + 1;
+                let mut pieces = vec![&text[..at]];
+                let rest = &text[at..];
+                if second % 3 == 0 && rest.len() > 1 {
+                    let at = second % (rest.len() - 1) + 1;
+                    pieces.extend([&rest[..at], &rest[at..]]);
+                } else {
+                    pieces.push(rest);
+                }
+                pieces
+                    .into_iter()
+                    .zip(around)
+                    .map(|(piece, (ahead, behind))| {
+                        Value::String(format!("{ahead}{piece}{behind}"))
+                    })
+                    .collect()
+            })
+    }
+
+    /// Mostly the bound as it is, so that few of them end a reading at once.
+    fn mostly(full: usize) -> impl proptest::strategy::Strategy<Value = usize> {
+        use proptest::prelude::*;
+        prop_oneof![2 => Just(full), 1 => budget(full)]
+    }
+
+    /// An allowance with bounds of a document anywhere between nothing and their own: any
+    /// of them, or only those of a joined text, so that strings are still read in full.
+    fn small_allowance() -> impl proptest::strategy::Strategy<Value = Allowance> {
+        use proptest::prelude::*;
+        let full = Allowance::default;
+        let join =
+            (budget(full().joins), budget(full().join_most)).prop_map(move |(joins, join_most)| {
+                Allowance {
+                    joins,
+                    join_most,
+                    ..full()
+                }
+            });
+        prop_oneof![any_allowance(), join]
+    }
+
+    fn any_allowance() -> impl proptest::strategy::Strategy<Value = Allowance> {
+        use proptest::prelude::*;
+        let full = Allowance::default;
+        (
+            (mostly(full().strings), mostly(full().joins)),
+            (mostly(full().joined), mostly(full().share_per_byte)),
+            (mostly(full().own), mostly(full().own_per_byte)),
+            (mostly(full().join_per_byte), mostly(full().string_most)),
+            mostly(full().join_most),
+        )
+            .prop_map(
+                |((strings, joins), (joined, share), (own, per), (join_per, most), join_most)| {
+                    Allowance {
+                        strings,
+                        joins,
+                        joined,
+                        share_per_byte: share,
+                        own,
+                        own_per_byte: per,
+                        join_per_byte: join_per,
+                        string_most: most,
+                        join_most,
+                        spent: 0,
+                    }
+                },
+            )
+    }
+
+    /// The bytes of a text that `spans` cover.
+    fn covered(spans: &[Range<usize>], len: usize) -> Vec<bool> {
+        let mut out = vec![false; len];
+        for span in spans {
+            for byte in out.iter_mut().take(span.end).skip(span.start) {
+                *byte = true;
+            }
+        }
+        out
+    }
+
+    /// The values of a document, by where they stand.
+    fn leaves(v: &Value, at: &str, out: &mut Vec<(String, Value)>) {
+        match v {
+            Value::Object(m) => {
+                for (k, child) in m {
+                    leaves(child, &format!("{at}/{k}"), out);
+                }
+            }
+            Value::Array(a) => {
+                for (i, child) in a.iter().enumerate() {
+                    leaves(child, &format!("{at}/{i}"), out);
+                }
+            }
+            leaf => out.push((at.to_owned(), leaf.clone())),
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+
+        /// Whichever bound ends first, at whatever point, nothing leaves that reading in full
+        /// replaces: of a string read alone, byte for byte (`scrub` and
+        /// `Reading::read_bounded`), and of a document, value for value (`apply`).
+        #[test]
+        fn a_small_budget_passes_nothing_a_full_one_replaces(
+            groups in proptest::collection::vec(
+                proptest::prop_oneof![
+                    4 => proptest::collection::vec(proptest::sample::select(fragments()), 1..4)
+                        .prop_map(|parts| vec![Value::String(parts.concat())]),
+                    1 => proptest::sample::select(vec![198u32, 51, 100, 10, 7])
+                        .prop_map(|n| vec![Value::from(n)]),
+                    5 => cut_value(),
+                ],
+                1..3,
+            ),
+            shape in 0usize..3,
+            small in small_allowance(),
+            further in budget(MAX_DERIVED_BYTES),
+        ) {
+            let f = name_and_host();
+            let values: Vec<Value> = groups.concat();
+
+            // A string alone.
+            for value in &values {
+                let Value::String(s) = value else { continue };
+                let full = f.spans_of(s, Reading::read(s));
+                let less = f.spans_of(s, Reading::read_bounded(s, further).0);
+                let (full, less) = (covered(&full, s.len()), covered(&less, s.len()));
+                for (at, (full, less)) in full.iter().zip(&less).enumerate() {
+                    proptest::prop_assert!(!full || *less, "byte {} of {:?}", at, s);
+                }
+                proptest::prop_assert_eq!(f.scrub(s) != *s, full.contains(&true), "{:?}", s);
+            }
+
+            // The same in a document.
+            let doc = match shape {
+                0 => Value::Array(values.clone()),
+                1 => Value::Object(
+                    values
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| (format!("k{i}"), v.clone()))
+                        .collect(),
+                ),
+                _ => {
+                    let (a, b) = values.split_at(values.len() / 2);
+                    json!({"a": a, "b": {"c": b, "d": values.first()}})
+                }
+            };
+            loses_no_less(&f, &doc, &small)?;
+            // Each two and three neighbours as a list of their own too, where no longer
+            // run of values replaces what a shorter one missed.
+            for n in [2, 3] {
+                for run in values.windows(n) {
+                    loses_no_less(&f, &Value::Array(run.to_vec()), &small)?;
+                }
+            }
+        }
+    }
+
+    /// What `apply` changes of `doc` it changes also within the smaller `allowance`.
+    fn loses_no_less(
+        f: &OpsecFilter,
+        doc: &Value,
+        allowance: &Allowance,
+    ) -> Result<(), proptest::test_runner::TestCaseError> {
+        let full = f.apply(doc);
+        let less = f.apply_within(doc, &mut allowance.clone());
+        let (mut before, mut read, mut cut) = (Vec::new(), Vec::new(), Vec::new());
+        leaves(doc, "", &mut before);
+        leaves(&full, "", &mut read);
+        leaves(&less, "", &mut cut);
+        proptest::prop_assert!(full == *doc || less != *doc, "{} passed", doc);
+        for (at, value) in before {
+            let of = |all: &[(String, Value)]| {
+                all.iter().find(|(a, _)| *a == at).map(|(_, v)| v.clone())
+            };
+            // A value whose key was replaced is not under it any more.
+            if of(&read).is_some_and(|v| v != value) {
+                proptest::prop_assert!(
+                    of(&cut).is_none_or(|v| v != value),
+                    "{} of {} passed: {} and in full {}",
+                    at,
+                    doc,
+                    less,
+                    full
+                );
+            }
+        }
+        // And a second, full reading of what left finds nothing more in it, whenever it
+        // finds nothing in what a full one lets out. (It can: without a name replaced the
+        // digits after it may be an address.)
+        if f.apply(&full) == full {
+            proptest::prop_assert_eq!(&f.apply(&less), &less, "of {}", doc);
+        }
+        Ok(())
     }
 
     #[test]

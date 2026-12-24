@@ -296,3 +296,48 @@ fn disclosure_package_scrubs_decoy_details() {
         .1;
     assert_eq!(raw, input.request);
 }
+
+/// Every field of a disclosure is scrubbed whole and then cut to its length: the cut does not
+/// leave the start of a name or an address that the filter no longer recognises.
+#[test]
+fn a_disclosure_field_is_scrubbed_before_it_is_cut() {
+    // Where the cut falls inside the value, wherever the marker of a cut field ends.
+    for before_limit in 1..40 {
+        let straddling = |limit: usize, value: &str| {
+            let before = "x".repeat(limit.saturating_sub(before_limit));
+            format!("{before} {value} and {}", "y".repeat(60))
+        };
+        for value in ["decoy-gw-17", "198.18.200.7"] {
+            let input = DisclosureInput {
+                reference: "rsh-2025-0042".into(),
+                title: straddling(300, value),
+                summary: straddling(20_000, value),
+                product: straddling(200, value),
+                affected_builds: vec![straddling(200, value)],
+                unaffected_builds: vec![straddling(200, value)],
+                protocol: straddling(32, value),
+                request: b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+                lab_result: straddling(20_000, value),
+                first_seen: ts(-86_400),
+                sources: 3,
+                related: vec![straddling(200, value)],
+                contact: straddling(300, value),
+            };
+            let opts = DisclosureOptions {
+                opsec: sensor_policy(),
+                include_raw_request: false,
+            };
+            let mut out = Vec::new();
+            build_disclosure(&input, &opts, "analyst-1", ts(0), &mut out).unwrap();
+            for (name, content) in read_archive(&out).unwrap() {
+                let text = String::from_utf8_lossy(&content).to_ascii_lowercase();
+                for piece in ["decoy-gw", "decoy-", "198.18.200", "198.18.2"] {
+                    assert!(
+                        !text.contains(piece),
+                        "{name}, {before_limit} before the limit: {piece:?} left"
+                    );
+                }
+            }
+        }
+    }
+}

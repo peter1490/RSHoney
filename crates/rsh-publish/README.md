@@ -262,8 +262,10 @@ map only, never from the document. Filters: `default`, `truncate`, `upper`, `low
   markers in it.
 - **Bounds of the reader.** One text gives at most `MAX_DERIVED_BYTES` (8 MiB) of further
   readings, what its gzip members expand to included, and a gzip body at most `MAX_INFLATED`
-  (1 MiB). Trying a member costs 1 KiB of the budget and what it reads of the text, so a text
-  made of false starts runs out of it. What is past a bound is reported as unread
+  (1 MiB). A member written among characters is read for that many compressed bytes and 1 KiB
+  more; one that goes on past them is unread. Trying a member costs 1 KiB of the budget and
+  what it reads of the text, so a text made of false starts runs out of it. What is past a
+  bound is reported as unread
   (`Readings::unread`), and the opsec filter replaces it rather than let it pass, as it does
   when the budget is used up with work left. `Reading::all`, for a caller that cannot be told
   what was left out, has 64 more bytes of budget for each byte of the text. A punycode label
@@ -292,12 +294,17 @@ map only, never from the document. Filters: `default`, `truncate`, `upper`, `low
   score beside a ratio far more often than an address of `10.0.0.0/24`. So `"198.51"` beside
   `"100.10"` is found for a sensor host `198.51.100.10`, and not for a protected `/24`.
 
-  A joined text that cannot be read to its end takes with it each side but the last that
-  cannot be read alone either (a gzip body that starts there may go on in the other, and is
-  nothing without its start). When only the last side cannot, nothing is taken: what starts
-  there is all there. When each side alone can be read, all of them are replaced. So a short
-  value that expands past 64 KiB can be replaced for standing before others, although it was
-  read to its end by itself.
+  A joined text is read in every way only where something in it can write a value otherwise:
+  an escape, a defanged or non-ASCII character, punycode, a line break, or a blank beside a
+  separator. Else only a run of base64 or hexadecimal text standing across a cut is read in
+  every way, and else the text is only looked at as it is written.
+
+  What a bound leaves unread of a join is replaced. The text is first read with no gzip
+  member expanded; if that reading is not complete, every piece of the join is replaced.
+  Then it is read with the members; if one cannot be read to its end, the value it starts in
+  is replaced (without its start a member is nothing), and one that starts in the last value
+  is left to that value's own reading. So a short value that expands past 64 KiB can be
+  replaced for standing before others, although it was read to its end by itself.
 
   Each object or array may join 512 bytes for each byte of its values whatever the rest of
   the document has used, which covers a few values however they are written, and takes more
@@ -317,7 +324,10 @@ map only, never from the document. Filters: `default`, `truncate`, `upper`, `low
 - Tests of both: the unit tests in `opsec`, `tests/written_gzip.rs` (gzip bodies as real
   writers escape them), `tests/spelling_bounds.rs` and `tests/opsec_joins.rs`, and the property
   tests of the API's `modules::sharing::opsec`, which spell protected values these ways at
-  random.
+  random. The property `a_small_budget_passes_nothing_a_full_one_replaces` (in `opsec`) sets
+  the bounds of a string and of a document anywhere from nothing to their own, on values made
+  of protected ones cut across fields, gzip members and ordinary text, and requires every
+  value the full bounds change to be changed under the smaller ones too.
 
 ## Delivery semantics
 
@@ -440,5 +450,31 @@ Nothing has been checked against a real product. In particular, these are **assu
   It does not join a value cut between different objects, or at a blank with no separator
   beside it, and does not know an abbreviation of a name or a part of it (see "Values cut
   between fields" for what the filter leaves to stay out of ordinary documents).
+- **Also not read by the filter.** Object keys are not joined with values or with each other;
+  a run of three or more values is joined up to 256 bytes together; base64 shorter than 8
+  characters and hexadecimal text shorter than 6 are not decoded; a number longer than 128
+  characters and a character reference longer than 10 are not read as such; a continued line
+  is joined over at most 8 characters of indent; names and sensitive strings shorter than 3
+  bytes are ignored. `Reading::all` cannot say what it left out (the filter does not use it).
+- **Lists and ranges not read**: hexadecimal text wrapped in lines (`xxd -p`, `hexdump -C`),
+  "`A` to `B`" and ranges with an en dash, the comma lists of `nmap`, an address with its
+  netmask.
+- **Accented names escaped** (`b%C3%BCcher-shop.example`, `b\u00fccher-shop.example`) are not
+  found.
+- **A protected private `/24` and ordinary numbers.** Small numbers and versions side by side
+  can be taken for its addresses: with `10.0.0.0/24` protected,
+  `{"cvss": 10.0, "kev": 0, "sessions": 14}` and `{"version": "10.0.0", "severity": 7}` lose
+  their values.
+- **Gzip bodies escaped twice** (JSON inside JSON) are not all found: of 400 bodies of 5 to
+  80 words, 55 passed as `json.dumps(json.dumps(x, ensure_ascii=False), ensure_ascii=False)`
+  writes them, 1 with `ensure_ascii` and 1 as `json.dumps(repr(bytes))`.
+- **Long encoded text** with nothing protected in it is replaced whole once reading it passes
+  the bounds of one string: base64 of prose was kept at 700 kB and replaced at 1 MB,
+  hexadecimal text of it kept at 400 kB and replaced at 700 kB; of binary content both were
+  kept at 150 kB and replaced at 250 kB.
+- **Cost of the filter on ordinary documents** is far above that of plain string matching. On
+  a loaded 4-core machine, optimised, one event with 16 browser headers took 8 ms of CPU and
+  100 such requests (83 kB) 0.8 s, some 10 ms for each kB (`cargo test --release --test
+  opsec_joins ordinary_requests_cost -- --nocapture` prints the figures).
 - **Engine time.** The engine waits on tokio time while lanes read `Env::monotonic`, because
   `rsh_base::Env` has no async sleep. Under a manual `TestEnv` clock, drive `Lane` directly.
