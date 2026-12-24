@@ -212,7 +212,7 @@ Credentials are `rsh_base::CapturedCredential`:
     authentication and privacy protocol (a second reference holds the extra users);
   * 59 messages damaged inside the scoped PDU, with NUL in the context name or with a
     wrong length in a variable binding;
-  * 24148 sets of every instance of the tree (its own value, another type, an implausible
+  * 24141 sets of every instance of the tree (its own value, another type, an implausible
     value, value sweeps), of which four differ (row index shape, see Known gaps);
   * 31452 probed names get the same noSuchObject / noSuchInstance / value answer.
   A further test changes one behaviour of the persona at a time and the replay must notice.
@@ -220,8 +220,9 @@ Credentials are `rsh_base::CapturedCredential`:
   (`lab/refs/net-snmp-5.9.4/capture/compare.sh`): 61 of 62 cases agree (net-snmp tools
   including `snmpusm` create, passwd, activate and deactivate and `snmpvacm`, nmap's SNMP
   scripts, `onesixtyone`, five walks); the one that differs is a get as a user `snmpusm`
-  created. The set survey run live against both gives the same error-status for all of
-  24004 common probes but four. The normalisations are in `PROVENANCE.md`.
+  created. The set survey run live against both, before the `vacmAccessStatus` correction
+  (see Known gaps), gave the same error-status for all of 24004 common probes but four. The
+  normalisations are in `PROVENANCE.md`.
 * **net-snmp 5.9.4 as a notification originator** (`capture/notify.py`): a v2c inform is
   acknowledged by a Response with its request id whatever its community or error status, a
   v3 inform only at its own security level and msgID, and the contextEngineID of traps and
@@ -287,9 +288,9 @@ Credentials are `rsh_base::CapturedCredential`:
 * No TSM/DTLS and no proxy forwarding.
 * The captured tree is a snapshot of a container: memory, storage and load figures are
   static, and addresses, sockets, processes and packages are those of the lab until edited.
-* SNMPv3 lengths: net-snmp reads on past a wrong declared length of msgGlobalData or of the
-  scopedPDU, and past a slightly short outer length. The decoy does not answer such a
-  message, or reports request id 0 for it.
+* SNMPv3 lengths: net-snmp reads on past a wrong declared length of msgGlobalData, of
+  msgSecurityParameters or of the scopedPDU, and past a slightly short outer length. The
+  decoy does not answer such a message, or reports request id 0 for it.
 * Created rows, several things in one set. Where one of them is refused, the error-index can
   differ, and the reference can leave half-made rows behind for a set over two rows. A
   destroy with a column of the same row is refused by the reference (keeping the row) in the
@@ -297,6 +298,17 @@ Credentials are `rsh_base::CapturedCredential`:
   before `usmUserCloneFrom` in the same set is taken by the reference and refused by the
   decoy; createAndWait with a `usmUserCloneFrom` naming no user is wrongValue there and
   inconsistentValue here.
+* One refused creation can leave a half-made row on net-snmp in `vacmSecurityToGroupTable`,
+  `vacmAccessTable` or `vacmViewTreeFamilyTable`: the corrected retry is then refused there
+  and accepted by the decoy. A refused creation with the status first in
+  `snmpNotifyFilterProfileTable` or `snmpNotifyTable` answers another error-index.
+* A destroy of a configured row is answered noError but the row stays listed
+  (`usmUserTable`, `mteTriggerTable`, `mteEventTable`, `nsVacmAccessTable`, where the status
+  then reads 6, a value a RowStatus never returns). net-snmp removes the row, so creating
+  the user again succeeds there and fails here.
+* On configured rows of `vacmSecurityToGroupTable` and `vacmAccessTable`, net-snmp accepts a
+  storageType (and `vacmAccessContextMatch`) and keeps its own value; the decoy returns what
+  was set, including values no agent has.
 * After a set it refuses, the reference can read a column of the row otherwise than before
   (seen for the view tree family mask, the integer columns of `snmpTargetParamsTable` and
   the tag list of `snmpTargetAddrTable`); the decoy keeps the row as it was.
@@ -311,8 +323,10 @@ Credentials are `rsh_base::CapturedCredential`:
 * `usmUserTable` was captured on a first start of `snmpd`, with its users from `createUser`
   lines. After a restart net-snmp reloads them from its persistent file and then takes
   `usmUserStatus` `active` and `usmUserCloneFrom` `0.0` for them, and `snmpusm passwd` on an
-  existing user succeeds; the decoy keeps the first-start answers (inconsistentValue,
-  inconsistentName).
+  existing user succeeds; the decoy refuses these as a first start does (inconsistentValue,
+  inconsistentName). Already on a first start net-snmp takes a `usmUserCloneFrom` that names
+  an active user, after which the configured user takes status and key sets; the decoy
+  refuses that too.
 * The shape of a row index is checked only where the persona gives it (`mteObjectsTable`
   and `mteEventTable`). Elsewhere, for an index that cannot be, net-snmp answers
   inconsistentName or noCreation and the decoy wrongValue (four probes of the set survey).
@@ -323,9 +337,15 @@ Credentials are `rsh_base::CapturedCredential`:
   `1.3.6.1.2.1.4.25.0` (noCreation) and `4.26.0` (genErr), and of missing rows of
   `ipAddressTable` and `ipNetToPhysicalTable` (inconsistentName and others); the decoy
   answers notWritable or noCreation.
-* Three net-snmp objects answer according to what was set before (`ipAddressRowStatus`,
-  `nsVacmAccessStatus`, `nsLoggingMaskStatus`); the decoy answers as for a row nothing has
-  touched. A few sets were left out of the survey; the decoy's answers to them are assumed.
+* Four net-snmp objects answer according to what was set before (`ipAddressRowStatus`,
+  `nsVacmAccessStatus`, `nsLoggingMaskStatus`, `vacmAccessStatus`); the decoy answers as for
+  a row nothing has touched. For `vacmAccessStatus`, net-snmp refuses destroy of a
+  configured row (wrongValue) until `nsVacmStorageType` was set, then accepts it; the decoy
+  keeps refusing. A few sets were left out of the survey; the decoy's answers to them are
+  assumed.
+* `safety.max_scan_per_request` is granted to each variable, not to the whole request. In a
+  persona whose view has a masked family, one datagram costs names times that bound in CPU
+  (seconds). The captured persona has no mask.
 * A declared length beyond the request bound closes a TCP connection; how net-snmp's
   integer truncation treats lengths of 2^31 and more is not emulated.
 * `snmpSetSerialNo` and `ipAddressSpinLock`, which net-snmp draws at random when it starts,

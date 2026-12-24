@@ -78,6 +78,8 @@ or more spoke (`delay-intr-text` excepted: `login` took 26 ms to write its first
 
 ## Attack tools (2026-12-24, load average about 20 on 4 cores)
 
+The runs below were made on the lab path, without added latency.
+
 - **THC-Hydra 9.5**, `-t 1`, one right password, found it in every run on both sides. A run
   takes about 0.7 s, or 6.6 s when Hydra misses the first prompt (seen in a capture with the
   negotiation and the prompt 0.1 ms apart). Slow runs: 1 of 6 on the reference; on the engine

@@ -54,7 +54,8 @@ and so had lost the Disconnect Provider Ultimatum that ends some conversations o
 
 Scenario ids are those of `transcripts.json`. Every one of them except `tls-1.0-only` and
 `tls-1.1-only` is replayed by `tests/replay_xrdp.rs` (641 conversations), every kept server
-byte compared but for the `s_head` records.
+byte compared but for the `s_head` records. In a conversation with drawing the replay also
+accepts the engine closing where the reference kept the connection.
 
 | Persona field | Observed in |
 |---|---|
@@ -130,6 +131,9 @@ byte compared but for the `s_head` records.
   capabilities came behind that drawing.
 - The log window the reference shows after a failed login: the engine keeps ignoring Escape
   there, also once that window is closed.
+- A mouse click on the login window's Cancel button ends the session on the reference (seen
+  in review); the engine keeps it. The other differences of that review are in the crate's
+  README under "Known gaps".
 - The login window: the reference draws it after the finalisation and checks what is typed
   there or sent with `INFO_AUTOLOGON` through PAM. The engine draws nothing.
 

@@ -89,7 +89,7 @@ the honeypot and are no behaviour of the reference.
 | `ikev1.psk`, `main_mode_psk`, `aggressive_psk`, `unknown_identity`, `aggressive_auth_methods` | `v1-main-full: psk-*, id-unknown-*`, `v1-aggr`, `v1-aggr-noaggr` | main mode takes the unnamed secret whatever the identity; aggressive mode only the key identifier `northwind-partners`, only with pre-shared keys; anything else N(AUTHENTICATION_FAILED) |
 | `ikev1.reject_transform_count_mismatch`, `ignore_phase_1_message_id` | `v1-odd: count-*, mm3-msgid, mm5-msgid` | a transform count that does not match: N(PAYLOAD_MALFORMED); a message 3 or 5 with a message ID: no answer |
 | `ikev1.ignore_clear_delete` | `v1-odd: clear-delete-after-mm2` | a delete in clear before the keys does not end the exchange |
-| `ikev1.established` | `v1-established: aggr-*`, `repeat-after-quick`, `v1-odd: garbage-*` | after aggressive mode a quick mode is refused (ESP offers that cannot be used: N(NO_PROPOSAL_CHOSEN), protocol 3, SPI 0), a mode-config request gets an empty reply, and a quick mode or transaction message that does not decrypt gets N(PAYLOAD_MALFORMED); an informational that does not decrypt gets nothing |
+| `ikev1.established` | `v1-established: aggr-*`, `repeat-after-quick`, `v1-odd: garbage-*` | after aggressive mode a quick mode is refused (ESP offers that cannot be used: N(NO_PROPOSAL_CHOSEN), protocol 3, SPI 0), a mode-config request gets an empty reply, and a quick mode or transaction message of whole blocks of noise (the case captured; see "Known differences" for other unreadable ones) gets N(PAYLOAD_MALFORMED); an informational that does not decrypt gets nothing |
 | established SA: deletion, dead peer detection, repeats (no persona field) | `v1-established`, `v1-xauth-followup` | only a delete of this IKE SA ends it (not of an ESP SA, other cookies or no SPI); DPD is answered once signed in, probes sent while XAUTH is pending after the sign-in, none after a refused login; a repeated quick mode or DPD probe gets no answer of its own: the last response of an exchange (the mode-config reply) is sent again, and after a refused quick mode there is none |
 | `max_message_bytes` | `v2-more-init: size-*` | 10000 bytes are read, 10001 not answered |
 | `ikev1.padding` | `v1-main-full` | an IKEv1 plaintext is always padded, by a whole block when already aligned |
@@ -103,7 +103,7 @@ the honeypot and are no behaviour of the reference.
 | `ikev2.sa_response` | `v2-init: order-transform-types, unknown-attribute, num-2, proposal-spi` | transforms as ENCR, INTEG, PRF, DH; only the key-length attribute kept |
 | `ikev2.sa_init_response` | `v2-init: base, notify-*` | payload order and the conditions on each notification; the certificate request |
 | `ikev2.sa_response.key_length` | `v2-first: keylen-*` | the first key length only, in the short form |
-| `ikev2.sa_init_limits`, `proposal_rules`, `notify_data_rules` | `v2-first`, `v2-more-init: order-*, proposals-*, keylen-*` | more than 20 vendor IDs or 20 notifications, proposal number 0, numbers that decrease, an IKE SPI of 4 or 16 bytes, a NAT hash that is not 20 bytes, an odd hash list: N(7); repeated proposal numbers, or a key length on a PRF, integrity or group transform: N(14) |
+| `ikev2.sa_init_limits`, `proposal_rules`, `notify_data_rules` | `v2-first`, `v2-more-init: order-*, proposals-*, keylen-*` | more than 20 vendor IDs or 20 notifications, proposal number 0, numbers that decrease, an IKE SPI of 4 or 16 bytes, a NAT hash that is not 20 bytes, an odd hash list: N(7); two proposals both numbered 1, or a non-zero key length on a PRF, integrity or group transform: N(14) |
 | `ikev2.sa_init_response` (`SIGNATURE_HASH_ALGORITHMS`) | `v2-first: sighash-*` | omitted when the client's list holds none of SHA-2 or Identity |
 | `ikev2.nonce_len`, `nonce_i_len` | `v2-errors: nonce-*` | 32; 15 refused, 16 and 256 accepted, 257 refused |
 | `ikev2.reject_repeated_payloads`, `reject_other_transform_types`, `require_initial_header`, `reject_bad_inner_chain`, `reject_transform_count_mismatch` | `v2-errors: two-*, flags-*, spi-*, msgid-1, sa-*`, `v2-init: extra-*`, `v2-auth: inner-*` | |
@@ -112,9 +112,9 @@ the honeypot and are no behaviour of the reference.
 | `ikev2.refuse_empty_encrypted`, `fragmentation.ignore_when_established`, `fragmentation.refuse_impossible_unverified` | `v2-edges: before-*, after-*, fragmented-delete`, `v2-more: empty-*-cbc` | with AES-CBC, an empty SK alone: N(7) and the SA is gone; before IKE_AUTH a fragment with no data or impossible numbers likewise, without a checksum; after IKE_AUTH fragments are ignored |
 | `ikev2.ignore_empty_aead`, `ignore_empty_after_payload` | `v2-more: empty-*-gcm, clear-*-then-empty-sk` | with AES-GCM, or after a payload in clear, an empty SK is not answered and the SA stays |
 | `ikev2.half_open_survives_delete`, `auth_limits` | `v2-more: delete-before-auth, n24-before-auth, two-*, notifies-*, vids-*` | a delete or N(AUTHENTICATION_FAILED) before IKE_AUTH is answered and IKE_AUTH still follows; two AUTH, IDi or IDr payloads, or more than 20 notifications or vendor IDs in IKE_AUTH: N(7) |
-| `ikev2.informational_nat_detection` | `v2-more: update-*, natd-only*` | NAT detection notifications in an informational are answered with the responder's own, with or without MOBIKE announced |
+| `ikev2.informational_nat_detection` | `v2-more: update-*, natd-only*` | NAT detection notifications (both, with 20-byte hashes) in an informational are answered with the responder's own, with or without MOBIKE announced |
 | `ikev2.auth.responder_id_any_types` | `v2-more: idr-type-0` | an IDr of type 0 is taken for any responder |
-| `reactions.v2.sa_init_in_sa`, `rekey_unknown_child` | `v2-more: init-in-sa, rekey-unknown-child` | N(7) in clear; N(CHILD_SA_NOT_FOUND) with the protocol and SPI of the request |
+| `reactions.v2.sa_init_in_sa`, `rekey_unknown_child` | `v2-more: init-in-sa, rekey-unknown-child` | an empty IKE_SA_INIT inside the SA: N(7) in clear; N(CHILD_SA_NOT_FOUND) with the protocol and SPI of the request |
 | `ikev2.create_child_sa_required` | `v2-edges: child-*` | a CREATE_CHILD_SA without SA or nonce: N(7) and the SA is gone |
 | `ikev2.fragmentation.max_fragments` | `v2-followup: fragments-*` | 255 fragments reassembled, 256 not answered |
 | `ikev2.accept_zero_shared_secret` | `v2-errors: ke-x25519-zero` | accepted |
@@ -196,6 +196,37 @@ the honeypot and are no behaviour of the reference.
 - **Unprotected IKEv1 notifications** after message 2: an error notification ends the
   reference's exchange, a status notification gets N(INVALID_PAYLOAD_TYPE) and ends it too; the
   engine ignores both and answers message 3 (`v1-odd: clear-*-after-mm2`).
+The following were seen in a review on the lab reference (2026-12-24) and are in no transcript.
+
+- **IKEv1, repeats after sign-in**: a duplicated XAUTH reply or status acknowledgement gets an
+  encrypted N(PAYLOAD_MALFORMED) from the engine and nothing from the reference. A repeated
+  message 5 after the XAUTH reply gets message 6 again from the reference, as does a repeated
+  DPD probe its answer after a sign-in without mode-config; the engine is silent.
+- **IKEv1, unreadable messages** other than whole blocks of noise (a wrong HASH(1), a
+  ciphertext that is empty or not a multiple of the block size, an unencrypted quick mode or
+  transaction message): the reference sends notification type 23. The engine sends type 16 for
+  the first two and nothing for an unencrypted one. A repeated quick mode after a refused one
+  also differs.
+- **IKEv1 limits**: R-U-THERE with sequence data other than 4 bytes is ignored by the
+  reference and acknowledged by the engine; more than 10 NAT detection payloads of the draft
+  type 130 get N(16) from the reference and are accepted by the engine; more than 128
+  attributes are accepted by the reference and refused by the engine.
+- **IKEv2 proposals**: the reference drops only the proposals that share a number and takes a
+  good one with a number of its own, the engine refuses the whole offer. A key length of 0 on a
+  PRF transform is accepted by the reference and refused by the engine.
+- **IKEv2 NAT detection and IKE_SA_INIT inside the SA**: with only one of the two
+  notifications the reference sends an empty reply, and with a hash that is not 20 bytes N(7)
+  and ends the SA; the engine answers both. An IKE_SA_INIT with SA, KE and nonce inside the SA
+  is ignored by the reference, not answered N(7).
+- **SA ends here and not there**: IKEv1, a delete that lists other cookies before this SA's, a
+  delete of an ESP SA followed by one of this SA, R-U-THERE together with a delete (the
+  reference also acknowledges the probe); IKEv2, a delete or N(24) after NAT detection
+  notifications, an ESP delete before the IKE one. The reference keeps the SA.
+- **IKEv2 requests the reference refuses with N(7) and the engine accepts**: in IKE_AUTH, two
+  SA, TSi, TSr, CP or EAP payloads, or 21 CERT or CERTREQ payloads; in an informational, 21
+  notifications or vendor IDs, N(17) or N(16387) without data, a delete of the IKE SA with an
+  SPI; in CREATE_CHILD_SA, an 8-byte nonce or two SA payloads; in IKE_SA_INIT, a cookie of 0
+  or 65 bytes.
 - **IKEv1 transaction exchanges** after a plain pre-shared-key login or after aggressive mode:
   only configuration requests are answered; other message types were not probed.
 - **MOBIKE**: the engine answers the NAT detection of an address update and goes on sending to

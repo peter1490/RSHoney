@@ -116,7 +116,7 @@ pub struct MemoryReconnectStore;  // ::new(capacity).with_per_source(n): one coo
 | Field | Default | Effect |
 |---|---|---|
 | `framing` | `{mode: tpkt}` | `{mode: first_byte, max_length, silent_once_active?}`: a PDU that starts with `0x03` has a TPKT length, anything else a fast-path length; the version is checked once the whole PDU is read. A longer PDU ends the connection, with `silent_once_active` without a word after the activation is complete. |
-| `before_client_info` | none | `{ignored_exchange_lengths, ignore_encrypt_flag}`: between the last channel join and the Client Info, read what arrives as the server's general receive loop does. A Client Info is taken on any channel, channel data and fast-path input are passed over, share PDUs are read by `activation.reading`, a Security Exchange of a listed length is passed over, and `ignore_encrypt_flag` accepts `SEC_ENCRYPT` where there are no session keys. |
+| `before_client_info` | none | `{ignored_exchange_lengths, ignore_encrypt_flag}`: between the last channel join and the Client Info, read what arrives as the server's general receive loop does. A Client Info is taken on any channel, channel data and fast-path input are passed over, share PDUs are read by `activation.reading` (under standard security both only after the Security Exchange), a Security Exchange of a listed length is passed over, and `ignore_encrypt_flag` accepts `SEC_ENCRYPT` where there are no session keys. |
 | `x224.request_scan` | none (strict parser) | `{negotiation_flags, max_requested_protocols}`: read the request as a list of items by their first byte, skipping what is not one. |
 | `negotiation.after_failure` | none | Disconnect Provider Ultimatum with this reason after an `RDP_NEG_FAILURE`. |
 | `negotiation.bare_confirm_on_failure_without_request` | `false` | A client with no `RDP_NEG_REQ` gets a bare Connection Confirm instead of the failure. |
@@ -196,7 +196,8 @@ The following is verified against a real client or the specification:
   of standard security included (the captured server random is replayed). Not compared: the
   TLS handshake and its alerts (`tls-1.0-only`, `tls-1.1-only` are skipped; see below), the
   login window's graphics, and, under standard security, more than headers and length of what
-  is encrypted after them.
+  is encrypted after them. In a conversation with drawing the replay also accepts the engine
+  closing where the reference kept the connection.
 - **FreeRDP 3.15.0, rdesktop 1.9.0 and nmap 7.95** (`tests/interop_xrdp.rs`): eight FreeRDP
   command lines, rdesktop and nmap's `rdp-enum-encryption`, `rdp-ntlm-info` and `-sV` give
   the same verdict, exit status and lines against this engine with rustls as against the
@@ -277,6 +278,17 @@ docker build -t rsh-proto-rdp-rdstls:1 tests/docker/rdstls
   that a set below its minimum ends the reading, not each boundary).
 - xrdp: Escape ends the held session as at the login window. After a failed login, where xrdp
   shows its log window, the engine keeps ignoring Escape, also once that window is closed.
+- xrdp, held session: a mouse click on the login window's Cancel button ends the session on
+  the reference and not here. Escape is taken only as scancode 0x01; the reference also ends
+  the session for 0x81, 0x0101 and Unicode U+001B.
+- xrdp, standard security: channel data or a share PDU ahead of the Security Exchange ends the
+  connection here; the reference passes over the first, answers the second and goes on. A
+  further Client Info is not held to the `client_info` rules: the reference refuses flags it
+  does not accept, the engine starts the licence and activation again.
+- xrdp: a create response for a dynamic channel id that was not asked for does not mark the id
+  as used, so the next Create Request can carry another id than the reference's. A Confirm
+  Active without fast-path output support sent before the Client Info does not shorten the
+  following Demand Active (14 capability sets, the reference 10).
 - A persona that does not ignore `SEC_ENCRYPT` without session keys refuses such a Client Info
   without reporting a credential from it: what says it is ciphertext is not read.
 - A client data block read by offset (`by_offset`) decides the server's answer; the

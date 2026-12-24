@@ -101,6 +101,12 @@ in the client's container and `pcap2transcript.py`.
 
 ## Attack tools (2026-12-24, load average about 20 on 4 cores)
 
+The runs below were made on the lab path, without added latency. They do not hold over a path
+with a round-trip time: in a review at 20 to 80 ms, with `TCP_NODELAY` on the engine's socket,
+Ncrack often missed the engine's prompt and sent no name, and Hydra found the password on the
+engine and not on the reference. The reference's writes are held by Nagle for a round trip;
+the engine's are not (not in the fixtures).
+
 - **THC-Hydra 9.5**, `-t 1`, one right password. Against the reference it was found in 13 of 16
   runs. Hydra never answered the questions behind the `LINEMODE` subnegotiation in 6 of the 20
   connections of those runs; in all 6 the two segments had left within 0.35 ms of each other.
@@ -120,7 +126,8 @@ in the client's container and `pcap2transcript.py`.
   before.
 - **Nagle.** The server's banner or prompt can wait in the kernel for the client to
   acknowledge the bytes before it (`rtt20`, `n-iac-nul`: it left with the client's next
-  bytes). The engine writes at once.
+  bytes). The engine writes at once, which tools can see over a path with latency (see
+  "Attack tools").
 - **Where writes are cut** otherwise: the engine may put a line's echo, or `Login incorrect`,
   in one write with the next prompt where the server sometimes writes two.
 - **The eighth bit after a failed attempt**, `BINARY` turned on after `login` started: stripped

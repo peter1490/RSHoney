@@ -141,8 +141,8 @@ does not know that stops in the middle (`SELECT 1 +`, `SELECT * FROM`, `UPDATE`)
 sent as before. Operators are split as `scan.l` splits them (`=-1` is `=` and `-1`), and strings
 separated by a new line are one string. The escapes of `E'…'` strings are decoded (`\x`,
 octal, `\u`, `\U`), and an incomplete Unicode escape, a surrogate without its pair and a zero
-byte are refused. `SHOW`, `RESET`, `FETCH`, `MOVE` and `CLOSE` with a missing or an extra word
-are syntax errors at that word.
+byte are refused (not every text and position matches, see Known gaps). `SHOW`, `RESET`,
+`FETCH`, `MOVE` and `CLOSE` with a missing or an extra word are syntax errors.
 
 ### Transactions
 
@@ -193,7 +193,9 @@ Accept requires both the policy and a successful verification for challenge-resp
 `secrets::find` finds the passwords a statement sets (`IDENTIFIED …`, `…password = '…'`, and
 connection strings and URLs inside strings). The engine reports each one as a credential and,
 when `on_credential` kept it, cuts it from its events. Literals are decoded as the manuals describe: `E'…'` escapes, `U&'…'`
-with `UESCAPE`, character set introducers (`_utf8mb4'…'`) and hexadecimal. An unquoted value
+with `UESCAPE`, character set introducers (`_utf8mb4'…'`) and hexadecimal. In `E'…'` a
+surrogate pair is not joined and escapes in a continued line are not decoded, so a password
+reported for such a literal differs from the server's (it is still cut from the events). An unquoted value
 ends at a space in a libpq connection string, at `;` in an ODBC one and at `&` in a URL query.
 These rules were not compared with a server.
 
@@ -321,7 +323,9 @@ as each was answered. What a family cannot know: whether an object the
 statement names exists (`DROP ROLE nosuchrole` of another name succeeds, `ALTER SYSTEM SET`
 accepts any parameter name), `IF NOT EXISTS` notices, what a `DO` block or function body does
 (no notice or error from inside it), the lower-casing of an unquoted name in an error text, and
-time (`pg_sleep` answers at once).
+time (`pg_sleep` answers at once). A family also reports success for statements that every
+server refuses whatever it holds (`ALTER USER postgres WITH NOSUPERUSER`,
+`DROP ROLE pg_monitor`, `CREATE ROLE pg_x`, `CREATE USER x PASSWORD` with no value).
 
 **How statements are answered** with this persona:
 
@@ -330,7 +334,7 @@ time (`pg_sleep` answers at once).
 | Exact, recorded | `SELECT version()`, `current_user`, `current_database()`, `user, session_user`, `SELECT datname FROM pg_database`, `SELECT 1`, `SHOW ALL`, the psql, `pg_dump` and sqlmap catalogue queries, the statements of the sessions above | `exchanges.yaml`; where superusers and other roles were answered differently, on whether the current role is a superuser (`is_superuser`) |
 | Family (heuristic) | The statement families above | `generalise.yaml` through `exchanges.yaml` |
 | Recorded files | `pg_read_file`, `pg_read_binary_file`, `pg_ls_dir`, `lo_import` by a superuser, for the paths the recordings decide | `exchanges.yaml` `server_files` |
-| Exact, engine and persona | `SET` / `RESET` / `SHOW` of the settings, role switches, cursors, transaction verbs and options, read-only and in-block refusals, lexical errors, failed-transaction errors, extended-protocol errors, COPY FROM STDIN, connection limits, protocol errors | `persona.yaml`, `exchanges.yaml` `session` |
+| Modelled, engine and persona (differences under Known gaps) | `SET` / `RESET` / `SHOW` of the settings, role switches, cursors, transaction verbs and options, read-only and in-block refusals, lexical errors, failed-transaction errors, extended-protocol errors, COPY FROM STDIN, connection limits, protocol errors | `persona.yaml`, `exchanges.yaml` `session` |
 | Heuristic | Any other statement: `ERROR 42601 syntax error at or near "<first word>"` (the reference's answer to `SELEC 1`), or at end of input for one that stops short; the classifier (`heuristics/postgres.yaml`) | `persona.yaml` `miss`; wrong for valid SQL |
 | Not covered (twin) | Every other valid SQL, tables the client creates, large-object state | reported as `miss` events |
 
@@ -385,7 +389,26 @@ result is sent at Parse.
   analysed the table may plan a sort instead, and refuse). A deleted row is remembered by the
   values the cursor read, so a cursor with other columns does not see it as the same row.
   Whether a cursor without `SCROLL` can go back is judged from the words of its query and the
-  names in `forward_only_views`, not a plan.
+  names in `forward_only_views`, not a plan. That list was read with `SELECT *`: a cursor over
+  named columns of `pg_roles`, `pg_user`, `pg_shadow` or `pg_available_extensions` cannot go
+  back here, though it can on the reference for some column lists.
+- Positioned statements the server refuses are answered `UPDATE 1`: another schema, a column
+  list with an unknown column, an unknown or system column in the expression, a missing or
+  incomplete assignment.
+- Answers are recorded for the databases `northwind` and `postgres`. In `template1`, which
+  accepts logins, `SELECT current_database()` and the first statements of `psql` (`\d`, `\dt`,
+  `\l+` and the like) get a syntax error no server would send; in `postgres`, statements on
+  `northwind`'s table `shipments` are answered although the table is not there.
+- Startup `options` that are no valid argument (`work_mem=1`, `-c work_mem`, a bare `-c`,
+  a name `a..b`) are ignored and the login succeeds; two startup errors are sent with severity
+  `ERROR` where the server sends `FATAL` (an unsupported `client_encoding` is one).
+- Some refused Unicode escapes get another text, code or position than the server's, and
+  escapes in the continuation of an `E'…'` string or before its missing quote are not checked.
+- Smaller differences in `SHOW`, `RESET`, `FETCH` and `SET`: `SHOW ;` errs at end of input, not
+  at `;`; `RESET "all"` resets everything and `SHOW "all"` is not answered as `SHOW ALL`;
+  `SET LOCAL` with a list outside a block sends no warning first; `SET search_path TO on, off`
+  and `DEFAULT, 1` are reported differently. After `COMMIT AND CHAIN`, an error and another
+  `COMMIT AND CHAIN`, the server keeps `serializable` and the engine does not.
 - Server files: what was recorded at capture (`postmaster.pid` keeps that run's process id and
   start time). `lo_import` stores nothing, and without an object identifier answers the
   captured one each time.

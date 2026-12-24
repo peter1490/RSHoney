@@ -70,3 +70,5 @@ Not captured: written from the conversations here, and checked by replaying them
   line ends, the engine takes them.
 - A line that starts with `/` (no method) is sorted as non-HTTP by the engine's sniffing
   before the grammar sees it, and may be answered differently.
+- A `#` in the target and a first byte 0x7f also differ (review of 2026-12-24, not in the
+  fixtures).

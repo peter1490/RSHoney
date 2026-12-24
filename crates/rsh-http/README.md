@@ -151,7 +151,8 @@ Timeout plans and keep-alive after a timeout are treated as close.
 
 `rsh_http::read_verdict(after_ms, rate, phase, arrivals, complete_after)` says what the
 engine does with a head or body whose bytes arrive at given times, with the arithmetic the
-engine uses; `rsh-lab` derives the two rates from captured timings with it.
+engine uses; `rsh-lab` derives the two rates with it when the captures hold timed probes,
+which those of the lab corpus do not.
 
 ## A client that leaves
 
@@ -187,8 +188,9 @@ byte by byte against one-shot delivery, and `tests/props.rs` checks that a head 
 same however it is split, with small limits, the cutoff and both grammars. The cutoff and the
 grammars judge only the bytes that arrive before a size limit is noticed. The behaviours these fields are
 for (Apache skipping 2 empty lines and refusing 200; 408 after 20 s once the request line is
-complete, silence before) are known from the captures described in `crates/rsh-lab`; no
-profile sets the fields yet, so this crate's tests are not a comparison with Apache.
+complete, silence before) are known from the captures described in `crates/rsh-lab`; the
+published Apache profile sets the leading-empty-line limit among them. These tests are not a
+comparison with Apache.
 
 **Compared with real servers** (`tests/captured.rs`, `tests/fixtures/captured-*`, each with a
 `PROVENANCE.md`): timed conversations with Apache httpd 2.4.72 and nginx 1.30.9, replayed
@@ -215,7 +217,9 @@ signatures are protocol record layouts, not product behaviour.
   it answers 400, the engine 505); Apache refuses `GET *` and `GET foo` at the end of the line
   and both refuse some non-`GET` methods without a version (`PUT /`), which the engine serves;
   a line starting with `/` (no method) is sorted as non-HTTP by the engine before the Apache
-  grammar sees it.
+  grammar sees it. Under the captured policies these also differ: percent escapes and `%00`
+  in the target and a CR right after the method on nginx; a `#` in the target and a first byte
+  0x7f on Apache.
 * A client that stays but never reads may see the connection close up to 2 s later, and the
   byte budget of a departed client's requests has no test. Not compared with a capture.
 * Input not yet delivered when a reset arrives is lost: the client never sends it. A request
@@ -236,16 +240,21 @@ signatures are protocol record layouts, not product behaviour.
   refusal, `minor_leading_zeros` and `answer_on_deciding_byte`; not the version grammar
   (`version_prefix`, `version_pattern`) or `minor_max`. Those of the captured policies here
   were written by hand from the captures. Where the captures show that only SP separates the
-  tokens, it also keeps control bytes out of every token, so that a tab the server does not
-  read as a separator is not read as one by the engine's parser; the compile report names
-  the rules no captured answer depends on.
+  tokens, it also keeps control bytes out of the method, the target and the version, but not
+  out of what follows the version: a tab behind a space there is accepted, and a compiled
+  nginx bundle serves the page where nginx answers 400. The compile report names the rules no
+  captured answer depends on.
   Apache: no probe of the lab corpus is answered before its request line has ended, so a
   bundle compiled from it judges every refusal at the end of the line. nginx: several are, so
   its bundle judges at the byte; but no probe sends an unfinished line with a version above 1,
   so `answer_on_deciding_byte` is not derived and such a line waits for the header timer.
 * In a compiled bundle, a request line the grammar refuses, and a version token, that no
   captured route covers get the bundle's answer for a miss (a 404), not the server's 400 or
-  505.
+  505. That includes `HTTP/2.0` and `HTTP/3` sent without `Connection: close`: nginx answers
+  505, the bundle 404.
+* A bundle compiled from the lab corpus has no `header_min_rate` or `body_min_rate`: Apache's
+  header timeout of 20 s, extended to 40 s by the data rate, becomes a flat 20 s, and the
+  compile report does not say so.
 * A compiled bundle answers a stalled `HEAD` with the body of the captured 408; Apache sends
   none. No `HEAD` stall is in the lab corpus.
 * nginx closes a connection after 1,000 requests. A compiled bundle has that limit only when

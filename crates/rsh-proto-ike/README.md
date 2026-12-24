@@ -317,6 +317,10 @@ This is alpine 3.22 with strongSwan 5.9.14, about 36 MB. The test passes `tests/
 ## Known gaps
 
 - **Against the captured strongSwan:** AES-CCM, AES-GCM with 8- and 12-byte tags, Camellia and groups 30 and 32 are not computed (offers of only these are refused, mixed offers answered with the next computed one); the responder holds no private key, so certificate authentication is always refused; no child SA is created, traffic selectors are not evaluated and the IKE SA cannot be rekeyed; the responder answers dead peer detection and does not start it. The full list is in the fixtures' `PROVENANCE.md`.
+- After a sign-in, a duplicated IKEv1 datagram can get an answer strongSwan does not send (N(PAYLOAD_MALFORMED) for a repeated XAUTH reply or status acknowledgement), or none where it repeats its own.
+- An IKEv1 quick mode or transaction message that cannot be read gets another notification than strongSwan's, or none, except for whole blocks of noise.
+- Some deletes and dead-peer-detection combinations end the SA here and not on strongSwan, so a later probe of the same SA is answered there only.
+- Several odd IKEv1 and IKEv2 requests (repeated or surplus payloads, short nonces, odd lengths, proposals with a shared number, partial NAT detection) are refused by one side and accepted by the other.
 - The default `Limits` drop one source's datagrams beyond a burst of 40 (decryptions beyond 64); a reference under test may take more, such as 255 fragments at once.
 - **IKEv1 coverage:**
   - DSS (method 2) and the RSA-encryption methods (4, 5) are not verified;

@@ -412,9 +412,8 @@ the engine writes it.
 * `maximum_on_read` was observed with a buffering `proxy_pass` location; for a buffered
   request the engine sends the update later than nginx would for a location that reads.
 * Not observed at all: cleartext h2c, anything with the client's `ENABLE_CONNECT_PROTOCOL`,
-  server push (none of the three pushed in these configurations), CGI, anything proxied but
-  the upload probes, and a client that half-closes during a large download (the nginx
-  personas finish it).
+  server push (none of the three pushed in these configurations), CGI, and anything proxied
+  but the upload probes.
 * How a response field is written was observed only for the names the probes' responses
   brought (`hpack.rules`, and `hpack.default_literal` in `provenance.json`). Any other name
   is written by the persona's default (Apache: added to the table; nginx: not added), which
@@ -452,7 +451,9 @@ the engine writes it.
   from the token rule `authority_token` applies; only userinfo and an empty host are
   modelled. Apache answers a CONNECT whose port is not a number with a page naming port 0,
   and refuses some punctuation in a CONNECT host with 400; the engine answers the first
-  like any other CONNECT without a port and takes the second as a host. A CONNECT with
+  like any other CONNECT without a port and takes the second as a host. nginx 1.30.9 answers
+  only 400 for `:authority` `a..b` with an empty `:path` and a later literal field name; the
+  engine adds GOAWAY(PROTOCOL_ERROR) and closes. A CONNECT with
   `:scheme` and `:path` whose `:authority` nginx refuses gets 400 from nginx and 405 from
   the engine: `a:99999`, `a?b`, `a/b` and `a..b` on 1.30.9, `a/b` and `a..b` on 1.28.3
   (seen 2026-12-24).
@@ -552,8 +553,30 @@ the engine writes it.
     last on it.
 * Probes whose runs differed are compared with every run seen
   (`h2observe stability`); a run the capture never saw would differ.
+* **A request sent during a large download waits for its end** (nginx personas,
+  `scheduling: sequential`): nginx answers it as soon as the socket drains, and alternates two
+  large downloads where the engine sends one after the other (seen in review with files larger
+  than the socket buffers and wide windows; not in the probes).
+* **DATA behind a request body** (nginx personas). nginx discards a body it does not read, so
+  it ends the response with RST_STREAM(NO_ERROR) even when the body has ended; the engine
+  does so only if the response was written before the END_STREAM was read, so a handler that
+  is not ready at once (`rsh-farm`'s) or takes whole requests misses it on every request with
+  a body. Behind `proxy_pass` nginx answers late DATA with RST_STREAM(STREAM_CLOSED), and late
+  DATA past the stream window draws RST_STREAM(FLOW_CONTROL_ERROR); the engine sends nothing
+  for either.
+* **Errors and half-close during a download** (nginx personas): on a connection error nginx
+  closes with no GOAWAY that the client sees, the engine sends one; a stream window pushed
+  past 2^31-1 gets RST_STREAM(FLOW_CONTROL_ERROR) from nginx and GOAWAY from the engine; on a
+  client's `close_notify` and FIN nginx stops the download, the engine finishes it.
+* **`priority: rfc7540` with `priority_share: proportional`** costs, per connection
+  WINDOW_UPDATE, work that grows with the square of the waiting streams times the depth of
+  the dependency chain, limited only by `window_update_flood`. No captured persona uses the
+  mode; do not expose a persona that does before this is bounded.
+* A response body that the handler does not share between requests is held once per open
+  stream, up to `max_concurrent_streams` copies.
 * Push and scheduling are not checked against a real server: the three references did not
-  push, and their interleaving varies. No `Link: rel=preload` reading; a streaming handler that answers with
+  push, and the interleaving of small concurrent responses varies. No `Link: rel=preload`
+  reading; a streaming handler that answers with
   its writer gets no promises from the persona's rules (only those it makes itself);
   promised requests are always `GET`/`HEAD` without a body.
 * `priority_share: order` (the default) still only orders the streams of each turn and

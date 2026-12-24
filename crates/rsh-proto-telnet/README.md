@@ -95,7 +95,8 @@ One read can hold as many line ends, signal keys or end-of-file keys as bytes. W
 read behind such a stop is given back without a copy, a signal key ahead is looked for once per
 read, and of the lines flushed behind a password only those that can still be reported are
 kept (the others are counted), so work and memory grow with the input, not with its square.
-`tests/work.rs` counts the bytes allocated for a megabyte of each.
+`tests/work.rs` counts the bytes allocated for a megabyte of each. It bounds memory only: a
+signal key looked for more than once per read would cost time and not fail it.
 
 ## Persona reference
 
@@ -192,8 +193,9 @@ On a terminal persona (`input.tty`) the line discipline works whether or not a p
 - With `discard_typeahead.failure`, what is typed during the failure delay is echoed at once,
   with the line editing and signals of the step the script restarts at, then thrown away (and
   recorded, passwords as refused credentials).
-- A signal key that flushes also takes the lines before it, in the same read, that the login
-  program has not read: they are recorded, never used to log in, and only the signal is echoed.
+- A signal key that flushes also takes the lines ended by CR or LF before it, in the same
+  read, that the login program has not read: they are recorded, never used to log in, and only
+  the signal is echoed.
 - `^S` holds the echo and everything the login program and the shell write until `^Q` or a
   signal key. Server answers (negotiation, `AYT`) are not held. A login program that is blocked
   writing reads nothing: typed lines wait for it, and the failure delay starts only then.
@@ -268,7 +270,8 @@ flushed typeahead, login texts, delays, attempt and time limits, and how each ta
 that was refused.
 
 **Attack tools**, run by hand on 2026-12-24 against the reference and against the engine with the
-same persona (not part of `cargo test`): THC-Hydra 9.5 (`-t 1`, one right password) finds it on
+same persona, on a lab path without added latency (not part of `cargo test`; over a path with a
+round-trip time the inetutils pair differs, see Known gaps): THC-Hydra 9.5 (`-t 1`, one right password) finds it on
 both personas; Ncrack 0.7 finds the right password and reports nothing for a wrong one on both;
 `nmap --script telnet-brute` finds the same account on both. Medusa 2.2 was tried against the
 inetutils pair and recognised neither server.
@@ -306,6 +309,14 @@ What the earlier list of assumptions became:
 
 ## Known gaps
 
+- **Ncrack and Hydra over a path with latency** (inetutils persona). The real `telnetd` runs with
+  Nagle on, so its banner and prompt, and the questions after its `LINEMODE` answer, leave one
+  round trip after what precedes them. The engine writes them within a millisecond. With
+  `TCP_NODELAY` set on the socket (`rsh-farm` sets it), at 20 to 80 ms round trip Ncrack often
+  reads options, banner and prompt together, misses the prompt, sends no name and gives up, so no
+  credential is recorded for that connection; Hydra finds a password that it does not find on the
+  real server. A review run without `TCP_NODELAY`, at 20 ms, gave the reference's results: do
+  not set it on sockets served with this persona.
 - **Urgent data.** inetutils sends its `IAC DM` as TCP urgent data; `Io` has no urgent mark, so
   only the bytes are the same. The references read a client's urgent byte in line. The engine
   does so only if the caller sets `SO_OOBINLINE` on the socket it hands over: without it the
@@ -319,6 +330,14 @@ What the earlier list of assumptions became:
   accepted password, which the terminal echoes and the shell then echoes again.
 - **The eighth bit after a failed attempt** with `BINARY` turned on late: inetutils strips it
   again in about seven attempts of eight and keeps it in one; the engine always strips it.
+  With `BINARY` agreed in the opening (`WILL BINARY` answering the server's `DO BINARY`),
+  inetutils keeps the eighth bit after a failed attempt and the engine strips it.
+- **`^D` ahead of a signal key** in the same segment: the servers flush that input too; the
+  engine uses it first, so it can log in, answer `Login incorrect` or (BusyBox) close where the
+  real server only answers the signal.
+- **`WONT TIMING-MARK`** after `WILL TIMING-MARK` ends inetutils's kludge line mode; the engine
+  remembers the `WILL`. **`DONT ECHO`** sent before the server offers `ECHO`, in one segment with
+  `WILL LINEMODE`, leaves echo on there and turns it off here.
 - **A signal before the login program starts** (inetutils). For `abc`, `IAC IP`, `def` sent
   while the options are still being negotiated, the server echoes `abc` at once and writes no
   `^C` later; the engine holds both for the prompt and writes `IAC DM ^C` there. For `IAC IP`,

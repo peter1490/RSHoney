@@ -6,7 +6,7 @@ work, including the SOC workflows W1–W7 of docs/05 §3, and `rsh fleet` manage
 nodes, twin pools, profile versions, worlds, personas, decoys, campaigns and honeytokens from a
 declarative definition with a plan/apply cycle.
 
-The operation table comes from the contract. `contract/openapi.json` is a byte copy of
+The operation table comes from the contract. `contract/openapi.json` is a copy of
 `schemas/openapi.json` embedded at build time, and a test fails when the two differ. To refresh
 it: `RSH_UPDATE_CONTRACT=1 cargo test contract_copy`, then rebuild and review the diff.
 Additions to the contract are tolerated. The table records methods, paths, parameters and their
@@ -428,8 +428,10 @@ addresses only.
   two-person admin changes, backups, licences, audit records, feed management and TAXII,
   credential validity checks, case evidence exports and holds, the fleet's published desired
   state and node credentials, and the lab queue and corpora.
-- The embedded contract copy (`contract/openapi.json`) is a byte copy of `schemas/openapi.json`;
-  `rsh api` covers every operation of that copy.
+- The embedded contract copy (`contract/openapi.json`) is refreshed by hand from
+  `schemas/openapi.json`, so it can be older; `rsh api` covers the operations of the copy.
+- A `-q` term that negates a bare word starting with `-` (`--x`) is refused by `rsh` although
+  the API accepts it. Quote the word.
 - `routes rate-limit|digest` read the route, change one member of its specification and
   replace it with `If-Match`; members this version of the contract does not know are kept as
   served. `--per`, `--every` and `--duration` are passed as written (the contract's duration

@@ -163,7 +163,7 @@ Evidence names refer to `probe-views.json` and `gap-views.json` scenarios (S:) a
 | `connection.max_channels`, `too_many_channels` | 10, code 2 "open failed" | S: max-sessions |
 | `session.*` requests | pty, env LANG/LC_*, agent: success; TERM, unknown env: failure; x11: DEBUG "No xauth program; cannot forward X11." then failure | S: session-requests |
 | `session.close_sequence`, `close_sequence_pty`, `eow_client_software` | eof, exit-status, eow, close; with a pty exit-status, eow, eof, close; eow only to `OpenSSH*` | S: exec, exec-exit-code, exec-stdin, session-requests (pty order in 10 of 15 runs; EOF first in 5 — a race in the reference, see below) |
-| `session.close_orders` | weights by pty and client EOF; the 100 ms bound is a choice: the real client sends EOF with the request, the probes 300 ms or more after it | `close-orders.json` ("Known reference variability") |
+| `session.close_orders` | weights by pty and client EOF; the 100 ms bound is a choice: the real client sends EOF with the request, the probes 300 ms or more after it. `output_at_end_ms` (5, the engine's default) is a choice too, not captured | `close-orders.json` ("Known reference variability") |
 | `connection.direct_tcpip`, `unknown_channel_type`, `session_after_no_more_sessions` | code 2 "Connection refused"; code 2 "open failed"; DISCONNECT 2 "Possible attack: …" | S: channel-open-refusals |
 | `connection.tcpip_forward` | success; port 0 → 32768–60999; cancel only for a granted forward; ports below 1024 refused; a port already granted refused | S: global-requests, forward-twice, forward-privileged-edge (1023 refused, 1024 granted); `ip_local_port_range`; the host-default copy ("The host-default copy") |
 | `connection.streamlocal_forward` | granted up to 107 bytes of path, takes one channel number until cancelled; a path once granted is refused again, after its cancel too; a second or unknown cancel fails | S: streamlocal-numbers, streamlocal-long-path |
@@ -460,6 +460,10 @@ Still different after this pass, besides what the list above says:
   the engine draws from the same weights as for one that ends at once (23 of 30).
 
 ## Known reference variability
+
+The reference sometimes sends `exit-status` before the program's last output (3 or 4 of 30 runs
+of a short command in a review on 2026-12-24). The engine never does, and `close_orders.sh`
+does not read the output's place, so no capture here shows it.
 
 - The order of CHANNEL_EOF and `exit-status` at the end of a session is a race in the
   reference (pipe end of file against the reaping of the child), and `eow@openssh.com` is sent

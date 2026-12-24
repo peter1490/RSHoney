@@ -49,7 +49,7 @@ both ways, with its time.
 | `tree.yaml` | the walk of the whole tree with community `monitor` (3133 instances), the registration points found by probing (noSuchObject or noSuchInstance), `dynamic` rules for uptimes, dates, engine id, boots and time, the statistics counters and the Counter32/Counter64 objects that rose between the two walks |
 | `exchanges.json` | 1095 request/answer exchanges of phase a, 6 after the restart, 6888 with the creatable tables and with instances that do not exist (phase r), 59 damaged messages, 1351 key and protocol changes, with their times; `key_instances` are the `usmUserTable` rows of the second reference's extra users |
 | `classify.json` | 31452 names the discovery probes and the table columns asked for, and the kind of answer each got |
-| `set_survey.json` | the set survey: for 24148 sets (each instance of the tree with its own value, a value of another type, an implausible value and sweeps of values), the error-status the reference answered |
+| `set_survey.json` | the set survey: for 24141 sets (each instance of the tree with its own value, a value of another type, an implausible value and sweeps of values), the error-status the reference answered |
 
 The behaviour blocks of the template (`encoding`, `decoding`, `errors`, `v3`, `counting`)
 are what the probes of `capture/capture.py` showed. `tests/captured_netsnmp.rs` replays the
@@ -87,11 +87,18 @@ points (the samples are `INTS`, `UNSIGNED`, `LENGTHS`, `NUMBERS` in `capture/sur
 "no leading space" rests on the one sample `" 1"`; what a table does with several columns
 wrong at once was not sampled.
 
-Three objects answer according to what was set before (`ipAddressRowStatus`,
-`nsVacmAccessStatus`, `nsLoggingMaskStatus`: a failed commit leaves the row changed, one set
-takes another row away). For their RowStatus the survey's answers other than the refusals by
-type, length and value are replaced by answers to sets of rows nothing had touched
-(`fresh_rows`).
+Four objects answer according to what was set before. For three of them
+(`ipAddressRowStatus`, `nsVacmAccessStatus`, `nsLoggingMaskStatus`: a failed commit leaves
+the row changed, one set takes another row away) the survey's RowStatus answers other than
+the refusals by type, length and value are replaced by answers to sets of rows nothing had
+touched (`fresh_rows`). The fourth, `vacmAccessStatus`, was not: the survey had set
+`nsVacmStorageType` before it asked, and recorded destroy of a configured row as accepted.
+A later review on the lab reference (2026-12-24) found it refused with wrongValue on rows
+nothing had touched (a first set of 6, and `snmpvacm deleteAccess`). The persona was
+corrected by hand to that answer (accepted values 1, 2, 4, 5), and the `i6` answer of the
+seven rows that had one was removed from `set_survey.json`. No committed exchange shows the
+refusal and no test replays it. `survey.py` now lists the object as stateful; the next
+capture has to record it.
 
 ## Changes made to what was captured
 
@@ -148,11 +155,13 @@ Nothing else in the answers was edited.
 * The cases listed under Known gaps in the crate's README that concern several changes in
   one set, the tables that extend `mteTriggerTable` and lengths of SNMPv3 messages were
   seen by hand on the lab reference and are not in the fixtures.
-* The three objects above answer the same way however often they are set.
+* The four objects above answer the same way however often they are set.
 * The capture was made on a first start of `snmpd`. After a restart net-snmp reloads the
   `createUser` users from its persistent file and then accepts `usmUserStatus` `active`,
   `usmUserCloneFrom` `0.0` and `snmpusm passwd` for them (seen by hand on the lab reference,
-  not captured); the decoy answers as on the first start.
+  not captured); the decoy refuses these. A `usmUserCloneFrom` naming an active user is
+  accepted for a configured user already on a first start (seen in review, not captured);
+  the decoy refuses it.
 * Sets the reference takes and the decoy refuses (seen by hand on the lab reference): rows of
   `nsLoggingTable` (captured in phase r; its RowStatus behaves like no other table's and the
   persona cannot express it), `dlmodTable`, `nsVacmAccessTable` and
@@ -186,7 +195,8 @@ or 1 hundredth of a second, and `nsCacheStatus`, whether a table's cache is load
 
 The set survey was then run against a fresh reference and a fresh decoy (whose cap on
 overlay entries per source was raised for it): 24004 probes in common, the same error-status
-for all but the four row-index probes listed above.
+for all but the four row-index probes listed above. This run came before the correction of
+`vacmAccessStatus` described above, and was not repeated.
 
 ## What deploying this persona shows about the lab
 

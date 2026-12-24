@@ -511,8 +511,11 @@ carries a header none of the pairs' sources had is not changed (a directory list
 nothing about an index page). A delta is
 accepted only when at least `derive.min_pairs` different resources show it (copies of one
 resource count once), every captured pair of the class obeys it, and it gives back each of
-them. When two captured forms of a resource predict different answers, none is used. It then
-answers the resources captured in one form only, and the class rules of missing paths.
+them. When two captured forms of a resource predict different answers, none is used. A change
+from one form that is refused because its pairs disagree does not refuse the form asked for:
+it is still predicted from another captured form where one can, so a derived route can differ
+from what a capture of the same resource shows. The accepted changes then answer the resources
+captured in one form only, and the class rules of missing paths.
 
 Every compiled answer names its variables from `v1` again. A part taken from a pair's answer
 reads the source's variable only where both answers hold the same generator at the same kept
@@ -573,6 +576,9 @@ method) and, on the other, a rule that takes any query answers exactly as the ru
 does, and no rule for the same requests answers otherwise, the query changes nothing: the
 first surface's rules without a query also answer with one. The rules compared are captured or
 derived (the other surface's `HEAD` and `POST` rules for any query are usually derived).
+This is done for missing paths only: over TLS, a `POST` with a query to an existing page is
+answered as a missing page, where the reference answers as without the query or refuses the
+method.
 
 **The miss answer.** `miss.answer` names the probe whose answer a miss gets. When the same
 request, byte for byte, was also captured over TLS, its answer there becomes
@@ -603,10 +609,12 @@ conditional requests, parts, class rules of missing paths, methods on any path o
 ### Spellings (`canonical` of the profile)
 
 A step (`percent_decode`, `merge_slashes`, `dot_segments`, `backslash_to_slash`, `lowercase`,
-`trailing_slash`, absolute form, address `Host`) is adopted only when a captured spelling it
+`trailing_slash`, address `Host`) is adopted only when a captured spelling it
 changes was answered exactly as its captured canonical request was, with an answer that is not
 an error, and no captured pair says otherwise. A step that one capture contradicts is left
-out. The address-`Host` step compares the shape of the answers (status, header names, body and
+out. The absolute-form step is never learned: an absolute-form request carries the anomaly
+`absolute-form-target`, only requests with no anomaly but a missing `Host` are evidence, and
+the captured pairs are dropped without a note. The address-`Host` step compares the shape of the answers (status, header names, body and
 connection), since a server writes the `Host` it was asked with into some of them. See
 rsh-profile FORMAT.md §7.2.1.
 

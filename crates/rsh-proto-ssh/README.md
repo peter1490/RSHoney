@@ -448,12 +448,32 @@ be captured from reference systems (rule R1).
   closed in a persona without `close_while_running`, is dropped (the reference lets the
   process run on). If the caller drops the `serve_connection` future
   itself, what a program had not yet read is not taken; what it had is recorded.
-- The values of `max_generated_bytes`, `close_grace_ms`, `max_recorded_name` and
-  `max_recorded_sockets` are choices, not captures.
+- The values of `max_generated_bytes`, `close_grace_ms`, `max_recorded_name`,
+  `max_recorded_sockets` and `output_at_end_ms` are choices, not captures. The 5 ms of
+  `output_at_end_ms` show in the order a session ends, and are probably too long: a command
+  that prints and exits 2 ms later has EOF first far more often on the reference.
 - The order in which a session ends is drawn from weights measured on one host under one load;
   on another the reference shows the same orders in other shares (`PROVENANCE.md`). A program
   that runs on after the client's EOF takes the same weights as one that ends at once, though
   the reference has EOF first nearly always then.
+- When a program ends while a client re-key is open, the reference sends `exit-status` (or
+  `exit-signal`) before EOF; the engine draws from the ordinary weights and mostly sends EOF
+  first.
+- The reference sometimes sends `exit-status` before the program's last output (about one run
+  in ten on a loaded host); the engine never does.
+- After the client's `eow@openssh.com` on a session with a terminal, output of a program that
+  writes without end is thrown away as fast as it comes, using CPU for as long as the
+  connection is open; the reference's program blocks. A backend that relays a real shell
+  should bound this itself. Standard error waiting for the client's window when the program
+  ends is held until the window opens, where the reference drops it and closes.
+- On a relay channel `eow@openssh.com` is ignored (the reference stops data and EOF to it); a
+  channel with maximum packet size 0 gets one-byte packets (the reference sends no data); a
+  `tun@openssh.com` open gets no `DEBUG`.
+- Public keys: the engine has no upper bound on an RSA modulus (the reference reads none
+  above 16384 bits, so such a request is no login attempt there); a `publickey-hostbound`
+  request naming another host key counts as a failed login (the reference disconnects before
+  counting); bytes after the signature inside the signature blob are accepted, and a
+  has-signature byte of 2 fails.
 - Answers are written message by message. The reference reads all it has before it writes, so
   a connection that ends on the second of two messages sent together has no answer to the
   first, and a CLOSE and a CHANNEL_OPEN in one write do not share a channel number.

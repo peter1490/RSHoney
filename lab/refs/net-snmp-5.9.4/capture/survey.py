@@ -257,13 +257,15 @@ def set_survey(target, out_dir):
 
 # Objects whose answer to a set depends on what was set before: a commit that fails leaves
 # the row changed (ipAddressRowStatus), one set takes another row out (nsVacmAccessTable),
-# a row answers differently after a refused set (nsLoggingTable). The survey's answers for
+# a row answers differently after a refused set (nsLoggingTable), destroy of a configured
+# vacmAccessTable row is refused until nsVacmStorageType was set. The survey's answers for
 # them other than the refusals by type, length and value are not used; fresh_rows asks the
 # reference again, each value of a row nothing has touched.
 ADDRESS_STATUS = "1.3.6.1.2.1.4.34.1.10"
 ACCESS_STATUS = "1.3.6.1.4.1.8072.1.9.1.1.5"
 LOG_LEVEL = "1.3.6.1.4.1.8072.1.7.2.1.1.3"
-STATEFUL = (ADDRESS_STATUS, ACCESS_STATUS, LOG_LEVEL)
+VACM_ACCESS_STATUS = "1.3.6.1.6.3.16.1.4.1.9"
+STATEFUL = (ADDRESS_STATUS, ACCESS_STATUS, LOG_LEVEL, VACM_ACCESS_STATUS)
 
 
 def drop_repeats(data):
@@ -303,6 +305,9 @@ def fresh_rows(client, set_pdu, rid):
     for oid, value in zip(rows(ADDRESS_STATUS), (2, 4, 1)):
         ask(oid, value)
     # Our own access rows stay as they are.
+    vacm = [o for o in rows(VACM_ACCESS_STATUS) if not ours(o)]
+    for oid, value in zip(vacm, (1, 4, 5, 2, 6)):
+        ask(oid, value)
     access = [o for o in rows(ACCESS_STATUS) if not ours(o)]
     for oid, value in zip(access, (1, 4, 5, 2, 6)):
         ask(oid, value)

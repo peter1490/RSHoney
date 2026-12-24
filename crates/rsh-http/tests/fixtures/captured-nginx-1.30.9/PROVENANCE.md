@@ -61,3 +61,5 @@ the head and gets no `100 Continue`; no capture here shows nginx reading a POST 
   `GET foo HTTP/3` it answers 400 at the target, the engine 505 at the version; in
   `GET  HTTP/1.9` it may take `HTTP/1.9` as the target.
 - HTTP/0.9: nginx refuses `PUT /` without a version (400); the engine serves any method.
+- Percent escapes and `%00` in the target and a CR right after the method also differ (review
+  of 2026-12-24, not in the fixtures).

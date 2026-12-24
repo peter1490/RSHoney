@@ -151,8 +151,10 @@ with library calls charged by the bytes they work on, `limits.max_script_memory`
 Nesting is bounded so that no script, however it calls itself (directly, through `pcall` or
 `table.sort`, or through a metamethod), can exhaust that thread's stack: blocks, expressions
 and calls count towards 600, a library function three times, and at most 200 calls of the
-script's own functions are open. A plain recursion reaches about 190 levels, one through
-`pcall`, `table.sort` or `__tostring` about 95 (the reference answered a plain recursion of
+script's own functions are open. A recursion as `return f(n-1)` reaches about 190 levels, one
+with arithmetic or concatenation around the call about 148, a call inside `if … else` or
+parentheses about 120, one through `pcall`, `table.sort` or `__tostring` about 95 (the
+reference answered a plain recursion of
 19 000 levels and one of 199 through `pcall`, and answers "stack overflow" errors past its
 limits where the engine misses). No more scripts run at once than half of
 the processors; on a multi-threaded runtime a running script hands the worker's other tasks
@@ -285,7 +287,8 @@ Every `RedisEvent` has `seq`, `elapsed_ms` and a typed, serde-serialisable `kind
   reference (not run since 2026-12-16).
 - **`tests/captured_types.rs`** (no Docker): the S6 to S10 and S15 transcripts, over 3 000 replies of
   data-type, set, string, key, scan, blocking, `WATCH`, ACL, read-only and memory probes, and
-  what a replica receives of each write, compared byte for byte (wall-clock milliseconds and
+  what a replica receives of each write in them, compared byte for byte (wall-clock
+  milliseconds and
   the order of randomly chosen members excepted). The differences are listed in `known()` with
   their cause; a listed one that starts to match fails the test. A property test throws random
   arguments at every one of these commands.
@@ -350,12 +353,32 @@ Differences from the reference that remain, each one a choice not to act or a mo
     writes (`VADD`, `VSIM`, `VRANGE`).
   - Scripts that use what the interpreter does not reproduce or go over its bounds (the list
     is under "Scripts" above).
+  - `BITRANGEINTARRAY`, `VEMB` with `RAW`, and `LCS` of a key that is not a string followed by
+    further arguments (these answer a syntax error).
+  - In scripts also: `string.format` with `%y`, a lone `%` or `%i` of a huge number,
+    `tonumber('1',1)`, a `gsub` replacement table holding `true`, `redis.breakpoint`,
+    `redis.debug`, `FUNCTION LOAD REPLACE x y`; `redis.setresp(false)` and `redis.log('a','b')`
+    answer another error text.
   - `ACL` rules the engine cannot decide, `LCS` of strings whose lengths multiply to more than
     4 M, float increments beyond 1.7e21, `SORT` patterns over more than 65 536 lookups,
     `LOLWUT` drawings of another size than the default one.
 - **Core commands that differ.** `PUBSUB` shows only the connection's own subscriptions, and
   `CLIENT LIST`/`KILL` only its own line, as `PUBLISH` reaches only itself. `CLIENT PAUSE`
   pauses nobody. `CLIENT TRACKING` is accepted and no invalidation is ever sent.
+  `CLIENT KILL` ignores the values of `TYPE` and `MAXAGE`, so with `SKIPME no` it closes the
+  caller although the caller does not match.
+- **`WATCH` on streams and lists.** Any change of a consumer group (`XACK`, `XGROUP …`,
+  `XREADGROUP`, `XCLAIM`, `XAUTOCLAIM`) counts as a change of the stream, so `EXEC` aborts
+  where the reference runs it; a blocked `XREADGROUP` whose consumer is deleted brings the
+  consumer back. An `LTRIM` that removes nothing aborts `EXEC` on the reference, not here.
+- **`ACL LOG` of failed logins** always has the object `AUTH` and the context `toplevel`; the
+  reference keeps the command as sent (`auth`, `HELLO`) and `multi`, so it holds more entries.
+- **Replica feed.** Some commands reach an attached replica in another form (`HGETDEL`,
+  `SET … IFEQ`, `XAUTOCLAIM`, a script's writes without `MULTI`/`EXEC` around them; 18 of 102
+  commands compared in a review).
+- **Argument texts.** `CLIENT TRACKING` accepts overlapping prefixes, `CONFIG SET
+  tls-expected-peer-name` is accepted, and `MIGRATE` to a closed port names another stage of
+  the failure.
 - **`MEMORY STATS`** has the reference's fields; the figures of the process are the persona's,
   and the tables of a database follow x86_64 sizes. A database whose keys were all deleted
   loses its entry, which the server keeps. `MEMORY DOCTOR` answers as for an empty instance.

@@ -879,6 +879,21 @@ If it is lost, or the machine is not trusted any more:
   Range part, no conditional but an exact `If-None-Match`, and nothing for a directory with a
   query. `held_out` does not measure conditionals, parts, class rules for missing paths, methods
   that ignore the path, or spellings. The published bundles were compiled before these rules.
+- Absolute-form targets are not learned as a spelling: where the corpus did not ask a path in
+  absolute form, the replica answers 404 and closes, and nginx and Apache answer as for the
+  path (`FORMATS.md` section 6).
+- A derived route can contradict a capture of its own resource: a change refused because its
+  pairs disagree can still be predicted from another captured form (seen on a synthetic server,
+  not in the nginx 1.30.9 or Apache 2.4.72 bundles of the review).
+- Over TLS, a `POST` with a query to an existing page is answered 404; nginx answers it 405
+  and Apache 200.
+- Other request forms that still differ from nginx or Apache: `PUT`, `DELETE`, `PATCH`,
+  `PROPFIND`, `TRACE` and some `OPTIONS` on uncaptured paths get 404 (the reference answers
+  405, 200 or 400); a path above the root gets 404, not 400; a `GET` with
+  `Expect: 100-continue` for an existing file gets 404; the first of several pipelined misses
+  closes the connection; on Apache a `Host` with a port is not echoed in the directory redirect
+  or the 404. The derived rules were not re-verified on WordPress, and no release gate was run
+  on an Apache or WordPress bundle built with them.
 - Redirects are followed for one request per member and two uncaptured paths. A loop that
   needs another request (a query, a header) is not looked for.
 - A parametric route is named after its set and pattern. A second rule of one set with the
