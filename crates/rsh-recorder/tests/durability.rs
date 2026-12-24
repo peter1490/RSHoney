@@ -20,6 +20,8 @@ struct FailingSink {
     /// Media types whose writes fail while listed, in uploads already open too.
     down: Arc<Mutex<Vec<&'static str>>>,
     at_commit: Arc<AtomicBool>,
+    /// No upload can be started.
+    no_begin: Arc<AtomicBool>,
 }
 
 impl FailingSink {
@@ -53,7 +55,11 @@ impl ObjectSink for FailingSink {
     ) -> BoxFuture<'a, Result<Box<dyn ObjectUpload>, StorageError>> {
         let fails = self.fail.lock().contains(&media_type);
         let at_commit = self.at_commit.load(Ordering::Acquire);
+        let no_begin = self.no_begin.load(Ordering::Acquire);
         Box::pin(async move {
+            if no_begin {
+                return Err(broken());
+            }
             Ok(Box::new(FailingUpload {
                 inner: self.inner.begin(media_type).await?,
                 media: media_type.to_owned(),
@@ -276,6 +282,72 @@ async fn a_session_that_lost_spilled_content_does_not_clear_the_state() {
     assert!(session.must_stop());
     session.finish().await.unwrap();
     assert!(!rec.capture_lost());
+}
+
+/// A session whose upload body was lost is not stored whole either: finishing it, with its
+/// captures, after the store is back does not end the fail-closed state.
+#[tokio::test]
+async fn a_session_that_lost_a_body_does_not_clear_the_state() {
+    // The body's upload cannot start, or fails on a write or at its commit.
+    for stage in ["begin", "write", "commit"] {
+        let sink = FailingSink::default();
+        let (rec, _obs) = recorder_on(Arc::new(sink.clone()), FailurePolicy::FailClosed);
+
+        let lossy = rec.start_session(ConnInfo::for_test());
+        traffic(&lossy).await;
+        let mut late = ConnInfo::for_test();
+        late.peer = "198.18.0.9:4000".parse().unwrap();
+        let other = rec.start_session(late);
+        traffic(&other).await;
+
+        let meta = BodyMeta::new(BodyRole::Upload);
+        let body = "application/octet-stream";
+        match stage {
+            "begin" => {
+                sink.no_begin.store(true, Ordering::Release);
+                assert!(lossy.store_body(meta, b"uploaded bytes").await.is_err());
+                sink.no_begin.store(false, Ordering::Release);
+            }
+            "write" => {
+                let mut writer = lossy.body_writer(meta).await.unwrap();
+                writer.write(b"first half").await.unwrap();
+                sink.down.lock().push(body);
+                assert!(writer.write(b" second half").await.is_err());
+            }
+            _ => {
+                let mut writer = lossy.body_writer(meta).await.unwrap();
+                writer.write(b"all of it").await.unwrap();
+                sink.down.lock().push(body);
+                assert!(writer.finish().await.is_err());
+            }
+        }
+        assert!(lossy.must_stop(), "{stage}");
+
+        // Another session loses its captures and sets the state.
+        sink.down.lock().push("application/x-pcapng");
+        assert!(matches!(
+            other.finish().await,
+            Err(RecorderError::CaptureLost { .. })
+        ));
+        assert!(rec.capture_lost(), "{stage}");
+        sink.down.lock().clear();
+
+        let done = lossy.finish().await.unwrap();
+        let names: Vec<&str> = done
+            .manifest
+            .artifacts
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(names, ["wire.pcapng"], "{stage}");
+        assert!(rec.capture_lost(), "{stage}: cleared by a lossy session");
+
+        // A session stored whole clears it.
+        let session = rec.start_session(ConnInfo::for_test());
+        assert!(session.must_stop());
+        session.finish().await.unwrap();
+        assert!(!rec.capture_lost(), "{stage}");
+    }
 }
 
 /// A body still being written when the session finishes is named in the manifest; with a

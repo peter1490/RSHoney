@@ -96,6 +96,7 @@ let outbox = Outbox::new(store, transport, env, policy);             // store: i
 
 // Protected values in free text
 let read = spellings::Reading::read(text);       // read.unread: what is past a bound
+let (read, took) = spellings::Reading::read_bounded(text, share);  // one document, one budget
 spans.extend(read.unread);                       // treat it as protected
 for reading in read.readings {                   // or Reading::all(text), the readings only
     let found = spellings::needle_spans(reading.text(), &needles)    // names, lower case, longest first
@@ -240,7 +241,15 @@ map only, never from the document. Filters: `default`, `truncate`, `upper`, `low
   and mail logins; standard or URL alphabet, padded or not, broken into lines or not),
   hexadecimal text (digits together, or bytes a blank or a colon apart) and gzip bodies are
   decoded, up to `MAX_ENCODING_DEPTH` (3) of these one inside another, and read the same way.
-  Every place a gzip member starts is tried, also after bytes that only look like a start and
+  A gzip body is read where its bytes stand as characters, percent-encoded, or in backslash
+  escapes (`\x1f`, `\u001f`, `\u{1f}` to start with; after that also `\n`, `\r`, `\t`, `\b`,
+  `\f`, `\v`, `\a`, `\e`, `\0`, quotes, `\/` and `\\`), in any mix with characters that are
+  themselves. Tested with what Python 3.13.18 wrote (`repr` of bytes, `json.dumps` with and
+  without `ensure_ascii`, `urllib.parse.quote` and `quote_plus`; captured, see
+  `tests/fixtures/captured-python-3.13.18/`) and with Rust's `escape_ascii`, `{:?}` of a text
+  and `serde_json`. Octal escapes (`\037`), arrays of numbers (`[31, 139, 8]`) and character
+  references are not read as gzip.
+  Every such place a gzip member starts is tried, also after bytes that only look like a start and
   inside other decoded bytes (a member after other text, members one after another or one
   inside another), and the bytes around a member are read as well. They are read with
   UTF-16 in either byte order included (text in the Latin, Greek, Cyrillic, Armenian, Hebrew
@@ -259,6 +268,15 @@ map only, never from the document. Filters: `default`, `truncate`, `upper`, `low
   when the budget is used up with work left. `Reading::all`, for a caller that cannot be told
   what was left out, has 64 more bytes of budget for each byte of the text. A punycode label
   longer than 63 bytes is not decoded.
+- **Bounds of a document** (`OpsecFilter::apply`), so that its time stays in proportion to its
+  size whatever its values expand to. Each string and key has 4 KiB and 32 bytes of further
+  readings for each of its bytes of its own, and may take more from
+  `MAX_DOCUMENT_DERIVED_BYTES` (32 MiB) for the whole document, up to the 8 MiB of one text.
+  Each joined text has 4 KiB and 16 bytes for each of its bytes, takes more from
+  `MAX_JOINED_DERIVED_BYTES` (8 MiB), and no more than 64 KiB in all. A string that needs
+  more than is left is replaced; values read before it, and later values that stay within
+  their own share, are kept. `Reading::read_bounded` gives the same accounting to a caller
+  with a document of its own.
 - **Values cut between fields.** The filter also joins the strings and numbers of one object
   or array, with nothing or a dot between, and replaces the parts of a protected value:
   - addresses of sensor hosts and of networks of `/24` (IPv6 `/64`) or longer, written as
@@ -269,19 +287,37 @@ map only, never from the document. Filters: `default`, `truncate`, `upper`, `low
   - an encoded value cut in two, when the run across the cut looks like base64 (10
     characters, both cases) or hexadecimal text (14 digits).
 
-  A document gives at most `MAX_JOINED_BYTES` (32 MiB) of joined text, a joined text that is
-  read in every way counting eight times its length; past that, the values not looked at are
-  replaced. The trade-off: a shorter name (`web1`, `db1`), a name cut between values that are
-  not neighbours or with a number or date, and an address of a wide sensor network cut into
-  values are not found. A short name is made by chance of a word and a number or time
-  (`web` and `1433`), and a wide network holds what any few small numbers spell.
+  Two values that are each a number with one dot are read as the halves of an address only
+  when both are texts and the address is a sensor host itself: `10.0` beside `0.94` is a
+  score beside a ratio far more often than an address of `10.0.0.0/24`. So `"198.51"` beside
+  `"100.10"` is found for a sensor host `198.51.100.10`, and not for a protected `/24`.
+
+  A joined text that cannot be read to its end takes with it each side but the last that
+  cannot be read alone either (a gzip body that starts there may go on in the other, and is
+  nothing without its start). When only the last side cannot, nothing is taken: what starts
+  there is all there. When each side alone can be read, all of them are replaced. So a short
+  value that expands past 64 KiB can be replaced for standing before others, although it was
+  read to its end by itself.
+
+  Each object or array may join 512 bytes for each byte of its values whatever the rest of
+  the document has used, which covers a few values however they are written, and takes more
+  from `MAX_JOINED_BYTES` (32 MiB) for the document; a joined text that is read in every way
+  counts eight times its length. Past that, an object or array whose values were not all
+  looked at has them all replaced. The trade-off: a shorter name (`web1`, `db1`), a name cut
+  between values that are not neighbours or with a number or date, and an address of a wide
+  sensor network cut into values are not found, and only the 96 bytes on either side of a cut
+  are looked at, so a gzip body whose start lies further back is not put together again. A
+  short name is made by chance of a word and a number or time (`web` and `1433`), and a wide
+  network holds what any few small numbers spell.
 - **Wide networks.** An address with fewer than four numbers, one integer, 32 hexadecimal
   digits and octets in reverse order are also how versions, sizes, digests and other hosts are
   written. They count for a protected host and for a network of `/24` or longer (`/64` in
   IPv6); with `10.0.0.0/8` protected, `Windows NT 10.0` stays as it is. Declare decoys as hosts
   or narrow networks to have those forms replaced too.
-- Tests of both: the unit tests in `opsec`, and the property tests of the API's
-  `modules::sharing::opsec`, which spell protected values these ways at random.
+- Tests of both: the unit tests in `opsec`, `tests/written_gzip.rs` (gzip bodies as real
+  writers escape them), `tests/spelling_bounds.rs` and `tests/opsec_joins.rs`, and the property
+  tests of the API's `modules::sharing::opsec`, which spell protected values these ways at
+  random.
 
 ## Delivery semantics
 
@@ -398,8 +434,9 @@ Nothing has been checked against a real product. In particular, these are **assu
   items do not survive a crash (use `delivery::outbox` for that). A database-backed store for
   many nodes belongs to the integration crate.
 - **The spelling reader** does not undo compression other than gzip, an encoding nested more
-  than three deep, or encodings not listed above (base32, quoted-printable, ROT13,
-  encryption), nor UTF-16 text of other scripts (CJK among them) that the encoded bytes hold.
+  than three deep, or encodings not listed above (base32, quoted-printable, octal escapes,
+  ROT13, encryption), nor UTF-16 text of other scripts (CJK among them) that the encoded bytes
+  hold.
   It does not join a value cut between different objects, or at a blank with no separator
   beside it, and does not know an abbreviation of a name or a part of it (see "Values cut
   between fields" for what the filter leaves to stay out of ordinary documents).

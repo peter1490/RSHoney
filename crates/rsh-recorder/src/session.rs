@@ -254,6 +254,7 @@ impl Recorder {
             spill: tokio::sync::Mutex::new(SpillState::default()),
             spill_running: AtomicBool::new(false),
             spill_off: AtomicBool::new(false),
+            body_lost: AtomicBool::new(false),
             spill_floor: AtomicU64::new(0),
             body_done: tokio::sync::Notify::new(),
         });
@@ -303,8 +304,8 @@ impl Recorder {
     /// Under [`FailurePolicy::FailClosed`]: whether a session that finished could not be
     /// stored whole. While set, every new session starts with its stop signal set, so that
     /// nothing is served that cannot be recorded; those sessions are still recorded, and the
-    /// first one stored whole clears the state. A session that lost content to a failed spill
-    /// does not clear it.
+    /// first one stored whole clears the state. A session that lost content to a failed spill,
+    /// or a body or file to a storage failure, does not clear it.
     pub fn capture_lost(&self) -> bool {
         self.inner.capture_lost.load(Ordering::Acquire)
     }
@@ -445,6 +446,8 @@ pub(crate) struct SessionShared {
     spill_running: AtomicBool,
     /// Spilling stopped after a failed spill.
     spill_off: AtomicBool,
+    /// A body or file the sink took up was not stored for a storage failure.
+    body_lost: AtomicBool,
     /// Bytes still held after the last spill (what a spill cannot release).
     spill_floor: AtomicU64,
     body_done: tokio::sync::Notify,
@@ -607,7 +610,10 @@ impl SessionShared {
                 stream,
                 format!("body-{index:04} declined by the object sink: {why}"),
             ),
-            _ => self.storage_failure("store body", error),
+            _ => {
+                self.body_lost.store(true, Ordering::Release);
+                self.storage_failure("store body", error);
+            }
         }
     }
 
@@ -2550,12 +2556,15 @@ async fn finalise(
         s.storage_failure("record chain head", &e);
     }
     if fail_closed {
-        // Content lost with a failed spill: stored, but not whole.
-        let spilled_lost =
-            sp.lost.iter().any(|l| *l) || sp.keylog_lost || sp.notes_lost || sp.inflated_lost;
+        // Content lost with a failed spill or a failed body write: stored, but not whole.
+        let lost_on_the_way = sp.lost.iter().any(|l| *l)
+            || sp.keylog_lost
+            || sp.notes_lost
+            || sp.inflated_lost
+            || s.body_lost.load(Ordering::Acquire);
         if !lost_names.is_empty() {
             s.rec.capture_lost.store(true, Ordering::Release);
-        } else if !spilled_lost {
+        } else if !lost_on_the_way {
             s.rec.capture_lost.store(false, Ordering::Release);
         }
     }

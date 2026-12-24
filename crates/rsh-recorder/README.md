@@ -127,7 +127,7 @@ storage failure, so it never stops a fail-closed session. A sink that wraps anot
   when a capture or the manifest cannot be stored then, `finish` returns
   `RecorderError::CaptureLost` (the manifest was stored) or the storage error (it was not),
   and every session started from then on is told to stop at once, until one is stored whole
-  (a session that lost spilled content to a failed write is not).
+  (a session that lost spilled content, or a body or file, to a failed write is not).
   The same holds for a session finished in the background because it was dropped.
 * **Cancellation.** `finish()` runs in its own task, so cancelling the caller does not interrupt
   it. Dropping a `SessionRecorder` without calling `finish()` finishes the session in the

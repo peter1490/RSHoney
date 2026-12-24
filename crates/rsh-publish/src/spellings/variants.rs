@@ -115,7 +115,7 @@ pub(super) fn member<R: BufRead>(input: &mut R, most: usize) -> Result<Vec<u8>, 
 /// How a text writes bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Written {
-    /// `\xNN`, `\u00NN` and `\\`; other characters are themselves.
+    /// Backslash escapes ([`escaped`]); other characters are themselves.
     Backslash,
     /// `%NN` (and `+` for a blank), as a form body does.
     Percent,
@@ -123,20 +123,28 @@ pub(super) enum Written {
     Characters,
 }
 
-/// How the start of a gzip member is written, lower-cased.
-const GZIP_MARKS: [(&str, Written); 4] = [
-    ("\\x1f\\x8b", Written::Backslash),
-    ("\\u001f\\u008b", Written::Backslash),
-    ("%1f%8b", Written::Percent),
-    ("\u{1f}\u{8b}", Written::Characters),
+/// How the first byte of a gzip member (`1f`) is written, lower-cased, and how the rest of it
+/// is then read. Whether it is a member is for the first three bytes to say, which may be
+/// written any way the form allows: JSON writes `\u001f`, U+008B as itself or as `\u008b`,
+/// and then `\b`.
+const GZIP_MARKS: [(&str, Written); 5] = [
+    ("\\x1f", Written::Backslash),
+    ("\\u001f", Written::Backslash),
+    ("\\u{1f}", Written::Backslash),
+    ("%1f", Written::Percent),
+    ("\u{1f}", Written::Characters),
 ];
 
-/// Where `lower` (a text in lower case, which keeps every byte where it is) writes the start of
-/// a gzip member, and how: each of them, also the ones that stand inside what another one
-/// starts.
+/// Where `lower` (a text in lower case, which keeps every byte where it is) writes what may be
+/// the start of a gzip member, and how: each of them, also the ones that stand inside what
+/// another one starts.
 pub(super) fn gzip_starts(lower: &str) -> impl Iterator<Item = (usize, Written)> + '_ {
+    // A text of characters may also escape some of what follows (a raw U+001F before `\b`).
+    let mixed = lower.contains('\\');
+    let raw = (mixed.then_some(("\u{1f}", Written::Backslash))).into_iter();
     GZIP_MARKS
         .into_iter()
+        .chain(raw)
         .flat_map(move |(mark, how)| lower.match_indices(mark).map(move |(at, _)| (at, how)))
 }
 
@@ -145,6 +153,43 @@ fn digit_pair(bytes: &[u8], at: usize) -> Option<u8> {
     let mut out = [0u8; 1];
     hex::decode_to_slice(pair, &mut out).ok()?;
     out.first().copied()
+}
+
+/// The byte the backslash escape that `s` follows the backslash of stands for, and how many
+/// bytes the escape takes with its backslash. Python's `repr` of bytes, Rust's `escape_ascii`
+/// and `{:?}` of a text and JSON write these (`\/` is JSON's too); `\a`, `\e` and `\v` are
+/// what other languages add.
+fn escaped(s: &[u8]) -> Option<(u8, usize)> {
+    let short = |byte| Some((byte, 2));
+    match *s.first()? {
+        b'x' => digit_pair(s, 1).map(|b| (b, 4)),
+        b'u' if s.get(1) == Some(&b'{') => braced(s.get(2..)?),
+        b'u' if s.get(1..3) == Some(b"00") => digit_pair(s, 3).map(|b| (b, 6)),
+        b'n' => short(b'\n'),
+        b'r' => short(b'\r'),
+        b't' => short(b'\t'),
+        b'b' => short(0x08),
+        b'f' => short(0x0c),
+        b'v' => short(0x0b),
+        b'a' => short(0x07),
+        b'e' => short(0x1b),
+        b'0' => short(0),
+        quoted @ (b'\\' | b'"' | b'\'' | b'/') => short(quoted),
+        _ => None,
+    }
+}
+
+/// The byte of the `\u{…}` escape whose digits `s` starts with.
+fn braced(s: &[u8]) -> Option<(u8, usize)> {
+    // No byte takes more than two digits.
+    let digits = s.iter().take(3).position(|b| *b == b'}')?;
+    let value = std::str::from_utf8(s.get(..digits)?).ok()?;
+    if !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u8::from_str_radix(value, 16).ok()?;
+    // The backslash, `u`, `{` and `}`.
+    Some((value, digits.checked_add(4)?))
 }
 
 /// Most bytes decoded at once, the first time and later.
@@ -210,25 +255,17 @@ impl<'a> WrittenBytes<'a> {
         }
         let bytes = self.text.as_bytes();
         let c = self.text.get(self.at..)?.chars().next()?;
-        let escaped = match self.how {
-            Written::Backslash if c == '\\' => match bytes.get(self.at.saturating_add(1)) {
-                Some(b'\\') => Some((b'\\', 2)),
-                Some(b'x') => digit_pair(bytes, self.at.saturating_add(2)).map(|b| (b, 4)),
-                Some(b'u')
-                    if bytes.get(self.at.saturating_add(2)..self.at.saturating_add(4))
-                        == Some(b"00") =>
-                {
-                    digit_pair(bytes, self.at.saturating_add(4)).map(|b| (b, 6))
-                }
-                _ => None,
-            },
+        let read = match self.how {
+            Written::Backslash if c == '\\' => {
+                escaped(bytes.get(self.at.saturating_add(1)..).unwrap_or_default())
+            }
             Written::Percent if c == '%' => {
                 digit_pair(bytes, self.at.saturating_add(1)).map(|b| (b, 3))
             }
             Written::Percent if c == '+' => Some((b' ', 1)),
             _ => None,
         };
-        let (byte, used) = match escaped {
+        let (byte, used) = match read {
             Some(x) => x,
             None => (u8::try_from(u32::from(c)).ok()?, c.len_utf8()),
         };

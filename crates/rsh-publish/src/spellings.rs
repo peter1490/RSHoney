@@ -201,6 +201,15 @@ impl Reading {
         Self::read_within(original, MAX_DERIVED_BYTES).0
     }
 
+    /// [`Reading::read`] with room for `further` bytes of further readings in place of
+    /// [`MAX_DERIVED_BYTES`], and how many of them it took: all of them when the text needed
+    /// more, which it then says is unread. One who reads many texts of one document gives
+    /// each what is left of the document's share, which bounds the time the document takes.
+    pub fn read_bounded(original: &str, further: usize) -> (Readings, usize) {
+        let (read, budget) = Self::read_within(original, further);
+        (read, further.saturating_sub(budget.left))
+    }
+
     /// The readings of `original` that `bytes` further bytes allow, and what was spent.
     fn read_within(original: &str, bytes: usize) -> (Readings, Budget) {
         let mut budget = Budget::new(bytes, original.len());
@@ -841,21 +850,35 @@ pub fn needle_spans<N: AsRef<[u8]>>(text: &str, needles: &[N]) -> Vec<Range<usiz
 pub(crate) struct Needles {
     /// By their first two bytes, so that a place is compared with few of them.
     starting: HashMap<(u8, Option<u8>), Vec<Vec<u8>>>,
+    /// The bytes one of them starts with, a bit each: most places are passed over with this
+    /// alone, without hashing.
+    firsts: [u64; 4],
 }
 
 impl Needles {
     /// `needles` in lower case, longest first.
     pub(crate) fn new<'a>(needles: impl IntoIterator<Item = &'a [u8]>) -> Self {
         let mut starting: HashMap<(u8, Option<u8>), Vec<Vec<u8>>> = HashMap::new();
+        let mut firsts = [0u64; 4];
         for n in needles {
             if let Some(first) = n.first() {
+                if let Some(word) = firsts.get_mut(usize::from(first >> 6)) {
+                    *word |= 1 << (first & 63);
+                }
                 starting
                     .entry((*first, n.get(1).copied()))
                     .or_default()
                     .push(n.to_vec());
             }
         }
-        Self { starting }
+        Self { starting, firsts }
+    }
+
+    /// Whether one of them starts with `byte`.
+    fn starts_with(&self, byte: u8) -> bool {
+        self.firsts
+            .get(usize::from(byte >> 6))
+            .is_some_and(|word| word & (1 << (byte & 63)) != 0)
     }
 
     /// Whether there is nothing to look for.
@@ -872,6 +895,10 @@ impl Needles {
         let lower = text.to_ascii_lowercase().into_bytes();
         let mut i = 0usize;
         while let Some(&first) = lower.get(i) {
+            if !self.starts_with(first) {
+                i = i.saturating_add(1);
+                continue;
+            }
             let next = lower.get(i.saturating_add(1)).copied();
             let long = next.and_then(|n| self.starting.get(&(first, Some(n))));
             let short = self.starting.get(&(first, None));
