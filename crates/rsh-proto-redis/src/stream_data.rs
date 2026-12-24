@@ -301,8 +301,10 @@ impl Stream {
             .sum()
     }
 
-    /// Removes from the oldest end down to `to`. `approx`: whole nodes only, and no more
-    /// than `limit` entries (0: no bound). The entries removed and the bytes freed.
+    /// Removes from the oldest end down to `to`. `approx` with [`RefPolicy::Keep`]: whole
+    /// nodes only; with another policy entry by entry, also past the node the threshold is
+    /// in. `limit` bounds the entries of the nodes looked at when `approx` (0: no bound),
+    /// and the entries removed otherwise. The entries removed and the bytes freed.
     pub(crate) fn trim(
         &mut self,
         to: TrimTo,
@@ -310,42 +312,58 @@ impl Stream {
         limit: usize,
         policy: RefPolicy,
     ) -> (usize, usize) {
-        // Which entries may go: every one over the threshold, oldest first; approximately,
-        // only those of nodes that go whole.
+        let more = |len: usize, id: StreamId| match to {
+            TrimTo::Len(n) => len > n,
+            TrimTo::MinId(min) => id < min,
+        };
         let mut ids: Vec<StreamId> = Vec::new();
         let mut len = self.len();
         if approx {
+            // Entries of the nodes gone through, which the limit is held against.
             let mut taken = 0usize;
-            for (i, node) in self.nodes.iter().enumerate() {
+            'nodes: for (i, node) in self.nodes.iter().enumerate() {
+                if matches!(to, TrimTo::Len(n) if len <= n) {
+                    break;
+                }
                 let next = self.nodes.get(i + 1).map(|n| n.master);
                 let end = next.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
                 let range = (std::ops::Bound::Included(node.master), end);
                 let live = usize::try_from(node.live).unwrap_or(usize::MAX);
-                let whole = match to {
-                    TrimTo::Len(n) => len.saturating_sub(live) >= n,
-                    TrimTo::MinId(min) => self
-                        .entries
-                        .range(range)
-                        .next_back()
-                        .is_none_or(|(id, _)| *id < min),
-                };
-                if !whole || (limit > 0 && taken.saturating_add(live) > limit) {
+                if limit > 0 && taken.saturating_add(live) > limit {
                     break;
                 }
-                taken = taken.saturating_add(live);
-                len = len.saturating_sub(live);
-                ids.extend(self.entries.range(range).map(|(id, _)| *id));
-            }
-            if policy == RefPolicy::Acked {
-                ids.retain(|id| !self.referenced(*id));
+                if policy == RefPolicy::Keep {
+                    let whole = match to {
+                        TrimTo::Len(n) => len.saturating_sub(live) >= n,
+                        TrimTo::MinId(min) => self
+                            .entries
+                            .range(range)
+                            .next_back()
+                            .is_none_or(|(id, _)| *id < min),
+                    };
+                    if !whole {
+                        break;
+                    }
+                    taken = taken.saturating_add(live);
+                    len = len.saturating_sub(live);
+                    ids.extend(self.entries.range(range).map(|(id, _)| *id));
+                    continue;
+                }
+                for (id, _) in self.entries.range(range) {
+                    if !more(len, *id) {
+                        break 'nodes;
+                    }
+                    if policy == RefPolicy::Acked && self.referenced(*id) {
+                        continue;
+                    }
+                    ids.push(*id);
+                    taken = taken.saturating_add(1);
+                    len = len.saturating_sub(1);
+                }
             }
         } else {
             for id in self.entries.keys().copied() {
-                let more = match to {
-                    TrimTo::Len(n) => len > n,
-                    TrimTo::MinId(min) => id < min,
-                };
-                if !more || (limit > 0 && ids.len() >= limit) {
+                if !more(len, id) || (limit > 0 && ids.len() >= limit) {
                     break;
                 }
                 if policy == RefPolicy::Acked && self.referenced(id) {
@@ -422,11 +440,13 @@ impl Stream {
     /// `lag` of a group.
     pub(crate) fn lag(&self, g: &Group) -> Option<i64> {
         let signed = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
-        if self.entries_added == 0 {
+        // Nothing held, so nothing to be read: whatever was added has gone.
+        if self.entries_added == 0 || self.entries.is_empty() {
             return Some(0);
         }
-        // Behind the first entry, every entry held is still to be read.
-        if !self.entries.is_empty() && g.last_id < self.first_id() {
+        // Behind the first entry with no deletion ahead, every entry held is to be read.
+        let first = self.first_id();
+        if g.last_id < first && (self.max_deleted == StreamId::MIN || self.max_deleted < first) {
             return Some(signed(u64::try_from(self.len()).unwrap_or(u64::MAX)));
         }
         if let Some(read) = g.entries_read

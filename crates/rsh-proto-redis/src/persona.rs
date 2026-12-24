@@ -462,6 +462,37 @@ pub struct ConfigParam {
     /// one `CONFIG SET` is naming one twice. Optional.
     #[serde(default)]
     pub alias_of: Option<String>,
+    /// A value that passes `kind` and is refused when the change is applied, after every
+    /// value of the command has passed. Optional.
+    #[serde(default)]
+    pub apply: Option<ApplyRefusal>,
+    /// A number that must be greater than another parameter's, unless it is zero. Optional.
+    #[serde(default)]
+    pub above: Option<ConfigBound>,
+    /// A number that must be less than another parameter's, unless that one is zero.
+    /// Optional.
+    #[serde(default)]
+    pub below: Option<ConfigBound>,
+}
+
+/// Values the server cannot apply.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyRefusal {
+    /// The values it can apply (any case); every other one is refused.
+    pub unless: Vec<String>,
+    /// Reply to another value (`{param}`, `{arg}`).
+    pub error: ReplySpec,
+}
+
+/// A bound that another parameter's value sets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigBound {
+    /// The other parameter.
+    pub param: String,
+    /// Reply to a value on the wrong side of it (`{param}`, `{arg}`).
+    pub error: ReplySpec,
 }
 
 /// The values a configuration parameter accepts. Error replies see `{param}` (the name as
@@ -490,6 +521,10 @@ pub enum ConfigKind {
         /// Values below or above are refused with this reply. Optional.
         #[serde(default)]
         range: Option<MemoryRange>,
+        /// `N%` is taken as well, as `client-output-buffer-limit` does not and
+        /// `maxmemory-clients` does; kept as sent, `0%` as `0`. Optional.
+        #[serde(default)]
+        percent: Option<PercentBound>,
     },
     /// A decimal integer within `min..=max`.
     Integer {
@@ -502,6 +537,9 @@ pub enum ConfigKind {
         /// Reply to an integer outside the bounds. Optional: `error`.
         #[serde(default)]
         out_of_range: Option<ReplySpec>,
+        /// An accepted value is kept within these bounds. Optional.
+        #[serde(default)]
+        clamp: Option<(i64, i64)>,
     },
     /// Only the characters of `allowed`.
     Chars {
@@ -509,9 +547,25 @@ pub enum ConfigKind {
         allowed: String,
         /// Reply to another value.
         error: ReplySpec,
+        /// The characters are flags, kept in an order of the server's own. Optional: as
+        /// sent.
+        #[serde(default)]
+        canonical: Option<FlagOrder>,
     },
     /// Pairs of integers, as `save` takes them: seconds (at least 1) and changes.
     IntegerPairs {
+        /// Reply to another value.
+        error: ReplySpec,
+    },
+    /// Words of `names` (any case) separated by single spaces, kept in the order of `names`.
+    Words {
+        /// Accepted words.
+        names: Vec<String>,
+        /// The word that stands for no other one, and what no words read as.
+        none: String,
+        /// Words that may not all be given, and the reply to that. Optional.
+        #[serde(default)]
+        exclusive: Option<(Vec<String>, ReplySpec)>,
         /// Reply to another value.
         error: ReplySpec,
     },
@@ -601,6 +655,54 @@ pub enum ConfigKind {
     },
 }
 
+/// How a set of flag characters is written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlagOrder {
+    /// Every flag, in the order they are written.
+    pub order: String,
+    /// The character that stands for all of `of`, written first when they are all there.
+    pub all: char,
+    /// The flags `all` stands for.
+    pub of: String,
+}
+
+impl FlagOrder {
+    fn write(&self, value: &[u8]) -> String {
+        let named = |c: char| value.iter().any(|&b| char::from(b) == c);
+        let every = named(self.all) || self.of.chars().all(named);
+        let mut out = String::new();
+        if every {
+            out.push(self.all);
+        }
+        out.extend(
+            self.order
+                .chars()
+                .filter(|&c| named(c) && !(every && (c == self.all || self.of.contains(c)))),
+        );
+        out
+    }
+}
+
+/// The largest percentage a memory value may name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PercentBound {
+    /// Largest value.
+    pub max: u64,
+    /// Reply to a larger one.
+    pub error: ReplySpec,
+}
+
+/// `N` of `N%`, written without a leading zero.
+fn percentage(value: &[u8]) -> Option<u64> {
+    let digits = std::str::from_utf8(value.strip_suffix(b"%")?).ok()?;
+    if digits.len() > 1 && digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 /// Bounds of a byte count.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -649,6 +751,14 @@ impl ConfigKind {
         }
     }
 
+    /// A count that reads as negative in 64 signed bits: where `N%` is taken, the server
+    /// keeps a percentage as the negative number, so such a count names one.
+    fn negative(&self, value: &[u8]) -> Option<u64> {
+        self.bytes(value)
+            .filter(|&n| i64::try_from(n).is_err())
+            .map(u64::wrapping_neg)
+    }
+
     /// The reply to a value outside `range`.
     pub(crate) fn range_error(&self, value: &[u8]) -> Option<&ReplySpec> {
         let ConfigKind::Memory {
@@ -665,8 +775,46 @@ impl ConfigKind {
     /// the value the parameter holds.
     pub(crate) fn kept(&self, value: &[u8], current: Option<&str>) -> Option<String> {
         match self {
+            ConfigKind::Chars {
+                canonical: Some(flags),
+                ..
+            } => Some(flags.write(value)),
+            ConfigKind::Words { names, none, .. } => {
+                let given: Vec<&[u8]> = value.split(|&b| b == b' ').collect();
+                let has = |n: &str| given.iter().any(|w| n.as_bytes().eq_ignore_ascii_case(w));
+                let kept: Vec<&str> = names
+                    .iter()
+                    .filter(|n| *n != none && has(n))
+                    .map(String::as_str)
+                    .collect();
+                Some(match kept.is_empty() {
+                    true => none.clone(),
+                    false => kept.join(" "),
+                })
+            }
+            // A choice is written as the server spells it, whatever case it was sent in.
+            ConfigKind::Choice { values, .. } => values
+                .iter()
+                .find(|v| v.as_bytes().eq_ignore_ascii_case(value))
+                .cloned(),
             ConfigKind::Name { c_string: true, .. } => {
                 Some(String::from_utf8_lossy(before_zero(value)).into_owned())
+            }
+            ConfigKind::Memory {
+                percent: Some(_), ..
+            } if value.ends_with(b"%") => match percentage(value)? {
+                0 => Some("0".to_owned()),
+                n => Some(format!("{n}%")),
+            },
+            ConfigKind::Memory {
+                percent: Some(_), ..
+            } if self.negative(value).is_some() => self.negative(value).map(|n| format!("{n}%")),
+            ConfigKind::Integer {
+                clamp: Some((low, high)),
+                ..
+            } => {
+                let n: i64 = std::str::from_utf8(value).ok()?.parse().ok()?;
+                Some(n.max(*low).min(*high).to_string())
             }
             ConfigKind::Memory {
                 normalize: true,
@@ -704,6 +852,7 @@ impl ConfigKind {
             | ConfigKind::Chars { error, .. }
             | ConfigKind::IntegerPairs { error }
             | ConfigKind::Choice { error, .. }
+            | ConfigKind::Words { error, .. }
             | ConfigKind::Name { error, .. }
             | ConfigKind::Percentiles { error, .. }
             | ConfigKind::TitleTemplate { error, .. } => error,
@@ -717,7 +866,10 @@ impl ConfigKind {
     pub(crate) fn replies(&self) -> Vec<&ReplySpec> {
         let mut out = vec![self.error()];
         match self {
-            ConfigKind::Memory { range, .. } => out.extend(range.iter().map(|r| &r.error)),
+            ConfigKind::Memory { range, percent, .. } => {
+                out.extend(range.iter().map(|r| &r.error));
+                out.extend(percent.iter().map(|p| &p.error));
+            }
             ConfigKind::Integer { out_of_range, .. } => out.extend(out_of_range),
             ConfigKind::Name { too_long, .. } => out.extend(too_long),
             ConfigKind::Percentiles { out_of_range, .. } => out.push(out_of_range),
@@ -728,6 +880,7 @@ impl ConfigKind {
             } => out.extend([wrong_count, unknown_class]),
             ConfigKind::Integers { wrong_count, .. } => out.push(wrong_count),
             ConfigKind::BindAddresses { too_many, .. } => out.push(too_many),
+            ConfigKind::Words { exclusive, .. } => out.extend(exclusive.iter().map(|(_, r)| r)),
             _ => {}
         }
         out
@@ -788,6 +941,7 @@ impl ConfigKind {
             floor: None,
             error: bad_value.clone(),
             range: None,
+            percent: None,
         };
         let mut out = Vec::new();
         for group in words.chunks(4) {
@@ -815,6 +969,25 @@ impl ConfigKind {
             return Some(e);
         }
         match self {
+            ConfigKind::Memory {
+                percent: Some(percent),
+                ..
+            } if value.ends_with(b"%") => {
+                return match percentage(value) {
+                    Some(n) if n <= percent.max => None,
+                    Some(_) => Some(&percent.error),
+                    None => Some(self.error()),
+                };
+            }
+            ConfigKind::Memory {
+                percent: Some(percent),
+                ..
+            } if self.negative(value).is_some() => {
+                return self
+                    .negative(value)
+                    .filter(|&n| n > percent.max)
+                    .map(|_| &percent.error);
+            }
             ConfigKind::Name {
                 extra,
                 high_bytes,
@@ -880,6 +1053,21 @@ impl ConfigKind {
             }
             _ => {}
         }
+        if let ConfigKind::Words {
+            names,
+            exclusive: Some((words, conflict)),
+            ..
+        } = self
+        {
+            let given: Vec<&[u8]> = value.split(|&b| b == b' ').collect();
+            let has = |n: &String| given.iter().any(|w| n.as_bytes().eq_ignore_ascii_case(w));
+            let known = given
+                .iter()
+                .all(|w| names.iter().any(|n| n.as_bytes().eq_ignore_ascii_case(w)));
+            if known && !words.is_empty() && words.iter().all(has) {
+                return Some(conflict);
+            }
+        }
         if self.parse(value).is_some() {
             return None;
         }
@@ -913,6 +1101,10 @@ impl ConfigKind {
             ConfigKind::Chars { allowed, .. } => {
                 text.chars().all(|c| allowed.contains(c)).then_some(0)
             }
+            ConfigKind::Words { names, .. } => text
+                .split(' ')
+                .all(|w| names.iter().any(|n| n.eq_ignore_ascii_case(w)))
+                .then_some(0),
             ConfigKind::IntegerPairs { .. } => {
                 let mut words = text.split_ascii_whitespace();
                 while let Some(seconds) = words.next() {
@@ -1399,6 +1591,11 @@ pub struct Limits {
     /// Bytes one script allocates before it is left unanswered. Optional, default 1 MiB.
     #[serde(default = "default_max_script_memory")]
     pub max_script_memory: usize,
+    /// Longest one script runs before it is left unanswered, on the monotonic clock of the
+    /// environment; the scripts of one transaction share four of these. Optional, default
+    /// 250.
+    #[serde(default = "default_max_script_ms")]
+    pub max_script_ms: u64,
 }
 
 fn default_max_script_steps() -> u64 {
@@ -1407,6 +1604,10 @@ fn default_max_script_steps() -> u64 {
 
 fn default_max_script_memory() -> usize {
     1 << 20
+}
+
+fn default_max_script_ms() -> u64 {
+    250
 }
 
 fn default_max_turn_bytes() -> usize {
@@ -1692,6 +1893,10 @@ pub struct AclDeniedSpec {
     /// The same for a channel. Optional, default `channel`.
     #[serde(default)]
     pub exec_channel: Option<ReplySpec>,
+    /// An `EXEC` the user may not run (`{arg}` user, `{arg2}` command): the transaction is
+    /// discarded with it. Optional, default: `command`, the transaction kept.
+    #[serde(default)]
+    pub exec_abort: Option<ReplySpec>,
     /// The error `redis.call` raises for one of these (`{message}`: the error without its
     /// code).
     pub script: String,
@@ -2327,6 +2532,12 @@ impl RedisPersona {
             }
             if let Some(e) = &c.set_error {
                 replies.push(("config.set_error", e));
+            }
+            if let Some(a) = &c.apply {
+                replies.push(("config.apply", &a.error));
+            }
+            for bound in c.above.iter().chain(&c.below) {
+                replies.push(("config.bound", &bound.error));
             }
         }
         for r in [

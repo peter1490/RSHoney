@@ -10,7 +10,7 @@ use bytes::Bytes;
 use super::{Done, Session, arg, bulk, count, int, null, parse_int, upper};
 use crate::data_types::{HashtableMemory, ObjectSpec};
 use crate::keyspace::{Slot, Stored};
-use crate::rdb::{CompactLimits, listpack, strict_i64};
+use crate::rdb::{CompactLimits, list_nodes, listpack, strict_i64};
 use crate::values::format_score;
 
 /// Header of a listpack quicklist node's plain-string value of `len` bytes.
@@ -132,24 +132,25 @@ fn hold(spec: &ObjectSpec, l: &Limits, key: &[u8], data: &Stored, raw: bool) -> 
         }
         Stored::List(items) => {
             let lp = listpack(items.iter().map(|x| &x[..])).len();
-            let fits = match usize::try_from(c.list_max_listpack_size) {
-                Ok(n) if n > 0 => items.len() <= n,
+            // A count limit keeps the safety limit on the bytes, a size limit is one.
+            let (limit, count_limit) = match usize::try_from(c.list_max_listpack_size) {
+                Ok(n) if n > 0 => (8192usize, n),
                 _ => {
-                    // The conversion happens on a push that would take the node past its
-                    // byte limit: the bytes before it plus the raw length pushed.
                     let class = c.list_max_listpack_size.saturating_neg().clamp(1, 5);
-                    let limit = 4096usize << (class - 1);
-                    let last = items.back().map_or(0, Bytes::len);
-                    let before = listpack(
-                        items
-                            .iter()
-                            .take(items.len().saturating_sub(1))
-                            .map(|x| &x[..]),
-                    )
-                    .len();
-                    before.saturating_add(last) <= limit
+                    (4096usize << (class - 1), usize::MAX)
                 }
             };
+            // The conversion happens on a push that would take the node past its byte
+            // limit: the bytes before it plus the raw length pushed.
+            let last = items.back().map_or(0, Bytes::len);
+            let before = listpack(
+                items
+                    .iter()
+                    .take(items.len().saturating_sub(1))
+                    .map(|x| &x[..]),
+            )
+            .len();
+            let fits = items.len() <= count_limit && before.saturating_add(last) <= limit;
             if fits {
                 Held::Listpack(lp)
             } else {
@@ -240,12 +241,21 @@ fn table(h: &HashtableMemory, count: usize, entries: u64) -> u64 {
 fn hashtable_usage(spec: &ObjectSpec, data: &Stored) -> Option<u64> {
     let h = spec.memory.hashtable.as_ref()?;
     match data {
-        Stored::Hash(kv) if !kv.has_times() => {
+        Stored::Hash(kv) => {
+            let expiring = kv.expiring() > 0;
+            // A hash given an expiry needs to be told what one costs.
+            let (ttl_embedded, ttl_apart) = match (h.ttl_embedded, h.ttl_apart) {
+                (Some(e), Some(a)) => (e, a),
+                _ if expiring => return None,
+                _ => (0, 0),
+            };
             let entries = kv.iter().fold(0u64, |total, (f, v)| {
+                let timed = expiring && kv.expiry(f).is_some();
                 let (f, v) = (size(f.len()), size(v.len()));
                 let together = sds_size(f).saturating_add(sds_wide_size(v));
-                let strings = if together <= h.embed_max {
-                    together
+                let extra = if timed { ttl_embedded } else { 0 };
+                let strings = if together.saturating_add(extra) <= h.embed_max {
+                    together.saturating_add(extra)
                 } else {
                     let value = if v < 32 {
                         sds_size(v)
@@ -255,6 +265,7 @@ fn hashtable_usage(spec: &ObjectSpec, data: &Stored) -> Option<u64> {
                     sds_wide_size(f)
                         .saturating_add(h.pointer)
                         .saturating_add(value)
+                        .saturating_add(if timed { ttl_apart } else { 0 })
                 };
                 total.saturating_add(h.entry).saturating_add(strings)
             });
@@ -278,56 +289,14 @@ fn quicklist_usage(spec: &ObjectSpec, data: &Stored, fill: i64) -> Option<u64> {
     let Stored::List(items) = data else {
         return None;
     };
-    // A negative fill is a size limit, a positive one a count limit.
-    let (limit, count_limit) = match usize::try_from(fill) {
-        Ok(n) if n > 0 => (8192usize, n),
-        _ => (
-            4096usize << (fill.saturating_neg().clamp(1, 5) - 1),
-            usize::MAX,
-        ),
-    };
-    // Bytes of an empty listpack.
-    const EMPTY: usize = 7;
-    let mut total = q.list;
-    let mut node: Option<(usize, usize)> = None;
-    let mut first = true;
-    let close = |total: &mut u64, node: &mut Option<(usize, usize)>| {
-        if let Some((bytes, _)) = node.take() {
-            *total = total.saturating_add(q.node).saturating_add(size(bytes));
-        }
-    };
-    for item in items {
-        if item.len() > limit {
-            // An element larger than a node is held by itself, as it is.
-            close(&mut total, &mut node);
-            total = total
-                .saturating_add(q.node)
-                .saturating_add(size(item.len()));
-            continue;
-        }
-        let one = listpack(std::iter::once(&item[..]))
-            .len()
-            .saturating_sub(EMPTY);
-        // The first node is the listpack the list was converted from, which took elements
-        // while its bytes and theirs fitted; later nodes also leave the server's margin.
-        let margin = if first { 0 } else { 8 };
-        match &mut node {
-            Some((bytes, count))
-                if bytes.saturating_add(item.len()).saturating_add(margin) <= limit
-                    && *count < count_limit =>
-            {
-                *bytes = bytes.saturating_add(one);
-                *count = count.saturating_add(1);
-            }
-            _ => {
-                first = node.is_none() && total == q.list;
-                close(&mut total, &mut node);
-                node = Some((EMPTY.saturating_add(one), 1));
-            }
-        }
-    }
-    close(&mut total, &mut node);
-    Some(total)
+    let nodes = list_nodes(items.iter().map(|x| &x[..]), fill);
+    Some(nodes.into_iter().fold(q.list, |total, (plain, items)| {
+        let bytes = match items.first() {
+            Some(item) if plain => item.len(),
+            _ => listpack(items.into_iter()).len(),
+        };
+        total.saturating_add(q.node).saturating_add(size(bytes))
+    }))
 }
 
 fn stream_usage(spec: &ObjectSpec, data: &Stored) -> Option<u64> {
@@ -428,8 +397,93 @@ fn usage(
         },
         Held::Hashtable => head.saturating_add(hashtable_usage(spec, &slot.data)?),
         Held::Stream => head.saturating_add(stream_usage(spec, &slot.data)?),
-        Held::Sorted => return None,
+        Held::Sorted => head.saturating_add(btree_usage(spec, &slot.data)?),
     })
+}
+
+/// The tree and table of a large sorted set.
+fn btree_usage(spec: &ObjectSpec, data: &Stored) -> Option<u64> {
+    let b = spec.memory.btree.as_ref()?;
+    let Stored::ZSet(z) = data else {
+        return None;
+    };
+    let n = u64::try_from(z.len()).unwrap_or(u64::MAX);
+    let len = |m: &Bytes| u64::try_from(m.len()).unwrap_or(u64::MAX);
+    // What a member takes of a leaf, and what it takes by itself.
+    let cost = |m: &Bytes| match len(m) {
+        l if l >= b.apart_from => (b.apart_entry, spec.class(l)),
+        l => (l.saturating_add(b.entry), 0),
+    };
+    let (bytes, apart) = z.iter().fold((0u64, 0u64), |(bytes, apart), (m, _)| {
+        let (in_leaf, alone) = cost(m);
+        (bytes.saturating_add(in_leaf), apart.saturating_add(alone))
+    });
+    // A member of the average length, with what a leaf keeps beside it.
+    let member = bytes.div_ceil(n.max(1)).max(1);
+    let buckets = n
+        .div_ceil(b.bucket_entries.max(1))
+        .checked_next_power_of_two()?
+        .max(b.min_buckets);
+    let table = buckets.saturating_mul(b.bucket);
+    let content = |k: u64| k.saturating_mul(member).saturating_add(b.leaf_header);
+    let per = (b.leaf_bytes.saturating_sub(b.leaf_header) / member)
+        .min(b.leaf_entries)
+        .max(1);
+    let leaves = n.div_ceil(per);
+    if leaves <= 1 {
+        // As the only leaf filled, one member at a time.
+        let (mut used, mut held, mut leaf) = (0u64, 0u64, 0u64);
+        for (m, _) in z.iter() {
+            used = used.saturating_add(cost(m).0);
+            held = held.saturating_add(1);
+            let need = used
+                .saturating_add(held.div_ceil(b.growth_group.max(1)))
+                .saturating_add(b.growth_header);
+            if need > leaf {
+                leaf = spec.class(need.saturating_add(b.growth_spare));
+            }
+        }
+        return Some(
+            b.single
+                .saturating_add(table)
+                .saturating_add(leaf)
+                .saturating_add(apart),
+        );
+    }
+    let leaf = spec.class(content(per));
+    let special = if leaf < b.special_under && leaf - content(per).min(leaf) < b.special_slack {
+        spec.class(leaf.saturating_add(1))
+    } else {
+        leaf
+    };
+    let mut inner = 0;
+    for (i, &(from, at)) in b.inner.iter().enumerate() {
+        if leaves < from {
+            break;
+        }
+        inner = at;
+        if i + 1 == b.inner.len() {
+            let groups = |l: u64| l.div_ceil(b.inner_leaves.max(1));
+            inner = inner.saturating_add(
+                groups(leaves)
+                    .saturating_sub(groups(from))
+                    .saturating_mul(b.inner_bytes),
+            );
+            let mut places = b.pointers_from.max(1);
+            while places < leaves {
+                inner = inner.saturating_add(places.saturating_mul(b.pointer));
+                places = places.saturating_mul(2);
+            }
+        }
+    }
+    Some(
+        b.several
+            .saturating_add(table)
+            .saturating_add(special)
+            .saturating_add(leaf.saturating_mul(leaves - 2))
+            .saturating_add(inner)
+            .saturating_add(apart),
+    )
 }
 
 impl Session {
@@ -441,12 +495,20 @@ impl Session {
         match (canon, sub.as_str()) {
             ("object", "ENCODING" | "FREQ" | "IDLETIME" | "REFCOUNT") => {}
             ("memory", "USAGE") => {
-                let samples = args.len() == 5
-                    && upper(arg(args, 3)) == "SAMPLES"
-                    && parse_int(arg(args, 4)).is_some_and(|n| n >= 0);
-                if args.len() > 3 && !samples {
-                    let e = self.p.errors.syntax.clone();
-                    return Some(Done::reply(self.err(&e, canon, args)));
+                // `SAMPLES count`, as many times as it is given.
+                let mut at = 3;
+                while at < args.len() {
+                    let pair = upper(arg(args, at)) == "SAMPLES" && at + 1 < args.len();
+                    let count = pair.then(|| parse_int(arg(args, at + 1)));
+                    let refused = match count {
+                        Some(Some(n)) if n >= 0 => None,
+                        Some(None) => Some(self.p.errors.not_integer.clone()),
+                        _ => Some(self.p.errors.syntax.clone()),
+                    };
+                    if let Some(e) = refused {
+                        return Some(Done::reply(self.err(&e, canon, args)));
+                    }
+                    at += 2;
                 }
             }
             _ => return None,

@@ -1,5 +1,5 @@
-//! Replay of the permission survey of Redis 8.12.2
-//! (`tests/fixtures/captured-redis-8.12.2/s24`): users created with `ACL SETUSER`, what they
+//! Replay of the permission surveys of Redis 8.12.2
+//! (`tests/fixtures/captured-redis-8.12.2/s24` and `s26`): users created with `ACL SETUSER`, what they
 //! are refused (commands, keys, channels; inside `MULTI` and scripts), the entries of
 //! `ACL LOG`, and rules changed under a connected user.
 //!
@@ -65,6 +65,16 @@ fn known() -> &'static [(&'static str, &'static str)] {
 async fn permissions_of_created_users() {
     let mut diffs = Diffs::default();
     scenes(&mut diffs, "s24/acl.json", log_entries).await;
+    finish(diffs, known());
+}
+
+/// Rules in mixed case and rules that replace earlier ones, shard channels, an `EXEC` that
+/// may not run, patterns with spaces, `ACL DRYRUN` of odd command lines and `ACL LOG` counts
+/// (`s26`).
+#[tokio::test(flavor = "multi_thread")]
+async fn permissions_again() {
+    let mut diffs = Diffs::default();
+    scenes(&mut diffs, "s26/acl.json", log_entries).await;
     finish(diffs, known());
 }
 

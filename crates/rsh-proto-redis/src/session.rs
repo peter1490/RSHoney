@@ -16,9 +16,9 @@ use crate::events::{
     AnomalyKind, Arg, AuthForm, ClientInfoSource, EndReason, Outcome, RedisEvent, RedisEventKind,
 };
 use crate::handler::{PersistMeta, PersistOutcome, RedisHandler};
-use crate::hash_value::HashValue;
+use crate::hash_value::{HashValue, Rewrite};
 use crate::keyspace::{Slot, Stored, View, glob_match, unix_ms};
-use crate::persona::{CommandSpec, IntSpec, RedisPersona, ReplySpec, StatsKind};
+use crate::persona::{CommandSpec, ConfigParam, IntSpec, RedisPersona, ReplySpec, StatsKind};
 use crate::rdb::{self, RdbHeader};
 use crate::resp::{self, ProtoError, Value};
 use crate::template::Template;
@@ -548,6 +548,8 @@ pub(crate) struct Session {
     login: Vec<(Bytes, Reportable)>,
     /// The replica announced `REPLCONF capa eof` (diskless payloads).
     capa_eof: bool,
+    /// The deadline the scripts of the transaction being run share.
+    script_until: Option<Duration>,
     /// The replica announced `REPLCONF rdb-only 1` (no stream after the payload).
     rdb_only: bool,
     /// A full resynchronisation answered, its payload not sent yet.
@@ -585,6 +587,8 @@ pub(crate) struct Session {
     cur_argv_mem: usize,
     /// While `EXEC` runs its queue: the number of queued commands and their argument bytes.
     exec_queue: Option<(usize, usize)>,
+    /// A script runs its commands: none of them waits.
+    in_script: bool,
     cur_cmd: String,
 }
 
@@ -638,6 +642,7 @@ impl Session {
             masks: HashMap::new(),
             login: Vec::new(),
             capa_eof: false,
+            script_until: None,
             rdb_only: false,
             sync: None,
             link: None,
@@ -658,6 +663,7 @@ impl Session {
             cur_argc: 0,
             cur_argv_mem: 0,
             exec_queue: None,
+            in_script: false,
             cur_cmd: String::new(),
             p,
         }
@@ -1975,6 +1981,18 @@ impl Session {
             } else {
                 self.acl_log_denial(&user, &full, &denied, |w| &w.toplevel);
             }
+            // An `EXEC` that may not run takes its transaction with it.
+            let abort = (full == "exec")
+                .then(|| p.acl.as_ref()?.denied.as_ref()?.exec_abort.clone())
+                .flatten();
+            if let Some(spec) = abort {
+                if self.multi.take().is_some() {
+                    self.multi_dirty = false;
+                    self.unwatch_all();
+                }
+                let vars = vec![("arg", user), ("arg2", full.clone())];
+                return Done::reply(self.err_with(&spec, &full, &[], vars));
+            }
             let r = self.acl_refusal(&user, &full, &denied);
             return self.reject(r);
         }
@@ -2157,6 +2175,10 @@ impl Session {
             "hello" => self.hello(args).await,
             "auth" => self.auth(args).await,
             "exec" => self.exec_multi(canon, args).await,
+            c if script::runs_script(c) => {
+                let _turn = script::turn().await;
+                script::off_worker(|| self.exec_sync(canon, args))
+            }
             "wait" | "waitaof" | "migrate" => {
                 let delay = if canon == "migrate" {
                     self.migrate_delay(args)
@@ -3572,34 +3594,34 @@ impl Session {
             let (mut kv, ttl) = Self::hash_of(e)?.unwrap_or_default();
             let mut added = 0i64;
             let mut index = Finder::new(kv.iter().map(|(k, _)| k), pairs.len());
-            // A field written again loses its expiry, once every pair is in.
-            let mut again: Vec<Bytes> = Vec::new();
+            // A field written again loses its expiry there and then.
+            let mut times = (kv.expiring() > 0).then(|| Rewrite::new(kv.len()));
             for (f, v) in pairs {
                 let at = index.find(kv.iter().map(|(k, _)| k), &f);
-                let timed = kv.expiring() > 0 && kv.expiry(&f).is_some();
-                match at.and_then(|i| kv.get_mut(i)) {
+                match at {
                     Some(_) if only_new => {}
-                    Some(slot) => {
-                        slot.1 = v;
-                        if timed {
-                            again.push(f);
+                    Some(at) => {
+                        if let Some(slot) = kv.get_mut(at) {
+                            slot.1 = v;
+                        }
+                        if let Some(times) = &mut times {
+                            times.written_again(&mut kv, at);
                         }
                     }
                     None => {
                         index.appended(&f, kv.len());
                         kv.push((f, v));
+                        if let Some(times) = &mut times {
+                            times.appended();
+                        }
                         added = added.saturating_add(1);
                     }
                 }
             }
-            if !again.is_empty() {
+            if let Some(times) = times {
                 let ordered =
                     compact.is_some_and(|c| kv.fits(c.hash_max_entries, c.hash_max_value));
-                for f in again {
-                    if let Some(i) = kv.iter().position(|(k, _)| *k == f) {
-                        kv.set_expiry(i, None, ordered);
-                    }
-                }
+                times.finish(&mut kv, ordered);
             }
             // `HSETNX` of a field that is there writes nothing.
             let change = if only_new && added == 0 {
@@ -4332,6 +4354,8 @@ impl Session {
                         arg(pair, 1),
                     ))
                 });
+                // What can only be told when the change is applied.
+                let mut unapplied = None;
                 if let Some((spec, k, v)) = by_name {
                     let vars: Vars = vec![
                         ("param", raw_text(&k)),
@@ -4353,6 +4377,9 @@ impl Session {
                         Some(c) if !c.settable => Some(&p.errors.config_immutable),
                         Some(c) if c.kind.as_ref().is_some_and(|k| k.refusal(&v).is_some()) => {
                             c.kind.as_ref().and_then(|k| k.refusal(&v))
+                        }
+                        Some(c) if self.out_of_bounds(c, &v, &accepted).is_some() => {
+                            self.out_of_bounds(c, &v, &accepted)
                         }
                         Some(_) if name == "dir" => p
                             .persistence
@@ -4382,6 +4409,15 @@ impl Session {
                         }
                         Some(_) => {}
                         None => {
+                            if let Some(a) = param.and_then(|c| c.apply.as_ref())
+                                && unapplied.is_none()
+                                && !a
+                                    .unless
+                                    .iter()
+                                    .any(|x| x.as_bytes().eq_ignore_ascii_case(&v))
+                            {
+                                unapplied = Some((&a.error, k.clone(), v.clone()));
+                            }
                             let current = self.config_value(&name);
                             let kept = param
                                 .and_then(|c| c.kind.as_ref())
@@ -4407,6 +4443,14 @@ impl Session {
                 if let Some(r) = refusal {
                     return Done::reply(r);
                 }
+                if let Some((spec, k, v)) = unapplied {
+                    let vars: Vars = vec![
+                        ("param", raw_text(&k)),
+                        ("arg", raw_text(&v)),
+                        ("command", "config|set".into()),
+                    ];
+                    return Done::reply(self.build(spec, &vars));
+                }
                 self.store_config(accepted);
                 Done::reply(self.ok())
             }
@@ -4416,6 +4460,37 @@ impl Session {
             }
             _ => self.miss(canon, args),
         }
+    }
+
+    /// The reply to a number on the wrong side of the parameter that bounds it, as the
+    /// values accepted so far in this command leave that one.
+    fn out_of_bounds<'p>(
+        &self,
+        param: &'p ConfigParam,
+        value: &[u8],
+        accepted: &[(String, String)],
+    ) -> Option<&'p ReplySpec> {
+        let number = |t: &str| t.trim().parse::<i64>().ok();
+        let n = number(std::str::from_utf8(value).ok()?)?;
+        let other = |name: &str| {
+            let set = accepted
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name));
+            set.map(|(_, v)| v.clone())
+                .or_else(|| self.config_value(name))
+                .and_then(|v| number(&v))
+        };
+        if let Some(bound) = &param.above
+            && n != 0
+            && other(&bound.param).is_some_and(|o| n <= o)
+        {
+            return Some(&bound.error);
+        }
+        let bound = param.below.as_ref()?;
+        other(&bound.param)
+            .is_some_and(|o| o != 0 && n >= o)
+            .then_some(&bound.error)
     }
 
     fn client(&mut self, canon: &str, args: &[Bytes]) -> Done {
@@ -4873,6 +4948,17 @@ impl Session {
             .map(|c| c.iter().map(Bytes::len).sum::<usize>())
             .sum::<usize>();
         self.exec_queue = Some((queue.len(), queued_mem));
+        // The scripts of a transaction take one turn and share their time.
+        let scripts = queue.iter().any(|q| {
+            let name = q.first().map(|n| upper(n)).unwrap_or_default();
+            Self::resolve(&p, &name)
+                .is_some_and(|s| script::runs_script(&s.name.to_ascii_lowercase()))
+        });
+        let _turn = if scripts { script::turn().await } else { None };
+        self.script_until = scripts.then(|| {
+            let share = Duration::from_millis(p.limits.max_script_ms).saturating_mul(4);
+            self.env.monotonic().saturating_add(share)
+        });
         // In rewrite mode the transaction is streamed whole, at the end.
         let mut streamed: Vec<(u32, Vec<Bytes>)> = Vec::new();
         for q in queue {
@@ -4904,6 +4990,7 @@ impl Session {
             let d = match c.as_str() {
                 "hello" => self.hello(&q).await,
                 "auth" => self.auth(&q).await,
+                c if script::runs_script(c) => script::off_worker(|| self.exec_sync(c, &q)),
                 _ => self.exec_sync(&c, &q),
             };
             let failed = matches!(d.outcome, Outcome::Error { .. });
@@ -4930,6 +5017,7 @@ impl Session {
             }
         }
         self.exec_queue = None;
+        self.script_until = None;
         if streamed.len() > 1 {
             let first = streamed.first().map_or(self.db, |c| c.0);
             let last = streamed.last().map_or(self.db, |c| c.0);

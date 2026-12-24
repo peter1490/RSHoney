@@ -181,7 +181,7 @@ fn add_scores(a: f64, b: f64) -> f64 {
 }
 
 impl Session {
-    fn core_reply(
+    pub(super) fn core_reply(
         &mut self,
         spec: &ReplySpec,
         canon: &str,
@@ -250,7 +250,7 @@ impl Session {
             | "zintercard" => return self.zcombine(c, canon, args),
             "zrangestore" => return self.zrangestore(canon, args),
             "zrandmember" => return self.zrandmember(c, canon, args),
-            "pubsub" => return self.pubsub(canon, args),
+            "pubsub" => return self.pubsub(c, canon, args),
             "client" => return self.client_more(c, canon, args),
             "acl" => return self.acl_more(c, canon, args),
             "command" => return self.command_more(c, canon, args),
@@ -295,13 +295,22 @@ impl Session {
                 let sub = upper(arg(args, 1));
                 match sub.as_str() {
                     "KILL" if args.len() == 2 => self.core_reply(&c.notbusy, canon, args, &[]),
-                    "FLUSH" if args.len() == 3 => {
+                    "FLUSH" if args.len() >= 3 => {
                         let mode = arg(args, 2);
-                        if mode.eq_ignore_ascii_case(b"SYNC") || mode.eq_ignore_ascii_case(b"ASYNC")
+                        if args.len() == 3
+                            && (mode.eq_ignore_ascii_case(b"SYNC")
+                                || mode.eq_ignore_ascii_case(b"ASYNC"))
                         {
                             return None;
                         }
                         self.core_reply(&c.flush_option, canon, args, &[])
+                    }
+                    "DEBUG" if args.len() == 3 => {
+                        let spec = c.script_arguments.as_ref()?;
+                        if ["YES", "SYNC", "NO"].contains(&upper(arg(args, 2)).as_str()) {
+                            return None;
+                        }
+                        self.core_reply(&spec.debug_mode, canon, args, &[])
                     }
                     _ => return None,
                 }
@@ -610,6 +619,11 @@ impl Session {
 
     /// `DELEX` with the value conditions.
     fn delex(&mut self, c: &CoreSpec, canon: &str, args: &[Bytes]) -> Option<Done> {
+        // The number of arguments is checked before the key is looked at.
+        if !matches!(args.len(), 2 | 4) {
+            let p = std::sync::Arc::clone(&self.p);
+            return Some(Done::reply(self.err(&p.errors.wrong_arity, canon, args)));
+        }
         let key = arg(args, 1).to_vec();
         let slot = self.read(&key);
         let Some(slot) = slot else {
@@ -646,10 +660,7 @@ impl Session {
                     }
                 }
             }
-            _ => {
-                let p = std::sync::Arc::clone(&self.p);
-                return Some(Done::reply(self.err(&p.errors.wrong_arity, canon, args)));
-            }
+            _ => return None,
         };
         if cond == Some(false) {
             self.prop = Prop::Nothing;
@@ -1027,6 +1038,14 @@ impl Session {
             return Some(self.syntax(canon, args));
         };
         let keys = args.get(first..end).unwrap_or(&[]).to_vec();
+        // The keys are looked at before the options.
+        let mut inputs = Vec::with_capacity(keys.len());
+        for k in &keys {
+            match self.peek_value(k, |s| scored(s.map(|s| &s.data))) {
+                Some(v) => inputs.push(v),
+                None => return Some(self.wrong(canon, args)),
+            }
+        }
         let mut weights = vec![1.0f64; keys.len()];
         let (mut with_scores, mut aggregate, mut limit) = (false, "SUM", 0usize);
         let mut i = end;
@@ -1065,13 +1084,6 @@ impl Session {
                 _ => return Some(self.syntax(canon, args)),
             }
             i += 1;
-        }
-        let mut inputs = Vec::with_capacity(keys.len());
-        for k in &keys {
-            match self.peek_value(k, |s| scored(s.map(|s| &s.data))) {
-                Some(v) => inputs.push(v),
-                None => return Some(self.wrong(canon, args)),
-            }
         }
         // Scores per member, in one pass over the inputs.
         let mut found: BTreeMap<Bytes, (f64, usize)> = BTreeMap::new();
@@ -1260,7 +1272,7 @@ impl Session {
     }
 
     /// `PUBSUB`: the decoy's channels are the connection's own.
-    fn pubsub(&mut self, canon: &str, args: &[Bytes]) -> Option<Done> {
+    fn pubsub(&mut self, c: &CoreSpec, canon: &str, args: &[Bytes]) -> Option<Done> {
         let sub = upper(arg(args, 1));
         let own = |channels: &BTreeSet<Bytes>, pattern: Option<&Bytes>| -> Vec<Value> {
             channels
@@ -1280,6 +1292,13 @@ impl Session {
                 })
                 .collect()
         };
+        // More arguments than the subcommand reads.
+        if (matches!(sub.as_str(), "CHANNELS" | "SHARDCHANNELS") && args.len() > 3)
+            || (sub == "NUMPAT" && args.len() > 2)
+        {
+            let typed = super::lossy(arg(args, 1));
+            return Some(self.core_reply(&c.subcommand_arity, canon, args, &[&typed]));
+        }
         Some(Done::reply(Reply::V(match sub.as_str() {
             "CHANNELS" if args.len() <= 3 => Value::Array(own(&self.channels, args.get(2))),
             "SHARDCHANNELS" if args.len() <= 3 => Value::Array(own(&self.shard, args.get(2))),
@@ -1288,10 +1307,7 @@ impl Session {
             "NUMPAT" if args.len() == 2 => {
                 Value::Integer(i64::try_from(self.patterns.len()).unwrap_or(i64::MAX))
             }
-            _ => {
-                let _ = canon;
-                return None;
-            }
+            _ => return None,
         })))
     }
 
@@ -1625,7 +1641,18 @@ impl Session {
                     return Some(self.core_reply(&c.dryrun_command, canon, args, &[&text]));
                 };
                 let words = args.get(3..).unwrap_or(&[]);
-                let command = Self::full_name(&p, words)?;
+                let command = match Self::full_name(&p, words) {
+                    Some(command) => command,
+                    // A container alone is looked up as itself; a word it has no subcommand
+                    // for finds nothing.
+                    None if words.len() == 1 => spec.name.to_ascii_lowercase(),
+                    None => {
+                        let text = super::lossy(arg(args, 3));
+                        return Some(self.core_reply(&c.dryrun_command, canon, args, &[&text]));
+                    }
+                };
+                // `AUTH`, `HELLO` and the like are open to everybody.
+                let open = spec.flags.iter().any(|f| f == "no_auth" || f == "no-auth");
                 let table = p.table();
                 let entry = table.as_ref().and_then(|t| t.by_name.get(&command));
                 let arity = entry.and_then(|e| entry_int(e, 1)).unwrap_or(spec.arity);
@@ -1637,6 +1664,9 @@ impl Session {
                         &super::lossy(&shown),
                         words,
                     )));
+                }
+                if open {
+                    return Some(self.ok_done());
                 }
                 let entry = entry?;
                 let keys = keys_of(&command, entry, words)?;
@@ -1783,6 +1813,16 @@ impl Session {
             "GRAPH" if args.len() == 3 => {
                 let text = super::lossy(arg(args, 2));
                 Some(self.core_reply(&c.latency_no_samples, canon, args, &[&text]))
+            }
+            // Nothing is ever recorded, so there is nothing to reset.
+            "RESET" if args.len() >= 3 => Some(Done::reply(int(0))),
+            // A name that is no command has no histogram.
+            "HISTOGRAM" if args.len() >= 3 => {
+                let p = std::sync::Arc::clone(&self.p);
+                let unknown = args.iter().skip(2).all(|name| {
+                    !name.contains(&b'|') && Session::resolve(&p, &upper(name)).is_none()
+                });
+                unknown.then(|| Done::reply(Reply::V(Value::Map(Vec::new()))))
             }
             _ => None,
         }
@@ -2281,6 +2321,10 @@ pub(super) fn keys_of(
     let mut out = Vec::new();
     for spec in entry_field(entry, 8)? {
         let mut flags = flag_names(spec);
+        // A shard channel is located like a key and is none.
+        if flags.iter().any(|f| f == "not_key") {
+            continue;
+        }
         if name == "set" {
             // The server narrows SET's flags by whether it answers the old value.
             let get = words.iter().skip(3).any(|a| a.eq_ignore_ascii_case(b"GET"));

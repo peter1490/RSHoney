@@ -1,6 +1,11 @@
 //! The evaluator: a walk of the tree with a budget of steps and of memory.
+//!
+//! A step is a statement or an expression. Work whose size the script chooses is charged in
+//! steps too: one for [`STEP_BYTES`] bytes hashed, compared or copied, and one for
+//! [`STEP_ENTRIES`] entries walked, so that the budget bounds the time of a run and not only
+//! the number of things evaluated. The clock of [`Limits`] is the backstop.
 
-use std::cell::RefCell;
+use std::cell::{Cell as Counter, RefCell};
 use std::rc::Rc;
 
 use super::parse::{Binary, Block, Body, Expr, Field, Name, Node, Numeric, Stat, Unary};
@@ -14,6 +19,25 @@ const MAX_DEPTH: u32 = 250;
 const MAX_CALLS: u32 = 64;
 /// What one table, closure or table entry is counted as against the memory budget.
 const OVERHEAD: usize = 48;
+/// Bytes hashed, compared or copied that count as one step.
+pub(super) const STEP_BYTES: usize = 64;
+/// Entries of a list walked that count as one step.
+pub(super) const STEP_ENTRIES: usize = 16;
+/// Steps between two looks at the clock.
+const CLOCK_EVERY: u64 = 256;
+/// `LFIELDS_PER_FLUSH`: the items of a constructor stored together.
+const ITEMS_PER_FLUSH: usize = 50;
+
+/// The size a constructor asks for: rounded up to what one byte of the instruction can say
+/// (`luaO_fb2int(luaO_int2fb(n))`).
+fn size_hint(n: usize) -> usize {
+    let (mut x, mut e) = (n, 0u32);
+    while x >= 16 {
+        x = (x + 1) >> 1;
+        e += 1;
+    }
+    x << e.min(31)
+}
 
 /// Why a script stops.
 pub(super) enum Fail {
@@ -59,14 +83,21 @@ pub(super) struct Interp<'a> {
     pub globals: usize,
     /// The table whose fields strings have as methods.
     pub string_lib: Option<usize>,
+    /// The metatable of strings, made when a script asks for it.
+    pub string_meta: Option<usize>,
     pub frame: Frame,
     /// Line of what is being evaluated.
     pub line: u32,
-    steps: u64,
-    memory: usize,
-    limits: Limits,
+    steps: Counter<u64>,
+    /// Steps at which the clock is looked at again.
+    clock_at: Counter<u64>,
+    memory: Counter<usize>,
+    limits: Limits<'a>,
     depth: u32,
     calls: u32,
+    /// The builtin that runs was not called by a line of the script, so its errors carry no
+    /// position.
+    pub from_c: bool,
     /// `redis.setresp(3)` was called.
     pub resp3: bool,
     /// The functions a library that loads has registered.
@@ -78,7 +109,7 @@ impl<'a> Interp<'a> {
         spec: &'a LuaSpec,
         host: &'a mut dyn Host,
         chunk: &'a str,
-        limits: Limits,
+        limits: Limits<'a>,
     ) -> Self {
         Interp {
             spec,
@@ -88,13 +119,16 @@ impl<'a> Interp<'a> {
             funcs: Vec::new(),
             globals: 0,
             string_lib: None,
+            string_meta: None,
             frame: Frame::default(),
             line: 1,
-            steps: 0,
-            memory: 0,
+            steps: Counter::new(0),
+            clock_at: Counter::new(CLOCK_EVERY),
+            memory: Counter::new(0),
             limits,
             depth: 0,
             calls: 0,
+            from_c: false,
             resp3: false,
             registered: Vec::new(),
         }
@@ -112,19 +146,53 @@ impl<'a> Interp<'a> {
 
     // Budgets -----------------------------------------------------------------------------
 
-    pub(super) fn step(&mut self, n: usize) -> Run<()> {
-        self.steps = self
+    pub(super) fn step(&self, n: usize) -> Run<()> {
+        let steps = self
             .steps
+            .get()
             .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        if self.steps > self.limits.steps {
+        self.steps.set(steps);
+        if steps > self.limits.steps {
             return Err(Fail::Budget);
+        }
+        if steps >= self.clock_at.get() {
+            self.clock_at.set(steps.saturating_add(CLOCK_EVERY));
+            self.check_time()?;
         }
         Ok(())
     }
 
-    pub(super) fn charge(&mut self, bytes: usize) -> Run<()> {
-        self.memory = self.memory.saturating_add(bytes);
-        if self.memory > self.limits.memory {
+    /// The wall-clock backstop: what is asked before something that takes its time.
+    pub(super) fn check_time(&self) -> Run<()> {
+        match self.limits.clock {
+            Some(clock) if clock.expired() => Err(Fail::Budget),
+            _ => Ok(()),
+        }
+    }
+
+    /// Charges `bytes` hashed, compared or copied.
+    pub(super) fn scan(&self, bytes: usize) -> Run<()> {
+        self.step(bytes / STEP_BYTES)
+    }
+
+    /// Charges the hashing of a key that is a string.
+    pub(super) fn scan_key(&self, key: &Val) -> Run<()> {
+        match key {
+            Val::Str(s) => self.scan(s.len()),
+            _ => Ok(()),
+        }
+    }
+
+    /// The number a value is or reads as; reading a string is charged.
+    pub(super) fn number_of(&self, v: &Val) -> Run<Option<f64>> {
+        self.scan_key(v)?;
+        Ok(Self::coerce(v))
+    }
+
+    pub(super) fn charge(&self, bytes: usize) -> Run<()> {
+        let memory = self.memory.get().saturating_add(bytes);
+        self.memory.set(memory);
+        if memory > self.limits.memory {
             return Err(Fail::Budget);
         }
         Ok(())
@@ -132,7 +200,7 @@ impl<'a> Interp<'a> {
 
     /// Room left in the memory budget.
     pub(super) fn room(&self) -> usize {
-        self.limits.memory.saturating_sub(self.memory)
+        self.limits.memory.saturating_sub(self.memory.get())
     }
 
     pub(super) fn string(&mut self, s: &[u8]) -> Run<Val> {
@@ -141,18 +209,18 @@ impl<'a> Interp<'a> {
     }
 
     pub(super) fn table(&mut self, t: Table) -> Run<usize> {
-        let entries = t.array.len().saturating_add(1);
+        let entries = t
+            .array
+            .len()
+            .saturating_add(t.hash_size())
+            .saturating_add(1);
         self.charge(entries.saturating_mul(OVERHEAD))?;
         self.tables.push(t);
         Ok(self.tables.len() - 1)
     }
 
     pub(super) fn list(&mut self, items: Vec<Val>) -> Run<Val> {
-        let t = Table {
-            array: items,
-            ..Table::default()
-        };
-        Ok(Val::Table(self.table(t)?))
+        Ok(Val::Table(self.table(Table::of_items(items))?))
     }
 
     pub(super) fn get_table(&self, i: usize) -> Run<&Table> {
@@ -161,8 +229,12 @@ impl<'a> Interp<'a> {
 
     pub(super) fn set_raw(&mut self, table: usize, key: &Val, value: Val) -> Run<()> {
         self.charge(OVERHEAD)?;
+        self.scan_key(key)?;
         let t = self.tables.get_mut(table).ok_or(Fail::Unsupported)?;
-        if t.set(key, value) {
+        let kept = t.set(key, value);
+        let work = t.take_work();
+        self.step(work / STEP_ENTRIES)?;
+        if kept {
             Ok(())
         } else {
             let m = if matches!(key, Val::Nil) {
@@ -191,8 +263,28 @@ impl<'a> Interp<'a> {
 
     /// An error of the interpreter itself.
     pub(super) fn raise(&self, message: &[u8]) -> Fail {
+        // A message can carry a name as long as the script makes it.
+        if self.charge(message.len()).is_err() {
+            return Fail::Budget;
+        }
+        let value = if self.from_c {
+            Val::str(message)
+        } else {
+            self.positioned(self.line, message)
+        };
         Fail::Raise {
-            value: self.positioned(self.line, message),
+            value,
+            line: self.line,
+        }
+    }
+
+    /// An error the reference raises inside a library, which it never positions.
+    pub(super) fn raise_bare(&self, message: &[u8]) -> Fail {
+        if self.charge(message.len()).is_err() {
+            return Fail::Budget;
+        }
+        Fail::Raise {
+            value: Val::str(message),
             line: self.line,
         }
     }
@@ -224,7 +316,7 @@ impl<'a> Interp<'a> {
         let ty = value.type_name();
         let named = node.and_then(|n| match &n.e {
             Expr::Name(name) => Some((
-                match self.binding(name) {
+                match self.binding(name).0 {
                     Binding::Local(_) => "local",
                     Binding::Upvalue(_) => "upvalue",
                     Binding::Global => "global",
@@ -263,18 +355,38 @@ impl<'a> Interp<'a> {
 
     // Names -------------------------------------------------------------------------------
 
-    fn binding(&self, name: &Name) -> Binding {
-        if let Some((_, c)) = self.frame.locals.iter().rev().find(|(n, _)| n == name) {
-            return Binding::Local(Rc::clone(c));
+    /// Where `name` is bound, and how many entries were walked to find it. The compiler
+    /// gives every occurrence of a name the same allocation, so that one is compared.
+    fn binding(&self, name: &Name) -> (Binding, usize) {
+        let (locals, upvalues) = (&self.frame.locals, self.frame.upvalues.as_ref());
+        if let Some((walked, (_, c))) = locals
+            .iter()
+            .rev()
+            .enumerate()
+            .find(|(_, (n, _))| Rc::ptr_eq(n, name))
+        {
+            return (Binding::Local(Rc::clone(c)), walked);
         }
-        if let Some((_, c)) = self.frame.upvalues.iter().rev().find(|(n, _)| n == name) {
-            return Binding::Upvalue(Rc::clone(c));
+        if let Some((walked, (_, c))) = upvalues
+            .iter()
+            .rev()
+            .enumerate()
+            .find(|(_, (n, _))| Rc::ptr_eq(n, name))
+        {
+            let walked = walked.saturating_add(locals.len());
+            return (Binding::Upvalue(Rc::clone(c)), walked);
         }
-        Binding::Global
+        (Binding::Global, locals.len().saturating_add(upvalues.len()))
+    }
+
+    fn bound(&self, name: &Name) -> Run<Binding> {
+        let (binding, walked) = self.binding(name);
+        self.step(walked / STEP_ENTRIES)?;
+        Ok(binding)
     }
 
     fn read_name(&mut self, name: &Name) -> Run<Val> {
-        match self.binding(name) {
+        match self.bound(name)? {
             Binding::Local(c) | Binding::Upvalue(c) => Ok(c.borrow().clone()),
             Binding::Global => {
                 let key = Val::Str(Rc::clone(name));
@@ -284,6 +396,7 @@ impl<'a> Interp<'a> {
     }
 
     fn strict_read(&mut self, table: usize, key: &Val) -> Run<Val> {
+        self.scan_key(key)?;
         let t = self.get_table(table)?;
         let v = t.get(key);
         if t.strict && matches!(v, Val::Nil) {
@@ -426,6 +539,9 @@ impl<'a> Interp<'a> {
             None => Val::Num(1.0),
         };
         self.line = line;
+        for v in [&at, &limit, &by] {
+            self.scan_key(v)?;
+        }
         let number = |v: &Val, m: &str| Self::coerce(v).ok_or_else(|| m.to_owned());
         let r = &self.spec.runtime;
         let parts = number(&at, &r.for_initial)
@@ -511,7 +627,7 @@ impl<'a> Interp<'a> {
     }
 
     fn write_name(&mut self, name: &Name, v: Val) -> Run<()> {
-        match self.binding(name) {
+        match self.bound(name)? {
             Binding::Local(c) | Binding::Upvalue(c) => {
                 *c.borrow_mut() = v;
                 Ok(())
@@ -542,11 +658,35 @@ impl<'a> Interp<'a> {
             let what = self.describe(Some(obj), o);
             return Err(self.operand_error(&self.spec.runtime.index, &what));
         };
-        if self.get_table(*t)?.readonly {
-            let m = self.spec.runtime.readonly.clone();
-            return Err(self.raise(m.as_bytes()));
+        let mut at = *t;
+        for _ in 0..100 {
+            let table = self.get_table(at)?;
+            if table.readonly {
+                let m = self.spec.runtime.readonly.clone();
+                return Err(self.raise(m.as_bytes()));
+            }
+            if table.meta.is_none() || !matches!(table.get(k), Val::Nil) {
+                return self.set_raw(at, k, v);
+            }
+            match self.metamethod(at, "__newindex")? {
+                Val::Nil => return self.set_raw(at, k, v),
+                Val::Table(next) => at = next,
+                f @ (Val::Function(_) | Val::Builtin(_)) => {
+                    // The reference makes the key's place before it looks for the method.
+                    if !matches!(k, Val::Nil) && !matches!(k, Val::Num(n) if n.is_nan()) {
+                        self.set_raw(at, k, Val::Nil)?;
+                    }
+                    self.call(&f, vec![Val::Table(at), k.clone(), v], false)?;
+                    return Ok(());
+                }
+                other => {
+                    let what = self.describe(None, &other);
+                    return Err(self.operand_error(&self.spec.runtime.index, &what));
+                }
+            }
+            self.step(1)?;
         }
-        self.set_raw(*t, k, v)
+        Err(Fail::Unsupported)
     }
 
     // Expressions -------------------------------------------------------------------------
@@ -584,7 +724,7 @@ impl<'a> Interp<'a> {
                 let function = self.eval(f)?;
                 let args = self.explist(args)?;
                 self.line = node.line;
-                if !matches!(function, Val::Function(_) | Val::Builtin(_)) {
+                if !self.callable(&function) {
                     let what = self.describe(Some(f), &function);
                     return Err(self.operand_error(&self.spec.runtime.call, &what));
                 }
@@ -603,7 +743,7 @@ impl<'a> Interp<'a> {
                 let mut all = vec![object];
                 all.extend(self.explist(args)?);
                 self.line = node.line;
-                if !matches!(function, Val::Function(_) | Val::Builtin(_)) {
+                if !self.callable(&function) {
                     let what = self.named("method", name, function.type_name());
                     return Err(self.operand_error(&self.spec.runtime.call, &what));
                 }
@@ -612,7 +752,10 @@ impl<'a> Interp<'a> {
                 self.leave();
                 r
             }
-            Expr::Vararg => Ok(self.frame.varargs.clone()),
+            Expr::Vararg => {
+                self.step(self.frame.varargs.len() / STEP_ENTRIES)?;
+                Ok(self.frame.varargs.clone())
+            }
             _ => Ok(vec![self.eval(node)?]),
         }
     }
@@ -678,9 +821,23 @@ impl<'a> Interp<'a> {
         })
     }
 
+    /// A table constructor: its sizes are those of its items and keys as written (`OP_NEWTABLE`),
+    /// a key is set where it stands and the items fifty at a time (`OP_SETLIST`).
     fn constructor(&mut self, fields: &[Field]) -> Run<Val> {
-        let id = self.table(Table::default())?;
-        let mut position = 0u32;
+        let many = matches!(
+            fields.last(),
+            Some(Field::Item(e))
+                if matches!(e.e, Expr::Call(..) | Expr::Method(..) | Expr::Vararg)
+        );
+        let items = fields
+            .iter()
+            .filter(|f| matches!(f, Field::Item(_)))
+            .count();
+        let keyed = fields.len().saturating_sub(items);
+        let items = items.saturating_sub(usize::from(many));
+        let id = self.table(Table::with_sizes(size_hint(items), size_hint(keyed)))?;
+        let mut pending = Vec::new();
+        let mut stored = 0usize;
         for (i, f) in fields.iter().enumerate() {
             match f {
                 Field::Keyed(k, v) => {
@@ -695,37 +852,98 @@ impl<'a> Interp<'a> {
                         vec![self.eval(e)?]
                     };
                     for v in values {
-                        // Positional items take their slot even when `nil`.
-                        position = position.saturating_add(1);
                         self.charge(OVERHEAD)?;
                         self.step(1)?;
-                        let t = self.tables.get_mut(id).ok_or(Fail::Unsupported)?;
-                        let at = usize::try_from(position).unwrap_or(usize::MAX);
-                        if let Some(slot) = t.array.get_mut(at - 1) {
-                            *slot = v;
-                        } else if t.array.len() + 1 == at {
-                            t.array.push(v);
-                        } else {
-                            t.set(&Val::Num(f64::from(position)), v);
-                        }
+                        pending.push(v);
+                    }
+                    if pending.len() >= ITEMS_PER_FLUSH {
+                        stored = self.store_items(id, stored, &mut pending)?;
                     }
                 }
             }
         }
+        self.store_items(id, stored, &mut pending)?;
         Ok(Val::Table(id))
+    }
+
+    /// Puts the pending items of a constructor after the `stored` ones.
+    fn store_items(&mut self, id: usize, stored: usize, pending: &mut Vec<Val>) -> Run<usize> {
+        let last = stored.saturating_add(pending.len());
+        let t = self.tables.get_mut(id).ok_or(Fail::Unsupported)?;
+        if last > t.array.len() {
+            let hash = t.hash_size();
+            t.resize(last, hash);
+        }
+        for (slot, v) in t.array.iter_mut().skip(stored).zip(pending.drain(..)) {
+            *slot = v;
+        }
+        let work = t.take_work();
+        self.step(work / STEP_ENTRIES)?;
+        Ok(last)
     }
 
     pub(super) fn index(&mut self, obj: Option<&Node>, o: &Val, k: &Val) -> Run<Val> {
         match o {
-            Val::Table(t) => self.strict_read(*t, k),
+            Val::Table(t) => self.table_index(*t, k),
             Val::Str(_) if self.string_lib.is_some() => {
                 let lib = self.string_lib.unwrap_or_default();
+                self.scan_key(k)?;
                 Ok(self.get_table(lib)?.get(k))
             }
             _ => {
                 let what = self.describe(obj, o);
                 Err(self.operand_error(&self.spec.runtime.index, &what))
             }
+        }
+    }
+
+    /// `t[k]` as a script reads it: what the table holds, else what its `__index` says.
+    fn table_index(&mut self, table: usize, key: &Val) -> Run<Val> {
+        let mut at = table;
+        // As many tables as the reference follows (`MAXTAGLOOP`).
+        for _ in 0..100 {
+            let v = self.strict_read(at, key)?;
+            if !matches!(v, Val::Nil) {
+                return Ok(v);
+            }
+            match self.metamethod(at, "__index")? {
+                Val::Nil => return Ok(Val::Nil),
+                Val::Table(next) => at = next,
+                f @ (Val::Function(_) | Val::Builtin(_)) => {
+                    let out = self.call(&f, vec![Val::Table(at), key.clone()], false)?;
+                    return Ok(out.into_iter().next().unwrap_or(Val::Nil));
+                }
+                other => return self.index(None, &other, key),
+            }
+            self.step(1)?;
+        }
+        Err(Fail::Unsupported)
+    }
+
+    /// The metamethod `name` of a table, `nil` without one.
+    pub(super) fn metamethod(&self, table: usize, name: &str) -> Run<Val> {
+        match self.get_table(table)?.meta {
+            Some(m) => Ok(self.get_table(m)?.field(name)),
+            None => Ok(Val::Nil),
+        }
+    }
+
+    /// Whether one of the two values has a metamethod for an operator, none of which is
+    /// run.
+    fn has_event(&self, values: [&Val; 2], event: &str) -> bool {
+        values.iter().any(
+            |v| matches!(v, Val::Table(t) if !matches!(self.metamethod(*t, event), Ok(Val::Nil))),
+        )
+    }
+
+    pub(super) fn callable(&self, f: &Val) -> bool {
+        match f {
+            Val::Function(_) | Val::Builtin(_) => true,
+            Val::Table(t) => matches!(
+                self.metamethod(*t, "__call"),
+                Ok(Val::Function(_) | Val::Builtin(_))
+            ),
+            _ => false,
         }
     }
 
@@ -741,8 +959,9 @@ impl<'a> Interp<'a> {
     fn unary(&mut self, op: Unary, node: &Node, v: &Val) -> Run<Val> {
         match op {
             Unary::Not => Ok(Val::Bool(!v.truthy())),
-            Unary::Neg => match Self::coerce(v) {
+            Unary::Neg => match self.number_of(v)? {
                 Some(n) => Ok(Val::Num(-n)),
+                None if self.has_event([v, v], "__unm") => Err(Fail::Unsupported),
                 None => {
                     let what = self.describe(Some(node), v);
                     Err(self.operand_error(&self.spec.runtime.arithmetic, &what))
@@ -763,8 +982,23 @@ impl<'a> Interp<'a> {
 
     fn binary(&mut self, op: Binary, a: (&Node, &Val), b: (&Node, &Val)) -> Run<Val> {
         match op {
-            Binary::Eq => Ok(Val::Bool(a.1.same(b.1))),
-            Binary::Ne => Ok(Val::Bool(!a.1.same(b.1))),
+            Binary::Eq | Binary::Ne => {
+                // Strings of the same length are compared to the end.
+                if let (Val::Str(x), Val::Str(y)) = (a.1, b.1)
+                    && x.len() == y.len()
+                {
+                    self.scan(x.len())?;
+                }
+                let same = a.1.same(b.1);
+                if let (false, Val::Table(x), Val::Table(y)) = (same, a.1, b.1)
+                    && [*x, *y]
+                        .iter()
+                        .any(|&t| !matches!(self.metamethod(t, "__eq"), Ok(Val::Nil)))
+                {
+                    return Err(Fail::Unsupported);
+                }
+                Ok(Val::Bool(same == (op == Binary::Eq)))
+            }
             Binary::Lt => Ok(Val::Bool(self.less(a.1, b.1, false)?)),
             Binary::Le => Ok(Val::Bool(self.less(a.1, b.1, true)?)),
             // `a > b` is `b < a`.
@@ -781,6 +1015,9 @@ impl<'a> Interp<'a> {
                             }
                             parts.push(Rc::from(format_g(*n, 14).as_bytes()));
                         }
+                        _ if self.has_event([a.1, b.1], "__concat") => {
+                            return Err(Fail::Unsupported);
+                        }
                         _ => {
                             let what = self.describe(Some(node), v);
                             return Err(self.operand_error(&self.spec.runtime.concatenate, &what));
@@ -795,8 +1032,19 @@ impl<'a> Interp<'a> {
                 self.string(&joined)
             }
             Binary::Add | Binary::Sub | Binary::Mul | Binary::Div | Binary::Mod | Binary::Pow => {
-                let (x, y) = (Self::coerce(a.1), Self::coerce(b.1));
+                let (x, y) = (self.number_of(a.1)?, self.number_of(b.1)?);
                 let (Some(x), Some(y)) = (x, y) else {
+                    let event = match op {
+                        Binary::Add => "__add",
+                        Binary::Sub => "__sub",
+                        Binary::Mul => "__mul",
+                        Binary::Div => "__div",
+                        Binary::Mod => "__mod",
+                        _ => "__pow",
+                    };
+                    if self.has_event([a.1, b.1], event) {
+                        return Err(Fail::Unsupported);
+                    }
                     let (node, v) = if x.is_none() { a } else { b };
                     let what = self.describe(Some(node), v);
                     return Err(self.operand_error(&self.spec.runtime.arithmetic, &what));
@@ -818,7 +1066,13 @@ impl<'a> Interp<'a> {
     pub(super) fn less(&mut self, a: &Val, b: &Val, or_equal: bool) -> Run<bool> {
         match (a, b) {
             (Val::Num(x), Val::Num(y)) => Ok(if or_equal { x <= y } else { x < y }),
-            (Val::Str(x), Val::Str(y)) => Ok(if or_equal { x <= y } else { x < y }),
+            (Val::Str(x), Val::Str(y)) => {
+                self.scan(x.len().min(y.len()))?;
+                Ok(if or_equal { x <= y } else { x < y })
+            }
+            _ if self.has_event([a, b], "__lt") || self.has_event([a, b], "__le") => {
+                Err(Fail::Unsupported)
+            }
             _ => {
                 let (x, y) = (a.type_name(), b.type_name());
                 let r = &self.spec.runtime;
@@ -870,7 +1124,9 @@ impl<'a> Interp<'a> {
                 };
                 let outer = std::mem::replace(&mut self.frame, frame);
                 let line = self.line;
+                let from_c = std::mem::replace(&mut self.from_c, false);
                 let flow = self.statements(&body.block);
+                self.from_c = from_c;
                 self.frame = outer;
                 self.calls -= 1;
                 let flow = flow?;
@@ -879,6 +1135,15 @@ impl<'a> Interp<'a> {
                     Flow::Return(v) => v,
                     _ => Vec::new(),
                 })
+            }
+            Val::Table(t) if self.callable(f) => {
+                let method = self.metamethod(*t, "__call")?;
+                if matches!(method, Val::Table(_)) {
+                    return Err(Fail::Unsupported);
+                }
+                let mut all = vec![f.clone()];
+                all.extend(args);
+                self.call(&method, all, from_lua)
             }
             _ => {
                 let what = self.describe(None, f);

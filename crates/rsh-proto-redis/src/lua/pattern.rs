@@ -1,4 +1,8 @@
 //! Lua patterns, as `lstrlib.c` matches them, within a budget of steps.
+//!
+//! A step is one item of the pattern tried once. An item as long as a `[…]` class of many
+//! characters is walked each time it is tried, so it costs a step more for every
+//! [`ITEM_BYTES`] of it.
 
 /// Why a match cannot be answered: a malformed pattern, or the budget.
 #[derive(Debug, PartialEq, Eq)]
@@ -9,6 +13,8 @@ pub(super) enum Refused {
 
 const MAX_CAPTURES: usize = 32;
 const MAX_DEPTH: u32 = 100;
+/// Bytes of one pattern item that cost a step more.
+const ITEM_BYTES: usize = 16;
 
 #[derive(Clone, Copy, Debug)]
 enum Capture {
@@ -61,9 +67,26 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    fn spend(&mut self) -> Result<(), Refused> {
-        self.steps = self.steps.checked_sub(1).ok_or(Refused::Budget)?;
+    fn pay(&mut self, steps: usize) -> Result<(), Refused> {
+        let cost = u64::try_from(steps).unwrap_or(u64::MAX);
+        self.steps = self.steps.checked_sub(cost).ok_or(Refused::Budget)?;
         Ok(())
+    }
+
+    /// One try.
+    fn spend(&mut self) -> Result<(), Refused> {
+        self.pay(1)
+    }
+
+    /// What walking `length` bytes of one item costs on top.
+    fn walk(&mut self, length: usize) -> Result<(), Refused> {
+        self.pay(length / ITEM_BYTES)
+    }
+
+    /// Whether the item from `p` to `ep` takes the byte at `s`.
+    fn one(&mut self, s: usize, p: usize, ep: usize) -> Result<bool, Refused> {
+        self.walk(ep.saturating_sub(p))?;
+        Ok(self.single(s, p, ep))
     }
 
     /// The end of the pattern item that starts at `p`.
@@ -224,6 +247,8 @@ impl<'a> Matcher<'a> {
                         return Err(Refused::Malformed);
                     }
                     let ep = self.item_end(p + 2)?;
+                    // Its end is looked for, and the set is walked twice.
+                    self.walk(ep.saturating_sub(p).saturating_mul(3))?;
                     let before = s
                         .checked_sub(1)
                         .and_then(|i| self.src.get(i))
@@ -259,7 +284,9 @@ impl<'a> Matcher<'a> {
                 _ => {}
             }
             let ep = self.item_end(p)?;
-            let first = self.single(s, p, ep);
+            // Finding the end of a long item walks it as well.
+            self.walk(ep.saturating_sub(p))?;
+            let first = self.one(s, p, ep)?;
             match self.pat.get(ep) {
                 Some(b'?') => {
                     if first && let Some(end) = self.go(s + 1, ep + 1)? {
@@ -281,7 +308,7 @@ impl<'a> Matcher<'a> {
                         if let Some(end) = self.go(s, ep + 1)? {
                             return Ok(Some(end));
                         }
-                        if !self.single(s, p, ep) {
+                        if !self.one(s, p, ep)? {
                             return Ok(None);
                         }
                         s += 1;
@@ -300,7 +327,7 @@ impl<'a> Matcher<'a> {
 
     fn longest(&mut self, s: usize, p: usize, ep: usize) -> Result<Option<usize>, Refused> {
         let mut n = 0usize;
-        while self.single(s + n, p, ep) {
+        while self.one(s + n, p, ep)? {
             self.spend()?;
             n += 1;
         }

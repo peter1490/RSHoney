@@ -8,8 +8,9 @@ use super::parse::{Body, Name};
 
 /// A Lua value. Tables and functions are indices into the script's own arenas, so that no
 /// cycle of references can outlive it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(super) enum Val {
+    #[default]
     Nil,
     Bool(bool),
     Num(f64),
@@ -109,87 +110,305 @@ fn array_index(v: &Val) -> Option<usize> {
     }
 }
 
+/// The largest size of an array part (`MAXASIZE`).
+const MAX_ARRAY: usize = 1 << 26;
+
+/// A place of the hash part. A key set to `nil` keeps its place.
+#[derive(Clone, Default)]
+struct Place {
+    key: Option<Key>,
+    value: Val,
+}
+
+/// A table laid out as Lua 5.1 lays one out (`ltable.c`): an array part, and a hash part whose
+/// places are chosen by the same hashes, so that walking the table visits the keys in the
+/// reference's order. Where the reference orders by address (tables and functions as keys)
+/// every run of it differs, and so may this.
 #[derive(Default)]
 pub(super) struct Table {
-    /// The values of the keys `1..=array.len()`.
+    /// The array part: the values of the keys `1..=array.len()`, `nil` where there is none.
     pub array: Vec<Val>,
-    pub(super) slots: HashMap<Key, usize>,
-    /// The other keys in the order they were first set; a removed one keeps its slot.
-    pub(super) entries: Vec<(Key, Val)>,
-    /// Entries that hold a value.
-    pub(super) live: usize,
+    /// The hash part: empty, or a power of two places.
+    places: Vec<Place>,
+    /// The place of every key of the hash part.
+    index: HashMap<Key, usize>,
+    /// A free place is looked for below this one.
+    free: usize,
+    /// Places walked and keys moved since [`Table::take_work`].
+    work: usize,
     pub readonly: bool,
     /// Reading a key it does not have is an error (the globals).
     pub strict: bool,
+    /// A table of the sandbox: the order of its keys is not the reference's.
+    pub unordered: bool,
+    /// Its metatable, a table of the interpreter.
+    pub meta: Option<usize>,
+}
+
+/// `l` with `2^l >= n`, the smallest.
+fn ceil_log2(n: usize) -> usize {
+    usize::try_from(usize::BITS - n.saturating_sub(1).leading_zeros()).unwrap_or(0)
+}
+
+/// The hash of a string (`luaS_newlstr`). The server's Lua hashes every byte, where stock
+/// Lua 5.1 skips some of a long string: measured against the reference.
+fn string_hash(s: &[u8]) -> u32 {
+    // The length as C's `unsigned int` holds it.
+    s.iter().rev().fold(s.len() as u32, |h, &c| {
+        h ^ (h << 5).wrapping_add(h >> 2).wrapping_add(u32::from(c))
+    })
+}
+
+/// The place a key belongs in, of `size` places (`mainposition`).
+fn home(key: &Key, size: usize) -> usize {
+    let mask = size.saturating_sub(1);
+    let odd = mask | 1;
+    let text = |s: &[u8]| usize::try_from(string_hash(s)).unwrap_or(0) & mask;
+    match key {
+        Key::Str(s) => text(s),
+        Key::Bool(b) => usize::from(*b) & mask,
+        Key::Num(bits) if f64::from_bits(*bits) == 0.0 => 0,
+        Key::Num(bits) => {
+            // The two halves of the double, added.
+            let sum = (*bits as u32).wrapping_add((*bits >> 32) as u32);
+            usize::try_from(sum).unwrap_or(0) % odd
+        }
+        Key::Builtin(name) => text(name.as_bytes()),
+        Key::Table(i) | Key::Function(i) => i % odd,
+        Key::Null => 0,
+    }
+}
+
+impl Key {
+    /// The index of an array part the key could be.
+    fn array_candidate(&self) -> Option<usize> {
+        array_index(&self.value()).filter(|&i| i <= MAX_ARRAY)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn index(i: usize) -> Key {
+        Key::Num((i as f64).to_bits())
+    }
 }
 
 impl Table {
+    /// A table made with room for `array` items and `hash` keys (`lua_createtable`).
+    pub(super) fn with_sizes(array: usize, hash: usize) -> Self {
+        let mut t = Table::default();
+        t.resize(array, hash);
+        t.work = 0;
+        t
+    }
+
+    /// A table whose array part is exactly `items`.
+    pub(super) fn of_items(items: Vec<Val>) -> Self {
+        Table {
+            array: items,
+            ..Table::default()
+        }
+    }
+
     pub(super) fn get(&self, key: &Val) -> Val {
         if let Some(v) = array_index(key).and_then(|i| self.array.get(i - 1)) {
             return v.clone();
         }
         Key::of(key)
-            .and_then(|k| self.slots.get(&k))
-            .and_then(|&i| self.entries.get(i))
-            .map_or(Val::Nil, |(_, v)| v.clone())
+            .and_then(|k| self.index.get(&k))
+            .and_then(|&i| self.places.get(i))
+            .map_or(Val::Nil, |p| p.value.clone())
     }
 
     pub(super) fn field(&self, name: &str) -> Val {
         self.get(&Val::str(name))
     }
 
-    fn put(&mut self, key: Key, value: Val) {
-        let present = !matches!(value, Val::Nil);
-        match self.slots.get(&key).and_then(|&i| self.entries.get_mut(i)) {
-            Some((_, v)) => {
-                let was = !matches!(v, Val::Nil);
-                *v = value;
-                match (was, present) {
-                    (false, true) => self.live += 1,
-                    (true, false) => self.live = self.live.saturating_sub(1),
-                    _ => {}
+    /// Whether the key is one the table has a value for.
+    fn missing(&self, i: usize) -> bool {
+        let value = match self.array.get(i.wrapping_sub(1)) {
+            Some(v) => Some(v),
+            None => self
+                .index
+                .get(&Key::index(i))
+                .and_then(|&at| self.places.get(at))
+                .map(|p| &p.value),
+        };
+        matches!(value, None | Some(Val::Nil))
+    }
+
+    /// The value slot of `key`, making room for it (`luaH_set`).
+    fn slot(&mut self, key: &Key) -> Option<&mut Val> {
+        // A new size holds the key it was made for: a second try always places it.
+        for _ in 0..3 {
+            if let Some(i) = key.array_candidate().filter(|&i| i <= self.array.len()) {
+                return self.array.get_mut(i - 1);
+            }
+            let at = match self.index.get(key) {
+                Some(&at) => Some(at),
+                None => self.claim(key),
+            };
+            if let Some(at) = at {
+                return self.places.get_mut(at).map(|p| &mut p.value);
+            }
+            self.rehash(key);
+        }
+        None
+    }
+
+    /// A free place (`getfreepos`): one no key has ever had since the last resize.
+    fn free_place(&mut self) -> Option<usize> {
+        while self.free > 0 {
+            self.free -= 1;
+            self.work = self.work.saturating_add(1);
+            if self.places.get(self.free).is_some_and(|p| p.key.is_none()) {
+                return Some(self.free);
+            }
+        }
+        None
+    }
+
+    /// The place a new key takes (`newkey`); `None`: the table has to grow.
+    fn claim(&mut self, key: &Key) -> Option<usize> {
+        let size = self.places.len();
+        if size == 0 {
+            return None;
+        }
+        let mut at = home(key, size);
+        let occupant = self.places.get(at)?;
+        if !matches!(occupant.value, Val::Nil) {
+            let theirs = occupant.key.as_ref().map(|k| home(k, size))?;
+            let free = self.free_place()?;
+            if theirs == at {
+                // The occupant is where it belongs: the new key takes the free place.
+                at = free;
+            } else {
+                // The occupant is not: it moves, and the new key has its place.
+                let moved = std::mem::take(self.places.get_mut(at)?);
+                if let Some(k) = &moved.key {
+                    self.index.insert(k.clone(), free);
+                }
+                *self.places.get_mut(free)? = moved;
+            }
+        }
+        let place = self.places.get_mut(at)?;
+        if let Some(old) = place.key.replace(key.clone()) {
+            // A key set to `nil` loses its place to the new one.
+            self.index.remove(&old);
+        }
+        self.index.insert(key.clone(), at);
+        Some(at)
+    }
+
+    /// New sizes for both parts, counted with the key to come (`rehash`).
+    fn rehash(&mut self, extra: &Key) {
+        let mut counts = [0usize; 27];
+        let mut integers = 0usize;
+        let mut total = 1usize;
+        let mut count = |k: usize, integers: &mut usize| {
+            if let Some(c) = counts.get_mut(ceil_log2(k)) {
+                *c += 1;
+                *integers += 1;
+            }
+        };
+        for (i, v) in self.array.iter().enumerate() {
+            if !matches!(v, Val::Nil) {
+                total += 1;
+                count(i + 1, &mut integers);
+            }
+        }
+        for p in &self.places {
+            if !matches!(p.value, Val::Nil) {
+                total += 1;
+                if let Some(k) = p.key.as_ref().and_then(Key::array_candidate) {
+                    count(k, &mut integers);
                 }
             }
-            None if present => {
-                self.slots.insert(key.clone(), self.entries.len());
-                self.entries.push((key, value));
-                self.live += 1;
+        }
+        if let Some(k) = extra.array_candidate() {
+            count(k, &mut integers);
+        }
+        // `computesizes`: the largest power of two more than half of which would be used.
+        let (mut below, mut to_array, mut size, mut two) = (0, 0, 0, 1usize);
+        for &n in &counts {
+            if two / 2 >= integers {
+                break;
             }
-            None => {}
+            if n > 0 {
+                below += n;
+                if below > two / 2 {
+                    size = two;
+                    to_array = below;
+                }
+            }
+            if below == integers {
+                break;
+            }
+            two = two.saturating_mul(2);
+        }
+        self.resize(size, total.saturating_sub(to_array));
+    }
+
+    /// Both parts at their new sizes (`resize`).
+    pub(super) fn resize(&mut self, array: usize, hash: usize) {
+        let old_array = self.array.len();
+        self.work = self
+            .work
+            .saturating_add(old_array.max(array))
+            .saturating_add(self.places.len())
+            .saturating_add(hash);
+        if array > old_array {
+            self.array.resize(array, Val::Nil);
+        }
+        let size = if hash == 0 {
+            0
+        } else {
+            hash.next_power_of_two()
+        };
+        let old = std::mem::replace(&mut self.places, vec![Place::default(); size]);
+        self.index.clear();
+        self.free = size;
+        if array < old_array {
+            let gone = self.array.split_off(array);
+            for (i, v) in gone.into_iter().enumerate() {
+                if !matches!(v, Val::Nil)
+                    && let Some(slot) = self.slot(&Key::index(array + i + 1))
+                {
+                    *slot = v;
+                }
+            }
+        }
+        // From the last place to the first.
+        for p in old.into_iter().rev() {
+            if !matches!(p.value, Val::Nil)
+                && let Some(k) = p.key
+                && let Some(slot) = self.slot(&k)
+            {
+                *slot = p.value;
+            }
         }
     }
 
-    /// Sets `t[key]`; `false` for a key no table takes.
+    /// The number of places of the hash part.
+    pub(super) fn hash_size(&self) -> usize {
+        self.places.len()
+    }
+
+    /// Sets `t[key]`, also to `nil`; `false` for a key no table takes.
     pub(super) fn set(&mut self, key: &Val, value: Val) -> bool {
-        if let Some(i) = array_index(key) {
-            if let Some(slot) = self.array.get_mut(i - 1) {
-                *slot = value;
-                return true;
-            }
-            if i == self.array.len().saturating_add(1) && !matches!(value, Val::Nil) {
-                if let Some(k) = Key::of(key) {
-                    self.put(k, Val::Nil);
-                }
-                self.array.push(value);
-                // Keys that now continue the array move into it.
-                loop {
-                    #[allow(clippy::cast_precision_loss)]
-                    let next = Val::Num((self.array.len().saturating_add(1)) as f64);
-                    let v = self.get(&next);
-                    let (false, Some(k)) = (matches!(v, Val::Nil), Key::of(&next)) else {
-                        break;
-                    };
-                    self.put(k, Val::Nil);
-                    self.array.push(v);
-                }
-                return true;
-            }
-        }
         let Some(k) = Key::of(key) else {
             return false;
         };
-        self.put(k, value);
-        true
+        match self.slot(&k) {
+            Some(slot) => {
+                *slot = value;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Places walked and keys moved since the last call.
+    pub(super) fn take_work(&mut self) -> usize {
+        std::mem::take(&mut self.work)
     }
 
     /// `#t`: a border, found as `luaH_getn` does.
@@ -199,7 +418,7 @@ impl Table {
             let (mut low, mut high) = (0, n);
             while high - low > 1 {
                 let mid = low + (high - low) / 2;
-                if matches!(self.array.get(mid - 1), Some(Val::Nil) | None) {
+                if self.missing(mid) {
                     high = mid;
                 } else {
                     low = mid;
@@ -207,46 +426,73 @@ impl Table {
             }
             return low;
         }
-        let mut j = n;
-        #[allow(clippy::cast_precision_loss)]
-        while !matches!(self.get(&Val::Num((j.saturating_add(1)) as f64)), Val::Nil) {
-            j = j.saturating_add(1);
+        if self.places.is_empty() {
+            return n;
         }
-        j
-    }
-
-    /// Whether walking it has one possible order: the reference walks the keys outside the
-    /// array part in the order of its hash table, which is not reproduced.
-    pub(super) fn ordered(&self) -> bool {
-        self.live <= 1
+        let (mut low, mut high) = (n, n + 1);
+        while !self.missing(high) {
+            low = high;
+            high = high.saturating_mul(2);
+            if high > i32::MAX as usize {
+                // "Built with bad purposes": the first key missing.
+                let mut i = 1;
+                while !self.missing(i) {
+                    i += 1;
+                }
+                return i - 1;
+            }
+        }
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if self.missing(mid) {
+                high = mid;
+            } else {
+                low = mid;
+            }
+        }
+        low
     }
 
     /// The pair after `key` (`nil`: the first); `Err` for a key that is not there.
     pub(super) fn next(&self, key: &Val) -> Result<Option<(Val, Val)>, ()> {
-        let (array_from, entries_from) = match key {
-            Val::Nil => (0, 0),
+        self.next_counted(key).map(|(pair, _)| pair)
+    }
+
+    /// [`Table::next`], and how many empty places it walked over.
+    pub(super) fn next_counted(&self, key: &Val) -> Result<(Option<(Val, Val)>, usize), ()> {
+        let from = match key {
+            Val::Nil => 0,
             k => match array_index(k).filter(|&i| i <= self.array.len()) {
-                Some(i) => (i, 0),
+                Some(i) => i,
                 None => {
-                    let slot = Key::of(k)
-                        .and_then(|k| self.slots.get(&k).copied())
+                    let at = Key::of(k)
+                        .and_then(|k| self.index.get(&k).copied())
                         .ok_or(())?;
-                    (self.array.len(), slot.saturating_add(1))
+                    self.array.len().saturating_add(at).saturating_add(1)
                 }
             },
         };
-        for (i, v) in self.array.iter().enumerate().skip(array_from) {
+        for (i, v) in self.array.iter().enumerate().skip(from) {
             if !matches!(v, Val::Nil) {
                 #[allow(clippy::cast_precision_loss)]
-                return Ok(Some((Val::Num(i.saturating_add(1) as f64), v.clone())));
+                let k = Val::Num(i.saturating_add(1) as f64);
+                return Ok((Some((k, v.clone())), i - from));
             }
         }
-        Ok(self
-            .entries
-            .iter()
-            .skip(entries_from)
-            .find(|(_, v)| !matches!(v, Val::Nil))
-            .map(|(k, v)| (k.value(), v.clone())))
+        let start = from.saturating_sub(self.array.len());
+        let empty = self.array.len().saturating_sub(from);
+        for (at, p) in self.places.iter().enumerate().skip(start) {
+            if !matches!(p.value, Val::Nil)
+                && let Some(k) = &p.key
+            {
+                let pair = (k.value(), p.value.clone());
+                return Ok((Some(pair), empty.saturating_add(at - start)));
+            }
+        }
+        Ok((
+            None,
+            empty.saturating_add(self.places.len().saturating_sub(start)),
+        ))
     }
 }
 
@@ -299,15 +545,13 @@ pub(super) fn format_shortest(v: f64) -> String {
         // Exact: an integer of at most 53 bits.
         return format!("{}", v as i64);
     }
-    let sci = format!("{:e}", v.abs());
-    let Some((mantissa, exp)) = sci.split_once('e') else {
-        return sci;
+    // The digits and the power of ten of the last of them; zero is an integer above.
+    let Some((digits, last)) = crate::dtoa::digits(v.abs()) else {
+        return format_g(v, 17);
     };
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    let exp: i64 = exp.parse().unwrap_or(0);
     let count = i64::try_from(digits.len()).unwrap_or(1);
-    // The power of ten of the last digit.
-    let k = exp - (count - 1);
+    let k = i64::from(last);
+    let exp = k + count - 1;
     let negative = v < 0.0;
     let sign = if negative { "-" } else { "" };
     let trailing = if negative { 6 } else { 7 };

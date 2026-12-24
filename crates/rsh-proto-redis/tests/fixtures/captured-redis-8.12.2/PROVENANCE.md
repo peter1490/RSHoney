@@ -235,7 +235,7 @@ allows are listed there with their causes. Two of them come from the capture hos
 server prints `INCRBYFLOAT` results from an 80-bit long double (`205.10000000000000001`), the
 persona's arm64 host has a 128-bit one and prints `205.1`.
 
-## Sessions S16 to S25: commands the decoy answered with a miss (2026-12-23 and 24)
+## Sessions S16 to S27: commands the decoy answered with a miss (2026-12-23 and 24)
 
 The reference was the same image as above, started on its own, without its modules, on an
 x86_64 host, published on a loopback port:
@@ -265,6 +265,8 @@ of the host, the persona keeps S1's.
 | S23 | 2026-12-23T23:49 | the slow log, `MEMORY USAGE` of larger encodings and of strings changed in place, `OBJECT FREQ` under an LFU policy | `data_types.slowlog`, `object.idle_unavailable`, the memory model's `hashtable`, `quicklist_nodes`, `stream` and `string_preallocation_max` | `captured_usage.rs` |
 | S24 | 2026-12-24T00:00 | users made with `ACL SETUSER`: refused commands, keys and channels, first-argument rules, `MULTI`, `EXEC` after a change, scripts, `redis.acl_check_cmd`, `ACL LOG` and its grouping, revoked and deleted users | `acl.denied`, `acl.log.denied`, `group_ms`, `group_scan`, `rule_errors.first_arg_of_subcommand`, `core.dryrun_no_channel`, `lua.server.acl_check_*` | `captured_acl.rs` |
 | S25 | 2026-12-24T00:04 | `CLUSTER` without cluster support, the arguments of `LOLWUT`, and 38 of its outputs (`s25/lolwut_outputs.json`) | `data_types.lolwut` (its `outputs` are that file's); the fixed `LOLWUT` entry of the recorded replies was removed | `captured_cluster.rs` |
+| S26 | 2026-12-24T06:23 | permissions again: rules in upper and mixed case, rules that replace earlier ones, shard channels, an `EXEC` that may not run, patterns with spaces, `DRYRUN`, `ACL LOG` counts | `acl.denied.exec_abort` | `captured_acl.rs` |
+| S27 | 2026-12-24T08:33 | what a script's libraries answer (`cjson`, `cmsgpack`, `struct`, metatables, seeded random numbers, commands a script sends), help texts, refused arguments, stream trimming and deletion rules, field order of a hash with expiry, `CONFIG SET` checks, number texts, function payloads, `MEMORY USAGE` of sorted sets held in trees and of expiring fields, the nodes of long lists | `data_types.lua`, `streams`, `object.memory.btree`, `hashtable.ttl_embedded`/`ttl_apart`, the `HELP` recordings, `config` kinds, `core.script_arguments` | `captured_scripts.rs` |
 
 Constants of the mechanisms that a survey does not show directly were measured on the same
 server with one-off probes that are not kept; S23 and S24 replay their effect:
@@ -282,9 +284,26 @@ server with one-off probes that are not kept; S23 and S24 replay their effect:
 `slowlog.duration_us` and `command_duration_us` are chosen ranges, not observations: the decoy
 does not time its commands, and durations differ from host to host.
 
+Further mechanisms measured with one-off probes and replayed only in part:
+
+- scripts: a table is walked in the order of Lua 5.1's `ltable.c`, its string hash taken over
+  every byte; `math.random` is the C library's `drand48`, one state for the whole server,
+  which starts at `0x1234ABCD330E`; a built-in called through `pcall` is named `?` and has no
+  position; a number out of the integer range replies -9223372036854775808 on this x86_64
+  host (another machine may differ; the persona holds the value);
+- numbers: doubles are written with `fpconv_dtoa` (grisu2), which is not always the shortest
+  text; the image's C library is musl, whose trigonometry the geo commands round as;
+- memory of a tree of a sorted set: bytes of leaves, inner nodes and of the table from
+  `MEMORY USAGE … SAMPLES 0` over series of members of one length added in score order. The
+  only leaf grows with the members added and the figure matches the series at all but about
+  one count in a hundred. A hash table being rehashed counts both tables on the reference and
+  one in the decoy;
+- a positive blocking timeout too small for a double is read as a long double and waits one
+  millisecond.
+
 The geohash cell walk of `src/geohash.rs` was first written as a throwaway model and compared
 with the server on 7200 random `GEOSEARCH` calls (four seeds, no difference); S19 is the
 recorded check of the engine itself.
 
-The reference stopped with a failed assertion on `ACL GETUSER` of a user holding the rule
-`+get|x y` (a first argument with a space). The decoy does not stop: it lists the rule.
+`ACL GETUSER` of a user holding a first-argument rule with a space (`+get|x y`) was left out of the
+captures. The decoy lists the rule.

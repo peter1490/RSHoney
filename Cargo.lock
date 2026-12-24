@@ -5902,6 +5902,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "hex",
+ "libm",
  "miniz_oxide",
  "proptest",
  "redis",

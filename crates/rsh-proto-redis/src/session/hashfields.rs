@@ -9,7 +9,7 @@ use bytes::Bytes;
 use super::server::Prop;
 use super::{Done, KErr, Reply, Session, arg, int, parse_int, upper};
 use crate::data_types::{CoreSpec, HashExpirySpec};
-use crate::hash_value::HashValue;
+use crate::hash_value::{HashValue, Rewrite};
 use crate::keyspace::{Slot, Stored};
 use crate::persona::ReplySpec;
 use crate::rdb::CompactLimits;
@@ -626,16 +626,33 @@ impl Session {
                 .enumerate()
                 .map(|(i, (f, _))| (f.clone(), i))
                 .collect();
+            // With no option a field written again loses its expiry there and then.
+            let mut times =
+                (life == Life::Default && h.expiring() > 0).then(|| Rewrite::new(h.len()));
             for (f, v) in &pairs {
-                match at.get(f).and_then(|&i| h.get_mut(i)) {
-                    Some(slot) => slot.1 = v.clone(),
+                match at.get(f).copied() {
+                    Some(i) => {
+                        if let Some(slot) = h.get_mut(i) {
+                            slot.1 = v.clone();
+                        }
+                        if let Some(times) = &mut times {
+                            times.written_again(h, i);
+                        }
+                    }
                     None => {
                         at.insert(f.clone(), h.len());
                         h.push((f.clone(), v.clone()));
+                        if let Some(times) = &mut times {
+                            times.appended();
+                        }
                     }
                 }
             }
-            // The times follow the values, field by field.
+            if let Some(times) = times {
+                let ordered = compact(limits.as_ref(), h);
+                times.finish(h, ordered);
+            }
+            // The times given follow the values, field by field.
             let mut removed: HashSet<&Bytes> = HashSet::new();
             for (f, _) in &pairs {
                 match life {
@@ -643,9 +660,6 @@ impl Session {
                         removed.insert(f);
                     }
                     Life::At(t) => put_time(h, limits.as_ref(), f, Some(t)),
-                    Life::Default if h.expiry(f).is_some() => {
-                        put_time(h, limits.as_ref(), f, None);
-                    }
                     Life::Default | Life::Keep | Life::Persist => {}
                 }
             }

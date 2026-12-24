@@ -38,6 +38,13 @@ struct TrimArg {
     threshold: usize,
 }
 
+/// The trimming options of `XADD` and `XTRIM` as they come.
+#[derive(Default)]
+struct Trimming {
+    trim: Option<TrimArg>,
+    limit: Option<usize>,
+}
+
 /// One entry as `XRANGE` gives it.
 fn entry_value(id: StreamId, fields: &[(Bytes, Bytes)]) -> Value {
     Value::Array(vec![
@@ -91,68 +98,99 @@ impl Session {
         })
     }
 
-    /// `MAXLEN|MINID [=|~] threshold [LIMIT count]` from `args[i]`; the next position.
-    fn trim_arg(
+    /// `MAXLEN [=|~] count`, `MINID [=|~] id` or `LIMIT count` at `args[i]`, into `t`: the
+    /// position after it; `None` when `args[i]` is none of them with an argument after it.
+    fn trim_option(
         &mut self,
         spec: &StreamSpec,
         canon: &str,
         args: &[Bytes],
         i: usize,
-    ) -> Result<(TrimArg, usize), Done> {
-        let maxlen = upper(arg(args, i)) == "MAXLEN";
+        t: &mut Trimming,
+    ) -> Result<Option<usize>, Done> {
+        if i + 1 >= args.len() {
+            return Ok(None);
+        }
+        let maxlen = match upper(arg(args, i)).as_str() {
+            "MAXLEN" => true,
+            "MINID" => false,
+            "LIMIT" => {
+                let Some(n) = parse_int(arg(args, i + 1)) else {
+                    return Err(self.serr(&self.p.errors.not_integer.clone(), canon, args));
+                };
+                if n < 0 {
+                    let refused = spec.limit_negative.as_ref();
+                    let refused = refused.unwrap_or(&self.p.errors.not_integer).clone();
+                    return Err(self.serr(&refused, canon, args));
+                }
+                t.limit = Some(usize::try_from(n).unwrap_or(usize::MAX));
+                return Ok(Some(i + 2));
+            }
+            _ => return Ok(None),
+        };
+        if t.trim.is_some() {
+            let refused = spec.maxlen_and_minid.as_ref();
+            let refused = refused.unwrap_or(&self.p.errors.syntax).clone();
+            return Err(self.serr(&refused, canon, args));
+        }
         let mut j = i + 1;
         let mut marker = None;
-        let approx = match arg(args, j) {
-            b"~" => {
-                marker = Some(j);
-                j += 1;
-                true
-            }
-            b"=" => {
-                marker = Some(j);
-                j += 1;
-                false
-            }
-            _ => false,
-        };
-        let Some(t) = args.get(j) else {
-            return Err(self.serr(&self.p.errors.syntax.clone(), canon, args));
-        };
+        let mut approx = false;
+        // `~` or `=` is a marker only with something after it.
+        if j + 1 < args.len() && matches!(arg(args, j), b"~" | b"=") {
+            approx = arg(args, j) == b"~";
+            marker = Some(j);
+            j += 1;
+        }
         let what = if maxlen {
-            match parse_int(t) {
+            match parse_int(arg(args, j)) {
                 Some(n) if n >= 0 => TrimTo::Len(usize::try_from(n).unwrap_or(usize::MAX)),
                 Some(_) => return Err(self.serr(&spec.maxlen_negative, canon, args)),
                 None => return Err(self.serr(&self.p.errors.not_integer.clone(), canon, args)),
             }
         } else {
-            match StreamId::parse(t, 0) {
+            match StreamId::parse(arg(args, j), 0) {
                 Some(id) => TrimTo::MinId(id),
                 None => return Err(self.serr(&spec.id_invalid, canon, args)),
             }
         };
-        let threshold = j;
-        j += 1;
-        let mut limit = None;
-        if upper(arg(args, j)) == "LIMIT" && j + 1 < args.len() {
-            if !approx {
-                return Err(self.serr(&spec.limit_without_approx, canon, args));
-            }
-            let Some(n) = parse_int(arg(args, j + 1)).filter(|&n| n >= 0) else {
-                return Err(self.serr(&self.p.errors.not_integer.clone(), canon, args));
-            };
-            limit = Some(usize::try_from(n).unwrap_or(usize::MAX));
-            j += 2;
+        t.trim = Some(TrimArg {
+            what,
+            approx,
+            limit: None,
+            marker,
+            threshold: j,
+        });
+        Ok(Some(j + 1))
+    }
+
+    /// The trimming options taken together; `required`: the command does nothing else.
+    fn trim_checked(
+        &mut self,
+        spec: &StreamSpec,
+        canon: &str,
+        args: &[Bytes],
+        t: Trimming,
+        required: bool,
+    ) -> Result<Option<TrimArg>, Done> {
+        let Trimming { mut trim, limit } = t;
+        let refused = if trim.is_none() && limit.is_some_and(|n| n > 0) {
+            Some(spec.limit_without_strategy.as_ref())
+        } else if trim.is_none() && required {
+            Some(spec.trim_required.as_ref())
+        } else if limit.is_some() && !trim.as_ref().is_some_and(|t| t.approx) {
+            Some(Some(&spec.limit_without_approx))
+        } else {
+            None
+        };
+        if let Some(refused) = refused {
+            let refused = refused.unwrap_or(&self.p.errors.syntax).clone();
+            return Err(self.serr(&refused, canon, args));
         }
-        Ok((
-            TrimArg {
-                what,
-                approx,
-                limit,
-                marker,
-                threshold,
-            },
-            j,
-        ))
+        if let Some(trim) = &mut trim {
+            trim.limit = limit;
+        }
+        Ok(trim)
     }
 
     /// `stream-node-max-entries` and `stream-node-max-bytes`.
@@ -189,26 +227,31 @@ impl Session {
 
     fn xadd(&mut self, spec: &StreamSpec, canon: &str, args: &[Bytes]) -> Done {
         let mut nomkstream = false;
-        let mut trim = None;
+        let mut trimming = Trimming::default();
         let mut policy = None;
         let refs = spec.groups.is_some();
         let mut i = 2;
         let (id, id_at) = loop {
             let Some(a) = args.get(i) else {
+                // What is wrong with the options is said before the missing ID.
+                if let Err(d) = self.trim_checked(spec, canon, args, trimming, false) {
+                    return d;
+                }
                 return self.serr(&self.p.errors.wrong_arity.clone(), canon, args);
             };
+            match self.trim_option(spec, canon, args, i, &mut trimming) {
+                Ok(Some(next)) => {
+                    i = next;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(d) => return d,
+            }
             match upper(a).as_str() {
                 "NOMKSTREAM" => {
                     nomkstream = true;
                     i += 1;
                 }
-                "MAXLEN" | "MINID" => match self.trim_arg(spec, canon, args, i) {
-                    Ok((t, next)) => {
-                        trim = Some(t);
-                        i = next;
-                    }
-                    Err(d) => return d,
-                },
                 "*" => break (IdArg::Auto, i),
                 word if refs && policy.is_none() && ref_policy(word).is_some() => {
                     policy = ref_policy(word);
@@ -226,6 +269,10 @@ impl Session {
                     break (id, i);
                 }
             }
+        };
+        let trim = match self.trim_checked(spec, canon, args, trimming, false) {
+            Ok(trim) => trim,
+            Err(d) => return d,
         };
         let rest = args.get(id_at + 1..).unwrap_or(&[]);
         if rest.is_empty() || !rest.len().is_multiple_of(2) {
@@ -596,19 +643,18 @@ impl Session {
         // With consumer groups, what to do about their references may stand on either side.
         let refs = spec.groups.is_some();
         let mut policy = None;
-        let mut trim = None;
+        let mut trimming = Trimming::default();
         let mut i = 2;
         while i < args.len() {
-            let word = upper(arg(args, i));
-            match word.as_str() {
-                "MAXLEN" | "MINID" if trim.is_none() => {
-                    let (t, next) = match self.trim_arg(spec, canon, args, i) {
-                        Ok(t) => t,
-                        Err(d) => return d,
-                    };
-                    trim = Some(t);
+            match self.trim_option(spec, canon, args, i, &mut trimming) {
+                Ok(Some(next)) => {
                     i = next;
+                    continue;
                 }
+                Ok(None) => {}
+                Err(d) => return d,
+            }
+            match upper(arg(args, i)).as_str() {
                 word if refs && policy.is_none() && ref_policy(word).is_some() => {
                     policy = ref_policy(word);
                     i += 1;
@@ -616,8 +662,10 @@ impl Session {
                 _ => return self.serr(&syntax, canon, args),
             }
         }
-        let Some(trim) = trim else {
-            return self.serr(&syntax, canon, args);
+        let trim = match self.trim_checked(spec, canon, args, trimming, true) {
+            Ok(Some(trim)) => trim,
+            Ok(None) => return self.serr(&syntax, canon, args),
+            Err(d) => return d,
         };
         let policy = policy.unwrap_or_default();
         let node = self.node_limits();

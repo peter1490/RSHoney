@@ -388,10 +388,11 @@ impl Session {
                 6
             }
             Form::ByMember => {
+                // A key that does not exist: neither the member nor the radius is read.
                 if exists {
                     s.centre = self.geo_from_member(spec, canon, args, 2)?;
+                    (s.shape, s.unit) = self.geo_radius(spec, canon, args, 3)?;
                 }
-                (s.shape, s.unit) = self.geo_radius(spec, canon, args, 3)?;
                 5
             }
             Form::Search => 2,

@@ -9,7 +9,7 @@ use crate::data_types::SortedSetSpec;
 use crate::keyspace::{Slot, Stored, glob_match};
 use crate::persona::ReplySpec;
 use crate::resp::Value;
-use crate::values::{Score, ZSet, format_score, parse_score};
+use crate::values::{Score, ZSet, format_score, parse_bound, parse_score};
 
 /// Bytes a member counts for in the overlay.
 fn member_bytes(m: &[u8]) -> usize {
@@ -60,7 +60,7 @@ impl ScoreBound {
             _ => (false, s),
         };
         Some(Self {
-            v: parse_score(rest)?,
+            v: parse_bound(rest)?,
             open,
         })
     }

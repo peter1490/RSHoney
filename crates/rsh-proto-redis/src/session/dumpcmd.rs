@@ -8,6 +8,7 @@ use super::{Done, KErr, Session, arg, bulk, null, parse_int, upper};
 use crate::data_types::{CoreSpec, DumpSpec};
 use crate::dump::{DumpSettings, LoadError, footer_checks, load, payload};
 use crate::keyspace::Slot;
+use crate::state::FunctionLibrary;
 
 /// The options after `RESTORE key ttl payload`.
 #[derive(Default)]
@@ -34,6 +35,28 @@ impl Session {
                 number("stream-idmp-maxsize"),
             ),
         }
+    }
+
+    /// The payload of `FUNCTION DUMP`: each library's code behind its opcode, then the
+    /// footer of every dump.
+    pub(super) fn function_payload(
+        &self,
+        spec: &DumpSpec,
+        libraries: &[FunctionLibrary],
+    ) -> Vec<u8> {
+        /// `RDB_OPCODE_FUNCTION2`.
+        const FUNCTION: u8 = 0xf5;
+        let lzf = self.dump_settings(spec).encoding.lzf;
+        let mut out = crate::rdb::serialised(lzf, |w| {
+            for library in libraries {
+                w.raw(&[FUNCTION]);
+                w.string(library.code.as_bytes());
+            }
+        });
+        out.extend_from_slice(&spec.rdb_version.to_le_bytes());
+        let crc = crate::rdb::crc64(0, &out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
     }
 
     pub(super) fn dump_cmd(&mut self, spec: &DumpSpec, args: &[Bytes]) -> Done {

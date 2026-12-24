@@ -316,10 +316,50 @@ fn intset(mut values: Vec<i64>) -> Vec<u8> {
     out
 }
 
-/// Bytes a quicklist node may hold for a negative `list-max-listpack-size`.
-fn node_bytes(fill: i64) -> usize {
-    let class = fill.saturating_neg().clamp(1, 5);
-    4096usize << (class - 1)
+/// The nodes of a list built by pushing at its tail, under `list-max-listpack-size` `fill`:
+/// a count limit when positive, else a size class. An element too large for a node is one of
+/// its own, held as it is (`true`), not packed.
+pub(crate) fn list_nodes<'a>(
+    items: impl Iterator<Item = &'a [u8]>,
+    fill: i64,
+) -> Vec<(bool, Vec<&'a [u8]>)> {
+    let (limit, count_limit) = match usize::try_from(fill) {
+        Ok(n) if n > 0 => (8192usize, n),
+        _ => (
+            4096usize << (fill.saturating_neg().clamp(1, 5) - 1),
+            usize::MAX,
+        ),
+    };
+    // Bytes of an empty listpack.
+    const EMPTY: usize = 7;
+    let mut nodes: Vec<(bool, Vec<&[u8]>)> = Vec::new();
+    // Bytes of the node being filled; none after an element held by itself.
+    let mut open: Option<usize> = None;
+    for item in items {
+        if item.len() > limit {
+            nodes.push((true, vec![item]));
+            open = None;
+            continue;
+        }
+        let entry = listpack(std::iter::once(item)).len().saturating_sub(EMPTY);
+        // The first node is the listpack the list was converted from, which took elements
+        // while its bytes and theirs fitted; later nodes also leave the server's margin.
+        let margin = if nodes.len() > 1 { 8 } else { 0 };
+        match (open, nodes.last_mut()) {
+            (Some(bytes), Some((_, node)))
+                if bytes.saturating_add(item.len()).saturating_add(margin) <= limit
+                    && node.len() < count_limit =>
+            {
+                node.push(item);
+                open = Some(bytes.saturating_add(entry));
+            }
+            _ => {
+                nodes.push((false, vec![item]));
+                open = Some(EMPTY.saturating_add(entry));
+            }
+        }
+    }
+    nodes
 }
 
 /// A type byte, then the key when the value goes into a dump of the keyspace.
@@ -409,39 +449,7 @@ fn write_compact(o: &mut Out<'_>, c: &CompactLimits, key: Option<&[u8]>, data: &
             if items.is_empty() {
                 return false;
             }
-            // Nodes filled from the head: by entry count, or by listpack size. An element
-            // too large for a node is one of its own, not packed.
-            let large = |x: &Bytes| {
-                c.list_max_listpack_size <= 0 && x.len() > node_bytes(c.list_max_listpack_size)
-            };
-            let mut nodes: Vec<(bool, Vec<&[u8]>)> = Vec::new();
-            let mut cur: Vec<&[u8]> = Vec::new();
-            let mut cur_bytes = 7usize;
-            for x in items {
-                if large(x) {
-                    if !cur.is_empty() {
-                        nodes.push((false, std::mem::take(&mut cur)));
-                        cur_bytes = 7;
-                    }
-                    nodes.push((true, vec![&x[..]]));
-                    continue;
-                }
-                let entry = x.len().saturating_add(11);
-                let full = if c.list_max_listpack_size > 0 {
-                    i64::try_from(cur.len()).unwrap_or(i64::MAX) >= c.list_max_listpack_size
-                } else {
-                    cur_bytes.saturating_add(entry) > node_bytes(c.list_max_listpack_size)
-                };
-                if full && !cur.is_empty() {
-                    nodes.push((false, std::mem::take(&mut cur)));
-                    cur_bytes = 7;
-                }
-                cur.push(&x[..]);
-                cur_bytes = cur_bytes.saturating_add(entry);
-            }
-            if !cur.is_empty() {
-                nodes.push((false, cur));
-            }
+            let nodes = list_nodes(items.iter().map(|x| &x[..]), c.list_max_listpack_size);
             head(o, 18, key);
             o.usize_len(nodes.len());
             for (plain, n) in nodes {

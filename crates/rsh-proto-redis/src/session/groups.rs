@@ -1020,15 +1020,17 @@ impl Session {
             }
             i += 2;
         }
+        // Said before the key is looked at.
+        if id < deleted {
+            return self.gerr(&g.xsetid_below_given, canon, args, &[]);
+        }
         let key = arg(args, 1).to_vec();
         let r = self.stream_change(&key, 0, |s| {
             let Some(s) = s else {
                 return (Some(&p.errors.no_such_key), 0, 0);
             };
             let top = s.entries.keys().next_back().copied();
-            let refused = if deleted != StreamId::MIN && id < deleted {
-                Some(&g.xsetid_below_given)
-            } else if id < s.max_deleted {
+            let refused = if id < s.max_deleted {
                 Some(&g.xsetid_below_deleted)
             } else if top.is_some_and(|t| id < t) {
                 Some(&g.xsetid_below_top)
@@ -1066,39 +1068,61 @@ impl Session {
         ack: bool,
     ) -> Done {
         let p = Arc::clone(&self.p);
-        let mut policy = None;
-        let mut i = if ack { 3 } else { 2 };
-        let mut ids = Vec::new();
-        loop {
-            match upper(arg(args, i)).as_str() {
-                "IDS" if i + 1 < args.len() => {
-                    let Some(n) = parse_int(arg(args, i + 1)).filter(|n| *n > 0) else {
-                        return self.gerr(&g.numids_positive, canon, args, &[]);
-                    };
-                    let rest = args.get(i + 2..).unwrap_or(&[]);
-                    if usize::try_from(n).ok() != Some(rest.len()) {
-                        return self.gerr(&g.numids_mismatch, canon, args, &[]);
-                    }
-                    for a in rest {
-                        let Some(id) = StreamId::parse(a, 0) else {
-                            return Done::reply(self.err(&spec.id_invalid, canon, args));
-                        };
-                        ids.push(id);
-                    }
-                    break;
-                }
-                word => match ref_policy(word) {
-                    Some(x) if policy.is_none() => {
-                        policy = Some(x);
-                        i += 1;
-                    }
-                    _ => return Done::reply(self.err(&p.errors.syntax, canon, args)),
-                },
-            }
-        }
-        let policy = policy.unwrap_or_default();
         let key = arg(args, 1).to_vec();
         let name = ack.then(|| arg(args, 2).to_vec());
+        // The key is looked at before the options: its type, then whether it (and the
+        // group) exist at all, in which case no identifier is read.
+        let there = match self.speek(&key, |s| {
+            s.is_some_and(|s| {
+                name.as_ref()
+                    .is_none_or(|n| s.groups.iter().any(|x| x.name == n.as_slice()))
+            })
+        }) {
+            Ok(there) => there,
+            Err(e) => return self.kind(e, canon, args),
+        };
+        let mut policy = None;
+        let mut found = None;
+        let mut i = if ack { 3 } else { 2 };
+        // `IDS` may stand anywhere among the policy, and again: the last one counts.
+        while i < args.len() {
+            let word = upper(arg(args, i));
+            if word == "IDS" && i + 1 < args.len() {
+                let Some(n) = parse_int(arg(args, i + 1)).filter(|n| *n > 0) else {
+                    return self.gerr(&g.numids_positive, canon, args, &[]);
+                };
+                let n = usize::try_from(n).unwrap_or(usize::MAX);
+                if n > args.len() - (i + 2) {
+                    return self.gerr(&g.numids_mismatch, canon, args, &[]);
+                }
+                found = Some((i + 2, n));
+                i += 2 + n;
+            } else if policy.is_none() && ref_policy(&word).is_some() {
+                policy = ref_policy(&word);
+                i += 1;
+            } else {
+                return Done::reply(self.err(&p.errors.syntax, canon, args));
+            }
+        }
+        let Some((start, n)) = found else {
+            return Done::reply(self.err(&p.errors.syntax, canon, args));
+        };
+        let replies = |out: Vec<i64>| {
+            Done::reply(Reply::V(Value::Array(
+                out.into_iter().map(Value::Integer).collect(),
+            )))
+        };
+        if !there {
+            return replies(vec![-1; n]);
+        }
+        let mut ids = Vec::with_capacity(n);
+        for a in args.iter().skip(start).take(n) {
+            let Some(id) = StreamId::parse(a, 0) else {
+                return Done::reply(self.err(&spec.id_invalid, canon, args));
+            };
+            ids.push(id);
+        }
+        let policy = policy.unwrap_or_default();
         let r = self.stream_change(&key, 0, |s| {
             let mut removed = 0usize;
             let Some(s) = s else {
@@ -1118,28 +1142,25 @@ impl Session {
                             return -1;
                         }
                         removed += PENDING_BYTES;
-                        if !s.entries.contains_key(&id) {
-                            return 1;
-                        }
-                    } else if !s.entries.contains_key(&id) {
-                        return -1;
+                    }
+                    // References go, and hold an entry, whether it is still there or not.
+                    if policy == RefPolicy::Delete {
+                        removed += s.drop_references(id);
                     }
                     if policy == RefPolicy::Acked && s.referenced(id) {
                         return 2;
                     }
-                    removed += s.remove(id).unwrap_or(0);
-                    if policy == RefPolicy::Delete {
-                        removed += s.drop_references(id);
+                    if !s.entries.contains_key(&id) {
+                        return if ack { 1 } else { -1 };
                     }
+                    removed += s.remove(id).unwrap_or(0);
                     1
                 })
                 .collect();
             (out, 0, removed)
         });
         match r {
-            Ok(out) => Done::reply(Reply::V(Value::Array(
-                out.into_iter().map(Value::Integer).collect(),
-            ))),
+            Ok(out) => replies(out),
             Err(e) => self.kind(e, canon, args),
         }
     }

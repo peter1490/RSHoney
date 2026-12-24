@@ -231,6 +231,105 @@ impl HashValue {
     }
 }
 
+/// Pairs written one after another into a hash, where a field written again loses its expiry
+/// on the spot and, in the compact form, goes behind the fields that still have one. The
+/// fields keep their positions until [`Rewrite::finish`], so an index over them stays good;
+/// the order they end in is followed here.
+pub(crate) struct Rewrite {
+    next: Vec<usize>,
+    prev: Vec<usize>,
+    head: usize,
+    tail: usize,
+}
+
+/// No position.
+const END: usize = usize::MAX;
+
+impl Rewrite {
+    /// A hash of `len` fields about to be written.
+    pub(crate) fn new(len: usize) -> Self {
+        let mut order = Self {
+            next: Vec::with_capacity(len),
+            prev: Vec::with_capacity(len),
+            head: END,
+            tail: END,
+        };
+        for _ in 0..len {
+            order.appended();
+        }
+        order
+    }
+
+    /// A field was pushed at the end of the hash.
+    pub(crate) fn appended(&mut self) {
+        let at = self.next.len();
+        self.next.push(END);
+        self.prev.push(END);
+        self.link_last(at);
+    }
+
+    fn link_last(&mut self, at: usize) {
+        if let Some(p) = self.prev.get_mut(at) {
+            *p = self.tail;
+        }
+        if let Some(n) = self.next.get_mut(at) {
+            *n = END;
+        }
+        match self.next.get_mut(self.tail) {
+            Some(n) => *n = at,
+            None => self.head = at,
+        }
+        self.tail = at;
+    }
+
+    fn unlink(&mut self, at: usize) {
+        let prev = self.prev.get(at).copied().unwrap_or(END);
+        let next = self.next.get(at).copied().unwrap_or(END);
+        match self.next.get_mut(prev) {
+            Some(n) => *n = next,
+            None => self.head = next,
+        }
+        match self.prev.get_mut(next) {
+            Some(p) => *p = prev,
+            None => self.tail = prev,
+        }
+    }
+
+    /// The field at `at` was written again: its expiry goes, and it moves to the end when
+    /// what follows it expires.
+    pub(crate) fn written_again(&mut self, h: &mut HashValue, at: usize) {
+        let Some((field, _)) = h.fields.get(at) else {
+            return;
+        };
+        if h.expiry.remove(field).is_none() {
+            return;
+        }
+        let next = self.next.get(at).copied().unwrap_or(END);
+        if h.fields
+            .get(next)
+            .is_some_and(|(f, _)| h.expiry.contains_key(f))
+        {
+            self.unlink(at);
+            self.link_last(at);
+        }
+    }
+
+    /// Puts the fields in the order followed, when the hash is compact (`ordered`).
+    pub(crate) fn finish(self, h: &mut HashValue, ordered: bool) {
+        if !ordered || self.next.len() != h.fields.len() {
+            return;
+        }
+        let mut held: Vec<Option<(Bytes, Bytes)>> = h.fields.drain(..).map(Some).collect();
+        let mut at = self.head;
+        while let Some(pair) = held.get_mut(at) {
+            h.fields.extend(pair.take());
+            at = self.next.get(at).copied().unwrap_or(END);
+        }
+        // Nothing is left out by a whole order; nothing is lost if it were not.
+        h.fields.extend(held.into_iter().flatten());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -15,24 +15,15 @@ use replay::*;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
-/// `MEMORY USAGE` of an encoding the persona's model does not cover: the engine records a
-/// miss.
-const UNMODELLED: &str = "memory of a B-tree sorted set is not modelled";
-
 /// The S15 survey ran on an x86_64 reference; the persona's machine is arm64.
 const LONG_DOUBLE: &str = "x86_64 prints its 80-bit long double, the persona's arm64 the decimal";
 
 /// Differences that are known and why, as `(transcript position, cause)`.
 fn known() -> &'static [(&'static str, &'static str)] {
     &[
-        ("s6/more.json/encodings[5].memory", UNMODELLED),
         (
             "s6/zmore.json/zset_more[17]",
             "SCAN order follows the reference's randomly seeded hash table",
-        ),
-        (
-            "s6/more.json/floats[51]",
-            "beyond 2^63 the reference prints Grisu2 digits that are not the shortest",
         ),
         (
             "s6/ro.json/readonly[1]",

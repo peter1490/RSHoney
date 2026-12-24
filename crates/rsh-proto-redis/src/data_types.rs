@@ -100,6 +100,9 @@ pub struct LuaSpec {
     pub globals: Vec<String>,
     /// The fields of the globals that are tables, by name.
     pub libraries: std::collections::BTreeMap<String, Vec<String>>,
+    /// The members of libraries that are texts, by `library.member`.
+    #[serde(default)]
+    pub constants: std::collections::BTreeMap<String, String>,
     /// The fields of `redis`, the only global, while a library loads.
     pub load_redis: Vec<String>,
     /// The flags of a function and of a script's first line.
@@ -135,6 +138,169 @@ pub struct LuaSpec {
     pub server: LuaServerSpec,
     /// The errors of `redis.register_function`.
     pub register: LuaRegisterSpec,
+    /// The integer a script's reply makes of a number that is no 64-bit integer (the
+    /// conversion of the reference's processor). Optional: such a script is a miss.
+    #[serde(default)]
+    pub out_of_range_integer: Option<i64>,
+    /// What the library functions say. Optional: a function that needs a text the persona
+    /// lacks is a miss.
+    #[serde(default)]
+    pub functions: Option<LuaLibrarySpec>,
+}
+
+/// What the library functions of the sandbox answer and refuse.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaLibrarySpec {
+    /// `tostring` of a table, a function or `cjson.null`: `{type}`.
+    pub opaque: String,
+    /// The 48 bits of the generator of `math.random` when the server starts. It is one for
+    /// every script of the server.
+    pub random_state: u64,
+    /// An empty interval of `math.random`.
+    pub empty_interval: String,
+    /// `math.random` with more than two arguments.
+    pub random_arguments: String,
+    /// `tostring()`.
+    pub value_expected: String,
+    /// `setmetatable` with a second argument that is neither a table nor `nil`.
+    pub metatable_type: String,
+    /// `setmetatable` over a metatable that has `__metatable`.
+    pub protected_metatable: String,
+    /// `collectgarbage` with an option it does not know: `{option}`.
+    pub invalid_option: String,
+    /// `table.setn`.
+    pub setn: String,
+    /// `cjson`.
+    pub json: LuaJsonSpec,
+    /// `cmsgpack`.
+    pub msgpack: LuaMsgpackSpec,
+    /// `struct`.
+    pub structure: LuaStructSpec,
+}
+
+/// The errors of `cjson`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaJsonSpec {
+    /// `encode` or `decode` with another number of arguments than one.
+    pub arguments: String,
+    /// An array with too few of its places taken.
+    pub sparse: String,
+    /// A key that is neither text nor number: `{type}`.
+    pub key: String,
+    /// A value that has no form: `{type}`.
+    pub value: String,
+    /// An infinity or a NaN.
+    pub number: String,
+    /// Tables nested deeper than `max_depth`: `{depth}`.
+    pub depth: String,
+    /// Deepest nesting of `encode` and `decode`.
+    pub max_depth: u32,
+    /// A text that does not read: `{expected}`, `{found}`, `{at}`.
+    pub parse: String,
+    /// Too deep a text: `{depth}`, `{at}`.
+    pub nested: String,
+    /// A text of two or four bytes a character.
+    pub encoding: String,
+    /// What `{expected}` is.
+    pub expected: LuaJsonExpected,
+    /// What `{found}` is.
+    pub found: LuaJsonFound,
+}
+
+/// What a JSON text should have held.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaJsonExpected {
+    pub value: String,
+    pub end: String,
+    pub key: String,
+    pub colon: String,
+    pub object_next: String,
+    pub array_next: String,
+}
+
+/// What a JSON text held instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaJsonFound {
+    pub object_start: String,
+    pub object_end: String,
+    pub array_start: String,
+    pub array_end: String,
+    pub string: String,
+    pub number: String,
+    pub boolean: String,
+    pub null: String,
+    pub colon: String,
+    pub comma: String,
+    pub end: String,
+    pub bad_token: String,
+    pub bad_number: String,
+    pub bad_escape: String,
+    pub bad_unicode: String,
+    pub unfinished_string: String,
+}
+
+/// The errors of `cmsgpack`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaMsgpackSpec {
+    /// `pack` of nothing.
+    pub empty: String,
+    /// An object cut short.
+    pub missing: String,
+    /// A byte that starts no object.
+    pub bad: String,
+    /// Deepest table `pack` writes; one below it is written as `nil`.
+    pub max_depth: u32,
+    /// `unpack_one` or `unpack_limit` from beyond the input: `{offset}`, `{length}`.
+    pub offset: String,
+    /// A negative offset or limit: `{offset}`, `{length}`.
+    pub request: String,
+}
+
+/// The errors of `struct`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaStructSpec {
+    /// The data ends before the format does.
+    pub short: String,
+    /// `{option}`.
+    pub option: String,
+    /// `c0` with no number before it.
+    pub size: String,
+    /// `unpack` from before the data.
+    pub offset: String,
+    /// An integer of too many bytes: `{size}`, `{limit}`.
+    pub integral: String,
+    /// `{align}`.
+    pub alignment: String,
+    /// A string shorter than `c` asks for.
+    pub string_short: String,
+    /// `s` with no NUL in the data.
+    pub unfinished: String,
+    /// `size` of an option without one: `{option}`.
+    pub unsized_option: String,
+}
+
+/// What `SCRIPT DEBUG`, `FUNCTION FLUSH` and `FUNCTION LIST` refuse.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptArgumentSpec {
+    /// `SCRIPT DEBUG` with another mode.
+    pub debug_mode: ReplySpec,
+    /// `FUNCTION FLUSH` with another mode.
+    pub flush_mode: ReplySpec,
+    /// `FUNCTION FLUSH` with too many arguments (`{arg}`: the subcommand as sent).
+    pub syntax: ReplySpec,
+    /// `FUNCTION LIST` with a word it does not take (`{arg}`).
+    pub unknown_argument: ReplySpec,
+    /// `FUNCTION LIST LIBRARYNAME` with no name.
+    pub library_name: ReplySpec,
+    /// `FUNCTION RESTORE` with a policy that is none, read before the payload.
+    pub restore_policy: ReplySpec,
 }
 
 /// Refusals of the `#!` line.
@@ -209,6 +375,10 @@ pub struct LuaRuntimeSpec {
     pub index: String,
     /// `{what}`.
     pub call: String,
+    /// The handler of `xpcall` failed, or is no function. Optional: that is a miss without
+    /// it.
+    #[serde(default)]
+    pub error_in_handling: Option<String>,
     /// `{what}`.
     pub arithmetic: String,
     /// `{what}`.
@@ -388,6 +558,9 @@ pub struct CoreSpec {
     pub already_master: ReplySpec,
     /// `SCRIPT FLUSH` with an unknown option.
     pub flush_option: ReplySpec,
+    /// Refusals of other arguments of `SCRIPT` and `FUNCTION`. Optional: the miss.
+    #[serde(default)]
+    pub script_arguments: Option<Box<ScriptArgumentSpec>>,
     /// `SCRIPT KILL` and `FUNCTION KILL` with no script running.
     pub notbusy: ReplySpec,
     // Databases.
@@ -723,6 +896,18 @@ pub struct StreamSpec {
     pub maxlen_negative: ReplySpec,
     /// `LIMIT` without `~`.
     pub limit_without_approx: ReplySpec,
+    /// `LIMIT` below zero. Optional; absent: the not-an-integer reply.
+    #[serde(default)]
+    pub limit_negative: Option<ReplySpec>,
+    /// `MAXLEN` or `MINID` a second time. Optional; absent: the syntax error.
+    #[serde(default)]
+    pub maxlen_and_minid: Option<ReplySpec>,
+    /// A `LIMIT` above zero with no `MAXLEN` or `MINID`. Optional; absent: the syntax error.
+    #[serde(default)]
+    pub limit_without_strategy: Option<ReplySpec>,
+    /// `XTRIM` with no `MAXLEN` or `MINID`. Optional; absent: the syntax error.
+    #[serde(default)]
+    pub trim_required: Option<ReplySpec>,
     /// Consumer groups and the commands around them. Optional; absent: streams keep no
     /// groups and `XGROUP`, `XINFO`, `XREADGROUP` and the others are not answered on a
     /// stream.
@@ -983,9 +1168,13 @@ pub struct MemoryModel {
     /// Optional: its `MEMORY USAGE` is not answered without it.
     #[serde(default)]
     pub listpackex: Option<u64>,
-    /// Hashes and sets held in hash tables (hashes without field expiry).
+    /// Hashes and sets held in hash tables.
     #[serde(default)]
     pub hashtable: Option<HashtableMemory>,
+    /// Large sorted sets, held in a tree. Optional: their `MEMORY USAGE` is not answered
+    /// without it.
+    #[serde(default)]
+    pub btree: Option<BtreeMemory>,
     /// Lists of one or more nodes. Optional: `quicklist` covers a single packed node.
     #[serde(default)]
     pub quicklist_nodes: Option<QuicklistMemory>,
@@ -1014,6 +1203,69 @@ pub struct HashtableMemory {
     pub pointer: u64,
     /// A field and value longer than this together hold the value apart.
     pub embed_max: u64,
+    /// What a field that expires adds to an entry holding both together, which stays so
+    /// while the sum is within `embed_max`. Optional: `MEMORY USAGE` of a hash with field
+    /// expiry is not answered without it and `ttl_apart`.
+    #[serde(default)]
+    pub ttl_embedded: Option<u64>,
+    /// What a field that expires adds to an entry that holds the value apart.
+    #[serde(default)]
+    pub ttl_apart: Option<u64>,
+}
+
+/// A sorted set held in a tree of packed leaves beside a hash table of its members. Fitted to
+/// members added one by one in score order: a tree of one leaf is exact for all but a few
+/// counts, a larger one for leaves of one member length. Other histories leave a real tree
+/// emptier or fuller, and a table that is being rehashed is not counted twice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BtreeMemory {
+    /// Bytes of a bucket of the table; there is a power of two of them.
+    pub bucket: u64,
+    /// Members a bucket holds.
+    pub bucket_entries: u64,
+    /// Fewest buckets.
+    pub min_buckets: u64,
+    /// Bytes of a member in a leaf besides the member.
+    pub entry: u64,
+    /// A member of so many bytes or more is allocated by itself.
+    pub apart_from: u64,
+    /// Bytes of a leaf that such a member takes.
+    pub apart_entry: u64,
+    /// Most bytes of a leaf.
+    pub leaf_bytes: u64,
+    /// Most members of a leaf.
+    pub leaf_entries: u64,
+    /// Bytes of a full leaf besides its members.
+    pub leaf_header: u64,
+    /// The only leaf of a tree is allocated as it fills. Its need is its members, one byte
+    /// per `growth_group` of them and `growth_header`; when that no longer fits, the next
+    /// allocation has `growth_spare` bytes to spare.
+    pub growth_group: u64,
+    /// See `growth_group`.
+    pub growth_header: u64,
+    /// See `growth_group`.
+    pub growth_spare: u64,
+    /// One leaf of several is a size class above the others when theirs, under so many
+    /// bytes, has less than `special_slack` to spare.
+    pub special_under: u64,
+    /// See `special_under`.
+    pub special_slack: u64,
+    /// Bytes of a tree of one leaf besides the leaf and the table.
+    pub single: u64,
+    /// Bytes of a tree of more leaves besides the table, the leaves after the first and the
+    /// nodes above them.
+    pub several: u64,
+    /// `[leaves, bytes]`: from so many leaves on, the nodes above them take so many bytes.
+    pub inner: Vec<(u64, u64)>,
+    /// Leaves for which the last step of `inner` is one `inner_bytes` more.
+    pub inner_leaves: u64,
+    /// See `inner_leaves`.
+    pub inner_bytes: u64,
+    /// The nodes are listed in an array that doubles, past so many of them.
+    pub pointers_from: u64,
+    /// Bytes of a place in that array.
+    pub pointer: u64,
 }
 
 /// The parts of a list of nodes besides what the nodes hold.

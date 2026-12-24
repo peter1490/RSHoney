@@ -168,6 +168,11 @@ fn check_name(body: &str, allow: bool, spec: &AclSpec, p: &RedisPersona) -> Resu
     Ok(())
 }
 
+/// A byte no key or channel pattern may hold.
+fn is_space_or_nul(b: u8) -> bool {
+    matches!(b, b'\0' | b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
+}
+
 /// `%R~x`, `%W~x`, `%RW~x`: the pattern as the server stores it.
 fn key_pattern(text: &str) -> Result<String, Refused> {
     let (mut read, mut write) = (false, false);
@@ -193,6 +198,9 @@ fn key_pattern(text: &str) -> Result<String, Refused> {
 fn add_key(u: &mut AclUser, pattern: String, strict: bool) -> Result<(), Refused> {
     if strict && pattern != "~*" && u.keys.iter().any(|k| k == "~*") {
         return Err(Refused::KeyAfterAll);
+    }
+    if strict && pattern.bytes().any(is_space_or_nul) {
+        return Err(Refused::Syntax);
     }
     push_unique(&mut u.keys, pattern);
     Ok(())
@@ -428,17 +436,29 @@ fn apply_rule(
                 if strict && u.channels.iter().any(|c| c == "&*") && text != "&*" {
                     return Err(Refused::PatternAfterAll);
                 }
+                if strict && text.bytes().any(is_space_or_nul) {
+                    return Err(Refused::Syntax);
+                }
                 push_unique(&mut u.channels, text);
             }
-            Some(b'+') | Some(b'-') if rule.len() > 1 => {
-                let body = text.get(1..).unwrap_or("").to_owned();
+            Some(sign @ (b'+' | b'-')) if rule.len() > 1 => {
+                // Commands, categories and first arguments are compared without case, and
+                // listed in lower case.
+                let body = text.get(1..).unwrap_or("").to_ascii_lowercase();
                 if strict {
-                    check_name(&body, text.starts_with('+'), spec, p)?;
+                    check_name(&body, *sign == b'+', spec, p)?;
                 }
-                // A later rule for the same command replaces the earlier one.
-                u.commands.retain(|c| c.get(1..) != Some(body.as_str()));
-                u.commands.push(text);
+                // A later rule replaces the earlier ones of the same name, and the rule of a
+                // command those of its subcommands and first arguments.
+                u.commands.retain(|c| {
+                    !c.get(1..).is_some_and(|old| {
+                        old.strip_prefix(body.as_str())
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('|'))
+                    })
+                });
+                u.commands.push(format!("{}{body}", char::from(*sign)));
             }
+            Some(b'+' | b'-') if strict => return Err(Refused::UnknownName),
             Some(b'(') if strict => {
                 let Some(inner) = rule.get(1..).and_then(|r| r.strip_suffix(b")")) else {
                     return Err(Refused::Unmatched);
@@ -1003,7 +1023,9 @@ impl Session {
                     .filter(|_| spec.rule_errors.is_none());
                 return match by_kind.or(fallback) {
                     Some(r) => {
-                        let v: Vars = vec![("arg", raw_text(rule))];
+                        // The server writes the rule as a C string: up to its first null byte.
+                        let shown = rule.split(|&c| c == 0).next().unwrap_or_default();
+                        let v: Vars = vec![("arg", raw_text(shown))];
                         Done::reply(self.err_with(r, canon, args, v))
                     }
                     None => self.miss(canon, args),
@@ -1064,15 +1086,20 @@ impl Session {
     fn acl_log(&mut self, spec: &AclSpec, canon: &str, args: &[Bytes]) -> Option<Done> {
         let log = spec.log.clone()?;
         let p = Arc::clone(&self.p);
+        if args.len() > 3 {
+            let spec = &p.data_types.core.as_ref()?.subcommand_arity;
+            return Some(Done::reply(self.err(spec, canon, args)));
+        }
         let n = match args.get(2) {
             None => log.default_count,
             Some(a) if a.eq_ignore_ascii_case(b"RESET") => {
                 self.with_state(|s| s.acl_log.clear());
                 return Some(Done::reply(self.ok()));
             }
+            // A count below zero asks for none.
             Some(a) => match parse_int(a) {
-                Some(n) if n >= 0 => usize::try_from(n).unwrap_or(usize::MAX),
-                _ => return Some(Done::reply(self.err(&p.errors.not_integer, canon, args))),
+                Some(n) => usize::try_from(n).unwrap_or(0),
+                None => return Some(Done::reply(self.err(&p.errors.not_integer, canon, args))),
             },
         };
         let now = self.now_ms();

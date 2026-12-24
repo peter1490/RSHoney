@@ -9,14 +9,17 @@
 mod interp;
 mod json;
 mod lex;
+mod pack;
 mod parse;
 mod pattern;
 mod stdlib;
 mod value;
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use bytes::Bytes;
+use rsh_base::Env;
 
 use crate::data_types::LuaSpec;
 use crate::resp::Value;
@@ -26,12 +29,27 @@ pub(crate) use parse::{Fault, Kind};
 use value::{Table, Val, format_g};
 
 /// The budget of one run.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Limits {
-    /// Statements and expressions evaluated.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits<'a> {
+    /// Statements and expressions evaluated, and the work charged as such.
     pub steps: u64,
     /// Bytes allocated.
     pub memory: usize,
+    /// When the run has to end whatever it has used of the rest.
+    pub clock: Option<Clock<'a>>,
+}
+
+/// A deadline on the monotonic clock of an environment.
+#[derive(Clone, Copy)]
+pub(crate) struct Clock<'a> {
+    pub env: &'a dyn Env,
+    pub until: Duration,
+}
+
+impl Clock<'_> {
+    fn expired(self) -> bool {
+        self.env.monotonic() >= self.until
+    }
 }
 
 /// The parser and the evaluator recurse as deep as the script nests (200 levels, each several
@@ -72,6 +90,9 @@ pub(crate) trait Host {
     fn call(&mut self, args: Vec<Bytes>) -> Result<Value, Refusal>;
     /// Whether the connection's user may run this command (`redis.acl_check_cmd`).
     fn allowed(&mut self, args: &[Bytes]) -> Result<bool, Refusal>;
+    /// The state of the generator of `math.random`, `None` as the server started.
+    fn random_state(&mut self) -> Option<u64>;
+    fn set_random_state(&mut self, state: u64);
 }
 
 /// How a run ended.
@@ -256,8 +277,14 @@ impl Interp<'_> {
             Val::Nil => {}
             Val::Table(t) => {
                 let table = self.get_table(t)?;
-                let items = table.array.clone();
-                for item in items.iter().take(16) {
+                let mut items = Vec::new();
+                for i in 1..=16u32 {
+                    match table.get(&Val::Num(f64::from(i))) {
+                        Val::Nil => break,
+                        item => items.push(item),
+                    }
+                }
+                for item in &items {
                     let flag = match item {
                         Val::Str(s) => String::from_utf8_lossy(s).into_owned(),
                         _ => return Err(Fail::Unsupported),
@@ -318,11 +345,18 @@ fn library(it: &mut Interp<'_>, name: &str, fields: &[String]) -> Run<usize> {
             ("redis", "REDIS_VERSION") => Val::str(&it.spec.version),
             ("redis", "REDIS_VERSION_NUM") => Val::Num(f64::from(version_number(&it.spec.version))),
             ("cjson", "null") => Val::Null,
-            _ => Val::Builtin(Rc::from(format!("{name}.{field}"))),
+            _ => {
+                let at = format!("{name}.{field}");
+                match it.spec.constants.get(&at) {
+                    Some(text) => Val::str(text),
+                    None => Val::Builtin(Rc::from(at)),
+                }
+            }
         };
         t.set(&Val::str(field), value);
     }
     t.readonly = true;
+    t.unordered = true;
     it.table(t)
 }
 
@@ -330,11 +364,8 @@ fn library(it: &mut Interp<'_>, name: &str, fields: &[String]) -> Run<usize> {
 /// that loads.
 fn environment(it: &mut Interp<'_>, loading: bool, arguments: Option<[&[Bytes]; 2]>) -> Run<()> {
     let spec = it.spec;
-    let mut globals = Table {
-        readonly: true,
-        strict: true,
-        ..Table::default()
-    };
+    let mut globals = Table::default();
+    (globals.readonly, globals.strict, globals.unordered) = (true, true, true);
     if loading {
         let id = library(it, "redis", &spec.load_redis)?;
         if let Some(t) = it.tables.get_mut(id) {
@@ -378,6 +409,9 @@ fn environment(it: &mut Interp<'_>, loading: bool, arguments: Option<[&[Bytes]; 
     Ok(())
 }
 
+/// 2⁶³: what a 64-bit integer holds is below it and at least its negation.
+const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+
 /// What the server makes of the value a script returns.
 fn reply(it: &mut Interp<'_>, v: &Val, depth: u32) -> Run<Value> {
     it.step(1)?;
@@ -388,9 +422,9 @@ fn reply(it: &mut Interp<'_>, v: &Val, depth: u32) -> Run<Value> {
         Val::Nil | Val::Function(_) | Val::Builtin(_) | Val::Null => Value::NullBulk,
         Val::Bool(true) => Value::Integer(1),
         Val::Bool(false) => Value::NullBulk,
-        Val::Num(n) if n.is_finite() && n.abs() < 9.2e18 => Value::Integer(*n as i64),
-        // What an infinity or a NaN becomes depends on the processor.
-        Val::Num(_) => return Err(Fail::Unsupported),
+        Val::Num(n) if (-TWO_63..TWO_63).contains(n) => Value::Integer(*n as i64),
+        // What a larger number, an infinity or a NaN becomes depends on the processor.
+        Val::Num(_) => Value::Integer(it.spec.out_of_range_integer.ok_or(Fail::Unsupported)?),
         Val::Str(s) => {
             it.charge(s.len())?;
             Value::Bulk(Bytes::copy_from_slice(s))
@@ -420,7 +454,7 @@ fn reply(it: &mut Interp<'_>, v: &Val, depth: u32) -> Run<Value> {
                     continue;
                 };
                 let m = it.get_table(m)?;
-                if !m.ordered() {
+                if m.unordered {
                     return Err(Fail::Unsupported);
                 }
                 let mut pairs = Vec::new();
@@ -512,7 +546,7 @@ fn finish(it: &mut Interp<'_>, result: Run<Vec<Val>>, name: &str) -> Outcome {
 pub(crate) fn run(
     spec: &LuaSpec,
     host: &mut (dyn Host + Send),
-    limits: Limits,
+    limits: Limits<'_>,
     source: &[u8],
     arguments: [&[Bytes]; 2],
     sha: &str,
@@ -572,7 +606,7 @@ fn load_into(it: &mut Interp<'_>, chunk: &Chunk) -> Result<(), LoadFailure> {
 pub(crate) fn load(
     spec: &LuaSpec,
     host: &mut (dyn Host + Send),
-    limits: Limits,
+    limits: Limits<'_>,
     source: &[u8],
 ) -> Result<Vec<Registration>, LoadFailure> {
     on_own_stack(move || {
@@ -591,7 +625,7 @@ pub(crate) fn load(
 pub(crate) fn call(
     spec: &LuaSpec,
     host: &mut (dyn Host + Send),
-    limits: Limits,
+    limits: Limits<'_>,
     source: &[u8],
     name: &str,
     arguments: [&[Bytes]; 2],
@@ -652,6 +686,12 @@ mod tests {
     struct Echo;
 
     impl Host for Echo {
+        fn random_state(&mut self) -> Option<u64> {
+            None
+        }
+
+        fn set_random_state(&mut self, _: u64) {}
+
         fn allowed(&mut self, args: &[Bytes]) -> Result<bool, Refusal> {
             Ok(!args.is_empty())
         }
@@ -664,9 +704,10 @@ mod tests {
         }
     }
 
-    const LIMITS: Limits = Limits {
+    const LIMITS: Limits<'static> = Limits {
         steps: 200_000,
         memory: 1 << 20,
+        clock: None,
     };
 
     fn eval(spec: &LuaSpec, source: &[u8]) -> Outcome {
@@ -703,6 +744,58 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    /// A clock that is at a fixed time.
+    struct At(Duration);
+
+    impl Env for At {
+        fn now(&self) -> std::time::SystemTime {
+            std::time::SystemTime::UNIX_EPOCH
+        }
+        fn monotonic(&self) -> Duration {
+            self.0
+        }
+        fn fill_random(&self, buf: &mut [u8]) {
+            buf.fill(0);
+        }
+    }
+
+    /// Past the deadline a script ends, whatever it has left of its budget.
+    #[test]
+    fn the_clock_ends_a_run() {
+        let spec = spec();
+        let now = At(Duration::from_secs(2));
+        let run_until = |until, source: &str| {
+            let limits = Limits {
+                steps: u64::MAX,
+                memory: usize::MAX,
+                clock: Some(Clock { env: &now, until }),
+            };
+            run(spec, &mut Echo, limits, source.as_bytes(), [&[], &[]], "0")
+        };
+        let past = Duration::from_secs(1);
+        assert_eq!(run_until(past, "while true do end"), Outcome::Budget);
+        assert_eq!(
+            run_until(past, "return redis.call('ping')"),
+            Outcome::Budget
+        );
+        assert_eq!(
+            run_until(Duration::from_secs(3), "return 1"),
+            Outcome::Reply(Value::Integer(1))
+        );
+    }
+
+    /// Names are found whatever their length, and a variable read deep inside many is charged.
+    #[test]
+    fn names_are_compared_once_per_name() {
+        let spec = spec();
+        let long = "n".repeat(20_000);
+        let source = format!("local {long} = 1 local function f() return {long} end return f()");
+        assert_eq!(
+            eval(spec, source.as_bytes()),
+            Outcome::Reply(Value::Integer(1))
+        );
     }
 
     /// Scripts written to use up time, memory or stack end without an answer or with an error.
@@ -747,15 +840,44 @@ mod tests {
             "return tostring(string.rep('a', 1000000) == string.rep('a', 1000000))",
             "while true do local s = string.upper(string.rep('a', 900000)) end",
             "while true do local x = #string.rep('a', 900000):lower() end",
+            // Work whose size the script chooses, asked for by one step each time.
+            "local p = '[' .. string.rep('a', 20000) .. ']' local s = string.rep('b', 90000) return string.find(s, p)",
+            "local p = '[' .. string.rep('a', 20000) .. ']' local s = string.rep('b', 90000) for i = 1, 20 do string.find(s, p) end return 1",
+            "local p = '[' .. string.rep('a', 20000) .. ']' local s = string.rep('b', 2000) for i = 1, 1e9 do string.match(s, p) end",
+            "local p = '%f[' .. string.rep('a', 200000) .. ']' local s = string.rep('b', 2000) for i = 1, 1e9 do string.find(s, p) end",
+            "local s = string.rep('a', 400000) local t = {} t[1] = 1 t.x = 1 while t[s] == nil do end",
+            "local s = string.rep('a', 400000) local u = string.rep('a', 400000) while s == u do end",
+            "local s = string.rep('a', 400000) local u = string.rep('a', 400000) while s <= u do end",
+            "local s = string.rep('a', 400000) while true do local t = {[s] = 1} end",
+            "local s = string.rep(' ', 500000) .. '1' while true do local x = s + 1 end",
+            "local s = string.rep(' ', 500000) .. '1' while true do local x = tonumber(s) end",
+            "local s = string.rep('a', 500000) while true do pcall(error, s) end",
+            "local s = string.rep('a', 500000) while true do pcall(function() return _G[s] end) end",
+            "local s = string.rep('a', 500000) while true do redis.call('exists', s) end",
+            "local r = string.rep('%0', 200000) return string.gsub(string.rep('a', 100000), '()', r)",
+            "local t = {} for i = 1, 5000 do t[i] = i end for i = 1, 5000 do t[i] = nil end while true do next(t) end",
+            "local function f(...) while true do local a = ... end end f(unpack({}, 1, 7999))",
         ];
-        for source in scripts {
+        // Functions inside functions, each with all the locals it can have: a global read in
+        // the innermost one is looked for among all of them.
+        let mut nested = String::new();
+        for level in 0..14 {
+            let names: Vec<String> = (0..190).map(|i| format!("v{level}_{i}")).collect();
+            nested.push_str(&format!("local {} local function f() ", names.join(",")));
+        }
+        nested.push_str("while true do local x = redis end ");
+        nested.push_str(&"end return f() ".repeat(14));
+        for source in scripts.into_iter().chain([nested.as_str()]) {
             let started = std::time::Instant::now();
             let out = eval(spec, source.as_bytes());
             let took = started.elapsed();
+            // Without a clock, so the budget alone ends each. A build without optimisation on
+            // a loaded machine takes a tenth of this.
             assert!(
-                took < std::time::Duration::from_secs(60),
+                took < std::time::Duration::from_secs(5),
                 "{took:?} {source}"
             );
+            eprintln!("{took:>12?} {source:.100}");
             if let Outcome::Reply(v) = &out {
                 assert!(v.payload_len() <= 4 * LIMITS.memory, "{source}");
             }
@@ -887,6 +1009,10 @@ mod tests {
                 "tostring", "cjson.decode", "cjson.encode", "bit.tohex", "bit.lshift",
                 "math.fmod", "math.max", "redis.call", "redis.error_reply", "redis.log", "error",
                 "assert", "pcall", "next", "ipairs", "type", "redis.sha1hex", "redis.setresp",
+                "xpcall", "cmsgpack.pack", "cmsgpack.unpack", "cmsgpack.unpack_one",
+                "cmsgpack.unpack_limit", "struct.pack", "struct.unpack", "struct.size",
+                "setmetatable", "getmetatable", "rawget", "rawset", "math.random",
+                "math.randomseed", "math.modf", "table.maxn", "collectgarbage",
             ]),
             args in proptest::collection::vec(
                 prop_oneof![
@@ -899,6 +1025,12 @@ mod tests {
                     Just("1/0".to_owned()),
                     Just("0/0".to_owned()),
                     "[%a-z0-9\\[\\]().*+?^$ -]{0,12}".prop_map(|s| format!("[==[{s}]==]")),
+                    // Any bytes, as the payloads and formats of the parsing functions.
+                    proptest::collection::vec(any::<u8>(), 0..24).prop_map(|bytes| {
+                        let escaped: String =
+                            bytes.iter().map(|b| format!("\\{b:03}")).collect();
+                        format!("\"{escaped}\"")
+                    }),
                 ],
                 0..5,
             ),

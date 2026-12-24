@@ -607,7 +607,7 @@ impl Parser<'_> {
         self.expect("(")?;
         let mut params: Vec<Name> = Vec::new();
         if method {
-            params.push(Rc::from(&b"self"[..]));
+            params.push(self.lex.intern(b"self"));
         }
         let mut vararg = false;
         if !self.is(")") {

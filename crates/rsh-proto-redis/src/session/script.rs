@@ -1,10 +1,17 @@
 //! Scripts and functions. With `data_types.lua` they are compiled and run by [`crate::lua`];
 //! without it, the decoy answers one `return` of a literal, of an argument or of a single
 //! command, the refusals a sandbox gives, and libraries whose functions return a constant.
+//!
+//! A script takes processor time, so it takes a turn: a share of the machine runs scripts at
+//! once, whatever the number of clients, and the runtime's worker is freed while one runs.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use bytes::Bytes;
+use rsh_base::Env;
+use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::server::Prop;
 use super::{Done, Reply, Session, arg, arity_ok, bulk, has_flag, parse_int, upper};
@@ -14,6 +21,35 @@ use crate::lua::{self, LoadFailure, Refusal};
 use crate::persona::{RedisPersona, ReplySpec};
 use crate::resp::{self, Value};
 use crate::state::{FunctionLibrary, LibraryFunction};
+
+/// Scripts that run at once, in the whole process: half of the processors.
+static TURNS: LazyLock<Semaphore> = LazyLock::new(|| {
+    let processors = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    Semaphore::new((processors / 2).max(1))
+});
+
+/// Whether a command runs a script.
+pub(super) fn runs_script(canon: &str) -> bool {
+    matches!(
+        canon,
+        "eval" | "eval_ro" | "evalsha" | "evalsha_ro" | "fcall" | "fcall_ro" | "function"
+    )
+}
+
+/// The turn a script waits for, first come first served. The semaphore is never closed.
+pub(super) async fn turn() -> Option<SemaphorePermit<'static>> {
+    TURNS.acquire().await.ok()
+}
+
+/// Runs `f` where it keeps no other task waiting: a runtime of several threads hands the
+/// other tasks of this worker over first. Connections are not to be served from inside a
+/// `LocalSet`.
+pub(super) fn off_worker<T>(f: impl FnOnce() -> T) -> T {
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
 
 /// Longest script or library that is read.
 const MAX_SCRIPT: usize = 4096;
@@ -710,10 +746,19 @@ impl Session {
         })
     }
 
-    fn lua_limits(&self) -> lua::Limits {
+    /// What one script may use. The deadline is its own, or the one the scripts of a
+    /// transaction share when that comes first.
+    fn lua_limits<'e>(&self, env: &'e dyn Env) -> lua::Limits<'e> {
+        let own = env
+            .monotonic()
+            .saturating_add(Duration::from_millis(self.p.limits.max_script_ms));
         lua::Limits {
             steps: self.p.limits.max_script_steps,
             memory: self.p.limits.max_script_memory,
+            clock: Some(lua::Clock {
+                env,
+                until: self.script_until.map_or(own, |shared| own.min(shared)),
+            }),
         }
     }
 
@@ -752,7 +797,8 @@ impl Session {
         if read_only_command && flags.is_some() && !no_writes {
             return Some(Done::reply(self.err(&c.function_write_ro, canon, &[])));
         }
-        let limits = self.lua_limits();
+        let env = Arc::clone(&self.env);
+        let limits = self.lua_limits(env.as_ref());
         let (outcome, writes) = self.hosted(read_only_command || no_writes, |host| {
             lua::run(spec, host, limits, code, arguments, sha)
         });
@@ -796,12 +842,21 @@ impl Session {
                 let mut i = 2;
                 while i < args.len() {
                     match upper(arg(args, i)).as_str() {
-                        "WITHCODE" => with_code = true,
-                        "LIBRARYNAME" if i + 1 < args.len() => {
+                        "WITHCODE" if !with_code => with_code = true,
+                        "LIBRARYNAME" if pattern.is_none() && i + 1 < args.len() => {
                             pattern = args.get(i + 1);
                             i += 1;
                         }
-                        _ => return None,
+                        word => {
+                            let spec = c.script_arguments.as_ref()?;
+                            let refused = if word == "LIBRARYNAME" && pattern.is_none() {
+                                &spec.library_name
+                            } else {
+                                &spec.unknown_argument
+                            };
+                            let typed = super::lossy(arg(args, i));
+                            return Some(self.core_reply(refused, canon, args, &[&typed]));
+                        }
                     }
                     i += 1;
                 }
@@ -865,18 +920,45 @@ impl Session {
                     Done::reply(self.err(&c.library_not_found, canon, args))
                 }
             }
-            "FLUSH" if args.len() <= 3 => {
+            "FLUSH" => {
                 let mode = arg(args, 2);
+                if args.len() > 3 {
+                    let typed = super::lossy(arg(args, 1));
+                    let spec = c.script_arguments.as_ref()?;
+                    return Some(self.core_reply(&spec.syntax, canon, args, &[&typed]));
+                }
                 if args.len() == 3
                     && !mode.eq_ignore_ascii_case(b"SYNC")
                     && !mode.eq_ignore_ascii_case(b"ASYNC")
                 {
-                    return None;
+                    let spec = c.script_arguments.as_ref()?;
+                    return Some(self.core_reply(&spec.flush_mode, canon, args, &[]));
                 }
                 self.with_state(|s| s.functions.clear());
                 Done::reply(self.ok())
             }
             "KILL" if args.len() == 2 => Done::reply(self.err(&c.notbusy, canon, args)),
+            // Without a library the recorded answer is the empty payload.
+            "DUMP" if args.len() == 2 => {
+                let libraries = self.libraries();
+                let spec = c.dump.as_deref().filter(|_| !libraries.is_empty())?;
+                let payload = self.function_payload(spec, &libraries);
+                Done::reply(Reply::V(Value::Bulk(payload.into())))
+            }
+            "RESTORE" if args.len() > 4 => {
+                let typed = super::lossy(arg(args, 1));
+                let spec = c.script_arguments.as_ref()?;
+                return Some(self.core_reply(&spec.syntax, canon, args, &[&typed]));
+            }
+            "RESTORE"
+                if args.len() == 4
+                    && ![&b"APPEND"[..], b"REPLACE", b"FLUSH"]
+                        .iter()
+                        .any(|p| arg(args, 3).eq_ignore_ascii_case(p)) =>
+            {
+                let spec = c.script_arguments.as_ref()?;
+                Done::reply(self.err(&spec.restore_policy, canon, args))
+            }
             "RESTORE" if args.len() >= 3 && !crate::rdb::payload_checks(arg(args, 2)) => {
                 Done::reply(self.err(&c.restore_payload, canon, args))
             }
@@ -985,7 +1067,8 @@ impl Session {
         let (Ok(text), true) = (std::str::from_utf8(code), rest.len() <= MAX_SOURCE) else {
             return Ok(None);
         };
-        let limits = self.lua_limits();
+        let env = Arc::clone(&self.env);
+        let limits = self.lua_limits(env.as_ref());
         let (loaded, _) = self.hosted(true, |host| lua::load(spec, host, limits, rest));
         let registered = match loaded {
             Ok(r) => r,
@@ -1030,7 +1113,8 @@ impl Session {
     ) -> Option<Done> {
         let (_, rest) = metadata(library.code.as_bytes()).ok()?;
         let read_only = function.flags.iter().any(|x| x == "no-writes");
-        let limits = self.lua_limits();
+        let env = Arc::clone(&self.env);
+        let limits = self.lua_limits(env.as_ref());
         let (outcome, writes) = self.hosted(read_only, |host| {
             lua::call(spec, host, limits, rest, &function.name, arguments)
         });
@@ -1192,6 +1276,14 @@ struct ScriptHost<'a> {
 }
 
 impl lua::Host for ScriptHost<'_> {
+    fn random_state(&mut self) -> Option<u64> {
+        self.session.with_state(|s| s.lua_random)
+    }
+
+    fn set_random_state(&mut self, state: u64) {
+        self.session.with_state(|s| s.lua_random = Some(state));
+    }
+
     fn allowed(&mut self, args: &[Bytes]) -> Result<bool, Refusal> {
         let p = Arc::clone(&self.p);
         let name = upper(arg(args, 0));
@@ -1228,6 +1320,16 @@ impl lua::Host for ScriptHost<'_> {
         if !arity_ok(spec.arity, args.len()) {
             return Err(Refusal::WrongArguments);
         }
+        // A subcommand its command does not have is a command the server does not have.
+        if !spec.subcommands.is_empty()
+            && args.len() > 1
+            && !spec
+                .subcommands
+                .iter()
+                .any(|s| s.name.as_bytes().eq_ignore_ascii_case(arg(&args, 1)))
+        {
+            return Err(Refusal::UnknownCommand);
+        }
         let flags = spec
             .subcommands
             .iter()
@@ -1235,10 +1337,6 @@ impl lua::Host for ScriptHost<'_> {
             .map_or(&spec.flags, |s| &s.flags);
         if has_flag(flags, "noscript") {
             return Err(Refusal::NotAllowed);
-        }
-        // Nothing that blocks, reaches out or manages the server runs from here.
-        if has_flag(flags, "blocking") || has_flag(flags, "admin") || has_flag(flags, "module") {
-            return Err(Refusal::Unsupported);
         }
         let write = has_flag(flags, "write");
         if self.read_only && write {
@@ -1283,7 +1381,10 @@ impl lua::Host for ScriptHost<'_> {
         // A script talks to the server in RESP2 whatever the client speaks.
         let proto = std::mem::replace(&mut session.proto, 2);
         session.prop = Prop::AsSent;
+        // A command that would wait answers at once, as in a transaction.
+        session.in_script = true;
         let done = session.exec_sync(&command, &args);
+        session.in_script = false;
         session.proto = proto;
         session.log_slow(&command, &args, true, None);
         match std::mem::take(&mut session.prop) {

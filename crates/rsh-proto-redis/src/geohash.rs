@@ -150,14 +150,14 @@ fn latitude_distance(lat1: f64, lat2: f64) -> f64 {
 
 /// Metres between two positions (haversine).
 pub(crate) fn distance(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
-    let v = ((radians(lon2) - radians(lon1)) / 2.0).sin();
+    let v = libm::sin((radians(lon2) - radians(lon1)) / 2.0);
     if v == 0.0 {
         return latitude_distance(lat1, lat2);
     }
     let (a, b) = (radians(lat1), radians(lat2));
-    let u = ((b - a) / 2.0).sin();
-    let h = u * u + a.cos() * b.cos() * v * v;
-    2.0 * EARTH_RADIUS_M * h.sqrt().asin()
+    let u = libm::sin((b - a) / 2.0);
+    let h = u * u + libm::cos(a) * libm::cos(b) * v * v;
+    2.0 * EARTH_RADIUS_M * libm::asin(h.sqrt())
 }
 
 /// The shape of a search, in metres, around a centre.
@@ -251,8 +251,8 @@ pub(crate) fn ranges(centre: (f64, f64), shape: Shape) -> Vec<(f64, f64)> {
     let (lon, lat) = centre;
     let (radius, half_width, half_height) = shape.extent();
     let lat_delta = degrees(half_height / EARTH_RADIUS_M);
-    let top = degrees(half_width / EARTH_RADIUS_M / radians(lat + lat_delta).cos());
-    let bottom = degrees(half_width / EARTH_RADIUS_M / radians(lat - lat_delta).cos());
+    let top = degrees(half_width / EARTH_RADIUS_M / libm::cos(radians(lat + lat_delta)));
+    let bottom = degrees(half_width / EARTH_RADIUS_M / libm::cos(radians(lat - lat_delta)));
     let lon_delta = if lat < 0.0 { bottom } else { top };
     let (min_lon, max_lon) = (lon - lon_delta, lon + lon_delta);
     let (min_lat, max_lat) = (lat - lat_delta, lat + lat_delta);

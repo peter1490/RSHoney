@@ -124,6 +124,9 @@ pub struct ServerState {
     pub replica_of: Option<(String, String)>,
     /// Users created or changed by `ACL SETUSER`.
     pub acl_users: Vec<AclUser>,
+    /// The generator of `math.random` in scripts; `None`: as the server started.
+    #[serde(default)]
+    pub lua_random: Option<u64>,
     /// `FUNCTION LOAD`ed libraries, oldest first.
     #[serde(default)]
     pub functions: Vec<FunctionLibrary>,

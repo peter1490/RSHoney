@@ -5,8 +5,9 @@ use std::rc::Rc;
 
 use bytes::Bytes;
 
-use super::interp::{Fail, Interp, Run};
+use super::interp::{Fail, Interp, Run, STEP_ENTRIES};
 use super::json;
+use super::pack::{self, texts};
 use super::pattern::{Matcher, Piece, Refused};
 use super::value::{Table, Val, format_g, format_shortest};
 use super::{Refusal, fill};
@@ -18,14 +19,20 @@ const MAX_UNPACK: i64 = 7999;
 const PATTERN_STEPS: u64 = 100_000;
 
 /// The arguments of one call.
-struct Args<'a> {
+pub(super) struct Args<'a> {
     /// The name the function is known by.
     name: &'a str,
     values: Vec<Val>,
+    /// Not called by a line of the script, so the reference does not know the name.
+    anonymous: bool,
 }
 
 impl Args<'_> {
-    fn get(&self, i: usize) -> Val {
+    pub(super) fn count(&self) -> usize {
+        self.values.len()
+    }
+
+    pub(super) fn get(&self, i: usize) -> Val {
         self.values.get(i).cloned().unwrap_or(Val::Nil)
     }
 
@@ -33,12 +40,18 @@ impl Args<'_> {
         !matches!(self.values.get(i), None | Some(Val::Nil))
     }
 
-    fn bad(&self, it: &Interp<'_>, i: usize, detail: &[u8]) -> Fail {
+    pub(super) fn bad(&self, it: &Interp<'_>, i: usize, detail: &[u8]) -> Fail {
+        self.bad_at(it, i.saturating_add(1), detail)
+    }
+
+    /// A refusal of the argument the reference numbers `index`.
+    pub(super) fn bad_at(&self, it: &Interp<'_>, index: usize, detail: &[u8]) -> Fail {
+        let function = if self.anonymous { "?" } else { self.name };
         let m = fill(
             &it.spec.runtime.bad_argument,
             &[
-                ("index", (i + 1).to_string().as_bytes()),
-                ("function", self.name.as_bytes()),
+                ("index", index.to_string().as_bytes()),
+                ("function", function.as_bytes()),
                 ("detail", detail),
             ],
         );
@@ -57,7 +70,7 @@ impl Args<'_> {
         self.bad(it, i, &detail)
     }
 
-    fn string(&self, it: &Interp<'_>, i: usize) -> Run<Rc<[u8]>> {
+    pub(super) fn string(&self, it: &Interp<'_>, i: usize) -> Run<Rc<[u8]>> {
         match self.values.get(i) {
             Some(Val::Str(s)) => Ok(Rc::clone(s)),
             Some(Val::Num(n)) if !n.is_nan() => Ok(Rc::from(format_g(*n, 14).as_bytes())),
@@ -65,15 +78,16 @@ impl Args<'_> {
         }
     }
 
-    fn number(&self, it: &Interp<'_>, i: usize) -> Run<f64> {
-        self.values
-            .get(i)
-            .and_then(Interp::coerce)
-            .ok_or_else(|| self.expected(it, i, "number"))
+    pub(super) fn number(&self, it: &Interp<'_>, i: usize) -> Run<f64> {
+        let number = match self.values.get(i) {
+            Some(v) => it.number_of(v)?,
+            None => None,
+        };
+        number.ok_or_else(|| self.expected(it, i, "number"))
     }
 
     /// An integer argument, truncated as C converts it; `default` when absent.
-    fn integer(&self, it: &Interp<'_>, i: usize, default: Option<i64>) -> Run<i64> {
+    pub(super) fn integer(&self, it: &Interp<'_>, i: usize, default: Option<i64>) -> Run<i64> {
         if let (false, Some(d)) = (self.given(i), default) {
             return Ok(d);
         }
@@ -115,10 +129,11 @@ fn slice(len: usize, from: i64, to: i64) -> (usize, usize) {
     (from.min(to), to)
 }
 
+/// Refuses a library function that writes to a table of the sandbox.
 fn writable(it: &mut Interp<'_>, t: usize) -> Run<()> {
     if it.get_table(t)?.readonly {
         let m = it.spec.runtime.readonly.clone();
-        return Err(it.raise(m.as_bytes()));
+        return Err(it.raise_bare(m.as_bytes()));
     }
     Ok(())
 }
@@ -140,8 +155,19 @@ pub(super) fn call(
     from_lua: bool,
 ) -> Run<Vec<Val>> {
     it.step(1)?;
+    let outer = std::mem::replace(&mut it.from_c, !from_lua);
+    let result = dispatch(it, full, values, from_lua);
+    it.from_c = outer;
+    result
+}
+
+fn dispatch(it: &mut Interp<'_>, full: &str, values: Vec<Val>, from_lua: bool) -> Run<Vec<Val>> {
     let (lib, name) = full.split_once('.').unwrap_or(("", full));
-    let args = Args { name, values };
+    let args = Args {
+        name,
+        values,
+        anonymous: !from_lua,
+    };
     match lib {
         "" => base(it, args, from_lua),
         "string" => string(it, args),
@@ -150,6 +176,8 @@ pub(super) fn call(
         "redis" => redis(it, args),
         "bit" => bit(it, args),
         "cjson" => cjson(it, args),
+        "cmsgpack" => pack::cmsgpack(it, name, &args),
+        "struct" => pack::structure(it, name, &args),
         "os" if name == "clock" => Ok(vec![Val::Num(0.0)]),
         "gmatch" => {
             // The iterator `string.gmatch` returned: its matches are in a table.
@@ -169,26 +197,158 @@ pub(super) fn call(
     }
 }
 
+/// What `tostring` makes of a value.
+fn tostring(it: &mut Interp<'_>, v: Val) -> Run<Val> {
+    if let Val::Table(t) = v {
+        let method = it.metamethod(t, "__tostring")?;
+        if !matches!(method, Val::Nil) {
+            let out = it.call(&method, vec![v], false)?;
+            return Ok(out.into_iter().next().unwrap_or(Val::Nil));
+        }
+    }
+    Ok(match v {
+        Val::Nil => Val::str("nil"),
+        Val::Bool(b) => Val::str(if b { "true" } else { "false" }),
+        Val::Num(n) if !n.is_nan() => Val::str(format_g(n, 14)),
+        // How the C library prints a NaN depends on the machine.
+        Val::Num(_) => return Err(Fail::Unsupported),
+        v @ Val::Str(_) => v,
+        other => {
+            // The reference hides the address.
+            let spec = texts(it)?;
+            let shown = fill(&spec.opaque, &[("type", other.type_name().as_bytes())]);
+            it.string(&shown)?
+        }
+    })
+}
+
+/// The one metatable of every string.
+fn string_meta(it: &mut Interp<'_>) -> Run<usize> {
+    if let Some(t) = it.string_meta {
+        return Ok(t);
+    }
+    let lib = it.string_lib.ok_or(Fail::Unsupported)?;
+    let mut meta = Table::default();
+    meta.set(&Val::str("__index"), Val::Table(lib));
+    meta.readonly = true;
+    let t = it.table(meta)?;
+    it.string_meta = Some(t);
+    Ok(t)
+}
+
 fn base(it: &mut Interp<'_>, args: Args<'_>, from_lua: bool) -> Run<Vec<Val>> {
     Ok(match args.name {
-        "tostring" if !args.values.is_empty() => vec![match args.get(0) {
-            Val::Nil => Val::str("nil"),
-            Val::Bool(b) => Val::str(if b { "true" } else { "false" }),
-            Val::Num(n) if !n.is_nan() => Val::str(format_g(n, 14)),
-            v @ Val::Str(_) => v,
-            // The reference writes an address.
-            _ => return Err(Fail::Unsupported),
+        "tostring" | "tonumber" | "type" | "assert" | "getmetatable" if args.values.is_empty() => {
+            let spec = texts(it)?;
+            return Err(args.bad(it, 0, spec.value_expected.as_bytes()));
+        }
+        "tostring" => vec![tostring(it, args.get(0))?],
+        "setmetatable" => {
+            let t = args.table(it, 0)?;
+            let meta = match args.values.get(1) {
+                Some(Val::Nil) => None,
+                Some(Val::Table(m)) => Some(*m),
+                _ => {
+                    let spec = texts(it)?;
+                    return Err(args.bad(it, 1, spec.metatable_type.as_bytes()));
+                }
+            };
+            if !matches!(it.metamethod(t, "__metatable")?, Val::Nil) {
+                let spec = texts(it)?;
+                return Err(it.raise(spec.protected_metatable.as_bytes()));
+            }
+            writable(it, t)?;
+            if let Some(table) = it.tables.get_mut(t) {
+                table.meta = meta;
+            }
+            vec![Val::Table(t)]
+        }
+        "getmetatable" => vec![match args.get(0) {
+            Val::Table(t) => {
+                let table = it.get_table(t)?;
+                // What protects the globals is not reproduced.
+                if table.strict {
+                    return Err(Fail::Unsupported);
+                }
+                match table.meta {
+                    Some(m) => match it.get_table(m)?.field("__metatable") {
+                        Val::Nil => Val::Table(m),
+                        shown => shown,
+                    },
+                    None => Val::Nil,
+                }
+            }
+            Val::Str(_) => Val::Table(string_meta(it)?),
+            _ => Val::Nil,
         }],
-        "tonumber" if !args.values.is_empty() => {
+        "rawget" => {
+            let t = args.table(it, 0)?;
+            if args.values.len() < 2 {
+                let spec = texts(it)?;
+                return Err(args.bad(it, 1, spec.value_expected.as_bytes()));
+            }
+            let key = args.get(1);
+            it.scan_key(&key)?;
+            vec![it.get_table(t)?.get(&key)]
+        }
+        "rawset" => {
+            let t = args.table(it, 0)?;
+            if args.values.len() < 3 {
+                let spec = texts(it)?;
+                let missing = args.values.len();
+                return Err(args.bad(it, missing, spec.value_expected.as_bytes()));
+            }
+            writable(it, t)?;
+            let key = args.get(1);
+            // The library says this without a position.
+            let refused = match &key {
+                Val::Nil => Some(&it.spec.runtime.nil_index),
+                Val::Num(n) if n.is_nan() => Some(&it.spec.runtime.nan_index),
+                _ => None,
+            };
+            if let Some(m) = refused {
+                return Err(it.raise_bare(m.as_bytes()));
+            }
+            it.set_raw(t, &key, args.get(2))?;
+            vec![Val::Table(t)]
+        }
+        "rawequal" => {
+            if args.values.len() < 2 {
+                let spec = texts(it)?;
+                let missing = args.values.len();
+                return Err(args.bad(it, missing, spec.value_expected.as_bytes()));
+            }
+            vec![Val::Bool(args.get(0).same(&args.get(1)))]
+        }
+        "collectgarbage" => {
+            let option: Rc<[u8]> = if args.given(0) {
+                args.string(it, 0)?
+            } else {
+                Rc::from(&b"collect"[..])
+            };
+            match &option[..] {
+                b"stop" | b"restart" | b"collect" => vec![Val::Num(0.0)],
+                b"step" => vec![Val::Bool(false)],
+                // What the collector holds and how it is tuned are not modelled.
+                b"count" | b"setpause" | b"setstepmul" => return Err(Fail::Unsupported),
+                other => {
+                    let spec = texts(it)?;
+                    let message = fill(&spec.invalid_option, &[("option", other)]);
+                    return Err(args.bad(it, 0, &message));
+                }
+            }
+        }
+        "tonumber" => {
             let base = args.integer(it, 1, Some(10))?;
             if base == 10 {
-                vec![Interp::coerce(&args.get(0)).map_or(Val::Nil, Val::Num)]
+                vec![it.number_of(&args.get(0))?.map_or(Val::Nil, Val::Num)]
             } else {
                 let base = u32::try_from(base)
                     .ok()
                     .filter(|b| (2..=36).contains(b))
                     .ok_or(Fail::Unsupported)?;
                 let s = args.string(it, 0)?;
+                it.scan(s.len())?;
                 let t = std::str::from_utf8(&s).unwrap_or("").trim();
                 let t = if base == 16 {
                     t.strip_prefix("0x")
@@ -205,7 +365,7 @@ fn base(it: &mut Interp<'_>, args: Args<'_>, from_lua: bool) -> Run<Vec<Val>> {
                 vec![v]
             }
         }
-        "type" if !args.values.is_empty() => vec![Val::str(args.get(0).type_name())],
+        "type" => vec![Val::str(args.get(0).type_name())],
         "error" => {
             let level = args.integer(it, 1, Some(1))?;
             let v = args.get(0);
@@ -226,14 +386,17 @@ fn base(it: &mut Interp<'_>, args: Args<'_>, from_lua: bool) -> Run<Vec<Val>> {
             };
             let value = match text {
                 Some(m) if level > 0 => match at {
-                    Some(at) => it.positioned(at, &m),
+                    Some(at) => {
+                        it.charge(m.len())?;
+                        it.positioned(at, &m)
+                    }
                     None => it.string(&m)?,
                 },
                 _ => v,
             };
             return Err(Fail::Raise { value, line });
         }
-        "assert" if !args.values.is_empty() => {
+        "assert" => {
             if !args.get(0).truthy() {
                 let m = if args.given(1) {
                     args.string(it, 1)?.to_vec()
@@ -247,19 +410,12 @@ fn base(it: &mut Interp<'_>, args: Args<'_>, from_lua: bool) -> Run<Vec<Val>> {
         "pcall" if !args.values.is_empty() => {
             let mut rest = args.values;
             let f = rest.remove(0);
-            if !matches!(f, Val::Function(_) | Val::Builtin(_)) {
-                return Err(Fail::Unsupported);
-            }
-            let line = it.line;
-            let saved = it.mark();
-            match it.call(&f, rest, false) {
+            match protected(it, &f, rest)? {
                 Ok(mut v) => {
                     v.insert(0, Val::Bool(true));
                     v
                 }
-                Err(Fail::Raise { value, .. }) => {
-                    it.restore(saved);
-                    it.line = line;
+                Err(value) => {
                     // An error table is given to the script as its text.
                     let value = match &value {
                         Val::Table(t) => match it.get_table(*t)?.field("err") {
@@ -270,7 +426,37 @@ fn base(it: &mut Interp<'_>, args: Args<'_>, from_lua: bool) -> Run<Vec<Val>> {
                     };
                     vec![Val::Bool(false), value]
                 }
-                Err(other) => return Err(other),
+            }
+        }
+        // The handler is given the error as it was raised.
+        "xpcall" => {
+            let Some(handler) = args.values.get(1).cloned() else {
+                let Some(functions) = it.spec.functions.as_ref() else {
+                    return Err(Fail::Unsupported);
+                };
+                let text = functions.value_expected.clone();
+                return Err(args.bad(it, 1, text.as_bytes()));
+            };
+            let f = args.values.first().cloned().unwrap_or(Val::Nil);
+            match protected(it, &f, Vec::new())? {
+                Ok(mut v) => {
+                    v.insert(0, Val::Bool(true));
+                    v
+                }
+                Err(value) => {
+                    let handled = match it.callable(&handler) {
+                        true => protected(it, &handler, vec![value])?.ok(),
+                        false => None,
+                    };
+                    let result = match handled {
+                        Some(v) => v.into_iter().next().unwrap_or(Val::Nil),
+                        None => match &it.spec.runtime.error_in_handling {
+                            Some(text) => Val::str(text),
+                            None => return Err(Fail::Unsupported),
+                        },
+                    };
+                    vec![Val::Bool(false), result]
+                }
             }
         }
         "unpack" => {
@@ -315,14 +501,18 @@ fn base(it: &mut Interp<'_>, args: Args<'_>, from_lua: bool) -> Run<Vec<Val>> {
         }
         "next" => {
             let t = args.table(it, 0)?;
+            it.scan_key(&args.get(1))?;
             let table = it.get_table(t)?;
-            if !table.ordered() {
+            if table.unordered {
                 return Err(Fail::Unsupported);
             }
-            match table.next(&args.get(1)) {
-                Ok(Some((k, v))) => vec![k, v],
-                Ok(None) => vec![Val::Nil],
-                Err(()) => return Err(Fail::Unsupported),
+            let Ok((pair, walked)) = table.next_counted(&args.get(1)) else {
+                return Err(Fail::Unsupported);
+            };
+            it.step(walked / STEP_ENTRIES)?;
+            match pair {
+                Some((k, v)) => vec![k, v],
+                None => vec![Val::Nil],
             }
         }
         "select" if !args.values.is_empty() => {
@@ -380,6 +570,7 @@ fn exponent(v: f64, precision: usize) -> String {
 
 fn format(it: &mut Interp<'_>, args: &Args<'_>) -> Run<Vec<u8>> {
     let f = args.string(it, 0)?;
+    it.scan(f.len())?;
     let mut out = Vec::new();
     let mut i = 0;
     let mut used = 0usize;
@@ -552,9 +743,58 @@ fn matches(it: &mut Interp<'_>, s: &[u8], pat: &[u8], most: usize) -> Run<Found>
             break;
         }
     }
-    let used = PATTERN_STEPS.saturating_sub(m.steps);
-    it.step(usize::try_from(used / 16).unwrap_or(usize::MAX))?;
+    matched(it, &m)?;
     Ok(found)
+}
+
+/// Charges the steps a matcher took to the script.
+fn matched(it: &Interp<'_>, m: &Matcher<'_>) -> Run<()> {
+    let used = PATTERN_STEPS.saturating_sub(m.steps);
+    it.step(usize::try_from(used / 16).unwrap_or(usize::MAX))
+}
+
+/// `find` and `match` of a pattern: the first match at or after `init` of `s`.
+fn first_match(
+    it: &mut Interp<'_>,
+    s: &[u8],
+    pat: &[u8],
+    init: usize,
+    find: bool,
+) -> Run<Vec<Val>> {
+    let rest = s.get(init..).unwrap_or(&[]);
+    let anchored = pat.first() == Some(&b'^');
+    let mut m = Matcher::new(rest, pat, PATTERN_STEPS);
+    let mut at = 0;
+    let found = loop {
+        match m.at(at, usize::from(anchored)) {
+            Ok(Some(end)) => break Some(end),
+            Ok(None) => {}
+            Err(r) => return Err(refused(r)),
+        }
+        at += 1;
+        if anchored || at > rest.len() {
+            break None;
+        }
+    };
+    matched(it, &m)?;
+    let Some(end) = found else {
+        return Ok(vec![Val::Nil]);
+    };
+    let whole = (!find).then_some((at, end));
+    let pieces = m.pieces(whole).map_err(refused)?;
+    let mut out = Vec::new();
+    if find {
+        out.push(num(init + at + 1));
+        out.push(num(init + end));
+    }
+    for p in &pieces {
+        let v = match p {
+            Piece::Position(n) => num(init + n),
+            other => piece(it, other)?,
+        };
+        out.push(v);
+    }
+    Ok(out)
 }
 
 fn string(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
@@ -632,12 +872,13 @@ fn string(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
             let init = position(args.integer(it, 2, Some(1))?, s.len()).max(1) - 1;
             let init = usize::try_from(init).unwrap_or(usize::MAX).min(s.len());
             let find = args.name == "find";
+            it.scan(pat.len())?;
             let special = pat.iter().any(|c| b"^$*+?.([%-".contains(c));
             if find && (args.get(3).truthy() || !special) {
                 let hit = if pat.is_empty() {
                     Some(0)
                 } else {
-                    it.step(s.len().saturating_mul(pat.len()) / 64)?;
+                    it.scan(s.len().saturating_mul(pat.len()))?;
                     s.get(init..)
                         .unwrap_or(&[])
                         .windows(pat.len())
@@ -648,35 +889,9 @@ fn string(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
                     None => vec![Val::Nil],
                 });
             }
-            let rest = s.get(init..).unwrap_or(&[]);
-            let anchored = pat.first() == Some(&b'^');
-            let mut m = Matcher::new(rest, &pat, PATTERN_STEPS);
-            let mut at = 0;
-            loop {
-                if let Some(end) = m.at(at, usize::from(anchored)).map_err(refused)? {
-                    let whole = (!find).then_some((at, end));
-                    let pieces = m.pieces(whole).map_err(refused)?;
-                    let mut out = Vec::new();
-                    if find {
-                        out.push(num(init + at + 1));
-                        out.push(num(init + end));
-                    }
-                    for p in &pieces {
-                        let v = match p {
-                            Piece::Position(n) => num(init + n),
-                            other => piece(it, other)?,
-                        };
-                        out.push(v);
-                    }
-                    return Ok(out);
-                }
-                at += 1;
-                if anchored || at > rest.len() {
-                    return Ok(vec![Val::Nil]);
-                }
-            }
+            return first_match(it, &s, &pat, init, find);
         }
-        "gmatch" => {
+        "gmatch" | "gfind" => {
             let s = args.string(it, 0)?;
             let pat = args.string(it, 1)?;
             if pat.first() == Some(&b'^') {
@@ -687,10 +902,7 @@ fn string(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
             for (_, _, captures) in found {
                 items.push(it.list(captures)?);
             }
-            let mut state = Table {
-                array: items,
-                ..Table::default()
-            };
+            let mut state = Table::of_items(items);
             state.set(&Val::str("at"), Val::Num(1.0));
             let id = it.table(state)?;
             vec![Val::Builtin(Rc::from(format!("gmatch.{id}")))]
@@ -711,6 +923,8 @@ fn string(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
                 let value = match &replacement {
                     Val::Str(_) | Val::Num(_) => {
                         let r = args.string(it, 2)?;
+                        // The replacement is read through for every match.
+                        it.step(r.len() / STEP_ENTRIES)?;
                         let mut i = 0;
                         while let Some(&c) = r.get(i) {
                             i += 1;
@@ -802,6 +1016,14 @@ fn sort(it: &mut Interp<'_>, items: Vec<Val>, comp: &Val) -> Run<Vec<Val>> {
     Ok(out)
 }
 
+/// An argument that must be a function.
+fn function(it: &Interp<'_>, args: &Args<'_>, i: usize) -> Run<Val> {
+    match args.get(i) {
+        f @ (Val::Function(_) | Val::Builtin(_)) => Ok(f),
+        _ => Err(args.expected(it, i, "function")),
+    }
+}
+
 fn table(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
     let t = args.table(it, 0)?;
     Ok(match args.name {
@@ -830,13 +1052,13 @@ fn table(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
             Vec::new()
         }
         "remove" => {
-            writable(it, t)?;
             let end = it.get_table(t)?.len();
             let end = i64::try_from(end).unwrap_or(i64::MAX);
             let at = args.integer(it, 1, Some(end))?;
             if !(1..=end).contains(&at) {
                 return Ok(Vec::new());
             }
+            writable(it, t)?;
             #[allow(clippy::cast_precision_loss)]
             let key = |i: i64| Val::Num(i as f64);
             let removed = it.get_table(t)?.get(&key(at));
@@ -849,6 +1071,59 @@ fn table(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
             vec![removed]
         }
         "getn" => vec![num(it.get_table(t)?.len())],
+        "setn" => {
+            let spec = texts(it)?;
+            return Err(it.raise(spec.setn.as_bytes()));
+        }
+        "maxn" => {
+            let mut largest = 0.0f64;
+            let mut key = Val::Nil;
+            loop {
+                let Ok((pair, walked)) = it.get_table(t)?.next_counted(&key) else {
+                    return Err(Fail::Unsupported);
+                };
+                it.step(walked / STEP_ENTRIES + 1)?;
+                let Some((k, _)) = pair else { break };
+                if let Val::Num(n) = k {
+                    largest = largest.max(n);
+                }
+                key = k;
+            }
+            vec![Val::Num(largest)]
+        }
+        "foreach" => {
+            let f = function(it, &args, 1)?;
+            let mut key = Val::Nil;
+            loop {
+                let table = it.get_table(t)?;
+                if table.unordered {
+                    return Err(Fail::Unsupported);
+                }
+                let Ok((pair, walked)) = table.next_counted(&key) else {
+                    return Err(Fail::Unsupported);
+                };
+                it.step(walked / STEP_ENTRIES + 1)?;
+                let Some((k, v)) = pair else { break };
+                key = k.clone();
+                let out = it.call(&f, vec![k, v], false)?;
+                if let Some(v) = out.into_iter().next().filter(|v| !matches!(v, Val::Nil)) {
+                    return Ok(vec![v]);
+                }
+            }
+            Vec::new()
+        }
+        "foreachi" => {
+            let f = function(it, &args, 1)?;
+            for i in 1..=it.get_table(t)?.len() {
+                it.step(1)?;
+                let v = it.get_table(t)?.get(&num(i));
+                let out = it.call(&f, vec![num(i), v], false)?;
+                if let Some(v) = out.into_iter().next().filter(|v| !matches!(v, Val::Nil)) {
+                    return Ok(vec![v]);
+                }
+            }
+            Vec::new()
+        }
         "concat" => {
             let sep = if args.given(1) {
                 args.string(it, 1)?
@@ -865,7 +1140,10 @@ fn table(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
                 #[allow(clippy::cast_precision_loss)]
                 let v = it.get_table(t)?.get(&Val::Num(i as f64));
                 match v {
-                    Val::Str(s) => out.extend_from_slice(&s),
+                    Val::Str(s) => {
+                        it.scan(s.len())?;
+                        out.extend_from_slice(&s);
+                    }
                     Val::Num(n) => out.extend_from_slice(format_g(n, 14).as_bytes()),
                     other => {
                         let m = fill(
@@ -893,10 +1171,16 @@ fn table(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
             vec![it.string(&out)?]
         }
         "sort" => {
-            writable(it, t)?;
             let items = sequence(it, t)?;
+            if items.len() > 1 {
+                writable(it, t)?;
+            }
             let comp = args.get(1);
-            let items = sort(it, items, &comp)?;
+            // The library's own comparison is made outside the script's lines.
+            let outer = std::mem::replace(&mut it.from_c, true);
+            let sorted = sort(it, items, &comp);
+            it.from_c = outer;
+            let items = sorted?;
             for (i, v) in items.into_iter().enumerate() {
                 it.set_raw(t, &num(i + 1), v)?;
             }
@@ -906,18 +1190,78 @@ fn table(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
     })
 }
 
+/// `math.random` and `math.randomseed`: the server's `drand48`, one for every script.
+fn random(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
+    /// `RAND_MAX`, and what the reference takes the generator's numbers modulo.
+    const MAX: u64 = 2_147_483_647;
+    let spec = texts(it)?;
+    let state = it.host.random_state().unwrap_or(spec.random_state);
+    let next = state.wrapping_mul(0x5_DEEC_E66D).wrapping_add(0xB) & 0xffff_ffff_ffff;
+    it.host.set_random_state(next);
+    #[allow(clippy::cast_precision_loss)]
+    let r = ((next >> 17) % MAX) as f64 / MAX as f64;
+    // `luaL_checkint` keeps 32 bits.
+    #[allow(clippy::cast_possible_truncation)]
+    let int = |it: &Interp<'_>, i: usize| args.integer(it, i, None).map(|n| n as i32);
+    let empty = |it: &Interp<'_>, i: usize| Err(args.bad(it, i, spec.empty_interval.as_bytes()));
+    Ok(vec![Val::Num(match args.count() {
+        0 => r,
+        1 => {
+            let upper = int(it, 0)?;
+            if upper < 1 {
+                return empty(it, 0);
+            }
+            (r * f64::from(upper)).floor() + 1.0
+        }
+        2 => {
+            let (lower, upper) = (int(it, 0)?, int(it, 1)?);
+            if lower > upper {
+                return empty(it, 1);
+            }
+            let size = upper.wrapping_sub(lower).wrapping_add(1);
+            (r * f64::from(size)).floor() + f64::from(lower)
+        }
+        _ => return Err(it.raise(spec.random_arguments.as_bytes())),
+    })])
+}
+
+/// The fraction and the exponent of a finite number, `frexp`.
+fn frexp(x: f64) -> (f64, i64) {
+    if x == 0.0 {
+        return (x, 0);
+    }
+    let (bits, shift) = match x.to_bits() {
+        b if b >> 52 & 0x7ff == 0 => ((x * 18_014_398_509_481_984.0).to_bits(), 54),
+        b => (b, 0),
+    };
+    let exponent = i64::try_from(bits >> 52 & 0x7ff).unwrap_or(0) - 1022 - shift;
+    let fraction = f64::from_bits(bits & !(0x7ff << 52) | 1022 << 52);
+    (fraction, exponent)
+}
+
 fn math(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
+    match args.name {
+        "random" => return random(it, args),
+        "randomseed" => {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let seed = args.integer(it, 0, None)? as u32;
+            it.host.set_random_state(u64::from(seed) << 16 | 0x330E);
+            return Ok(Vec::new());
+        }
+        _ => {}
+    }
     let x = args.number(it, 0)?;
+    #[allow(clippy::cast_precision_loss)]
     Ok(vec![Val::Num(match args.name {
         "floor" => x.floor(),
         "ceil" => x.ceil(),
         "abs" => x.abs(),
         "sqrt" => x.sqrt(),
         "pow" => x.powf(args.number(it, 1)?),
-        "fmod" => x % args.number(it, 1)?,
+        "fmod" | "mod" => x % args.number(it, 1)?,
         "max" | "min" => {
             let mut best = x;
-            for i in 1..args.values.len() {
+            for i in 1..args.count() {
                 let v = args.number(it, i)?;
                 if (args.name == "max" && v > best) || (args.name == "min" && v < best) {
                     best = v;
@@ -925,6 +1269,44 @@ fn math(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
             }
             best
         }
+        "modf" => {
+            let whole = x.trunc();
+            let fraction = if x.is_infinite() {
+                0.0f64.copysign(x)
+            } else {
+                (x - whole).copysign(x)
+            };
+            return Ok(vec![Val::Num(whole), Val::Num(fraction)]);
+        }
+        "frexp" => {
+            // The exponent of an infinity or a NaN is whatever was in memory.
+            if !x.is_finite() {
+                return Err(Fail::Unsupported);
+            }
+            let (fraction, exponent) = frexp(x);
+            return Ok(vec![Val::Num(fraction), Val::Num(exponent as f64)]);
+        }
+        "ldexp" => {
+            let e = args.integer(it, 1, None)?.clamp(-2200, 2200);
+            // In two steps, so that neither factor leaves the range first.
+            let e = i32::try_from(e).unwrap_or(0);
+            x * 2f64.powi(e / 2) * 2f64.powi(e - e / 2)
+        }
+        "exp" => x.exp(),
+        "log" => x.ln(),
+        "log10" => x.log10(),
+        "deg" => x / (std::f64::consts::PI / 180.0),
+        "rad" => x * (std::f64::consts::PI / 180.0),
+        "sin" => x.sin(),
+        "cos" => x.cos(),
+        "tan" => x.tan(),
+        "asin" => x.asin(),
+        "acos" => x.acos(),
+        "atan" => x.atan(),
+        "atan2" => x.atan2(args.number(it, 1)?),
+        "sinh" => x.sinh(),
+        "cosh" => x.cosh(),
+        "tanh" => x.tanh(),
         _ => return Err(Fail::Unsupported),
     })])
 }
@@ -1041,6 +1423,9 @@ fn command(it: &mut Interp<'_>, args: Args<'_>, protected: bool) -> Run<Vec<Val>
         return Err(Fail::Unsupported);
     }
     it.step(words.len().saturating_add(32))?;
+    it.scan(words.iter().map(Bytes::len).sum())?;
+    // A command takes its own time: none is started past the deadline.
+    it.check_time()?;
     let reply = match it.host.call(words) {
         Ok(v) => v,
         Err(Refusal::Unsupported) => return Err(Fail::Unsupported),
@@ -1087,6 +1472,8 @@ fn allowed(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
         });
     }
     it.step(words.len().saturating_add(32))?;
+    it.scan(words.iter().map(Bytes::len).sum())?;
+    it.check_time()?;
     let text = match it.host.allowed(&words) {
         Ok(yes) => return Ok(vec![Val::Bool(yes)]),
         Err(Refusal::UnknownCommand) => it.spec.server.acl_check_command.clone(),
@@ -1106,6 +1493,29 @@ fn error_text(m: &[u8]) -> Vec<u8> {
         rest.to_vec()
     } else {
         [b"ERR ".as_slice(), rest].concat()
+    }
+}
+
+/// Calls `f` and catches what it raises: `Err` holds the error value.
+fn protected(it: &mut Interp<'_>, f: &Val, args: Vec<Val>) -> Run<Result<Vec<Val>, Val>> {
+    if !it.callable(f) {
+        let what = fill(
+            &it.spec.runtime.value,
+            &[("type", f.type_name().as_bytes())],
+        );
+        let text = fill(&it.spec.runtime.call, &[("what", &what)]);
+        return Ok(Err(it.string(&text)?));
+    }
+    let line = it.line;
+    let saved = it.mark();
+    match it.call(f, args, false) {
+        Ok(v) => Ok(Ok(v)),
+        Err(Fail::Raise { value, .. }) => {
+            it.restore(saved);
+            it.line = line;
+            Ok(Err(value))
+        }
+        Err(other) => Err(other),
     }
 }
 
@@ -1177,17 +1587,19 @@ fn redis(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
 }
 
 fn cjson(it: &mut Interp<'_>, args: Args<'_>) -> Run<Vec<Val>> {
-    Ok(match args.name {
-        "encode" if args.values.len() == 1 => {
-            let mut out = Vec::new();
-            json::encode(it, &args.get(0), &mut out, 0)?;
-            vec![it.string(&out)?]
-        }
-        "decode" if args.values.len() == 1 => {
-            let s = args.string(it, 0)?;
-            it.step(s.len() / 8)?;
-            vec![json::decode(it, &s)?]
-        }
-        _ => return Err(Fail::Unsupported),
-    })
+    if !matches!(args.name, "encode" | "decode") {
+        return Err(Fail::Unsupported);
+    }
+    let spec = &texts(it)?.json;
+    if args.count() != 1 {
+        return Err(args.bad(it, 0, spec.arguments.as_bytes()));
+    }
+    Ok(vec![if args.name == "encode" {
+        let out = json::encode(it, &args.get(0), spec)?;
+        it.string(&out)?
+    } else {
+        let s = args.string(it, 0)?;
+        it.step(s.len() / 8)?;
+        json::decode(it, &s, spec)?
+    }])
 }

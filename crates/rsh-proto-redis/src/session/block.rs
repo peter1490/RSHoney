@@ -20,7 +20,7 @@ use crate::events::{AnomalyKind, EndReason, Outcome};
 use crate::handler::RedisHandler;
 use crate::keyspace::{Stored, View};
 use crate::resp::Value;
-use crate::values::parse_score;
+use crate::values::{parse_bound, parse_score};
 pub(super) use crate::waiting::BlockOp;
 use crate::waiting::{Job, Waiter};
 
@@ -39,7 +39,7 @@ pub(super) struct Blocked {
 impl Session {
     /// Parks the command. Inside `EXEC` it answers as if its timeout had passed.
     pub(super) fn block(&mut self, op: BlockOp, timeout_ms: Option<u64>, args: &[Bytes]) -> Done {
-        if self.exec_queue.is_some() {
+        if self.exec_queue.is_some() || self.in_script {
             self.prop = Prop::Nothing;
             return Done::reply(match op {
                 BlockOp::Move { .. } => null(),
@@ -70,7 +70,7 @@ impl Session {
         canon: &str,
         args: &[Bytes],
     ) -> Result<Option<u64>, Done> {
-        let Some(secs) = parse_score(value) else {
+        let Some(secs) = parse_bound(value) else {
             return Err(Done::reply(self.err(&spec.timeout_invalid, canon, args)));
         };
         let ms = (secs * 1000.0).ceil();
@@ -88,7 +88,10 @@ impl Session {
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let ms = ms as u64;
-        Ok((ms > 0).then_some(ms))
+        // The reference reads a long double, which still holds what is nothing as a double:
+        // a positive timeout too small for one is a millisecond, not for ever.
+        let tiny = ms == 0 && !value.starts_with(b"-") && parse_score(value).is_none();
+        Ok((ms > 0 || tiny).then_some(ms.max(1)))
     }
 
     /// The blocking commands; `None`: not one of them, or the persona has no block for the

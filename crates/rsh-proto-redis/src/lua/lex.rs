@@ -1,6 +1,7 @@
 //! The Lua 5.1 lexer: tokens as `llex.c` reads them, with the text each one is quoted as in
 //! a compile error.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use super::parse::{Fault, Kind};
@@ -33,6 +34,8 @@ pub(super) struct Lexer<'a> {
     pos: usize,
     /// Line of the token last read.
     pub(super) line: u32,
+    /// Every name read, once: the evaluator compares the allocation, not the bytes.
+    names: HashSet<Rc<[u8]>>,
 }
 
 /// Whitespace as C's `isspace` sees it.
@@ -46,7 +49,18 @@ impl<'a> Lexer<'a> {
             src,
             pos: 0,
             line: first_line,
+            names: HashSet::new(),
         }
+    }
+
+    /// The one allocation of a name.
+    pub(super) fn intern(&mut self, name: &[u8]) -> Rc<[u8]> {
+        if let Some(known) = self.names.get(name) {
+            return Rc::clone(known);
+        }
+        let new: Rc<[u8]> = Rc::from(name);
+        self.names.insert(Rc::clone(&new));
+        new
     }
 
     fn cur(&self) -> Option<u8> {
@@ -326,7 +340,7 @@ impl<'a> Lexer<'a> {
                     let word = self.src.get(start..self.pos).unwrap_or(&[]);
                     match RESERVED.iter().find(|r| r.as_bytes() == word) {
                         Some(r) => Tok::Sym(r),
-                        None => Tok::Name(Rc::from(word)),
+                        None => Tok::Name(self.intern(word)),
                     }
                 }
                 c => {

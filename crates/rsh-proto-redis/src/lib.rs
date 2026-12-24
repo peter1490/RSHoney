@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 mod data_types;
+mod dtoa;
 mod dump;
 mod events;
 mod geohash;
