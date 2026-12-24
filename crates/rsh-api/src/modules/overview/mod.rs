@@ -31,6 +31,7 @@ use crate::modules::assist::Window;
 use crate::modules::exploits::exposure::{ExposureCorrelator, ExposureQuery};
 use crate::modules::exploits::model::{CandidateState, ExposureMatch};
 use crate::modules::exploits::novelty::{NoveltyQueue, novelty_fields};
+use crate::modules::exploits::registry_catalogue;
 use crate::modules::exploits::stats::{ExploitStats, exploit_fields};
 use crate::modules::sessions::model::{MemorySessionStore, SessionStore};
 use ports::{
@@ -499,9 +500,12 @@ async fn exposure(ctx: &Ctx, cur: &ActivityFigures, s: &mut Sections) -> Vec<Exp
         s.fail("exposure");
         return Vec::new();
     };
+    // The versions the report this links to correlates with: the findings name products, the
+    // profile releases say which of their versions are affected.
+    let catalogue = registry_catalogue(ctx).await;
     let mut out = Vec::new();
     for (vuln, sessions) in vulns {
-        let exploit = match stats.get(vuln).await {
+        let mut exploit = match stats.get(vuln).await {
             Ok(Some(e)) => e,
             Ok(None) => continue,
             Err(_) => {
@@ -509,6 +513,7 @@ async fn exposure(ctx: &Ctx, cur: &ActivityFigures, s: &mut Sections) -> Vec<Exp
                 continue;
             }
         };
+        catalogue.enrich_detail(&mut exploit);
         if exploit.affected.is_empty() {
             continue;
         }

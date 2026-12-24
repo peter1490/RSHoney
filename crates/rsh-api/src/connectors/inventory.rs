@@ -52,8 +52,8 @@ use serde::{Deserialize, Serialize};
 
 use super::http::ConnectorHttp;
 use crate::modules::exploits::exposure::{
-    ExposureCorrelator, ExposureFindings, ExposureQuery, InventoryEntry, MemoryExposure,
-    ScannerFinding,
+    AssetFacts, ExposureCorrelator, ExposureFindings, ExposureQuery, MemoryExposure,
+    ScannerFinding, Software,
 };
 use crate::modules::exploits::model::{
     AffectedProduct, ExposureMatch, ExposureSource, SourceStatus,
@@ -63,17 +63,23 @@ use crate::store::StoreError;
 /// Most assets an export may list.
 pub const MAX_ASSETS: usize = 200_000;
 /// Most software entries of one asset.
-const MAX_SOFTWARE: usize = 1_000;
+pub(crate) const MAX_SOFTWARE: usize = 1_000;
 /// Most addresses of one asset.
-const MAX_ADDRESSES: usize = 64;
+pub(crate) const MAX_ADDRESSES: usize = 64;
 /// Most scanner findings.
-const MAX_FINDINGS: usize = 1_000_000;
+pub(crate) const MAX_FINDINGS: usize = 1_000_000;
 /// Longest name, identifier or version, characters.
 const MAX_STRING: usize = 256;
 /// Most mapping lines.
 const MAX_MAPPINGS: usize = 10_000;
 /// Most inventory entries held (assets × mapped software).
-const MAX_ENTRIES: usize = 1_000_000;
+pub(crate) const MAX_ENTRIES: usize = 1_000_000;
+/// Most memory the entries held may take, estimated bytes ([`weigh`]).
+const MAX_HELD_BYTES: usize = 512 << 20;
+/// What one asset record takes besides its texts and addresses.
+const ASSET_BYTES: usize = 256;
+/// What one software entry takes besides its texts.
+const SOFTWARE_BYTES: usize = 128;
 /// How far ahead of the clock an export may be dated.
 const CLOCK_SKEW: Duration = Duration::from_secs(3600);
 
@@ -296,11 +302,8 @@ fn check_asset(a: &InventoryAsset) -> bool {
 /// Checks `doc` against the bounds of the schema. `now` bounds how far ahead it may be dated.
 pub(crate) fn validate(doc: &InventoryDocument, now: Timestamp) -> Result<(), ImportError> {
     let invalid = |m: &str| ImportError::Invalid(m.to_owned());
-    if doc
-        .generated_at
-        .duration_since(now)
-        .is_some_and(|d| d > CLOCK_SKEW)
-    {
+    // Compared as instants: a difference too long for a `Duration` is no answer.
+    if doc.generated_at > now.checked_add(CLOCK_SKEW).unwrap_or(now) {
         return Err(invalid("`generated_at` is in the future"));
     }
     if doc.assets.len() > MAX_ASSETS {
@@ -332,10 +335,65 @@ pub(crate) fn validate(doc: &InventoryDocument, now: Timestamp) -> Result<(), Im
     Ok(())
 }
 
+/// What assets would take the correlator: at most this many entries and estimated bytes, under
+/// any product mapping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Weight {
+    pub(crate) entries: u64,
+    pub(crate) bytes: u64,
+}
+
+fn len(s: &Option<String>) -> usize {
+    s.as_deref().map_or(0, str::len)
+}
+
+fn asset_bytes(a: &InventoryAsset) -> usize {
+    ASSET_BYTES
+        .saturating_add(a.id.len())
+        .saturating_add(len(&a.hostname))
+        .saturating_add(len(&a.owner))
+        .saturating_add(len(&a.business_unit))
+        .saturating_add(a.addresses.len().saturating_mul(size_of::<IpAddr>()))
+}
+
+fn software_bytes(s: Option<&InventorySoftware>) -> usize {
+    SOFTWARE_BYTES.saturating_add(s.map_or(0, |s| {
+        s.name
+            .len()
+            .saturating_add(len(&s.vendor))
+            .saturating_add(len(&s.version))
+    }))
+}
+
+/// The [`Weight`] of `assets`.
+pub(crate) fn weigh(assets: &[InventoryAsset]) -> Weight {
+    let mut entries = 0usize;
+    let mut bytes = 0usize;
+    for a in assets {
+        // An asset with no software still has one entry.
+        entries = entries.saturating_add(a.software.len().max(1));
+        bytes = bytes.saturating_add(asset_bytes(a));
+        if a.software.is_empty() {
+            bytes = bytes.saturating_add(software_bytes(None));
+        }
+        for s in &a.software {
+            bytes = bytes.saturating_add(software_bytes(Some(s)));
+        }
+    }
+    Weight {
+        entries: entries as u64,
+        bytes: bytes as u64,
+    }
+}
+
 /// Collects the entries of one or more validated documents under a mapping.
 #[derive(Default)]
 pub(crate) struct Collector {
-    entries: Vec<InventoryEntry>,
+    entries: Vec<Software>,
+    /// Estimated bytes of `entries`.
+    bytes: usize,
+    /// Product and vendor names, each kept once.
+    names: HashSet<Arc<str>>,
     findings: Vec<ScannerFinding>,
     available: BTreeSet<ExposureSource>,
     as_of: BTreeMap<ExposureSource, Timestamp>,
@@ -369,21 +427,18 @@ impl Collector {
             }
             self.report.assets = self.report.assets.saturating_add(1);
             kept.insert(a.id.as_str());
-            let entry =
-                |product: String, vendor: Option<String>, version: Option<String>| InventoryEntry {
-                    asset_id: a.id.clone(),
-                    source: a.source,
-                    hostname: a.hostname.clone(),
-                    addresses: a.addresses.clone(),
-                    product,
-                    vendor,
-                    version,
-                    owner: a.owner.clone(),
-                    business_unit: a.business_unit.clone(),
-                    internet_facing: a.internet_facing,
-                    last_seen: a.last_seen,
-                    decoy: a.decoy,
-                };
+            let asset = Arc::new(AssetFacts {
+                asset_id: a.id.clone(),
+                source: a.source,
+                hostname: a.hostname.clone(),
+                addresses: a.addresses.clone(),
+                owner: a.owner.clone(),
+                business_unit: a.business_unit.clone(),
+                internet_facing: a.internet_facing,
+                last_seen: a.last_seen,
+                decoy: a.decoy,
+            });
+            self.bytes = self.bytes.saturating_add(asset_bytes(a));
             let before = self.entries.len();
             let mut other = None;
             for s in &a.software {
@@ -393,11 +448,7 @@ impl Collector {
                         if !a.decoy {
                             self.products.insert(lower(product));
                         }
-                        self.entries.push(entry(
-                            product.clone(),
-                            vendor.clone(),
-                            s.version.clone(),
-                        ));
+                        self.push(&asset, product, vendor.as_deref(), Some(s));
                     }
                     None => {
                         self.report.unmapped = self.report.unmapped.saturating_add(1);
@@ -411,13 +462,16 @@ impl Collector {
             // An asset still has to be known when nothing on it is mapped: the scanner may
             // report a flaw on it, and a decoy tag must hold.
             if self.entries.len() == before {
-                self.entries.push(match other {
-                    Some(s) => entry(format!("(unmapped) {}", s.name), None, s.version.clone()),
-                    None => entry("(not reported)".to_owned(), None, None),
-                });
+                match other {
+                    Some(s) => self.push(&asset, &format!("(unmapped) {}", s.name), None, Some(s)),
+                    None => self.push(&asset, "(not reported)", None, None),
+                }
             }
             if self.entries.len() > MAX_ENTRIES {
                 return Err(invalid("too many software entries"));
+            }
+            if self.bytes > MAX_HELD_BYTES {
+                return Err(invalid("too much data in the software entries"));
             }
         }
         if let Some(findings) = findings {
@@ -435,6 +489,34 @@ impl Collector {
         Ok(())
     }
 
+    fn name(&mut self, text: &str) -> Arc<str> {
+        match self.names.get(text) {
+            Some(n) => n.clone(),
+            None => {
+                let n: Arc<str> = text.into();
+                self.names.insert(n.clone());
+                n
+            }
+        }
+    }
+
+    fn push(
+        &mut self,
+        asset: &Arc<AssetFacts>,
+        product: &str,
+        vendor: Option<&str>,
+        software: Option<&InventorySoftware>,
+    ) {
+        let entry = Software {
+            asset: asset.clone(),
+            product: self.name(product),
+            vendor: vendor.map(|v| self.name(v)),
+            version: software.and_then(|s| s.version.clone()),
+        };
+        self.bytes = self.bytes.saturating_add(software_bytes(software));
+        self.entries.push(entry);
+    }
+
     fn seen(&mut self, source: ExposureSource, at: Timestamp) {
         self.available.insert(source);
         let e = self.as_of.entry(source).or_insert(at);
@@ -450,7 +532,7 @@ impl Collector {
             .collect();
         let exposure = MemoryExposure::new(MAX_ENTRIES);
         exposure
-            .add_entries(self.entries)
+            .add_software(self.entries)
             .and_then(|()| exposure.add_findings(self.findings))
             .map_err(|_| ImportError::Invalid("too many entries".into()))?;
         for source in ExposureSource::ALL {
@@ -604,10 +686,10 @@ impl AssetInventory {
     /// The import in force: none when nothing was ever taken or it is older than `max_age`.
     fn fresh(&self) -> Option<Arc<Snapshot>> {
         let s = self.current.read().clone()?;
-        let now = Timestamp::now(self.env.as_ref());
-        now.duration_since(s.generated_at)
-            .is_none_or(|age| age <= self.max_age)
-            .then_some(s)
+        let oldest = Timestamp::now(self.env.as_ref())
+            .checked_sub(self.max_age)
+            .unwrap_or(Timestamp::UNIX_EPOCH);
+        (s.generated_at >= oldest).then_some(s)
     }
 
     /// How long the import in force remains usable.
@@ -716,5 +798,73 @@ impl ExposureCorrelator for AssetInventory {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_entries_of_an_asset_share_it_and_the_names() {
+        let asset = |id: &str| InventoryAsset {
+            id: id.into(),
+            source: ExposureSource::Inventory,
+            hostname: Some("h".repeat(200)),
+            addresses: (0..64u8).map(|i| IpAddr::from([10, 0, 0, i])).collect(),
+            owner: Some("o".repeat(200)),
+            business_unit: None,
+            internet_facing: None,
+            last_seen: None,
+            decoy: false,
+            software: (0..100)
+                .map(|i| InventorySoftware {
+                    name: if i % 10 == 0 {
+                        "other".into()
+                    } else {
+                        "exgw".into()
+                    },
+                    vendor: None,
+                    version: Some(format!("9.{i}")),
+                })
+                .collect(),
+        };
+        let assets = [asset("a1"), asset("a2")];
+        let mapping = ProductMapping::parse("products:\n  - name: exgw\n    product: Gate\n")
+            .expect("mapping");
+        let at = Timestamp::UNIX_EPOCH;
+        let mut c = Collector::default();
+        c.add(at, &assets, None, &mapping, at).expect("added");
+        assert_eq!(c.entries.len(), 180);
+        let of = |id: &str| -> Vec<&Software> {
+            c.entries
+                .iter()
+                .filter(|e| e.asset.asset_id == id)
+                .collect()
+        };
+        for id in ["a1", "a2"] {
+            let entries = of(id);
+            assert!(
+                entries
+                    .iter()
+                    .all(|e| Arc::ptr_eq(&e.asset, &entries[0].asset))
+            );
+        }
+        assert!(
+            c.entries
+                .iter()
+                .all(|e| Arc::ptr_eq(&e.product, &c.entries[0].product))
+        );
+        // What an upload is refused on is never less than what is then held.
+        let weight = weigh(&assets);
+        assert_eq!(weight.entries, 200);
+        assert!(
+            c.bytes as u64 <= weight.bytes,
+            "{} {}",
+            c.bytes,
+            weight.bytes
+        );
+        // Far less than a copy of the asset for each entry.
+        assert!(c.bytes < 180 * 1_500, "{}", c.bytes);
     }
 }

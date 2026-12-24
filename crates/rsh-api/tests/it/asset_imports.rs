@@ -6,18 +6,28 @@
 use super::common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use axum::body::Body;
 use common::{Harness, Resp, relaxed};
 use http::{Method, Request, StatusCode};
+use rsh_api::audit::AuditOutcome;
 use rsh_api::backend::StoreBackend;
 use rsh_api::connectors::inventory::{AssetInventory, InventorySource, ProductMapping};
+use rsh_api::list::{ListQuery, PageOut};
 use rsh_api::modules::exploits::exposure::ExposureCorrelator;
-use rsh_api::modules::exploits::imports::ImportLimits;
+use rsh_api::modules::exploits::imports::{
+    ImportChunk, ImportLimits, InventoryState, StoredInventory,
+};
 use rsh_api::modules::exploits::model::ExploitRecord;
 use rsh_api::modules::exploits::stats::{ExploitStats, MemoryExploitStats};
-use rsh_base::{Env, TestEnv};
+use rsh_api::modules::overview::ports::{ActivityFigures, ActivityStats};
+use rsh_api::modules::profiles::model::BundleRecord;
+use rsh_api::modules::profiles::ports::{MemoryProfileRegistry, ProfileRegistry};
+use rsh_api::store::{Keyed, MemoryRepository, Repository, StoreError, Versioned};
+use rsh_base::{BoxFuture, Env, TestEnv};
+use rsh_core::Timestamp;
 use serde_json::{Value, json};
 
 const FIXTURE: &str = include_str!("../fixtures/mod-analytics/illustrative-exploits.json");
@@ -357,6 +367,7 @@ async fn uploads_are_bounded_validated_aged_and_for_administrators() {
         total_assets: 4,
         imports: 2,
         max_age: Duration::from_secs(14 * 86_400),
+        ..ImportLimits::default()
     });
     let h = Harness::build(relaxed(), move |b| {
         b.with_port::<dyn ExploitStats>(stats)
@@ -486,4 +497,368 @@ async fn a_configured_connector_takes_no_uploads() {
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
     let r = h.get(IMPORTS, &admin).await;
     assert_eq!(r.json["items"], json!([]), "{}", r.text());
+}
+
+/// Package versions as `rpm -q` and `dpkg -l` report them, of a build a vuln pack names
+/// exactly, through the report: listed, none left out.
+#[tokio::test]
+async fn package_versions_of_an_affected_build_are_listed() {
+    let stats = stats();
+    stats
+        .upsert(
+            serde_json::from_value::<ExploitRecord>(json!({
+                "vuln": "CVE-2099-7777", "first_seen": "2025-12-31T20:00:00Z",
+                "last_seen": "2025-12-31T23:30:00Z", "sessions": 2, "sources": 1,
+                "severity": "high",
+                "affected": [{"product": "ExampleGate VPN",
+                    "ranges": [{"introduced": "1.24.0", "last_affected": "1.24.0"}]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let h = Harness::build(relaxed(), move |b| b.with_port::<dyn ExploitStats>(stats)).await;
+    let admin = h.token("ada", &["admin"]);
+    let ann = h.token("ann", &["analyst"]);
+    assert_eq!(set_mapping(&h, &admin, mapping()).await.status, 200);
+    let document = export(&[
+        ("plain", Some("1.24.0")),
+        ("rpm", Some("1.24.0-1.el9")),
+        ("deb", Some("1.24.0-2")),
+        ("ubuntu", Some("1.24.0-6ubuntu14.4")),
+        ("word", Some("1.24.0-ubuntu1")),
+        ("later", Some("1.24.1-1.el9")),
+    ]);
+    let r = put(&h, &format!("{IMPORTS}/cmdb"), &admin, document).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = h.get("/api/v1/exploits/CVE-2099-7777/exposure", &ann).await;
+    h.contract().check("getExposure", &r);
+    let mut found = assets(&r.json);
+    found.sort();
+    let unsure = |a| row(a, "version_unknown", "unknown_suffix");
+    assert_eq!(
+        found,
+        vec![
+            unsure("deb"),
+            row("plain", "affected", ""),
+            unsure("rpm"),
+            unsure("ubuntu"),
+            unsure("word"),
+        ],
+        "{}",
+        r.text()
+    );
+}
+
+/// The dashboard links to the report: with the ranges in the profile registry and the
+/// findings naming only the product, both count the same assets.
+#[tokio::test]
+async fn the_dashboard_counts_what_the_report_lists() {
+    struct OneVuln;
+    impl ActivityStats for OneVuln {
+        fn window<'a>(
+            &'a self,
+            _: Timestamp,
+            _: Timestamp,
+        ) -> BoxFuture<'a, Result<ActivityFigures, StoreError>> {
+            Box::pin(async {
+                Ok(ActivityFigures {
+                    sessions: 5,
+                    by_vuln: [("CVE-2099-8888".to_owned(), 5)].into(),
+                    ..Default::default()
+                })
+            })
+        }
+    }
+    let stats = stats();
+    stats
+        .upsert(
+            serde_json::from_value::<ExploitRecord>(json!({
+                "vuln": "CVE-2099-8888", "first_seen": "2025-12-31T20:00:00Z",
+                "last_seen": "2025-12-31T23:30:00Z", "sessions": 5, "sources": 1,
+                "severity": "high",
+                "affected": [{"product": "Demo Gateway", "ranges": []}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let registry = Arc::new(MemoryProfileRegistry::default());
+    registry.insert(
+        serde_json::from_value::<BundleRecord>(json!({
+            "profile": "demo@4.2.1", "bundle_sha256": "aa".repeat(32),
+            "product": "Demo Gateway", "signature": {"status": "unverified"},
+            "gate": {"status": "passed"},
+            "vuln_packs": [{"id": "cve-2099-8888", "cves": ["CVE-2099-8888"],
+                "affected_builds": ["4.2.*"], "fixed_builds": ["4.3.0"]}]
+        }))
+        .unwrap(),
+    );
+    let h = Harness::build(relaxed(), move |b| {
+        b.with_port::<dyn ExploitStats>(stats)
+            .with_port::<dyn ProfileRegistry>(registry)
+            .with_port::<dyn ActivityStats>(Arc::new(OneVuln))
+    })
+    .await;
+    let admin = h.token("ada", &["admin"]);
+    let ann = h.token("ann", &["analyst"]);
+    let r = set_mapping(
+        &h,
+        &admin,
+        json!({"products": [{"name": "demogw", "product": "Demo Gateway"}]}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let asset = |id: &str, version: &str| {
+        json!({"id": id, "source": "inventory", "internet_facing": true,
+               "software": [{"name": "demogw", "version": version}]})
+    };
+    let document = json!({"generated_at": "2025-12-31T06:00:00Z", "assets": [
+        asset("fixed-1", "4.3.0"),
+        asset("fixed-2", "4.3.0"),
+        asset("old", "4.2.1"),
+    ]});
+    let r = put(&h, &format!("{IMPORTS}/cmdb"), &admin, document).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    let report = h.get("/api/v1/exploits/CVE-2099-8888/exposure", &ann).await;
+    assert_eq!(assets(&report.json), vec![row("old", "affected", "")]);
+    let overview = h.get("/api/v1/overview", &ann).await;
+    assert_eq!(overview.status, StatusCode::OK, "{}", overview.text());
+    let callout = &overview.json["exposure"][0];
+    assert_eq!(callout["vuln"], "CVE-2099-8888", "{}", overview.text());
+    for field in ["assets", "internet_facing"] {
+        assert_eq!(
+            callout[field],
+            report.json["summary"][field],
+            "{field}: {}",
+            overview.text()
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_upload_that_passes_a_bound_is_refused_and_leaves_the_report_answering() {
+    let stats = stats();
+    let limits = Arc::new(ImportLimits {
+        assets: 3,
+        total_entries: 4,
+        ..ImportLimits::default()
+    });
+    let h = Harness::build(relaxed(), move |b| {
+        b.with_port::<dyn ExploitStats>(stats)
+            .with_port::<ImportLimits>(limits)
+    })
+    .await;
+    let admin = h.token("ada", &["admin"]);
+    let ann = h.token("ann", &["analyst"]);
+    assert_eq!(set_mapping(&h, &admin, mapping()).await.status, 200);
+    let url = |name: &str| format!("{IMPORTS}/{name}");
+    let csv = |name: &str| format!("{IMPORTS}/{name}/csv?generated_at=2025-12-31T06:00:00Z");
+
+    // Entries, counted over every import kept: an accepted upload never breaks the report.
+    let two = |a: &str, b: &str| export(&[(a, Some("9.1")), (b, Some("9.1"))]);
+    let r = put(&h, &url("one"), &admin, two("a1", "a2")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let three = export(&[
+        ("b1", Some("9.1")),
+        ("b2", Some("9.1")),
+        ("b3", Some("9.1")),
+    ]);
+    let r = put(&h, &url("two"), &admin, three).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+    assert!(r.text().contains("4 software entries"), "{}", r.text());
+    let r = put(&h, &url("two"), &admin, two("b1", "b2")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    // Replacing an import counts what replaces it, not both.
+    let r = put(&h, &url("two"), &admin, two("c1", "c2")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = h.get(EXPOSURE, &ann).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(assets(&r.json).len(), 4, "{}", r.text());
+
+    // The bounds of one asset and of one file stop a CSV at the line that passes them.
+    let mut addresses = String::from("asset_id,addresses\n");
+    for i in 0..65 {
+        addresses.push_str(&format!("a,10.0.0.{i}\n"));
+    }
+    let r = put_bytes(&h, &csv("one"), &admin, "text/csv", addresses.into()).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+    assert_eq!(r.json["errors"][0]["field"], "line 66", "{}", r.text());
+    let software = format!("asset_id,software\n{}", "a,x\n".repeat(1001));
+    let r = put_bytes(&h, &csv("one"), &admin, "text/csv", software.into()).await;
+    assert_eq!(r.json["errors"][0]["field"], "line 1002", "{}", r.text());
+    let assets_csv = "asset_id\na\nb\nc\nd\n";
+    let r = put_bytes(&h, &csv("one"), &admin, "text/csv", assets_csv.into()).await;
+    assert_eq!(r.json["errors"][0]["field"], "line 5", "{}", r.text());
+
+    // A date far enough ahead is still in the future.
+    for when in ["2100-01-01T00:00:00Z", "9999-12-31T00:00:00Z"] {
+        let r = put(
+            &h,
+            &url("one"),
+            &admin,
+            json!({"generated_at": when, "assets": []}),
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{when}: {}",
+            r.text()
+        );
+    }
+}
+
+/// An `[inventory]` export dated centuries back is as old as it says.
+#[tokio::test]
+async fn a_connector_export_of_long_ago_does_not_count() {
+    let env: Arc<TestEnv> = Arc::new(TestEnv::new(common::START, 5));
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let document = json!({"generated_at": "0001-01-01T00:00:00Z",
+        "assets": [{"id": "a1", "source": "inventory"}]});
+    std::fs::write(file.path(), document.to_string()).unwrap();
+    let connector = AssetInventory::new(
+        InventorySource::File(file.path().to_owned()),
+        ProductMapping::parse("products:\n  - name: exgw\n    product: ExampleGate VPN\n").unwrap(),
+        Duration::from_secs(14 * 86_400),
+        1 << 20,
+        env,
+    );
+    connector.refresh().await.unwrap();
+    assert!(connector.valid_for().is_none());
+}
+
+/// A chunk store that takes its time.
+struct Slow {
+    inner: MemoryRepository<ImportChunk>,
+    inserts: AtomicU32,
+    wait: Duration,
+}
+
+impl Repository<ImportChunk> for Slow {
+    fn get<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Versioned<ImportChunk>>, StoreError>> {
+        self.inner.get(id)
+    }
+    fn list<'a>(
+        &'a self,
+        q: &'a ListQuery,
+    ) -> BoxFuture<'a, Result<PageOut<Keyed<ImportChunk>>, StoreError>> {
+        self.inner.list(q)
+    }
+    fn insert<'a>(
+        &'a self,
+        id: &'a str,
+        v: ImportChunk,
+    ) -> BoxFuture<'a, Result<Versioned<ImportChunk>, StoreError>> {
+        Box::pin(async move {
+            self.inserts.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.wait).await;
+            self.inner.insert(id, v).await
+        })
+    }
+    fn update<'a>(
+        &'a self,
+        id: &'a str,
+        expected: u64,
+        v: ImportChunk,
+    ) -> BoxFuture<'a, Result<Versioned<ImportChunk>, StoreError>> {
+        self.inner.update(id, expected, v)
+    }
+    fn delete<'a>(&'a self, id: &'a str, expected: u64) -> BoxFuture<'a, Result<(), StoreError>> {
+        self.inner.delete(id, expected)
+    }
+    fn scan<'a>(
+        &'a self,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<Keyed<ImportChunk>>, StoreError>> {
+        self.inner.scan(limit)
+    }
+}
+
+/// A request that times out while its parts are written: nothing is put in force, and nothing
+/// is left.
+#[tokio::test]
+async fn an_upload_cut_off_by_a_timeout_leaves_no_parts() {
+    let mut config = relaxed();
+    config.request_timeout = Duration::from_secs(2);
+    let chunks = Arc::new(Slow {
+        inner: MemoryRepository::new(100),
+        inserts: AtomicU32::new(0),
+        wait: Duration::from_secs(3),
+    });
+    let port = chunks.clone();
+    let h = Harness::build(config, move |b| {
+        b.with_port::<dyn Repository<ImportChunk>>(port)
+    })
+    .await;
+    let admin = h.token("ada", &["admin"]);
+    let r = put(
+        &h,
+        &format!("{IMPORTS}/cmdb"),
+        &admin,
+        export(&[("a1", Some("9.1"))]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    assert_eq!(r.code(), "timeout", "{}", r.text());
+    assert_eq!(chunks.inserts.load(Ordering::SeqCst), 1);
+    // The upload goes on in its own task, sees that nobody waits, and removes the part.
+    let inventory = h.app.port::<StoredInventory>().unwrap();
+    for _ in 0..200 {
+        let (state, _) = inventory.read().await.unwrap();
+        if state.loose.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (state, _) = inventory.read().await.unwrap();
+    assert!(
+        state.loose.is_empty() && state.imports.is_empty(),
+        "{state:?}"
+    );
+    assert!(chunks.scan(100).await.unwrap().is_empty());
+    let imported = h
+        .audit
+        .records()
+        .into_iter()
+        .any(|a| a.action == "exposure.inventory.import" && a.outcome == AuditOutcome::Success);
+    assert!(!imported, "nothing was imported");
+}
+
+/// Parts whose writer never came back (the server stopped) are removed by a later change.
+#[tokio::test]
+async fn parts_left_by_a_stopped_server_are_removed_later() {
+    let env = Arc::new(TestEnv::new(common::START, 5));
+    let state = Arc::new(MemoryRepository::<InventoryState>::new(1));
+    let chunks = Arc::new(MemoryRepository::<ImportChunk>::new(100));
+    let inventory = StoredInventory::new(
+        state,
+        chunks.clone(),
+        Arc::new(ImportLimits::default()),
+        env.clone(),
+    );
+    let document =
+        || serde_json::from_value(export(&[("a1", Some("9.1"))])).expect("an export document");
+    let staged = inventory.stage("cmdb", document(), "user:ada").await;
+    drop(staged.expect("staged"));
+    // Still being written, as far as anyone knows.
+    inventory.sweep().await;
+    assert_eq!(chunks.scan(100).await.unwrap().len(), 1);
+    env.advance(Duration::from_secs(2 * 3600));
+    inventory.sweep().await;
+    assert!(chunks.scan(100).await.unwrap().is_empty());
+    assert!(inventory.read().await.unwrap().0.loose.is_empty());
+
+    // A committed import leaves none, and neither does replacing or deleting it.
+    for _ in 0..2 {
+        let staged = inventory.stage("cmdb", document(), "user:ada").await;
+        inventory.commit(staged.expect("staged")).await.unwrap();
+        assert_eq!(chunks.scan(100).await.unwrap().len(), 1);
+        assert!(inventory.read().await.unwrap().0.loose.is_empty());
+    }
+    assert!(inventory.delete("cmdb").await.unwrap().is_some());
+    assert!(chunks.scan(100).await.unwrap().is_empty());
+    assert!(inventory.read().await.unwrap().0.loose.is_empty());
 }
