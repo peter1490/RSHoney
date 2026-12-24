@@ -106,3 +106,38 @@ fn illustrative_policy() {
     assert_eq!(q.rule.as_deref(), Some("deny-branded-exposure"));
     assert!(!q.granted());
 }
+
+/// The kind specs shipped with the twin images (`twins/`) load and validate like a farm would
+/// load them, and name what the image expects.
+#[test]
+fn shipped_twin_kinds_parse_and_validate() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../twins/wordpress/kind.yaml");
+    let text = std::fs::read_to_string(&path).expect("twins/wordpress/kind.yaml");
+    let kinds: Vec<KindConfig> = serde_yaml_ng::from_str(&text).expect("parse");
+    let [kind] = kinds.as_slice() else {
+        panic!("one kind")
+    };
+    validate(kind).expect("valid");
+    assert_eq!(kind.spec.kind.as_str(), "wordpress");
+    assert_eq!(kind.spec.services.len(), 1);
+    assert_eq!(
+        (
+            kind.spec.services[0].name.as_str(),
+            kind.spec.services[0].port
+        ),
+        ("http", 80)
+    );
+    let BackendSpec::Docker(d) = &kind.spec.backend else {
+        panic!("a docker kind")
+    };
+    assert!(d.read_only_root);
+    d.validate(&kind.spec.limits).expect("docker spec");
+    // Every vuln pack is off unless the operator switches it on.
+    assert_eq!(d.env.get("SITE_VULNS").map(String::as_str), Some(""));
+    let site: std::collections::BTreeMap<String, serde_yaml_ng::Value> =
+        serde_yaml_ng::from_str(d.env.get("SITE").expect("SITE")).expect("SITE is JSON");
+    for key in ["url", "title", "admin", "users", "posts", "uploads"] {
+        assert!(site.contains_key(key), "{key}");
+    }
+}

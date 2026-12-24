@@ -1,0 +1,8 @@
+# Plugins of the vuln packs (docs/04 "Vuln packs"), from the official plugin repository.
+# Core, theme and the stock plugins are pinned in lab/refs/_shared/wordpress/artifacts.lock.
+# file  sha256  url
+wp-file-manager.6.0.zip                        f70dd0e72d030795639e3c59e4a0c73005cabf07e1c91efaa34d0808a5995c9d  https://downloads.wordpress.org/plugin/wp-file-manager.6.0.zip
+elementor.3.13.4.zip                           3dc07ca2392a770ac93e07f580ac2eda4076ddfbe318b28e4a3a1b087b0ac49a  https://downloads.wordpress.org/plugin/elementor.3.13.4.zip
+essential-addons-for-elementor-lite.5.7.1.zip  f635311ae289f681a127502da9d140fc8b87f61ebb9a573551ebd667c85db59b  https://downloads.wordpress.org/plugin/essential-addons-for-elementor-lite.5.7.1.zip
+really-simple-ssl.9.1.1.zip                    a69e897f710747dca0c6d1150897e3bfe4f942dfd6dffd4a253942dac103ef8e  https://downloads.wordpress.org/plugin/really-simple-ssl.9.1.1.zip
+litespeed-cache.6.3.0.1.zip                    4ea7f29e2bc89a751604348cf03077af4547dd89908be95028bfd44828fa90a0  https://downloads.wordpress.org/plugin/litespeed-cache.6.3.0.1.zip

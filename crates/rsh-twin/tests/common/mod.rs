@@ -31,6 +31,7 @@ pub fn docker_spec(kind_name: &str) -> TwinSpec {
             tmpfs: vec![TmpfsMount {
                 path: "/tmp".into(),
                 size_mib: 8,
+                exec: false,
             }],
             cap_add: vec![],
             user: None,

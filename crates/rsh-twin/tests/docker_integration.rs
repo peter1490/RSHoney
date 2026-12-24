@@ -85,14 +85,17 @@ fn nginx_kind() -> KindConfig {
                     TmpfsMount {
                         path: "/var/cache/nginx".into(),
                         size_mib: 16,
+                        exec: false,
                     },
                     TmpfsMount {
                         path: "/var/run".into(),
                         size_mib: 1,
+                        exec: false,
                     },
                     TmpfsMount {
                         path: "/tmp".into(),
                         size_mib: 8,
+                        exec: false,
                     },
                 ],
                 cap_add: vec![

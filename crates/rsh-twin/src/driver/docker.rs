@@ -29,6 +29,16 @@
 //! * **Gateway** (optional, [`DockerDriverConfig::gateway`]): a default route into the fake
 //!   internet through an egress agent in the twin's network namespace and a gateway
 //!   container; see [`super::docker_gateway`]. Without it the twin has no default route.
+//!   With it, the namespace (address, host name, resolver) belongs to a holder container of
+//!   ours, the agent joins it and puts its rules in place, and only then does the twin start in
+//!   it: no code of the twin runs before the egress rules hold.
+//! * **Ends** ([`TwinDriver::watch`]): one `docker events` listener per driver reports the end
+//!   of any container of a twin, so that it is recycled at once, not at the next health check.
+//! * **Health**: a twin's containers running, the egress filter in place and each published
+//!   port answering. An image's `HEALTHCHECK` gates readiness only: once it said `healthy`, a
+//!   later `unhealthy` (an intruder can break the application at will) does not end the twin.
+//! * **Several pools** ([`DockerDriverConfig::owner_dir`]): the orphan sweep leaves alone the
+//!   twins of a driver that is still alive.
 //! * **Bandwidth** (optional, [`DockerDriverConfig::shape_bandwidth`]): `tc` limits on the
 //!   twin's interfaces, applied from a helper sharing its network namespace.
 //!
@@ -38,12 +48,17 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use rsh_base::BoxFuture;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::broadcast;
 
 use super::docker_gateway::{self, GatewayConfig, GatewayPlan};
 use super::process::{self, CommandOutput};
@@ -60,6 +75,17 @@ const DRIVER: &str = "docker";
 const MAX_OUTPUT: usize = 1 << 20;
 /// How often a subnet that Docker picked may be taken by another program before giving up.
 const NETWORK_TRIES: u32 = 5;
+/// Most bytes of one environment variable of a twin, and of all of them: a site persona is
+/// passed this way. They go on the `docker create` command line, so both stay far below the
+/// host's argument limit.
+const MAX_ENV_VALUE: usize = 32 * 1024;
+const MAX_ENV_TOTAL: usize = 64 * 1024;
+/// Pause between two looks at whether the egress agent has its rules.
+const RULES_POLL: Duration = Duration::from_millis(50);
+/// Pause before a lost `docker events` stream is opened again.
+const LISTEN_AGAIN: Duration = Duration::from_secs(1);
+/// What the egress agent's namespace must show once its rules are in place.
+const FILTER_SCRIPT: &str = "iptables -S OUTPUT && iptables -S RSH_EGRESS_F";
 
 /// Linux capabilities a twin may be given back. Anything that touches the network stack,
 /// kernel modules, tracing, mounts or devices is deliberately absent.
@@ -103,6 +129,11 @@ pub struct TmpfsMount {
     pub path: String,
     /// Size cap in MiB.
     pub size_mib: u32,
+    /// Allow programs to be run from it. Docker mounts a tmpfs `noexec` by default, which on
+    /// a `/tmp` differs from an ordinary server and stops an intruder's tools from running,
+    /// where watching them run is the point.
+    #[serde(default)]
+    pub exec: bool,
 }
 
 fn yes() -> bool {
@@ -191,12 +222,19 @@ impl DockerSpec {
         if self.env.len() > 64 {
             return Err(TwinError::config("at most 64 environment variables"));
         }
+        let mut bytes = 0usize;
         for (k, v) in &self.env {
-            if !is_env_name(k) || v.len() > 4096 || v.contains('\0') {
+            bytes = bytes.saturating_add(v.len());
+            if !is_env_name(k) || v.len() > MAX_ENV_VALUE || v.contains('\0') {
                 return Err(TwinError::config(format!(
                     "invalid environment variable {k:?}"
                 )));
             }
+        }
+        if bytes > MAX_ENV_TOTAL {
+            return Err(TwinError::config(format!(
+                "environment variables of {bytes} bytes, at most {MAX_ENV_TOTAL}"
+            )));
         }
         Ok(())
     }
@@ -315,6 +353,14 @@ pub struct DockerDriverConfig {
     /// twin whose limits cannot be applied fails to start.
     #[serde(default)]
     pub shape_bandwidth: bool,
+    /// Directory in which every driver of this `instance` holds a lock file for as long as it
+    /// lives, naming itself on each object it makes. The orphan sweep then leaves alone the
+    /// twins of another driver that is alive (several pools, or processes, of one instance)
+    /// and removes those of dead ones. Without it, every object of the instance that this
+    /// driver does not hold is an orphan: one pool per instance. Local to the host, like the
+    /// daemon.
+    #[serde(default)]
+    pub owner_dir: Option<PathBuf>,
 }
 
 impl DockerDriverConfig {
@@ -333,6 +379,7 @@ impl DockerDriverConfig {
             helper_image: d_helper_image(),
             gateway: None,
             shape_bandwidth: false,
+            owner_dir: None,
         }
     }
 
@@ -363,6 +410,11 @@ impl DockerDriverConfig {
         if let Some(g) = &self.gateway {
             g.validate()?;
         }
+        if let Some(dir) = &self.owner_dir
+            && !is_safe_abs_path(&dir.to_string_lossy())
+        {
+            return Err(TwinError::config("owner_dir must be an absolute path"));
+        }
         if self.forwarder.base_port < 1024
             || self.forwarder.proxy_timeout_secs == 0
             || self.forwarder.memory_mib < 8
@@ -390,6 +442,8 @@ pub struct DockerObjects {
     pub shaper_container: String,
     /// Per-twin uplink network of the gateway (only with a gateway and no shared uplink).
     pub uplink_network: String,
+    /// Holder of the twin's network namespace (only with a gateway).
+    pub netns_container: String,
 }
 
 /// The gateway set of one twin.
@@ -410,6 +464,17 @@ struct DockerTwin {
     limits: ResourceLimits,
     twin_ip: Ipv4Addr,
     gateway: Option<GatewayState>,
+    /// The image's health check has said `healthy` once.
+    ready: bool,
+}
+
+/// What the event listener says to those waiting for a twin to end.
+#[derive(Clone, Debug)]
+enum Ended {
+    /// A container of the instance ended: its twin label and its name.
+    Container { twin: String, name: String },
+    /// The stream broke off: look again, and listen again.
+    Lost,
 }
 
 /// The Docker driver.
@@ -419,6 +484,89 @@ pub struct DockerDriver {
     twins: Mutex<HashMap<TwinId, DockerTwin>>,
     /// Held while a network is made twice, so that this driver does not take its own subnets.
     network_creation: tokio::sync::Mutex<()>,
+    /// This driver's name among those of the instance, with its lock file held.
+    owner: Option<Owner>,
+    ended: broadcast::Sender<Ended>,
+    listener: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for DockerDriver {
+    fn drop(&mut self) {
+        if let Some(listener) = self.listener.get_mut().take() {
+            // Dropping the task's future kills the `docker events` process.
+            listener.abort();
+        }
+    }
+}
+
+/// The lock file that says a driver of this instance is alive: locked for as long as it is.
+#[derive(Debug)]
+struct Owner {
+    name: String,
+    path: PathBuf,
+    _lock: std::fs::File,
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl Owner {
+    fn claim(dir: &Path, instance: &str) -> Result<Self, TwinError> {
+        let fail =
+            |e: std::io::Error| TwinError::config(format!("owner_dir {}: {e}", dir.display()));
+        std::fs::create_dir_all(dir).map_err(fail)?;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        // Unique, not secret: the process, a counter and the time.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let name = format!(
+            "{:016x}",
+            digest(&[
+                instance,
+                &std::process::id().to_string(),
+                &NEXT.fetch_add(1, Ordering::Relaxed).to_string(),
+                &now.to_string(),
+            ])
+        );
+        let path = dir.join(format!("{name}.lock"));
+        let lock = std::fs::File::options()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .map_err(fail)?;
+        lock.try_lock()
+            .map_err(|e| fail(std::io::Error::other(e.to_string())))?;
+        Ok(Self {
+            name,
+            path,
+            _lock: lock,
+        })
+    }
+
+    /// Whether the driver named `name` in `dir` is alive. A lock that cannot be looked at
+    /// counts as alive: a twin of a living pool must not be taken from it.
+    fn alive(dir: &Path, name: &str) -> bool {
+        if name.len() != 16 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let path = dir.join(format!("{name}.lock"));
+        match std::fs::File::options().write(true).open(&path) {
+            Ok(file) => match file.try_lock() {
+                Ok(()) => {
+                    // Nobody holds it: its driver is gone, and so may the file.
+                    let _ = std::fs::remove_file(&path);
+                    false
+                }
+                Err(_) => true,
+            },
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
 }
 
 fn os(args: &[&str]) -> Vec<OsString> {
@@ -486,10 +634,17 @@ impl DockerDriver {
     /// A driver; validates the configuration.
     pub fn new(config: DockerDriverConfig) -> Result<Self, TwinError> {
         config.validate()?;
+        let owner = match &config.owner_dir {
+            Some(dir) => Some(Owner::claim(dir, &config.instance)?),
+            None => None,
+        };
         Ok(Self {
             config,
             twins: Mutex::new(HashMap::new()),
             network_creation: tokio::sync::Mutex::new(()),
+            owner,
+            ended: broadcast::channel(256).0,
+            listener: Mutex::new(None),
         })
     }
 
@@ -517,6 +672,7 @@ impl DockerDriver {
             egress_container: name("egress"),
             shaper_container: name("shaper"),
             uplink_network: name("uplink-network"),
+            netns_container: name("netns"),
         }
     }
 
@@ -536,6 +692,10 @@ impl DockerDriver {
         if let Some(kind) = kind {
             v.push("--label".into());
             v.push(format!("rsh-twin.kind={kind}").into());
+        }
+        if let Some(owner) = &self.owner {
+            v.push("--label".into());
+            v.push(format!("rsh-twin.owner={}", owner.name).into());
         }
         v
     }
@@ -645,27 +805,16 @@ impl DockerDriver {
         self.twin_container_args_with(id, spec, docker, twin_ip, None)
     }
 
-    /// [`twin_container_args`](Self::twin_container_args) for a twin whose gateway is `gateway`.
-    pub fn twin_container_args_with(
+    /// Who the twin is on the network: its address, resolver and host name.
+    fn network_identity_args(
         &self,
-        id: &TwinId,
         spec: &TwinSpec,
         docker: &DockerSpec,
+        network: String,
         twin_ip: Ipv4Addr,
         gateway: Option<Ipv4Addr>,
     ) -> Vec<OsString> {
-        let objects = self.objects(id);
-        let l = &spec.limits;
-        let mut a: Vec<OsString> = os(&["create", "--pull", "never", "--name"]);
-        a.push(objects.twin_container.into());
-        a.extend(self.labels(Some(id), Some(spec.kind.as_str()), "twin"));
-        // What the twin writes to its output goes nowhere; its host disk use would have no
-        // limit otherwise.
-        a.extend(os(&["--log-driver", "none", "--cgroupns", "private"]));
-        a.extend(os(&NO_CORE));
-        a.push("--network".into());
-        a.push(objects.twin_network.into());
-        a.push("--ip".into());
+        let mut a: Vec<OsString> = vec!["--network".into(), network.into(), "--ip".into()];
         a.push(twin_ip.to_string().into());
         for dns in &spec.network.dns_servers {
             a.push("--dns".into());
@@ -689,6 +838,71 @@ impl DockerDriver {
                 .unwrap_or(DEFAULT_HOSTNAME)
                 .into(),
         );
+        a
+    }
+
+    /// `docker create` arguments of the holder of the twin's network namespace (with a
+    /// gateway): it only sleeps, and the egress agent and then the twin join it.
+    pub fn netns_container_args(
+        &self,
+        id: &TwinId,
+        spec: &TwinSpec,
+        docker: &DockerSpec,
+        twin_ip: Ipv4Addr,
+        gateway: Ipv4Addr,
+    ) -> Vec<OsString> {
+        let objects = self.objects(id);
+        let mut a: Vec<OsString> = os(&["create", "--name"]);
+        a.push(objects.netns_container.into());
+        a.extend(self.labels(Some(id), Some(spec.kind.as_str()), "netns"));
+        a.extend(docker_gateway::holder_flags());
+        a.extend(self.network_identity_args(
+            spec,
+            docker,
+            objects.twin_network,
+            twin_ip,
+            Some(gateway),
+        ));
+        a.extend(os(&["--entrypoint", "/bin/sh"]));
+        a.push(self.config.helper_image.clone().into());
+        a.extend(os(&["-c", "exec sleep 2147483647"]));
+        a
+    }
+
+    /// [`twin_container_args`](Self::twin_container_args) for a twin whose gateway is
+    /// `gateway`: it then joins the namespace of the holder
+    /// ([`netns_container_args`](Self::netns_container_args)), which carries its address, host
+    /// name and resolver.
+    pub fn twin_container_args_with(
+        &self,
+        id: &TwinId,
+        spec: &TwinSpec,
+        docker: &DockerSpec,
+        twin_ip: Ipv4Addr,
+        gateway: Option<Ipv4Addr>,
+    ) -> Vec<OsString> {
+        let objects = self.objects(id);
+        let l = &spec.limits;
+        let mut a: Vec<OsString> = os(&["create", "--pull", "never", "--name"]);
+        a.push(objects.twin_container.into());
+        a.extend(self.labels(Some(id), Some(spec.kind.as_str()), "twin"));
+        // What the twin writes to its output goes nowhere; its host disk use would have no
+        // limit otherwise.
+        a.extend(os(&["--log-driver", "none", "--cgroupns", "private"]));
+        a.extend(os(&NO_CORE));
+        match gateway {
+            Some(_) => {
+                a.push("--network".into());
+                a.push(format!("container:{}", objects.netns_container).into());
+            }
+            None => a.extend(self.network_identity_args(
+                spec,
+                docker,
+                objects.twin_network,
+                twin_ip,
+                None,
+            )),
+        }
         if docker.read_only_root {
             a.push("--read-only".into());
         } else if self.config.storage_opt_size {
@@ -697,7 +911,8 @@ impl DockerDriver {
         }
         for t in &docker.tmpfs {
             a.push("--tmpfs".into());
-            a.push(format!("{}:rw,size={},mode=1777", t.path, mib(t.size_mib)).into());
+            let exec = if t.exec { ",exec" } else { "" };
+            a.push(format!("{}:rw,size={},mode=1777{exec}", t.path, mib(t.size_mib)).into());
         }
         a.extend(os(&["--cap-drop", "ALL"]));
         for c in &docker.cap_add {
@@ -969,6 +1184,13 @@ impl DockerDriver {
                 })
             }
         };
+        if let Some(plan) = plan {
+            self.run_ok(
+                "create namespace holder",
+                self.netns_container_args(id, spec, docker, twin_ip, plan.gateway),
+            )
+            .await?;
+        }
         self.run_ok(
             "create twin",
             self.twin_container_args_with(id, spec, docker, twin_ip, plan.map(|p| p.gateway)),
@@ -1010,7 +1232,7 @@ impl DockerDriver {
                 docker_gateway::agent_args(
                     &objects.egress_container,
                     self.labels(Some(id), Some(spec.kind.as_str()), "egress"),
-                    &objects.twin_container,
+                    &objects.netns_container,
                     &self.config.helper_image,
                     cfg,
                     &plan,
@@ -1053,6 +1275,7 @@ impl DockerDriver {
             limits: spec.limits,
             twin_ip,
             gateway,
+            ready: false,
         })
     }
 
@@ -1075,6 +1298,9 @@ impl DockerDriver {
         if t.gateway.is_some() {
             v.push(o.gateway_container.clone());
         }
+        if t.gateway.is_some() {
+            v.push(o.netns_container.clone());
+        }
         v.push(o.twin_container.clone());
         if t.gateway.is_some() {
             v.push(o.egress_container.clone());
@@ -1087,6 +1313,137 @@ impl DockerDriver {
         let mut a = os(&["start"]);
         a.push(name.into());
         self.run_ok(op, a).await.map(|_| ())
+    }
+
+    /// Waits until the egress agent has installed its rules, so that the twin starts behind
+    /// them. An agent that ends before is reported with the end of what it said.
+    async fn await_egress_rules(&self, agent: &str) -> Result<(), TwinError> {
+        const OP: &str = "egress rules";
+        let script = format!("test -e /tmp/rules-ready && {FILTER_SCRIPT}");
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(self.config.command_timeout_ms);
+        loop {
+            let out = self
+                .run(OP, os(&["exec", agent, "/bin/sh", "-c", &script]))
+                .await?;
+            if out.success && filter_installed(&out.stdout_text()) {
+                return Ok(());
+            }
+            let state = self
+                .run(
+                    OP,
+                    os(&["inspect", "--format", "{{.State.Running}}", agent]),
+                )
+                .await?;
+            if !state.success || state.stdout_text() != "true" {
+                let said = self
+                    .run(OP, os(&["logs", "--tail", "5", agent]))
+                    .await?
+                    .stderr_text();
+                return Err(TwinError::driver(
+                    DRIVER,
+                    OP,
+                    format!("the egress agent ended before its rules were in place: {said}"),
+                ));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(TwinError::driver(
+                    DRIVER,
+                    OP,
+                    "the egress agent did not install its rules in time",
+                ));
+            }
+            tokio::time::sleep(RULES_POLL).await;
+        }
+    }
+
+    /// Starts the event listener unless it is running.
+    fn ensure_listener(&self) {
+        let mut listener = self.listener.lock();
+        if listener.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        let program = self.config.docker_binary.clone();
+        let label = format!("label=rsh-twin.instance={}", self.config.instance);
+        let args = os(&[
+            "events",
+            // What happened while the listener was starting is repeated.
+            "--since",
+            "30s",
+            "--filter",
+            "type=container",
+            "--filter",
+            "event=die",
+            "--filter",
+            &label,
+            "--format",
+            "{{index .Actor.Attributes \"rsh-twin.twin\"}} {{.Actor.Attributes.name}}",
+        ]);
+        let ended = self.ended.clone();
+        *listener = Some(tokio::spawn(async move {
+            let child = Command::new(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn();
+            if let Ok(mut child) = child
+                && let Some(out) = child.stdout.take()
+            {
+                let mut lines = BufReader::new(out).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some((twin, name)) = line.trim().split_once(' ') {
+                        let _ = ended.send(Ended::Container {
+                            twin: twin.to_owned(),
+                            name: name.to_owned(),
+                        });
+                    }
+                }
+            }
+            let _ = ended.send(Ended::Lost);
+        }));
+    }
+
+    /// Which container of the twin has stopped, if one has.
+    async fn stopped(&self, id: &TwinId) -> Option<String> {
+        let containers = self.running_set(id).ok()?;
+        let mut a = os(&["inspect", "--format", "{{.State.Running}}"]);
+        a.extend(containers.iter().map(OsString::from));
+        let out = self.run("inspect state", a).await.ok()?;
+        let stopped = out
+            .stdout_text()
+            .lines()
+            .zip(&containers)
+            .find(|(running, _)| running.trim() == "false")
+            .map(|(_, name)| name.clone())?;
+        Some(self.role_of(id, &stopped))
+    }
+
+    fn role_of(&self, id: &TwinId, name: &str) -> String {
+        let o = self.objects(id);
+        let role = if name == o.twin_container {
+            "the twin"
+        } else if name == o.egress_container {
+            "the egress agent"
+        } else if name == o.gateway_container {
+            "the gateway"
+        } else if name == o.netns_container {
+            "the network namespace holder"
+        } else if name == o.forwarder_container {
+            "the forwarder"
+        } else {
+            "a container of the twin"
+        };
+        format!("{role} ended")
+    }
+
+    /// Whether an object belongs to another driver of the instance that is alive.
+    fn held_by_another(&self, owner: &str) -> bool {
+        match (&self.config.owner_dir, &self.owner) {
+            (Some(dir), Some(me)) => owner != me.name && Owner::alive(dir, owner),
+            _ => false,
+        }
     }
 
     /// Applies the bandwidth limits from a one-shot helper in the twin's namespace.
@@ -1155,40 +1512,64 @@ impl DockerDriver {
             .collect())
     }
 
-    /// `(object id, twin label)` of every container (`ps`) or network (`network ls`) that
-    /// matches `filter`. The label is empty when the object has none.
-    async fn listed_with_twin(
+    /// Every container (`ps`) or network (`network ls`) that matches `filter`, with its twin
+    /// and owner labels (empty when it has none).
+    async fn listed_labelled(
         &self,
         what: &[&str],
         filter: &str,
-    ) -> Result<Vec<(String, String)>, TwinError> {
+    ) -> Result<Vec<Labelled>, TwinError> {
         let mut a = os(what);
         a.extend(os(&[
             "--filter",
             filter,
             "--format",
-            "{{.ID}} {{.Label \"rsh-twin.twin\"}}",
+            "{{.ID}}|{{.Label \"rsh-twin.twin\"}}|{{.Label \"rsh-twin.owner\"}}",
         ]));
         let out = self.run_ok("list", a).await?;
-        Ok(parse_id_and_twin(&out))
+        Ok(parse_labelled(&out))
     }
 
-    /// Every object of this instance, with its twin label.
+    /// Every object of this instance that is not another living driver's, with its twin
+    /// label.
     async fn instance_objects(&self) -> Result<Vec<(ObjectClass, String, String)>, TwinError> {
         let filter = format!("label=rsh-twin.instance={}", self.config.instance);
-        let mut v: Vec<(ObjectClass, String, String)> = self
-            .listed_with_twin(&["ps", "-a", "--no-trunc"], &filter)
-            .await?
-            .into_iter()
-            .map(|(id, twin)| (ObjectClass::Container, id, twin))
-            .collect();
-        v.extend(
-            self.listed_with_twin(&["network", "ls", "--no-trunc"], &filter)
-                .await?
-                .into_iter()
-                .map(|(id, twin)| (ObjectClass::Network, id, twin)),
-        );
-        Ok(v)
+        let mut found = Vec::new();
+        for (class, what) in [
+            (ObjectClass::Container, &["ps", "-a", "--no-trunc"][..]),
+            (ObjectClass::Network, &["network", "ls", "--no-trunc"][..]),
+        ] {
+            for object in self.listed_labelled(what, &filter).await? {
+                if !self.held_by_another(&object.owner) {
+                    found.push((class, object.id, object.twin));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Removes the listed objects, containers before the networks they are on.
+    async fn remove_objects(
+        &self,
+        objects: Vec<(ObjectClass, String)>,
+    ) -> Result<usize, TwinError> {
+        let n = objects.len();
+        for (class, command) in [
+            (ObjectClass::Container, &["rm", "-f", "-v"][..]),
+            (ObjectClass::Network, &["network", "rm"][..]),
+        ] {
+            let ids: Vec<OsString> = objects
+                .iter()
+                .filter(|(c, _)| *c == class)
+                .map(|(_, id)| OsString::from(id))
+                .collect();
+            if !ids.is_empty() {
+                let mut a = os(command);
+                a.extend(ids);
+                let _ = self.run("remove", a).await?;
+            }
+        }
+        Ok(n)
     }
 
     async fn remove_by_filter(&self, filter: &str) -> Result<usize, TwinError> {
@@ -1219,14 +1600,28 @@ enum ObjectClass {
     Network,
 }
 
-/// Lines of `<hex id> <twin label>` (label possibly empty); other lines are ignored.
-fn parse_id_and_twin(out: &str) -> Vec<(String, String)> {
+/// One listed object of the instance.
+#[derive(Debug, PartialEq, Eq)]
+struct Labelled {
+    id: String,
+    twin: String,
+    owner: String,
+}
+
+/// Lines of `<hex id>|<twin label>|<owner label>` (labels possibly empty); other lines are
+/// ignored.
+fn parse_labelled(out: &str) -> Vec<Labelled> {
     out.lines()
         .filter_map(|l| {
-            let l = l.trim();
-            let (id, twin) = l.split_once(' ').unwrap_or((l, ""));
-            (!id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
-                .then(|| (id.to_owned(), twin.trim().to_owned()))
+            let mut fields = l.trim().split('|');
+            let id = fields.next()?;
+            let twin = fields.next().unwrap_or_default().trim();
+            let owner = fields.next().unwrap_or_default().trim();
+            (!id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| Labelled {
+                id: id.to_owned(),
+                twin: twin.to_owned(),
+                owner: owner.to_owned(),
+            })
         })
         .collect()
 }
@@ -1325,12 +1720,18 @@ impl TwinDriver for DockerDriver {
                 self.start_container("start gateway", &objects.gateway_container)
                     .await?;
             }
-            self.start_container("start twin", &objects.twin_container)
-                .await?;
             if gateway.is_some() {
+                // The namespace, then the rules in it, then the twin: nothing of the twin's
+                // runs before they hold.
+                self.start_container("start namespace holder", &objects.netns_container)
+                    .await?;
                 self.start_container("start egress agent", &objects.egress_container)
                     .await?;
-            } else if self.config.shape_bandwidth {
+                self.await_egress_rules(&objects.egress_container).await?;
+            }
+            self.start_container("start twin", &objects.twin_container)
+                .await?;
+            if gateway.is_none() && self.config.shape_bandwidth {
                 self.shape(id, &objects).await?;
             }
             self.start_container("start forwarder", &objects.forwarder_container)
@@ -1376,16 +1777,38 @@ impl TwinDriver for DockerDriver {
             let mut a = os(&[
                 "inspect",
                 "--format",
-                "{{.State.Running}} {{.State.Paused}}",
+                "{{.State.Running}} {{.State.Paused}}{{if .State.Health}} {{.State.Health.Status}}{{end}}",
             ]);
             a.extend(containers.iter().map(OsString::from));
             let out = self.run_ok("inspect state", a).await?;
-            if out.lines().count() != containers.len()
-                || !out.lines().all(|l| l.trim() == "true false")
+            let states: Vec<Vec<&str>> = out
+                .lines()
+                .map(|l| l.split_whitespace().collect())
+                .collect();
+            if states.len() != containers.len()
+                || !states
+                    .iter()
+                    .all(|s| s.first() == Some(&"true") && s.get(1) == Some(&"false"))
             {
                 return Ok(TwinHealth::Unhealthy {
                     reason: format!("container state {:?}", out.replace('\n', "; ")),
                 });
+            }
+            // An image's health check gates readiness; after it, the application is the
+            // intruder's to break.
+            if !self.twins.lock().get(id).is_some_and(|t| t.ready) {
+                if let Some(status) = states
+                    .iter()
+                    .filter_map(|s| s.get(2))
+                    .find(|status| **status != "healthy")
+                {
+                    return Ok(TwinHealth::Unhealthy {
+                        reason: format!("the image's health check says {status}"),
+                    });
+                }
+                if let Some(t) = self.twins.lock().get_mut(id) {
+                    t.ready = true;
+                }
             }
             if endpoints.is_empty() {
                 return Ok(TwinHealth::Unhealthy {
@@ -1401,11 +1824,7 @@ impl TwinDriver for DockerDriver {
             if let Some(egress) = egress {
                 let mut a = os(&["exec"]);
                 a.push(egress.into());
-                a.extend(os(&[
-                    "/bin/sh",
-                    "-c",
-                    "iptables -S OUTPUT && iptables -S RSH_EGRESS_F",
-                ]));
+                a.extend(os(&["/bin/sh", "-c", FILTER_SCRIPT]));
                 let out = self.run("inspect egress filter", a).await?;
                 if !out.success || !filter_installed(&out.stdout_text()) {
                     return Ok(TwinHealth::Unhealthy {
@@ -1468,6 +1887,7 @@ impl TwinDriver for DockerDriver {
             a.push(objects.gateway_container.into());
             a.push(objects.forwarder_container.into());
             a.push(objects.twin_container.into());
+            a.push(objects.netns_container.into());
             let _ = self.run("rm", a).await?;
             let mut a = os(&["network", "rm"]);
             a.push(objects.access_network.into());
@@ -1515,9 +1935,12 @@ impl TwinDriver for DockerDriver {
 
     fn sweep(&self) -> BoxFuture<'_, Result<usize, TwinError>> {
         Box::pin(async move {
-            let filter = format!("label=rsh-twin.instance={}", self.config.instance);
-            let n = self.remove_by_filter(&filter).await?;
-            if self.remove_by_filter(&filter).await? > 0 {
+            let all = |objects: Vec<(ObjectClass, String, String)>| {
+                objects.into_iter().map(|(c, id, _)| (c, id)).collect()
+            };
+            let found = all(self.instance_objects().await?);
+            let n = self.remove_objects(found).await?;
+            if !self.instance_objects().await?.is_empty() {
                 return Err(TwinError::driver(DRIVER, "sweep", "objects remain"));
             }
             self.twins.lock().clear();
@@ -1527,11 +1950,13 @@ impl TwinDriver for DockerDriver {
 
     fn owned_twins(&self) -> BoxFuture<'_, Result<Option<Vec<TwinId>>, TwinError>> {
         Box::pin(async move {
-            let mut ids: Vec<TwinId> = self
-                .instance_objects()
-                .await?
+            let found = self.instance_objects().await?;
+            // What this driver holds is nobody's orphan, whichever pool asked for it.
+            let mine = self.twins.lock();
+            let mut ids: Vec<TwinId> = found
                 .into_iter()
                 .filter_map(|(_, _, twin)| TwinId::parse(&twin).ok())
+                .filter(|id| !mine.contains_key(id))
                 .collect();
             ids.sort();
             ids.dedup();
@@ -1548,27 +1973,33 @@ impl TwinDriver for DockerDriver {
                 .filter(|(_, _, twin)| TwinId::parse(twin).is_err())
                 .map(|(class, id, _)| (class, id))
                 .collect();
-            let containers: Vec<OsString> = stray
-                .iter()
-                .filter(|(c, _)| *c == ObjectClass::Container)
-                .map(|(_, id)| OsString::from(id))
-                .collect();
-            let networks: Vec<OsString> = stray
-                .iter()
-                .filter(|(c, _)| *c == ObjectClass::Network)
-                .map(|(_, id)| OsString::from(id))
-                .collect();
-            if !containers.is_empty() {
-                let mut a = os(&["rm", "-f", "-v"]);
-                a.extend(containers);
-                let _ = self.run("rm", a).await?;
+            self.remove_objects(stray).await
+        })
+    }
+
+    fn watch<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, String> {
+        Box::pin(async move {
+            loop {
+                let mut ended = self.ended.subscribe();
+                self.ensure_listener();
+                // What ended before the listener could say so.
+                if let Some(reason) = self.stopped(id).await {
+                    return reason;
+                }
+                loop {
+                    match ended.recv().await {
+                        Ok(Ended::Container { twin, name }) if twin == id.as_str() => {
+                            // The one-shot shaper carries the twin's label and ends at once.
+                            if self.running_set(id).is_ok_and(|set| set.contains(&name)) {
+                                return self.role_of(id, &name);
+                            }
+                        }
+                        Ok(Ended::Container { .. }) => {}
+                        Ok(Ended::Lost) | Err(_) => break,
+                    }
+                }
+                tokio::time::sleep(LISTEN_AGAIN).await;
             }
-            if !networks.is_empty() {
-                let mut a = os(&["network", "rm"]);
-                a.extend(networks);
-                let _ = self.run("network rm", a).await?;
-            }
-            Ok(stray.len())
         })
     }
 }
@@ -1597,6 +2028,7 @@ mod tests {
                 tmpfs: vec![TmpfsMount {
                     path: "/var/cache/nginx".into(),
                     size_mib: 16,
+                    exec: false,
                 }],
                 cap_add: vec![Capability::Chown, Capability::NetBindService],
                 user: None,
@@ -1689,6 +2121,7 @@ mod tests {
                 o.egress_container,
                 o.shaper_container,
                 o.uplink_network,
+                o.netns_container,
             ]
         };
         let all = names(d.objects(&id));
@@ -1705,7 +2138,7 @@ mod tests {
             .chain(names(d.objects(&second)))
             .chain(names(other.objects(&id)))
             .collect();
-        assert_eq!(distinct.len(), 24);
+        assert_eq!(distinct.len(), 27);
         // A descriptor that names no host does not get the container id as one.
         let mut s = spec();
         let BackendSpec::Docker(docker) = &mut s.backend else {
@@ -1891,6 +2324,241 @@ mod tests {
         let calls = std::fs::read_to_string(dir.path().join("calls")).expect("calls");
         assert!(calls.contains("network create"), "{calls}");
         assert!(d.capabilities(&spec()).enforced.disk);
+    }
+
+    const WHOLE_FILTER: &str = "-P OUTPUT ACCEPT\n-A OUTPUT -j RSH_EGRESS_F\n\
+        -N RSH_EGRESS_F\n-A RSH_EGRESS_F -d 127.0.0.11/32 -j DROP\n\
+        -A RSH_EGRESS_F -j DROP\n";
+
+    #[test]
+    fn with_a_gateway_the_twin_joins_a_namespace_that_has_the_rules_first() {
+        let d = DockerDriver::new(DockerDriverConfig::new("unit")).expect("driver");
+        let id = TwinId::parse("twn0123456789abcdef").expect("id");
+        let s = spec();
+        let BackendSpec::Docker(docker) = &s.backend else {
+            panic!("docker spec")
+        };
+        let ip = Ipv4Addr::new(10, 1, 2, 10);
+        let gw = Ipv4Addr::new(10, 1, 2, 1);
+        let twin = strings(&d.twin_container_args_with(&id, &s, docker, ip, Some(gw)));
+        let objects = d.objects(&id);
+        let joined = twin.join(" ");
+        assert!(
+            joined.contains(&format!("--network container:{}", objects.netns_container)),
+            "{joined}"
+        );
+        // Docker refuses these on a container that joins another's namespace.
+        for alone in [
+            "--ip",
+            "--dns",
+            "--hostname",
+            "--dns-search",
+            "--dns-option",
+        ] {
+            assert!(!twin.iter().any(|a| a == alone), "{alone} in {joined}");
+        }
+        assert!(joined.contains("--read-only"), "{joined}");
+        let holder = strings(&d.netns_container_args(&id, &s, docker, ip, gw));
+        let joined = holder.join(" ");
+        for needle in [
+            &format!("--network {}", objects.twin_network),
+            "--ip 10.1.2.10",
+            "--hostname web01",
+            "--dns 10.66.0.53",
+            "--dns-search .",
+            "--read-only",
+            "--cap-drop ALL",
+            "--log-driver local",
+            "--pull never",
+            "--label rsh-twin.role=netns",
+        ] {
+            assert!(joined.contains(needle), "missing {needle} in {joined}");
+        }
+        assert!(!joined.contains("--cap-add"), "{joined}");
+        assert!(joined.ends_with("-c exec sleep 2147483647"), "{joined}");
+    }
+
+    /// A stand-in CLI for `inspect` (the lines of `states`), `exec` (the file `rules`),
+    /// `logs` and `events` (the file `events`, then nothing more).
+    #[cfg(unix)]
+    fn scripted(dir: &std::path::Path) -> DockerDriver {
+        let path = dir.join("docker");
+        let here = dir.display();
+        crate::driver::write_stub(
+            &path,
+            &format!(
+                "case \"$1\" in\n\
+                 inspect) while read -r line; do echo \"$line\"; done < '{here}/states' ;;\n\
+                 exec) [ -f '{here}/rules' ] || exit 1\n\
+                   while read -r line; do echo \"$line\"; done < '{here}/rules' ;;\n\
+                 logs) echo 'tc: action module missing' >&2 ;;\n\
+                 events) [ -f '{here}/events' ] && while read -r line; do echo \"$line\"; done < '{here}/events'\n\
+                   exec sleep 30 ;;\n\
+                 *) exit 1 ;;\n\
+                 esac\n"
+            ),
+        );
+        let mut c = DockerDriverConfig::new("unit");
+        c.docker_binary = path;
+        c.health_hold_ms = 20;
+        c.command_timeout_ms = 5_000;
+        DockerDriver::new(c).expect("driver")
+    }
+
+    /// A twin the driver holds without having made it, published at `addr`.
+    fn hold(d: &DockerDriver, id: &TwinId, addr: SocketAddr, gateway: bool) {
+        let ip = Ipv4Addr::new(10, 1, 2, 10);
+        let plan = GatewayPlan {
+            subnet: "10.1.2.0/24".parse().expect("cidr"),
+            twin: ip,
+            gateway: Ipv4Addr::new(10, 1, 2, 1),
+        };
+        d.twins.lock().insert(
+            id.clone(),
+            DockerTwin {
+                objects: d.objects(id),
+                services: vec![("http".into(), 80)],
+                endpoints: vec![ServiceEndpoint {
+                    name: "http".into(),
+                    addr,
+                }],
+                limits: ResourceLimits::conservative(),
+                twin_ip: ip,
+                gateway: gateway.then(|| GatewayState {
+                    plan,
+                    uplink: "up".into(),
+                    uplink_address: None,
+                }),
+                ready: false,
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_images_health_check_gates_readiness_and_no_more() {
+        let dir = tempfile::tempdir().expect("dir");
+        let d = scripted(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let id = TwinId::parse("twn0123456789abcdef").expect("id");
+        hold(&d, &id, listener.local_addr().expect("addr"), false);
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((c, _)) = listener.accept().await {
+                held.push(c);
+            }
+        });
+        let states = |twin: &str| {
+            std::fs::write(dir.path().join("states"), format!("{twin}\ntrue false\n"))
+                .expect("states");
+        };
+        for status in ["starting", "unhealthy"] {
+            states(&format!("true false {status}"));
+            let health = d.health(&id).await.expect("health");
+            assert!(
+                matches!(&health, TwinHealth::Unhealthy { reason } if reason.contains(status)),
+                "{health:?}"
+            );
+        }
+        states("true false healthy");
+        assert_eq!(d.health(&id).await.expect("health"), TwinHealth::Healthy);
+        // Ready once: a later verdict of the image is the intruder's doing.
+        states("true false unhealthy");
+        assert_eq!(d.health(&id).await.expect("health"), TwinHealth::Healthy);
+        states("false false");
+        assert!(matches!(
+            d.health(&id).await.expect("health"),
+            TwinHealth::Unhealthy { .. }
+        ));
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_rules_are_waited_for_and_an_agent_that_ends_says_why() {
+        let dir = tempfile::tempdir().expect("dir");
+        let d = scripted(dir.path());
+        std::fs::write(dir.path().join("states"), "false\n").expect("states");
+        let err = d.await_egress_rules("agent").await.expect_err("ended");
+        assert!(
+            err.to_string().contains("tc: action module missing"),
+            "{err}"
+        );
+        std::fs::write(dir.path().join("states"), "true\n").expect("states");
+        std::fs::write(dir.path().join("rules"), WHOLE_FILTER).expect("rules");
+        d.await_egress_rules("agent").await.expect("in place");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_end_of_a_container_of_the_twin_is_said_at_once() {
+        let id = TwinId::parse("twn0123456789abcdef").expect("id");
+        let dir = tempfile::tempdir().expect("dir");
+        let d = scripted(dir.path());
+        let addr = SocketAddr::from(([127, 0, 0, 1], 9));
+        hold(&d, &id, addr, true);
+        let o = d.objects(&id);
+        std::fs::write(dir.path().join("states"), "true\ntrue\ntrue\ntrue\ntrue\n")
+            .expect("states");
+        // An end of the one-shot shaper, and of another twin, come first: neither is this
+        // twin's to answer for.
+        std::fs::write(
+            dir.path().join("events"),
+            format!(
+                "{id} {}\ntwn00000000000000ff {}\n{id} {}\n",
+                o.shaper_container, o.egress_container, o.egress_container
+            ),
+        )
+        .expect("events");
+        let reason = tokio::time::timeout(Duration::from_secs(10), d.watch(&id))
+            .await
+            .expect("told");
+        assert_eq!(reason, "the egress agent ended");
+        // One that had already ended is found without any event: the second of the running
+        // set is the holder.
+        std::fs::write(dir.path().join("events"), "").expect("events");
+        std::fs::write(dir.path().join("states"), "true\nfalse\ntrue\ntrue\ntrue\n")
+            .expect("states");
+        let d = scripted(dir.path());
+        hold(&d, &id, addr, true);
+        let reason = tokio::time::timeout(Duration::from_secs(10), d.watch(&id))
+            .await
+            .expect("told");
+        assert_eq!(reason, "the network namespace holder ended");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_objects_of_a_living_driver_are_not_orphans() {
+        let dir = tempfile::tempdir().expect("dir");
+        let owners = dir.path().join("owners");
+        let mine = Owner::claim(&owners, "unit").expect("claim");
+        let other = Owner::claim(&owners, "unit").expect("claim");
+        assert_ne!(mine.name, other.name);
+        assert!(Owner::alive(&owners, &other.name));
+        let gone = other.name.clone();
+        drop(other);
+        assert!(!Owner::alive(&owners, &gone));
+        // A process that was killed leaves its file, unlocked.
+        std::fs::write(owners.join("0123456789abcdef.lock"), "").expect("stale");
+        assert!(!Owner::alive(&owners, "0123456789abcdef"));
+        assert!(!owners.join("0123456789abcdef.lock").exists(), "not tidied");
+        for odd in ["", "..", "0123456789abcdeg", "../../etc/passwd0"] {
+            assert!(!Owner::alive(&owners, odd), "{odd}");
+        }
+        assert!(Owner::alive(&owners, &mine.name));
+        let listed = parse_labelled("abc123|twn0123456789abcdef|feed\nzz|x|y\nabc||\n");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(
+            (listed[0].twin.as_str(), listed[0].owner.as_str()),
+            ("twn0123456789abcdef", "feed")
+        );
+        assert_eq!(
+            (listed[1].id.as_str(), listed[1].owner.as_str()),
+            ("abc", "")
+        );
     }
 
     #[test]

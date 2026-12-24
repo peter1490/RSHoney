@@ -1,0 +1,12 @@
+[mariadbd]
+bind-address            = 127.0.0.1
+skip-name-resolve
+innodb_buffer_pool_size = 64M
+innodb_log_file_size    = 16M
+innodb_undo_tablespaces = 0
+innodb_autoextend_increment = 4
+# Containers without io_uring in their seccomp profile.
+innodb_use_native_aio   = 0
+aria_pagecache_buffer_size = 16M
+key_buffer_size         = 8M
+max_connections         = 60

@@ -1,0 +1,119 @@
+# The WordPress twin kind, loaded by rsh-twin and by the farm: this list is `twins.pool.kinds`
+# of a farm configuration (and `PoolConfig::kinds`). Build the image first:
+#
+#   twins/wordpress/build.sh rsh-twin-wordpress:7.2
+#
+# SITE is the site persona the twin lays out at start; every value of it is what an intruder
+# finds. The passwords are honey passwords: they are meant to be guessed and used, they open
+# nothing else and must not be anyone's real password. SITE_VULNS switches vuln packs on
+# (space-separated advisory identifiers, empty for none); see README.md.
+#
+# A first start takes some ten seconds on an idle host and longer on a busy one: give the
+# pool `timeouts.ready_ms` of 180000 or more (PoolConfig, not this file).
+#
+# One warm twin, two at most; a session ends after 30 minutes, or 10 idle. A warm twin is
+# replaced after 10 hours: its update checks are marked done for half a day.
+- warm: 1
+  max_twins: 2
+  session_time_limit_ms: 1800000
+  session_idle_limit_ms: 600000
+  max_warm_age_ms: 36000000
+  spec:
+    kind: wordpress
+    services:
+      - { name: http, port: 80 }
+    limits:
+      cpu_millis: 2000
+      memory_mib: 1024
+      disk_mib: 900
+      bandwidth_kbit: 20000
+      max_pids: 256
+    backend:
+      driver: docker
+      image: rsh-twin-wordpress:7.2
+      read_only_root: true
+      tmpfs:
+        - { path: /var/www/html, size_mib: 384 }
+        - { path: /var/lib/mysql, size_mib: 256 }
+        - { path: /var/log, size_mib: 64 }
+        - { path: /tmp, size_mib: 64, exec: true }
+        - { path: /var/tmp, size_mib: 16 }
+        - { path: /run, size_mib: 16 }
+        - { path: /var/lib/php/sessions, size_mib: 16 }
+        - { path: /etc/apache2/sites-enabled, size_mib: 1 }
+        - { path: /etc/ssl/private, size_mib: 1 }
+      cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID, NET_BIND_SERVICE, KILL]
+      hostname: web01
+      env:
+        SITE_VULNS: ""
+        SITE: |
+          {
+            "url": "https://www.northwind-trading.example",
+            "title": "Northwind Trading",
+            "tagline": "Wholesale coffee, tea and dry goods since 1998",
+            "timezone": "Europe/London",
+            "date_format": "j F Y",
+            "time_format": "g:i a",
+            "week_starts": 1,
+            "installed": "2019-03-12 08:10:00",
+            "plugins": ["contact-form-7", "wordpress-seo", "classic-editor"],
+            "admin": {"login": "nwt_admin", "name": "Northwind Web Team", "password": "Northwind-WP-2026!",
+                      "email": "webmaster@northwind-trading.example"},
+            "users": [
+              {"login": "jsmith", "role": "editor", "name": "John Smith", "password": "Northwind2026!",
+               "email": "john.smith@northwind-trading.example", "registered": "2019-03-12 08:20:00"},
+              {"login": "mlopez", "role": "author", "name": "Maria Lopez", "password": "Welcome123",
+               "email": "maria.lopez@northwind-trading.example", "registered": "2021-01-18 09:30:00"},
+              {"login": "dpatel", "role": "author", "name": "Dev Patel", "password": "P@ssw0rd-IT",
+               "email": "dev.patel@northwind-trading.example", "registered": "2019-03-12 08:25:00"},
+              {"login": "ewright", "role": "contributor", "name": "Emma Wright", "password": "Summer2024",
+               "email": "emma.wright@northwind-trading.example", "registered": "2024-06-03 11:00:00"},
+              {"login": "newsletter", "role": "subscriber", "name": "News Letter", "password": "newsletter-2022",
+               "email": "newsletter@northwind-trading.example", "registered": "2022-02-01 10:00:00"}
+            ],
+            "categories": [{"slug": "news", "name": "News"}, {"slug": "coffee", "name": "Coffee"},
+                           {"slug": "tea", "name": "Tea"}, {"slug": "logistics", "name": "Logistics"}],
+            "posts": [
+              {"date": "2019-04-02 10:15:00", "author": "jsmith", "category": "news", "tags": ["website", "launch"],
+               "slug": "welcome-to-our-new-website", "title": "Welcome to our new website",
+               "content": "Our trade customers can now browse the full catalogue and download price lists online."},
+              {"date": "2020-11-17 14:40:00", "author": "jsmith", "category": "coffee", "tags": ["brazil", "harvest"],
+               "slug": "brazilian-harvest-update", "title": "Brazilian harvest update",
+               "content": "The Minas Gerais harvest closed two weeks early this year. Arabica Supremo stock is secured until next autumn."},
+              {"date": "2021-06-08 09:05:00", "author": "mlopez", "category": "tea", "tags": ["assam", "darjeeling"],
+               "slug": "first-flush-teas-now-in-stock", "title": "First flush teas now in stock",
+               "content": "Darjeeling and Assam first flush lots arrived at the warehouse this morning."},
+              {"date": "2022-09-21 16:20:00", "author": "dpatel", "category": "logistics", "tags": ["warehouse"],
+               "slug": "our-new-warehouse-in-tilbury", "title": "Our new warehouse in Tilbury",
+               "content": "We have moved dispatch to a 4,000 square metre site next to the port of Tilbury."},
+              {"date": "2023-03-14 08:50:00", "author": "mlopez", "category": "coffee", "tags": ["pricing"],
+               "slug": "spring-price-list", "title": "Spring price list",
+               "content": "The spring price list is available from the downloads page. Prices hold until the end of June."},
+              {"date": "2024-01-30 12:00:00", "author": "jsmith", "category": "news", "tags": ["trade-show"],
+               "slug": "meet-us-at-the-london-coffee-festival", "title": "Meet us at the London Coffee Festival",
+               "content": "Visit stand C42 to taste this season's single-origin lots."},
+              {"date": "2025-07-07 07:45:00", "author": "dpatel", "category": "logistics", "tags": ["delivery"],
+               "slug": "next-day-delivery-across-the-uk", "title": "Next-day delivery across the UK",
+               "content": "Orders placed before 2 pm now ship the same day to every mainland UK address."},
+              {"date": "2026-02-24 11:30:00", "author": "mlopez", "category": "tea", "tags": ["sencha", "japan"],
+               "slug": "sencha-from-shizuoka", "title": "Sencha from Shizuoka",
+               "content": "A new direct-trade partnership brings us first-harvest sencha from Shizuoka."}
+            ],
+            "pages": [
+              {"date": "2019-04-02 10:00:00", "author": "jsmith", "slug": "about", "title": "About us",
+               "content": "Northwind Trading supplies cafes, hotels and independent grocers from London since 1998."},
+              {"date": "2019-04-02 10:05:00", "author": "jsmith", "slug": "contact", "title": "Contact",
+               "content": "Call +44 20 7946 0321 or use the form below. @CF7@"}
+            ],
+            "comments": [
+              {"post": "brazilian-harvest-update", "date": "2020-11-18 09:12:00", "author": "Oliver Grant",
+               "email": "oliver.grant@example.net", "content": "Good to hear. Will the 2kg bags be back too?"},
+              {"post": "meet-us-at-the-london-coffee-festival", "date": "2024-02-01 15:03:00", "author": "Priya Shah",
+               "email": "priya@example.org", "content": "See you there, we will bring the team."}
+            ],
+            "uploads": [
+              {"path": "2023/03/spring-price-list.csv", "date": "2023-03-14 08:40:00", "title": "Spring price list",
+               "text": "sku,product,pack,price_gbp\nAR-SUP-1,Arabica Supremo,1 kg,11.40\nAS-FF-500,Assam first flush,500 g,9.85\n"}
+            ],
+            "account_page": {"slug": "trade-account", "title": "Trade account"}
+          }

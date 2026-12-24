@@ -49,7 +49,8 @@ exchange_with_lease(&lease, "http", request, &ctx, &ExchangeLimits, boundary)
 exchange(twin_io, request, &ctx, &ExchangeLimits, boundary) -> Result<ExchangeOutcome, RelayError>;
 
 // Extension points
-trait TwinDriver   { prepare, start, health, endpoints, pause, resume, destroy, sweep, capabilities }
+trait TwinDriver   { prepare, start, health, endpoints, pause, resume, destroy, sweep, watch, capabilities }
+                   // watch(id) -> the reason a twin ended by itself; the default never returns
 trait ContainmentProbe { fn name(&self) -> &str; fn check(&self) -> BoxFuture<'_, ProbeStatus>; }
 trait RelayTap     { fn on_chunk(&self, chunk: &TapChunk<'_>); }  // every chunk, both directions
 trait TwinObserver { fn on_event(&self, record: &TwinEventRecord); }
@@ -97,6 +98,9 @@ is pure; `TwinPool::qualify_and_acquire` evaluates, emits `QualificationDecided`
   twin, and fails if any probe still fails or any zombie remains.
 - **Session end** (normal end, time limit, idle limit, revocation, unhealthy twin): the twin
   is destroyed, never reused. Replacement warm twins are created on the next pass.
+- **A twin that ends by itself** (Docker driver: a container of it dies) is seen at once
+  through `TwinDriver::watch`, without waiting for a health check: its lease is revoked, a
+  `HealthFailure` is emitted and it is destroyed. A twin paused for forensics stays paused.
 - **Pinning**: a session asking again for the same kind gets the same twin, also while it
   is still being created: there is one creation per session and kind, and every request
   waits for it. It is abandoned when the last request waiting for it goes away.
@@ -109,6 +113,9 @@ is pure; `TwinPool::qualify_and_acquire` evaluates, emits `QualificationDecided`
   tracks counts, including twins being created, paused, being destroyed, or zombie.
 
 ## Descriptor reference
+
+The kind specs of the shipped twin images are in [`../../twins/`](../../twins/README.md)
+(`wordpress/kind.yaml`); `tests/descriptors.rs` validates them.
 
 Full examples for all three drivers are in
 [`tests/fixtures/illustrative-twin-kinds.yaml`](tests/fixtures/illustrative-twin-kinds.yaml)
@@ -144,11 +151,12 @@ kinds:
         driver: docker         # docker | firecracker | qemu
         image: nginx:alpine
         read_only_root: true   # default
-        tmpfs: [{ path: /var/cache/nginx, size_mib: 16 }]
+        tmpfs: [{ path: /var/cache/nginx, size_mib: 16 }]   # exec: true lets programs run there
+                                                            # (Docker's default is noexec)
         cap_add: [CHOWN, SETUID, SETGID, NET_BIND_SERVICE]   # allow-list; everything else dropped
         user: null
         hostname: web01
-        env: {}
+        env: {}                # at most 64, each 32 KiB, 64 KiB in all (a site persona fits)
 ```
 
 Policy (first matching rule wins, otherwise deny; an unconditional `grant` is rejected; an
@@ -184,7 +192,7 @@ call reports the error; any other is refused.
 
 Driver configuration (operator side, not per kind): `DockerDriverConfig` (`instance`,
 `name_prefix: c`, `command_timeout_ms`, `isolated_gateway_mode`, `storage_opt_size`,
-`allow_writable_root` (false),
+`allow_writable_root` (false), `owner_dir` (see "Several pools"),
 `forwarder` image, bind address and base port, `helper_image` (`gateway/Dockerfile`),
 `gateway: { upstream, dns_upstream, udp_upstream, uplink_network, uplink_masquerade,
 relay_port, egress_port, dns_port, udp_relay_port (15002), udp_agent_port (15054),
@@ -214,10 +222,13 @@ directory, `network: { mode: tap, devices: [...] }` or `{ mode: user_restricted,
   cannot connect to it.
 
 With `gateway` configured the driver adds a default route into the fake internet (see
-`src/driver/docker_gateway.rs`): an **egress agent** (helper image, sharing only the
-twin's network namespace) redirects all TCP to a local haproxy (original destination from
-`SO_ORIGINAL_DST`, sent on in a PROXY v2 header) and all DNS to a local dnsmasq, then sets
-the default route to the gateway. Its filter lets out only loopback, replies to connections
+`src/driver/docker_gateway.rs`). The twin's network namespace (address, host name, resolver)
+then belongs to a **holder** container of ours that only sleeps; the **egress agent** (helper
+image) and after it the twin join that namespace. The driver starts the twin only once the
+agent's filter is in place, so no code of the twin runs before the rules hold, and an agent
+that cannot install them fails the start with the end of its log. The agent redirects all TCP
+to a local haproxy (original destination from `SO_ORIGINAL_DST`, sent on in a PROXY v2
+header) and all DNS to a local dnsmasq, then sets the default route to the gateway. Its filter lets out only loopback, replies to connections
 made to the twin, and the gateway's relay and DNS ports; every other packet is dropped,
 also towards other addresses of the twin's own network. A **gateway** on the twin
 network and an uplink (its own, or a shared operator network) relays the streams to
@@ -329,13 +340,24 @@ instance whose twin label is missing or invalid are removed by `sweep_unattribut
 
 `health` also reads the egress agent's filter and fails a twin whose filter is not whole.
 
+**Ends and health.** One `docker events` listener per driver reports the death of any
+container of a twin (twin, holder, agent, gateway, forwarder), so the pool recycles the twin
+at once. An image's own `HEALTHCHECK` only gates readiness: once it said `healthy`, a later
+`unhealthy` is ignored, since an intruder can break the application at will. The published
+ports and the filter are still checked.
+
+**Several pools.** With `owner_dir` every driver of an instance holds a lock file there for as
+long as it lives and names itself on each object (label `rsh-twin.owner`). The orphan sweep
+leaves alone the objects of another driver whose lock is held and removes those of dead ones.
+The locks are the host's, like the daemon; without `owner_dir` keep one pool per instance.
+
 Driver commands are argument vectors built from validated, typed configuration. There is no
 shell, and identifiers come from `Env` randomness. Image references, paths (absolute, no
 `..`), labels, hostnames, MACs and environment names are checked against allow-lists.
 
 ## Verified against a real system and not
 
-**Docker**, on Docker Engine 29.10.1, Linux x86_64 (cgroup v2, `br_netfilter` on):
+**Docker**, on Docker Engine 29.10.1, Linux x86_64 (cgroup v2 and v1, `br_netfilter` on):
 
 - `tests/docker_integration.rs`: an `nginx:alpine` twin without a gateway serves through both
   relay modes, has no default route, cannot reach the outside or the forwarder, carries the
@@ -348,10 +370,20 @@ shell, and identifiers come from `Env` randomness. Image references, paths (abso
   fake resolver; other UDP, ICMP (sent with `NET_RAW`, more than a twin has) and IPv6 reach
   nothing; the gateway itself reaches only its upstreams; a forged PROXY header cannot
   change the source address or the twin id; after `docker kill` of the egress agent nothing
-  gets out and the next maintenance round destroys the twin. Every "nothing arrived" check
-  has a control showing the listener does receive.
-- Same file: bandwidth shaping (by the agent and by the one-shot helper) is present in the
-  twin's namespace as `tc` reports it (the rate itself was not measured); a new pool finds
+  gets out (looked at with the driver's watch switched off, so that the twin is still there)
+  and the next maintenance round destroys the twin. With the watch, the pool destroys it at
+  once. Every "nothing arrived" check has a control showing the listener does receive.
+- Same file: the twin's first instruction already reaches the fake internet (the egress
+  rules are installed before it starts); the death of the holder revokes the lease and removes
+  every object within seconds; two drivers with `owner_dir` leave each other's twins alone and
+  the survivor sweeps those of the dead one; the twin's `/etc/hosts`, `hostname` and
+  `resolv.conf` stay read-only with the holder.
+- `tests/docker_wordpress.rs` (`twins/wordpress`, see its README): the shipped kind serves its
+  site, reverts between sessions, contains outbound traffic, keeps its limits, and the death of
+  its web server or egress agent revokes the lease at once.
+
+- Same file, on a kernel with `act_police`: bandwidth shaping (by the agent and by the
+  one-shot helper) is present in the twin's namespace as `tc` reports it (the rate itself was not measured); a new pool finds
   and removes the twins and stray objects an earlier one left; `resize` grows and shrinks and
   keeps a leased twin.
 
@@ -371,6 +403,10 @@ shell, and identifiers come from `Env` randomness. Image references, paths (abso
 The helper image's inputs are fixed in `gateway/Dockerfile` (base by digest, tools by
 release; the versions it was built with are written there) and the relay is built with
 `cargo build --locked`.
+
+The shaping test needs a kernel with the traffic-control `police` action (module
+`act_police`) for the ingress limit; on a host without it the egress agent ends and that test
+fails (it is not skipped), while the other containment tests run. Shaping is off by default.
 
 The containment tests need `rsh-twin-gateway:latest` (built by `gateway/build.sh`; a plain
 `docker build` image also works, and then the UDP test checks that datagrams are dropped) or
@@ -398,13 +434,12 @@ Not verified against a real system:
 
 ## Known gaps
 
-- **Before the egress agent has installed its rules** (the twin starts first, because the
-  agent joins its namespace) the twin is held by the network alone: an internal network and,
-  with `isolated_gateway_mode`, no host address on it. With `isolated_gateway_mode: false`
-  the host's address on the twin bridge is reachable in that window, and until the next
-  health check if the agent fails to start.
-- **The death of the egress agent or gateway** shows only at the next health check (the twin
-  stays contained meanwhile).
+- **Without a gateway** nothing but the internal network holds the twin, and with
+  `isolated_gateway_mode: false` the host's address on the twin bridge is reachable.
+- **Ends** are seen through the Docker events stream: while it is being reopened after a break
+  (about a second) a death waits for the reopening, and the health check remains the backstop.
+  A hung process that does not exit is a health matter. The VM drivers have no `watch`: their
+  deaths show at the next health check.
 - **The forwarder's network**: the forwarder is our container and the twin cannot reach its
   listener, but its access network is an ordinary bridge; host firewalling is advised (on
   Docker Desktop it reached the internet despite masquerading being off).
@@ -424,8 +459,8 @@ Not verified against a real system:
 - **Resize** changes a kind's warm target and cap on the running pool and drains surplus
   unreserved warm twins only, so a lower cap is reached as sessions end. The sizes are kept
   across restarts only with `state_file`.
-- **Orphan sweep** assumes one pool per driver instance (another pool's twins would look like
-  orphans). It runs by itself until one round completes; later leftovers need an explicit
+- **Orphan sweep** tells pools of one instance apart only with `owner_dir` (Docker driver;
+  one host). It runs by itself until one round completes; later leftovers need an explicit
   `sweep_orphans` call. An orphan that cannot be destroyed freezes the pool.
 - **Health checks** open TCP connections to the twin's services, which are visible inside
   the twin. `health_hold_ms` controls how long they stay open.

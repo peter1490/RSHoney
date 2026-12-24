@@ -212,7 +212,9 @@ fn twin_spec(backend: BackendSpec) -> TwinSpec {
         kind: kind("vm"),
         services: vec![ServicePort {
             name: "http".into(),
-            port: 80,
+            // Nothing answers at the twin's address, which the tests rely on: not a web port,
+            // which a host with a transparent proxy answers for any address.
+            port: 8080,
         }],
         limits: ResourceLimits {
             cpu_millis: 1000,

@@ -26,16 +26,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::kind;
-use rsh_base::{Env, SystemEnv, random_array};
-use rsh_twin::driver::TwinDriver as _;
+use rsh_base::{BoxFuture, Env, SystemEnv, random_array};
 use rsh_twin::driver::docker::{
     Capability, DockerDriver, DockerDriverConfig, DockerSpec, TmpfsMount,
 };
 use rsh_twin::driver::docker_gateway::GatewayConfig;
+use rsh_twin::driver::{DriverCapabilities, ServiceEndpoint, TwinDriver, TwinNetworkIdentity};
 use rsh_twin::{
     BackendSpec, ContainmentProbe, DestroyReason, DriverTimeouts, KindConfig, NetworkAttachment,
-    PoolConfig, RecordingObserver, ResourceLimits, ServicePort, StaticProbe, TwinHealth, TwinId,
-    TwinLease, TwinPool, TwinSpec,
+    PoolConfig, RecordingObserver, ResourceLimits, ServicePort, StaticProbe, TwinError, TwinHealth,
+    TwinId, TwinLease, TwinPool, TwinSpec,
 };
 
 fn docker(args: &[&str]) -> (bool, String) {
@@ -254,6 +254,7 @@ fn web_kind(warm: usize) -> KindConfig {
                     .map(|p| TmpfsMount {
                         path: p.into(),
                         size_mib: 8,
+                        exec: false,
                     })
                     .collect(),
                 cap_add: vec![
@@ -298,7 +299,64 @@ fn driver_config(
     c
 }
 
-fn pool(driver: Arc<DockerDriver>, warm: usize, obs: Arc<RecordingObserver>) -> TwinPool {
+/// The Docker driver without [`TwinDriver::watch`], so that a twin whose container ends stays
+/// until a maintenance round: for the tests that kill the egress agent and then look into the
+/// twin, and as the backstop when the events stream is broken.
+struct Unwatched(Arc<DockerDriver>);
+
+impl TwinDriver for Unwatched {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+    fn capabilities(&self, spec: &TwinSpec) -> DriverCapabilities {
+        self.0.capabilities(spec)
+    }
+    fn prepare<'a>(
+        &'a self,
+        id: &'a TwinId,
+        spec: &'a TwinSpec,
+    ) -> BoxFuture<'a, Result<(), TwinError>> {
+        self.0.prepare(id, spec)
+    }
+    fn start<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
+        self.0.start(id)
+    }
+    fn health<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<TwinHealth, TwinError>> {
+        self.0.health(id)
+    }
+    fn endpoints<'a>(
+        &'a self,
+        id: &'a TwinId,
+    ) -> BoxFuture<'a, Result<Vec<ServiceEndpoint>, TwinError>> {
+        self.0.endpoints(id)
+    }
+    fn pause<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
+        self.0.pause(id)
+    }
+    fn resume<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
+        self.0.resume(id)
+    }
+    fn destroy<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
+        self.0.destroy(id)
+    }
+    fn sweep(&self) -> BoxFuture<'_, Result<usize, TwinError>> {
+        self.0.sweep()
+    }
+    fn owned_twins(&self) -> BoxFuture<'_, Result<Option<Vec<TwinId>>, TwinError>> {
+        self.0.owned_twins()
+    }
+    fn sweep_unattributed(&self) -> BoxFuture<'_, Result<usize, TwinError>> {
+        self.0.sweep_unattributed()
+    }
+    fn network_identity<'a>(
+        &'a self,
+        id: &'a TwinId,
+    ) -> BoxFuture<'a, Option<TwinNetworkIdentity>> {
+        self.0.network_identity(id)
+    }
+}
+
+fn pool(driver: Arc<dyn TwinDriver>, warm: usize, obs: Arc<RecordingObserver>) -> TwinPool {
     TwinPool::new(
         PoolConfig {
             kinds: vec![web_kind(warm)],
@@ -365,7 +423,11 @@ fn ping_from(lab: &Lab, twin: &str, target: &str) -> bool {
     .0
 }
 
+/// The address of `container` on `network`: its own, or that of the container whose network
+/// namespace it joined (a twin with a gateway has the holder's).
 fn address_of(container: &str, network: &str) -> String {
+    let mode = inspected(container, "{{.HostConfig.NetworkMode}}");
+    let container = mode.strip_prefix("container:").unwrap_or(container);
     run(&[
         "inspect",
         "--format",
@@ -516,7 +578,7 @@ async fn twins_reach_nothing_but_the_fake_internet() {
     let driver =
         Arc::new(DockerDriver::new(driver_config(&lab, &uplink, upstream, dns)).expect("driver"));
     let obs = Arc::new(RecordingObserver::default());
-    let twins = pool(driver.clone(), 2, obs.clone());
+    let twins = pool(Arc::new(Unwatched(driver.clone())), 2, obs.clone());
     let report = twins.maintain().await;
     assert_eq!(report.created, 2, "events: {:#?}", obs.events());
     let a: TwinLease = twins
@@ -672,7 +734,10 @@ async fn twins_reach_nothing_but_the_fake_internet() {
             "ping after the agent died"
         );
     }
-    // ... and the pool ends the twin at the next round.
+    // The twin was running all along, so the checks above looked at it.
+    assert_eq!(inspected(twin, "{{.State.Running}}"), "true");
+    // ... and the pool ends the twin at the next round (at once, where the driver watches:
+    // see `the_twin_starts_behind_its_egress_rules`).
     let report = twins.maintain().await;
     assert_eq!(report.unhealthy, 1, "events: {:#?}", obs.events());
 
@@ -748,7 +813,7 @@ async fn shaping_orphan_sweep_and_resize() {
         );
         objects_of(&lab).lines().map(str::to_owned).collect()
     };
-    assert_eq!(left.len(), 2 * 4, "{left:?}");
+    assert_eq!(left.len(), 2 * 5, "{left:?}");
 
     // An object of this instance that names no twin (a creation that broke off).
     let stray = lab.name("stray");
@@ -763,7 +828,7 @@ async fn shaping_orphan_sweep_and_resize() {
     assert_eq!(report.orphans_destroyed, 2, "{:#?}", obs.events());
     assert_eq!(report.created, 1, "{:#?}", obs.events());
     let now = objects_of(&lab);
-    assert_eq!(now.lines().count(), 4, "{now}");
+    assert_eq!(now.lines().count(), 5, "{now}");
     assert!(
         left.iter().all(|name| !now.contains(name.as_str())),
         "{now}"
@@ -783,7 +848,7 @@ async fn shaping_orphan_sweep_and_resize() {
         .await
         .expect("grow");
     assert_eq!(twins.maintain().await.created, 1, "{:#?}", obs.events());
-    assert_eq!(objects_of(&lab).lines().count(), 8);
+    assert_eq!(objects_of(&lab).lines().count(), 10);
     let lease = twins
         .acquire(&kind("nginx-alpine"), "keep")
         .await
@@ -797,7 +862,7 @@ async fn shaping_orphan_sweep_and_resize() {
     let now = objects_of(&lab);
     assert_eq!(
         now.lines().count(),
-        4,
+        5,
         "only the leased twin is left: {now}"
     );
     assert!(now.contains(&kept), "{now}");
@@ -920,7 +985,7 @@ async fn datagrams_reach_the_fake_internet_and_nothing_else() {
     config.gateway.as_mut().expect("gateway").udp_upstream = Some(datagrams);
     let driver = Arc::new(DockerDriver::new(config).expect("driver"));
     let obs = Arc::new(RecordingObserver::default());
-    let twins = pool(driver.clone(), 2, obs.clone());
+    let twins = pool(Arc::new(Unwatched(driver.clone())), 2, obs.clone());
     assert_eq!(twins.maintain().await.created, 2, "{:#?}", obs.events());
     let a = twins
         .acquire(&kind("nginx-alpine"), "a")
@@ -1032,6 +1097,7 @@ async fn datagrams_reach_the_fake_internet_and_nothing_else() {
     assert_eq!(hex_of(&fake, "/tmp/frames"), before);
     assert_eq!(udp_seen(&outside), 0);
     assert_eq!(host.drain(), (0, 0));
+    assert_eq!(inspected(twin, "{{.State.Running}}"), "true");
 
     twins.shutdown().await;
     assert_eq!(objects_of(&lab), "");
@@ -1250,6 +1316,7 @@ async fn a_declared_volume_is_refused_or_covered_and_none_is_left() {
     d.tmpfs.push(TmpfsMount {
         path: "/data".into(),
         size_mib: 4,
+        exec: false,
     });
     let id = TwinId::generate(&SystemEnv::new());
     driver.prepare(&id, &spec).await.expect("prepare");
@@ -1261,4 +1328,224 @@ async fn a_declared_volume_is_refused_or_covered_and_none_is_left() {
     driver.destroy(&id).await.expect("destroy");
     assert_eq!(volumes, "", "a volume was made");
     assert_eq!(run(&["ps", "-aq", "--filter", &filter]), "");
+}
+
+/// A twin image whose first act is a connection to the outside, built from the helper image
+/// (nothing is pulled) and removed with the test.
+fn first_connection_image(tag: &str) -> Image {
+    use std::io::Write as _;
+    let name = format!("rsh-twin-first-{tag}");
+    let text = format!(
+        "FROM {}\nENTRYPOINT [\"/bin/sh\",\"-c\",\"{{ sleep 1 | nc -w 3 198.51.100.9 80; \
+         echo exit=$?; }} > /tmp/first 2>&1; exec nc -lk -p 80 -e /bin/cat\"]\n",
+        helper_image()
+    );
+    let mut build = Command::new("docker")
+        .args(["build", "-q", "-t", &name, "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("docker build");
+    build
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(text.as_bytes())
+        .expect("dockerfile");
+    assert!(build.wait().expect("docker build").success(), "{text}");
+    Image(name)
+}
+
+/// The egress rules are in the namespace before the twin runs: its first instruction already
+/// goes to the fake internet. (A twin started before its agent would find no route at all.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_twin_starts_behind_its_egress_rules() {
+    if !available() {
+        return;
+    }
+    let _one_at_a_time = STACK.lock().await;
+    let lab = Lab::new("fr");
+    let Some((uplink, upstream, dns)) = lab.fake_internet() else {
+        eprintln!("SKIPPED docker_containment: the uplink subnet is taken");
+        return;
+    };
+    let image = first_connection_image(&lab.instance);
+    let mut kind_config = web_kind(1);
+    let BackendSpec::Docker(d) = &mut kind_config.spec.backend else {
+        panic!("docker")
+    };
+    d.image = image.0.clone();
+    d.cap_add.clear();
+    d.tmpfs = vec![TmpfsMount {
+        path: "/tmp".into(),
+        size_mib: 1,
+        exec: false,
+    }];
+    let driver =
+        Arc::new(DockerDriver::new(driver_config(&lab, &uplink, upstream, dns)).expect("driver"));
+    let obs = Arc::new(RecordingObserver::default());
+    let mut config = PoolConfig {
+        kinds: vec![kind_config],
+        ..serde_json::from_str(r#"{"kinds":[],"max_total_twins":2}"#).expect("pool config")
+    };
+    config.timeouts.ready_ms = 60_000;
+    let twins = TwinPool::new(
+        config,
+        driver.clone(),
+        Arc::new(SystemEnv::new()),
+        obs.clone(),
+        vec![Arc::new(StaticProbe::healthy("test")) as Arc<dyn ContainmentProbe>],
+    )
+    .expect("pool");
+    assert_eq!(twins.maintain().await.created, 1, "{:#?}", obs.events());
+    let lease = twins
+        .acquire(&kind("nginx-alpine"), "s")
+        .await
+        .expect("lease");
+    let objects = driver.objects(lease.twin_id());
+    let first = in_twin(&objects.twin_container, "cat /tmp/first").1;
+    assert!(
+        first.contains("FAKE") && first.contains("dst=198.51.100.9:80"),
+        "the first connection: {first}"
+    );
+    // The twin has the namespace of the holder, and none of its own settings of the network
+    // files are writable.
+    assert_eq!(
+        inspected(&objects.twin_container, "{{.HostConfig.NetworkMode}}"),
+        format!(
+            "container:{}",
+            inspected(&objects.netns_container, "{{.Id}}")
+        )
+    );
+    assert_eq!(in_twin(&objects.twin_container, "hostname").1, "web01");
+    let (written, refused) = in_twin(
+        &objects.twin_container,
+        "echo x >> /etc/hosts; echo y >> /etc/resolv.conf; echo z >> /etc/hostname",
+    );
+    assert!(!written && refused.contains("Read-only"), "{refused}");
+    // The holder's death takes the twin's network with it and recycles the twin at once.
+    let revoked = lease.revoked();
+    run(&["kill", &objects.netns_container]);
+    tokio::time::timeout(Duration::from_secs(10), revoked.cancelled())
+        .await
+        .expect("revoked when the namespace holder dies");
+    for _ in 0..600 {
+        if objects_of(&lab).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(objects_of(&lab), "", "{:#?}", obs.events());
+
+    // So is that of the egress agent.
+    assert_eq!(twins.maintain().await.created, 1, "{:#?}", obs.events());
+    let next = twins
+        .acquire(&kind("nginx-alpine"), "t")
+        .await
+        .expect("lease");
+    let revoked = next.revoked();
+    run(&["kill", &driver.objects(next.twin_id()).egress_container]);
+    tokio::time::timeout(Duration::from_secs(10), revoked.cancelled())
+        .await
+        .expect("revoked when the egress agent dies");
+    for _ in 0..600 {
+        if objects_of(&lab).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(objects_of(&lab), "", "{:#?}", obs.events());
+    twins.shutdown().await;
+}
+
+/// Two drivers of one instance, as two processes: each leaves the other's twins alone while it
+/// lives, and takes them over once it is gone. With the growth and shrinking of a pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn several_pools_sweep_only_what_nobody_holds() {
+    if !available() {
+        return;
+    }
+    let _one_at_a_time = STACK.lock().await;
+    let lab = Lab::new("mp");
+    let Some((uplink, upstream, dns)) = lab.fake_internet() else {
+        eprintln!("SKIPPED docker_containment: the uplink subnet is taken");
+        return;
+    };
+    let owners = tempfile::tempdir().expect("dir");
+    let mut config = driver_config(&lab, &uplink, upstream, dns);
+    config.owner_dir = Some(owners.path().to_path_buf());
+
+    let first_driver = Arc::new(DockerDriver::new(config.clone()).expect("driver"));
+    let first_obs = Arc::new(RecordingObserver::default());
+    let first = pool(first_driver.clone(), 2, first_obs.clone());
+    assert_eq!(
+        first.maintain().await.created,
+        2,
+        "{:#?}",
+        first_obs.events()
+    );
+    let theirs: Vec<String> = objects_of(&lab).lines().map(str::to_owned).collect();
+    assert_eq!(theirs.len(), 2 * 5, "{theirs:?}");
+
+    let driver = Arc::new(DockerDriver::new(config).expect("driver"));
+    let obs = Arc::new(RecordingObserver::default());
+    let second = pool(driver.clone(), 1, obs.clone());
+    let report = second.maintain().await;
+    assert_eq!(report.orphans_destroyed, 0, "{:#?}", obs.events());
+    assert_eq!(report.created, 1, "{:#?}", obs.events());
+    let now = objects_of(&lab);
+    assert!(
+        theirs.iter().all(|name| now.contains(name.as_str())),
+        "{now}"
+    );
+    assert_eq!(now.lines().count(), 3 * 5, "{now}");
+
+    // The first one goes, without a shutdown: its lock is released with its driver.
+    drop(first);
+    for _ in 0..100 {
+        if Arc::strong_count(&first_driver) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(Arc::strong_count(&first_driver), 1);
+    drop(first_driver);
+    let report = second.sweep_orphans().await.expect("sweep");
+    assert_eq!(report.destroyed.len(), 2, "{:#?}", obs.events());
+    let now = objects_of(&lab);
+    assert!(
+        theirs.iter().all(|name| !now.contains(name.as_str())),
+        "{now}"
+    );
+    assert_eq!(now.lines().count(), 5, "{now}");
+
+    // Grow, then shrink to the leased twin.
+    let size = |warm, max_twins| {
+        serde_json::from_value(serde_json::json!({ "warm": warm, "max_twins": max_twins }))
+            .expect("size")
+    };
+    second
+        .resize(&kind("nginx-alpine"), size(2, 3))
+        .await
+        .expect("grow");
+    assert_eq!(second.maintain().await.created, 1, "{:#?}", obs.events());
+    let lease = second
+        .acquire(&kind("nginx-alpine"), "keep")
+        .await
+        .expect("lease");
+    let kept = driver.objects(lease.twin_id()).twin_container;
+    let report = second
+        .resize(&kind("nginx-alpine"), size(0, 1))
+        .await
+        .expect("shrink");
+    assert_eq!(report.drained, 1);
+    let now = objects_of(&lab);
+    assert_eq!(
+        now.lines().count(),
+        5,
+        "only the leased twin is left: {now}"
+    );
+    assert!(now.contains(&kept), "{now}");
+    second.shutdown().await;
+    assert_eq!(objects_of(&lab), "");
 }

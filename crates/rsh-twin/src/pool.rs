@@ -470,6 +470,14 @@ struct Inner {
     /// The sizes in `state_file`; held while a resize is saved and put into force, so that
     /// the file and the pool agree on the order of concurrent resizes.
     stored: Mutex<sizes::Stored>,
+    /// Cancelled when the pool is dropped: the waits on its twins end, and let go of the driver.
+    closed: CancellationToken,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.closed.cancel();
+    }
 }
 
 /// Records relayed activity on a lease, for the session idle limit.
@@ -689,6 +697,7 @@ impl TwinPool {
         Ok(Self {
             inner: Arc::new(Inner {
                 stored: Mutex::new(stored),
+                closed: CancellationToken::new(),
                 config,
                 kinds,
                 driver,
@@ -1497,6 +1506,7 @@ impl TwinPool {
                     ready_ms: ms(now.saturating_sub(t0)),
                 });
                 if still_wanted {
+                    self.watch_twin(id, cancel);
                     Ok(())
                 } else {
                     let reason = self.unwanted_reason(id);
@@ -1531,6 +1541,29 @@ impl TwinPool {
                 Err(detail)
             }
         }
+    }
+
+    /// Has a ready twin destroyed as soon as the driver says it is no longer whole. The wait
+    /// ends with the twin's lease token, and holds nothing of the pool meanwhile.
+    fn watch_twin(&self, id: &TwinId, cancel: CancellationToken) {
+        let driver = self.inner.driver.clone();
+        let closed = self.inner.closed.clone();
+        let pool = Arc::downgrade(&self.inner);
+        let id = id.clone();
+        tokio::spawn(async move {
+            let reason = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                () = closed.cancelled() => return,
+                reason = driver.watch(&id) => reason,
+            };
+            if let Some(inner) = pool.upgrade() {
+                let pool = TwinPool { inner };
+                if pool.fail_twin(id, reason).await {
+                    pool.inner.wake.notify_one();
+                }
+            }
+        });
     }
 
     /// Why a creation the pool cancelled is destroyed.
@@ -1733,7 +1766,10 @@ impl TwinPool {
             Ok(()) => {
                 {
                     let mut st = self.inner.state.lock();
-                    st.twins.remove(&id);
+                    if let Some(entry) = st.twins.remove(&id) {
+                        // Ends the watch on a twin that is no more.
+                        entry.cancel.cancel();
+                    }
                     st.recently_destroyed.insert(id.clone());
                     st.counters.twins_destroyed += 1;
                 }
@@ -2185,6 +2221,56 @@ impl TwinPool {
         victims
     }
 
+    /// Destroys a ready or assigned twin that is no longer whole or healthy. `false` when it
+    /// is in another state: already on its way out, or paused by a freeze.
+    async fn fail_twin(&self, id: TwinId, reason: String) -> bool {
+        let victim = {
+            let mut st = self.inner.state.lock();
+            let mut session = None;
+            let kind = match st.twins.get_mut(&id) {
+                Some(entry)
+                    if matches!(
+                        entry.state,
+                        TwinState::Warm { .. } | TwinState::Assigned { .. }
+                    ) =>
+                {
+                    if let TwinState::Assigned { session_id, .. } = &entry.state {
+                        session = Some(session_id.clone());
+                    }
+                    entry.state = TwinState::Destroying;
+                    entry.cancel.cancel();
+                    Some(entry.kind.clone())
+                }
+                _ => None,
+            };
+            if let (Some(kind), Some(s)) = (&kind, &session) {
+                st.pins.remove(&(s.clone(), kind.clone()));
+            }
+            if kind.is_some() {
+                st.counters.health_failures += 1;
+            }
+            kind.map(|k| (k, session))
+        };
+        let Some((kind, session)) = victim else {
+            return false;
+        };
+        self.emit(TwinEvent::HealthFailure {
+            subject: HealthSubject::Twin {
+                twin_id: id.clone(),
+                kind: kind.clone(),
+            },
+            detail: reason,
+        });
+        self.destroy_all(vec![Victim {
+            id,
+            kind,
+            session_id: session,
+            reason: DestroyReason::Unhealthy,
+        }])
+        .await;
+        true
+    }
+
     async fn check_twin_health(&self) -> usize {
         let candidates: Vec<TwinId> = {
             let st = self.inner.state.lock();
@@ -2210,49 +2296,8 @@ impl TwinPool {
                 Ok(TwinHealth::Unhealthy { reason }) => reason,
                 Err(e) => e.to_string(),
             };
-            let victim = {
-                let mut st = self.inner.state.lock();
-                let mut session = None;
-                let kind = match st.twins.get_mut(&id) {
-                    Some(entry)
-                        if matches!(
-                            entry.state,
-                            TwinState::Warm { .. } | TwinState::Assigned { .. }
-                        ) =>
-                    {
-                        if let TwinState::Assigned { session_id, .. } = &entry.state {
-                            session = Some(session_id.clone());
-                        }
-                        entry.state = TwinState::Destroying;
-                        entry.cancel.cancel();
-                        Some(entry.kind.clone())
-                    }
-                    _ => None,
-                };
-                if let (Some(kind), Some(s)) = (&kind, &session) {
-                    st.pins.remove(&(s.clone(), kind.clone()));
-                }
-                if kind.is_some() {
-                    st.counters.health_failures += 1;
-                }
-                kind.map(|k| (k, session))
-            };
-            if let Some((kind, session)) = victim {
+            if self.fail_twin(id, reason).await {
                 n += 1;
-                self.emit(TwinEvent::HealthFailure {
-                    subject: HealthSubject::Twin {
-                        twin_id: id.clone(),
-                        kind: kind.clone(),
-                    },
-                    detail: reason,
-                });
-                self.destroy_all(vec![Victim {
-                    id,
-                    kind,
-                    session_id: session,
-                    reason: DestroyReason::Unhealthy,
-                }])
-                .await;
             }
         }
         n
