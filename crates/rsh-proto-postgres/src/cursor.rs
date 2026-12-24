@@ -186,6 +186,72 @@ pub(crate) fn scanned_table(toks: &[Token]) -> Option<(String, Option<String>)> 
     Some((table, sorted))
 }
 
+/// Whether the reference's plan of a query can be read backwards without `SCROLL`
+/// (cur-scrollability): a scan of one table, sorted or not, can; a query without `FROM`, or
+/// with grouping, an aggregate, a set operation, a cross join or row locks cannot.
+pub(crate) fn reads_backward(toks: &[Token]) -> bool {
+    let toks = without_semicolon(toks);
+    let first = |w: &str| toks.first().is_some_and(|t| t.is_word(w));
+    if first("values") || first("table") {
+        return true;
+    }
+    // Words outside parentheses: those of a subquery or an argument list say nothing.
+    let mut depth = 0i32;
+    let top: Vec<&Token> = toks
+        .iter()
+        .filter(|t| {
+            if t.is_punct("(") {
+                depth = depth.saturating_add(1);
+            } else if t.is_punct(")") {
+                depth = depth.saturating_sub(1);
+            }
+            depth == 0
+        })
+        .collect();
+    let has = |w: &str| top.iter().any(|t| t.is_word(w));
+    if !has("from") {
+        return false;
+    }
+    if has("order") {
+        return true;
+    }
+    if [
+        "group",
+        "distinct",
+        "union",
+        "except",
+        "intersect",
+        "having",
+        "for",
+    ]
+    .iter()
+    .any(|w| has(w))
+    {
+        return false;
+    }
+    let aggregate = toks.windows(2).any(|w| {
+        let call = w.get(1).is_some_and(|t| t.is_punct("("));
+        call && w.first().is_some_and(|f| {
+            [
+                "count",
+                "sum",
+                "min",
+                "max",
+                "avg",
+                "array_agg",
+                "string_agg",
+            ]
+            .iter()
+            .any(|a| f.is_word(a))
+        })
+    });
+    let cross_join = top
+        .iter()
+        .skip_while(|t| !t.is_word("from"))
+        .any(|t| t.is_punct(","));
+    !aggregate && !cross_join
+}
+
 /// A plain `SELECT` from the `pg_cursors` view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ViewQuery {

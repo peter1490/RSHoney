@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 4a58ba0ce88d60a695e77458d3cce71ee2e8bd4c4f2e46a40cb9bd826ac6aaeb # shrinks to msgs = [], beta_persona = true
+cc 1b744ba7d8c5ca46cedfc31c4d9070907b71a1778e9d3a26ff17d513d6bd8874 # shrinks to statements = [("SET work_mem = ,", false)]

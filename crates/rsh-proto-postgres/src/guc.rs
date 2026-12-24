@@ -39,6 +39,66 @@ pub struct ValueCheck {
     /// Error key of a rejected value, in place of the one of the type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// A number is shown in its base unit, without the unit's name.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub plain: bool,
+    /// Largest number in the base unit above the range's own, with `limit_error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<String>,
+    /// Error key of a number above `limit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_error: Option<String>,
+    /// Longest text in bytes. The rest is cut at a character boundary and reported with the
+    /// notice `truncated_notice` (`{value}`: as given, `{word}`: as kept).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+    /// Notice key of a text that was cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_notice: Option<String>,
+    /// The names each element of a list must be one of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<String>,
+    /// Error key of an element not in `items` (`{value}`: the element).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_error: Option<String>,
+    /// `values` are compared as written.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exact: bool,
+    /// Keywords: error key of a text that is no list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_error: Option<String>,
+    /// Error key of the empty string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_error: Option<String>,
+    /// The only characters a text may have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub characters: Option<String>,
+    /// Smallest number other than zero, with `limit_error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonzero_min: Option<String>,
+    /// Zero stands for the system's own value: `SHOW` keeps printing the persona's.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub zero_default: bool,
+    /// A number above this is taken and changes nothing (the system refuses it silently).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignored_above: Option<String>,
+    /// The value is checked and not kept: `SHOW` keeps printing the persona's.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub write_only: bool,
+    /// Error key of `RESET` and `SET … TO DEFAULT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_error: Option<String>,
+    /// Time zone: error key of an offset of 168 hours or more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_error: Option<String>,
+    /// Time zone: error key of an offset with seconds (`h:mm:ss`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_error: Option<String>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Type of a parameter.
@@ -61,6 +121,8 @@ pub enum ValueKind {
     TimeZone,
     /// A comma-separated list of identifiers, quoted as needed.
     List,
+    /// Comma-separated words of `values`, ignoring case; shown as written.
+    Keywords,
     /// Free text; characters outside printable ASCII are shown escaped.
     Ascii,
     /// Free text.
@@ -237,7 +299,7 @@ pub(crate) fn format_g(v: f64) -> String {
 
 /// A time zone name for a fixed offset of `hours` east of Greenwich (`<+05:30>-05:30`).
 pub(crate) fn offset_zone(hours: f64) -> Option<String> {
-    if !hours.is_finite() || hours.abs() > 167.0 {
+    if !hours.is_finite() || hours.abs() >= 168.0 {
         return None;
     }
     // Whole seconds, within a week either way.
@@ -254,6 +316,69 @@ pub(crate) fn offset_zone(hours: f64) -> Option<String> {
     } else {
         format!("<+{text}>-{text}")
     })
+}
+
+/// What a text of the form `[+-]h:mm` is as a time zone.
+enum ClockOffset {
+    Valid,
+    /// It names seconds.
+    Seconds,
+    Invalid,
+}
+
+fn clock_offset(v: &str) -> Option<ClockOffset> {
+    let rest = v.strip_prefix(['+', '-']).unwrap_or(v);
+    let parts: Vec<&str> = rest.splitn(4, ':').collect();
+    let digits = |p: &&str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    if parts.len() < 2 || parts.len() > 3 || !parts.iter().all(digits) {
+        return None;
+    }
+    let number = |i: usize| parts.get(i).and_then(|p| p.parse::<u32>().ok());
+    Some(
+        if number(0).is_none_or(|h| h >= 168) || number(1).is_none_or(|m| m >= 60) {
+            ClockOffset::Invalid
+        } else if parts.len() == 3 {
+            ClockOffset::Seconds
+        } else {
+            ClockOffset::Valid
+        },
+    )
+}
+
+/// The names of a list as `SET` wrote it: quoted as written, others in lower case. `None`
+/// for text that is no list.
+fn list_names(value: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut chars = value.trim().chars().peekable();
+    if chars.peek().is_none() {
+        return Some(out);
+    }
+    loop {
+        let mut name = String::new();
+        if chars.next_if_eq(&'"').is_some() {
+            loop {
+                match chars.next()? {
+                    '"' if chars.next_if_eq(&'"').is_some() => name.push('"'),
+                    '"' => break,
+                    c => name.push(c),
+                }
+            }
+        } else {
+            while let Some(c) = chars.next_if(|c| *c != ',' && !is_c_space(*c)) {
+                name.push(c.to_ascii_lowercase());
+            }
+            if name.is_empty() {
+                return None;
+            }
+        }
+        out.push(name);
+        while chars.next_if(|c| is_c_space(*c)).is_some() {}
+        match chars.next() {
+            None => return Some(out),
+            Some(',') => while chars.next_if(|c| is_c_space(*c)).is_some() {},
+            Some(_) => return None,
+        }
+    }
 }
 
 /// A POSIX time zone specification: an abbreviation of three letters or more and an offset,
@@ -293,9 +418,19 @@ impl ValueCheck {
                 self.rejected("setting_value_enum")
                     .with("hint", self.values.join(", "))
             }),
-            ValueKind::Names => self
-                .named(value)
-                .ok_or_else(|| self.rejected("setting_value_check")),
+            ValueKind::Names => {
+                if value.is_empty()
+                    && let Some(key) = &self.empty_error
+                {
+                    return Err(Rejected::new(key));
+                }
+                let found = if self.exact {
+                    self.values.iter().find(|v| *v == value).cloned()
+                } else {
+                    self.named(value)
+                };
+                found.ok_or_else(|| self.rejected("setting_value_check"))
+            }
             ValueKind::Encoding => {
                 if self.keep.iter().any(|k| k == value) {
                     return Ok(value.to_owned());
@@ -310,23 +445,90 @@ impl ValueCheck {
                     .cloned()
                     .ok_or_else(|| self.rejected("setting_value_check"))
             }
-            ValueKind::TimeZone => {
-                let offset = float_prefix(value)
-                    .filter(|(_, rest)| rest.is_empty())
-                    .and_then(|(hours, _)| offset_zone(hours));
-                offset
-                    .or_else(|| self.named(value))
-                    .or_else(|| posix_zone(value).then(|| value.to_ascii_uppercase()))
-                    .ok_or_else(|| self.rejected("setting_value_check"))
-            }
-            ValueKind::Ascii => Ok(value
+            ValueKind::TimeZone => self.time_zone(value),
+            ValueKind::Ascii => Ok(self
+                .truncated(value)
+                .unwrap_or(value)
                 .bytes()
                 .map(|b| match b {
                     32..=126 => char::from(b).to_string(),
                     _ => format!("\\x{b:02x}"),
                 })
                 .collect()),
-            ValueKind::List | ValueKind::String => Ok(value.to_owned()),
+            ValueKind::Keywords => {
+                let Some(words) = list_names(value) else {
+                    let key = self.list_error.as_deref();
+                    return Err(Rejected::new(key.unwrap_or("setting_value_check")));
+                };
+                for word in words {
+                    let known = self.values.iter().any(|v| v.eq_ignore_ascii_case(&word));
+                    if !known {
+                        return Err(self.rejected("setting_value_check").with("word", word));
+                    }
+                }
+                Ok(value.to_owned())
+            }
+            ValueKind::List | ValueKind::String => {
+                if value.is_empty()
+                    && let Some(key) = &self.empty_error
+                {
+                    return Err(Rejected::new(key));
+                }
+                if let Some(allowed) = &self.characters
+                    && !value.chars().all(|c| allowed.contains(c))
+                {
+                    return Err(self.rejected("setting_value_check"));
+                }
+                if !self.items.is_empty() {
+                    for name in list_names(value).unwrap_or_else(|| vec![value.to_owned()]) {
+                        // An empty name stands for the database's own tablespace.
+                        if !name.is_empty() && !self.items.contains(&name) {
+                            let key = self.item_error.as_deref();
+                            return Err(Rejected::new(key.unwrap_or("setting_value_check"))
+                                .with("value", name));
+                        }
+                    }
+                }
+                Ok(self.truncated(value).unwrap_or(value).to_owned())
+            }
+        }
+    }
+
+    /// The part of a text that is kept, when it is longer than `max_bytes`.
+    pub(crate) fn truncated<'a>(&self, value: &'a str) -> Option<&'a str> {
+        let max = self.max_bytes?;
+        if value.len() <= max {
+            return None;
+        }
+        let end = (0..=max).rev().find(|&i| value.is_char_boundary(i))?;
+        value.get(..end)
+    }
+
+    fn time_zone(&self, value: &str) -> Result<String, Rejected> {
+        let number = float_prefix(value).filter(|(_, rest)| rest.is_empty());
+        if let Some((hours, _)) = number {
+            return offset_zone(hours).ok_or_else(|| {
+                Rejected::new(
+                    self.offset_error
+                        .as_deref()
+                        .unwrap_or("setting_value_check"),
+                )
+            });
+        }
+        if let Some(name) = self.named(value) {
+            return Ok(name);
+        }
+        match clock_offset(value) {
+            Some(ClockOffset::Valid) => Ok(value.to_owned()),
+            Some(ClockOffset::Seconds) => Err(Rejected::new(
+                self.seconds_error
+                    .as_deref()
+                    .unwrap_or("setting_value_check"),
+            )),
+            Some(ClockOffset::Invalid) => Err(self.rejected("setting_value_check")),
+            None => posix_zone(value)
+                .then(|| value.to_ascii_uppercase())
+                .ok_or_else(|| self.rejected("setting_value_check")),
         }
     }
 
@@ -406,6 +608,13 @@ impl ValueCheck {
         };
         let limit = |s: &Option<String>| s.as_deref().and_then(|s| s.parse::<f64>().ok());
         let (min, max) = (limit(&self.min), limit(&self.max));
+        let above = limit(&self.limit).is_some_and(|m| n > m && max.is_none_or(|x| n <= x));
+        let below = limit(&self.nonzero_min)
+            .is_some_and(|m| n > 0.0 && n < m && min.is_none_or(|x| n >= x));
+        if above || below {
+            let key = self.limit_error.as_deref();
+            return Err(Rejected::new(key.unwrap_or("setting_value_check")).with("value", print(n)));
+        }
         if min.is_some_and(|m| n < m) || max.is_some_and(|m| n > m) {
             let with_unit = |v: String| match base {
                 Some(u) => format!("{v} {u}"),
@@ -421,7 +630,7 @@ impl ValueCheck {
                 .with("min", with_unit(min.map(&print).unwrap_or_default()))
                 .with("max", with_unit(max.map(&print).unwrap_or_default())));
         }
-        let Some((memory, base_size)) = base_size.filter(|_| n > 0.0) else {
+        let Some((memory, base_size)) = base_size.filter(|_| n > 0.0 && !self.plain) else {
             return Ok(print(n));
         };
         // The largest unit that holds the value without a fraction.
@@ -534,7 +743,7 @@ pub(crate) fn flatten(toks: &[Token], kind: ValueKind) -> Option<Flattened> {
             Some(_) => return None,
         }
     }
-    if values.len() > 1 && kind != ValueKind::List {
+    if values.len() > 1 && !matches!(kind, ValueKind::List | ValueKind::Keywords) {
         return Some(Flattened::TooMany);
     }
     Some(Flattened::Value(values.join(", ")))
@@ -546,16 +755,7 @@ mod tests {
     use crate::sqltok::{Dialect, tokenize};
 
     fn check(kind: ValueKind) -> ValueCheck {
-        ValueCheck {
-            kind,
-            unit: None,
-            min: None,
-            max: None,
-            values: Vec::new(),
-            aliases: BTreeMap::new(),
-            keep: Vec::new(),
-            error: None,
-        }
+        serde_json::from_value(serde_json::json!({ "kind": kind })).unwrap()
     }
 
     #[test]
@@ -665,5 +865,79 @@ mod tests {
             value("-8.5")
         );
         assert_eq!(flat("1 + 2", ValueKind::Integer), None);
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::sqltok::{Dialect, tokenize};
+
+    const KINDS: [ValueKind; 10] = [
+        ValueKind::Bool,
+        ValueKind::Integer,
+        ValueKind::Real,
+        ValueKind::Enum,
+        ValueKind::Names,
+        ValueKind::TimeZone,
+        ValueKind::Ascii,
+        ValueKind::List,
+        ValueKind::Keywords,
+        ValueKind::String,
+    ];
+
+    fn value() -> impl Strategy<Value = String> {
+        prop_oneof![
+            "\\PC{0,80}",
+            "[-+0-9a-fx.eE: \"',_<>/]{0,40}",
+            "-?[0-9]{1,30}(\\.[0-9]{0,30})?[a-zA-Z]{0,4}",
+        ]
+    }
+
+    /// A check of any kind with the options a persona can give it.
+    fn any_check() -> impl Strategy<Value = ValueCheck> {
+        (
+            prop::sample::select(KINDS.to_vec()),
+            prop::option::of(prop::sample::select(vec![
+                "B", "kB", "8kB", "MB", "us", "ms", "s", "min",
+            ])),
+            prop::option::of("-?[0-9]{1,20}"),
+            any::<bool>(),
+            prop::option::of(0usize..16),
+        )
+            .prop_map(|(kind, unit, bound, plain, max_bytes)| {
+                serde_json::from_value(serde_json::json!({
+                    "kind": kind,
+                    "unit": unit,
+                    "min": bound,
+                    "max": bound,
+                    "limit": bound,
+                    "nonzero_min": bound,
+                    "plain": plain,
+                    "max_bytes": max_bytes,
+                    "values": ["a", "UTC", "pg_default"],
+                    "items": ["pg_default"],
+                    "characters": "abc",
+                }))
+                .expect("a check")
+            })
+    }
+
+    proptest! {
+        #[test]
+        fn no_value_panics_a_check(check in any_check(), value in value()) {
+            let _ = check.canonical(&value);
+            let _ = check.truncated(&value);
+        }
+
+        #[test]
+        fn no_statement_panics_flattening(text in value()) {
+            let toks = tokenize(text.as_bytes(), &Dialect::POSTGRES, 200).tokens;
+            for kind in KINDS {
+                let _ = flatten(&toks, kind);
+            }
+        }
     }
 }

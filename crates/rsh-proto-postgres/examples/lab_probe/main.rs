@@ -7,6 +7,8 @@
 //! cargo run --example lab_probe -- compare --scenarios S.yaml --expected ref.json --actual cand.json
 //! cargo run --example lab_probe -- fixture --scenarios S.yaml --in ref.json --out reference-transcripts.json
 //! cargo run --example lab_probe -- timing --in ref.json [--in cand.json]
+//! cargo run --example lab_probe -- serve --listen 127.0.0.1:0 --persona persona.yaml \
+//!     --exchanges exchanges.yaml --accounts lab-accounts.yaml [--replication] [--peer IP:PORT]
 //! cargo run --example lab_probe -- derive --scenarios S.yaml --in reference-transcripts.json \
 //!     [--scenarios R.yaml --in replication-transcripts.json] \
 //!     [--families generalise.yaml] \
@@ -29,7 +31,13 @@ mod derive;
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
+
+use rsh_base::{
+    AuthDecision, AuthPolicy, BoxFuture, CapturedCredential, CapturedSecret, ConnInfo, Env,
+};
+use rsh_proto_postgres::{PgPersona, PgServices, RecordedResponder, serve_connection};
 
 use scenario::{Transcript, first_difference, load, normalize, run};
 
@@ -49,6 +57,95 @@ fn args_all(args: &[String], name: &str) -> Vec<String> {
 
 fn read_transcripts(path: &str) -> Result<Vec<Transcript>, Box<dyn std::error::Error>> {
     Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
+}
+
+/// The accounts of `lab-accounts.yaml`: the only ones that log in.
+struct Accounts(BTreeMap<String, String>);
+
+impl AuthPolicy for Accounts {
+    fn check<'a>(
+        &'a self,
+        _conn: &'a ConnInfo,
+        _service: &'a str,
+        c: &'a CapturedCredential,
+    ) -> BoxFuture<'a, AuthDecision> {
+        let user = c.username.clone().unwrap_or_default();
+        let decision = match (&c.secret, self.0.get(&user)) {
+            (CapturedSecret::Plaintext { password }, Some(p)) if p == password => {
+                AuthDecision::Accept { principal: user }
+            }
+            (CapturedSecret::ChallengeResponse { .. }, Some(_)) => {
+                AuthDecision::Accept { principal: user }
+            }
+            _ => AuthDecision::Reject,
+        };
+        Box::pin(async move { decision })
+    }
+
+    fn known_password(&self, _: &str, username: &str, _: Option<&str>) -> Option<String> {
+        self.0.get(username).cloned()
+    }
+}
+
+/// Serves the engine with a persona and its recorded exchanges, so that the tools a client
+/// uses (and `run`) can be pointed at it as at the reference. Stops when it is killed.
+async fn serve(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    #[derive(serde::Deserialize)]
+    struct File {
+        accounts: Vec<Account>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Account {
+        user: String,
+        password: String,
+    }
+    let read = |flag: &str| -> Result<String, Box<dyn std::error::Error>> {
+        Ok(std::fs::read_to_string(arg(args, flag).ok_or(flag)?)?)
+    };
+    let mut persona: PgPersona = serde_yaml_ng::from_str(&read("--persona")?)?;
+    if args.iter().any(|a| a == "--replication") {
+        persona.auth.rules.insert(
+            0,
+            serde_yaml_ng::from_str(
+                "{ connection: any, replication: true, method: scram-sha-256 }",
+            )?,
+        );
+    }
+    persona.validate()?;
+    let persona = Arc::new(persona);
+    let accounts: File = serde_yaml_ng::from_str(&read("--accounts")?)?;
+    let accounts = Accounts(
+        accounts
+            .accounts
+            .into_iter()
+            .map(|a| (a.user, a.password))
+            .collect(),
+    );
+    let responder = RecordedResponder::from_yaml(&read("--exchanges")?)?;
+    let services =
+        Arc::new(PgServices::new(Arc::new(responder)).with_auth_policy(Arc::new(accounts)));
+    let peer = arg(args, "--peer").map(|p| p.parse()).transpose()?;
+    let listener = tokio::net::TcpListener::bind(
+        arg(args, "--listen").unwrap_or_else(|| "127.0.0.1:0".into()),
+    )
+    .await?;
+    println!("listening on {}", listener.local_addr()?);
+    loop {
+        let (io, from) = listener.accept().await?;
+        io.set_nodelay(true)?;
+        let conn = ConnInfo {
+            peer: peer.unwrap_or(from),
+            ..ConnInfo::for_test()
+        };
+        let env: Arc<dyn Env> = Arc::new(rsh_base::SystemEnv::new());
+        tokio::spawn(serve_connection(
+            io,
+            conn,
+            persona.clone(),
+            services.clone(),
+            env,
+        ));
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -198,6 +295,7 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        "serve" => serve(&args).await,
         "derive" => {
             // One or more `--scenarios` with their `--in`, in the same order.
             let each = |flag: &str| -> Vec<String> {
@@ -230,6 +328,13 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 .and_then(|r| r.get("switching"))
                 .is_some();
             d.engine_cursors = persona.get("cursors").is_some();
+            d.superusers = persona
+                .get("superusers")
+                .and_then(|s| s.as_sequence())
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.as_str().map(str::to_owned))
+                .collect();
             for (file, input) in &pairs {
                 for sc in &file.scenarios {
                     if let Some(t) = input.iter().find(|t| t.scenario == sc.id) {
@@ -312,7 +417,7 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         _ => {
             eprintln!(
-                "usage: lab_probe run|compare|fixture|timing|derive … (see the source header)"
+                "usage: lab_probe run|compare|fixture|timing|serve|derive … (see the source header)"
             );
             Ok(ExitCode::from(2))
         }

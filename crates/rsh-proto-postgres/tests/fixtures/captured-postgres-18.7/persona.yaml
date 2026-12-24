@@ -138,6 +138,8 @@ cursors:                       # cursor-* scenarios
   current_of:                  # cur-current-of
     update_tag: "UPDATE 1"
     delete_tag: "DELETE 1"
+    gone_update_tag: "UPDATE 0"   # cur-positioned-twice
+    gone_delete_tag: "DELETE 0"
     missing_error: current_of_missing
     not_positioned_error: current_of_not_positioned
     not_updatable_error: current_of_not_updatable
@@ -160,41 +162,172 @@ transactions:                  # tx-* scenarios
   deferrable_after_query: tx_deferrable_after_query
   no_block_notice: set_transaction_no_block
   read_only_error: read_only_transaction
-  writes:                      # tx-read-only-writes, tx-block-refusals; the first match names the command
+  # Words that may stand between the words of a rule.
+  skip_words: [or, replace, temp, temporary, global, local, unlogged, recursive, unique, constraint, trusted, procedural, default, analyze, analyse, verbose]
+  writes:                      # tx-read-only-writes, tx-block-refusals, tx-readonly-commands-*; the first match names the command
+    # EXPLAIN ANALYZE runs what it explains; a WITH list takes the name of the statement behind it.
+    - { start: [explain, insert], has: [analyze], command: "INSERT" }
+    - { start: [explain, update], has: [analyze], command: "UPDATE" }
+    - { start: [explain, delete], has: [analyze], command: "DELETE" }
+    - { start: [select], has: [for, update], command: "SELECT FOR UPDATE" }
+    - { start: [select], has: [for, no, key, update], command: "SELECT FOR NO KEY UPDATE" }
+    - { start: [select], has: [for, share], command: "SELECT FOR SHARE" }
+    - { start: [select], has: [for, key, share], command: "SELECT FOR KEY SHARE" }
+    - { start: [with], top: [insert], command: "INSERT" }
+    - { start: [with], top: [update], command: "UPDATE" }
+    - { start: [with], top: [delete], command: "DELETE" }
+    - { start: [with], has: [insert, into], command: "SELECT" }
+    - { start: [with], has: [delete, from], command: "SELECT" }
+    - { start: [with], has: [for, update], command: "SELECT FOR UPDATE" }
+    - { start: [with], has: [update], command: "SELECT" }
+    - { start: [select], top: [into], command: "SELECT INTO" }
     - { start: [insert], command: "INSERT" }
     - { start: [update], command: "UPDATE" }
     - { start: [delete], command: "DELETE" }
+    - { start: [merge], has: [then, insert], command: "MERGE" }
+    - { start: [merge], has: [then, update], command: "MERGE" }
+    - { start: [merge], has: [then, delete], command: "MERGE" }
     - { start: [truncate], command: "TRUNCATE TABLE" }
-    - { start: [drop, table], command: "DROP TABLE" }
-    - { start: [alter, table], command: "ALTER TABLE" }
+    - { start: [copy], top: [from], command: "COPY FROM" }
+    - { start: [create, table], top: [as], command: "CREATE TABLE AS" }
     - { start: [create, table], command: "CREATE TABLE" }
-    - { start: [create, temp, table], command: "CREATE TABLE" }
-    - { start: [create, temporary, table], command: "CREATE TABLE" }
-    - { start: [create, unlogged, table], command: "CREATE TABLE" }
-    - { start: [create, index], command: "CREATE INDEX" }
-    - { start: [create, unique, index], command: "CREATE INDEX" }
-    - { start: [create, schema], command: "CREATE SCHEMA" }
-    - { start: [create, view], command: "CREATE VIEW" }
-    - { start: [create, or, replace, view], command: "CREATE VIEW" }
-    - { start: [create, sequence], command: "CREATE SEQUENCE" }
-    - { start: [create, role], command: "CREATE ROLE" }
+    - { start: [create, language], command: "CREATE EXTENSION" }
+    - { start: [create, group], command: "CREATE ROLE" }
+    - { start: [create, user, mapping], command: "CREATE USER MAPPING" }
     - { start: [create, user], command: "CREATE ROLE" }
-    - { start: [alter, role], command: "ALTER ROLE" }
-    - { start: [alter, user], command: "ALTER ROLE" }
-    - { start: [drop, role], command: "DROP ROLE" }
+    - { start: [create, database], command: "CREATE DATABASE" }
+    - { start: [create, schema], command: "CREATE SCHEMA" }
+    - { start: [create, materialized, view], command: "CREATE MATERIALIZED VIEW" }
+    - { start: [create, view], command: "CREATE VIEW" }
+    - { start: [create, sequence], command: "CREATE SEQUENCE" }
+    - { start: [create, index], command: "CREATE INDEX" }
+    - { start: [create, function], command: "CREATE FUNCTION" }
+    - { start: [create, procedure], command: "CREATE PROCEDURE" }
+    - { start: [create, aggregate], command: "CREATE AGGREGATE" }
+    - { start: [create, trigger], command: "CREATE TRIGGER" }
+    - { start: [create, event, trigger], command: "CREATE EVENT TRIGGER" }
+    - { start: [create, rule], command: "CREATE RULE" }
+    - { start: [create, type], command: "CREATE TYPE" }
+    - { start: [create, domain], command: "CREATE DOMAIN" }
+    - { start: [create, extension], command: "CREATE EXTENSION" }
+    - { start: [create, role], command: "CREATE ROLE" }
+    - { start: [create, server], command: "CREATE SERVER" }
+    - { start: [create, publication], command: "CREATE PUBLICATION" }
+    - { start: [create, subscription], command: "CREATE SUBSCRIPTION" }
+    - { start: [create, tablespace], command: "CREATE TABLESPACE" }
+    - { start: [create, foreign, table], command: "CREATE FOREIGN TABLE" }
+    - { start: [create, foreign, data, wrapper], command: "CREATE FOREIGN DATA WRAPPER" }
+    - { start: [create, user, mapping], command: "CREATE USER MAPPING" }
+    - { start: [create, cast], command: "CREATE CAST" }
+    - { start: [create, collation], command: "CREATE COLLATION" }
+    - { start: [create, conversion], command: "CREATE CONVERSION" }
+    - { start: [create, operator, class], command: "CREATE OPERATOR CLASS" }
+    - { start: [create, operator, family], command: "CREATE OPERATOR FAMILY" }
+    - { start: [create, operator], command: "CREATE OPERATOR" }
+    - { start: [create, policy], command: "CREATE POLICY" }
+    - { start: [create, statistics], command: "CREATE STATISTICS" }
+    - { start: [create, text, search, configuration], command: "CREATE TEXT SEARCH CONFIGURATION" }
+    - { start: [create, text, search, dictionary], command: "CREATE TEXT SEARCH DICTIONARY" }
+    - { start: [create, text, search, parser], command: "CREATE TEXT SEARCH PARSER" }
+    - { start: [create, text, search, template], command: "CREATE TEXT SEARCH TEMPLATE" }
+    - { start: [create, access, method], command: "CREATE ACCESS METHOD" }
+    - { start: [create, transform], command: "CREATE TRANSFORM" }
+    - { start: [drop, table], command: "DROP TABLE" }
+    - { start: [drop, owned], command: "DROP OWNED" }
+    - { start: [drop, language], command: "DROP LANGUAGE" }
+    - { start: [drop, group], command: "DROP ROLE" }
+    - { start: [drop, user, mapping], command: "DROP USER MAPPING" }
     - { start: [drop, user], command: "DROP ROLE" }
+    - { start: [drop, database], command: "DROP DATABASE" }
+    - { start: [drop, schema], command: "DROP SCHEMA" }
+    - { start: [drop, materialized, view], command: "DROP MATERIALIZED VIEW" }
+    - { start: [drop, view], command: "DROP VIEW" }
+    - { start: [drop, sequence], command: "DROP SEQUENCE" }
+    - { start: [drop, index], command: "DROP INDEX" }
+    - { start: [drop, function], command: "DROP FUNCTION" }
+    - { start: [drop, procedure], command: "DROP PROCEDURE" }
+    - { start: [drop, aggregate], command: "DROP AGGREGATE" }
+    - { start: [drop, trigger], command: "DROP TRIGGER" }
+    - { start: [drop, event, trigger], command: "DROP EVENT TRIGGER" }
+    - { start: [drop, rule], command: "DROP RULE" }
+    - { start: [drop, type], command: "DROP TYPE" }
+    - { start: [drop, domain], command: "DROP DOMAIN" }
+    - { start: [drop, extension], command: "DROP EXTENSION" }
+    - { start: [drop, role], command: "DROP ROLE" }
+    - { start: [drop, server], command: "DROP SERVER" }
+    - { start: [drop, publication], command: "DROP PUBLICATION" }
+    - { start: [drop, subscription], command: "DROP SUBSCRIPTION" }
+    - { start: [drop, tablespace], command: "DROP TABLESPACE" }
+    - { start: [drop, foreign, table], command: "DROP FOREIGN TABLE" }
+    - { start: [drop, foreign, data, wrapper], command: "DROP FOREIGN DATA WRAPPER" }
+    - { start: [drop, user, mapping], command: "DROP USER MAPPING" }
+    - { start: [drop, cast], command: "DROP CAST" }
+    - { start: [drop, collation], command: "DROP COLLATION" }
+    - { start: [drop, conversion], command: "DROP CONVERSION" }
+    - { start: [drop, operator, class], command: "DROP OPERATOR CLASS" }
+    - { start: [drop, operator, family], command: "DROP OPERATOR FAMILY" }
+    - { start: [drop, operator], command: "DROP OPERATOR" }
+    - { start: [drop, policy], command: "DROP POLICY" }
+    - { start: [drop, statistics], command: "DROP STATISTICS" }
+    - { start: [drop, text, search, configuration], command: "DROP TEXT SEARCH CONFIGURATION" }
+    - { start: [drop, text, search, dictionary], command: "DROP TEXT SEARCH DICTIONARY" }
+    - { start: [drop, text, search, parser], command: "DROP TEXT SEARCH PARSER" }
+    - { start: [drop, text, search, template], command: "DROP TEXT SEARCH TEMPLATE" }
+    - { start: [drop, access, method], command: "DROP ACCESS METHOD" }
+    - { start: [drop, transform], command: "DROP TRANSFORM" }
+    - { start: [drop, routine], command: "DROP ROUTINE" }
+    - { start: [alter, table], command: "ALTER TABLE" }
+    - { start: [alter, default, privileges], command: "ALTER DEFAULT PRIVILEGES" }
+    - { start: [alter, large, object], command: "ALTER LARGE OBJECT" }
+    - { start: [alter, language], command: "ALTER LANGUAGE" }
+    - { start: [alter, group], command: "ALTER ROLE" }
+    - { start: [alter, user, mapping], command: "ALTER USER MAPPING" }
+    - { start: [alter, user], command: "ALTER ROLE" }
+    - { start: [alter, database], command: "ALTER DATABASE" }
+    - { start: [alter, schema], command: "ALTER SCHEMA" }
+    - { start: [alter, materialized, view], command: "ALTER MATERIALIZED VIEW" }
+    - { start: [alter, view], command: "ALTER VIEW" }
+    - { start: [alter, sequence], command: "ALTER SEQUENCE" }
+    - { start: [alter, index], command: "ALTER INDEX" }
+    - { start: [alter, function], command: "ALTER FUNCTION" }
+    - { start: [alter, procedure], command: "ALTER PROCEDURE" }
+    - { start: [alter, aggregate], command: "ALTER AGGREGATE" }
+    - { start: [alter, trigger], command: "ALTER TRIGGER" }
+    - { start: [alter, event, trigger], command: "ALTER EVENT TRIGGER" }
+    - { start: [alter, rule], command: "ALTER RULE" }
+    - { start: [alter, type], command: "ALTER TYPE" }
+    - { start: [alter, domain], command: "ALTER DOMAIN" }
+    - { start: [alter, extension], command: "ALTER EXTENSION" }
+    - { start: [alter, role], command: "ALTER ROLE" }
+    - { start: [alter, server], command: "ALTER SERVER" }
+    - { start: [alter, publication], command: "ALTER PUBLICATION" }
+    - { start: [alter, subscription], command: "ALTER SUBSCRIPTION" }
+    - { start: [alter, tablespace], command: "ALTER TABLESPACE" }
+    - { start: [alter, foreign, table], command: "ALTER FOREIGN TABLE" }
+    - { start: [alter, foreign, data, wrapper], command: "ALTER FOREIGN DATA WRAPPER" }
+    - { start: [alter, user, mapping], command: "ALTER USER MAPPING" }
+    - { start: [alter, collation], command: "ALTER COLLATION" }
+    - { start: [alter, conversion], command: "ALTER CONVERSION" }
+    - { start: [alter, operator, class], command: "ALTER OPERATOR CLASS" }
+    - { start: [alter, operator, family], command: "ALTER OPERATOR FAMILY" }
+    - { start: [alter, operator], command: "ALTER OPERATOR" }
+    - { start: [alter, policy], command: "ALTER POLICY" }
+    - { start: [alter, statistics], command: "ALTER STATISTICS" }
+    - { start: [alter, text, search, configuration], command: "ALTER TEXT SEARCH CONFIGURATION" }
+    - { start: [alter, text, search, dictionary], command: "ALTER TEXT SEARCH DICTIONARY" }
+    - { start: [alter, text, search, parser], command: "ALTER TEXT SEARCH PARSER" }
+    - { start: [alter, text, search, template], command: "ALTER TEXT SEARCH TEMPLATE" }
+    - { start: [alter, routine], command: "ALTER ROUTINE" }
+    - { start: [reassign, owned], command: "REASSIGN OWNED" }
+    - { start: [security, label], command: "SECURITY LABEL" }
+    - { start: [import, foreign, schema], command: "IMPORT FOREIGN SCHEMA" }
+    - { start: [refresh, materialized, view], command: "REFRESH MATERIALIZED VIEW" }
     - { start: [grant], has: [on], command: "GRANT" }
     - { start: [grant], command: "GRANT ROLE" }
     - { start: [revoke], has: [on], command: "REVOKE" }
     - { start: [revoke], command: "REVOKE ROLE" }
     - { start: [comment, on], command: "COMMENT" }
-    - { start: [create, function], command: "CREATE FUNCTION" }
-    - { start: [create, or, replace, function], command: "CREATE FUNCTION" }
-    - { start: [create, extension], command: "CREATE EXTENSION" }
-    - { start: [copy], has: [from], command: "COPY FROM" }
-    - { start: [create, database], command: "CREATE DATABASE" }
-    - { start: [drop, database], command: "DROP DATABASE" }
-    - { start: [select], has: [for, update], command: "SELECT FOR UPDATE" }
+    # Functions that write, wherever they are called.
     - { call: nextval, command: "nextval()", column: { type_oid: 20, type_size: 8 } }
     - { call: setval, command: "setval()", column: { type_oid: 20, type_size: 8 } }
     - { call: lo_create, command: "lo_create()", column: { type_oid: 26, type_size: 4 } }
@@ -203,12 +336,29 @@ transactions:                  # tx-* scenarios
     - { call: lo_import, command: "lo_import()", column: { type_oid: 26, type_size: 4 } }
     - { call: lo_from_bytea, command: "lo_from_bytea()", column: { type_oid: 26, type_size: 4 } }
     - { call: lo_put, command: "lo_put()", column: { type_oid: 2278, type_size: 4 } }
+    - { call: lowrite, command: "lowrite()", column: { type_oid: 23, type_size: 4 } }
+    - { call: lo_truncate, command: "lo_truncate()", column: { type_oid: 23, type_size: 4 } }
+    - { call: lo_truncate64, command: "lo_truncate64()", column: { type_oid: 23, type_size: 4 } }
   in_block_error: not_in_block
-  not_in_block:
+  not_in_block:                # tx-block-refusals, tx-not-in-block*
     - { start: [vacuum], command: "VACUUM" }
     - { start: [alter, system], command: "ALTER SYSTEM" }
     - { start: [create, database], command: "CREATE DATABASE" }
     - { start: [drop, database], command: "DROP DATABASE" }
+    - { start: [alter, database], has: [set, tablespace], command: "ALTER DATABASE SET TABLESPACE" }
+    - { start: [create, tablespace], command: "CREATE TABLESPACE" }
+    - { start: [drop, tablespace], command: "DROP TABLESPACE" }
+    - { start: [create, subscription], unless: [create_slot, "=", "false"], command: "CREATE SUBSCRIPTION ... WITH (create_slot = true)" }
+    - { start: [create, index], has: [concurrently], command: "CREATE INDEX CONCURRENTLY" }
+    - { start: [drop, index, concurrently], command: "DROP INDEX CONCURRENTLY" }
+    - { start: [reindex], has: [concurrently], command: "REINDEX CONCURRENTLY" }
+    - { start: [reindex, database], command: "REINDEX DATABASE" }
+    - { start: [reindex, system], command: "REINDEX SYSTEM" }
+    - { start: [reindex, schema], command: "REINDEX SCHEMA" }
+    - { start: [cluster], exact: true, command: "CLUSTER" }
+    - { start: [discard, all], command: "DISCARD ALL" }
+    - { start: [commit, prepared], command: "COMMIT PREPARED", unanswered: true }
+    - { start: [rollback, prepared], command: "ROLLBACK PREPARED", unanswered: true }
 custom_settings: true          # SET rshlab.custom, startup-custom-param
 databases: [postgres, northwind, template1, template0]   # SELECT datname FROM pg_database
 database_errors:
@@ -229,7 +379,11 @@ settings:
   - name: application_name     # login-default-db: empty when the startup packet has none
     value: ""
     report: true
-    check: { kind: ascii }
+    # guc-checks, guc-long-application-name*
+    check: { kind: ascii, max_bytes: 63, truncated_notice: identifier_truncated }
+  - name: seed                 # guc-seed-and-zones: always shown as unavailable
+    value: unavailable
+    check: { kind: real, min: "-1", max: "1", write_only: true, reset_error: setting_cannot_reset }
   - name: DateStyle            # datestyle-keywords, login-guc-param, startup-bad-value
     value: "ISO, MDY"
     report: true
@@ -303,7 +457,7 @@ settings:
   - { name: "autovacuum_worker_slots", value: "16", set_error: setting_restart }
   - { name: "backend_flush_after", value: "0", check: {"kind":"integer","max":"256","min":"0","unit":"8kB"} }
   - { name: "backslash_quote", value: "safe_encoding", check: {"aliases":{"0":"off","1":"on","false":"off","no":"off","true":"on","yes":"on"},"kind":"enum","values":["safe_encoding","on","off"]} }
-  - { name: "backtrace_functions", value: "", non_superuser_error: setting_permission, check: {"kind":"string"} }
+  - { name: "backtrace_functions", value: "", non_superuser_error: setting_permission, check: {"characters":"0123456789_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ, \n","error":"setting_invalid_character","kind":"string"} }
   - { name: "bgwriter_delay", value: "200ms", set_error: setting_sighup }
   - { name: "bgwriter_flush_after", value: "512kB", set_error: setting_sighup }
   - { name: "bgwriter_lru_maxpages", value: "100", set_error: setting_sighup }
@@ -331,7 +485,7 @@ settings:
   - { name: "cpu_index_tuple_cost", value: "0.005", check: {"kind":"real","max":"1.79769e+308","min":"0"} }
   - { name: "cpu_operator_cost", value: "0.0025", check: {"kind":"real","max":"1.79769e+308","min":"0"} }
   - { name: "cpu_tuple_cost", value: "0.01", check: {"kind":"real","max":"1.79769e+308","min":"0"} }
-  - { name: "createrole_self_grant", value: "", check: {"kind":"string"} }
+  - { name: "createrole_self_grant", value: "", check: {"error":"setting_value_keyword","kind":"keywords","list_error":"setting_list_syntax","values":["set","inherit"]} }
   - { name: "cursor_tuple_fraction", value: "0.1", check: {"kind":"real","max":"1","min":"0"} }
   - { name: "data_checksums", value: "on", read_only: true }
   - { name: "data_directory", value: "/var/lib/postgresql/18/docker", show_error: setting_show_permission, set_error: setting_restart }
@@ -348,7 +502,7 @@ settings:
   - { name: "debug_print_plan", value: "off", check: {"kind":"bool"} }
   - { name: "debug_print_rewritten", value: "off", check: {"kind":"bool"} }
   - { name: "default_statistics_target", value: "100", check: {"kind":"integer","max":"10000","min":"1"} }
-  - { name: "default_table_access_method", value: "heap", check: {"error":"setting_no_access_method","kind":"names","values":["heap"]} }
+  - { name: "default_table_access_method", value: "heap", check: {"empty_error":"setting_empty_name","error":"setting_no_access_method","kind":"names","values":["heap"]} }
   - { name: "default_tablespace", value: "", check: {"aliases":{"":""},"error":"setting_no_tablespace","kind":"names","values":["pg_default","pg_global"]} }
   - { name: "default_text_search_config", value: "pg_catalog.english", check: {"aliases":{"arabic":"pg_catalog.arabic","armenian":"pg_catalog.armenian","basque":"pg_catalog.basque","catalan":"pg_catalog.catalan","danish":"pg_catalog.danish","dutch":"pg_catalog.dutch","english":"pg_catalog.english","estonian":"pg_catalog.estonian","finnish":"pg_catalog.finnish","french":"pg_catalog.french","german":"pg_catalog.german","greek":"pg_catalog.greek","hindi":"pg_catalog.hindi","hungarian":"pg_catalog.hungarian","indonesian":"pg_catalog.indonesian","irish":"pg_catalog.irish","italian":"pg_catalog.italian","lithuanian":"pg_catalog.lithuanian","nepali":"pg_catalog.nepali","norwegian":"pg_catalog.norwegian","portuguese":"pg_catalog.portuguese","romanian":"pg_catalog.romanian","russian":"pg_catalog.russian","serbian":"pg_catalog.serbian","simple":"pg_catalog.simple","spanish":"pg_catalog.spanish","swedish":"pg_catalog.swedish","tamil":"pg_catalog.tamil","turkish":"pg_catalog.turkish","yiddish":"pg_catalog.yiddish"},"kind":"names","values":["pg_catalog.simple","pg_catalog.arabic","pg_catalog.armenian","pg_catalog.basque","pg_catalog.catalan","pg_catalog.danish","pg_catalog.dutch","pg_catalog.english","pg_catalog.estonian","pg_catalog.finnish","pg_catalog.french","pg_catalog.german","pg_catalog.greek","pg_catalog.hindi","pg_catalog.hungarian","pg_catalog.indonesian","pg_catalog.irish","pg_catalog.italian","pg_catalog.lithuanian","pg_catalog.nepali","pg_catalog.norwegian","pg_catalog.portuguese","pg_catalog.romanian","pg_catalog.russian","pg_catalog.serbian","pg_catalog.spanish","pg_catalog.swedish","pg_catalog.tamil","pg_catalog.turkish","pg_catalog.yiddish"]} }
   - { name: "default_toast_compression", value: "pglz", check: {"kind":"enum","values":["pglz","lz4"]} }
@@ -441,7 +595,7 @@ settings:
   - { name: "join_collapse_limit", value: "8", check: {"kind":"integer","max":"2147483647","min":"1"} }
   - { name: "krb_caseins_users", value: "off", set_error: setting_sighup }
   - { name: "krb_server_keyfile", value: "FILE:/usr/local/etc/postgresql/krb5.keytab", show_error: setting_show_permission, set_error: setting_sighup }
-  - { name: "lc_messages", value: "en_US.utf8", non_superuser_error: setting_permission, check: {"kind":"string"} }
+  - { name: "lc_messages", value: "en_US.utf8", non_superuser_error: setting_permission, check: {"empty_error":"setting_value_check","kind":"string"} }
   - { name: "lc_monetary", value: "en_US.utf8", check: {"kind":"string"} }
   - { name: "lc_numeric", value: "en_US.utf8", check: {"kind":"string"} }
   - { name: "lc_time", value: "en_US.utf8", check: {"kind":"string"} }
@@ -506,7 +660,7 @@ settings:
   - { name: "max_prepared_transactions", value: "0", set_error: setting_restart }
   - { name: "max_replication_slots", value: "10", set_error: setting_restart }
   - { name: "max_slot_wal_keep_size", value: "-1", set_error: setting_sighup }
-  - { name: "max_stack_depth", value: "2MB", non_superuser_error: setting_permission, check: {"kind":"integer","max":"2147483647","min":"100","unit":"kB"} }
+  - { name: "max_stack_depth", value: "2MB", non_superuser_error: setting_permission, check: {"kind":"integer","limit":"7680","limit_error":"setting_stack_depth","max":"2147483647","min":"100","unit":"kB"} }
   - { name: "max_standby_archive_delay", value: "30s", set_error: setting_sighup }
   - { name: "max_standby_streaming_delay", value: "30s", set_error: setting_sighup }
   - { name: "max_sync_workers_per_subscription", value: "2", set_error: setting_sighup }
@@ -523,7 +677,7 @@ settings:
   - { name: "notify_buffers", value: "128kB", set_error: setting_restart }
   - { name: "num_os_semaphores", value: "174", read_only: true }
   - { name: "oauth_validator_libraries", value: "", show_error: setting_show_permission, set_error: setting_sighup }
-  - { name: "output_plugin_libraries", value: "pgoutput, test_decoding", show_error: setting_show_permission, non_superuser_error: setting_permission, check: {"kind":"string"} }
+  - { name: "output_plugin_libraries", value: "pgoutput, test_decoding", show_error: setting_show_permission, non_superuser_error: setting_permission, check: {"kind":"list"} }
   - { name: "parallel_leader_participation", value: "on", check: {"kind":"bool"} }
   - { name: "parallel_setup_cost", value: "1000", check: {"kind":"real","max":"1.79769e+308","min":"0"} }
   - { name: "parallel_tuple_cost", value: "0.1", check: {"kind":"real","max":"1.79769e+308","min":"0"} }
@@ -553,7 +707,7 @@ settings:
   - { name: "reserved_connections", value: "0", set_error: setting_restart }
   - { name: "restart_after_crash", value: "on", set_error: setting_sighup }
   - { name: "restore_command", value: "", set_error: setting_sighup }
-  - { name: "restrict_nonsystem_relation_kind", value: "", check: {"kind":"string"} }
+  - { name: "restrict_nonsystem_relation_kind", value: "", check: {"error":"setting_value_keyword","kind":"keywords","list_error":"setting_list_syntax","values":["view","foreign-table"]} }
   - { name: "row_security", value: "on", check: {"kind":"bool"} }
   - { name: "scram_iterations", value: "4096", report: true, check: {"kind":"integer","max":"2147483647","min":"1"} }
   - { name: "search_path", value: "\"$user\", public", report: true, check: {"kind":"list"} }
@@ -603,15 +757,15 @@ settings:
   - { name: "syslog_ident", value: "postgres", set_error: setting_sighup }
   - { name: "syslog_sequence_numbers", value: "on", set_error: setting_sighup }
   - { name: "syslog_split_messages", value: "on", set_error: setting_sighup }
-  - { name: "tcp_keepalives_count", value: "9", check: {"kind":"integer","max":"2147483647","min":"0"} }
-  - { name: "tcp_keepalives_idle", value: "7200", check: {"kind":"integer","max":"2147483647","min":"0","unit":"s"} }
-  - { name: "tcp_keepalives_interval", value: "75", check: {"kind":"integer","max":"2147483647","min":"0","unit":"s"} }
-  - { name: "tcp_user_timeout", value: "0", check: {"kind":"integer","max":"2147483647","min":"0","unit":"ms"} }
+  - { name: "tcp_keepalives_count", value: "9", check: {"ignored_above":"127","kind":"integer","max":"2147483647","min":"0","zero_default":true} }
+  - { name: "tcp_keepalives_idle", value: "7200", check: {"ignored_above":"32767","kind":"integer","max":"2147483647","min":"0","plain":true,"unit":"s","zero_default":true} }
+  - { name: "tcp_keepalives_interval", value: "75", check: {"ignored_above":"32767","kind":"integer","max":"2147483647","min":"0","plain":true,"unit":"s","zero_default":true} }
+  - { name: "tcp_user_timeout", value: "0", check: {"kind":"integer","max":"2147483647","min":"0","plain":true,"unit":"ms"} }
   - { name: "temp_buffers", value: "8MB", check: {"kind":"integer","max":"1073741823","min":"100","unit":"8kB"} }
   - { name: "temp_file_limit", value: "-1", non_superuser_error: setting_permission, check: {"kind":"integer","max":"2147483647","min":"-1","unit":"kB"} }
-  - { name: "temp_tablespaces", value: "", check: {"kind":"list"} }
-  - { name: "TimeZone", value: "UTC", report: true, check: {"kind":"timezone","values":["Africa/Abidjan","Africa/Accra","Africa/Addis_Ababa","Africa/Algiers","Africa/Asmara","Africa/Asmera","Africa/Bamako","Africa/Bangui","Africa/Banjul","Africa/Bissau","Africa/Blantyre","Africa/Brazzaville","Africa/Bujumbura","Africa/Cairo","Africa/Casablanca","Africa/Ceuta","Africa/Conakry","Africa/Dakar","Africa/Dar_es_Salaam","Africa/Djibouti","Africa/Douala","Africa/El_Aaiun","Africa/Freetown","Africa/Gaborone","Africa/Harare","Africa/Johannesburg","Africa/Juba","Africa/Kampala","Africa/Khartoum","Africa/Kigali","Africa/Kinshasa","Africa/Lagos","Africa/Libreville","Africa/Lome","Africa/Luanda","Africa/Lubumbashi","Africa/Lusaka","Africa/Malabo","Africa/Maputo","Africa/Maseru","Africa/Mbabane","Africa/Mogadishu","Africa/Monrovia","Africa/Nairobi","Africa/Ndjamena","Africa/Niamey","Africa/Nouakchott","Africa/Ouagadougou","Africa/Porto-Novo","Africa/Sao_Tome","Africa/Timbuktu","Africa/Tripoli","Africa/Tunis","Africa/Windhoek","America/Adak","America/Anchorage","America/Anguilla","America/Antigua","America/Araguaina","America/Argentina/Buenos_Aires","America/Argentina/Catamarca","America/Argentina/ComodRivadavia","America/Argentina/Cordoba","America/Argentina/Jujuy","America/Argentina/La_Rioja","America/Argentina/Mendoza","America/Argentina/Rio_Gallegos","America/Argentina/Salta","America/Argentina/San_Juan","America/Argentina/San_Luis","America/Argentina/Tucuman","America/Argentina/Ushuaia","America/Aruba","America/Asuncion","America/Atikokan","America/Atka","America/Bahia","America/Bahia_Banderas","America/Barbados","America/Belem","America/Belize","America/Blanc-Sablon","America/Boa_Vista","America/Bogota","America/Boise","America/Buenos_Aires","America/Cambridge_Bay","America/Campo_Grande","America/Cancun","America/Caracas","America/Catamarca","America/Cayenne","America/Cayman","America/Chicago","America/Chihuahua","America/Ciudad_Juarez","America/Coral_Harbour","America/Cordoba","America/Costa_Rica","America/Coyhaique","America/Creston","America/Cuiaba","America/Curacao","America/Danmarkshavn","America/Dawson","America/Dawson_Creek","America/Denver","America/Detroit","America/Dominica","America/Edmonton","America/Eirunepe","America/El_Salvador","America/Ensenada","America/Fort_Nelson","America/Fort_Wayne","America/Fortaleza","America/Glace_Bay","America/Godthab","America/Goose_Bay","America/Grand_Turk","America/Grenada","America/Guadeloupe","America/Guatemala","America/Guayaquil","America/Guyana","America/Halifax","America/Havana","America/Hermosillo","America/Indiana/Indianapolis","America/Indiana/Knox","America/Indiana/Marengo","America/Indiana/Petersburg","America/Indiana/Tell_City","America/Indiana/Vevay","America/Indiana/Vincennes","America/Indiana/Winamac","America/Indianapolis","America/Inuvik","America/Iqaluit","America/Jamaica","America/Jujuy","America/Juneau","America/Kentucky/Louisville","America/Kentucky/Monticello","America/Knox_IN","America/Kralendijk","America/La_Paz","America/Lima","America/Los_Angeles","America/Louisville","America/Lower_Princes","America/Maceio","America/Managua","America/Manaus","America/Marigot","America/Martinique","America/Matamoros","America/Mazatlan","America/Mendoza","America/Menominee","America/Merida","America/Metlakatla","America/Mexico_City","America/Miquelon","America/Moncton","America/Monterrey","America/Montevideo","America/Montreal","America/Montserrat","America/Nassau","America/New_York","America/Nipigon","America/Nome","America/Noronha","America/North_Dakota/Beulah","America/North_Dakota/Center","America/North_Dakota/New_Salem","America/Nuuk","America/Ojinaga","America/Panama","America/Pangnirtung","America/Paramaribo","America/Phoenix","America/Port-au-Prince","America/Port_of_Spain","America/Porto_Acre","America/Porto_Velho","America/Puerto_Rico","America/Punta_Arenas","America/Rainy_River","America/Rankin_Inlet","America/Recife","America/Regina","America/Resolute","America/Rio_Branco","America/Rosario","America/Santa_Isabel","America/Santarem","America/Santiago","America/Santo_Domingo","America/Sao_Paulo","America/Scoresbysund","America/Shiprock","America/Sitka","America/St_Barthelemy","America/St_Johns","America/St_Kitts","America/St_Lucia","America/St_Thomas","America/St_Vincent","America/Swift_Current","America/Tegucigalpa","America/Thule","America/Thunder_Bay","America/Tijuana","America/Toronto","America/Tortola","America/Vancouver","America/Virgin","America/Whitehorse","America/Winnipeg","America/Yakutat","America/Yellowknife","Antarctica/Casey","Antarctica/Davis","Antarctica/DumontDUrville","Antarctica/Macquarie","Antarctica/Mawson","Antarctica/McMurdo","Antarctica/Palmer","Antarctica/Rothera","Antarctica/South_Pole","Antarctica/Syowa","Antarctica/Troll","Antarctica/Vostok","Arctic/Longyearbyen","Asia/Aden","Asia/Almaty","Asia/Amman","Asia/Anadyr","Asia/Aqtau","Asia/Aqtobe","Asia/Ashgabat","Asia/Ashkhabad","Asia/Atyrau","Asia/Baghdad","Asia/Bahrain","Asia/Baku","Asia/Bangkok","Asia/Barnaul","Asia/Beirut","Asia/Bishkek","Asia/Brunei","Asia/Calcutta","Asia/Chita","Asia/Choibalsan","Asia/Chongqing","Asia/Chungking","Asia/Colombo","Asia/Dacca","Asia/Damascus","Asia/Dhaka","Asia/Dili","Asia/Dubai","Asia/Dushanbe","Asia/Famagusta","Asia/Gaza","Asia/Harbin","Asia/Hebron","Asia/Ho_Chi_Minh","Asia/Hong_Kong","Asia/Hovd","Asia/Irkutsk","Asia/Istanbul","Asia/Jakarta","Asia/Jayapura","Asia/Jerusalem","Asia/Kabul","Asia/Kamchatka","Asia/Karachi","Asia/Kashgar","Asia/Kathmandu","Asia/Katmandu","Asia/Khandyga","Asia/Kolkata","Asia/Krasnoyarsk","Asia/Kuala_Lumpur","Asia/Kuching","Asia/Kuwait","Asia/Macao","Asia/Macau","Asia/Magadan","Asia/Makassar","Asia/Manila","Asia/Muscat","Asia/Nicosia","Asia/Novokuznetsk","Asia/Novosibirsk","Asia/Omsk","Asia/Oral","Asia/Phnom_Penh","Asia/Pontianak","Asia/Pyongyang","Asia/Qatar","Asia/Qostanay","Asia/Qyzylorda","Asia/Rangoon","Asia/Riyadh","Asia/Saigon","Asia/Sakhalin","Asia/Samarkand","Asia/Seoul","Asia/Shanghai","Asia/Singapore","Asia/Srednekolymsk","Asia/Taipei","Asia/Tashkent","Asia/Tbilisi","Asia/Tehran","Asia/Tel_Aviv","Asia/Thimbu","Asia/Thimphu","Asia/Tokyo","Asia/Tomsk","Asia/Ujung_Pandang","Asia/Ulaanbaatar","Asia/Ulan_Bator","Asia/Urumqi","Asia/Ust-Nera","Asia/Vientiane","Asia/Vladivostok","Asia/Yakutsk","Asia/Yangon","Asia/Yekaterinburg","Asia/Yerevan","Atlantic/Azores","Atlantic/Bermuda","Atlantic/Canary","Atlantic/Cape_Verde","Atlantic/Faeroe","Atlantic/Faroe","Atlantic/Jan_Mayen","Atlantic/Madeira","Atlantic/Reykjavik","Atlantic/South_Georgia","Atlantic/St_Helena","Atlantic/Stanley","Australia/ACT","Australia/Adelaide","Australia/Brisbane","Australia/Broken_Hill","Australia/Canberra","Australia/Currie","Australia/Darwin","Australia/Eucla","Australia/Hobart","Australia/LHI","Australia/Lindeman","Australia/Lord_Howe","Australia/Melbourne","Australia/NSW","Australia/North","Australia/Perth","Australia/Queensland","Australia/South","Australia/Sydney","Australia/Tasmania","Australia/Victoria","Australia/West","Australia/Yancowinna","Brazil/Acre","Brazil/DeNoronha","Brazil/East","Brazil/West","CET","CST6CDT","Canada/Atlantic","Canada/Central","Canada/Eastern","Canada/Mountain","Canada/Newfoundland","Canada/Pacific","Canada/Saskatchewan","Canada/Yukon","Chile/Continental","Chile/EasterIsland","Cuba","EET","EST","EST5EDT","Egypt","Eire","Etc/GMT","Etc/GMT+0","Etc/GMT+1","Etc/GMT+10","Etc/GMT+11","Etc/GMT+12","Etc/GMT+2","Etc/GMT+3","Etc/GMT+4","Etc/GMT+5","Etc/GMT+6","Etc/GMT+7","Etc/GMT+8","Etc/GMT+9","Etc/GMT-0","Etc/GMT-1","Etc/GMT-10","Etc/GMT-11","Etc/GMT-12","Etc/GMT-13","Etc/GMT-14","Etc/GMT-2","Etc/GMT-3","Etc/GMT-4","Etc/GMT-5","Etc/GMT-6","Etc/GMT-7","Etc/GMT-8","Etc/GMT-9","Etc/GMT0","Etc/Greenwich","Etc/UCT","Etc/UTC","Etc/Universal","Etc/Zulu","Europe/Amsterdam","Europe/Andorra","Europe/Astrakhan","Europe/Athens","Europe/Belfast","Europe/Belgrade","Europe/Berlin","Europe/Bratislava","Europe/Brussels","Europe/Bucharest","Europe/Budapest","Europe/Busingen","Europe/Chisinau","Europe/Copenhagen","Europe/Dublin","Europe/Gibraltar","Europe/Guernsey","Europe/Helsinki","Europe/Isle_of_Man","Europe/Istanbul","Europe/Jersey","Europe/Kaliningrad","Europe/Kiev","Europe/Kirov","Europe/Kyiv","Europe/Lisbon","Europe/Ljubljana","Europe/London","Europe/Luxembourg","Europe/Madrid","Europe/Malta","Europe/Mariehamn","Europe/Minsk","Europe/Monaco","Europe/Moscow","Europe/Nicosia","Europe/Oslo","Europe/Paris","Europe/Podgorica","Europe/Prague","Europe/Riga","Europe/Rome","Europe/Samara","Europe/San_Marino","Europe/Sarajevo","Europe/Saratov","Europe/Simferopol","Europe/Skopje","Europe/Sofia","Europe/Stockholm","Europe/Tallinn","Europe/Tirane","Europe/Tiraspol","Europe/Ulyanovsk","Europe/Uzhgorod","Europe/Vaduz","Europe/Vatican","Europe/Vienna","Europe/Vilnius","Europe/Volgograd","Europe/Warsaw","Europe/Zagreb","Europe/Zaporozhye","Europe/Zurich","Factory","GB","GB-Eire","GMT","GMT+0","GMT-0","GMT0","Greenwich","HST","Hongkong","Iceland","Indian/Antananarivo","Indian/Chagos","Indian/Christmas","Indian/Cocos","Indian/Comoro","Indian/Kerguelen","Indian/Mahe","Indian/Maldives","Indian/Mauritius","Indian/Mayotte","Indian/Reunion","Iran","Israel","Jamaica","Japan","Kwajalein","Libya","MET","MST","MST7MDT","Mexico/BajaNorte","Mexico/BajaSur","Mexico/General","NZ","NZ-CHAT","Navajo","PRC","PST8PDT","Pacific/Apia","Pacific/Auckland","Pacific/Bougainville","Pacific/Chatham","Pacific/Chuuk","Pacific/Easter","Pacific/Efate","Pacific/Enderbury","Pacific/Fakaofo","Pacific/Fiji","Pacific/Funafuti","Pacific/Galapagos","Pacific/Gambier","Pacific/Guadalcanal","Pacific/Guam","Pacific/Honolulu","Pacific/Johnston","Pacific/Kanton","Pacific/Kiritimati","Pacific/Kosrae","Pacific/Kwajalein","Pacific/Majuro","Pacific/Marquesas","Pacific/Midway","Pacific/Nauru","Pacific/Niue","Pacific/Norfolk","Pacific/Noumea","Pacific/Pago_Pago","Pacific/Palau","Pacific/Pitcairn","Pacific/Pohnpei","Pacific/Ponape","Pacific/Port_Moresby","Pacific/Rarotonga","Pacific/Saipan","Pacific/Samoa","Pacific/Tahiti","Pacific/Tarawa","Pacific/Tongatapu","Pacific/Truk","Pacific/Wake","Pacific/Wallis","Pacific/Yap","Poland","Portugal","ROC","ROK","Singapore","Turkey","UCT","US/Alaska","US/Aleutian","US/Arizona","US/Central","US/East-Indiana","US/Eastern","US/Hawaii","US/Indiana-Starke","US/Michigan","US/Mountain","US/Pacific","US/Samoa","UTC","Universal","W-SU","WET","Zulu","posixrules"]} }
-  - { name: "timezone_abbreviations", value: "Default", check: {"kind":"string"} }
+  - { name: "temp_tablespaces", value: "", check: {"item_error":"setting_tablespace_missing","items":["pg_default","pg_global"],"kind":"list"} }
+  - { name: "TimeZone", value: "UTC", report: true, check: {"kind":"timezone","offset_error":"setting_timezone_offset","seconds_error":"setting_timezone_seconds","values":["Africa/Abidjan","Africa/Accra","Africa/Addis_Ababa","Africa/Algiers","Africa/Asmara","Africa/Asmera","Africa/Bamako","Africa/Bangui","Africa/Banjul","Africa/Bissau","Africa/Blantyre","Africa/Brazzaville","Africa/Bujumbura","Africa/Cairo","Africa/Casablanca","Africa/Ceuta","Africa/Conakry","Africa/Dakar","Africa/Dar_es_Salaam","Africa/Djibouti","Africa/Douala","Africa/El_Aaiun","Africa/Freetown","Africa/Gaborone","Africa/Harare","Africa/Johannesburg","Africa/Juba","Africa/Kampala","Africa/Khartoum","Africa/Kigali","Africa/Kinshasa","Africa/Lagos","Africa/Libreville","Africa/Lome","Africa/Luanda","Africa/Lubumbashi","Africa/Lusaka","Africa/Malabo","Africa/Maputo","Africa/Maseru","Africa/Mbabane","Africa/Mogadishu","Africa/Monrovia","Africa/Nairobi","Africa/Ndjamena","Africa/Niamey","Africa/Nouakchott","Africa/Ouagadougou","Africa/Porto-Novo","Africa/Sao_Tome","Africa/Timbuktu","Africa/Tripoli","Africa/Tunis","Africa/Windhoek","America/Adak","America/Anchorage","America/Anguilla","America/Antigua","America/Araguaina","America/Argentina/Buenos_Aires","America/Argentina/Catamarca","America/Argentina/ComodRivadavia","America/Argentina/Cordoba","America/Argentina/Jujuy","America/Argentina/La_Rioja","America/Argentina/Mendoza","America/Argentina/Rio_Gallegos","America/Argentina/Salta","America/Argentina/San_Juan","America/Argentina/San_Luis","America/Argentina/Tucuman","America/Argentina/Ushuaia","America/Aruba","America/Asuncion","America/Atikokan","America/Atka","America/Bahia","America/Bahia_Banderas","America/Barbados","America/Belem","America/Belize","America/Blanc-Sablon","America/Boa_Vista","America/Bogota","America/Boise","America/Buenos_Aires","America/Cambridge_Bay","America/Campo_Grande","America/Cancun","America/Caracas","America/Catamarca","America/Cayenne","America/Cayman","America/Chicago","America/Chihuahua","America/Ciudad_Juarez","America/Coral_Harbour","America/Cordoba","America/Costa_Rica","America/Coyhaique","America/Creston","America/Cuiaba","America/Curacao","America/Danmarkshavn","America/Dawson","America/Dawson_Creek","America/Denver","America/Detroit","America/Dominica","America/Edmonton","America/Eirunepe","America/El_Salvador","America/Ensenada","America/Fort_Nelson","America/Fort_Wayne","America/Fortaleza","America/Glace_Bay","America/Godthab","America/Goose_Bay","America/Grand_Turk","America/Grenada","America/Guadeloupe","America/Guatemala","America/Guayaquil","America/Guyana","America/Halifax","America/Havana","America/Hermosillo","America/Indiana/Indianapolis","America/Indiana/Knox","America/Indiana/Marengo","America/Indiana/Petersburg","America/Indiana/Tell_City","America/Indiana/Vevay","America/Indiana/Vincennes","America/Indiana/Winamac","America/Indianapolis","America/Inuvik","America/Iqaluit","America/Jamaica","America/Jujuy","America/Juneau","America/Kentucky/Louisville","America/Kentucky/Monticello","America/Knox_IN","America/Kralendijk","America/La_Paz","America/Lima","America/Los_Angeles","America/Louisville","America/Lower_Princes","America/Maceio","America/Managua","America/Manaus","America/Marigot","America/Martinique","America/Matamoros","America/Mazatlan","America/Mendoza","America/Menominee","America/Merida","America/Metlakatla","America/Mexico_City","America/Miquelon","America/Moncton","America/Monterrey","America/Montevideo","America/Montreal","America/Montserrat","America/Nassau","America/New_York","America/Nipigon","America/Nome","America/Noronha","America/North_Dakota/Beulah","America/North_Dakota/Center","America/North_Dakota/New_Salem","America/Nuuk","America/Ojinaga","America/Panama","America/Pangnirtung","America/Paramaribo","America/Phoenix","America/Port-au-Prince","America/Port_of_Spain","America/Porto_Acre","America/Porto_Velho","America/Puerto_Rico","America/Punta_Arenas","America/Rainy_River","America/Rankin_Inlet","America/Recife","America/Regina","America/Resolute","America/Rio_Branco","America/Rosario","America/Santa_Isabel","America/Santarem","America/Santiago","America/Santo_Domingo","America/Sao_Paulo","America/Scoresbysund","America/Shiprock","America/Sitka","America/St_Barthelemy","America/St_Johns","America/St_Kitts","America/St_Lucia","America/St_Thomas","America/St_Vincent","America/Swift_Current","America/Tegucigalpa","America/Thule","America/Thunder_Bay","America/Tijuana","America/Toronto","America/Tortola","America/Vancouver","America/Virgin","America/Whitehorse","America/Winnipeg","America/Yakutat","America/Yellowknife","Antarctica/Casey","Antarctica/Davis","Antarctica/DumontDUrville","Antarctica/Macquarie","Antarctica/Mawson","Antarctica/McMurdo","Antarctica/Palmer","Antarctica/Rothera","Antarctica/South_Pole","Antarctica/Syowa","Antarctica/Troll","Antarctica/Vostok","Arctic/Longyearbyen","Asia/Aden","Asia/Almaty","Asia/Amman","Asia/Anadyr","Asia/Aqtau","Asia/Aqtobe","Asia/Ashgabat","Asia/Ashkhabad","Asia/Atyrau","Asia/Baghdad","Asia/Bahrain","Asia/Baku","Asia/Bangkok","Asia/Barnaul","Asia/Beirut","Asia/Bishkek","Asia/Brunei","Asia/Calcutta","Asia/Chita","Asia/Choibalsan","Asia/Chongqing","Asia/Chungking","Asia/Colombo","Asia/Dacca","Asia/Damascus","Asia/Dhaka","Asia/Dili","Asia/Dubai","Asia/Dushanbe","Asia/Famagusta","Asia/Gaza","Asia/Harbin","Asia/Hebron","Asia/Ho_Chi_Minh","Asia/Hong_Kong","Asia/Hovd","Asia/Irkutsk","Asia/Istanbul","Asia/Jakarta","Asia/Jayapura","Asia/Jerusalem","Asia/Kabul","Asia/Kamchatka","Asia/Karachi","Asia/Kashgar","Asia/Kathmandu","Asia/Katmandu","Asia/Khandyga","Asia/Kolkata","Asia/Krasnoyarsk","Asia/Kuala_Lumpur","Asia/Kuching","Asia/Kuwait","Asia/Macao","Asia/Macau","Asia/Magadan","Asia/Makassar","Asia/Manila","Asia/Muscat","Asia/Nicosia","Asia/Novokuznetsk","Asia/Novosibirsk","Asia/Omsk","Asia/Oral","Asia/Phnom_Penh","Asia/Pontianak","Asia/Pyongyang","Asia/Qatar","Asia/Qostanay","Asia/Qyzylorda","Asia/Rangoon","Asia/Riyadh","Asia/Saigon","Asia/Sakhalin","Asia/Samarkand","Asia/Seoul","Asia/Shanghai","Asia/Singapore","Asia/Srednekolymsk","Asia/Taipei","Asia/Tashkent","Asia/Tbilisi","Asia/Tehran","Asia/Tel_Aviv","Asia/Thimbu","Asia/Thimphu","Asia/Tokyo","Asia/Tomsk","Asia/Ujung_Pandang","Asia/Ulaanbaatar","Asia/Ulan_Bator","Asia/Urumqi","Asia/Ust-Nera","Asia/Vientiane","Asia/Vladivostok","Asia/Yakutsk","Asia/Yangon","Asia/Yekaterinburg","Asia/Yerevan","Atlantic/Azores","Atlantic/Bermuda","Atlantic/Canary","Atlantic/Cape_Verde","Atlantic/Faeroe","Atlantic/Faroe","Atlantic/Jan_Mayen","Atlantic/Madeira","Atlantic/Reykjavik","Atlantic/South_Georgia","Atlantic/St_Helena","Atlantic/Stanley","Australia/ACT","Australia/Adelaide","Australia/Brisbane","Australia/Broken_Hill","Australia/Canberra","Australia/Currie","Australia/Darwin","Australia/Eucla","Australia/Hobart","Australia/LHI","Australia/Lindeman","Australia/Lord_Howe","Australia/Melbourne","Australia/NSW","Australia/North","Australia/Perth","Australia/Queensland","Australia/South","Australia/Sydney","Australia/Tasmania","Australia/Victoria","Australia/West","Australia/Yancowinna","Brazil/Acre","Brazil/DeNoronha","Brazil/East","Brazil/West","CET","CST6CDT","Canada/Atlantic","Canada/Central","Canada/Eastern","Canada/Mountain","Canada/Newfoundland","Canada/Pacific","Canada/Saskatchewan","Canada/Yukon","Chile/Continental","Chile/EasterIsland","Cuba","EET","EST","EST5EDT","Egypt","Eire","Etc/GMT","Etc/GMT+0","Etc/GMT+1","Etc/GMT+10","Etc/GMT+11","Etc/GMT+12","Etc/GMT+2","Etc/GMT+3","Etc/GMT+4","Etc/GMT+5","Etc/GMT+6","Etc/GMT+7","Etc/GMT+8","Etc/GMT+9","Etc/GMT-0","Etc/GMT-1","Etc/GMT-10","Etc/GMT-11","Etc/GMT-12","Etc/GMT-13","Etc/GMT-14","Etc/GMT-2","Etc/GMT-3","Etc/GMT-4","Etc/GMT-5","Etc/GMT-6","Etc/GMT-7","Etc/GMT-8","Etc/GMT-9","Etc/GMT0","Etc/Greenwich","Etc/UCT","Etc/UTC","Etc/Universal","Etc/Zulu","Europe/Amsterdam","Europe/Andorra","Europe/Astrakhan","Europe/Athens","Europe/Belfast","Europe/Belgrade","Europe/Berlin","Europe/Bratislava","Europe/Brussels","Europe/Bucharest","Europe/Budapest","Europe/Busingen","Europe/Chisinau","Europe/Copenhagen","Europe/Dublin","Europe/Gibraltar","Europe/Guernsey","Europe/Helsinki","Europe/Isle_of_Man","Europe/Istanbul","Europe/Jersey","Europe/Kaliningrad","Europe/Kiev","Europe/Kirov","Europe/Kyiv","Europe/Lisbon","Europe/Ljubljana","Europe/London","Europe/Luxembourg","Europe/Madrid","Europe/Malta","Europe/Mariehamn","Europe/Minsk","Europe/Monaco","Europe/Moscow","Europe/Nicosia","Europe/Oslo","Europe/Paris","Europe/Podgorica","Europe/Prague","Europe/Riga","Europe/Rome","Europe/Samara","Europe/San_Marino","Europe/Sarajevo","Europe/Saratov","Europe/Simferopol","Europe/Skopje","Europe/Sofia","Europe/Stockholm","Europe/Tallinn","Europe/Tirane","Europe/Tiraspol","Europe/Ulyanovsk","Europe/Uzhgorod","Europe/Vaduz","Europe/Vatican","Europe/Vienna","Europe/Vilnius","Europe/Volgograd","Europe/Warsaw","Europe/Zagreb","Europe/Zaporozhye","Europe/Zurich","Factory","GB","GB-Eire","GMT","GMT+0","GMT-0","GMT0","Greenwich","HST","Hongkong","Iceland","Indian/Antananarivo","Indian/Chagos","Indian/Christmas","Indian/Cocos","Indian/Comoro","Indian/Kerguelen","Indian/Mahe","Indian/Maldives","Indian/Mauritius","Indian/Mayotte","Indian/Reunion","Iran","Israel","Jamaica","Japan","Kwajalein","Libya","MET","MST","MST7MDT","Mexico/BajaNorte","Mexico/BajaSur","Mexico/General","NZ","NZ-CHAT","Navajo","PRC","PST8PDT","Pacific/Apia","Pacific/Auckland","Pacific/Bougainville","Pacific/Chatham","Pacific/Chuuk","Pacific/Easter","Pacific/Efate","Pacific/Enderbury","Pacific/Fakaofo","Pacific/Fiji","Pacific/Funafuti","Pacific/Galapagos","Pacific/Gambier","Pacific/Guadalcanal","Pacific/Guam","Pacific/Honolulu","Pacific/Johnston","Pacific/Kanton","Pacific/Kiritimati","Pacific/Kosrae","Pacific/Kwajalein","Pacific/Majuro","Pacific/Marquesas","Pacific/Midway","Pacific/Nauru","Pacific/Niue","Pacific/Norfolk","Pacific/Noumea","Pacific/Pago_Pago","Pacific/Palau","Pacific/Pitcairn","Pacific/Pohnpei","Pacific/Ponape","Pacific/Port_Moresby","Pacific/Rarotonga","Pacific/Saipan","Pacific/Samoa","Pacific/Tahiti","Pacific/Tarawa","Pacific/Tongatapu","Pacific/Truk","Pacific/Wake","Pacific/Wallis","Pacific/Yap","Poland","Portugal","ROC","ROK","Singapore","Turkey","UCT","US/Alaska","US/Aleutian","US/Arizona","US/Central","US/East-Indiana","US/Eastern","US/Hawaii","US/Indiana-Starke","US/Michigan","US/Mountain","US/Pacific","US/Samoa","UTC","Universal","W-SU","WET","Zulu","posixrules"]} }
+  - { name: "timezone_abbreviations", value: "Default", check: {"empty_error":"setting_abbreviations_empty","exact":true,"kind":"names","values":["Default","Australia","India"]} }
   - { name: "trace_connection_negotiation", value: "off", set_error: setting_restart }
   - { name: "trace_notify", value: "off", check: {"kind":"bool"} }
   - { name: "trace_sort", value: "off", check: {"kind":"bool"} }
@@ -633,7 +787,7 @@ settings:
   - { name: "unix_socket_group", value: "", set_error: setting_restart }
   - { name: "unix_socket_permissions", value: "0777", set_error: setting_restart }
   - { name: "update_process_title", value: "on", non_superuser_error: setting_permission, check: {"kind":"bool"} }
-  - { name: "vacuum_buffer_usage_limit", value: "2MB", check: {"kind":"integer","max":"16777216","min":"0","unit":"kB"} }
+  - { name: "vacuum_buffer_usage_limit", value: "2MB", check: {"kind":"integer","limit_error":"setting_buffer_usage_limit","max":"16777216","min":"0","nonzero_min":"128","unit":"kB"} }
   - { name: "vacuum_cost_delay", value: "0", check: {"kind":"real","max":"100","min":"0","unit":"ms"} }
   - { name: "vacuum_cost_limit", value: "200", check: {"kind":"integer","max":"10000","min":"1"} }
   - { name: "vacuum_cost_page_dirty", value: "20", check: {"kind":"integer","max":"10000","min":"0"} }
@@ -650,7 +804,7 @@ settings:
   - { name: "wal_block_size", value: "8192", read_only: true }
   - { name: "wal_buffers", value: "4MB", set_error: setting_restart }
   - { name: "wal_compression", value: "off", non_superuser_error: setting_permission, check: {"aliases":{"0":"off","1":"pglz","false":"off","no":"off","on":"pglz","true":"pglz","yes":"pglz"},"kind":"enum","values":["pglz","lz4","zstd","on","off"]} }
-  - { name: "wal_consistency_checking", value: "", non_superuser_error: setting_permission, check: {"kind":"string"} }
+  - { name: "wal_consistency_checking", value: "", non_superuser_error: setting_permission, check: {"error":"setting_value_keyword","kind":"keywords","list_error":"setting_list_syntax","values":["heap2","heap","btree","hash","gin","gist","sequence","spgist","brin","generic","all"]} }
   - { name: "wal_decode_buffer_size", value: "512kB", set_error: setting_restart }
   - { name: "wal_init_zero", value: "on", non_superuser_error: setting_permission, check: {"kind":"bool"} }
   - { name: "wal_keep_size", value: "0", set_error: setting_sighup }
@@ -746,6 +900,34 @@ errors:
   lex_invalid_binary:    # lex-literals-2
     fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "invalid binary integer at or near \"{token}\""], [P, "{position}"], [F, scan.l], [L, "1236"], [R, scanner_yyerror]]
   # Parameter values (scenarios guc-*).
+  identifier_truncated:    # guc-checks, guc-long-application-name*
+    fields: [[S, NOTICE], [V, NOTICE], [C, "42622"], [M, "identifier \"{value}\" will be truncated to \"{word}\""], [F, scansup.c], [L, "99"], [R, truncate_identifier]]
+  setting_stack_depth:    # guc-checks
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": {value}"], [D, "\"{name}\" must not exceed 7680kB."], [H, "Increase the platform's stack depth limit via \"ulimit -s\" or local equivalent."], [F, guc.c], [L, "6859"], [R, call_int_check_hook]]
+  setting_value_keyword:    # guc-checks
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [D, "Unrecognized key word: \"{word}\"."], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+  setting_timezone_offset:    # guc-checks
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [D, "UTC timezone offset is out of range."], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+  setting_timezone_seconds:    # guc-seed-and-zones
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "time zone \"{value}\" appears to use leap seconds"], [D, "PostgreSQL does not support leap seconds."], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+  setting_tablespace_missing:    # guc-checks
+    fields: [[S, ERROR], [V, ERROR], [C, "42704"], [M, "tablespace \"{value}\" does not exist"], [F, tablespace.c], [L, "1472"], [R, get_tablespace_oid]]
+  setting_abbreviations_empty:    # guc-checks
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "could not read time zone file \"\": Is a directory"], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+  setting_list_syntax:    # guc-value-limits
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [D, "List syntax is invalid."], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+  setting_empty_name:    # guc-value-limits
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [D, "\"{name}\" cannot be empty."], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+  setting_invalid_character:    # guc-value-limits
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [D, "Invalid character."], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+  setting_buffer_usage_limit:    # guc-value-limits
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": {value}"], [D, "\"{name}\" must be 0 or between 128 kB and 16777216 kB."], [F, guc.c], [L, "6859"], [R, call_int_check_hook]]
+  setting_cannot_reset:    # guc-seed-and-zones
+    fields: [[S, ERROR], [V, ERROR], [C, "0A000"], [M, "parameter \"{name}\" cannot be reset"], [F, guc.c], [L, "3658"], [R, set_config_with_handle]]
+  commit_chain_outside_block:    # tx-commit-tail
+    fields: [[S, ERROR], [V, ERROR], [C, "25P01"], [M, "COMMIT AND CHAIN can only be used in transaction blocks"], [F, xact.c], [L, "4165"], [R, EndTransactionBlock]]
+  rollback_chain_outside_block:    # tx-commit-tail
+    fields: [[S, ERROR], [V, ERROR], [C, "25P01"], [M, "ROLLBACK AND CHAIN can only be used in transaction blocks"], [F, xact.c], [L, "4288"], [R, UserAbortTransactionBlock]]
   setting_value:    # guc-numbers
     fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [F, guc.c], [L, "3162"], [R, parse_and_validate_value]]
   startup_setting_value:

@@ -1,0 +1,2853 @@
+# Statements the engine answered differently from the reference when the package was reviewed:
+# lexical edge cases, signed values, read-only and in-block refusals (simple and extended),
+# transaction tails, cursors, truncated statements and parameter checks (PROVENANCE.md,
+# 2026-12-24). The order matters when they are sent to one reference.
+format: rsh-pg-scenarios/1
+scenarios:
+  - id: lex-valid
+    description: "valid strings beside the unterminated ones of lex-unterminated"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SELECT 'abc'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 'x'\n'y'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 'abc"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 'x' 'y'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 'x'\n\n'y'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "SELECT 'abc'" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "SELECT 'x'\n'y'" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "SELECT 'abc" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "SELECT 'x' 'y'" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: guc-nospace
+    description: "signed values written without a space after ="
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SET work_mem=-1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET statement_timeout=-1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET extra_float_digits=+2"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW extra_float_digits"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET extra_float_digits=-2"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW extra_float_digits"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET a.b=-1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW a.b"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET a.b=+1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW a.b"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_min_duration_statement=-1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW log_min_duration_statement"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET statement_timeout=+5000"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW statement_timeout"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET lock_timeout =+0"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW lock_timeout"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET seed=-0.5"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET geqo_seed=+0.5"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW geqo_seed"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET TIME ZONE -5"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW TimeZone"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone=-5"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW TimeZone"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone=+5"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW TimeZone"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SYSTEM SET log_min_duration_statement=-1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SYSTEM SET work_mem=+8192"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SYSTEM SET work_mem=-1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SYSTEM RESET log_min_duration_statement"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SYSTEM RESET work_mem"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: tx-readonly-commands-1
+    description: "commands a read-only transaction refuses"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE TABLE ro_a AS SELECT 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE TEMP TABLE ro_b AS SELECT 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 1 INTO ro_c"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE TABLE IF NOT EXISTS ro_d (a int)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE UNLOGGED TABLE ro_e (a int)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE TABLE ro_f (a int GENERATED ALWAYS AS (1) STORED)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE MATERIALIZED VIEW ro_mv AS SELECT 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE PROCEDURE ro_p() LANGUAGE sql AS $$ $$"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE OR REPLACE PROCEDURE ro_p() LANGUAGE sql AS $$ $$"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE TYPE ro_ty AS (a int)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE TRIGGER ro_tg BEFORE INSERT ON shipments FOR EACH ROW EXECUTE FUNCTION f()"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE CONSTRAINT TRIGGER ro_tg2 AFTER INSERT ON shipments FOR EACH ROW EXECUTE FUNCTION f()"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE OR REPLACE TRIGGER ro_tg3 BEFORE INSERT ON shipments FOR EACH ROW EXECUTE FUNCTION f()"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE RULE ro_r AS ON INSERT TO shipments DO NOTHING"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE OR REPLACE RULE ro_r2 AS ON INSERT TO shipments DO NOTHING"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE SERVER ro_s FOREIGN DATA WRAPPER postgres_fdw"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE PUBLICATION ro_pub FOR TABLE shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE SUBSCRIPTION ro_sub CONNECTION 'x' PUBLICATION p"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE TABLESPACE ro_ts LOCATION '/tmp'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE FOREIGN TABLE ro_ft (a int) SERVER s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE FOREIGN DATA WRAPPER ro_fdw"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE USER MAPPING FOR postgres SERVER s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE LANGUAGE plperl"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE AGGREGATE ro_ag(int) (SFUNC=int4pl, STYPE=int)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE CAST (int AS text) WITH INOUT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE COLLATION ro_co (locale='C')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE DOMAIN ro_dom AS int"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE OPERATOR === (LEFTARG=int, RIGHTARG=int, PROCEDURE=int4eq)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE POLICY ro_po ON shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE STATISTICS ro_st ON id, carrier FROM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE TEXT SEARCH CONFIGURATION ro_tsc (COPY=english)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE ACCESS METHOD ro_am TYPE INDEX HANDLER bthandler"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EVENT TRIGGER ro_et ON ddl_command_start EXECUTE FUNCTION f()"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE TRANSFORM FOR int LANGUAGE sql (FROM SQL WITH FUNCTION int4pl(int,int))"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE CONVERSION ro_cv FOR 'LATIN1' TO 'UTF8' FROM iso8859_1_to_utf8"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE GROUP ro_g"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE SEQUENCE ro_sq"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE TEMP VIEW ro_v AS SELECT 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE RECURSIVE VIEW ro_rv (n) AS SELECT 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE INDEX CONCURRENTLY ro_ix ON shipments (id)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: tx-readonly-commands-2
+    description: "commands a read-only transaction refuses"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP VIEW v"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP MATERIALIZED VIEW m"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP INDEX i"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP INDEX CONCURRENTLY i"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP SCHEMA s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP SEQUENCE s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP FUNCTION f()"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP FUNCTION IF EXISTS f()"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP PROCEDURE p()"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP ROUTINE r()"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP AGGREGATE a(int)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP TRIGGER t ON shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP TYPE t"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP DOMAIN d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP EXTENSION dblink"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP EXTENSION IF EXISTS dblink"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP DATABASE nosuch"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP ROLE nosuch"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP GROUP nosuch"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP RULE r ON shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP SERVER s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP PUBLICATION p"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP SUBSCRIPTION s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP TABLESPACE t"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP FOREIGN TABLE f"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP FOREIGN DATA WRAPPER f"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP USER MAPPING FOR postgres SERVER s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP LANGUAGE plperl"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP CAST (int AS text)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP COLLATION c"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP OPERATOR === (int, int)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP POLICY p ON shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP STATISTICS s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP TEXT SEARCH CONFIGURATION c"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP ACCESS METHOD a"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP EVENT TRIGGER e"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP OWNED BY reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP TRANSFORM FOR int LANGUAGE sql"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP TABLE IF EXISTS x"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP CONVERSION c"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: tx-readonly-commands-3
+    description: "commands a read-only transaction refuses"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP TEXT SEARCH DICTIONARY d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP OPERATOR CLASS c USING btree"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER DATABASE northwind SET work_mem = '1MB'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER DATABASE northwind OWNER TO reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SCHEMA public RENAME TO x"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER FUNCTION f() RENAME TO g"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER PROCEDURE p() RENAME TO q"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER ROUTINE r() RENAME TO s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER EXTENSION dblink UPDATE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SEQUENCE shipments_id_seq RESTART"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER INDEX i RENAME TO j"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER VIEW v RENAME TO w"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER MATERIALIZED VIEW m RENAME TO n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER TYPE t RENAME TO u"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER DOMAIN d DROP NOT NULL"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER TRIGGER t ON shipments RENAME TO x"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER ROLE reporting SET work_mem = '1MB'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER GROUP g ADD USER reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SERVER s VERSION '1'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER PUBLICATION p ADD TABLE shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SUBSCRIPTION s DISABLE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER TABLESPACE t RENAME TO u"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER LANGUAGE plpgsql RENAME TO x"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER LARGE OBJECT 1 OWNER TO postgres"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER FOREIGN TABLE f RENAME TO g"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER POLICY p ON shipments RENAME TO q"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER AGGREGATE a(int) RENAME TO b"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER COLLATION c RENAME TO d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER OPERATOR === (int, int) OWNER TO postgres"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER STATISTICS s RENAME TO t"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER TEXT SEARCH CONFIGURATION c RENAME TO d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER EVENT TRIGGER e DISABLE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER USER MAPPING FOR postgres SERVER s OPTIONS (ADD a 'b')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER FOREIGN DATA WRAPPER f OPTIONS (ADD a 'b')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER CONVERSION c RENAME TO d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER TEXT SEARCH DICTIONARY d RENAME TO e"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REASSIGN OWNED BY reporting TO postgres"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SECURITY LABEL ON TABLE shipments IS 'x'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "IMPORT FOREIGN SCHEMA s FROM SERVER s INTO public"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: tx-readonly-commands-4
+    description: "commands a read-only transaction refuses"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REFRESH MATERIALIZED VIEW m"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "MERGE INTO shipments USING shipments s ON true WHEN MATCHED THEN DELETE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "EXPLAIN ANALYZE INSERT INTO shipments DEFAULT VALUES"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lowrite(0, 'x')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_truncate(0, 0)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT * FROM shipments FOR SHARE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT * FROM shipments FOR NO KEY UPDATE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT * FROM shipments FOR KEY SHARE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "TRUNCATE TABLE shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMENT ON TABLE shipments IS 'x'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "GRANT SELECT ON shipments TO reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REVOKE pg_monitor FROM reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT nextval('shipments_id_seq')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT setval('shipments_id_seq', 1)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY shipments FROM STDIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY shipments (id, carrier) FROM STDIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY public.shipments FROM '/tmp/x'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY BINARY shipments FROM STDIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: tx-readonly-allowed
+    description: "what a read-only transaction lets through"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY (SELECT * FROM shipments) TO STDOUT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY shipments TO STDOUT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY shipments (id, carrier) TO STDOUT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY (SELECT id FROM shipments ORDER BY id) TO STDOUT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REINDEX TABLE shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ANALYZE shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "LOCK TABLE shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DISCARD PLANS"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DISCARD TEMP"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "LISTEN ro_channel"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "NOTIFY ro_channel"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "UNLISTEN ro_channel"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CHECKPOINT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: tx-not-in-block
+    description: "commands that may not run in a transaction block"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE INDEX CONCURRENTLY i ON shipments (id)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE UNIQUE INDEX CONCURRENTLY i ON shipments (id)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP INDEX CONCURRENTLY i"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REINDEX INDEX CONCURRENTLY i"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REINDEX TABLE CONCURRENTLY shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REINDEX (CONCURRENTLY) TABLE shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE TABLESPACE ts LOCATION '/tmp'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP TABLESPACE ts"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE SUBSCRIPTION sub CONNECTION 'x' PUBLICATION p"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT PREPARED 'x'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK PREPARED 'x'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REINDEX DATABASE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REINDEX DATABASE northwind"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REINDEX SYSTEM"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REINDEX SCHEMA public"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REINDEX (VERBOSE) DATABASE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CLUSTER"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CLUSTER VERBOSE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CLUSTER (VERBOSE)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER DATABASE northwind SET TABLESPACE pg_default"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DISCARD ALL"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "VACUUM FULL"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "VACUUM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SYSTEM RESET work_mem"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SYSTEM RESET ALL"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: tx-not-in-block-read-only
+    description: "in a read-only block the block rule wins for these"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "VACUUM"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DISCARD ALL"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SYSTEM SET work_mem = '1MB'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REINDEX DATABASE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CLUSTER"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: tx-commit-tail
+    description: "what may follow COMMIT and ROLLBACK"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "COMMIT FOO"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK FOO"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "END FOO"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ABORT FOO"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT WORK FOO"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT AND"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT AND FOO"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT,"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT AND CHAIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK AND CHAIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "END AND CHAIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ABORT AND CHAIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT AND NO CHAIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK AND NO CHAIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT FOO"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK FOO"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "END FOO"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ABORT FOO"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT WORK FOO"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT AND"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT AND FOO"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT,"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT AND CHAIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK AND CHAIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "END AND CHAIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ABORT AND CHAIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT AND NO CHAIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK AND NO CHAIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT AND CHAIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW transaction_isolation"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW transaction_read_only"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK AND CHAIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW transaction_read_only"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW transaction_read_only"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT WORK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK TRANSACTION"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ABORT WORK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "END TRANSACTION"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: ext-refusals
+    description: "refusals of a read-only or open transaction over the extended protocol"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "CREATE TABLE ro_x (a int)" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "INSERT INTO shipments (reference, carrier, shipped_at) VALUES ('x','y',now())" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "UPDATE shipments SET carrier='x'" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "DELETE FROM shipments" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "DROP TABLE shipments" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "CREATE ROLE ro_r" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "DROP FUNCTION f()" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "SELECT nextval('shipments_id_seq')" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "SELECT setval('shipments_id_seq', 1)" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "COPY shipments FROM STDIN" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "VACUUM" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "ALTER SYSTEM SET work_mem = '1MB'" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "CREATE DATABASE nosuch" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "DISCARD ALL" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "CREATE INDEX CONCURRENTLY i ON shipments (id)" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET default_transaction_read_only = on"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "INSERT INTO shipments (reference, carrier, shipped_at) VALUES ('x','y',now())" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "CREATE TABLE ro_x (a int)" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET default_transaction_read_only = off"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: ext-current-of
+    description: "UPDATE and DELETE WHERE CURRENT OF over the extended protocol"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE d CURSOR FOR SELECT * FROM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "UPDATE shipments SET carrier='x' WHERE CURRENT OF d" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "UPDATE shipments SET carrier='y' WHERE CURRENT OF d" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "DELETE FROM shipments WHERE CURRENT OF d" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "DELETE FROM shipments WHERE CURRENT OF d" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "UPDATE shipments SET carrier='z' WHERE CURRENT OF d" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "DELETE FROM shipments WHERE CURRENT OF nosuch" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: ext-current-of-reporting
+    description: "WHERE CURRENT OF by a role that may only read"
+    tags: [mech]
+    steps:
+      - login: { user: "reporting", database: "northwind", password: "reporting-2026" }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE d CURSOR FOR SELECT * FROM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "DELETE FROM shipments WHERE CURRENT OF d" }
+      - bind: {  }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: cur-positioned-twice
+    description: "a row already deleted through a cursor"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE d CURSOR FOR SELECT * FROM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DELETE FROM shipments WHERE CURRENT OF d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DELETE FROM shipments WHERE CURRENT OF d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "UPDATE shipments SET carrier='x' WHERE CURRENT OF d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DELETE FROM shipments WHERE CURRENT OF d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH PRIOR FROM d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DELETE FROM shipments WHERE CURRENT OF d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE d CURSOR FOR SELECT * FROM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE e CURSOR FOR SELECT * FROM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM e"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DELETE FROM shipments WHERE CURRENT OF d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DELETE FROM shipments WHERE CURRENT OF e"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE d CURSOR FOR SELECT * FROM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 2 FROM d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "UPDATE shipments SET carrier='x' WHERE CURRENT OF d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "UPDATE shipments SET carrier='y' WHERE CURRENT OF d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DELETE FROM shipments WHERE CURRENT OF d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: cur-scrollability
+    description: "which cursors can be read backwards without SCROLL"
+    tags: [mech]
+    # version() says the capture host's architecture; the persona keeps the arm64 text.
+    masks:
+      - { tag: "D", regex: "\\\\x00\\\\x00\\\\x00((?:.)PostgreSQL 18\\.7 on [a-z0-9_-]+-linux-musl)", observed: "]PostgreSQL 18.7 on aarch64-unknown-linux-musl" }
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "VALUES (1),(2)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "TABLE shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT count(*) FROM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT DISTINCT carrier FROM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT carrier FROM shipments GROUP BY carrier"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT * FROM shipments, shipments b"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 1 UNION SELECT 2"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 1 ORDER BY 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT * FROM shipments WHERE id = 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT * FROM shipments LIMIT 2"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT count(*) FROM shipments ORDER BY 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT max(id) FROM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT * FROM shipments FOR UPDATE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT upper(carrier) FROM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT id, reference FROM shipments ORDER BY id"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT * FROM shipments ORDER BY carrier LIMIT 2"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE c0 CURSOR FOR SELECT 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'c0'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM c0"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH PRIOR FROM c0"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE c1 CURSOR FOR SELECT version()"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'c1'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH PRIOR FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE c2 CURSOR FOR SELECT current_user"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'c2'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM c2"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH PRIOR FROM c2"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE c3 CURSOR FOR SELECT * FROM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'c3'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM c3"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH PRIOR FROM c3"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE c4 CURSOR FOR VALUES (1),(2)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'c4'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM c4"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH PRIOR FROM c4"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE c5 CURSOR FOR SELECT id, reference FROM shipments ORDER BY id"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'c5'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM c5"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH PRIOR FROM c5"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE c6 CURSOR FOR SELECT * FROM shipments ORDER BY carrier LIMIT 2"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'c6'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM c6"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH PRIOR FROM c6"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE s CURSOR FOR SELECT 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH BACKWARD 1 FROM s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE s SCROLL CURSOR FOR SELECT 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 's'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH PRIOR FROM s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE p0 CURSOR FOR SELECT count(*) FROM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'p0'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE p1 CURSOR FOR SELECT DISTINCT carrier FROM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'p1'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE p2 CURSOR FOR SELECT carrier FROM shipments GROUP BY carrier"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'p2'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE p3 CURSOR FOR SELECT * FROM shipments, shipments b"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'p3'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE p4 CURSOR FOR SELECT 1 UNION SELECT 2"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'p4'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE p5 CURSOR FOR SELECT 1 ORDER BY 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'p5'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE p6 CURSOR FOR SELECT * FROM shipments WHERE id = 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'p6'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE p7 CURSOR FOR SELECT * FROM shipments LIMIT 2"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'p7'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE p8 CURSOR FOR SELECT count(*) FROM shipments ORDER BY 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'p8'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE p9 CURSOR FOR TABLE shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'p9'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE p10 CURSOR FOR SELECT max(id) FROM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'p10'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE p11 CURSOR FOR SELECT * FROM shipments FOR UPDATE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'p11'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE p12 CURSOR FOR SELECT upper(carrier) FROM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT is_scrollable FROM pg_cursors WHERE name = 'p12'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: syntax-truncated-1
+    description: "statements that stop short or start wrong"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "UPDATE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DELETE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "GRANT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REVOKE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "EXPLAIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CALL"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DO"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "LOCK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "TRUNCATE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "START"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "RESET"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET work_mem"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET search_path"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET a.b"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET SESSION work_mem"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET LOCAL work_mem"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET TIME ZONE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET TIME"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET SESSION"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET LOCAL"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ROLE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET SESSION AUTHORIZATION"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET TRANSACTION"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET work_mem ="
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET work_mem TO"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "INSERT INTO shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "INSERT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "UPDATE shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "UPDATE shipments SET"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE TABLE a"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER TABLE x"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SYSTEM"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SYSTEM SET"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP ROLE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE ROLE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "WITH a"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "WITH a AS"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT %"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT ="
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT ,"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT /"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT {"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT }"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT ]"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT )"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: syntax-truncated-2
+    description: "statements that stop short or start wrong"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SELECT ^"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT <"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT >"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT <>"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT ~"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT @"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT |/"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT -"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT +"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT !"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT &"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT #"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT ?"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT `"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT ."
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT ::"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 1 %"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 1 ="
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 1 /"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 1 {"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT ["
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT a."
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "MOVE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CLOSE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE c CURSOR"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE c CURSOR FOR"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "PREPARE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "EXECUTE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DEALLOCATE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SAVEPOINT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "RELEASE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "LISTEN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "NOTIFY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "MERGE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMENT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMENT ON"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SECURITY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REASSIGN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REFRESH"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REINDEX"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DISCARD"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CHECKPOINT x"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "LOAD"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "IMPORT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "VALUES"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "TABLE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: syntax-truncated-3
+    description: "statements that stop short or start wrong"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "UPDATE;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET work_mem;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT %;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT -;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE TABLE a;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 1 +;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DELETE FROM;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 1 FROM"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT *, FROM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT (1 +)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT + *"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "INSERT INTO shipments VALUES"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 1 ORDER BY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DELETE FROM shipments WHERE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "UPDATE shipments SET carrier ="
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 1 WHERE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "GRANT SELECT ON"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER ROLE r SET"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP TABLE IF EXISTS"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE FUNCTION"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE FUNCTION f()"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE USER"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER USER"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: guc-checks
+    description: "values of parameters with checks of their own"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SET tcp_keepalives_idle=60"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW tcp_keepalives_idle"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET tcp_keepalives_interval='1min'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW tcp_keepalives_interval"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET tcp_keepalives_count=5"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW tcp_keepalives_count"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET tcp_user_timeout='1min'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW tcp_user_timeout"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET tcp_keepalives_idle=-1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET tcp_keepalives_idle='abc'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET application_name='xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW application_name"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET application_name='éééééééééééééééééééééééééééééééééééééééé'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW application_name"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET application_name TO DEFAULT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET max_stack_depth=2147483647"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET max_stack_depth=7680"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW max_stack_depth"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET max_stack_depth=7681"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET max_stack_depth='100kB'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET max_stack_depth=99"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET temp_tablespaces='nope'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW temp_tablespaces"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET temp_tablespaces='pg_default'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW temp_tablespaces"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET temp_tablespaces=pg_default, pg_global"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW temp_tablespaces"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET temp_tablespaces='pg_global'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET temp_tablespaces=\"PG_DEFAULT\""
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET temp_tablespaces=default"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW temp_tablespaces"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET temp_tablespaces=''"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW temp_tablespaces"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET temp_tablespaces='a,,b'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET wal_consistency_checking='heap'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW wal_consistency_checking"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET wal_consistency_checking='all'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW wal_consistency_checking"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET wal_consistency_checking='nope'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET wal_consistency_checking='heap,btree'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW wal_consistency_checking"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET wal_consistency_checking='HEAP'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW wal_consistency_checking"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET wal_consistency_checking=''"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET wal_consistency_checking=heap, btree"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW wal_consistency_checking"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET createrole_self_grant='set'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW createrole_self_grant"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET createrole_self_grant='set, inherit'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW createrole_self_grant"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET createrole_self_grant='nope'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET createrole_self_grant=''"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET createrole_self_grant='SET,INHERIT'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW createrole_self_grant"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET restrict_nonsystem_relation_kind='view'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW restrict_nonsystem_relation_kind"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET restrict_nonsystem_relation_kind='view, foreign-table'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW restrict_nonsystem_relation_kind"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET restrict_nonsystem_relation_kind='nope'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET restrict_nonsystem_relation_kind='VIEW'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET restrict_nonsystem_relation_kind=''"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone_abbreviations='Default'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW timezone_abbreviations"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone_abbreviations='Australia'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW timezone_abbreviations"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone_abbreviations='India'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone_abbreviations='nope'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone_abbreviations=''"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET search_path=a,,b"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET search_path='a,,b'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW search_path"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET search_path='\"a'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET search_path='a b'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW search_path"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET search_path=a, b"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW search_path"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET search_path=',a'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET search_path='a,'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET search_path=' '"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW search_path"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET search_path=''"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW search_path"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET search_path=public,"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone='168'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone='-168'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone=168"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET TIME ZONE 168"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone='167'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW TimeZone"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone='+167.99'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW TimeZone"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: guc-long-application-name
+    description: "a startup application_name past NAMEDATALEN"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026", application_name: "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy" }
+      - query: "SHOW application_name"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: guc-long-application-name-utf8
+    description: "a startup application_name with characters outside ASCII"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026", application_name: "éééééééééééééééééééééééééééééééééééééééé" }
+      - query: "SHOW application_name"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: tx-readonly-commands-more
+    description: "more commands a read-only transaction refuses"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE OPERATOR CLASS ro_oc FOR TYPE int USING btree AS STORAGE int"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE OPERATOR FAMILY ro_of USING btree"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE TEXT SEARCH DICTIONARY ro_d (TEMPLATE=simple)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE TEXT SEARCH PARSER ro_p (START=a, GETTOKEN=b, END=c, LEXTYPES=d)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE TEXT SEARCH TEMPLATE ro_t (LEXIZE=a)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER OPERATOR CLASS c USING btree RENAME TO d"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER OPERATOR FAMILY f USING btree RENAME TO g"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER TEXT SEARCH PARSER p RENAME TO q"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER TEXT SEARCH TEMPLATE t RENAME TO u"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP OPERATOR FAMILY f USING btree"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP TEXT SEARCH PARSER p"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP TEXT SEARCH TEMPLATE t"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP USER nosuch"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER USER reporting SET work_mem = '1MB'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE USER ro_u"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SYSTEM SET work_mem = '1MB'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "EXPLAIN (ANALYZE) DELETE FROM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "EXPLAIN ANALYZE VERBOSE UPDATE shipments SET carrier = 'x'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "WITH x AS (SELECT 1) DELETE FROM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "WITH x AS (DELETE FROM shipments RETURNING *) SELECT * FROM x"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT * FROM shipments FOR UPDATE OF shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_from_bytea(0, '\\x00')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_put(1, 0, '\\x00')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_create(0)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_unlink(1)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_import('/etc/passwd')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN READ ONLY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_creat(-1)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET default_transaction_read_only = on"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SYSTEM RESET work_mem"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "VACUUM shipments"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET default_transaction_read_only = off"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: guc-timezone-offsets
+    description: "time zones written as offsets with colons"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SET timezone='5:30'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW timezone"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone='+5:30'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW timezone"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone='-5:30'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW timezone"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone='167:59'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW timezone"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone='05'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW timezone"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone='167.9'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW timezone"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone='+99:00'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW timezone"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone='abc'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW timezone"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: guc-seed-and-zones
+    description: "seed, which only writes; offsets with minutes; abbreviation files"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SHOW seed"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET seed=0.5"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW seed"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET seed=2"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET seed='x'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET seed TO DEFAULT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "RESET seed"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET TIME ZONE '05:30'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW timezone"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone='1:2:3'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone='168:00'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone='+5:60'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone_abbreviations='Africa'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET timezone_abbreviations='default'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW timezone"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: guc-value-limits
+    description: "limits of socket and buffer settings, list and keyword checks"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SET tcp_keepalives_idle = 60"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW tcp_keepalives_idle"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET tcp_keepalives_idle = 40000"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW tcp_keepalives_idle"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET tcp_keepalives_idle = 32767"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW tcp_keepalives_idle"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET tcp_keepalives_idle = 0"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW tcp_keepalives_idle"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET tcp_keepalives_interval = 32768"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW tcp_keepalives_interval"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET tcp_keepalives_count = 127"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW tcp_keepalives_count"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET tcp_keepalives_count = 128"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW tcp_keepalives_count"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET tcp_keepalives_count = 0"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW tcp_keepalives_count"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET vacuum_buffer_usage_limit = 127"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET vacuum_buffer_usage_limit = 128"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW vacuum_buffer_usage_limit"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET vacuum_buffer_usage_limit = 0"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW vacuum_buffer_usage_limit"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET vacuum_buffer_usage_limit = 16777217"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET max_stack_depth = '10GB'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle = ''"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW DateStyle"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle = '\"x\"'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET wal_consistency_checking = 'A B'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET wal_consistency_checking = '\"x\"'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET createrole_self_grant = 'A B'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET restrict_nonsystem_relation_kind = '\"x\"'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET default_table_access_method = ''"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET backtrace_functions = 'ü'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET backtrace_functions = '\"x\"'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET backtrace_functions = 'a_b, c'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW backtrace_functions"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET lc_messages = ''"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET output_plugin_libraries = a,b"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW output_plugin_libraries"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET output_plugin_libraries = 'a,b'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW output_plugin_libraries"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET output_plugin_libraries = ''"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW output_plugin_libraries"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: guc-value-grammar
+    description: "what SET takes as an unquoted value"
+    tags: [mech]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SELECT word FROM pg_get_keywords() WHERE catcode = 'R' ORDER BY word"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET default_transaction_isolation = repeatable read"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET transaction_isolation = read committed"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW default_transaction_isolation"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_statement = all"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET track_functions = all"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET password_encryption = scram-sha-256"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET search_path = pg_catalog, user"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET search_path = a b"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET work_mem = 4 MB"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET xx.y = true"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW xx.y"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET xx.y = on"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET xx.y = null"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET xx.y = default"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET xx.y = verbose"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET xx.y = text"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW xx.y"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET xx.y = -x"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET xx.y = (1)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET xx.y = 1 2"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO ISO, MDY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET search_path TO \"$user\", public"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW search_path"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET TIME ZONE LOCAL"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET TIME ZONE INTERVAL '+01:00' HOUR TO MINUTE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW timezone"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET TIME ZONE -5"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW timezone"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET NAMES DEFAULT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET client_encoding TO UTF8"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET work_mem = ,"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET work_mem = 1,"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET search_path = , public"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET search_path = public,, pg_catalog"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }

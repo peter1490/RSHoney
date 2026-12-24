@@ -11,15 +11,18 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use rsh_proto_postgres::ErrorSpec;
 use rsh_proto_postgres::codec::FieldDesc;
 use rsh_proto_postgres::matcher::MatchRule;
 use rsh_proto_postgres::responder::{
     ConnectionKind, CopyInSpec, CopyOutSpec, EffectSpec, ErrorRef, Exchange, Exchanges, ResultSpec,
     SessionRules, ShowColumnName, ShowSpec, TxKind, TxRule, TxStatus, ValueForm, ValueSpec, When,
 };
+use rsh_proto_postgres::serverfiles::{Arg, FileAnswer, FileCall, canonical_path, parse_call};
 use rsh_proto_postgres::sqltok::{Dialect, normalize_text, split_statements, tokenize};
 use rsh_proto_postgres::template::Template;
+use rsh_proto_postgres::{
+    ColumnType, ErrorSpec, FileContent, FileError, FileFunction, ServerFiles,
+};
 
 use crate::scenario::{Message, Reply, Scenario, Step, Transcript, unescape};
 
@@ -36,6 +39,28 @@ fn kind(c: Option<ConnectionKind>) -> u8 {
 
 /// SQLSTATEs of extended-protocol errors the engine sends from persona keys.
 const PERSONA_EXT_ERRORS: &[&str] = &["42P05", "26000", "34000", "08P01", "25P02"];
+
+/// Errors the engine gives by itself, without a recorded exchange: refusals of a read-only
+/// transaction or of a block, and what its parser says.
+fn engine_answers(query: &str, error: &[u8]) -> bool {
+    match sqlstate(error).as_str() {
+        "25001" | "25006" => true,
+        "42601" => rsh_proto_postgres::parser_refusal(query).is_some_and(|r| {
+            let spec = error_spec(error);
+            let field = |code: &str| {
+                spec.fields
+                    .iter()
+                    .find(|(c, _)| c == code)
+                    .map(|(_, v)| v.as_str().to_owned())
+                    .unwrap_or_default()
+            };
+            r.always
+                || (field("P") == r.position.to_string()
+                    && field("M").ends_with("at end of input") == r.at_end)
+        }),
+        _ => false,
+    }
+}
 
 /// Text parameters of an extended-protocol statement (`None` for a simple query).
 type Params = Option<Vec<Option<String>>>;
@@ -76,12 +101,19 @@ pub struct Derived {
     pub engine_roles: bool,
     /// The persona has `cursors`: cursor statements are not recorded as exchanges.
     pub engine_cursors: bool,
+    /// The persona's superusers: their file functions make the server files.
+    pub superusers: Vec<String>,
     /// Things that could not be derived.
     pub notes: Vec<String>,
 }
 
+/// The statement whose rows are the product's reserved words.
+const RESERVED_WORDS_QUERY: &str =
+    "SELECT word FROM pg_get_keywords() WHERE catcode = 'R' ORDER BY word";
+
 #[derive(Default)]
 struct SessionBits {
+    reserved_words: Vec<String>,
     set_tag: Option<String>,
     reset_tag: Option<String>,
     show: Option<ShowSpec>,
@@ -204,15 +236,6 @@ fn error_spec(b: &[u8]) -> ErrorSpec {
 
 fn sqlstate(b: &[u8]) -> String {
     error_spec(b).sqlstate().unwrap_or_default().to_owned()
-}
-
-fn message(b: &[u8]) -> String {
-    error_spec(b)
-        .fields
-        .iter()
-        .find(|(c, _)| c == "M")
-        .map(|(_, v)| v.as_str().to_owned())
-        .unwrap_or_default()
 }
 
 fn value(v: &[u8]) -> ValueSpec {
@@ -453,6 +476,16 @@ impl Walk<'_> {
             .find(|(t, _)| *t == b'N')
             .map(|(_, b)| error_spec(&b));
         let s = &mut self.d.session;
+        if trimmed == RESERVED_WORDS_QUERY {
+            s.reserved_words = r
+                .messages
+                .iter()
+                .map(msg)
+                .filter(|(t, _)| *t == b'D')
+                .filter_map(|(_, b)| data_row(&b)?.into_iter().next().flatten())
+                .map(|w| String::from_utf8_lossy(&w).into_owned())
+                .collect();
+        }
         match first {
             "declare" | "fetch" | "move" | "close" if self.d.engine_cursors => return,
             "begin" | "commit" | "rollback" | "start" | "end" | "abort" => {
@@ -526,28 +559,7 @@ impl Walk<'_> {
             }
             _ => {}
         }
-        // Refusals of a read-only transaction or of a block are the engine's own.
-        if matches!(
-            error.as_deref().map(sqlstate).as_deref(),
-            Some("25001" | "25006")
-        ) {
-            return;
-        }
-        // And so are lexical errors, and statements that stop short.
-        if error.as_deref().is_some_and(|e| {
-            let m = message(e);
-            [
-                "unterminated ",
-                "zero-length ",
-                "trailing junk ",
-                "invalid hexadecimal ",
-                "invalid octal ",
-                "invalid binary ",
-                "syntax error at end of input",
-            ]
-            .iter()
-            .any(|p| m.starts_with(p))
-        }) {
+        if error.as_deref().is_some_and(|e| engine_answers(trimmed, e)) {
             return;
         }
         let show_all = first == "show" && second == "all";
@@ -692,7 +704,10 @@ impl Walk<'_> {
                         failed = true;
                         let toks = tokenize(query.as_bytes(), &D, 10_000);
                         let multi = split_statements(query.as_bytes(), &toks, &D).len() > 1;
-                        if !multi && !PERSONA_EXT_ERRORS.contains(&sqlstate(b).as_str()) {
+                        if !multi
+                            && !PERSONA_EXT_ERRORS.contains(&sqlstate(b).as_str())
+                            && !engine_answers(query, b)
+                        {
                             self.d.obs.push(Obs {
                                 user: user.clone(),
                                 database: database.clone(),
@@ -864,7 +879,10 @@ impl Walk<'_> {
                             b'I' => break,
                             b'E' => {
                                 failed = true;
-                                if !PERSONA_EXT_ERRORS.contains(&sqlstate(b).as_str()) {
+                                let sent = self.stmts.get(&p.stmt).map(|s| s.query.as_str());
+                                if !PERSONA_EXT_ERRORS.contains(&sqlstate(b).as_str())
+                                    && !sent.is_some_and(|q| engine_answers(q, b))
+                                {
                                     done = Some(ResultSpec {
                                         notices: std::mem::take(&mut p.notices),
                                         columns: p.cols.clone(),
@@ -938,6 +956,86 @@ fn same_but_for_settings(a: &ResultSpec, b: &ResultSpec) -> bool {
     strip(a) == strip(b)
 }
 
+/// Which error of a file function `spec` is.
+fn file_error(function: FileFunction, spec: &ErrorSpec) -> Option<FileError> {
+    let message = spec
+        .fields
+        .iter()
+        .find(|(c, _)| c == "M")
+        .map(|(_, v)| v.as_str())?;
+    if message == "requested length cannot be negative" {
+        return Some(FileError::NegativeLength);
+    }
+    let ends = |s: &str| message.ends_with(s);
+    let read = matches!(
+        function,
+        FileFunction::PgReadFile | FileFunction::PgReadBinaryFile
+    );
+    let (missing, denied, not_directory, directory) = if read {
+        (
+            FileError::ReadMissing,
+            FileError::ReadDenied,
+            Some(FileError::ReadNotDirectory),
+            Some(FileError::ReadDirectory),
+        )
+    } else if function == FileFunction::PgLsDir {
+        (
+            FileError::ListMissing,
+            FileError::ListDenied,
+            Some(FileError::ListNotDirectory),
+            None,
+        )
+    } else {
+        (
+            FileError::ImportMissing,
+            FileError::ImportDenied,
+            None,
+            Some(FileError::ImportDirectory),
+        )
+    };
+    if !message.starts_with("could not ") {
+        None
+    } else if ends(": No such file or directory") {
+        Some(missing)
+    } else if ends(": Permission denied") {
+        Some(denied)
+    } else if ends(": Not a directory") {
+        not_directory
+    } else if ends(": Is a directory") {
+        directory
+    } else {
+        None
+    }
+}
+
+/// The server files' answer is the recorded one.
+fn same_answer(answer: &FileAnswer, recorded: &ResultSpec) -> bool {
+    match (answer, &recorded.error) {
+        (FileAnswer::Error(fields), Some(ErrorRef::Inline(spec))) => {
+            fields.len() == spec.fields.len()
+                && fields.iter().zip(&spec.fields).all(|((c, v), (rc, rv))| {
+                    rc.as_bytes().first() == Some(c)
+                        && rv.as_str().replace("{{", "{").replace("}}", "}") == *v
+                })
+        }
+        (FileAnswer::Rows(rows), None) => {
+            rows.len() == recorded.rows.len()
+                && rows.iter().zip(&recorded.rows).all(|(row, recorded)| {
+                    let recorded = recorded.first().and_then(Option::as_ref);
+                    match (row, recorded) {
+                        (None, None) => true,
+                        (Some((text, _)), Some(ValueSpec::Text(t))) => t.as_bytes() == text,
+                        (Some((text, _)), Some(ValueSpec::Form(ValueForm::Hex(h)))) => {
+                            hex::decode(h).is_ok_and(|b| b == *text)
+                        }
+                        _ => false,
+                    }
+                })
+        }
+        _ => false,
+    }
+}
+
 fn slug(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
@@ -954,8 +1052,178 @@ fn slug(s: &str) -> String {
 }
 
 impl Derived {
+    /// The server's files, from what superusers' calls of the file functions returned. The
+    /// observations this answers are taken out of the exchanges.
+    fn server_files(&mut self) -> Option<ServerFiles> {
+        let base = self
+            .show_all
+            .values()
+            .flatten()
+            .find(|(n, _)| n == "data_directory")?
+            .1
+            .clone();
+        let calls: Vec<(usize, FileCall)> = self
+            .obs
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.connection.is_none() && o.params.is_none())
+            .filter(|(_, o)| self.superusers.contains(&o.user))
+            .filter_map(|(i, o)| {
+                let toks = tokenize(o.query.as_bytes(), &D, 10_000);
+                Some((i, parse_call(&toks.tokens)?))
+            })
+            .collect();
+        let mut files = ServerFiles {
+            tag_prefix: "SELECT ".to_owned(),
+            ..ServerFiles::default()
+        };
+        // Listings without `.` and `..`, used where no full one was recorded.
+        let mut plain: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (i, call) in &calls {
+            let Some(o) = self.obs.get(*i) else { continue };
+            let Some(Arg::Text(path)) = call.args.first() else {
+                continue;
+            };
+            let shown = canonical_path(path);
+            let absolute = if shown.starts_with('/') || shown.is_empty() {
+                shown.clone()
+            } else {
+                canonical_path(&format!("{base}/{shown}"))
+            };
+            if let Some(ErrorRef::Inline(spec)) = &o.result.error {
+                let Some(case) = file_error(call.function, spec) else {
+                    continue;
+                };
+                match case {
+                    FileError::ReadDirectory | FileError::ImportDirectory => {
+                        files.subdirectories.insert(absolute);
+                    }
+                    FileError::ReadDenied | FileError::ListDenied | FileError::ImportDenied => {
+                        files.unreadable.insert(absolute);
+                    }
+                    _ => {}
+                }
+                if !shown.is_empty() || case == FileError::NegativeLength {
+                    files.errors.entry(case).or_insert_with(|| {
+                        spec.fields
+                            .iter()
+                            .map(|(code, v)| {
+                                let v = v.as_str().replace("{{", "{").replace("}}", "}");
+                                let named = format!("\"{shown}\"");
+                                let v = if shown.is_empty() {
+                                    v
+                                } else {
+                                    v.replace(&named, "\"{path}\"")
+                                };
+                                (code.clone(), v)
+                            })
+                            .collect()
+                    });
+                }
+                continue;
+            }
+            if o.result.error.is_some() {
+                continue;
+            }
+            let Some([column]) = o.result.columns.as_deref() else {
+                continue;
+            };
+            files.columns.entry(call.function).or_insert(ColumnType {
+                type_oid: column.type_oid,
+                type_size: column.type_size,
+            });
+            let texts: Vec<Option<String>> = o
+                .result
+                .rows
+                .iter()
+                .map(|r| match r.first() {
+                    Some(Some(ValueSpec::Text(t))) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect();
+            let whole = matches!(call.args.get(1..), Some([] | [Arg::Bool(_)]));
+            match (call.function, texts.first()) {
+                (FileFunction::PgReadFile, Some(Some(text))) if whole => {
+                    files
+                        .files
+                        .entry(absolute)
+                        .or_insert_with(|| FileContent::Text(text.clone()));
+                }
+                (FileFunction::PgReadBinaryFile, Some(Some(text))) if whole => {
+                    if let Some(digits) = text.strip_prefix("\\x")
+                        && let Ok(bytes) = hex::decode(digits)
+                    {
+                        files.files.entry(absolute).or_insert_with(|| {
+                            String::from_utf8(bytes).map_or_else(
+                                |e| FileContent::Hex {
+                                    hex: hex::encode(e.as_bytes()),
+                                },
+                                FileContent::Text,
+                            )
+                        });
+                    }
+                }
+                // With `missing_ok`, no rows say nothing about the directory.
+                (FileFunction::PgLsDir, _)
+                    if !matches!(call.args.get(1..), Some([Arg::Bool(true), _]))
+                        || !texts.is_empty() =>
+                {
+                    let names: Vec<String> = texts.iter().flatten().cloned().collect();
+                    if names.len() != texts.len() {
+                        continue;
+                    }
+                    if matches!(call.args.get(1..), Some([_, Arg::Bool(true)])) {
+                        files.directories.entry(absolute).or_insert(names);
+                    } else {
+                        plain.entry(absolute).or_insert(names);
+                    }
+                }
+                (FileFunction::LoImport, Some(Some(oid)))
+                    if call.args.len() == 1 && files.lo_import_oid.is_none() =>
+                {
+                    files.lo_import_oid = oid.parse().ok();
+                }
+                _ => {}
+            }
+        }
+        for (path, names) in plain {
+            files.directories.entry(path).or_insert(names);
+        }
+        files
+            .subdirectories
+            .retain(|d| !files.directories.contains_key(d));
+        let mut claimed = BTreeSet::new();
+        for (i, call) in &calls {
+            let Some(o) = self.obs.get(*i) else { continue };
+            let Some(answer) = files.answer(call, &base, false) else {
+                continue;
+            };
+            let column_agrees = o
+                .result
+                .columns
+                .as_ref()
+                .and_then(|c| c.first())
+                .is_some_and(|c| c.name == call.column);
+            if column_agrees && same_answer(&answer, &o.result) {
+                claimed.insert(*i);
+            } else {
+                self.notes.push(format!(
+                    "`{}` of {} is answered differently by the server files; kept as recorded",
+                    o.query, o.user
+                ));
+            }
+        }
+        let mut i = 0usize;
+        self.obs.retain(|_| {
+            i += 1;
+            !claimed.contains(&(i - 1))
+        });
+        (!files.columns.is_empty()).then_some(files)
+    }
+
     /// The exchange descriptor.
     pub fn exchanges(&mut self) -> Exchanges {
+        let server_files = self.server_files();
         // Group by (normalised statement, parameters), keeping first-seen order.
         let mut order: Vec<StatementKey> = Vec::new();
         let mut groups: HashMap<StatementKey, Vec<Obs>> = HashMap::new();
@@ -1147,11 +1415,13 @@ impl Derived {
                 }),
                 transactions,
                 commit_in_failed_tag: s.commit_in_failed_tag.clone().unwrap_or_default(),
+                reserved_words: s.reserved_words.clone(),
                 begin_in_block_notice: s.begin_in_block.clone(),
                 no_transaction_notice: s.no_transaction.clone(),
             },
             exchanges,
             functions: Vec::new(),
+            server_files,
         }
     }
 

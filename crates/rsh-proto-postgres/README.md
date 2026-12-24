@@ -52,6 +52,9 @@ pub trait QueryResponder: Send + Sync {
 }
 pub struct RecordedResponder;                 // new(Exchanges) / from_yaml(&str) -> Result<_, DescriptorError>
 pub struct FallbackResponder; pub struct MissResponder;
+pub struct ServerFiles;                       // the `server_files` section of a descriptor
+pub fn parser_refusal(query: &str) -> Option<ParserRefusal>;   // what the lexer and the
+                                              // end-of-input check refuse, and where
 
 pub trait UploadSink { fn open(..) -> BoxFuture<Result<Box<dyn UploadWriter>, SinkError>>; }
 pub struct MemoryUploadSink; pub struct NullUploadSink;
@@ -107,15 +110,15 @@ Modules shared verbatim with `rsh-proto-mysql`: `sqltok` (tolerant tokenizer wit
 | `tls` | SSLRequest answer, direct TLS (+ required ALPN), early data after the request (`reject` with error / `discard` / `carry`), repeated-request error or refusal (`refuse_repeated_requests`), GSSENCRequest answer (`gssenc.answer`: `refuse` = `N`, `accept` = `G`, then the token length is read and the connection closed: there is no GSSAPI acceptor) |
 | `auth.rules` | First match wins on connection type, databases, users, physical replication (`replication`) → `trust`, `reject`, `password`, `md5`, `scram-sha-256`, `gss`, `sspi`, `oauth`, with an optional error key |
 | `auth.scram` | Iterations (≤ 100 000), salt length, **per-decoy salt seed** (stable mock salts for unknown users), nonce length, mechanisms offered without/with TLS, `tls_server_end_point` hash (hex, RFC 5929 digest of the decoy certificate), policy when the binding cannot be verified, `saslprep` (RFC 4013 on known passwords before key derivation; falls back to the raw bytes as PostgreSQL does) |
-| `settings` | Every GUC the decoy knows: templated initial value (per user: `per_user`), read-only, reported, error for `SET` (`set_error`, unless `startup_allowed` at startup), error for roles not in `superusers` (`non_superuser_error`) and for their `SHOW` (`show_error`), keyword grammar (`keywords`: slots, canonical spellings, implied values, invalid / syntax / conflict errors), value check (`check`: `kind` of `bool`, `integer`, `real`, `enum`, `names`, `encoding`, `time_zone`, `list`, `ascii` or `string`, with `unit`, `min`, `max`, `values`, `aliases`, `keep`, `error`). A checked value is shown in its canonical form (`1000` → `1000kB`, `1024` → `1MB`) or refused with the server's error |
+| `settings` | Every GUC the decoy knows: templated initial value (per user: `per_user`), read-only, reported, error for `SET` (`set_error`, unless `startup_allowed` at startup), error for roles not in `superusers` (`non_superuser_error`) and for their `SHOW` (`show_error`), keyword grammar (`keywords`: slots, canonical spellings, implied values, invalid / syntax / conflict errors), value check (`check`: `kind` of `bool`, `integer`, `real`, `enum`, `names`, `encoding`, `timezone`, `list`, `keywords`, `ascii` or `string`, with `unit`, `min`, `max`, `values`, `aliases`, `keep`, `error`; numbers shown without unit (`plain`), extra bounds (`limit`, `nonzero_min`, `limit_error`), zero standing for the system's value (`zero_default`), values silently not taken (`ignored_above`); texts cut with a notice (`max_bytes`, `truncated_notice`), list elements (`items`, `item_error`), keyword lists (`list_error`), allowed `characters`, `empty_error`, exact names (`exact`); values checked and not kept (`write_only`), `reset_error`, time zone `offset_error` and `seconds_error`). A checked value is shown in its canonical form (`1000` → `1000kB`, `1024` → `1MB`) or refused with the server's error |
 | `superusers`, `custom_settings` | Roles with the superuser attribute; whether dotted (extension) setting names are accepted |
 | `databases`, `database_errors` | Databases that exist; databases refused after authentication, with their error |
 | `limits` | Message size per type class, auth message size and its own action (`auth_oversized`), oversized action, engine buffer bound and whether a message over it but within the product limit is drained (`engine_drain`), startup options, fields, statements per query, tokens, prepared statements, portals, upload cap, total input, event text size, `close_grace_ms` and `close_grace_bytes` (what is still read from a client that left) |
 | `timeouts` | Authentication, idle, idle-in-transaction (each with optional error), session |
 | `pacing` | Delay before AuthenticationOk, after a failure, per query (range) |
 | `clock` | UTC offset for `{now:…}` |
-| `cursors` | SQL cursors (`DECLARE`/`FETCH`/`MOVE`/`CLOSE`, `Execute` with a row limit on a cursor's portal): tags, errors (missing for `FETCH` and, if different, for `CLOSE`; exists; outside a block; reading backwards on `NO SCROLL` and, if different, rewinding; not a query, with `{token}` and `{position}`), whether `SCROLL` is the default, `max_cursors`; `current_of` (`UPDATE`/`DELETE … WHERE CURRENT OF` by a superuser: tags, errors, the indexed columns that keep a sorted scan updatable); `view` (`pg_cursors`: table OID, columns, time format). Absent: cursor statements go to the responder |
-| `transactions` | Transaction characteristics (`BEGIN` / `SET TRANSACTION` / `SET SESSION CHARACTERISTICS` options, `AND CHAIN`): the errors for changing them after a query, and what a read-only transaction (`writes`) or an explicit block (`not_in_block`) refuses, as statement rules (leading words, a word that must appear, a function call with the column it is described with). Absent: the options are ignored |
+| `cursors` | SQL cursors (`DECLARE`/`FETCH`/`MOVE`/`CLOSE`, `Execute` with a row limit on a cursor's portal): tags, errors (missing for `FETCH` and, if different, for `CLOSE`; exists; outside a block; reading backwards on `NO SCROLL` and, if different, rewinding; not a query, with `{token}` and `{position}`), whether `SCROLL` is the default, `max_cursors`; `current_of` (`UPDATE`/`DELETE … WHERE CURRENT OF` by a superuser: tags, including those for a row the transaction has already deleted (`gone_update_tag`, `gone_delete_tag`), errors, the indexed columns that keep a sorted scan updatable); `view` (`pg_cursors`: table OID, columns, time format). Absent: cursor statements go to the responder |
+| `transactions` | Transaction characteristics (`BEGIN` / `SET TRANSACTION` / `SET SESSION CHARACTERISTICS` options, `AND CHAIN`): the errors for changing them after a query, and what a read-only transaction (`writes`) or an explicit block (`not_in_block`) refuses, as statement rules: leading words (with `skip_words` passed over), words that must (`has`), must not (`unless`) appear or appear outside parentheses (`top`), nothing else behind them (`exact`), a function call with the column it is described with; `unanswered` rules apply only when the responder has no answer. `Parse` accepts a refused statement and `Execute` refuses it. Absent: the options are ignored |
 | `connection_slots` | `full_error` (before authentication) and `reserved_error` (after it, for roles not in `superusers`): the engine counts the connections served with this persona against its `max_connections` and `superuser_reserved_connections` settings. Replication connections do not count. Absent: admission is the handler's (`PgHandler::admit`) |
 | `roles` | Settings that follow `SET ROLE` / `SET SESSION AUTHORIZATION`: `role_setting` (value: the role or `no_role_value`), `session_setting`, `follow_role` (re-rendered from `per_user` for the new role). `switching`: the engine answers those statements itself (roles that exist, `members`, three errors, tags). Absent: the responder answers them |
 | `auth.gss` | GSSAPI/SSPI methods: whether tokens go to the handler's token exchange, most tokens, largest token message |
@@ -130,9 +133,10 @@ A statement is first scanned as PostgreSQL's lexer would: an unterminated string
 identifier, comment or dollar quote, a zero-length identifier, junk after a number and an
 unbalanced parenthesis are answered with their own `errors` keys (`lex_*`, `syntax_error`,
 `syntax_error_end`; variables `{token}`, `{position}` in characters). A statement the responder
-does not know that stops in the middle (`SELECT 1 +`, `SELECT * FROM`) gets
+does not know that stops in the middle (`SELECT 1 +`, `SELECT * FROM`, `UPDATE`) gets
 `syntax error at end of input` instead of the miss error. Without those keys the miss error is
-sent as before.
+sent as before. Operators are split as `scan.l` splits them (`=-1` is `=` and `-1`), and strings
+separated by a new line are one string.
 
 ### Transactions
 
@@ -153,7 +157,12 @@ columns with table OID/column/type OID/size/modifier, rows of text / `{hex}` / `
 `{text, binary_hex}`, tag, `empty_query`, error by key or inline, effects, `copy_in`,
 `copy_out`, `copy_both`: CopyBothResponse, server data, client data to the upload sink until
 CopyDone, optional tag). `session` rules: SET/RESET/SHOW (column naming), transaction verbs and their tags,
-notices for BEGIN-in-block and COMMIT-outside (per verb: `transactions[].no_transaction_notice`). `functions[]` for fast-path calls. Substitutions:
+notices for BEGIN-in-block and COMMIT-outside (per verb: `transactions[].no_transaction_notice`),
+`reserved_words` (with them `SET name = …` takes only words that are not reserved, strings and
+signed numbers). `functions[]` for fast-path calls. `server_files` answers `pg_read_file`,
+`pg_read_binary_file`, `pg_ls_dir` and `lo_import` for superusers from recorded directory
+listings, file contents, unreadable paths and error forms; a path the recordings do not decide is
+left to the exchanges or is a miss. Substitutions:
 `conn.pid`, `conn.peer_ip`, `conn.peer_port`, `session.user`, `session.current_user`,
 `session.session_user`, `session.database`, `setting.*`,
 `fact.*`, `now:<format>`, `now_unix`, `match.N`, `param.N`, `rows`. Precedence: exact →
@@ -210,13 +219,17 @@ image, lab reference `postgres-18.7`); `PROVENANCE.md` gives the image digest, t
 commands and what each value comes from. Verified, in process and without Docker
 (`tests/captured_postgres_18_7.rs`):
 
-- **234 scripted conversations**: every backend message is byte for byte the same as the
+- **268 scripted conversations**: every backend message is byte for byte the same as the
   reference's, after masking only what the reference varies itself (SCRAM nonce, salt and
   signature; BackendKeyData; version strings naming the CPU; a few object identifiers; the
   system identifier and WAL position of the replication commands). They are `scenarios.yaml`
-  (225), `replication-scenarios.yaml` (5), `families-scenarios.yaml` (2) and
-  `families-probe.yaml` (2: statements with names no exchange was derived from; the families were
-  corrected from its differences, so it guards them and does not measure them). Covered:
+  (225), `gaps-scenarios.yaml` (26), `server-files-scenarios.yaml` (7),
+  `replication-scenarios.yaml` (6), `families-scenarios.yaml` (2) and `families-probe.yaml`
+  (2: statements with names no exchange was derived from; the families were corrected from its
+  differences, so it guards them and does not measure them). The `gaps` and `server-files`
+  sessions were written from differences between the engine and the reference, and the engine
+  was changed until they matched: they guard those behaviours and do not measure fidelity.
+  Covered:
   - start-up: SSLRequest (`N`), GSSENCRequest (`G`, then the token length), both repeated,
     protocol 2.0, 3.0, 3.1, 3.2, 3.9, 4.0 and `_pq_.` options, CancelRequest, startup packet
     length bounds, missing terminator, no user, unknown options, GUC and `-c` options of each
@@ -239,10 +252,14 @@ commands and what each value comes from. Verified, in process and without Docker
     `DO`, role, database and server changes;
   - `SET` values of every type and their canonical `SHOW` forms, transaction characteristics
     and read-only refusals, lexical errors, `pg_cursors` and `WHERE CURRENT OF`, the
-    replication commands (with a `pg_hba.conf` line added).
+    replication commands (with a `pg_hba.conf` line added), also with `database=replication`
+    as `pg_receivewal` and `pg_basebackup` send it;
+  - server files as a superuser reads them, unterminated and truncated statements, refusals
+    over the extended protocol, cursors without `SCROLL`, the limits and keyword checks of
+    parameters and what `SET` takes as an unquoted value.
 - **Connection limits** (`connection-limits.yaml`): with 100 and with 97 connections held, the
   refusals before and after authentication.
-- **175 binary values** (`binary-types.json`), among them the geometric, network, `money`,
+- **193 binary values** (`binary-types.json`), among them the geometric, network, `money`,
   bit-string, range, multirange, text search, snapshot and object identifier types and their
   arrays: converted to the bytes the reference sent, and received as such by `tokio-postgres`
   for the types it knows.
@@ -282,15 +299,14 @@ commands and what each value comes from. Verified, in process and without Docker
 Reproduce: `cargo test`. With the reference up (`lab/up.sh postgres-18.7`) and the lab binary
 built (`RSH_LAB_BIN`): `RSH_PG_LIVE=1 cargo test --test captured_postgres_18_7 live`.
 
-**Statement families** (`generalise.yaml`, 73 patterns): role, database, privilege, extension,
-function, `DO`, `ALTER SYSTEM`, server file, large object and `pg_sleep` statements with other
-names get the answer captured for one of them. The answers are captured; which statements form
-a family is a judgement. What a family cannot know: whether an object the statement names
-exists (`DROP ROLE nosuchrole` of another name succeeds, `ALTER SYSTEM SET` accepts any
-parameter name), whether a file exists (other than under `/root`, every unrecorded path is "No
-such file or directory"), `IF NOT EXISTS` notices, what a `DO` block or function body does (no
-notice or error from inside it), the lower-casing of an unquoted name in an error text, and time
-(`pg_sleep` answers at once).
+**Statement families** (`generalise.yaml`, 67 patterns): role, database, privilege, extension,
+function, `DO`, `ALTER SYSTEM`, refused server file calls, large object and `pg_sleep`
+statements with other names get the answer captured for one of them. The answers are captured;
+which statements form a family is a judgement. What a family cannot know: whether an object the
+statement names exists (`DROP ROLE nosuchrole` of another name succeeds, `ALTER SYSTEM SET`
+accepts any parameter name), `IF NOT EXISTS` notices, what a `DO` block or function body does
+(no notice or error from inside it), the lower-casing of an unquoted name in an error text, and
+time (`pg_sleep` answers at once).
 
 **How statements are answered** with this persona:
 
@@ -298,6 +314,7 @@ notice or error from inside it), the lower-casing of an unquoted name in an erro
 |---|---|---|
 | Exact, recorded | `SELECT version()`, `current_user`, `current_database()`, `user, session_user`, `SELECT datname FROM pg_database`, `SELECT 1`, `SHOW ALL`, the psql, `pg_dump` and sqlmap catalogue queries, the statements of the sessions above | `exchanges.yaml`, per role where the roles differ |
 | Family (heuristic) | The statement families above | `generalise.yaml` through `exchanges.yaml` |
+| Recorded files | `pg_read_file`, `pg_read_binary_file`, `pg_ls_dir`, `lo_import` by a superuser, for the paths the recordings decide | `exchanges.yaml` `server_files` |
 | Exact, engine and persona | `SET` / `RESET` / `SHOW` of the settings, role switches, cursors, transaction verbs and options, read-only and in-block refusals, lexical errors, failed-transaction errors, extended-protocol errors, COPY FROM STDIN, connection limits, protocol errors | `persona.yaml`, `exchanges.yaml` `session` |
 | Heuristic | Any other statement: `ERROR 42601 syntax error at or near "<first word>"` (the reference's answer to `SELEC 1`), or at end of input for one that stops short; the classifier (`heuristics/postgres.yaml`) | `persona.yaml` `miss`; wrong for valid SQL |
 | Not covered (twin) | Every other valid SQL, tables the client creates, large-object state | reported as `miss` events |
@@ -330,16 +347,23 @@ result is sent at Parse.
   responder, and only when the persona defines `query_canceled`.
 - Savepoints and two-phase commit: `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, `PREPARE
   TRANSACTION` and `COMMIT`/`ROLLBACK PREPARED` are misses; without a twin the error fails the
-  block.
-- `SET`: values of settings without a `check` or `keywords` are stored as sent. The reference's
-  reserved words are not refused as values (`SET work_mem = select`), and `SET client_encoding`
-  does not convert the text the engine sends.
+  block (inside a block, the two `PREPARED` commands get the reference's refusal).
+- `SET`: values of settings without a `check` or `keywords` are stored as sent, and
+  `SET client_encoding` does not convert the text the engine sends. `client_min_messages` below
+  `warning` sends no debug messages. `lc_*` take a locale name with non-ASCII characters, which
+  the reference refuses with a warning.
 - A read-only transaction does not refuse a `DO` block that writes. A statement in a
   multi-statement `Query` that stops short is found only if it is the one missed.
 - Cursors: rows are materialised from the declared query's answer (bounded by the responder's
   rows); `pg_cursors` lists them in declaration order; `WHERE CURRENT OF` knows plain
   single-table scans, and which sorts an index serves from the persona (a reference that has
-  analysed the table may plan a sort instead, and refuse).
+  analysed the table may plan a sort instead, and refuse). A deleted row is remembered by the
+  values the cursor read, so a cursor with other columns does not see it as the same row.
+  Whether a cursor without `SCROLL` can go back is judged from the words of its query, not a
+  plan (a view such as `pg_roles` differs).
+- Server files: what was recorded at capture (`postmaster.pid` keeps that run's process id and
+  start time). `lo_import` stores nothing, and without an object identifier answers the
+  captured one each time.
 - Connection limits count one persona object: decoys that share it share the slots, and
   `reserved_connections` above 0 is not modelled.
 - Catalog answers are those of the captured database: `pg_dumpall` of the other databases gets
@@ -348,7 +372,10 @@ result is sent at Parse.
   Kerberos tokens are captured, not answered (no acceptor in `rsh-base`).
 - OAUTHBEARER: no captured persona.
 - Replication: no WAL, `START_REPLICATION` and `BASE_BACKUP` stream nothing; the recorded
-  commands answer as on the reference, others are misses.
+  commands answer as on the reference, others are misses. So `pg_receivewal` and
+  `pg_basebackup` get as far as `IDENTIFY_SYSTEM` and then an error no server would send
+  (`cannot execute SQL commands in WAL sender for physical replication`), including for
+  `CREATE_REPLICATION_SLOT` with a name other than the recorded ones.
 - Binary conversion: `money` in the en_US format only; object identifier types (`regclass`, …)
   only from a number or `-` (a name needs the catalog: record `binary_hex`); no composite or
   anonymous record types.

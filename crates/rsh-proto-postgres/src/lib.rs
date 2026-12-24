@@ -40,6 +40,7 @@ pub mod responder;
 mod scan;
 pub mod scram;
 pub mod secrets;
+pub mod serverfiles;
 mod session;
 mod slots;
 pub mod sqltok;
@@ -81,11 +82,66 @@ pub use responder::{
     FunctionAnswer, FunctionRequest, MissResponder, QueryPath, QueryRequest, QueryResponder,
     RecordedResponder, SessionState, ShowColumnName, Statement, StatementResult, TxStatus,
 };
+pub use serverfiles::{FileContent, FileError, FileFunction, ServerFiles};
 pub use txmodes::{ColumnType, StatementRule, TransactionConfig};
 pub use upload::{
     MemoryUploadSink, NullUploadSink, SinkError, StoredUpload, UploadMeta, UploadOrigin,
     UploadOutcome, UploadSink, UploadWriter,
 };
+
+/// Where the engine's parser refuses a query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParserRefusal {
+    /// Character position of the error, from 1.
+    pub position: usize,
+    /// The query stops short: the error is "at end of input".
+    pub at_end: bool,
+    /// A lexical error or unbalanced parentheses: reported whatever a responder says.
+    pub always: bool,
+}
+
+/// Where the engine answers this query with a parse error of its own: a lexical error or
+/// unbalanced parentheses (reported without asking a responder), or a single statement that
+/// stops short or holds a token that cannot be there (reported when nothing answers it).
+/// Descriptors derived from captures leave such statements to the engine: recorded under a
+/// normalised text, the refusal of one spelling would also answer a valid one.
+pub fn parser_refusal(query: &str) -> Option<ParserRefusal> {
+    let bytes = query.as_bytes();
+    let position = |at: usize| {
+        let before = bytes.get(..at).unwrap_or(bytes);
+        before.iter().filter(|b| (**b & 0xc0) != 0x80).count() + 1
+    };
+    if let Some(found) = scan::check(bytes, true) {
+        return Some(ParserRefusal {
+            position: position(found.start),
+            at_end: found.problem == scan::Problem::EndOfInput,
+            always: true,
+        });
+    }
+    let dialect = sqltok::Dialect::POSTGRES;
+    let toks = sqltok::tokenize(bytes, &dialect, 10_000);
+    let spans = sqltok::split_statements(bytes, &toks, &dialect);
+    let [span] = spans.as_slice() else {
+        return None;
+    };
+    let statement = bytes.get(span.text.clone())?;
+    let toks = sqltok::tokenize(statement, &dialect, 10_000);
+    let (at, at_end) = match scan::stops_short(&toks.tokens)? {
+        scan::Short::At(i) => (span.text.start + toks.tokens.get(i)?.span.start, false),
+        scan::Short::End => {
+            let rest = bytes.get(span.text.end..).unwrap_or_default();
+            match rest.iter().position(|b| !b.is_ascii_whitespace()) {
+                Some(i) if rest.get(i) == Some(&b';') => (span.text.end + i, false),
+                _ => (bytes.len(), true),
+            }
+        }
+    };
+    Some(ParserRefusal {
+        position: position(at),
+        at_end,
+        always: false,
+    })
+}
 
 /// Service name passed to [`rsh_base::AuthPolicy`].
 pub const SERVICE: &str = "postgresql";

@@ -38,7 +38,7 @@ use crate::responder::{
 use crate::scan;
 use crate::scram::{self, Cbind, ScramError};
 use crate::secrets::{self, Reports as _};
-use crate::sqltok::{Dialect, normalize, split_statements, tokenize};
+use crate::sqltok::{Dialect, join_continued, normalize, split_statements, tokenize};
 use crate::upload::{UploadMeta, UploadOrigin, UploadStream};
 use crate::{PgSummary, SERVICE};
 
@@ -118,7 +118,12 @@ struct TxChanges {
     roles_before: Option<SavedRoles>,
     /// Session-level roles overridden by `SET LOCAL`.
     roles_local: Option<SavedRoles>,
+    /// Rows deleted `WHERE CURRENT OF` a cursor, by table.
+    deleted: Vec<(String, Vec<Cell>)>,
 }
+
+/// Most rows remembered as deleted.
+const MAX_DELETED_ROWS: usize = 1024;
 
 /// Which deadline a wait is bounded by.
 #[derive(Clone, Copy)]
@@ -202,6 +207,8 @@ pub(crate) struct Session {
     tx: TxChanges,
     /// A query ran in the current block: the isolation level and read-write mode are fixed.
     queried: bool,
+    /// Notices about startup options, sent after `AuthenticationOk`.
+    startup_notices: Vec<Vec<(u8, String)>>,
     /// The values the client was last told (`ParameterStatus`), by setting name.
     reported: HashMap<String, String>,
     /// The query string being run has several statements: they share an implicit block.
@@ -268,6 +275,7 @@ impl Session {
             cancel_pending: false,
             tx: TxChanges::default(),
             queried: false,
+            startup_notices: Vec::new(),
             reported: HashMap::new(),
             multi_statement: false,
             auth_oversize_error: None,
@@ -638,7 +646,22 @@ impl Session {
         let Some(check) = &s.check else {
             return Ok(v.to_owned());
         };
-        check.canonical(v).map_err(|r| {
+        let shown = check.canonical(v).map(|shown| {
+            let number = shown.parse::<f64>().ok();
+            let above = check.ignored_above.as_deref();
+            let ignored = above
+                .and_then(|m| m.parse::<f64>().ok())
+                .is_some_and(|m| number.is_some_and(|n| n > m));
+            // A value that is not kept leaves the persona's, or what was there.
+            if check.write_only || (check.zero_default && number == Some(0.0)) {
+                s.value.render(&|n, a| self.var(n, a, &[]))
+            } else if ignored {
+                self.state.setting(&s.name).unwrap_or_default().to_owned()
+            } else {
+                shown
+            }
+        });
+        shown.map_err(|r| {
             let mut vars = r.vars;
             vars.push(("name".to_owned(), s.name.clone()));
             if !vars.iter().any(|(n, _)| n == "value") {
@@ -646,6 +669,32 @@ impl Session {
             }
             (r.key, vars)
         })
+    }
+
+    /// The notice of a value that is cut to the parameter's longest.
+    fn truncation_notice(&self, s: &Setting, value: &str) -> Option<Vec<(u8, String)>> {
+        let check = s.check.as_ref()?;
+        let kept = check.truncated(value)?;
+        let spec = self.persona.errors.get(check.truncated_notice.as_ref()?)?;
+        Some(self.render_spec(
+            spec,
+            &[("value", value.to_owned()), ("word", kept.to_owned())],
+        ))
+    }
+
+    /// Adds the notice of a `SET` whose value is cut.
+    fn with_truncation_notice(&self, answer: &mut Answer) {
+        if let Answer::Results(rs) = answer
+            && let Some(r) = rs.first_mut()
+            && r.source == "session:set"
+            && r.error.is_none()
+            && let Some(Effect::Set { name, value } | Effect::SetLocal { name, value }) =
+                r.effects.first()
+            && let Some(s) = self.persona.setting(name)
+            && let Some(notice) = value.as_ref().and_then(|v| self.truncation_notice(s, v))
+        {
+            r.notices.push(notice);
+        }
     }
 
     /// The value of a `SET` statement as the parameter's type reads its tokens (quoting of
@@ -1202,6 +1251,9 @@ impl Session {
                         startup_fail = Some((key, vec![("name".to_owned(), s.name.clone())]));
                         continue;
                     }
+                    if let Some(notice) = self.truncation_notice(s, &v) {
+                        self.startup_notices.push(notice);
+                    }
                     let v = match self.checked_value(s, &v) {
                         Ok(v) => v,
                         Err((key, vars)) => {
@@ -1333,6 +1385,9 @@ impl Session {
                 vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
             return Err(self.fail(&key, &v).await);
         }
+        for notice in std::mem::take(&mut self.startup_notices) {
+            self.out.fields(b'N', &notice);
+        }
         for e in &persona.startup.parameter_status {
             let v = e.value.render(&|n, a| self.var(n, a, &[]));
             self.out.parameter_status(&e.name, &v);
@@ -1430,11 +1485,14 @@ impl Session {
 
     /// The persona's refusal of a write in a read-only transaction, or of a statement that
     /// may not run in a block.
-    fn transaction_refusal(&self, st: &Statement) -> Option<Answer> {
+    fn transaction_refusal(&self, st: &Statement, unanswered: bool) -> Option<Answer> {
         let t = self.persona.transactions.as_ref()?;
         let rule = |key: &Option<String>, rules: &[crate::txmodes::StatementRule]| {
             let key = key.clone()?;
-            let r = rules.iter().find(|r| r.matches(&st.tokens))?;
+            let r = rules
+                .iter()
+                .filter(|r| r.unanswered == unanswered)
+                .find(|r| r.matches(&st.tokens, &t.skip_words))?;
             Some((key, r.clone()))
         };
         let read_only = self.state.setting("transaction_read_only") == Some("on");
@@ -1467,6 +1525,27 @@ impl Session {
                 format: 0,
             }]);
         }
+        Some(Answer::Results(vec![r]))
+    }
+
+    /// What `Parse` answers for a statement that only fails, or only reads a cursor's
+    /// position, when it is executed: a refused write, a statement that may not run in a
+    /// block, `WHERE CURRENT OF` (ext-refusals, ext-current-of).
+    fn described_only(&self, st: &Statement) -> Option<Answer> {
+        let positioned = self
+            .persona
+            .cursors
+            .as_ref()
+            .is_some_and(|c| c.current_of.is_some())
+            && cursor::current_of(&st.tokens).is_some();
+        let mut r = match self.transaction_refusal(st, false) {
+            Some(Answer::Results(rs)) => rs.into_iter().next()?,
+            _ if positioned => cursor_result("session:current_of"),
+            _ => return None,
+        };
+        r.error = None;
+        r.completion = Completion::None;
+        r.param_types = Some(Vec::new());
         Some(Answer::Results(vec![r]))
     }
 
@@ -2317,7 +2396,8 @@ impl Session {
     // -----------------------------------------------------------------------------------------
 
     fn statement(&self, text: &[u8]) -> (Statement, bool) {
-        let toks = tokenize(text, &D, self.persona.limits.max_tokens);
+        let mut toks = tokenize(text, &D, self.persona.limits.max_tokens);
+        join_continued(text, &mut toks.tokens, &D);
         let partial = toks.truncated || toks.unterminated;
         let normalized = normalize(&toks.tokens, &D, false);
         let normalized_literals = normalize(&toks.tokens, &D, true);
@@ -2744,13 +2824,14 @@ impl Session {
                 return Answer::Miss;
             }
         }
-        if !whole
-            && !physical
-            && path != QueryPath::Parse
-            && self.state.transaction != TxStatus::Failed
-            && let Some(a) = self.transaction_refusal(st)
-        {
-            return a;
+        if !whole && !physical && self.state.transaction != TxStatus::Failed {
+            if path != QueryPath::Parse {
+                if let Some(a) = self.transaction_refusal(st, false) {
+                    return a;
+                }
+            } else if let Some(a) = self.described_only(st) {
+                return a;
+            }
         }
         if !whole && !physical {
             if let Some(a) = self.role_answer(path, st) {
@@ -2764,6 +2845,15 @@ impl Session {
             Some(a) => a,
             None => return Answer::Results(vec![canceled_result()]),
         };
+        // Refusals that leave the statement to the responder first.
+        if matches!(answer, Answer::Miss)
+            && !whole
+            && !physical
+            && self.state.transaction != TxStatus::Failed
+            && let Some(refusal) = self.transaction_refusal(st, true)
+        {
+            return refusal;
+        }
         if physical
             && let Answer::Results(rs) = &answer
             && rs
@@ -2783,6 +2873,7 @@ impl Session {
         }
         if !whole && path != QueryPath::Parse {
             self.flatten_set(&mut answer, st);
+            self.with_truncation_notice(&mut answer);
             answer = self.with_set_local_notice(answer, st);
             if let Answer::Results(rs) = &mut answer
                 && let Some(notice) = self.set_transaction_notice(st)
@@ -2845,10 +2936,10 @@ impl Session {
     // Cursors
     // -----------------------------------------------------------------------------------------
 
-    /// Answers `DECLARE`, `FETCH`, `MOVE` and `CLOSE` when the persona keeps cursors.
     /// `UPDATE` / `DELETE … WHERE CURRENT OF` by a superuser, from the engine's cursor.
-    fn positioned(&self, path: QueryPath, st: &Statement) -> Option<Answer> {
-        let cfg = self.persona.cursors.as_ref()?.current_of.as_ref()?;
+    fn positioned(&mut self, path: QueryPath, st: &Statement) -> Option<Answer> {
+        let persona = self.persona.clone();
+        let cfg = persona.cursors.as_ref()?.current_of.as_ref()?;
         let c = cursor::current_of(&st.tokens)?;
         if path == QueryPath::Parse || !self.is_superuser() {
             return None;
@@ -2876,15 +2967,22 @@ impl Session {
                         .is_some_and(|columns| columns.contains(column))
                 }) =>
             {
-                if open.pos == 0 || open.pos > open.rows.len() {
-                    r.error = Some(failed(&cfg.not_positioned_error));
-                } else {
-                    let tag = if c.delete {
-                        &cfg.delete_tag
+                let current = open.pos.checked_sub(1).and_then(|i| open.rows.get(i));
+                if let Some(row) = current {
+                    let row = (table, row.clone());
+                    let gone = self.tx.deleted.contains(&row);
+                    let (tag, of_gone) = if c.delete {
+                        (&cfg.delete_tag, &cfg.gone_delete_tag)
                     } else {
-                        &cfg.update_tag
+                        (&cfg.update_tag, &cfg.gone_update_tag)
                     };
+                    let tag = of_gone.as_ref().filter(|_| gone).unwrap_or(tag);
                     r.completion = Completion::Tag(tag.clone());
+                    if c.delete && !gone && self.tx.deleted.len() < MAX_DELETED_ROWS {
+                        self.tx.deleted.push(row);
+                    }
+                } else {
+                    r.error = Some(failed(&cfg.not_positioned_error));
                 }
             }
             _ => r.error = Some(failed(&cfg.not_updatable_error)),
@@ -2997,6 +3095,7 @@ impl Session {
         Some(Answer::Results(vec![r]))
     }
 
+    /// Answers `DECLARE`, `FETCH`, `MOVE` and `CLOSE` when the persona keeps cursors.
     async fn cursor_answer(
         &mut self,
         path: QueryPath,
@@ -3121,7 +3220,12 @@ impl Session {
                     rows: r.rows,
                     tag,
                     binary: d.binary,
-                    scroll: d.scroll.unwrap_or(cfg.scroll_by_default),
+                    scroll: d.scroll.unwrap_or_else(|| {
+                        cfg.scroll_by_default && {
+                            let max = self.persona.limits.max_tokens;
+                            cursor::reads_backward(&tokenize(inner.raw.as_bytes(), &D, max).tokens)
+                        }
+                    }),
                     hold: d.hold,
                 });
                 Some(Answer::Results(vec![ok]))
@@ -3466,30 +3570,39 @@ impl Session {
         self.problem_error(found, query)
     }
 
-    /// The persona's error for a statement that nothing answers and that stops short: the
-    /// statement ends at `end` of `query`.
+    /// The persona's error for a statement that nothing answers and that stops short or
+    /// holds a token that cannot be there: the statement is `span` of `query`.
     fn short_statement(
         &self,
         query: &[u8],
-        end: usize,
+        span: std::ops::Range<usize>,
         st: &Statement,
     ) -> Option<(String, Vec<(&'static str, String)>)> {
-        if !scan::stops_short(&st.tokens) {
-            return None;
-        }
-        // What follows the statement is where the parser gives up: a `;`, or the end.
-        let rest = query.get(end..).unwrap_or_default();
-        let found = match rest.iter().position(|b| !b.is_ascii_whitespace()) {
-            Some(i) if rest.get(i) == Some(&b';') => scan::Found {
-                problem: scan::Problem::Syntax,
-                start: end + i,
-                end: end + i + 1,
-            },
-            _ => scan::Found {
-                problem: scan::Problem::EndOfInput,
-                start: query.len(),
-                end: query.len(),
-            },
+        let found = match scan::stops_short(&st.tokens)? {
+            scan::Short::At(i) => {
+                let token = st.tokens.get(i)?;
+                scan::Found {
+                    problem: scan::Problem::Syntax,
+                    start: span.start.saturating_add(token.span.start),
+                    end: span.start.saturating_add(token.span.end),
+                }
+            }
+            // What follows the statement is where the parser gives up: a `;`, or the end.
+            scan::Short::End => {
+                let rest = query.get(span.end..).unwrap_or_default();
+                match rest.iter().position(|b| !b.is_ascii_whitespace()) {
+                    Some(i) if rest.get(i) == Some(&b';') => scan::Found {
+                        problem: scan::Problem::Syntax,
+                        start: span.end + i,
+                        end: span.end + i + 1,
+                    },
+                    _ => scan::Found {
+                        problem: scan::Problem::EndOfInput,
+                        start: query.len(),
+                        end: query.len(),
+                    },
+                }
+            }
         };
         self.problem_error(found, query)
     }
@@ -3583,7 +3696,7 @@ impl Session {
                 Answer::Miss => {
                     self.record_miss(QueryPath::Simple, &st, Vec::new());
                     self.record_statement(QueryPath::Simple, &st, c, StatementOutcome::Miss);
-                    match self.short_statement(&q, span.text.end, &st) {
+                    match self.short_statement(&q, span.text.clone(), &st) {
                         Some((key, vars)) => {
                             self.put_error(&key, &vars);
                             self.on_error();
@@ -3789,6 +3902,14 @@ impl Session {
                             && let Err((key, vars)) = self.checked_value(s, v)
                         {
                             return Some(ErrorOut::Persona { key, vars });
+                        }
+                        if value.is_none()
+                            && let Some(key) = s.check.as_ref().and_then(|c| c.reset_error.clone())
+                        {
+                            return Some(ErrorOut::Persona {
+                                key,
+                                vars: vec![("name".into(), s.name.clone())],
+                            });
                         }
                     }
                 }
@@ -4394,8 +4515,8 @@ impl Session {
             Answer::Miss => {
                 self.record_miss(QueryPath::Parse, &st, Vec::new());
                 self.record_statement(QueryPath::Parse, &st, c, StatementOutcome::Miss);
-                let end = spans.first().map_or(query.len(), |s| s.text.end);
-                if let Some((key, vars)) = self.short_statement(&query, end, &st) {
+                let span = spans.first().map_or(0..query.len(), |s| s.text.clone());
+                if let Some((key, vars)) = self.short_statement(&query, span, &st) {
                     return self.ext_error(&key, &vars).await;
                 }
                 let vars = self.miss_vars(Some(&st));
@@ -4895,7 +5016,6 @@ fn copy_is_csv(tokens: &[crate::sqltok::Token]) -> bool {
         })
 }
 
-/// Result skeleton of a cursor statement.
 /// The characteristics a transaction has, as the suffixes of their setting names.
 const TX_CHARACTERISTICS: [&str; 3] = ["isolation", "read_only", "deferrable"];
 
@@ -4915,6 +5035,7 @@ fn on_off(b: bool) -> String {
     if b { "on" } else { "off" }.to_owned()
 }
 
+/// Result skeleton of a cursor statement.
 fn cursor_result(source: &str) -> StatementResult {
     StatementResult {
         source: source.to_owned(),

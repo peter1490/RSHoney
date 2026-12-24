@@ -1,5 +1,5 @@
 {
- "provenance": {"reference": "postgres-18.7", "image": "postgres:18.7-alpine3.25@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58", "date": "2026-12-21", "command": "SELECT '<input>'::<type> over the extended protocol, once with result format 0 and once with 1; the tsvector, tsquery, xml[], reg* and snapshot values were added on 2026-12-23 from the same image"},
+ "provenance": {"reference": "postgres-18.7", "image": "postgres:18.7-alpine3.25@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58", "date": "2026-12-21", "command": "SELECT '<input>'::<type> over the extended protocol, once with result format 0 and once with 1; the tsvector, tsquery, xml[], reg* and snapshot values were added on 2026-12-23 from the same image; dates and timestamps before year 1 and past year 9999 and the numeric infinities were added on 2026-12-24"},
  "values": [
   {"type": "point", "oid": 600, "input": "(1.5,-2)", "text": "(1.5,-2)", "binary": "3ff8000000000000c000000000000000"},
   {"type": "point", "oid": 600, "input": "(0,0)", "text": "(0,0)", "binary": "00000000000000000000000000000000"},
@@ -175,6 +175,24 @@
   {"type": "tsquery", "oid": 3615, "input": "!(!a <-> b)", "text": "!( !'a' <-> 'b' )", "binary": "00000005020102040001010000620002010100006100"},
   {"type": "tsquery", "oid": 3615, "input": "'x y':*ABCD | 'z':D", "text": "'x y':*ABCD | 'z':D", "binary": "0000000302030101007a00010f0178207900"},
   {"type": "tsvector", "oid": 3614, "input": "'a:b' 'c''' '(' '&'", "text": "'&' '(' 'a:b' 'c'''", "binary": "000000042600000028000000613a620000006327000000"},
-  {"type": "tsquery", "oid": 3615, "input": "a | b | c", "text": "'a' | 'b' | 'c'", "binary": "0000000502030100006300020301000062000100006100"}
+  {"type": "tsquery", "oid": 3615, "input": "a | b | c", "text": "'a' | 'b' | 'c'", "binary": "0000000502030100006300020301000062000100006100"},
+  {"type": "date", "oid": 1082, "input": "0001-01-01 BC", "text": "0001-01-01 BC", "binary": "fff4da8b"},
+  {"type": "date", "oid": 1082, "input": "0001-12-31 BC", "text": "0001-12-31 BC", "binary": "fff4dbf8"},
+  {"type": "date", "oid": 1082, "input": "0002-03-04 BC", "text": "0002-03-04 BC", "binary": "fff4d95c"},
+  {"type": "date", "oid": 1082, "input": "4713-01-01 BC", "text": "4713-01-01 BC", "binary": "ffda97cd"},
+  {"type": "date", "oid": 1082, "input": "10000-01-01", "text": "10000-01-01", "binary": "002c95d4"},
+  {"type": "date", "oid": 1082, "input": "5874897-12-31", "text": "5874897-12-31", "binary": "7fda970c"},
+  {"type": "timestamp", "oid": 1114, "input": "0001-01-01 00:00:00 BC", "text": "0001-01-01 00:00:00 BC", "binary": "ff1fc63d1bb12000"},
+  {"type": "timestamp", "oid": 1114, "input": "0044-03-15 12:30:45.5 BC", "text": "0044-03-15 12:30:45.5 BC", "binary": "ff1af9e96946e860"},
+  {"type": "timestamp", "oid": 1114, "input": "10000-01-01 00:00:00", "text": "10000-01-01 00:00:00", "binary": "0380e70b913b8000"},
+  {"type": "timestamptz", "oid": 1184, "input": "0001-01-01 00:00:00 BC", "text": "0001-01-01 00:00:00+00 BC", "binary": "ff1fc63d1bb12000"},
+  {"type": "timestamptz", "oid": 1184, "input": "0044-03-15 12:30:45.5 BC", "text": "0044-03-15 12:30:45.5+00 BC", "binary": "ff1af9e96946e860"},
+  {"type": "timestamptz", "oid": 1184, "input": "10000-01-01 00:00:00", "text": "10000-01-01 00:00:00+00", "binary": "0380e70b913b8000"},
+  {"type": "numeric", "oid": 1700, "input": "NaN", "text": "NaN", "binary": "00000000c0000000"},
+  {"type": "numeric", "oid": 1700, "input": "Infinity", "text": "Infinity", "binary": "00000000d0000020"},
+  {"type": "numeric", "oid": 1700, "input": "-Infinity", "text": "-Infinity", "binary": "00000000f0000020"},
+  {"type": "numeric[]", "oid": 1231, "input": "{Infinity,-Infinity,NaN,1.5}", "text": "{Infinity,-Infinity,NaN,1.5}", "binary": "0000000100000000000006a400000004000000010000000800000000d00000200000000800000000f00000200000000800000000c00000000000000c000200000000000100011388"},
+  {"type": "daterange", "oid": 3912, "input": "[0001-01-01 BC,0001-01-02 BC)", "text": "[\"0001-01-01 BC\",\"0001-01-02 BC\")", "binary": "0200000004fff4da8b00000004fff4da8c"},
+  {"type": "date[]", "oid": 1182, "input": "{0001-01-01 BC,10000-01-01}", "text": "{\"0001-01-01 BC\",10000-01-01}", "binary": "00000001000000000000043a000000020000000100000004fff4da8b00000004002c95d4"}
  ]
 }

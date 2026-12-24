@@ -150,7 +150,10 @@ pub fn text_to_binary(oid: u32, text: &[u8]) -> Option<Vec<u8>> {
         1082 => match s {
             "infinity" => Some(i32::MAX),
             "-infinity" => Some(i32::MIN),
-            _ => days_since_2000(s),
+            _ => {
+                let (date, bc) = era(s);
+                days_since_2000(date, bc).and_then(|d| i32::try_from(d).ok())
+            }
         }
         .map(|d| d.to_be_bytes().to_vec()),
         // timestamp / timestamptz: microseconds since 2000-01-01 00:00:00 UTC
@@ -234,18 +237,19 @@ fn timetz_binary(s: &str) -> Option<Vec<u8>> {
 fn numeric_binary(s: &str) -> Option<Vec<u8>> {
     const POS: u16 = 0x0000;
     const NEG: u16 = 0x4000;
-    let special = |sign: u16| {
+    // The infinities carry a display scale of 32 (binary-types).
+    let special = |sign: u16, dscale: i16| {
         let mut v = Vec::with_capacity(8);
         v.extend_from_slice(&0i16.to_be_bytes());
         v.extend_from_slice(&0i16.to_be_bytes());
         v.extend_from_slice(&sign.to_be_bytes());
-        v.extend_from_slice(&0i16.to_be_bytes());
+        v.extend_from_slice(&dscale.to_be_bytes());
         v
     };
     match s {
-        "NaN" => return Some(special(0xC000)),
-        "Infinity" => return Some(special(0xD000)),
-        "-Infinity" => return Some(special(0xF000)),
+        "NaN" => return Some(special(0xC000, 0)),
+        "Infinity" => return Some(special(0xD000, 32)),
+        "-Infinity" => return Some(special(0xF000, 32)),
         _ => {}
     }
     let (sign, body) = match s.strip_prefix('-') {
@@ -735,22 +739,53 @@ pub(crate) fn parse_float(s: &str) -> Option<f64> {
     }
 }
 
-/// Days from 2000-01-01 to `YYYY-MM-DD`.
-fn days_since_2000(s: &str) -> Option<i32> {
-    let mut it = s.get(..10)?.split('-');
-    let y: i32 = it.next()?.parse().ok()?;
-    let m: u8 = it.next()?.parse().ok()?;
-    let d: u8 = it.next()?.parse().ok()?;
-    let month = time::Month::try_from(m).ok()?;
-    let date = time::Date::from_calendar_date(y, month, d).ok()?;
-    let epoch = time::Date::from_calendar_date(2000, time::Month::January, 1).ok()?;
-    i32::try_from((date - epoch).whole_days()).ok()
+/// A date or timestamp text without its ` BC` suffix, and whether it had one.
+fn era(s: &str) -> (&str, bool) {
+    s.strip_suffix(" BC")
+        .map_or((s, false), |rest| (rest, true))
 }
 
-/// `YYYY-MM-DD HH:MM:SS[.ffffff][±HH[:MM]]` to microseconds since 2000-01-01 UTC.
+/// Days from 2000-01-01 to `YYYY-MM-DD` of the proleptic Gregorian calendar. The year has
+/// four to seven digits, and before year 1 it counts back from 1 BC.
+fn days_since_2000(s: &str, bc: bool) -> Option<i64> {
+    let number = |t: &str, digits: std::ops::RangeInclusive<usize>| {
+        (digits.contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| t.parse::<i64>().ok())
+            .flatten()
+    };
+    let mut it = s.split('-');
+    let written = number(it.next()?, 4..=7)?;
+    let month = number(it.next()?, 2..=2)?;
+    let day = number(it.next()?, 2..=2)?;
+    if it.next().is_some() || written == 0 {
+        return None;
+    }
+    let year = if bc { 1 - written } else { written };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let length = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + i64::from(leap),
+        _ => return None,
+    };
+    if !(1..=length).contains(&day) {
+        return None;
+    }
+    // Counted from 1 March, so that the leap day is a year's last.
+    let y = if month <= 2 { year - 1 } else { year };
+    let cycle = y.div_euclid(400);
+    let of_cycle = y.rem_euclid(400);
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let of_era = of_cycle * 365 + of_cycle / 4 - of_cycle / 100 + of_year;
+    // 730425 days lie between 1 March of year 0 and 2000-01-01.
+    Some(cycle * 146_097 + of_era - 730_425)
+}
+
+/// `YYYY-MM-DD HH:MM:SS[.ffffff][±HH[:MM]][ BC]` to microseconds since 2000-01-01 UTC.
 fn timestamp_micros(s: &str) -> Option<i64> {
-    let days = i64::from(days_since_2000(s)?);
-    let rest = s.get(11..)?;
+    let (s, bc) = era(s);
+    let (date, rest) = s.split_once(' ')?;
+    let days = days_since_2000(date, bc)?;
     let (clock, offset_secs) = match rest.find(['+', '-']) {
         Some(i) => {
             let (c, o) = rest.split_at(i);
@@ -868,10 +903,21 @@ mod tests {
         );
         assert_eq!(text_to_binary(1700, b"0.00"), numeric(0, 0, 0, 2, &[]));
         assert_eq!(text_to_binary(1700, b"NaN"), numeric(0, 0, 0xC000, 0, &[]));
+        // As the reference sends it (binary-types): the infinities have a scale of 32.
         assert_eq!(
             text_to_binary(1700, b"-Infinity"),
-            numeric(0, 0, 0xF000, 0, &[])
+            numeric(0, 0, 0xF000, 32, &[])
         );
+        // 1 BC is the year before year 1, and years past 9999 are written in full.
+        assert_eq!(
+            text_to_binary(1082, b"0001-12-31 BC"),
+            text_to_binary(1082, b"0001-01-01").map(|d| {
+                let day = i32::from_be_bytes([d[0], d[1], d[2], d[3]]) - 1;
+                day.to_be_bytes().to_vec()
+            })
+        );
+        assert_eq!(text_to_binary(1082, b"10000-02-30"), None);
+        assert_eq!(text_to_binary(1082, b"0000-01-01"), None);
         assert_eq!(text_to_binary(1700, b"1.2.3"), None);
         assert_eq!(text_to_binary(1700, b"-"), None);
         // A type without a conversion (PostgreSQL itself sends no binary `aclitem`).

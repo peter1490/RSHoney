@@ -36,6 +36,11 @@ pub struct Dialect {
     pub compound_bodies: bool,
     /// `?` is a positional parameter (MySQL); otherwise it is an operator character.
     pub question_params: bool,
+    /// A longer operator does not end in `+` or `-` unless it also holds one of
+    /// `~ ! @ # ^ & | ` ? %`, so `=-1` is `=` and `-1` (PostgreSQL).
+    pub split_trailing_sign: bool,
+    /// Two strings with only white space and a line break between them are one string.
+    pub join_continued_strings: bool,
     /// Character used to re-quote identifiers in normalised text.
     pub identifier_quote: char,
 }
@@ -56,6 +61,8 @@ impl Dialect {
         executable_comments: false,
         compound_bodies: false,
         question_params: false,
+        split_trailing_sign: true,
+        join_continued_strings: true,
         identifier_quote: '"',
     };
 
@@ -74,6 +81,8 @@ impl Dialect {
         executable_comments: true,
         compound_bodies: true,
         question_params: true,
+        split_trailing_sign: false,
+        join_continued_strings: false,
         identifier_quote: '`',
     };
 }
@@ -295,6 +304,9 @@ impl Lexer<'_, '_> {
                     if self.pos == start {
                         self.pos += 1;
                     }
+                    if self.dialect.split_trailing_sign {
+                        self.pos = self.without_trailing_sign(start, self.pos);
+                    }
                     let v = self.lossy(start..self.pos);
                     self.push(TokenKind::Operator, start, v)
                 }
@@ -308,6 +320,24 @@ impl Lexer<'_, '_> {
                 return;
             }
         }
+    }
+
+    /// Where the operator of `start..end` ends: trailing `+` and `-` are left for the next
+    /// token unless an earlier character can only belong to an operator.
+    fn without_trailing_sign(&self, start: usize, end: usize) -> usize {
+        let sign = |i: usize| matches!(self.at(i), Some(b'+' | b'-'));
+        if end <= start + 1 || !sign(end - 1) {
+            return end;
+        }
+        let special = |i: usize| self.at(i).is_some_and(|c| b"~!@#^&|`?%".contains(&c));
+        if (start..end - 1).any(special) {
+            return end;
+        }
+        let mut end = end;
+        while end > start + 1 && sign(end - 1) {
+            end -= 1;
+        }
+        end
     }
 
     fn comment_starts_at(&self, i: usize) -> bool {
@@ -774,8 +804,59 @@ pub fn normalize(tokens: &[Token], dialect: &Dialect, literals: bool) -> String 
 
 /// Tokenises and normalises `text` in one step.
 pub fn normalize_text(text: &str, dialect: &Dialect, literals: bool, max_tokens: usize) -> String {
-    let toks = tokenize(text.as_bytes(), dialect, max_tokens);
+    let mut toks = tokenize(text.as_bytes(), dialect, max_tokens);
+    join_continued(text.as_bytes(), &mut toks.tokens, dialect);
     normalize(&toks.tokens, dialect, literals)
+}
+
+/// Makes one token of the string literals the product reads as one: a quoted string followed
+/// by a plain one behind white space (and `--` comments) that holds a line break. Only for
+/// dialects that continue strings so ([`Dialect::join_continued_strings`]).
+pub fn join_continued(input: &[u8], tokens: &mut Vec<Token>, dialect: &Dialect) {
+    if !dialect.join_continued_strings {
+        return;
+    }
+    let quoted = |t: &Token| {
+        t.kind == TokenKind::String && input.get(t.span.start).is_some_and(|c| *c != b'$')
+    };
+    let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
+    for t in tokens.drain(..) {
+        if let Some(last) = out.last_mut()
+            && quoted(last)
+            && t.kind == TokenKind::String
+            && input.get(t.span.start) == Some(&b'\'')
+            && input
+                .get(last.span.end..t.span.start)
+                .is_some_and(joins_lines)
+        {
+            last.value.push_str(&t.value);
+            last.span.end = t.span.end;
+            continue;
+        }
+        out.push(t);
+    }
+    *tokens = out;
+}
+
+/// Whether PostgreSQL joins two strings with only `gap` between them: blanks and `--`
+/// comments, with a new line among them.
+pub(crate) fn joins_lines(mut gap: &[u8]) -> bool {
+    let mut line = false;
+    loop {
+        gap = match gap {
+            [] => return line,
+            [b'\n' | b'\r', rest @ ..] => {
+                line = true;
+                rest
+            }
+            [b' ' | b'\t' | 0x0b | 0x0c, rest @ ..] => rest,
+            [b'-', b'-', rest @ ..] => {
+                let end = rest.iter().position(|c| matches!(c, b'\n' | b'\r'));
+                rest.get(end.unwrap_or(rest.len())..).unwrap_or_default()
+            }
+            _ => return false,
+        };
+    }
 }
 
 /// Decodes hexadecimal digits (odd length: a leading `0` is assumed, as MySQL does for `0x`).

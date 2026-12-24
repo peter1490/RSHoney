@@ -28,6 +28,9 @@ pub struct TransactionConfig {
     /// Error key of a write in a read-only transaction (`{command}`).
     #[serde(default)]
     pub read_only_error: Option<String>,
+    /// Words the rules' `start` words may have between them (`OR REPLACE`, `TEMP`…).
+    #[serde(default)]
+    pub skip_words: Vec<String>,
     /// Statements refused in a read-only transaction; the first rule that matches names the
     /// command.
     #[serde(default)]
@@ -44,12 +47,23 @@ pub struct TransactionConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatementRule {
-    /// Leading words, lower case.
+    /// Leading words, lower case. Between them, the configuration's `skip_words` are passed
+    /// over, and so is a list in parentheses behind the first one (`REINDEX (VERBOSE) …`).
     #[serde(default)]
     pub start: Vec<String>,
-    /// Consecutive words that appear somewhere in the statement, lower case.
+    /// Consecutive words or operators that appear somewhere in the statement, lower case.
     #[serde(default)]
     pub has: Vec<String>,
+    /// Consecutive words or operators that must not appear.
+    #[serde(default)]
+    pub unless: Vec<String>,
+    /// Consecutive words that appear outside all parentheses (`COPY t FROM`, not the `FROM`
+    /// of a query inside them).
+    #[serde(default)]
+    pub top: Vec<String>,
+    /// Nothing but skipped words and lists in parentheses follows the `start` words.
+    #[serde(default)]
+    pub exact: bool,
     /// A function called anywhere in the statement, lower case.
     #[serde(default)]
     pub call: Option<String>,
@@ -59,6 +73,10 @@ pub struct StatementRule {
     /// (the function raises it while the row is produced).
     #[serde(default)]
     pub column: Option<ColumnType>,
+    /// The refusal is given only when the responder has no answer: another component may
+    /// model the statement.
+    #[serde(default)]
+    pub unanswered: bool,
 }
 
 /// Type of a function's result column.
@@ -71,30 +89,107 @@ pub struct ColumnType {
     pub type_size: i16,
 }
 
+/// The index behind the list in parentheses that opens at `i`, or `i` if none does.
+fn past_list(toks: &[Token], i: usize) -> usize {
+    let mut depth = 0usize;
+    let mut j = i;
+    while let Some(t) = toks.get(j) {
+        if t.is_punct("(") {
+            depth = depth.saturating_add(1);
+        } else if depth == 0 {
+            return i;
+        } else if t.is_punct(")") {
+            depth -= 1;
+            if depth == 0 {
+                return j + 1;
+            }
+        }
+        j += 1;
+    }
+    i
+}
+
 impl StatementRule {
+    /// The index behind the `start` words, if the statement opens with them.
+    fn past_start(&self, toks: &[Token], skip: &[String]) -> Option<usize> {
+        let skipped = |i: usize| {
+            toks.get(i)
+                .is_some_and(|t| t.kind == TokenKind::Word && skip.contains(&t.value))
+        };
+        let mut i = 0usize;
+        for (n, word) in self.start.iter().enumerate() {
+            if n == 1 {
+                i = past_list(toks, i);
+            }
+            while n > 0 && !toks.get(i).is_some_and(|t| t.is_word(word)) && skipped(i) {
+                i += 1;
+            }
+            if !toks.get(i).is_some_and(|t| t.is_word(word)) {
+                return None;
+            }
+            i += 1;
+        }
+        Some(i)
+    }
+
     /// Every condition of the rule holds for these tokens (a rule without one never does).
-    pub(crate) fn matches(&self, toks: &[Token]) -> bool {
-        if self.start.is_empty() && self.has.is_empty() && self.call.is_none() {
-            return false;
-        }
-        let word_is = |t: Option<&Token>, w: &str| t.is_some_and(|t| t.is_word(w));
-        if !self
-            .start
-            .iter()
-            .enumerate()
-            .all(|(i, w)| word_is(toks.get(i), w))
+    pub(crate) fn matches(&self, toks: &[Token], skip: &[String]) -> bool {
+        if self.start.is_empty()
+            && self.has.is_empty()
+            && self.top.is_empty()
+            && self.call.is_none()
         {
             return false;
         }
-        if !self.has.is_empty()
-            && !toks.windows(self.has.len()).any(|at| {
-                self.has
-                    .iter()
-                    .zip(at)
-                    .all(|(w, t)| t.kind == TokenKind::Word && t.value == *w)
-            })
+        let Some(mut rest) = self.past_start(toks, skip) else {
+            return false;
+        };
+        if self.exact {
+            loop {
+                let next = past_list(toks, rest);
+                if next > rest {
+                    rest = next;
+                } else if toks.get(rest).is_some_and(|t| {
+                    t.is_punct(";") || (t.kind == TokenKind::Word && skip.contains(&t.value))
+                }) {
+                    rest += 1;
+                } else {
+                    break;
+                }
+            }
+            if rest < toks.len() {
+                return false;
+            }
+        }
+        let same = |t: &Token, w: &String| {
+            matches!(
+                t.kind,
+                TokenKind::Word | TokenKind::Operator | TokenKind::Punct
+            ) && t.value == *w
+        };
+        let run = |words: &[String], at: &[Token]| words.iter().zip(at).all(|(w, t)| same(t, w));
+        let holds = |words: &[String]| toks.windows(words.len()).any(|at| run(words, at));
+        if (!self.has.is_empty() && !holds(&self.has))
+            || (!self.unless.is_empty() && holds(&self.unless))
         {
             return false;
+        }
+        if !self.top.is_empty() {
+            let mut depth = 0usize;
+            let found = (0..toks.len()).any(|i| {
+                if toks.get(i).is_some_and(|t| t.is_punct("(")) {
+                    depth = depth.saturating_add(1);
+                } else if toks.get(i).is_some_and(|t| t.is_punct(")")) {
+                    depth = depth.saturating_sub(1);
+                }
+                depth == 0
+                    && toks
+                        .get(i..i.saturating_add(self.top.len()))
+                        .is_some_and(|at| run(&self.top, at))
+            });
+            if !found {
+                return false;
+            }
         }
         self.call.as_deref().is_none_or(|f| {
             toks.windows(2).any(|w| {
@@ -264,13 +359,37 @@ mod tests {
             has: has.iter().map(|s| (*s).to_owned()).collect(),
             call: call.map(str::to_owned),
             command: "X".into(),
-            column: None,
+            ..StatementRule::default()
         };
-        assert!(rule(&["copy"], &["from"], None).matches(&toks("COPY t FROM STDIN")));
-        assert!(!rule(&["copy"], &["from"], None).matches(&toks("COPY t TO STDOUT")));
-        assert!(rule(&["select"], &["for", "update"], None).matches(&toks("select 1 for update")));
-        assert!(rule(&[], &[], Some("nextval")).matches(&toks("select nextval ('s')")));
-        assert!(!rule(&[], &[], Some("nextval")).matches(&toks("select 'nextval('")));
-        assert!(!rule(&[], &[], None).matches(&toks("select 1")));
+        assert!(rule(&["copy"], &["from"], None).matches(&toks("COPY t FROM STDIN"), &[]));
+        assert!(!rule(&["copy"], &["from"], None).matches(&toks("COPY t TO STDOUT"), &[]));
+        assert!(
+            rule(&["select"], &["for", "update"], None).matches(&toks("select 1 for update"), &[])
+        );
+        assert!(rule(&[], &[], Some("nextval")).matches(&toks("select nextval ('s')"), &[]));
+        assert!(!rule(&[], &[], Some("nextval")).matches(&toks("select 'nextval('"), &[]));
+        assert!(!rule(&[], &[], None).matches(&toks("select 1"), &[]));
+
+        let skip = ["or", "replace", "temp", "unique"].map(str::to_owned);
+        let view = rule(&["create", "view"], &[], None);
+        assert!(view.matches(&toks("CREATE OR REPLACE TEMP VIEW v AS SELECT 1"), &skip));
+        assert!(!view.matches(&toks("CREATE OR REPLACE FUNCTION f()"), &skip));
+        let analyze = rule(&["explain", "delete"], &["analyze"], None);
+        assert!(analyze.matches(&toks("EXPLAIN (ANALYZE, BUFFERS) DELETE FROM t"), &skip));
+        let copy = StatementRule {
+            top: vec!["from".into()],
+            ..rule(&["copy"], &[], None)
+        };
+        assert!(copy.matches(&toks("COPY t (a, b) FROM STDIN"), &[]));
+        assert!(!copy.matches(&toks("COPY (SELECT a FROM t) TO STDOUT"), &[]));
+        let bare = StatementRule {
+            exact: true,
+            ..rule(&["cluster"], &[], None)
+        };
+        let skip = ["verbose".to_owned()];
+        for q in ["CLUSTER", "CLUSTER VERBOSE", "CLUSTER (VERBOSE);"] {
+            assert!(bare.matches(&toks(q), &skip), "{q}");
+        }
+        assert!(!bare.matches(&toks("CLUSTER t USING i"), &skip));
     }
 }

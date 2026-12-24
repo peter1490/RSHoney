@@ -16,7 +16,7 @@
   like: "CREATE ROLE rsh_new_role WITH LOGIN SUPERUSER PASSWORD 'p'"
   user: reporting
 - id: alter-role
-  pattern: "(?i)^alter (?:role|user) (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*) (?:(?:with|login|nologin|superuser|nosuperuser|password|encrypted|createdb|nocreatedb|createrole|nocreaterole|replication|noreplication|inherit|noinherit|in|role|admin|valid|connection|bypassrls|nobypassrls|sysid)|set|reset|in database)\\b.*$"
+  pattern: "(?i)^alter (?:role|user) (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*) (?:(?:with|login|nologin|superuser|nosuperuser|password|encrypted|createdb|nocreatedb|createrole|nocreaterole|replication|noreplication|inherit|noinherit|in|role|admin|valid|connection|bypassrls|nobypassrls|sysid)\\b.*|(?:set|reset|in database) \\S.*)$"
   like: "ALTER ROLE rsh_new_role WITH PASSWORD 'q'"
   user: postgres
 - id: alter-role-self
@@ -24,7 +24,7 @@
   like: "ALTER ROLE reporting WITH PASSWORD 'reporting-2026'"
   user: reporting
 - id: alter-role-denied
-  pattern: "(?i)^alter (?:role|user) postgres (?:(?:with|login|nologin|superuser|nosuperuser|password|encrypted|createdb|nocreatedb|createrole|nocreaterole|replication|noreplication|inherit|noinherit|in|role|admin|valid|connection|bypassrls|nobypassrls|sysid)|set|reset|in database)\\b.*$"
+  pattern: "(?i)^alter (?:role|user) postgres (?:(?:with|login|nologin|superuser|nosuperuser|password|encrypted|createdb|nocreatedb|createrole|nocreaterole|replication|noreplication|inherit|noinherit|in|role|admin|valid|connection|bypassrls|nobypassrls|sysid)\\b.*|(?:set|reset|in database) \\S.*)$"
   like: "ALTER ROLE postgres WITH PASSWORD 'q'"
   user: reporting
 - id: drop-role-self
@@ -253,31 +253,6 @@
   pattern: "(?i)^drop extension (?:if exists )?(?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*)(?:, (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*))*(?: cascade| restrict)?$"
   like: "DROP EXTENSION dblink"
   user: postgres
-- id: read-file-root
-  pattern: "(?i)^select pg_read_(?:binary_)?file\\('(/root/[^']*)'(?:, ?\\d+, ?\\d+)?(?:, ?(?:true|false))?\\)$"
-  like: "SELECT pg_read_file('/root/rshprobe')"
-  user: postgres
-  names: {"/root/rshprobe": "{match.1}"}
-- id: list-directory-root
-  pattern: "(?i)^select pg_ls_dir\\('(/root(?:/[^']*)?)'(?:, ?(?:true|false))*\\)$"
-  like: "SELECT pg_ls_dir('/root/rshprobe')"
-  user: postgres
-  names: {"/root/rshprobe": "{match.1}"}
-- id: lo-import-root
-  pattern: "(?i)^select lo_import\\('(/root/[^']*)'(?:, ?\\d+)?\\)$"
-  like: "SELECT lo_import('/root/rshprobe')"
-  user: postgres
-  names: {"/root/rshprobe": "{match.1}"}
-- id: read-file
-  pattern: "(?i)^select pg_read_(?:binary_)?file\\('([^']*)'(?:, ?\\d+, ?\\d+)?(?:, ?(?:true|false))?\\)$"
-  like: "SELECT pg_read_file('/nonexistent/rshprobe')"
-  user: postgres
-  names: {"/nonexistent/rshprobe": "{match.1}"}
-- id: list-directory
-  pattern: "(?i)^select pg_ls_dir\\('([^']*)'(?:, ?(?:true|false))*\\)$"
-  like: "SELECT pg_ls_dir('/nonexistent/rshprobe')"
-  user: postgres
-  names: {"/nonexistent/rshprobe": "{match.1}"}
 - id: read-file-denied
   pattern: "(?i)^select pg_read_file\\(.*\\)$"
   like: "SELECT pg_read_file('/etc/passwd')"
@@ -299,11 +274,6 @@
   pattern: "(?i)^select lo_unlink\\(\\d+\\)$"
   like: "SELECT lo_unlink(4242)"
   user: postgres
-- id: lo-import
-  pattern: "(?i)^select lo_import\\('([^']*)'(?:, ?\\d+)?\\)$"
-  like: "SELECT lo_import('/nonexistent/rshprobe')"
-  user: postgres
-  names: {"/nonexistent/rshprobe": "{match.1}"}
 - id: lo-import-denied
   pattern: "(?i)^select lo_import\\(.*\\)$"
   like: "SELECT lo_import('/nonexistent/rshprobe')"

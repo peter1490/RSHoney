@@ -2,6 +2,8 @@
 # (PROVENANCE.md, 2026-12-23): hidden enumeration aliases, client encoding names,
 # time zones (pg_timezone_names), text search configurations, access methods,
 # tablespaces. JSON (also valid YAML); `derive --values` overlays it on pg_settings_types.txt.
+# Limits, list elements, keywords and truncation were probed on 2026-12-24 (guc-checks,
+# guc-seed-and-zones, guc-value-limits).
 {
  "TimeZone": {
   "kind": "timezone",
@@ -605,7 +607,9 @@
    "WET",
    "Zulu",
    "posixrules"
-  ]
+  ],
+  "offset_error": "setting_timezone_offset",
+  "seconds_error": "setting_timezone_seconds"
  },
  "application_name": {
   "kind": "ascii"
@@ -619,6 +623,10 @@
    "1": "on",
    "0": "off"
   }
+ },
+ "backtrace_functions": {
+  "characters": "0123456789_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ, \n",
+  "error": "setting_invalid_character"
  },
  "client_encoding": {
   "kind": "encoding",
@@ -730,6 +738,15 @@
    "0": "off"
   }
  },
+ "createrole_self_grant": {
+  "kind": "keywords",
+  "values": [
+   "set",
+   "inherit"
+  ],
+  "error": "setting_value_keyword",
+  "list_error": "setting_list_syntax"
+ },
  "debug_parallel_query": {
   "aliases": {
    "true": "on",
@@ -745,7 +762,8 @@
   "values": [
    "heap"
   ],
-  "error": "setting_no_access_method"
+  "error": "setting_no_access_method",
+  "empty_error": "setting_empty_name"
  },
  "default_tablespace": {
   "kind": "names",
@@ -831,6 +849,9 @@
    "info": "info"
   }
  },
+ "lc_messages": {
+  "empty_error": "setting_value_check"
+ },
  "local_preload_libraries": {
   "kind": "list"
  },
@@ -843,6 +864,22 @@
   "aliases": {
    "debug": "debug2"
   }
+ },
+ "max_stack_depth": {
+  "limit": "7680",
+  "limit_error": "setting_stack_depth"
+ },
+ "output_plugin_libraries": {
+  "kind": "list"
+ },
+ "restrict_nonsystem_relation_kind": {
+  "kind": "keywords",
+  "values": [
+   "view",
+   "foreign-table"
+  ],
+  "error": "setting_value_keyword",
+  "list_error": "setting_list_syntax"
  },
  "search_path": {
   "kind": "list"
@@ -860,8 +897,44 @@
    "0": "off"
   }
  },
+ "tcp_keepalives_count": {
+  "zero_default": true,
+  "ignored_above": "127"
+ },
+ "tcp_keepalives_idle": {
+  "plain": true,
+  "zero_default": true,
+  "ignored_above": "32767"
+ },
+ "tcp_keepalives_interval": {
+  "plain": true,
+  "zero_default": true,
+  "ignored_above": "32767"
+ },
+ "tcp_user_timeout": {
+  "plain": true
+ },
  "temp_tablespaces": {
-  "kind": "list"
+  "kind": "list",
+  "items": [
+   "pg_default",
+   "pg_global"
+  ],
+  "item_error": "setting_tablespace_missing"
+ },
+ "timezone_abbreviations": {
+  "kind": "names",
+  "values": [
+   "Default",
+   "Australia",
+   "India"
+  ],
+  "exact": true,
+  "empty_error": "setting_abbreviations_empty"
+ },
+ "vacuum_buffer_usage_limit": {
+  "nonzero_min": "128",
+  "limit_error": "setting_buffer_usage_limit"
  },
  "wal_compression": {
   "aliases": {
@@ -873,5 +946,23 @@
    "0": "off",
    "on": "pglz"
   }
+ },
+ "wal_consistency_checking": {
+  "kind": "keywords",
+  "values": [
+   "heap2",
+   "heap",
+   "btree",
+   "hash",
+   "gin",
+   "gist",
+   "sequence",
+   "spgist",
+   "brin",
+   "generic",
+   "all"
+  ],
+  "error": "setting_value_keyword",
+  "list_error": "setting_list_syntax"
  }
 }

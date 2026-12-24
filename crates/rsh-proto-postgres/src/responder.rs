@@ -55,6 +55,7 @@ use crate::classify::StatementClass;
 use crate::codec::FieldDesc;
 use crate::matcher::{MatchIndex, MatchRule, StatementForms};
 use crate::persona::ErrorSpec;
+use crate::serverfiles::{self, Arg, FileAnswer, FileFunction, ServerFiles};
 use crate::sqltok::{Dialect, Token, TokenKind};
 use crate::template::{Template, render_time};
 use crate::txmodes;
@@ -839,6 +840,11 @@ pub struct SessionRules {
     pub transactions: Vec<TxRule>,
     /// Tag of a commit in a failed block.
     pub commit_in_failed_tag: String,
+    /// The product's reserved words. With them, `SET name = …` takes only what its grammar
+    /// does: words that are not reserved, strings and signed numbers, separated by commas
+    /// (guc-value-grammar). Empty: any words are taken.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reserved_words: Vec<String>,
     /// Notice for `BEGIN` inside a block.
     #[serde(default)]
     pub begin_in_block_notice: Option<ErrorSpec>,
@@ -880,6 +886,9 @@ pub struct Exchanges {
     /// Recorded function results.
     #[serde(default)]
     pub functions: Vec<FunctionSpec>,
+    /// The server's files as superusers read and list them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_files: Option<ServerFiles>,
 }
 
 fn default_max_rows() -> usize {
@@ -1260,6 +1269,36 @@ fn when_holds(w: &When, req: &QueryRequest<'_>) -> bool {
     true
 }
 
+/// The value bound to `$n`, read as the type `oid` (NULL is not answered).
+fn bound(params: Option<BoundParams<'_>>, n: usize, oid: u32) -> Option<Arg> {
+    let (values, formats) = params?;
+    let i = n.checked_sub(1)?;
+    let value = values.get(i)?.as_deref()?;
+    let format = match formats.len() {
+        0 => 0,
+        1 => *formats.first()?,
+        _ => *formats.get(i)?,
+    };
+    if format == 1 {
+        return Some(match oid {
+            16 => Arg::Bool(*value.first()? != 0),
+            20 => Arg::Integer(i64::from_be_bytes(value.try_into().ok()?)),
+            26 => Arg::Integer(u32::from_be_bytes(value.try_into().ok()?).into()),
+            _ => Arg::Text(std::str::from_utf8(value).ok()?.to_owned()),
+        });
+    }
+    let text = std::str::from_utf8(value).ok()?;
+    Some(match oid {
+        16 => Arg::Bool(match text.trim().to_ascii_lowercase().as_str() {
+            "t" | "true" | "on" | "1" | "yes" => true,
+            "f" | "false" | "off" | "0" | "no" => false,
+            _ => return None,
+        }),
+        20 | 26 => Arg::Integer(text.trim().parse().ok()?),
+        _ => Arg::Text(text.to_owned()),
+    })
+}
+
 fn simple_result(source: &str) -> StatementResult {
     StatementResult {
         source: source.to_owned(),
@@ -1298,25 +1337,67 @@ fn syntax_error(req: &QueryRequest<'_>, at: txmodes::ModeError) -> StatementResu
     r
 }
 
+/// The index of the first token that the value list of `SET name = …` cannot have there;
+/// the length when it stops short.
+fn off_grammar(toks: &[Token], reserved: &[String]) -> Option<usize> {
+    let number = |i: usize| {
+        toks.get(i)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Number | TokenKind::Hex))
+    };
+    let mut i = 0;
+    while let Some(t) = toks.get(i) {
+        if t.is_punct("-") || t.is_punct("+") {
+            i += 1;
+            if !number(i) {
+                return Some(i);
+            }
+        } else {
+            match t.kind {
+                TokenKind::Word => {
+                    let allowed = ["true", "false", "on"].iter().any(|w| t.is_word(w));
+                    if !allowed && reserved.iter().any(|w| t.is_word(w)) {
+                        return Some(i);
+                    }
+                }
+                TokenKind::QuotedIdent | TokenKind::String | TokenKind::Number | TokenKind::Hex => {
+                }
+                _ => return Some(i),
+            }
+        }
+        i += 1;
+        if toks.get(i).is_some_and(|t| !t.is_punct(",")) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Value of a `SET` statement from its tokens after `TO`/`=`.
 fn set_value(toks: &[Token]) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();
-    for t in toks {
+    let mut signed = false;
+    for (i, t) in toks.iter().enumerate() {
         if t.is_punct(",") {
             parts.push(std::mem::take(&mut cur));
             continue;
         }
-        if !cur.is_empty() {
+        // A sign belongs to the number behind it, and `+` is not written back.
+        let number = toks.get(i + 1).is_some_and(|n| n.kind == TokenKind::Number);
+        if cur.is_empty() && number && (t.is_punct("-") || t.is_punct("+")) {
+            if t.is_punct("-") {
+                cur.push('-');
+            }
+            signed = true;
+            continue;
+        }
+        if !cur.is_empty() && !signed {
             cur.push(' ');
         }
-        match t.kind {
-            TokenKind::String | TokenKind::QuotedIdent => cur.push_str(&t.value),
-            _ => {
-                // Unquoted words keep their case as written.
-                cur.push_str(&t.value);
-            }
-        }
+        signed = false;
+        // Strings and quoted names by their content; words keep their case as written.
+        cur.push_str(&t.value);
     }
     parts.push(cur);
     parts.join(", ")
@@ -1461,6 +1542,73 @@ impl RecordedResponder {
     }
 
     /// Generic session statements: transaction verbs, SET, RESET, SHOW.
+    /// A superuser's call of a file function, as far as `server_files` decides it.
+    fn server_file(&self, req: &QueryRequest<'_>) -> Option<StatementResult> {
+        let files = self.descriptor.server_files.as_ref()?;
+        if req.whole_query
+            || req.session.transaction == TxStatus::Failed
+            || req.session.setting("is_superuser") != Some("on")
+        {
+            return None;
+        }
+        let mut call = serverfiles::parse_call(&req.statement.tokens)?;
+        let column = files.columns.get(&call.function)?;
+        let mut r = simple_result("session:server_files");
+        // Parameter types by position, as `ParameterDescription` names them.
+        let mut types = Vec::new();
+        let signature: &[u32] = match (call.function, call.args.len()) {
+            (FileFunction::PgLsDir, _) => &[25, 16, 16],
+            (FileFunction::LoImport, _) => &[25, 26],
+            (_, 2) => &[25, 16],
+            _ => &[25, 20, 20, 16],
+        };
+        for (arg, oid) in call.args.iter().zip(signature) {
+            if let Arg::Param(n) = arg {
+                if !(1..=signature.len()).contains(n) {
+                    return None;
+                }
+                types.resize(types.len().max(*n), self.descriptor.default_param_type);
+                *types.get_mut(n.checked_sub(1)?)? = *oid;
+            }
+        }
+        r.param_types = Some(types);
+        r.columns = Some(vec![FieldDesc {
+            name: call.column.clone(),
+            table_oid: 0,
+            column: 0,
+            type_oid: column.type_oid,
+            type_size: column.type_size,
+            type_modifier: -1,
+            format: 0,
+        }]);
+        if req.path == QueryPath::Parse {
+            return Some(r);
+        }
+        for (arg, oid) in call.args.iter_mut().zip(signature) {
+            if let Arg::Param(n) = arg {
+                *arg = bound(req.params, *n, *oid)?;
+            }
+        }
+        let base = req.session.setting(&files.base_setting)?;
+        let escape = req.session.setting("bytea_output") == Some("escape");
+        match files.answer(&call, base, escape)? {
+            FileAnswer::Rows(rows) => {
+                r.completion = Completion::Tag(format!("{}{}", files.tag_prefix, rows.len()));
+                r.rows = rows
+                    .into_iter()
+                    .map(|row| {
+                        vec![match row {
+                            Some((text, binary)) => Cell::Value { text, binary },
+                            None => Cell::Null,
+                        }]
+                    })
+                    .collect();
+            }
+            FileAnswer::Error(fields) => r.error = Some(ErrorOut::Fields(fields)),
+        }
+        Some(r)
+    }
+
     fn session_statement(&self, req: &QueryRequest<'_>) -> Option<StatementResult> {
         let toks = &req.statement.tokens;
         let rules = &self.descriptor.session;
@@ -1500,7 +1648,31 @@ impl RecordedResponder {
                     Err(at) => return Some(syntax_error(req, at)),
                 }
             } else {
-                chain = option(from, "and") && option(from + 1, "chain");
+                // `[AND [NO] CHAIN]`, then nothing.
+                let end = match toks.last() {
+                    Some(t) if t.is_punct(";") => toks.len() - 1,
+                    _ => toks.len(),
+                };
+                let at = |i: usize| {
+                    if i < end {
+                        txmodes::ModeError::At(i)
+                    } else {
+                        txmodes::ModeError::End
+                    }
+                };
+                let mut i = from;
+                if option(i, "and") {
+                    let no = option(i + 1, "no");
+                    i += 1 + usize::from(no);
+                    if !option(i, "chain") {
+                        return Some(syntax_error(req, at(i)));
+                    }
+                    i += 1;
+                    chain = !no;
+                }
+                if i < end {
+                    return Some(syntax_error(req, at(i)));
+                }
             }
             match (tr.kind, state) {
                 (TxKind::Begin, TxStatus::Idle) => {
@@ -1514,6 +1686,17 @@ impl RecordedResponder {
                     r.completion = Completion::Tag(tr.tag.clone());
                 }
                 (TxKind::Begin, TxStatus::Failed) => return None,
+                (TxKind::Commit | TxKind::Rollback, TxStatus::Idle) if chain => {
+                    let key = if tr.kind == TxKind::Commit {
+                        "commit_chain_outside_block"
+                    } else {
+                        "rollback_chain_outside_block"
+                    };
+                    r.error = Some(ErrorOut::Persona {
+                        key: key.into(),
+                        vars: Vec::new(),
+                    });
+                }
                 (TxKind::Commit | TxKind::Rollback, TxStatus::Idle) => {
                     let notice = tr.no_transaction_notice.as_ref();
                     if let Some(n) = notice.or(rules.no_transaction_notice.as_ref()) {
@@ -1561,11 +1744,15 @@ impl RecordedResponder {
             let next_is_value = toks
                 .get(i + 1)
                 .is_some_and(|t| t.kind == TokenKind::String || t.is_word("default"));
+            // The forms with `TO` or `=`, whose values are a list.
+            let mut listed = false;
             let (name, value_from) = if toks.get(i).is_some_and(|t| t.is_word("time"))
                 && toks.get(i + 1).is_some_and(|t| t.is_word("zone"))
             {
                 ("timezone".to_owned(), i + 2)
-            } else if toks.get(i).is_some_and(|t| t.is_word("names")) && next_is_value {
+            } else if toks.get(i).is_some_and(|t| t.is_word("names"))
+                && (next_is_value || toks.get(i + 1).is_none())
+            {
                 ("client_encoding".to_owned(), i + 1)
             } else if toks.get(i).is_some_and(|t| t.is_word("schema")) && next_is_value {
                 ("search_path".to_owned(), i + 1)
@@ -1587,6 +1774,7 @@ impl RecordedResponder {
                 if name.is_empty() || toks.get(j).is_none() {
                     return None;
                 }
+                listed = true;
                 (name, j + 1)
             };
             if matches!(
@@ -1595,8 +1783,48 @@ impl RecordedResponder {
             ) {
                 return None;
             }
-            let rest = toks.get(value_from..).unwrap_or_default();
-            let value = if rest.len() == 1 && rest.first().is_some_and(|t| t.is_word("default")) {
+            let mut rest = toks.get(value_from..).unwrap_or_default();
+            if let Some((last, head)) = rest.split_last()
+                && last.is_punct(";")
+            {
+                rest = head;
+            }
+            // `SET NAMES` alone is the default; other forms need a value.
+            let names = name == "client_encoding" && value_from == toks.len();
+            if rest.is_empty() && !names {
+                return None;
+            }
+            // A list has no empty element.
+            let comma =
+                |i: Option<usize>| i.and_then(|i| rest.get(i)).is_some_and(|t| t.is_punct(","));
+            let after_comma = |k: usize| comma(k.checked_sub(1));
+            if let Some(k) = (0..rest.len())
+                .find(|&k| comma(Some(k)) && (k == 0 || k + 1 == rest.len() || after_comma(k)))
+            {
+                // A comma the list ends with leaves the statement short.
+                let trailing = k > 0 && k + 1 == rest.len() && !after_comma(k);
+                let at = if trailing {
+                    txmodes::ModeError::End
+                } else {
+                    txmodes::ModeError::At(value_from + k)
+                };
+                return Some(syntax_error(req, at));
+            }
+            let default = rest.len() == 1 && rest.first().is_some_and(|t| t.is_word("default"));
+            let reserved = &rules.reserved_words;
+            if listed
+                && !default
+                && !reserved.is_empty()
+                && let Some(k) = off_grammar(rest, reserved)
+            {
+                let at = if k < rest.len() {
+                    txmodes::ModeError::At(value_from + k)
+                } else {
+                    txmodes::ModeError::End
+                };
+                return Some(syntax_error(req, at));
+            }
+            let value = if names || default {
                 None
             } else {
                 Some(set_value(rest))
@@ -1681,19 +1909,24 @@ impl QueryResponder for RecordedResponder {
             normalized_literals: &st.normalized_literals,
         };
         let candidates = self.index.candidates(&forms);
-        let mut answer = None;
-        for c in candidates {
-            let Some(x) = self.descriptor.exchanges.get(c.index) else {
-                continue;
-            };
-            if req.whole_query && !matches!(x.rule, MatchRule::Exact(_)) {
-                continue;
-            }
-            if when_holds(&x.when, req) {
-                answer = Some(Answer::Results(self.results_for(x, &c.captures, req)));
-                break;
-            }
-        }
+        // Statements recorded as written come first, then the server's files, then the
+        // families (`prefix` and `pattern` rules).
+        let recorded = |families: bool| {
+            candidates.iter().find_map(|c| {
+                let x = self.descriptor.exchanges.get(c.index)?;
+                let family = matches!(x.rule, MatchRule::Prefix(_) | MatchRule::Pattern(_));
+                if family != families
+                    || (req.whole_query && !matches!(x.rule, MatchRule::Exact(_)))
+                    || !when_holds(&x.when, req)
+                {
+                    return None;
+                }
+                Some(Answer::Results(self.results_for(x, &c.captures, req)))
+            })
+        };
+        let answer = recorded(false)
+            .or_else(|| self.server_file(req).map(|r| Answer::Results(vec![r])))
+            .or_else(|| recorded(true));
         let answer = answer.unwrap_or_else(|| {
             if req.whole_query {
                 return Answer::Miss;

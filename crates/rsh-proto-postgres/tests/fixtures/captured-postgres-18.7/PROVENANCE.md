@@ -116,6 +116,51 @@ names x86_64 (masked in the new sessions, `observed` keeps the arm64 text the pe
 serves). The SCRAM verifiers that `pg_authid` shows are salted at each install; the
 `tool-*` transcripts keep those of their capture.
 
+### 2026-12-24: server files, parameter values, refusals, cursors, replication by database
+
+Same image on an x86_64 Linux host. `lab_probe run` (3 repetitions, none unstable) and
+`lab_probe fixture` wrote the transcripts. Raw captures were not committed.
+
+| UTC | Install | Captured |
+|---|---|---|
+| 06:07 | fresh | 23 scenarios of `gaps-scenarios.yaml`: `lex-valid`, `guc-nospace`, `tx-*`, `ext-*`, `cur-*`, `syntax-truncated-*`, `guc-checks`, `guc-long-application-name*`, `guc-timezone-offsets` |
+| 06:17 | fresh, with the `pg_hba.conf` line `host replication all all scram-sha-256` | `repl-physical-dbname` (appended to `replication-transcripts.json`) |
+| 06:20 | fresh | `server-files-scenarios.yaml` |
+| 06:25 to 06:45 | the 06:20 one, after session-level probes (`SET`, `SHOW`, `SELECT`) | `guc-seed-and-zones`, `cur-scrollability` (again, with more queries), `guc-value-limits`, `guc-value-grammar` |
+| 06:49 | fresh | check: all of `gaps-scenarios.yaml` again gave the checked-in transcripts; `server-files-scenarios.yaml` differed only in `postmaster.pid` (start time and shared memory ids) |
+
+- `server-files-scenarios.yaml`: what a superuser and `reporting` get from `pg_read_file`,
+  `pg_read_binary_file`, `pg_ls_dir` and `lo_import`. `/proc`, `/sys`, `/etc/resolv.conf`,
+  `/etc/mtab` and the listing of `/lib` are left out, because what they hold is the capture
+  host's.
+- `repl-physical-dbname`: the startup packet of `pg_receivewal` and `pg_basebackup` 18.7
+  (`user`, `database=replication`, `replication=true`, `application_name`), which the server
+  log showed with `log_replication_commands = on`, and the commands they send first.
+- `guc-*`: the accepted values and errors behind the `check` entries added to
+  `setting_values.yaml` (limits, list elements, keywords, truncation) and to the `seed` setting
+  in `persona.yaml`. `guc-value-grammar` also selects the reserved words of
+  `pg_get_keywords()`, which `derive` copies to `session.reserved_words`.
+- `cur-scrollability`: which queries make a cursor that can go back without `SCROLL`.
+- `binary-types.json`: dates and timestamps before year 1 and past year 9999, and the numeric
+  infinities, with the same command as before.
+- The `version()` answer in `cur-scrollability` is masked, `observed` keeping the arm64 text.
+
+`derive` for this directory, with these sessions:
+
+```sh
+lab_probe derive --scenarios $F/scenarios.yaml --in $F/reference-transcripts.json \
+    --scenarios $F/replication-scenarios.yaml --in $F/replication-transcripts.json \
+    --scenarios $F/families-scenarios.yaml --in $F/families-transcripts.json \
+    --scenarios $F/server-files-scenarios.yaml --in $F/server-files-transcripts.json \
+    --scenarios $F/gaps-scenarios.yaml --in $F/gaps-transcripts.json \
+    --families $F/generalise.yaml --contexts $F/pg_settings.txt \
+    --types $F/pg_settings_types.txt --values $F/setting_values.yaml \
+    --persona $F/persona.yaml --exchanges $F/exchanges.yaml
+```
+
+It builds the `server_files` section of `exchanges.yaml` from the superuser's file calls, and
+drops the exchanges that section answers the same way.
+
 ## Commands
 
 From the repository root, the reference up (`lab/up.sh postgres-18.7`):
@@ -136,7 +181,7 @@ lab/out/bin/rsh-lab analyze <capture 1> <capture 2> \
 F=crates/rsh-proto-postgres/tests/fixtures/captured-postgres-18.7
 lab_probe run --target 127.0.0.1:18160 --scenarios $F/scenarios.yaml --out ref.json --reps 3 [--only ID ...]
 lab_probe fixture --scenarios $F/scenarios.yaml --in ref.json --out ref-fixture.json  # normalise; reports unstable repetitions
-lab_probe derive …   # see "2026-12-23" above for the full argument list
+lab_probe derive …   # see "2026-12-24" above for the full argument list
 
 # pg_settings.txt (name|context|vartype|setting|unit)
 docker exec -u postgres rshlab-postgres-18-7-db-1 psql -At -F'|' \
@@ -222,6 +267,9 @@ bytes after it and a `Sync` with a body (`invalid_message_format`), an `Execute`
   observed); the range is a heuristic.
 - `generalise.yaml`: which statements a captured answer stands for is judgement; the answers
   are captured, the families are not evidence.
+- `server_files`: `lo_import` without an object identifier answers the one captured, each
+  time (the reference takes a new one). Which names are absent from a listed directory is taken
+  from its listing at capture.
 - `miss`: the syntax-error answer is the reference's answer to an unknown leading word
   (`SELEC 1`). Any other unrecorded statement gets it too, which is wrong for valid SQL: those
   belong to a database twin.
@@ -238,6 +286,10 @@ bytes after it and a `Sync` with a body (`invalid_message_format`), an `Execute`
   role other than `is_superuser` were not probed.
 - Cursors: `WITH HOLD` across `ROLLBACK` of the declaring block and `FETCH` on a cursor whose
   query failed were not probed. `cursors.current_of.indexed` holds for a table never analysed.
+  The rule for going back without `SCROLL` generalises the queries of `cur-scrollability` to
+  others by their words.
+- `ignored_above` of the TCP keepalive parameters is the Linux limit the capture showed, and
+  `zero_default` shows the capture host's defaults.
 - `SHOW` of a superuser-only setting through the extended protocol, and settings that
   `SHOW ALL` never lists (other than `is_superuser`, `session_authorization`, `role`): not
   probed.

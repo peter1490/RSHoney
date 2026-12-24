@@ -113,7 +113,12 @@ async fn engine_answers_like_the_reference() {
     let families = scenario::load(&read("families-scenarios.yaml")).expect("scenarios load");
     // Names no exchange was derived from: these exercise the patterns of `generalise.yaml`.
     let held_out = scenario::load(&read("families-probe.yaml")).expect("scenarios load");
+    let server_files =
+        scenario::load(&read("server-files-scenarios.yaml")).expect("scenarios load");
+    let gaps = scenario::load(&read("gaps-scenarios.yaml")).expect("scenarios load");
     let mut expected = reference();
+    expected.extend(transcripts("server-files-transcripts.json"));
+    expected.extend(transcripts("gaps-transcripts.json"));
     expected.extend(transcripts("replication-transcripts.json"));
     expected.extend(transcripts("families-transcripts.json"));
     expected.extend(transcripts("families-probe-transcripts.json"));
@@ -126,7 +131,9 @@ async fn engine_answers_like_the_reference() {
     let all = (file.scenarios.iter().map(|s| (s, &persona)))
         .chain(replication.scenarios.iter().map(|s| (s, &with_hba)))
         .chain(families.scenarios.iter().map(|s| (s, &persona)))
-        .chain(held_out.scenarios.iter().map(|s| (s, &persona)));
+        .chain(held_out.scenarios.iter().map(|s| (s, &persona)))
+        .chain(server_files.scenarios.iter().map(|s| (s, &persona)))
+        .chain(gaps.scenarios.iter().map(|s| (s, &persona)));
     for (sc, persona) in all {
         let Some(exp) = expected.get(&sc.id) else {
             failures.push(format!("{}: no reference transcript", sc.id));
@@ -149,7 +156,9 @@ async fn engine_answers_like_the_reference() {
     let total = file.scenarios.len()
         + replication.scenarios.len()
         + families.scenarios.len()
-        + held_out.scenarios.len();
+        + held_out.scenarios.len()
+        + server_files.scenarios.len()
+        + gaps.scenarios.len();
     assert!(
         failures.is_empty(),
         "{} of {total} scenarios differ from the reference:\n\n{}",
@@ -374,4 +383,46 @@ async fn live_reference_still_matches_fixture() {
         let _ = std::fs::remove_dir_all(&dir);
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// The engine finds lexical errors itself, in the statement as it was sent. A recorded one
+/// would be given to every statement with the same normalised text, valid ones included.
+#[test]
+fn no_exchange_answers_with_a_lexical_error() {
+    const LEXICAL: &[&str] = &[
+        "unterminated",
+        "zero-length delimited identifier",
+        "trailing junk",
+        "invalid hexadecimal",
+        "invalid octal",
+        "invalid binary",
+        "invalid Unicode",
+        "operator too long",
+    ];
+    fn messages<'a>(v: &'a serde_yaml_ng::Value, out: &mut Vec<&'a str>) {
+        match v {
+            // An error's fields are pairs: (field type, text).
+            serde_yaml_ng::Value::Sequence(s) => match s.as_slice() {
+                [
+                    serde_yaml_ng::Value::String(k),
+                    serde_yaml_ng::Value::String(m),
+                ] if k == "M" => {
+                    out.push(m);
+                }
+                _ => s.iter().for_each(|v| messages(v, out)),
+            },
+            serde_yaml_ng::Value::Mapping(m) => m.values().for_each(|v| messages(v, out)),
+            _ => {}
+        }
+    }
+    let d: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&read("exchanges.yaml")).expect("exchanges parse");
+    let mut found = Vec::new();
+    messages(&d["exchanges"], &mut found);
+    assert!(found.len() > 100, "{} messages read", found.len());
+    let lexical: Vec<&str> = found
+        .into_iter()
+        .filter(|m| LEXICAL.iter().any(|p| m.starts_with(p)))
+        .collect();
+    assert!(lexical.is_empty(), "{lexical:?}");
 }

@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ops::Range;
 
-use crate::sqltok::{Dialect, Token, TokenKind, decode_hex, tokenize, unescape_byte};
+use crate::sqltok::{Dialect, Token, TokenKind, decode_hex, joins_lines, tokenize, unescape_byte};
 
 /// Strings inside strings that are searched.
 const MAX_DEPTH: u8 = 3;
@@ -611,27 +611,6 @@ fn value_of(text: &[u8], t: &[Token], at: usize, dialect: &Dialect) -> Decoded {
         .and_then(|p| p.value.bytes().next())
         .unwrap_or(b'\\');
     unicode_escapes(&bytes, escape)
-}
-
-/// Whether PostgreSQL joins two strings with only `gap` between them: blanks and `--`
-/// comments, with a new line among them.
-fn joins_lines(mut gap: &[u8]) -> bool {
-    let mut line = false;
-    loop {
-        gap = match gap {
-            [] => return line,
-            [b'\n' | b'\r', rest @ ..] => {
-                line = true;
-                rest
-            }
-            [b' ' | b'\t' | 0x0b | 0x0c, rest @ ..] => rest,
-            [b'-', b'-', rest @ ..] => {
-                let end = rest.iter().position(|c| matches!(c, b'\n' | b'\r'));
-                rest.get(end.unwrap_or(rest.len())..).unwrap_or_default()
-            }
-            _ => return false,
-        };
-    }
 }
 
 /// Most tokens looked back for the `CONCAT` a string is an argument of.

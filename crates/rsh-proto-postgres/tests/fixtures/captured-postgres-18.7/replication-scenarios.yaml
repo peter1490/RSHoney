@@ -119,3 +119,26 @@ scenarios:
       - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
       - scram: { password: "reporting-2026", nonce: "rshlabprobeclientnonce01" }
       - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: repl-physical-dbname
+    description: "a physical walsender that names a database, as pg_receivewal and pg_basebackup do"
+    tags: [mech, replication-hba]
+    masks:
+      - { tag: "D", regex: "\\\\x00\\\\x13([0-9]{19})\\\\x00", observed: "7722647539959173159" }
+      - { tag: "D", regex: "\\\\x[0-9a-f]{2}([0-9A-F]/[0-9A-F]{5,8})", observed: "0/1BD9718" }
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "replication"], ["replication", "true"], ["application_name", "pg_receivewal"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW data_directory_mode"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW wal_segment_size"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "IDENTIFY_SYSTEM"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE_REPLICATION_SLOT \"rsh_slot\" PHYSICAL ( RESERVE_WAL)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP_REPLICATION_SLOT rsh_slot"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }

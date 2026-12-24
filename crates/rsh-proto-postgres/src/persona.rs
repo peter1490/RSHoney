@@ -117,7 +117,8 @@ pub struct CursorConfig {
     pub close_tag: String,
     /// Tag of `CLOSE ALL`.
     pub close_all_tag: String,
-    /// A cursor declared with neither `SCROLL` nor `NO SCROLL` may move backwards.
+    /// A cursor declared with neither `SCROLL` nor `NO SCROLL` may move backwards, when its
+    /// query is one a plain scan answers.
     #[serde(default)]
     pub scroll_by_default: bool,
     /// Error key: the cursor does not exist.
@@ -160,6 +161,12 @@ pub struct CurrentOfConfig {
     pub update_tag: String,
     /// Tag of a `DELETE` of the current row.
     pub delete_tag: String,
+    /// Tag of an `UPDATE` of a row the transaction has deleted. `None`: `update_tag`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone_update_tag: Option<String>,
+    /// Tag of a `DELETE` of a row the transaction has deleted. `None`: `delete_tag`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone_delete_tag: Option<String>,
     /// Error key: no cursor of that name.
     pub missing_error: String,
     /// Error key: the cursor is before the first or after the last row.
@@ -754,7 +761,16 @@ impl KeywordValue {
     /// Canonical form of `value`, given the current canonical value.
     pub fn canonical(&self, value: &str, current: &str) -> Result<String, KeywordError> {
         let elements: Vec<&str> = match self.split {
-            Some(c) => value.split(c).map(str::trim).collect(),
+            // An empty list sets nothing, and its names may be quoted.
+            Some(_) if value.trim().is_empty() => Vec::new(),
+            Some(c) => value
+                .split(c)
+                .map(str::trim)
+                .map(|e| {
+                    let inner = e.strip_prefix('"').and_then(|e| e.strip_suffix('"'));
+                    inner.filter(|e| !e.contains('"')).unwrap_or(e)
+                })
+                .collect(),
             None => vec![value.trim()],
         };
         let mut explicit: BTreeMap<usize, &str> = BTreeMap::new();
@@ -1015,6 +1031,8 @@ pub const OPTIONAL_ERRORS: &[(&str, &str)] = &[
     ("setting_range", "miss (`value`, `min`, `max`)"),
     ("setting_range_real", "miss (`value`, `min`, `max`)"),
     ("setting_one_argument", "miss"),
+    ("commit_chain_outside_block", "miss"),
+    ("rollback_chain_outside_block", "miss"),
     // What the parser refuses before anything runs (absent: not reported).
     ("lex_unterminated_string", "not reported"),
     ("lex_unterminated_identifier", "not reported"),

@@ -368,24 +368,104 @@ pub(crate) fn check(query: &[u8], standard_strings: bool) -> Option<Found> {
     None
 }
 
-/// The statement stops where more must follow (`SELECT 1 +`, `DELETE FROM`). Only for
-/// statements nothing answers: the engine knows no grammar beyond these endings.
-pub(crate) fn stops_short(toks: &[Token]) -> bool {
+/// Where a statement that nothing answers goes wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Short {
+    /// More must follow: the error is reported behind the statement.
+    End,
+    /// The token at this index cannot stand there.
+    At(usize),
+}
+
+/// Statements that are only a first keyword.
+const ALONE: &[&str] = &[
+    "alter",
+    "call",
+    "close",
+    "comment",
+    "copy",
+    "create",
+    "deallocate",
+    "declare",
+    "delete",
+    "discard",
+    "do",
+    "drop",
+    "execute",
+    "explain",
+    "fetch",
+    "grant",
+    "import",
+    "insert",
+    "listen",
+    "load",
+    "lock",
+    "merge",
+    "move",
+    "notify",
+    "prepare",
+    "reassign",
+    "refresh",
+    "reindex",
+    "release",
+    "reset",
+    "revoke",
+    "savepoint",
+    "security",
+    "set",
+    "show",
+    "start",
+    "table",
+    "truncate",
+    "update",
+    "values",
+    "with",
+];
+
+/// Operators that cannot stand before an operand.
+const BINARY_ONLY: &[&str] = &[
+    "%", "^", "*", "/", "<", ">", "=", "<=", ">=", "<>", "!=", "::", ":=", "=>", "..",
+];
+
+/// The statement stops where more must follow (`SELECT 1 +`, `DELETE FROM`), or holds a
+/// token that cannot be there (`SELECT %`). Only for statements nothing answers: the engine
+/// knows no grammar beyond these forms.
+pub(crate) fn stops_short(toks: &[Token]) -> Option<Short> {
     let toks = match toks.split_last() {
         Some((last, head)) if last.is_punct(";") => head,
         _ => toks,
     };
-    let Some(last) = toks.last() else {
-        return false;
+    let (Some(first), Some(last)) = (toks.first(), toks.last()) else {
+        return None;
     };
-    let prev = toks.iter().rev().nth(1);
+    // A brace is no part of the language outside strings.
+    if let Some(i) = toks.iter().position(|t| t.is_punct("{") || t.is_punct("}")) {
+        return Some(Short::At(i));
+    }
+    if toks.len() == 1 && ALONE.iter().any(|w| first.is_word(w)) {
+        return Some(Short::End);
+    }
+    if first.is_word("checkpoint") && toks.get(1).is_some_and(|t| !t.is_punct("(")) {
+        return Some(Short::At(1));
+    }
+    if unfinished_form(toks) {
+        return Some(Short::End);
+    }
+    let at = toks.len() - 1;
+    let prev = at.checked_sub(1).and_then(|i| toks.get(i));
     let prev_word = |words: &[&str]| prev.is_some_and(|p| words.iter().any(|w| p.is_word(w)));
     let prev_punct = |marks: &[&str]| prev.is_some_and(|p| marks.iter().any(|m| p.is_punct(m)));
+    // `,` before `FROM` or `)`.
+    if let Some(i) = toks.windows(2).position(
+        |w| matches!(w, [a, b] if a.is_punct(",") && (b.is_word("from") || b.is_punct(")"))),
+    ) {
+        return Some(Short::At(i + 1));
+    }
     let has = |w: &str| toks.iter().any(|t| t.is_word(w));
     // `WITH … AS (…)` with no statement behind the list.
-    if toks.first().is_some_and(|t| t.is_word("with")) && last.is_punct(")") {
+    if first.is_word("with") && last.is_punct(")") {
         let mut depth = 0usize;
-        return !toks.iter().any(|t| {
+        let body = toks.iter().any(|t| {
             if t.is_punct("(") {
                 depth = depth.saturating_add(1);
             } else if t.is_punct(")") {
@@ -398,21 +478,71 @@ pub(crate) fn stops_short(toks: &[Token]) -> bool {
                 .iter()
                 .any(|w| t.is_word(w))
         });
+        return (!body).then_some(Short::End);
     }
     // A `CASE` without its `END`.
     let count = |w: &str| toks.iter().filter(|t| t.is_word(w)).count();
     if count("case") > count("end") {
-        return true;
+        return Some(Short::End);
     }
+    // Whether an expression has to start where the last token stands.
+    let operand_next = prev.is_none_or(|p| {
+        matches!(p.kind, TokenKind::Operator)
+            || ["(", ",", "["].iter().any(|m| p.is_punct(m))
+            || [
+                "select",
+                "distinct",
+                "all",
+                "where",
+                "and",
+                "or",
+                "not",
+                "having",
+                "returning",
+                "when",
+                "then",
+                "else",
+                "by",
+                "on",
+                "limit",
+                "offset",
+                "in",
+                "case",
+            ]
+            .iter()
+            .any(|w| p.is_word(w))
+    });
+    let binary_only = |t: &Token| BINARY_ONLY.contains(&t.value.as_str());
     match last.kind {
         TokenKind::Punct | TokenKind::Operator => match last.value.as_str() {
-            ")" | "]" | ";" => false,
-            "*" => {
-                !(prev_word(&["select", "distinct", "all", "returning"])
-                    || prev_punct(&[".", ",", "("]))
+            ")" | ";" => None,
+            "]" => {
+                let marks = |m: &str| toks.iter().filter(|t| t.is_punct(m)).count();
+                (marks("]") > marks("[")).then_some(Short::At(at))
             }
-            _ => true,
+            "*" if prev_word(&["select", "distinct", "all", "returning"])
+                || prev_punct(&[".", ",", "("]) =>
+            {
+                None
+            }
+            "," | "." | "[" if operand_next => Some(Short::At(at)),
+            _ if last.kind == TokenKind::Operator && operand_next && binary_only(last) => {
+                Some(Short::At(at))
+            }
+            _ => Some(Short::End),
         },
+        TokenKind::Other if operand_next => Some(Short::End),
+        // A reserved word where the clause before it needs a name or an expression.
+        TokenKind::Word
+            if prev_word(&["from", "where", "into", "join", "by", "on", "having"])
+                && [
+                    "where", "from", "group", "order", "limit", "offset", "having", "union", "into",
+                ]
+                .iter()
+                .any(|w| last.is_word(w)) =>
+        {
+            Some(Short::At(at))
+        }
         TokenKind::Word => {
             // After `AS` or a dot, a keyword is a name.
             let named = prev_word(&["as"]) || prev_punct(&["."]);
@@ -420,19 +550,69 @@ pub(crate) fn stops_short(toks: &[Token]) -> bool {
                 "from" | "where" | "having" | "into" | "join" | "on" | "union" | "limit"
                 | "offset" | "by" | "values" | "as" | "order" | "group" => true,
                 "set" => true,
-                "show" => toks.len() == 1,
                 "and" | "or" => has("where") || has("having") || has("on"),
                 "not" => prev_word(&["select", "where", "and", "or"]) || prev_punct(&["("]),
                 "all" => prev_word(&["union"]),
                 "program" => prev_word(&["from", "to"]),
                 "table" => prev_word(&["drop", "create", "alter", "truncate"]),
                 "role" | "user" => prev_word(&["create", "alter", "drop"]),
+                "function" => prev_word(&["create", "drop", "alter", "replace"]),
+                "exists" => prev_word(&["if"]) && first.is_word("drop"),
                 _ => false,
             };
-            after && !named
+            (after && !named).then_some(Short::End)
         }
-        _ => false,
+        _ => None,
     }
+}
+
+/// Statements whose first words say that more has to follow.
+fn unfinished_form(toks: &[Token]) -> bool {
+    let is = |i: usize, w: &str| toks.get(i).is_some_and(|t| t.is_word(w));
+    let words =
+        |list: &[&str]| toks.len() == list.len() && list.iter().enumerate().all(|(i, w)| is(i, w));
+    let name_at = |i: usize| {
+        toks.get(i)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdent))
+    };
+    // The index behind `[schema .] name`.
+    let after_name = |i: usize| {
+        if !name_at(i) {
+            return None;
+        }
+        if toks.get(i + 1).is_some_and(|t| t.is_punct(".")) && name_at(i + 2) {
+            Some(i + 3)
+        } else {
+            Some(i + 1)
+        }
+    };
+    let ends_after_name = |i: usize| after_name(i) == Some(toks.len());
+    if is(0, "set") {
+        let at = if is(1, "session") || is(1, "local") {
+            2
+        } else {
+            1
+        };
+        // `SET [SESSION | LOCAL] name`, with nothing to set it to. `SET NAMES` is complete.
+        return words(&["set", "session"])
+            || words(&["set", "local"])
+            || words(&["set", "session", "authorization"])
+            || words(&["set", "time", "zone"])
+            || (ends_after_name(at) && !is(at, "names"))
+            || (toks.len() > at + 1 && toks.last().is_some_and(|t| t.is_word("to")));
+    }
+    (is(0, "insert") && is(1, "into") && ends_after_name(2))
+        || (is(0, "update") && ends_after_name(1))
+        || (is(0, "copy") && ends_after_name(1))
+        || (is(0, "create") && is(1, "table") && ends_after_name(2))
+        || (is(0, "alter") && is(1, "table") && ends_after_name(2))
+        || words(&["alter", "system"])
+        || words(&["alter", "system", "set"])
+        || words(&["comment", "on"])
+        || (is(0, "with") && toks.len() == 2)
+        || (is(0, "with") && toks.len() == 3 && is(2, "as"))
+        || (is(0, "declare") && is(2, "cursor") && toks.len() == 3)
+        || (is(0, "declare") && is(2, "cursor") && is(3, "for") && toks.len() == 4)
 }
 
 #[cfg(test)]
@@ -492,6 +672,15 @@ mod tests {
     fn endings() {
         let short = |q: &str| stops_short(&tokenize(q.as_bytes(), &Dialect::POSTGRES, 100).tokens);
         for q in [
+            "UPDATE",
+            "SET work_mem",
+            "SET SESSION search_path",
+            "SET work_mem TO",
+            "INSERT INTO public.shipments",
+            "DECLARE c CURSOR FOR",
+            "WITH a AS",
+            "SELECT ~",
+            "SELECT 1 %",
             "SELECT * FROM",
             "SELECT 1 +",
             "SELECT id,",
@@ -505,9 +694,26 @@ mod tests {
             "COPY t FROM PROGRAM",
             "WITH x AS (SELECT 1)",
         ] {
-            assert!(short(q), "{q}");
+            assert_eq!(short(q), Some(Short::End), "{q}");
+        }
+        for (q, at) in [
+            ("SELECT %", 1),
+            ("SELECT ,", 1),
+            ("SELECT .", 1),
+            ("SELECT {", 1),
+            ("SELECT 1 {", 2),
+            ("SELECT ]", 1),
+            ("SELECT *, FROM t", 3),
+            ("CHECKPOINT x", 1),
+            ("SELECT FROM WHERE", 2),
+        ] {
+            assert_eq!(short(q), Some(Short::At(at)), "{q}");
         }
         for q in [
+            "SET NAMES",
+            "SET work_mem = 1",
+            "CHECKPOINT",
+            "SELECT a[1]",
             "SELECT *",
             "SELECT t.* FROM t",
             "SELECT 1 AND",
@@ -518,7 +724,40 @@ mod tests {
             "SELECT CASE WHEN 1 THEN 2 END",
             "WITH x AS (SELECT 1) SELECT * FROM (x)",
         ] {
-            assert!(!short(q), "{q}");
+            assert_eq!(short(q), None, "{q}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::sqltok::{Dialect, tokenize};
+
+    /// Pieces that open, close or break literals, comments and numbers.
+    fn text() -> impl Strategy<Value = Vec<u8>> {
+        let piece = prop_oneof![
+            prop::sample::select(vec![
+                "'", "''", "\"", "$$", "$a$", "/*", "*/", "--", "\n", " ", "\\", "E'", "U&'",
+                "U&\"", "B'", "X'", "N'", "0x", "0b", "0o", "1e", "1.", "_", "1a", "$1a", "\\u00",
+                "\\U", "\\x", "{", "}", "(", ")", ";", "UESCAPE", "select", "create", "rule", "do",
+                "begin", "atomic", "end", "set", "from", "where",
+            ])
+            .prop_map(|s| s.as_bytes().to_vec()),
+            prop::collection::vec(any::<u8>(), 0..4),
+        ];
+        prop::collection::vec(piece, 0..24).prop_map(|p| p.concat())
+    }
+
+    proptest! {
+        #[test]
+        fn no_text_panics_the_scanner(query in text(), standard in any::<bool>()) {
+            let _ = check(&query, standard);
+            let toks = tokenize(&query, &Dialect::POSTGRES, 200).tokens;
+            let _ = stops_short(&toks);
+            let _ = crate::parser_refusal(&String::from_utf8_lossy(&query));
         }
     }
 }
