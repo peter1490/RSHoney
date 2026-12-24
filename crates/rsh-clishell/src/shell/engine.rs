@@ -39,6 +39,11 @@ use crate::raw::RawText;
 use crate::template::to_value;
 use crate::term::{CompletionResult, LineAssist, TermSize};
 
+/// What one reading of an endless device (`/dev/zero`, `/dev/urandom`) gets, when the reader
+/// does not say how much it takes. Far more than the droppers that filter it for a name ask
+/// for, and little enough for a line to do so many times.
+pub(super) const DEVICE_CHUNK: usize = 64 * 1024;
+
 /// What a shell decoy's persona contributes.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +63,15 @@ pub struct ShellPersona {
     /// Value of `$$` (default: drawn from the environment's randomness).
     #[serde(default)]
     pub pid: Option<u32>,
+}
+
+/// Whether `p` names a device that never ends, and whether its bytes are random.
+pub(super) fn endless(p: &VPath) -> Option<bool> {
+    match p.to_string().as_str() {
+        "/dev/zero" | "/dev/full" => Some(false),
+        "/dev/urandom" | "/dev/random" => Some(true),
+        _ => None,
+    }
 }
 
 fn umask() -> u32 {
@@ -185,6 +199,9 @@ pub(super) struct ChildShell {
     loop_depth: usize,
     killed: Option<i32>,
     in_script: bool,
+    piped: bool,
+    /// The parent's dialect, when the child answers in another.
+    dialect: Option<Arc<CompiledShell>>,
 }
 
 /// Pending control transfer (`break`, `continue`, `return`).
@@ -208,6 +225,8 @@ pub(super) struct Job {
     pub status: i32,
     /// Ended by `kill`.
     pub killed: bool,
+    /// The input line on which it was killed: it is announced after the next one.
+    pub killed_line: u64,
 }
 
 /// `set` options.
@@ -222,7 +241,10 @@ pub(super) struct ShellOpts {
 
 /// The Unix-like shell emulator for one session.
 pub struct ShellEngine {
+    /// The dialect of the shell that is running: the session's, or a child's of another kind.
     pub(super) d: Arc<CompiledShell>,
+    /// The dialect of the session's own shell.
+    pub(super) login_d: Arc<CompiledShell>,
     pub(super) ctx: Arc<SessionCtx>,
     pub(super) fs: ProcFs,
     pub(super) facts: Json,
@@ -235,6 +257,14 @@ pub struct ShellEngine {
     pub(super) vars: Vars,
     pub(super) status: i32,
     pub(super) history: VecDeque<String>,
+    /// Directories `pushd` remembers, the latest last.
+    pub(super) dir_stack: Vec<VPath>,
+    /// Programs found on `PATH` and run: name to path and number of runs (`hash`).
+    pub(super) hashed: IndexMap<String, (String, u32)>,
+    /// Monotonic milliseconds at which the shell started (`SECONDS`).
+    pub(super) started_ms: u64,
+    /// How many subshells deep the running command is.
+    pub(super) subshell_level: u32,
     pub(super) pid: u32,
     pub(super) umask: u32,
     /// What `alias` made, and what the line being run sees of it.
@@ -302,6 +332,8 @@ pub struct ShellEngine {
     pub(super) clock_shift: i64,
     /// The standard input of the command running, for what opens it by name.
     pub(super) stdin_file: Option<Vec<u8>>,
+    /// How many bytes the command being run takes from an endless device, when it says.
+    pub(super) device_want: Option<usize>,
     /// The caller's account of the input held.
     pub(super) allowance: Option<Box<dyn InputAllowance>>,
     /// The pipeline element being started is the last one.
@@ -329,6 +361,16 @@ pub struct ShellEngine {
     in_script: bool,
     /// Set for the child shell about to start for a script file.
     next_is_script: bool,
+    /// The child shell being started reads its program from a pipe.
+    pub(super) next_is_piped: bool,
+    /// `let` is evaluating: a mistake in its arithmetic does not end the line.
+    pub(super) in_let: bool,
+    /// A program started by `env -i` is running.
+    pub(super) env_cleared: bool,
+    /// How many command substitutions, `eval`s and sourced files are being run.
+    pub(super) trace_depth: usize,
+    /// The shell reads its program from a pipe or a file on standard input.
+    pub(super) piped: bool,
     /// The lines an interactive shell has read: some shells number their errors by it.
     input_lines: u64,
     /// The line of its source on which the command running now starts.
@@ -420,7 +462,9 @@ impl ShellEngine {
                     })
                 }),
         );
+        let started_ms = u64::try_from(ctx.env.monotonic().as_millis()).unwrap_or(u64::MAX);
         let mut e = Self {
+            login_d: d.clone(),
             d,
             ctx,
             fs,
@@ -434,6 +478,10 @@ impl ShellEngine {
             vars: Vars::default(),
             status: 0,
             history: VecDeque::new(),
+            dir_stack: Vec::new(),
+            hashed: IndexMap::new(),
+            started_ms,
+            subshell_level: 0,
             pid,
             umask: persona.umask & 0o777,
             aliases: Arc::default(),
@@ -477,6 +525,7 @@ impl ShellEngine {
             exact_times: std::collections::BTreeSet::new(),
             clock_shift: 0,
             stdin_file: None,
+            device_want: None,
             allowance: None,
             last_element: true,
             pending: Vec::new(),
@@ -493,6 +542,11 @@ impl ShellEngine {
             arg0: None,
             in_script: false,
             next_is_script: false,
+            next_is_piped: false,
+            in_let: false,
+            env_cleared: false,
+            trace_depth: 0,
+            piped: false,
             input_lines: 0,
             at_line: 1,
             proc_subs: Vec::new(),
@@ -514,18 +568,7 @@ impl ShellEngine {
             e.set_var(k.clone(), v);
             e.vars.set_exported(&k, true);
         }
-        let variables = e.d.dialect.variables.clone();
-        for (k, t) in variables {
-            let ctx = e.context(BTreeMap::new());
-            let v =
-                e.d.templates
-                    .render_inline(&t, &ctx)
-                    .map_err(|err| DialectError::new(format!("variables.{k}"), err.to_string()))?;
-            e.set_var(k, v);
-        }
-        for k in e.d.dialect.readonly_variables.clone() {
-            e.vars.set_readonly(&k);
-        }
+        e.set_shell_variables()?;
         e.has_path = e.vars.get("PATH").is_some();
         let shell = e.d.dialect.shell_name.clone();
         let binary = e
@@ -644,6 +687,7 @@ impl ShellEngine {
             m.insert("zero", Value::from(zero.clone()));
         }
         m.insert("script", Value::from(self.in_script));
+        m.insert("piped", Value::from(self.piped));
         m.insert("input_line", Value::from(self.input_lines.max(1)));
         m.insert("at_line", Value::from(self.at_line));
         m.insert("users", to_value(&self.passwd));
@@ -943,6 +987,12 @@ impl ShellEngine {
             return Err(FsError::PermissionDenied);
         }
         let max = self.ctx.limits.max_file_bytes;
+        if m.kind == FileKind::CharDevice
+            && let Some(random) = endless(&p)
+        {
+            let want = self.device_want.unwrap_or(DEVICE_CHUNK).min(max);
+            return self.device_bytes(want, random).ok_or(FsError::TooLarge);
+        }
         // Charged before the bytes are copied: a read the line cannot afford fails.
         if !self
             .ctx
@@ -961,6 +1011,24 @@ impl ShellEngine {
     }
 
     /// Writes a file as the session user, reporting the write with the resulting hash.
+    /// `n` bytes of an endless device: zeros, or bytes from the environment's randomness.
+    /// `None` when the line cannot afford them.
+    pub(super) fn device_bytes(&self, n: usize, random: bool) -> Option<Vec<u8>> {
+        if !self.ctx.meter.build(n) || !self.ctx.meter.work(n as u64 / 64) {
+            return None;
+        }
+        let mut data = vec![0u8; n];
+        if random {
+            for chunk in data.chunks_mut(32) {
+                let bytes: [u8; 32] = rsh_base::random_array(self.ctx.env.as_ref());
+                for (to, from) in chunk.iter_mut().zip(bytes) {
+                    *to = from;
+                }
+            }
+        }
+        Some(data)
+    }
+
     pub(super) fn write_file(
         &mut self,
         s: &str,
@@ -1205,6 +1273,10 @@ impl ShellEngine {
 
     async fn execute_line(&mut self, raw: &[u8], io: &mut dyn Interaction) -> Response {
         let mut resp = Response::default();
+        let Some(typed) = self.expand_typed(raw, &mut resp) else {
+            return resp;
+        };
+        let raw = typed.as_ref();
         if self.extends_document(raw) {
             self.pending.push(b'\n');
             self.pending.extend_from_slice(raw);
@@ -1269,8 +1341,17 @@ impl ShellEngine {
             if self.history.len() >= self.ctx.limits.max_history {
                 self.history.pop_front();
             }
-            self.history
-                .push_back(String::from_utf8_lossy(raw).into_owned());
+            let typed = String::from_utf8_lossy(raw);
+            let joins = self
+                .d
+                .option("history", "join_lines")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            self.history.push_back(if joins {
+                super::introspect::history_line(&typed)
+            } else {
+                typed.into_owned()
+            });
         }
         self.budget = self.ctx.limits.max_script_commands;
         self.budget_reported = false;
@@ -1499,6 +1580,12 @@ impl ShellEngine {
             ParseError::Unterminated(what) => {
                 let mut x = BTreeMap::new();
                 x.insert("what", Value::from(*what));
+                // Shells differ in the line they name: where the quote was opened, or
+                // where the text ended.
+                if let Some((line, end, _)) = &place {
+                    x.insert("line", Value::from(*line as u64));
+                    x.insert("end_line", Value::from(*end as u64));
+                }
                 self.fail(&mut o, &shell, "unterminated", x, 2);
                 ("unterminated", None)
             }
@@ -2424,7 +2511,16 @@ impl ShellEngine {
     }
 
     /// `set -x` trace line.
-    fn xtrace(&mut self, assigns: &[String], argv: &[Vec<u8>], out: &mut Response) {
+    /// Whether `set -x` also shows the heads of `for` and `case` and arithmetic commands.
+    pub(super) fn compound_trace(&self) -> bool {
+        self.opts.xtrace && self.option_bool("xtrace", "compound")
+    }
+
+    fn option_bool(&self, cmd: &str, key: &str) -> bool {
+        self.d.option(cmd, key).and_then(serde_json::Value::as_bool) == Some(true)
+    }
+
+    pub(super) fn xtrace(&mut self, assigns: &[String], argv: &[Vec<u8>], out: &mut Response) {
         let prefix = match self.vars.get("PS4") {
             Some(p) => p.to_owned(),
             None => {
@@ -2436,15 +2532,47 @@ impl ShellEngine {
             }
         };
         let mut line = octets::encode(&prefix).into_owned();
-        let words = assigns
-            .iter()
-            .map(String::as_bytes)
-            .chain(argv.iter().map(Vec::as_slice));
-        for (i, w) in words.enumerate() {
+        // bash says how deep it is by repeating the first character of the prefix.
+        if self.option_bool("xtrace", "nesting")
+            && let Some(first) = line.first().copied()
+        {
+            for _ in 0..self.trace_depth.min(32) {
+                line.insert(0, first);
+            }
+        }
+        // Where the shell quotes what it traces (option `xtrace.quote`). A compound's head
+        // comes as one word, already as it is shown.
+        let quote = self.option_bool("xtrace", "quote")
+            && !(assigns.is_empty()
+                && argv.len() == 1
+                && argv.first().is_some_and(|w| {
+                    [&b"for "[..], b"case ", b"(( "]
+                        .iter()
+                        .any(|head| w.starts_with(head))
+                }));
+        let assigns = assigns.iter().map(|a| match a.split_once('=') {
+            Some((name, value)) if quote && !value.is_empty() => octets::encode(&format!(
+                "{name}={}",
+                super::interp::traced_word(&octets::encode(value))
+            ))
+            .into_owned(),
+            _ => octets::encode(a).into_owned(),
+        });
+        let argv = argv.iter().map(|w| {
+            if quote {
+                octets::encode(&super::interp::traced_word(w)).into_owned()
+            } else {
+                w.clone()
+            }
+        });
+        for (i, w) in assigns.chain(argv).enumerate() {
             if i > 0 {
                 line.push(b' ');
             }
-            line.extend_from_slice(w);
+            if !self.ctx.meter.build(w.len()) {
+                break;
+            }
+            line.extend_from_slice(&w);
         }
         line.push(b'\n');
         self.emit_err(out, &line);
@@ -2528,6 +2656,15 @@ impl ShellEngine {
                 Some((u64::from(r) % (u64::from(max) + 1)).to_string())
             }
             "-" => Some(self.flags_string()),
+            n if self.d.dialect.computed.line_number.as_deref() == Some(n) => {
+                Some(self.line_number().to_string())
+            }
+            n if self.d.dialect.computed.seconds.as_deref() == Some(n) => {
+                Some((self.now_ms().saturating_sub(self.started_ms) / 1000).to_string())
+            }
+            n if self.d.dialect.computed.process_id.as_deref() == Some(n) => {
+                Some(self.pid.saturating_add(self.subshell_level).to_string())
+            }
             n if n.as_bytes().first().is_some_and(u8::is_ascii_digit) => n
                 .parse::<usize>()
                 .ok()
@@ -2539,19 +2676,47 @@ impl ShellEngine {
 
     /// `$-`.
     pub(super) fn flags_string(&self) -> String {
-        let mut s = String::new();
+        // The options a shell has on by itself differ with the way it was started
+        // (option `shell.flags`); `set` adds to them.
+        let flags = self.d.option("shell", "flags");
+        let started = if self.interactive {
+            "interactive"
+        } else if self.piped {
+            "stdin"
+        } else if self.in_script {
+            "script"
+        } else {
+            "command"
+        };
+        let base = flags.and_then(|f| f.get(started)).and_then(Json::as_str);
+        let mut s = base.unwrap_or_default().to_owned();
         for (on, c) in [
             (self.opts.errexit, 'e'),
             (self.opts.noglob, 'f'),
-            (self.tty, 'i'),
+            (self.tty && base.is_none(), 'i'),
             (self.opts.nounset, 'u'),
             (self.opts.xtrace, 'x'),
         ] {
-            if on {
+            if on && !s.contains(c) {
                 s.push(c);
             }
         }
+        if let Some(order) = flags.and_then(|f| f.get("order")).and_then(Json::as_str) {
+            let mut chars: Vec<char> = s.chars().collect();
+            chars.sort_by_key(|c| order.find(*c).unwrap_or(order.len()));
+            s = chars.into_iter().collect();
+        }
         s
+    }
+
+    /// The number of the line being run: of the input in an interactive shell, of the
+    /// script or command text otherwise.
+    pub(super) fn line_number(&self) -> u64 {
+        if self.interactive {
+            self.input_lines.max(1)
+        } else {
+            u64::from(self.at_line.max(1))
+        }
     }
 
     pub(super) fn home_of(&self, user: &str) -> Option<String> {
@@ -2621,8 +2786,10 @@ impl ShellEngine {
             }
             self.depth += 1;
             self.capture += 1;
+            self.trace_depth += 1;
             self.run_script(&script, &mut sub, io).await;
             self.leave_subshell(scope, &mut sub, io).await;
+            self.trace_depth -= 1;
             self.capture -= 1;
             self.note_cut(&sub);
             self.flush_escaped(out);
@@ -2878,11 +3045,23 @@ impl ShellEngine {
             let program = !matches!(known, Some(CommandSpec::Alias { .. }) | None)
                 && !self.is_internal(&name);
             if known.is_some() && (!program || self.reachable(&name)) {
+                if program {
+                    self.note_hashed(&name);
+                }
                 return self.run_named(&name, argv, stdin, tty, out, io).await;
             }
             let mut o = Outcome::default();
             let mut x = BTreeMap::new();
             x.insert("name", Value::from(name.clone()));
+            // A builtin the shell has and the emulation does not: what it says is not
+            // known, and it is certainly not "not found".
+            if known.is_none()
+                && self.shell_builtins().contains(&name)
+                && self.find_in_path(&name).is_none()
+            {
+                o.missing = Some(MissReason::NotCaptured);
+                return o;
+            }
             match self.find_in_path(&name) {
                 Some(full)
                     if !self
@@ -2894,9 +3073,17 @@ impl ShellEngine {
                 {
                     return self.exec_file(&full, argv, out, io, None).await;
                 }
+                // A program of the system that is not emulated. It never passes for
+                // one that ran and had nothing to say.
                 Some(_) => {
+                    // Run with nothing to work on, it may still say what was captured.
+                    if argv.len() == 1
+                        && let Some(said) = self.bare(&name)
+                    {
+                        return said;
+                    }
                     o.missing = Some(MissReason::NotCaptured);
-                    o.status = 0;
+                    o.status = self.d.status(&name, "not_captured").unwrap_or(1);
                 }
                 None => {
                     let shell = self.d.dialect.shell_name.clone();
@@ -2950,6 +3137,9 @@ impl ShellEngine {
                         );
                     }
                     o
+                }
+                CommandSpec::Template { .. } if args.is_empty() && self.bare(name).is_some() => {
+                    self.bare(name).unwrap_or_default()
                 }
                 CommandSpec::Template { variants, timing } => {
                     let joined = args.join(" ");
@@ -3079,16 +3269,52 @@ impl ShellEngine {
         }
     }
 
+    /// Sets the variables the running shell has of its own.
+    fn set_shell_variables(&mut self) -> Result<(), DialectError> {
+        let d = self.d.clone();
+        for (k, t) in &d.dialect.variables {
+            let ctx = self.context(BTreeMap::new());
+            let v = d
+                .templates
+                .render_inline(t, &ctx)
+                .map_err(|err| DialectError::new(format!("variables.{k}"), err.to_string()))?;
+            self.set_var(k.clone(), v);
+        }
+        for k in &d.dialect.readonly_variables {
+            self.vars.set_readonly(k);
+        }
+        Ok(())
+    }
+
+    /// The dialect of a child shell started as `name` (a name or a path), when it is not
+    /// that of the running shell.
+    pub(super) fn dialect_of_child(&self, name: &str) -> Option<Arc<CompiledShell>> {
+        let base = name.rsplit('/').next().unwrap_or(name);
+        let d = match self.login_d.interpreter(base) {
+            Some(d) => d,
+            None if base == self.login_d.dialect.shell_name => &self.login_d,
+            None => return None,
+        };
+        (!Arc::ptr_eq(d, &self.d)).then(|| d.clone())
+    }
+
     /// Starts a child shell (`sh …`): a subshell with variables, functions, options and
-    /// parameters of its own.
+    /// parameters of its own, which answers as the shell of the name it was started under.
     pub(super) fn enter_child_shell(
         &mut self,
         args: Vec<String>,
         arg0: Option<String>,
+        interpreter: &str,
     ) -> ChildShell {
         let scope = self.enter_subshell();
+        let dialect = self
+            .dialect_of_child(interpreter)
+            .map(|d| std::mem::replace(&mut self.d, d));
         self.vars = self.vars.child();
         self.funcs = IndexMap::new();
+        self.dir_stack = Vec::new();
+        self.hashed = IndexMap::new();
+        self.subshell_level = 0;
         // A child shell inherits no alias; `eval` and `.` run here.
         self.aliases = Arc::default();
         self.opts = std::mem::take(&mut self.child_opts);
@@ -3097,15 +3323,20 @@ impl ShellEngine {
         self.positional = self.bounded_args(args);
         self.arg0 = arg0;
         self.redirect = None;
+        // A variable template that does not render leaves the variable unset.
+        let _ = self.set_shell_variables();
         let saved = ChildShell {
             scope,
+            dialect,
             interactive: std::mem::replace(&mut self.interactive, false),
             locals: std::mem::take(&mut self.locals),
             func_depth: std::mem::take(&mut self.func_depth),
             loop_depth: std::mem::take(&mut self.loop_depth),
             killed: self.killed.take(),
             in_script: self.in_script,
+            piped: self.piped,
         };
+        self.piped = std::mem::take(&mut self.next_is_piped);
         self.in_script = std::mem::take(&mut self.next_is_script);
         self.depth += 1;
         saved
@@ -3119,13 +3350,18 @@ impl ShellEngine {
     ) {
         // A signal to the child ends the child only.
         self.killed = saved.killed;
+        // The traps of a child run as it ends, in its own words.
         self.leave_subshell(saved.scope, out, io).await;
+        if let Some(d) = saved.dialect {
+            self.d = d;
+        }
         self.depth -= 1;
         self.interactive = saved.interactive;
         self.locals = saved.locals;
         self.func_depth = saved.func_depth;
         self.loop_depth = saved.loop_depth;
         self.in_script = saved.in_script;
+        self.piped = saved.piped;
     }
 
     pub(super) async fn interpret(
@@ -3135,7 +3371,7 @@ impl ShellEngine {
         arg0: Option<String>,
         out: &mut Response,
         io: &mut dyn Interaction,
-        same_shell: bool,
+        interpreter: Option<&str>,
     ) -> Outcome {
         let mut o = Outcome::default();
         if self.depth >= self.ctx.limits.max_nesting {
@@ -3144,15 +3380,17 @@ impl ShellEngine {
         if !self.ctx.meter.work(64 + src.len() as u64) {
             return o;
         }
-        let parsed = syntax::parse_program(src, self.script_limits(), &self.parse_options());
         let mut sub = Response::default();
-        self.report_heredoc_eof(&parsed.heredoc_eof, &mut sub);
-        if same_shell {
+        // `interpreter` starts a child shell; without one the script runs in this shell.
+        if interpreter.is_none() {
+            let parsed = syntax::parse_program(src, self.script_limits(), &self.parse_options());
+            self.report_heredoc_eof(&parsed.heredoc_eof, &mut sub);
             // `. file` without arguments keeps the caller's positional parameters.
             let saved_pos = (!args.is_empty()).then(|| {
                 let args = self.bounded_args(args);
                 std::mem::replace(&mut self.positional, args)
             });
+            self.trace_depth += 1;
             if self.direct {
                 self.depth += 1;
                 if let Some(e) = self.run_parsed(&parsed, src, out, io).await {
@@ -3174,6 +3412,7 @@ impl ShellEngine {
                 self.depth -= 1;
                 self.redirect = redirect;
             }
+            self.trace_depth -= 1;
             if self.flow == Flow::Return {
                 self.flow = Flow::None;
             }
@@ -3181,7 +3420,10 @@ impl ShellEngine {
                 self.positional = p;
             }
         } else {
-            let saved = self.enter_child_shell(args, arg0);
+            let level = std::mem::take(&mut self.trace_depth);
+            let saved = self.enter_child_shell(args, arg0, interpreter.unwrap_or_default());
+            let parsed = syntax::parse_program(src, self.script_limits(), &self.parse_options());
+            self.report_heredoc_eof(&parsed.heredoc_eof, &mut sub);
             self.capture += 1;
             if let Some(e) = self.run_parsed(&parsed, src, &mut sub, io).await {
                 self.status = e.status;
@@ -3190,6 +3432,7 @@ impl ShellEngine {
             }
             self.leave_child_shell(saved, &mut sub, io).await;
             self.capture -= 1;
+            self.trace_depth = level;
         }
         out.degrade_to(sub.source);
         self.note_cut(&sub);
@@ -3198,6 +3441,19 @@ impl ShellEngine {
         o.delay_ms = sub.total_delay_ms();
         o.status = self.status;
         o
+    }
+
+    /// Whether a `#!` line starts its program through `env`.
+    fn through_env(data: &[u8]) -> bool {
+        data.strip_prefix(b"#!")
+            .and_then(|rest| rest.split(|b| *b == b'\n').next())
+            .and_then(|line| {
+                String::from_utf8_lossy(line)
+                    .split_whitespace()
+                    .next()
+                    .map(|p| p.rsplit('/').next() == Some("env"))
+            })
+            .unwrap_or(false)
     }
 
     fn exec_kind(data: &[u8]) -> ExecKind {
@@ -3227,8 +3483,9 @@ impl ShellEngine {
             } else {
                 prog
             };
+            // `#!` with nothing after it names no program: the shell runs the file.
             return ExecKind::Script {
-                interpreter: Some(interp.to_owned()),
+                interpreter: (!interp.is_empty()).then(|| interp.to_owned()),
             };
         }
         let printable = data
@@ -3377,18 +3634,51 @@ impl ShellEngine {
         };
         if interpret {
             report(self, Some(sha), kind_name, detail, "interpreted");
+            // Without a `#!` line the running shell runs the script itself.
+            let script_shell = match &kind {
+                ExecKind::Script {
+                    interpreter: Some(i),
+                } => i.clone(),
+                _ => self.d.dialect.shell_name.clone(),
+            };
             let args = argv_s.iter().skip(1).cloned().collect();
             self.direct = false;
             self.next_is_script = true;
             let o = self
-                .interpret(&data, args, Some(path_s.to_owned()), out, io, false)
+                .interpret(
+                    &data,
+                    args,
+                    Some(path_s.to_owned()),
+                    out,
+                    io,
+                    Some(&script_shell),
+                )
                 .await;
             self.next_is_script = false;
             return o;
         }
         let key = match &kind {
             ExecKind::Script { .. } if is_shell_script => "exec_script",
-            ExecKind::Script { .. } => "exec_script_other",
+            ExecKind::Script { interpreter } => {
+                let program = interpreter.as_deref().unwrap_or_default();
+                let there = if program.contains('/') {
+                    self.path(program).and_then(|p| self.fs.stat(&p)).is_ok()
+                } else {
+                    self.find_in_path(program).is_some()
+                };
+                if there {
+                    // The program is there and is not emulated: what it would print is
+                    // not known.
+                    report(self, Some(sha), kind_name, detail, "outcome");
+                    o.missing = Some(MissReason::NotCaptured);
+                    return o;
+                }
+                if Self::through_env(&data) {
+                    "exec_env_missing"
+                } else {
+                    "exec_script_other"
+                }
+            }
             ExecKind::Elf { machine, .. } => {
                 let native = self.facts.get("elf_machine").and_then(Json::as_u64);
                 if native == Some(u64::from(*machine)) {
@@ -3404,7 +3694,13 @@ impl ShellEngine {
         x.insert("path", Value::from(path_s.to_owned()));
         x.insert("interpreter", Value::from(detail.unwrap_or_default()));
         x.insert("args", to_value(&argv_s));
-        self.fail(&mut o, &shell, key, x, 0);
+        // A program that cannot be started is never a success.
+        let code = if key.starts_with("exec_script_other") || key == "exec_env_missing" {
+            127
+        } else {
+            0
+        };
+        self.fail(&mut o, &shell, key, x, code);
         o
     }
 

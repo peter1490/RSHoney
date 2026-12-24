@@ -41,6 +41,22 @@ failing lines on standard input:
 They give `-bash: …` (no line number), `-sh: <lines read>: …` for dash, `-bash: …` for a
 sourced file and `<script>: line <n>: …` (`<script>: <n>: …` for dash) for a script run.
 
+## Further captures (same image, 2026-12-24 UTC)
+
+All in unprivileged containers without network (`docker run --rm --network none`):
+
+- `extra-bash.json`, `extra-dash.json`: the lines of `tests/corpus-extra/`, run by
+  `python3 tests/reference/probe.py debian`;
+- `<program> --help` and `--version` of the utilities the dialect answers them for, and each
+  program of `PATH` run without arguments with nothing on standard input (the
+  `*.help_output`, `*.version_output`, `*.bare_output` and `*.bare_error` texts);
+- `busybox <applet> --nosuch` and `-Q` (the `busybox.<applet>.invalid_option` texts, from
+  BusyBox 1:1.37.0-6+b9; the other `busybox.*` texts are those of the BusyBox reference);
+- `[`, `test` and `let` mistakes, `awk` `substr` and `exit`, `set -x`, and, on a
+  pseudo-terminal, `history` after commands typed over several lines.
+
+`differences-*.txt` also lists the lines of the extra captures that differ.
+
 ## Files
 
 | File | What it is | Taken from |

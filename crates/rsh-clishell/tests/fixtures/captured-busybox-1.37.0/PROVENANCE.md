@@ -26,6 +26,14 @@ The names in front of errors, with the failing lines on standard input of
 `-sh: …`, a script `<script>: line <n>: …` (`<script>: cd: line <n>: …` for `cd`), `-c`
 `sh: …`.
 
+## Further captures (same image, 2026-12-24 UTC)
+
+All in unprivileged containers without network (`docker run --rm --network none`):
+`extra-ash.json` (the lines of `tests/corpus-extra/`, run by
+`python3 tests/reference/probe.py busybox`), each program of `PATH` run without arguments
+with nothing on standard input (`*.bare_output`, `*.bare_error`), `<applet> --nosuch`, the
+mistakes of `[` and `test`, `awk` `substr` and `exit`, and `crontab` without a file.
+
 ## Files
 
 `cases-ash.json`, `fs.json`, `facts.txt`, `persona.json` and `ash.yaml`, as described for

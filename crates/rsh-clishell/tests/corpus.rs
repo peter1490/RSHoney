@@ -1,6 +1,7 @@
-//! The corpus comparison: command lines attackers type after login (`tests/corpus/*.yaml`),
-//! answered by real shells on a pinned system (`tests/fixtures/captured-*/cases-*.json`,
-//! written by `tests/reference/capture.py`) and by the emulator with the captured dialect of
+//! The corpus comparison: command lines attackers type after login (`tests/corpus/*.yaml`,
+//! and `tests/corpus-extra/*.yaml`), answered by real shells on a pinned system
+//! (`tests/fixtures/captured-*/cases-*.json`, written by `tests/reference/capture.py`, and
+//! `extra-*.json`, written by `tests/reference/probe.py`) and by the emulator with the captured dialect of
 //! that shell, on the same files (`fs.json`) with the persona facts of that system
 //! (`persona.json`). Standard output, standard error and exit status are compared.
 //!
@@ -219,7 +220,14 @@ fn load(dir: &str, shell: &str) -> Reference {
             .unwrap_or_else(|e| panic!("{dir}/{shell}.yaml: {e}")),
         fs: serde_json::from_str(&read("fs.json")).expect("fs.json"),
         persona,
-        cases: serde_json::from_str(&read(&format!("cases-{shell}.json"))).expect("cases"),
+        // The corpus, then the further lines `tests/reference/probe.py` captured.
+        cases: ["cases", "extra"]
+            .iter()
+            .flat_map(|set| {
+                serde_json::from_str::<Vec<Case>>(&read(&format!("{set}-{shell}.json")))
+                    .unwrap_or_else(|e| panic!("{dir}/{set}-{shell}.json: {e}"))
+            })
+            .collect(),
     }
 }
 

@@ -13,7 +13,7 @@ use md5::Md5;
 use minijinja::value::Value;
 use serde_json::Value as Json;
 use sha1::Sha1;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 
 use super::builtins::{apply_mode, x1};
 use super::datearg;
@@ -244,6 +244,42 @@ fn od_columns(chunk: &[u8], format: &str) -> String {
         "x1" => chunk
             .iter()
             .for_each(|b| out.push_str(&format!(" {b:02x}"))),
+        "x4" | "o4" | "u1" | "u2" | "u4" | "d1" | "d2" | "d4" => {
+            let (size, width) = match format {
+                "u1" => (1, 3),
+                "d1" => (1, 4),
+                "u2" => (2, 5),
+                "d2" => (2, 6),
+                "u4" => (4, 10),
+                "o4" => (4, 11),
+                "x4" => (4, 8),
+                _ => (4, 11),
+            };
+            for group in chunk.chunks(size) {
+                let mut word = [0u8; 4];
+                for (to, from) in word.iter_mut().zip(group) {
+                    *to = *from;
+                }
+                let n = u32::from_le_bytes(word);
+                match format {
+                    "x4" => out.push_str(&format!(" {n:0width$x}")),
+                    "o4" => out.push_str(&format!(" {n:0width$o}")),
+                    "d1" => {
+                        let v = i8::from_le_bytes([word[0]]);
+                        out.push_str(&format!(" {v:>width$}"));
+                    }
+                    "d2" => {
+                        let v = i16::from_le_bytes([word[0], word[1]]);
+                        out.push_str(&format!(" {v:>width$}"));
+                    }
+                    "d4" => {
+                        let v = i32::from_le_bytes(word);
+                        out.push_str(&format!(" {v:>width$}"));
+                    }
+                    _ => out.push_str(&format!(" {n:>width$}")),
+                }
+            }
+        }
         "o1" => chunk
             .iter()
             .for_each(|b| out.push_str(&format!(" {b:03o}"))),
@@ -296,6 +332,18 @@ fn literal(bytes: Vec<u8>, quoted: bool) -> Word {
             quoted,
         }],
         raw: bytes,
+    }
+}
+
+/// The hex digest of `data` as the checksum tool `imp` computes it.
+fn digest_of(imp: &str, data: &[u8]) -> String {
+    match imp {
+        "md5sum" => hex_line(&Md5::digest(data)),
+        "sha1sum" => hex_line(&Sha1::digest(data)),
+        "sha224sum" => hex_line(&Sha224::digest(data)),
+        "sha384sum" => hex_line(&Sha384::digest(data)),
+        "sha512sum" => hex_line(&Sha512::digest(data)),
+        _ => hex_line(&Sha256::digest(data)),
     }
 }
 
@@ -832,11 +880,7 @@ impl ShellEngine {
                     if !self.ctx.meter.work(64 + data.len() as u64 / 8) {
                         break;
                     }
-                    match imp {
-                        "md5sum" => hex_line(&Md5::digest(&data)),
-                        "sha1sum" => hex_line(&Sha1::digest(&data)),
-                        _ => hex_line(&Sha256::digest(&data)),
-                    }
+                    digest_of(imp, &data)
                 }
             };
             let mark = if binary { '*' } else { ' ' };
@@ -863,6 +907,9 @@ impl ShellEngine {
         let length = match imp {
             "md5sum" => 32,
             "sha1sum" => 40,
+            "sha224sum" => 56,
+            "sha384sum" => 96,
+            "sha512sum" => 128,
             _ => 64,
         };
         let (mut failed, mut unread, mut malformed, mut checked) = (0u64, 0u64, 0u64, 0u64);
@@ -903,11 +950,7 @@ impl ShellEngine {
                 if !self.ctx.meter.work(64 + data.len() as u64 / 8) {
                     return o;
                 }
-                let got = match imp {
-                    "md5sum" => hex_line(&Md5::digest(&data)),
-                    "sha1sum" => hex_line(&Sha1::digest(&data)),
-                    _ => hex_line(&Sha256::digest(&data)),
-                };
+                let got = digest_of(imp, &data);
                 let ok = got == want;
                 failed += u64::from(!ok);
                 if !silent && !(quiet && ok) {
@@ -972,8 +1015,11 @@ impl ShellEngine {
                     _ => return self.bad_option(name, a),
                 },
                 't' => match value().as_deref() {
-                    Some(t @ ("x1" | "x2" | "o1" | "o2" | "c")) => t.clone_into(&mut format),
-                    Some("x1z") | None | Some(_) => return self.bad_option(name, a),
+                    Some(
+                        t @ ("x1" | "x2" | "x4" | "o1" | "o2" | "o4" | "u1" | "u2" | "u4" | "d1"
+                        | "d2" | "d4" | "c"),
+                    ) => t.clone_into(&mut format),
+                    _ => return self.bad_option(name, a),
                 },
                 'c' if rest.is_empty() => "c".clone_into(&mut format),
                 'x' if rest.is_empty() => "x2".clone_into(&mut format),
@@ -1096,18 +1142,9 @@ impl ShellEngine {
                 // Without a count it goes on until there is no room.
                 let n = wanted.unwrap_or(usize::MAX).min(max);
                 let full = wanted.is_none_or(|w| w > max);
-                if !self.ctx.meter.build(n) || !self.ctx.meter.work(n as u64 / 64) {
-                    return Err(FsError::TooLarge);
-                }
-                let mut data = vec![0u8; n];
-                if path != "/dev/zero" {
-                    for chunk in data.chunks_mut(32) {
-                        let random: [u8; 32] = rsh_base::random_array(self.ctx.env.as_ref());
-                        for (to, from) in chunk.iter_mut().zip(random) {
-                            *to = from;
-                        }
-                    }
-                }
+                let data = self
+                    .device_bytes(n, path != "/dev/zero")
+                    .ok_or(FsError::TooLarge)?;
                 // Skipping an endless device changes nothing.
                 Ok((data, full))
             }
@@ -1318,7 +1355,15 @@ impl ShellEngine {
                         ("short", Value::from(human_busybox(n))),
                         ("seconds", Value::from(general(seconds))),
                         ("seconds_fixed", Value::from(format!("{seconds:.6}"))),
-                        ("rate", Value::from(si(rate))),
+                        // Nothing copied is still given a unit.
+                        (
+                            "rate",
+                            Value::from(if bytes == 0 {
+                                "0.0 kB".into()
+                            } else {
+                                si(rate)
+                            }),
+                        ),
                         ("rate_short", Value::from(human_busybox(rate))),
                     ]);
                     self.say(o, name, "summary", extra, status, true, true);
@@ -1795,6 +1840,9 @@ impl ShellEngine {
         let mut status = read_status;
         let mut written: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         for stream in streams {
+            if self.exhausted() {
+                break;
+            }
             let mut input = sed::Input::new();
             for (name, data) in stream.iter().filter_map(|i| texts.get(*i)) {
                 input.push(name, data, delimiter);

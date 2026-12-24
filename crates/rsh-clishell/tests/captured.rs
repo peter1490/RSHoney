@@ -183,11 +183,12 @@ async fn interactive_shells_name_themselves() {
     }
 }
 
-/// An error inside a script names the script.
+/// An error inside a script names the script, in the words of the shell that runs it: `sh`
+/// is dash for a bash login on Debian.
 #[tokio::test]
 async fn scripts_name_themselves() {
     for ((dir, shell), want) in SHELLS.iter().zip([
-        "s.sh: line 2: nosuchcmd: command not found\n",
+        "s.sh: 2: nosuchcmd: not found\n",
         "s.sh: 2: nosuchcmd: not found\n",
         "s.sh: line 2: nosuchcmd: not found\n",
     ]) {
@@ -196,6 +197,73 @@ async fn scripts_name_themselves() {
         let result = session(&c).exec(line.as_bytes()).await;
         let err = String::from_utf8_lossy(&result.stderr).into_owned();
         assert_eq!(err, want, "{shell}");
+    }
+}
+
+/// `sed` loops whose buffers only grow end the line: they are charged as they grow, so no
+/// buffer reaches a size the process cannot allocate, and the session goes on.
+#[tokio::test]
+async fn sed_loops_that_grow_their_buffers_end_the_line() {
+    let append = format!(
+        "sed -e ':a' -e 'a {}' -e 'ba' /etc/hostname | wc -c",
+        "A".repeat(3000)
+    );
+    let lines = [
+        "sed ':a;H;G;h;ba' /etc/hostname | wc -c",
+        "sed ':a;G;h;ba' /etc/hostname | wc -c",
+        "sed ':a;h;G;ba' /etc/hostname | wc -c",
+        append.as_str(),
+    ];
+    for (dir, shell) in SHELLS {
+        let c = load(dir, shell);
+        let mut s = session(&c);
+        for line in lines {
+            let result = s.exec(line.as_bytes()).await;
+            assert!(
+                result.stdout.len() <= limits().max_output_bytes,
+                "{shell} {line}: {} bytes",
+                result.stdout.len()
+            );
+            let after = s.exec(b"echo still here").await;
+            assert_eq!(after.stdout, b"still here\n", "{shell} after {line}");
+        }
+    }
+}
+
+/// The `interpreters` of one captured Debian dialect give the other one: what a child shell
+/// answers is what that shell answers when it is the login shell.
+#[test]
+fn child_shell_overlays_match_the_captured_dialects() {
+    let bash = load("captured-debian-13", "bash").dialect;
+    let dash = load("captured-debian-13", "dash").dialect;
+    for (parent, name, child) in [
+        (&bash, "sh", &dash),
+        (&bash, "dash", &dash),
+        (&dash, "bash", &bash),
+    ] {
+        let overlay = parent.interpreter(name).expect(name);
+        let got = serde_json::to_value(&overlay.dialect).expect("serialise");
+        let want = serde_json::to_value(&child.dialect).expect("serialise");
+        for key in [
+            "shell_name",
+            "grammar",
+            "variables",
+            "readonly_variables",
+            "computed",
+            "echo",
+            "commands",
+            "templates",
+            "texts",
+            "statuses",
+            "options",
+        ] {
+            assert_eq!(
+                got.get(key),
+                want.get(key),
+                "{} -> {name}: {key}",
+                parent.dialect.name
+            );
+        }
     }
 }
 
@@ -228,5 +296,125 @@ proptest! {
         let (out, err) = run(&c, &bytes);
         let bound = limits().max_output_bytes + 16 * 1024;
         prop_assert!(out <= bound && err <= bound);
+    }
+}
+
+/// No program on the captured `PATH` succeeds and says nothing, unless that is what the real
+/// one did without arguments: an emulator that answers status 0 and prints nothing for
+/// whatever it lacks gives itself away at once.
+#[tokio::test]
+async fn programs_on_the_path_answer_something() {
+    // Silent and successful on the reference systems themselves (Debian 13 and BusyBox
+    // 1.37.0), run in /root without arguments and with nothing on standard input: filters,
+    // shells, and reports that have nothing to list.
+    const SILENT: &[&str] = &[
+        "arp", "ash", "base32", "base64", "bash", "cat", "chpasswd", "crontab", "dash", "factor",
+        "fold", "head", "hexdump", "ls", "lsattr", "more", "nl", "paste", "rev", "sh", "shuf",
+        "sort", "strings", "su", "sync", "tac", "tail", "tee", "true", "uniq", "users", "who",
+        "xxd",
+    ];
+    const PATH: &[&str] = &[
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+    ];
+    for (dir, shell) in SHELLS {
+        let c = load(dir, shell);
+        let fs: serde_json::Value =
+            serde_json::from_str(&fixture(&format!("{dir}/fs.json"))).expect("fs.json");
+        let names: std::collections::BTreeSet<String> = fs["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter(|e| e["kind"] != "dir")
+            .filter_map(|e| e["path"].as_str())
+            .filter_map(|p| {
+                let (parent, name) = p.rsplit_once('/')?;
+                PATH.contains(&parent).then(|| name.to_owned())
+            })
+            .collect();
+        assert!(names.len() > 100, "{shell}: {}", names.len());
+        let mut silent = Vec::new();
+        for name in &names {
+            let line = format!("'{name}' </dev/null");
+            let result = session(&c).exec(line.as_bytes()).await;
+            if result.exit_status == 0 && result.stdout.is_empty() && result.stderr.is_empty() {
+                silent.push(name.as_str());
+            }
+        }
+        silent.retain(|n| !SILENT.contains(n));
+        assert!(silent.is_empty(), "{shell}: {silent:?}");
+    }
+}
+
+/// Operands chosen to make the tools allocate or loop without end: each line is over in
+/// time and its output within the limit.
+#[tokio::test]
+async fn hostile_operands_stay_bounded() {
+    const LINES: &[&str] = &[
+        "printf 'ffffffffff: 41\\n' | xxd -r | wc -c",
+        "printf '7fffffffffffffff: 41\\n' | xxd -r > /tmp/x; wc -c /tmp/x",
+        "hexdump -e '999999999/999999999 \"%08x\"' /dev/zero | head -c 10",
+        "xxd -s 999999999999999999 /dev/zero | head -1",
+        "shuf -i 1-999999999999 | head -3",
+        "shuf -r -n 999999999999 -e a b | head -c 100",
+        "factor 18446744073709551615 170141183460469231731687303715884105727",
+        "fold -w1 /dev/zero | head -1",
+        "fold -w 999999999999 /dev/zero | head -c 10",
+        "seq 200000 > /tmp/a; seq 200000 -1 1 > /tmp/b; diff /tmp/a /tmp/b | wc -l",
+        "cmp -l /dev/zero /dev/urandom | head -3",
+        "comm /dev/zero /dev/zero | head -c 10",
+        "sysctl -a | wc -l",
+        "install -d /tmp/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z",
+        "tail -f /etc/passwd | head -1",
+        "printf '%999999999s\\n' x | wc -c",
+        "x=aaaaaaaaaaaaaaaa; for i in 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6; do x=$x$x; done; set -x; : $x $x $x",
+        "set -x; eval eval eval eval eval eval eval eval eval eval eval eval echo deep",
+        "awk 'BEGIN{print substr(\"a\", -1e300, 1e300), substr(\"a\", 1e300, -1e300)}'",
+        "awk 'BEGIN{exit -1e300}'",
+        "date -d @9223372036854775807 '+%G %V %U %W %C %r'",
+        "date -d @-9223372036854775808 '+%G %g %V %U %W %C %x %X %P'",
+    ];
+    for (dir, shell) in SHELLS {
+        let c = load(dir, shell);
+        for line in LINES {
+            let result =
+                tokio::time::timeout(Duration::from_secs(60), session(&c).exec(line.as_bytes()))
+                    .await
+                    .unwrap_or_else(|_| panic!("{shell}: {line} goes on"));
+            assert!(
+                result.stdout.len() <= 64 * 1024 && result.stderr.len() <= 64 * 1024,
+                "{shell}: {line}: {} {}",
+                result.stdout.len(),
+                result.stderr.len()
+            );
+        }
+    }
+}
+
+/// What is not emulated of a program never passes for a success that said nothing.
+#[tokio::test]
+async fn unemulated_forms_do_not_succeed_in_silence() {
+    for (dir, shell) in SHELLS {
+        let c = load(dir, shell);
+        for line in [
+            "diff -r /etc /tmp",
+            "stty -g </dev/null",
+            "ls --time-style=iso /",
+            "grep -P x /etc/passwd",
+            "sort --parallel=2 /etc/passwd",
+            "ss -s",
+            "tar czf /tmp/a.tgz /etc",
+            "gzip /etc/passwd",
+        ] {
+            let r = session(&c).exec(line.as_bytes()).await;
+            assert!(
+                r.exit_status != 0 || !r.stdout.is_empty() || !r.stderr.is_empty(),
+                "{shell}: {line}"
+            );
+        }
     }
 }

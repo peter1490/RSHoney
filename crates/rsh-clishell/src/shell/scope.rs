@@ -48,6 +48,9 @@ pub(super) struct Scope {
     aliases: Arc<IndexMap<String, String>>,
     ulimits: BTreeMap<char, String>,
     shopts: BTreeMap<String, bool>,
+    dir_stack: Vec<VPath>,
+    hashed: IndexMap<String, (String, u32)>,
+    subshell_level: u32,
 }
 
 /// A process substitution the current command can open.
@@ -620,7 +623,11 @@ impl ShellEngine {
             aliases: Arc::clone(&self.aliases),
             ulimits: self.ulimits.clone(),
             shopts: self.shopts.clone(),
+            dir_stack: self.dir_stack.clone(),
+            hashed: self.hashed.clone(),
+            subshell_level: self.subshell_level,
         };
+        self.subshell_level = self.subshell_level.saturating_add(1);
         self.traps.retain(|_, command| command.is_empty());
         scope
     }
@@ -649,6 +656,9 @@ impl ShellEngine {
         self.aliases = scope.aliases;
         self.ulimits = scope.ulimits;
         self.shopts = scope.shopts;
+        self.dir_stack = scope.dir_stack;
+        self.hashed = scope.hashed;
+        self.subshell_level = scope.subshell_level;
         self.flow = Flow::None;
         self.abandoned = false;
     }
@@ -857,12 +867,14 @@ impl ShellEngine {
             };
             if let Some(k) = job {
                 let now = self.now_ms();
+                let line = self.line_number();
                 // Signal 0 only asks whether the job is there.
                 if sig.0 != 0
                     && !matches!(sig.1, "CONT" | "STOP" | "CHLD" | "WINCH")
                     && let Some(j) = self.jobs.get_mut(k)
                 {
                     j.killed = true;
+                    j.killed_line = line;
                     j.done_at = now;
                     j.status = 128 + i32::try_from(sig.0).unwrap_or(0);
                 }

@@ -600,7 +600,12 @@ impl ShellEngine {
         extra: BTreeMap<&'static str, Value>,
         out: &mut Response,
     ) {
-        let shell = self.d.dialect.shell_name.clone();
+        // A dialect may word what goes wrong in `let` on its own.
+        let shell = if self.in_let && self.d.dialect.texts.contains_key(&format!("let.{key}")) {
+            "let".to_owned()
+        } else {
+            self.d.dialect.shell_name.clone()
+        };
         let mut o = Outcome::default();
         self.fail(&mut o, &shell, key, extra, 1);
         if let Some(reason) = o.missing.take() {
@@ -618,7 +623,7 @@ impl ShellEngine {
         out.push(Stream::Stdout, &o.stdout, 0, max);
         self.status = o.status;
         self.expand_failed = true;
-        if !(self.interactive && self.depth == 0) {
+        if !self.in_let && !(self.interactive && self.depth == 0) {
             self.logout = true;
         }
     }
@@ -671,7 +676,8 @@ impl ShellEngine {
             return;
         }
         let mut x = BTreeMap::new();
-        x.insert("expr", Value::from(src.trim().to_owned()));
+        let builtin = if self.in_let { "let: " } else { "" };
+        x.insert("expr", Value::from(format!("{builtin}{}", src.trim())));
         x.insert("raw", Value::from(src.to_owned()));
         x.insert("token", Value::from(e.token().to_owned()));
         let key = format!("arith_{}", e.key());
@@ -1084,6 +1090,11 @@ impl ShellEngine {
                     if let Some(v) = self.lookup(&target) {
                         Self::emit(f, &octets::encode(&v), quoted, split);
                     }
+                }
+                ParamOp::Invalid => {
+                    let mut x = BTreeMap::new();
+                    x.insert("name", Value::from(name.to_owned()));
+                    self.expansion_error("bad_substitution", x, out).await;
                 }
                 ParamOp::Default { .. } | ParamOp::Alternate { .. } => {}
             }

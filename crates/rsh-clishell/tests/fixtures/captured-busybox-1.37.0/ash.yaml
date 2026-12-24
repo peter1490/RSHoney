@@ -47,6 +47,7 @@ grammar:
   ansi_c_quotes: true
   amp_redirect: true
   bash_parameter_ops: true
+  no_case_ops: true
   background_jobs: true
   double_bracket: true
   function_keyword: true
@@ -72,6 +73,7 @@ variables:
   PS4: "+ "
 computed: {random: RANDOM, random_max: 32767}
 commands:
+  hash: {kind: builtin}
   "cd": {kind: builtin}
   "pwd": {kind: builtin}
   "echo": {kind: builtin}
@@ -135,6 +137,7 @@ commands:
   "md5sum": {kind: builtin}
   "sha1sum": {kind: builtin}
   "sha256sum": {kind: builtin}
+  "sha512sum": {kind: builtin}
   "od": {kind: builtin}
   "umask": {kind: builtin}
   "ulimit": {kind: builtin}
@@ -402,6 +405,77 @@ templates:
     LC_IDENTIFICATION="{{ env.LC_ALL or env.LC_IDENTIFICATION or env.LANG or 'POSIX' }}"
     LC_ALL={{ env.LC_ALL|default('') }}
 texts:
+  env.not_found: "env: can't execute '{{ arg }}': No such file or directory\n"
+  let.arith_division_by_zero: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}let: line 0: divide by zero\n"
+  read.invalid_option: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}read: line 0: illegal option {{ option }}\n"
+  crontab.usage: "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: crontab [-c DIR] [-u USER] [-ler]|[FILE]\n\n\t-c\tCrontab directory\n\t-u\tUser\n\t-l\tList crontab\n\t-e\tEdit crontab\n\t-r\tDelete crontab\n\tFILE\tReplace crontab by FILE ('-': stdin)\n"
+  expr.missing_operand: "expr: too few arguments\n"
+  test.too_many_arguments: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ second }}: unknown operand\n"
+  "[.too_many_arguments": "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ second }}: unknown operand\n"
+  test.binary_expected: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ second }}: unknown operand\n"
+  "[.binary_expected": "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ second }}: unknown operand\n"
+  test.unary_expected: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ second }}: unknown operand\n"
+  "[.unary_expected": "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ second }}: unknown operand\n"
+  "[.missing_bracket": "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}missing ]\n"
+  # Captured with no argument at all (see PROVENANCE.md).
+  grep.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: grep [-HhnlLoqvsrRiwFE] [-m N] [-A|B|C N] { PATTERN | -e PATTERN... | -f FILE... } [FILE]...\n\nSearch for PATTERN in FILEs (or stdin)\n\n\t-H\tAdd 'filename:' prefix\n\t-h\tDo not add 'filename:' prefix\n\t-n\tAdd 'line_no:' prefix\n\t-l\tShow only names of files that match\n\t-L\tShow only names of files that don't match\n\t-c\tShow only count of matching lines\n\t-o\tShow only the matching part of line\n\t-q\tQuiet. Return 0 if PATTERN is found, 1 otherwise\n\t-v\tSelect non-matching lines\n\t-s\tSuppress open and read errors\n\t-r\tRecurse\n\t-R\tRecurse and dereference symlinks\n\t-i\tIgnore case\n\t-w\tMatch whole words only\n\t-x\tMatch whole lines only\n\t-F\tPATTERN is a literal (not regexp)\n\t-E\tPATTERN is an extended regexp\n\t-m N\tMatch up to N times per file\n\t-A N\tPrint N lines of trailing context\n\t-B N\tPrint N lines of leading context\n\t-C N\tSame as '-A N -B N'\n\t-e PTRN\tPattern to match\n\t-f FILE\tRead pattern from file\n{% endraw %}"
+  egrep.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nNo help available\n{% endraw %}"
+  fgrep.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nNo help available\n{% endraw %}"
+  sed.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: sed [-i[SFX]] [-nrE] [-f FILE]... [-e CMD]... [FILE]...\nor: sed [-i[SFX]] [-nrE] CMD [FILE]...\n\n\t-e CMD\tAdd CMD to sed commands to be executed\n\t-f FILE\tAdd FILE contents to sed commands to be executed\n\t-i[SFX]\tEdit files in-place (otherwise write to stdout)\n\t\tOptionally back files up, appending SFX\n\t-n\tSuppress automatic printing of pattern space\n\t-r,-E\tUse extended regex syntax\n\nIf no -e or -f, the first non-option argument is the sed command string.\nRemaining arguments are input files (stdin if none).\n{% endraw %}"
+  awk.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: awk [OPTIONS] [AWK_PROGRAM] [FILE]...\n\n\t-v VAR=VAL\tSet variable\n\t-F SEP\t\tUse SEP as field separator\n\t-f/-E FILE\tRead program from FILE\n\t-e AWK_PROGRAM\n{% endraw %}"
+  cp.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: cp [-arPLHpfinlsTu] SOURCE DEST\nor: cp [-arPLHpfinlsu] SOURCE... { -t DIRECTORY | DIRECTORY }\n\nCopy SOURCEs to DEST\n\n\t-a\tSame as -dpR\n\t-R,-r\tRecurse\n\t-d,-P\tPreserve symlinks (default if -R)\n\t-L\tFollow all symlinks\n\t-H\tFollow symlinks on command line\n\t-p\tPreserve file attributes if possible\n\t-f\tOverwrite\n\t-i\tPrompt before overwrite\n\t-n\tDon't overwrite\n\t-l,-s\tCreate (sym)links\n\t-T\tRefuse to copy if DEST is a directory\n\t-t DIR\tCopy all SOURCEs into DIR\n\t-u\tCopy only newer files\n{% endraw %}"
+  mv.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: mv [-finT] SOURCE DEST\nor: mv [-fin] SOURCE... { -t DIRECTORY | DIRECTORY }\n\nRename SOURCE to DEST, or move SOURCEs to DIRECTORY\n\n\t-f\tDon't prompt before overwriting\n\t-i\tInteractive, prompt before overwrite\n\t-n\tDon't overwrite an existing file\n\t-T\tRefuse to move if DEST is a directory\n\t-t DIR\tMove all SOURCEs into DIR\n{% endraw %}"
+  rm.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: rm [-irf] FILE...\n\nRemove (unlink) FILEs\n\n\t-i\tAlways prompt before removing\n\t-f\tNever prompt\n\t-R,-r\tRecurse\n{% endraw %}"
+  mkdir.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: mkdir [-m MODE] [-p] DIRECTORY...\n\nCreate DIRECTORY\n\n\t-m MODE\tMode\n\t-p\tNo error if exists; make parent directories as needed\n{% endraw %}"
+  rmdir.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: rmdir [-p] DIRECTORY...\n\nRemove DIRECTORY if it is empty\n\n\t-p\tInclude parents\n\t--ignore-fail-on-non-empty\n{% endraw %}"
+  chmod.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: chmod [-Rcvf] MODE[,MODE]... FILE...\n\nMODE is octal number (bit pattern sstrwxrwxrwx) or [ugoa]{+|-|=}[rwxXst]\n\n\t-R\tRecurse\n\t-c\tList changed files\n\t-v\tVerbose\n\t-f\tHide errors\n{% endraw %}"
+  chown.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: chown [-RhLHPcvf]... USER[:[GRP]] FILE...\n\nChange the owner and/or group of FILEs to USER and/or GRP\n\n\t-h\tAffect symlinks instead of symlink targets\n\t-L\tTraverse all symlinks to directories\n\t-H\tTraverse symlinks on command line only\n\t-P\tDon't traverse symlinks (default)\n\t-R\tRecurse\n\t-c\tList changed files\n\t-v\tVerbose\n\t-f\tHide errors\n{% endraw %}"
+  chgrp.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: chgrp [-RhLHPcvf]... GROUP FILE...\n\nChange the group membership of FILEs to GROUP\n\n\t-h\tAffect symlinks instead of symlink targets\n\t-L\tTraverse all symlinks to directories\n\t-H\tTraverse symlinks on command line only\n\t-P\tDon't traverse symlinks (default)\n\t-R\tRecurse\n\t-c\tList changed files\n\t-v\tVerbose\n\t-f\tHide errors\n{% endraw %}"
+  touch.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: touch [-cham] [-d DATE] [-t DATE] [-r FILE] FILE...\n\nUpdate mtime of FILEs\n\n\t-c\tDon't create files\n\t-h\tDon't follow links\n\t-a\tChange only atime\n\t-m\tChange only mtime\n\t-d DT\tDate/time to use\n\t-t DT\tDate/time to use\n\t-r FILE\tUse FILE's date/time\n{% endraw %}"
+  ln.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: ln [-sfnbtv] [-S SUF] TARGET... LINK|DIR\n\nCreate a link LINK or DIR/TARGET to the specified TARGET(s)\n\n\t-s\tMake symlinks instead of hardlinks\n\t-f\tRemove existing destinations\n\t-n\tDon't dereference symlinks - treat like normal file\n\t-b\tMake a backup of the target (if exists) before link operation\n\t-S SUF\tUse suffix instead of ~ when making backup files\n\t-T\tTreat LINK as a file, not DIR\n\t-v\tVerbose\n{% endraw %}"
+  basename.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: basename FILE [SUFFIX] | -a FILE... | -s SUFFIX FILE...\n\nStrip directory path and SUFFIX from FILE\n\n\t-a\t\tAll arguments are FILEs\n\t-s SUFFIX\tRemove SUFFIX (implies -a)\n{% endraw %}"
+  dirname.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: dirname FILENAME\n\nStrip non-directory suffix from FILENAME\n{% endraw %}"
+  readlink.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: readlink [-fnv] FILE\n\nDisplay the value of a symlink\n\n\t-n\tDon't add newline\n\t-f\tCanonicalize by following all symlinks\n\t-v\tVerbose\n{% endraw %}"
+  realpath.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: realpath FILE...\n\nPrint absolute pathnames of FILEs\n{% endraw %}"
+  sleep.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: sleep [N]...\n\nPause for a time equal to the total of the args given, where each arg can\nhave an optional suffix of (s)econds, (m)inutes, (h)ours, or (d)ays\n{% endraw %}"
+  stat.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: stat [-ltf] [-c FMT] FILE...\n\nDisplay file (default) or filesystem status\n\n\t-c FMT\tUse the specified format\n\t-f\tDisplay filesystem status\n\t-L\tFollow links\n\t-t\tTerse display\n\nFMT sequences for files:\n %a\tAccess rights in octal\n %A\tAccess rights in human readable form\n %b\tNumber of blocks allocated (see %B)\n %B\tSize in bytes of each block reported by %b\n %d\tDevice number in decimal\n %D\tDevice number in hex\n %f\tRaw mode in hex\n %F\tFile type\n %g\tGroup ID\n %G\tGroup name\n %h\tNumber of hard links\n %i\tInode number\n %n\tFile name\n %N\tFile name, with -> TARGET if symlink\n %o\tI/O block size\n %s\tTotal size in bytes\n %t\tMajor device type in hex\n %T\tMinor device type in hex\n %u\tUser ID\n %U\tUser name\n %x\tTime of last access\n %X\tTime of last access as seconds since Epoch\n %y\tTime of last modification\n %Y\tTime of last modification as seconds since Epoch\n %z\tTime of last change\n %Z\tTime of last change as seconds since Epoch\n\nFMT sequences for file systems:\n %a\tFree blocks available to non-superuser\n %b\tTotal data blocks\n %c\tTotal file nodes\n %d\tFree file nodes\n %f\tFree blocks\n %i\tFile System ID in hex\n %l\tMaximum length of filenames\n %n\tFile name\n %s\tBlock size (for faster transfer)\n %S\tFundamental block size (for block counts)\n %t\tType in hex\n %T\tType in human readable form\n{% endraw %}"
+  timeout.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: timeout [-s SIG] [-k KILL_SECS] SECS PROG ARGS\n\nRun PROG. Send SIG to it if it is not gone in SECS seconds.\nDefault SIG: TERM.If it still exists in KILL_SECS seconds, send KILL.\n\n{% endraw %}"
+  nohup.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: nohup PROG ARGS\n\nRun PROG immune to hangups, with output to a non-tty\n{% endraw %}"
+  kill.bare_error: "{% raw %}sh: you need to specify whom to kill\n{% endraw %}"
+  killall.bare_error: "{% raw %}killall: you need to specify whom to kill\n{% endraw %}"
+  pkill.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: pkill [-l|-SIGNAL] [-xfvnoe] [-s SID|-P PPID|PATTERN]\n\nSend signal to processes selected by regex PATTERN\n\n\t-l\tList all signals\n\t-x\tMatch whole name (not substring)\n\t-f\tMatch against entire command line\n\t-s SID\tMatch session ID (0 for current)\n\t-P PPID\tMatch parent process ID\n\t-v\tNegate the match\n\t-n\tSignal the newest process only\n\t-o\tSignal the oldest process only\n\t-e\tDisplay name and PID of the process being killed\n{% endraw %}"
+  pgrep.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: pgrep [-flanovx] [-s SID|-P PPID|PATTERN]\n\nDisplay process(es) selected by regex PATTERN\n\n\t-l\tShow command name too\n\t-a\tShow command line too\n\t-f\tMatch against entire command line\n\t-n\tShow the newest process only\n\t-o\tShow the oldest process only\n\t-v\tNegate the match\n\t-x\tMatch whole name (not substring)\n\t-s\tMatch session ID (0 for current)\n\t-P\tMatch parent process ID\n{% endraw %}"
+  which.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: which [-a] COMMAND...\n\nLocate COMMAND\n\n\t-a\tShow all matches\n{% endraw %}"
+  truncate.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: truncate [-c] -s SIZE FILE...\n\nTruncate FILEs to SIZE\n\n\t-c\tDo not create files\n\t-s SIZE\n{% endraw %}"
+  shred.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: shred [-fuz] [-n N] [-s SIZE] FILE...\n\nOverwrite/delete FILEs\n\n\t-f\tChmod to ensure writability\n\t-s SIZE\tSize to write\n\t-n N\tOverwrite N times (default 3)\n\t-z\tFinal overwrite with zeros\n\t-u\tRemove file\n{% endraw %}"
+  printf.bare_error: "{% raw %}sh: usage: printf FORMAT [ARGUMENT...]\n{% endraw %}"
+  cut.bare_error: "{% raw %}cut: expected a list of bytes, characters, or fields\n{% endraw %}"
+  tr.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: tr [-cds] STRING1 [STRING2]\n\nTranslate, squeeze, or delete characters from stdin, writing to stdout\n\n\t-c\tTake complement of STRING1\n\t-d\tDelete input characters coded STRING1\n\t-s\tSqueeze multiple output characters of STRING2 into one character\n{% endraw %}"
+  install.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: install [-cdDsp] [-o USER] [-g GRP] [-m MODE] [-t DIR] [SOURCE]... DEST\n\nCopy files and set attributes\n\n\t-c\tJust copy (default)\n\t-d\tCreate directories\n\t-D\tCreate leading target directories\n\t-s\tStrip symbol table\n\t-p\tPreserve date\n\t-o USER\tSet ownership\n\t-g GRP\tSet group ownership\n\t-m MODE\tSet permissions\n\t-t DIR\tInstall to DIR\n{% endraw %}"
+  cmp.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: cmp [-ls] [-n NUM] FILE1 [FILE2 [SKIP1 [SKIP2]]]\n\nCompare FILE1 with FILE2 (or stdin)\n\n\t-l\tWrite the byte numbers (decimal) and values (octal)\n\t\tfor all differing bytes\n\t-s\tQuiet\n\t-n NUM\tCompare at most NUM bytes\n{% endraw %}"
+  diff.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: diff [-abBdiNqrTstw] [-L LABEL] [-S FILE] [-U LINES] FILE1 FILE2\n\nCompare files line by line and output the differences between them.\nThis implementation supports unified diffs only.\n\n\t-a\tTreat all files as text\n\t-b\tIgnore changes in the amount of whitespace\n\t-B\tIgnore changes whose lines are all blank\n\t-d\tTry hard to find a smaller set of changes\n\t-i\tIgnore case differences\n\t-L\tUse LABEL instead of the filename in the unified header\n\t-N\tTreat absent files as empty\n\t-q\tOutput only whether files differ\n\t-r\tRecurse\n\t-S\tStart with FILE when comparing directories\n\t-T\tMake tabs line up by prefixing a tab when necessary\n\t-s\tReport when two files are the same\n\t-t\tExpand tabs to spaces in output\n\t-U\tOutput LINES lines of context\n\t-w\tIgnore all whitespace\n{% endraw %}"
+  comm.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: comm [-123] FILE1 FILE2\n\nCompare FILE1 with FILE2\n\n\t-1\tSuppress lines unique to FILE1\n\t-2\tSuppress lines unique to FILE2\n\t-3\tSuppress lines common to both files\n{% endraw %}"
+  tar.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: tar c|x|t [-zJjahmvokO] [-f TARFILE] [-C DIR] [-T FILE] [-X FILE] [LONGOPT]... [FILE]...\n\nCreate, extract, or list files from a tar file\n\n\tc\tCreate\n\tx\tExtract\n\tt\tList\n\t-f FILE\tName of TARFILE ('-' for stdin/out)\n\t-C DIR\tChange to DIR before operation\n\t-v\tVerbose\n\t-O\tExtract to stdout\n\t-m\tDon't restore mtime\n\t-o\tDon't restore user:group\n\t-k\tDon't replace existing files\n\t-z\t(De)compress using gzip\n\t-J\t(De)compress using xz\n\t-j\t(De)compress using bzip2\n\t--lzma\t(De)compress using lzma\n\t-a\t(De)compress based on extension\n\t-h\tFollow symlinks\n\t-T FILE\tFile with names to include\n\t-X FILE\tFile with glob patterns to exclude\n\t--exclude PATTERN\tGlob pattern to exclude\n\t--overwrite\t\tReplace existing files\n\t--strip-components NUM\tNUM of leading components to strip\n\t--no-recursion\t\tDon't descend in directories\n\t--numeric-owner\t\tUse numeric user:group\n\t--no-same-permissions\tDon't restore access permissions\n\t--to-command COMMAND\tPipe files to COMMAND\n{% endraw %}"
+  setsid.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: setsid [-c] PROG ARGS\n\nRun PROG in a new session. PROG will have no controlling terminal\nand will not be affected by keyboard signals (^C etc).\n\n\t-c\tSet controlling terminal to stdin\n{% endraw %}"
+  chattr.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: chattr [-R] [-v VERSION] [-p PROJID] [-+=AacDdijsStTu] FILE...\n\nChange ext2 file attributes\n\n\t-R\tRecurse\n\t-v NUM\tSet version/generation number\n\t-p NUM\tSet project number\nModifiers:\n\t-,+,=\tRemove/add/set attributes\nAttributes:\n\tA\tNo atime\n\ta\tAppend only\n\tC\tNo copy-on-write\n\tc\tCompressed\n\tD\tSynchronous dir updates\n\td\tDon't backup with dump\n\tE\tEncrypted\n\te\tFile uses extents\n\tF\tCase-insensitive dir\n\tI\tIndexed dir\n\ti\tImmutable\n\tj\tWrite data to journal first\n\tN\tFile is stored in inode\n\tP\tHierarchical project ID dir\n\tS\tSynchronous file updates\n\ts\tZero storage when deleted\n\tT\tTop of dir hierarchy\n\tt\tDon't tail-merge with other files\n\tu\tAllow undelete\n\tV\tVerity\n{% endraw %}"
+  unlink.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: unlink FILE\n\nDelete FILE by calling unlink()\n{% endraw %}"
+  ip.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: ip [OPTIONS] address|route|link|tunnel|neigh|rule [ARGS]\n\nOPTIONS := -f[amily] inet|inet6|link | -o[neline]\n\nip addr add|del IFADDR dev IFACE | show|flush [dev IFACE] [to PREFIX]\nip route list|flush|add|del|change|append|replace|test ROUTE\nip link set IFACE [up|down] [arp on|off] [multicast on|off]\n\t[promisc on|off] [mtu NUM] [name NAME] [qlen NUM] [address MAC]\n\t[master IFACE | nomaster] [netns PID] [type TYPE ARGS]\nip tunnel add|change|del|show [NAME]\n\t[mode ipip|gre|sit] [remote ADDR] [local ADDR] [ttl TTL]\nip neigh show|flush [to PREFIX] [dev DEV] [nud STATE]\nip rule [list] | add|del SELECTOR ACTION\n{% endraw %}"
+  seq.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: seq [-w] [-s SEP] [FIRST [INC]] LAST\n\nPrint numbers from FIRST to LAST, in steps of INC.\nFIRST, INC default to 1.\n\n\t-w\tPad with leading zeros\n\t-s SEP\tString separator\n{% endraw %}"
+  ionice.bare_output: "{% raw %}none: prio 0\n{% endraw %}"
+  getconf.bare_error: "{% raw %}Usage: getconf [-v specification] variable_name [pathname]\n       getconf -a [pathname]\n{% endraw %}"
+  wget.bare_error: "{% raw %}BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: wget [-cqS] [--spider] [-O FILE] [-o LOGFILE] [--header STR]\n\t[--post-data STR | --post-file FILE] [-Y on/off]\n\t[--no-check-certificate] [-P DIR] [-U AGENT] [-T SEC] URL...\n\nRetrieve files via HTTP or FTP\n\n\t--spider\tOnly check URL existence: $? is 0 if exists\n\t--header STR\tAdd STR (of form 'header: value') to headers\n\t--post-data STR\tSend STR using POST method\n\t--post-file FILE\tSend FILE using POST method\n\t--no-check-certificate\tDon't validate the server's certificate\n\t-c\t\tContinue retrieval of aborted transfer\n\t-q\t\tQuiet\n\t-P DIR\t\tSave to DIR (default .)\n\t-S    \t\tShow server response\n\t-T SEC\t\tNetwork read timeout is SEC seconds\n\t-O FILE\t\tSave to FILE ('-' for stdout)\n\t-o LOGFILE\tLog messages to FILE\n\t-U STR\t\tUse STR for User-Agent header\n\t-Y on/off\tUse proxy\n{% endraw %}"
+  mv.renamed: "'{{ path }}' -> '{{ dest }}'\n"
+  cp.copied: "'{{ path }}' -> '{{ dest }}'\n"
+  rm.removed_dir: "removed directory: '{{ path }}'\n"
+  rm.removed: "removed '{{ path }}'\n"
+  mkdir.created: "created directory: '{{ path }}'\n"
+  tail.file_header: "{{ '' if first else '\\n' }}==> {{ path }} <==\n"
+  job_killed: "[{{ n }}]+  {{ ('Killed' if status == 137 else 'Terminated')|ljust(27) }}{{ command }}\n"
+  job_done: "[{{ n }}]+  {{ 'Done'|ljust(27) }}{{ command }}\n"
+  job_started: ""
+  hash.line: "{{ path }}\n"
+  hash.not_found: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}hash: line 0: {{ name }}: not found\n"
+  hash.invalid_option: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}hash: line 0: illegal option {{ option }}\n"
   no_such_file: "{{ cmd }}: {{ path }}: No such file or directory\n"
   not_a_directory: "{{ cmd }}: {{ path }}: Not a directory\n"
   is_a_directory: "{{ cmd }}: {{ path }}: Is a directory\n"
@@ -446,6 +520,7 @@ texts:
   md5sum.no_such_file: "md5sum: can't open '{{ path }}': No such file or directory\n"
   sha1sum.no_such_file: "sha1sum: can't open '{{ path }}': No such file or directory\n"
   sha256sum.no_such_file: "sha256sum: can't open '{{ path }}': No such file or directory\n"
+  sha512sum.no_such_file: "sha512sum: can't open '{{ path }}': No such file or directory\n"
   stat.no_such_file: "stat: can't stat '{{ path }}': No such file or directory\n"
   sed.no_such_file: "sed: {{ path }}: No such file or directory\n"
   sed.unterminated_command: "sed: unmatched '/'\n"
@@ -477,7 +552,7 @@ texts:
   killall.no_process: "killall: {{ arg }}: no process killed\n"
   command_not_found: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ name }}: not found\n"
   syntax_error: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}syntax error: unexpected \"{{ token }}\"\n"
-  unterminated: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}syntax error: unterminated quoted string\n"
+  unterminated: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ end_line|default(line|default(at_line|default(1))) }}: {% else %}{{ zero|default('sh') }}: {% endif %}syntax error: unterminated quoted string\n"
   syntax_error_eof: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}syntax error: unexpected end of file{% if expecting %} (expecting \"{{ expecting }}\"){% endif %}{{ '' }}\n"
   heredoc_eof: ""
   ambiguous_redirect: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ path }}: ambiguous redirect\n"
@@ -491,6 +566,7 @@ texts:
   exec_elf: ""
   exec_elf_foreign: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ path }}: not found\n"
   exec_other: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ path }}: Exec format error\n"
+  exec_env_missing: "env: can't execute '{{ interpreter }}': No such file or directory\n"
   redirect.no_such_file: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}can't create {{ path }}: nonexistent directory\n"
   redirect.not_a_directory: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}can't create {{ path }}: nonexistent directory\n"
   redirect.permission_denied: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}can't create {{ path }}: Permission denied\n"
@@ -577,7 +653,7 @@ texts:
   ftpget.fetched: ""
   nohup.notice: "nohup: appending output to {{ file }}\n"
   busybox.applet_not_found: "{{ applet }}: applet not found\n"
-  wc.line: "{% set w = 9 if (flags.l|int + flags.w|int + flags.c|int) > 1 else 0 %}{% if flags.l %}{{ (counts.lines|string)|rjust(w) }}{% endif %}{% if flags.w %}{{ ' ' if flags.l else '' }}{{ (counts.words|string)|rjust(w) }}{% endif %}{% if flags.c %}{{ ' ' if flags.l or flags.w else '' }}{{ (counts.bytes|string)|rjust(w) }}{% endif %}{% if total %} total{% elif path %} {{ path }}{% endif %}{{ '' }}\n"
+  wc.line: "{% set w = 9 if (flags.l|int + flags.w|int + flags.c|int) > 1 or files else 0 %}{% if flags.l %}{{ (counts.lines|string)|rjust(w) }}{% endif %}{% if flags.w %}{{ ' ' if flags.l else '' }}{{ (counts.words|string)|rjust(w) }}{% endif %}{% if flags.c %}{{ ' ' if flags.l or flags.w else '' }}{{ (counts.bytes|string)|rjust(w) }}{% endif %}{% if total %} total{% elif path %} {{ path }}{% endif %}{{ '' }}\n"
   head.file_header: "{{ '' if first else '\\n' }}==> {{ path }} <==\n"
   dd.records: "{{ in_full }}+{{ in_partial }} records in\n{{ out_full }}+{{ out_partial }} records out\n"
   dd.summary: "{{ bytes }} bytes ({{ short }}) copied, {{ seconds_fixed }} seconds, {{ rate_short }}/s\n"
@@ -605,7 +681,7 @@ texts:
   touch.invalid_date: "touch: invalid date format '{{ arg }}'\n"
   date.cannot_set: "date: cannot set date: Operation not permitted\n"
   trap.line: "trap -- '{{ command }}' {{ signal }}\n"
-  jobs.line: "[{{ n }}]{{ mark }}  {{ 'Running' if running else 'Done   ' }}                    \n"
+  jobs.line: "[{{ n }}]{{ mark }}  {{ ('Running' if running else ('Killed' if status == 137 else 'Terminated') if killed else 'Done')|ljust(27) }}{{ command if interactive else '' }}\n"
   time.report: "real\t{{ real_bb }}\nuser\t0m 0.00s\nsys\t0m 0.00s\n"
   time.posix: "real {{ real_s }}\nuser 0.00\nsys 0.00\n"
   sh.xtrace_prefix: "+ "
@@ -629,10 +705,15 @@ texts:
   sha1sum.failed_count: "sha1sum: WARNING: {{ count }} computed {{ 'checksum' if count == 1 else 'checksums' }} did NOT match\n"
   sha1sum.no_lines: "sha1sum: {{ path }}: no properly formatted checksum lines found\n"
   sha256sum.checked: "{{ path }}: {{ result }}\n"
+  sha512sum.checked: "{{ path }}: {{ result }}\n"
   sha256sum.bad_lines: "sha256sum: WARNING: {{ count }} {{ 'line is' if count == 1 else 'lines are' }} improperly formatted\n"
+  sha512sum.bad_lines: "sha512sum: WARNING: {{ count }} {{ 'line is' if count == 1 else 'lines are' }} improperly formatted\n"
   sha256sum.unread_count: "sha256sum: WARNING: {{ count }} listed {{ 'file' if count == 1 else 'files' }} could not be read\n"
+  sha512sum.unread_count: "sha512sum: WARNING: {{ count }} listed {{ 'file' if count == 1 else 'files' }} could not be read\n"
   sha256sum.failed_count: "sha256sum: WARNING: {{ count }} computed {{ 'checksum' if count == 1 else 'checksums' }} did NOT match\n"
+  sha512sum.failed_count: "sha512sum: WARNING: {{ count }} computed {{ 'checksum' if count == 1 else 'checksums' }} did NOT match\n"
   sha256sum.no_lines: "sha256sum: {{ path }}: no properly formatted checksum lines found\n"
+  sha512sum.no_lines: "sha512sum: {{ path }}: no properly formatted checksum lines found\n"
   chmod.changed: "mode of '{{ path }}' changed to {{ new }} ({{ new_text }})\n"
   chmod.retained: "mode of '{{ path }}' retained as {{ new }} ({{ new_text }})\n"
   source.not_in_path: "{% if interactive %}-sh: {% elif script %}{{ zero }}: line {{ line|default(at_line|default(1)) }}: {% else %}{{ zero|default('sh') }}: {% endif %}{{ word }}: line 0: {{ path }}: not found\n"
@@ -651,6 +732,61 @@ texts:
   hexdump.bad_format: "hexdump: bad format {{ '{' }}{{ format }}{{ '}' }}\n"
   set.line: "{{ name }}='{{ value }}'\n"
 statuses:
+  let.arith_division_by_zero: 2
+  env.not_found: 127
+  read.invalid_option: 2
+  crontab.usage: 1
+  # Captured with no argument at all (see PROVENANCE.md).
+  grep.bare: 2
+  egrep.bare: 2
+  fgrep.bare: 2
+  sed.bare: 1
+  awk.bare: 1
+  cp.bare: 1
+  mv.bare: 1
+  rm.bare: 1
+  mkdir.bare: 1
+  rmdir.bare: 1
+  chmod.bare: 1
+  chown.bare: 1
+  chgrp.bare: 1
+  touch.bare: 1
+  ln.bare: 1
+  basename.bare: 1
+  dirname.bare: 1
+  readlink.bare: 1
+  realpath.bare: 1
+  sleep.bare: 1
+  stat.bare: 1
+  timeout.bare: 1
+  nohup.bare: 127
+  kill.bare: 1
+  killall.bare: 1
+  pkill.bare: 1
+  pgrep.bare: 1
+  which.bare: 1
+  truncate.bare: 1
+  shred.bare: 1
+  printf.bare: 2
+  cut.bare: 1
+  tr.bare: 1
+  install.bare: 1
+  cmp.bare: 1
+  diff.bare: 1
+  comm.bare: 1
+  tar.bare: 1
+  setsid.bare: 1
+  chattr.bare: 1
+  unlink.bare: 1
+  ip.bare: 1
+  seq.bare: 1
+  ionice.bare: 0
+  getconf.bare: 2
+  wget.bare: 1
+  arp.not_captured: 0
+  bad_substitution: 2
+  hash.not_found: 1
+  hash.invalid_option: 2
   exhausted: 137
   syntax_error: 2
   syntax_error_eof: 2
@@ -662,6 +798,8 @@ statuses:
   exec_elf_foreign: 126
   exec_elf: 0
   exec_other: 126
+  exec_script_other: 127
+  exec_env_missing: 127
   curl.resolve_failed: 6
   curl.connection_refused: 7
   curl.timed_out: 28
@@ -734,6 +872,14 @@ statuses:
   strings.invalid_number: 1
   hexdump.bad_format: 1
 options:
+  jobs.killed_told_later: true
+  awk.style: "busybox"
+  read.flags: rsnNpdtu
+  cp.dirs_after: true
+  mkdir.prefix_slash: true
+  jobs.newest_first: true
+  hash.flags: "r"
+  shell.flags: {command: "c", script: "", stdin: "s", interactive: "smi"}
   sed.gnu: false
   sed.lenient: true
   uniq.count_format: "%7u "
@@ -807,6 +953,7 @@ ls:
   dir_header: "{{ path }}:\n"
 data:
   usage:
+    du: "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: du [-aHLdclsxhmk] [FILE]...\n\nSummarize disk space used for FILEs (or directories)\n\n\t-a\tShow file sizes too\n\t-b\tApparent size (including holes)\n\t-L\tFollow all symlinks\n\t-H\tFollow symlinks on command line\n\t-d N\tLimit output to directories (and files with -a) of depth < N\n\t-c\tShow grand total\n\t-l\tCount sizes many times if hard linked\n\t-s\tDisplay only a total for each argument\n\t-x\tSkip directories on different filesystems\n\t-h\tSizes in human readable format (e.g., 1K 243M 2G)\n\t-m\tSizes in megabytes\n\t-k\tSizes in kilobytes (default)\n"
     "cat": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: cat [-nbvteA] [FILE]...\n\nPrint FILEs to stdout\n\n\t-n\tNumber output lines\n\t-b\tNumber nonempty lines\n\t-v\tShow nonprinting characters as ^x or M-x\n\t-t\t...and tabs as ^I\n\t-e\t...and end lines with $\n\t-A\tSame as -vte\n"
     "ls": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: ls [-1AaCxdLHRFplinshrSXvctu] [-w WIDTH] [FILE]...\n\nList directory contents\n\n\t-1\tOne column output\n\t-a\tInclude names starting with .\n\t-A\tLike -a, but exclude . and ..\n\t-x\tList by lines\n\t-d\tList directory names, not contents\n\t-L\tFollow symlinks\n\t-H\tFollow symlinks on command line\n\t-R\tRecurse\n\t-p\tAppend / to directory names\n\t-F\tAppend indicator (one of */=@|) to names\n\t-l\tLong format\n\t-i\tList inode numbers\n\t-n\tList numeric UIDs and GIDs instead of names\n\t-s\tList allocated blocks\n\t-lc\tList ctime\n\t-lu\tList atime\n\t--full-time\tList full date/time\n\t-h\tHuman readable sizes (1K 243M 2G)\n\t--group-directories-first\n\t-S\tSort by size\n\t-X\tSort by extension\n\t-v\tSort by version\n\t-t\tSort by mtime\n\t-tc\tSort by ctime\n\t-tu\tSort by atime\n\t-r\tReverse sort order\n\t-w N\tFormat N columns wide\n\t--color[={always,never,auto}]\n"
     "cp": "BusyBox v1.37.0 (2024-09-26 21:31:42 UTC) multi-call binary.\n\nUsage: cp [-arPLHpfinlsTu] SOURCE DEST\nor: cp [-arPLHpfinlsu] SOURCE... { -t DIRECTORY | DIRECTORY }\n\nCopy SOURCEs to DEST\n\n\t-a\tSame as -dpR\n\t-R,-r\tRecurse\n\t-d,-P\tPreserve symlinks (default if -R)\n\t-L\tFollow all symlinks\n\t-H\tFollow symlinks on command line\n\t-p\tPreserve file attributes if possible\n\t-f\tOverwrite\n\t-i\tPrompt before overwrite\n\t-n\tDon't overwrite\n\t-l,-s\tCreate (sym)links\n\t-T\tRefuse to copy if DEST is a directory\n\t-t DIR\tCopy all SOURCEs into DIR\n\t-u\tCopy only newer files\n"

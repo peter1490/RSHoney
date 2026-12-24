@@ -1062,6 +1062,11 @@ impl ShellEngine {
         }
         let file = match p.operands.first() {
             Some(f) => f.clone(),
+            // BusyBox wants to be told what to do.
+            None if self.d.dialect.texts.contains_key(&format!("{name}.usage")) => {
+                self.fail(&mut o, name, "usage", BTreeMap::new(), 1);
+                return o;
+            }
             None => "-".to_owned(),
         };
         let data = if file == "-" {

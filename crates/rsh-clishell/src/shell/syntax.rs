@@ -76,6 +76,8 @@ pub enum ParamOp {
     Value,
     /// `${!name[@]}` (bash).
     Keys,
+    /// An operator this shell does not have: a bad substitution when it is reached.
+    Invalid,
 }
 
 /// The subscript of `${name[…]}`.
@@ -433,6 +435,8 @@ pub struct Grammar {
     pub function_keyword: bool,
     /// `${name/pat/rep}`, `${name:off:len}`, `${name^^}`, `${!name}` (bash).
     pub bash_parameter_ops: bool,
+    /// The shell has those but not the case changes `${name^^}` and `${name,,}` (ash).
+    pub no_case_ops: bool,
     /// `;&` and `;;&` in `case` (bash).
     pub case_fallthrough: bool,
     /// `$'…'` quoting (bash, ash).
@@ -1990,6 +1994,9 @@ impl<'a> Lexer<'a> {
                     len,
                 )
             }
+            [b'^' | b',', ..] if bash && self.g.no_case_ops => {
+                expand(name, index, ParamOp::Invalid, None, None)
+            }
             [b'^', b'^', tail @ ..] | [b',', b',', tail @ ..] if bash => expand(
                 name,
                 index,
@@ -2014,6 +2021,11 @@ impl<'a> Lexer<'a> {
                     .transpose()?,
                 None,
             ),
+            [b'^' | b',' | b'/' | b':', ..] if !bash => {
+                expand(name, index, ParamOp::Invalid, None, None)
+            }
+            // A subscript where there are no arrays.
+            [b'[', ..] if !self.g.arrays => expand(name, index, ParamOp::Invalid, None, None),
             _ => return Err(unsupported()),
         };
         parts.push(part);

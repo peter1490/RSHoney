@@ -344,7 +344,22 @@ pub struct GrepOpts {
     /// `-B` and `-A`: lines of context before and after.
     pub before: usize,
     pub after: usize,
+    /// GNU grep's colours (`--color`).
+    pub color: bool,
 }
+
+/// `text` in the colour `code`, as GNU grep writes it.
+pub fn grep_paint(out: &mut Vec<u8>, code: &str, text: &[u8]) {
+    out.extend_from_slice(format!("\x1b[{code}m\x1b[K").as_bytes());
+    out.extend_from_slice(text);
+    out.extend_from_slice(b"\x1b[m\x1b[K");
+}
+
+/// The colours of a matched part, a file name, a line number and a separator.
+pub const GREP_MATCH: &str = "01;31";
+const GREP_NAME: &str = "35";
+const GREP_NUMBER: &str = "32";
+const GREP_SEPARATOR: &str = "36";
 
 /// Runs grep over one input. Returns output and number of selected lines.
 pub fn grep(input: &[u8], re: &Regex, o: GrepOpts, prefix: Option<&[u8]>) -> (Vec<u8>, u64) {
@@ -373,25 +388,54 @@ pub fn grep_bounded(
             break;
         }
         let hit = !done && re.is_match(l) != o.invert;
-        let emit = |out: &mut Vec<u8>, at: usize, text: &[u8], mark: u8| {
+        let part = |out: &mut Vec<u8>, code: &str, text: &[u8]| {
+            if o.color {
+                grep_paint(out, code, text);
+            } else {
+                out.extend_from_slice(text);
+            }
+        };
+        // `matched`: the parts of `text` that matched are marked (0: none, 1: all of it,
+        // 2: found in the line).
+        let emit = |out: &mut Vec<u8>, at: usize, text: &[u8], mark: u8, matched: u8| {
             if out.len() > max {
                 return;
             }
             if let Some(p) = prefix {
-                out.extend_from_slice(p);
-                out.push(mark);
+                part(out, GREP_NAME, p);
+                part(out, GREP_SEPARATOR, &[mark]);
             }
             if o.line_numbers {
-                out.extend_from_slice(format!("{}{}", at + 1, char::from(mark)).as_bytes());
+                part(out, GREP_NUMBER, (at + 1).to_string().as_bytes());
+                part(out, GREP_SEPARATOR, &[mark]);
             }
-            out.extend_from_slice(text);
+            match matched {
+                1 => part(out, GREP_MATCH, text),
+                2 if o.color => {
+                    let mut done = 0;
+                    for m in re.find_iter(text).filter(|m| !m.as_bytes().is_empty()) {
+                        if out.len() > max {
+                            break;
+                        }
+                        out.extend_from_slice(text.get(done..m.start()).unwrap_or_default());
+                        grep_paint(out, GREP_MATCH, m.as_bytes());
+                        done = m.end();
+                    }
+                    out.extend_from_slice(text.get(done..).unwrap_or_default());
+                }
+                _ => out.extend_from_slice(text),
+            }
+            out.push(b'\n');
+        };
+        let separator = |out: &mut Vec<u8>| {
+            part(out, GREP_SEPARATOR, b"--");
             out.push(b'\n');
         };
         if !hit {
             if context {
                 if owed > 0 {
                     owed -= 1;
-                    emit(&mut out, i, l, b'-');
+                    emit(&mut out, i, l, b'-', 0);
                     written = Some(i);
                 } else if o.before > 0 {
                     held.push_back((i, l));
@@ -409,10 +453,10 @@ pub fn grep_bounded(
         if context {
             let first = held.front().map_or(i, |h| h.0);
             if written.is_some_and(|w| first > w + 1) {
-                out.extend_from_slice(b"--\n");
+                separator(&mut out);
             }
             for (at, text) in held.drain(..) {
-                emit(&mut out, at, text, b'-');
+                emit(&mut out, at, text, b'-', 0);
             }
             owed = o.after;
             written = Some(i);
@@ -420,17 +464,22 @@ pub fn grep_bounded(
         if o.only_matching && !o.invert {
             for m in re.find_iter(l) {
                 if !m.as_bytes().is_empty() {
-                    emit(&mut out, i, m.as_bytes(), b':');
+                    emit(&mut out, i, m.as_bytes(), b':', 1);
                 }
             }
         } else {
-            emit(&mut out, i, l, b':');
+            emit(&mut out, i, l, b':', if o.invert { 0 } else { 2 });
         }
     }
     if o.count && !o.quiet {
         if let Some(p) = prefix {
-            out.extend_from_slice(p);
-            out.push(b':');
+            if o.color {
+                grep_paint(&mut out, GREP_NAME, p);
+                grep_paint(&mut out, GREP_SEPARATOR, b":");
+            } else {
+                out.extend_from_slice(p);
+                out.push(b':');
+            }
         }
         out.extend_from_slice(format!("{n}\n").as_bytes());
     }
@@ -696,10 +745,17 @@ pub fn sort(input: &[u8], o: SortOpts) -> Vec<u8> {
 
 /// `uniq`: runs of equal adjacent lines.
 pub fn uniq_runs(input: &[u8]) -> Vec<(u64, &[u8])> {
+    uniq_runs_by(input, false)
+}
+
+/// [`uniq_runs`], with letter case set aside (`uniq -i`) when `ignore_case`.
+pub fn uniq_runs_by(input: &[u8], ignore_case: bool) -> Vec<(u64, &[u8])> {
     let mut out: Vec<(u64, &[u8])> = Vec::new();
     for l in lines(input) {
         match out.last_mut() {
-            Some((n, last)) if *last == l => *n += 1,
+            Some((n, last)) if *last == l || (ignore_case && last.eq_ignore_ascii_case(l)) => {
+                *n += 1
+            }
             _ => out.push((1, l)),
         }
     }

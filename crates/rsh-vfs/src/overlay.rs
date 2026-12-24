@@ -781,7 +781,6 @@ impl OverlayState {
         i
     }
 
-    /// Number of entries a copy-up of `keys` would add (upper bound for quota checks).
     /// Copies of the file contents above `limit` that the blob store has not been given.
     pub(crate) fn unstored_content(&self, limit: u64) -> Vec<Bytes> {
         let mut out = Vec::new();
@@ -800,6 +799,7 @@ impl OverlayState {
         out
     }
 
+    /// Number of entries a copy-up of `keys` would add (upper bound for quota checks).
     pub(crate) fn copy_up_cost(&self, keys: &[String]) -> u64 {
         let mut cur = &self.root;
         for (i, k) in keys.iter().enumerate() {

@@ -13,6 +13,8 @@ const MAX_COMMANDS: usize = 512;
 const MAX_DEPTH: usize = 32;
 /// Files a script may name in `r`, `R`, `w` and `W`.
 const MAX_FILES: usize = 16;
+/// Regular expressions one script may hold; each compiles to a matcher of up to a megabyte.
+const MAX_REGEXES: usize = 64;
 
 /// Which `sed` is emulated.
 #[derive(Clone, Copy, Debug)]
@@ -142,6 +144,9 @@ pub(super) struct Run {
     pub status: Option<u8>,
     pub failed: Option<Error>,
     pub truncated: bool,
+    /// The most the pattern space, the hold space and the text waiting for the end of a
+    /// cycle held together.
+    pub peak: usize,
 }
 
 /// One line of input.
@@ -305,6 +310,9 @@ impl Parser<'_> {
     fn regex(&mut self, pattern: &[u8], icase: bool) -> Result<Option<usize>, Error> {
         if pattern.is_empty() {
             return Ok(None);
+        }
+        if self.regexes.len() >= MAX_REGEXES {
+            return Err(self.error("bad_regex", b""));
         }
         let pattern = String::from_utf8_lossy(pattern).into_owned();
         match text::matcher(&pattern, false, self.extended, icase, false) {
@@ -862,6 +870,30 @@ impl Script {
 }
 
 impl Machine<'_, '_> {
+    /// Makes room for `n` bytes more in the pattern space, the hold space or the text that
+    /// waits for the end of the cycle, of which the one they go to keeps `have`. None grows
+    /// past `max`; the line pays for the most the three held together, and for the copying.
+    /// `false`: they must not be added, and the line ends as one that ran out of memory.
+    fn room(&mut self, have: usize, n: usize) -> bool {
+        if have.saturating_add(n) > self.max {
+            self.meter.overrun();
+            return false;
+        }
+        let held = self
+            .space
+            .len()
+            .saturating_add(self.hold.len())
+            .saturating_add(self.pending.len())
+            .saturating_add(n);
+        if held > self.run.peak {
+            if !self.meter.build(held - self.run.peak) {
+                return false;
+            }
+            self.run.peak = held;
+        }
+        self.meter.work(n as u64 / 16)
+    }
+
     fn emit(&mut self, text: &[u8], ended: bool) {
         if self.run.out.len() > self.max {
             return;
@@ -889,7 +921,7 @@ impl Machine<'_, '_> {
         match name {
             "/dev/stdout" => self.emit(text, true),
             "/dev/stderr" => {
-                if self.run.err.len() <= self.max {
+                if self.run.err.len() <= self.max && self.meter.build(text.len() + 1) {
                     self.run.err.extend_from_slice(text);
                     self.run.err.push(self.delimiter);
                 }
@@ -897,6 +929,7 @@ impl Machine<'_, '_> {
             _ => {
                 if let Some((_, data)) = self.run.written.iter_mut().find(|w| w.0 == name)
                     && data.len() <= self.max
+                    && self.meter.build(text.len() + 1)
                 {
                     data.extend_from_slice(text);
                     data.push(self.delimiter);
@@ -1113,12 +1146,23 @@ impl Machine<'_, '_> {
                 }
                 Op::Substitute(s) => self.substitute(s),
                 Op::Translate(map) => {
+                    let pairs = map.len() as u64 / 8 + 1;
+                    if !self
+                        .meter
+                        .work((self.space.len() as u64).saturating_mul(pairs))
+                    {
+                        break;
+                    }
                     let text = super::octets::decode(&self.space);
                     let new: String = text
                         .chars()
                         .map(|c| map.iter().find(|m| m.0 == c).map_or(c, |m| m.1))
                         .collect();
-                    self.space = super::octets::encode(&new).into_owned();
+                    let new = super::octets::encode(&new).into_owned();
+                    if !self.room(0, new.len()) {
+                        break;
+                    }
+                    self.space = new;
                 }
                 Op::Delete => return Flow::End { print: false },
                 Op::DeleteFirst => match self.space.iter().position(|c| *c == b'\n') {
@@ -1150,38 +1194,44 @@ impl Machine<'_, '_> {
                     self.advance(false);
                 }
                 Op::NextAppend => {
-                    if !self.advance(true) {
+                    let Some(line) = self.input.lines.get(self.next) else {
                         return Flow::Quit {
                             print: true,
                             status: 0,
                         };
+                    };
+                    if !self.room(self.space.len(), line.text.len() + 1) {
+                        break;
                     }
-                    if !self.meter.build(self.space.len()) || self.space.len() > self.max {
-                        return Flow::Quit {
-                            print: false,
-                            status: 0,
-                        };
-                    }
+                    self.advance(true);
                 }
                 Op::Get => {
+                    if !self.room(0, self.hold.len()) {
+                        break;
+                    }
                     self.space.clone_from(&self.hold);
                     self.ended = self.hold_ended;
                 }
                 Op::GetAppend => {
+                    if !self.room(self.space.len(), self.hold.len() + 1) {
+                        break;
+                    }
                     self.space.push(b'\n');
-                    let hold = std::mem::take(&mut self.hold);
-                    self.space.extend_from_slice(&hold);
-                    self.hold = hold;
+                    self.space.extend_from_slice(&self.hold);
                 }
                 Op::Hold => {
+                    if !self.room(0, self.space.len()) {
+                        break;
+                    }
                     self.hold.clone_from(&self.space);
                     self.hold_ended = self.ended;
                 }
                 Op::HoldAppend => {
+                    if !self.room(self.hold.len(), self.space.len() + 1) {
+                        break;
+                    }
                     self.hold.push(b'\n');
-                    let space = std::mem::take(&mut self.space);
-                    self.hold.extend_from_slice(&space);
-                    self.space = space;
+                    self.hold.extend_from_slice(&self.space);
                 }
                 Op::Exchange => {
                     std::mem::swap(&mut self.space, &mut self.hold);
@@ -1191,7 +1241,12 @@ impl Machine<'_, '_> {
                     let text = self.number.to_string();
                     self.emit(text.as_bytes(), true);
                 }
-                Op::Append(t) => self.pending.extend_from_slice(t),
+                Op::Append(t) => {
+                    if !self.room(self.pending.len(), t.len()) {
+                        break;
+                    }
+                    self.pending.extend_from_slice(t);
+                }
                 Op::Insert(t) => {
                     let t = t.strip_suffix(b"\n").unwrap_or(t);
                     self.emit(t, true);
@@ -1205,10 +1260,11 @@ impl Machine<'_, '_> {
                     return Flow::End { print: false };
                 }
                 Op::ReadFile(name) => {
-                    if let Some(data) = self.reads.get(name)
-                        && self.meter.work(data.len() as u64 / 16)
-                        && self.pending.len().saturating_add(data.len()) <= self.max
-                    {
+                    let reads = self.reads;
+                    if let Some(data) = reads.get(name) {
+                        if !self.room(self.pending.len(), data.len() + 1) {
+                            break;
+                        }
                         self.pending.extend_from_slice(data);
                         if !data.ends_with(b"\n") && !data.is_empty() {
                             self.pending.push(b'\n');
@@ -1216,17 +1272,22 @@ impl Machine<'_, '_> {
                     }
                 }
                 Op::ReadLine(name) => {
-                    if let Some(data) = self.reads.get(name) {
-                        let at = self.read_at.entry(name.clone()).or_insert(0);
-                        let rest = data.get(*at..).unwrap_or_default();
-                        if !rest.is_empty() && self.pending.len() <= self.max {
+                    let reads = self.reads;
+                    if let Some(data) = reads.get(name) {
+                        let at = self.read_at.get(name).copied().unwrap_or(0);
+                        let rest = data.get(at..).unwrap_or_default();
+                        if !rest.is_empty() {
                             let end = rest.iter().position(|c| *c == b'\n');
                             let take = end.map_or(rest.len(), |e| e + 1);
-                            self.pending.extend_from_slice(&rest[..take]);
+                            if !self.room(self.pending.len(), take + 1) {
+                                break;
+                            }
+                            self.pending
+                                .extend_from_slice(rest.get(..take).unwrap_or_default());
                             if end.is_none() {
                                 self.pending.push(b'\n');
                             }
-                            *at += take;
+                            self.read_at.insert(name.clone(), at + take);
                         }
                     }
                 }
@@ -1257,6 +1318,9 @@ impl Machine<'_, '_> {
                     };
                 }
                 Op::List(width) => {
+                    if !self.meter.work(self.space.len().min(1 << 16) as u64) {
+                        break;
+                    }
                     if script.flavor.gnu {
                         let shown = unambiguous(&self.space, *width);
                         self.emit(&shown, true);
@@ -1278,7 +1342,10 @@ impl Machine<'_, '_> {
                 break;
             }
         }
-        Flow::End { print: true }
+        // A script cut short by a budget prints nothing more.
+        Flow::End {
+            print: self.meter.exhausted().is_none(),
+        }
     }
 
     fn substitute(&mut self, s: &Subst) {
@@ -1310,6 +1377,10 @@ impl Machine<'_, '_> {
             return;
         }
         if !self.meter.build(new.len()) || !self.meter.work(new.len() as u64 / 16) {
+            return;
+        }
+        if new.len() > self.max {
+            self.meter.overrun();
             return;
         }
         self.space = new;
@@ -1475,6 +1546,51 @@ mod tests {
         assert!(meter.exhausted().is_some());
     }
 
+    /// Lines that once grew the pattern space, the hold space or the waiting text until the
+    /// process could not allocate and aborted.
+    #[test]
+    fn buffers_that_only_grow_end_the_line() {
+        let long = "A".repeat(3000);
+        for script in [
+            ":a;H;G;h;ba".to_owned(),
+            ":a;G;h;ba".to_owned(),
+            ":a;h;G;ba".to_owned(),
+            ":a;H;ba".to_owned(),
+            ":a;x;H;x;ba".to_owned(),
+            format!(":a\na {long}\nba"),
+        ] {
+            let meter = meter();
+            let parsed = Script::parse(&[script.as_bytes().to_vec()], false, GNU)
+                .unwrap_or_else(|e| panic!("{script}: {}", e.key));
+            let mut lines = Input::new();
+            lines.push("-", b"web01\n", b'\n');
+            let run = parsed.run(&lines, &BTreeMap::new(), false, b'\n', 1 << 16, &meter);
+            assert!(meter.exhausted().is_some(), "{script}");
+            assert!(run.peak <= 4 << 16, "{script}: held {}", run.peak);
+            assert!(run.out.len() <= 2 << 16, "{script}: {}", run.out.len());
+        }
+    }
+
+    /// The buffers are charged for the most they hold, so that reversing a file with the
+    /// hold space, which copies it once per line, stays within a line's memory.
+    #[test]
+    fn reversing_a_file_through_the_hold_space_is_affordable() {
+        let input: String = (0..2000)
+            .map(|i| format!("line {i:05} of the file\n"))
+            .collect();
+        let meter = meter();
+        let parsed = Script::parse(&[b"1!G;h;$!d".to_vec()], false, GNU);
+        let Ok(parsed) = parsed else {
+            panic!("the script parses");
+        };
+        let mut lines = Input::new();
+        lines.push("-", input.as_bytes(), b'\n');
+        let run = parsed.run(&lines, &BTreeMap::new(), false, b'\n', 1 << 20, &meter);
+        assert_eq!(meter.exhausted(), None);
+        assert!(run.out.starts_with(b"line 01999 of the file\n"));
+        assert_eq!(run.out.len(), input.len());
+    }
+
     #[test]
     fn busybox_lets_pass_what_gnu_refuses() {
         for script in ["{p", "p}", ":", "0p", "s/a/\\1/"] {
@@ -1504,7 +1620,40 @@ mod tests {
                     let meter = meter();
                     let run = parsed.run(&lines, &BTreeMap::new(), false, b'\n', 4096, &meter);
                     prop_assert!(run.out.len() <= 4096 * 2 + 512);
+                    prop_assert!(run.peak <= 4096 * 4);
                 }
+            }
+        }
+
+        /// Loops over every command that grows or copies a buffer.
+        #[test]
+        fn a_loop_over_the_buffers_stays_within_bounds(
+            body in proptest::collection::vec(
+                prop::sample::select(vec![
+                    "G", "H", "g", "h", "x", "N", "D", "p", "P", "s/.*/&&/", "s/$/yy/",
+                    "a tttttttttttttttt", "w /dev/stderr", "w /tmp/w", "y/ab/ba/", "l",
+                ]),
+                1..6,
+            ),
+            input in "[ab\n]{0,64}",
+        ) {
+            let script = format!(":a\n{}\nba", body.join("\n"));
+            let Ok(parsed) = Script::parse(&[script.clone().into_bytes()], false, GNU) else {
+                return Ok(());
+            };
+            let mut lines = Input::new();
+            lines.push("-", input.as_bytes(), b'\n');
+            // Less work than a line has, so that each case ends soon.
+            let meter = Meter::new(&crate::Limits {
+                max_line_work: 1 << 20,
+                ..crate::Limits::default()
+            });
+            let run = parsed.run(&lines, &BTreeMap::new(), false, b'\n', 4096, &meter);
+            prop_assert!(run.peak <= 4096 * 4, "{script:?}: held {}", run.peak);
+            prop_assert!(run.out.len() <= 4096 * 3, "{script:?}: {}", run.out.len());
+            prop_assert!(run.err.len() <= 4096 * 3, "{script:?}: {}", run.err.len());
+            for (_, data) in &run.written {
+                prop_assert!(data.len() <= 4096 * 3, "{script:?}: {}", data.len());
             }
         }
     }

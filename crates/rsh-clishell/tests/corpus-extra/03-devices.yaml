@@ -1,0 +1,22 @@
+# Endless devices as input, as droppers use them for names and passwords.
+group: devices
+cases:
+  - "head -c 16 /dev/urandom | wc -c"
+  - "tr -dc A-Za-z0-9 < /dev/urandom | head -c 8 | wc -c"
+  - "cat /dev/urandom | tr -dc 'a-z0-9' | fold -w 8 | head -n 1 | wc -c"
+  - "N=$(tr -dc a-z </dev/urandom | head -c 6); echo ${#N}"
+  - "head -c 4 /dev/urandom | od -An -tx1 | wc -w"
+  - "head -c 5 /dev/zero | od -An -tx1"
+  - "cat /dev/zero | head -c 3 | wc -c"
+  - "head /dev/urandom | tr -dc A-Za-z0-9 | head -c 13 | wc -c"
+  - "cat /dev/urandom | tr -cd 'a-f0-9' | head -c 32 | wc -c"
+  - "head -c 32 /dev/urandom | base64 | wc -c"
+  - "head -c 8 /dev/urandom | md5sum | wc -c"
+  - "head -c 1024 /dev/urandom > /tmp/r; wc -c < /tmp/r"
+  - "head -n 1 /dev/urandom | wc -l"
+  - "tail -c 5 /etc/hostname /dev/null"
+  - "cat /dev/null | wc -c; wc -c /dev/null"
+  - "dd if=/dev/urandom bs=16 count=1 2>/dev/null | wc -c"
+  - "od -An -N4 -tu4 /dev/zero"
+  - "xxd -l 4 /dev/zero"
+  - "cmp -n 4 /dev/zero /dev/zero; echo $?"

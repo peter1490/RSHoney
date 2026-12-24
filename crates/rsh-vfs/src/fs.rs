@@ -1521,8 +1521,16 @@ impl Vfs {
         let Ok(shared) = st.make_shared(&self.base, &keys, names) else {
             return;
         };
+        // The copy-up moves every handle on the base file to the shared inode and counts
+        // them there; one that is still on the base file is moved and counted here.
+        let moved = st
+            .handles
+            .get(&hid)
+            .is_some_and(|h| h.target == HandleTarget::Shared(shared));
         if let Some(i) = st.inodes.get_mut(&shared) {
-            i.open = i.open.saturating_add(1);
+            if !moved {
+                i.open = i.open.saturating_add(1);
+            }
             i.meta.atime = now;
         }
         if let Some(h) = st.handles.get_mut(&hid) {

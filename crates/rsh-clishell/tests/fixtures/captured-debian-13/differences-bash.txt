@@ -69,3 +69,25 @@
 "file /usr/bin/bash" # file(1) is not emulated: the line is a miss
 "file -b /etc/hostname" # file(1) is not emulated: the line is a miss
 "tar -czf /tmp/e.tgz -C /etc hostname && tar -tzf /tmp/e.tgz" # tar/gzip is not emulated: the line is a miss
+"cmp -n 4 /dev/zero /dev/zero; echo $?" # cmp -n is not emulated: the line is a miss
+"help echo | head -3" # help is not emulated: the line is a miss
+"help cd | head -2" # help is not emulated: the line is a miss
+"help nosuchthing; echo $?" # help is not emulated: the line is a miss
+"compgen -c ls | head -3" # the order of the candidates is the hash order of the reference shell
+"compgen -v BASH_V" # the dialect declares fewer BASH_ variables than the reference
+"bind -l | head -1" # bind is not emulated: the line is a miss
+"enable -n echo; type -t echo" # enable is not emulated: the line is a miss
+"tar --version | head -1" # tar is not emulated: the line is a miss
+"b2sum /etc/hostname | cut -c1-32" # b2sum is not emulated: the line is a miss
+"printf 'a 1\\nb 2\\n' > /tmp/1; printf 'a x\\nc y\\n' > /tmp/2; join /tmp/1 /tmp/2" # join is not emulated: the line is a miss
+"numfmt --to=iec 123456789" # numfmt is not emulated: the line is a miss
+"seq 5 > /tmp/1; split -l 2 /tmp/1 /tmp/part; ls /tmp" # split is not emulated: the line is a miss
+"expand <(printf 'a\\tb\\n') 2>/dev/null || printf 'a\\tb\\n' | expand" # expand is not emulated: the line is a miss
+"vmstat | head -1" # vmstat is not emulated: the line is a miss
+"hostid | wc -c" # hostid is not emulated: the line is a miss
+"getent </dev/null 2>&1 | head -3" # getent writes its two lines to different streams, and the merged order is not kept
+"find </dev/null 2>&1 | head -3" # the session of the test has a history file the capture has not
+"dd </dev/null >/dev/null; echo $?" # the time a copy takes is the machine's
+"dd </dev/null 2>&1 | head -3" # the time a copy takes is the machine's
+"route </dev/null >/dev/null; echo $?" # route without -n resolves names and is not emulated: the line is a miss
+"route </dev/null 2>&1 | head -3" # route without -n resolves names and is not emulated: the line is a miss

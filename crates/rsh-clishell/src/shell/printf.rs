@@ -175,10 +175,13 @@ fn pad(body: Vec<u8>, width: usize, left: bool, zero: bool) -> Vec<u8> {
         b.extend(std::iter::repeat_n(b' ', fill));
         b
     } else if zero {
-        let (sign, digits) = match body.first() {
-            Some(b'-' | b'+') => body.split_at(1),
-            _ => (&body[..0], &body[..]),
+        // Zeros go after a sign or a base.
+        let lead = match body.as_slice() {
+            [b'0', b'x' | b'X', ..] => 2,
+            [b'-' | b'+', ..] => 1,
+            _ => 0,
         };
+        let (sign, digits) = body.split_at(lead);
         let mut b = sign.to_vec();
         b.extend(std::iter::repeat_n(b'0', fill));
         b.extend_from_slice(digits);
@@ -314,13 +317,14 @@ pub(super) fn printf_forms(
                         continue;
                     }
                     let (mut left, mut zero, mut plus, mut space) = (false, false, false, false);
+                    let mut alternate = false;
                     while let Some(f) = format.get(i) {
                         match f {
                             b'-' => left = true,
                             b'0' => zero = true,
                             b'+' => plus = true,
                             b' ' => space = true,
-                            b'#' => {}
+                            b'#' => alternate = true,
                             _ => break,
                         }
                         i += 1;
@@ -400,6 +404,16 @@ pub(super) fn printf_forms(
                             s.into_bytes()
                         }
                         b'u' => (to_i64(a) as u64).to_string().into_bytes(),
+                        // `#`: the base is shown, which zero has none of.
+                        b'x' if alternate && to_i64(a) != 0 => {
+                            format!("{:#x}", to_i64(a)).into_bytes()
+                        }
+                        b'X' if alternate && to_i64(a) != 0 => {
+                            format!("0X{:X}", to_i64(a)).into_bytes()
+                        }
+                        b'o' if alternate && to_i64(a) != 0 => {
+                            format!("0{:o}", to_i64(a)).into_bytes()
+                        }
                         b'x' => format!("{:x}", to_i64(a)).into_bytes(),
                         b'X' => format!("{:X}", to_i64(a)).into_bytes(),
                         b'o' => format!("{:o}", to_i64(a)).into_bytes(),

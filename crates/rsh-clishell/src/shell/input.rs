@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 
 use md5::Md5;
 use sha1::Sha1;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 
 use crate::engine::{Interaction, Response};
 use crate::event::ShellEvent;
@@ -66,14 +66,16 @@ pub(super) fn measures_stream(imp: &str, args: &[String]) -> bool {
                 || a.strip_prefix('-')
                     .is_some_and(|f| !f.is_empty() && f.bytes().all(|b| b"lwcm".contains(&b)))
         }
-        "md5sum" | "sha1sum" | "sha256sum" => {
+        "md5sum" | "sha1sum" | "sha224sum" | "sha256sum" | "sha384sum" | "sha512sum" => {
             matches!(a, "-b" | "--binary" | "-t" | "--text")
         }
         _ => false,
     };
     let input = |a: &str| a == "-" || is_stdin_path(a);
-    matches!(imp, "wc" | "md5sum" | "sha1sum" | "sha256sum")
-        && args.iter().filter(|a| input(a)).count() <= 1
+    matches!(
+        imp,
+        "wc" | "md5sum" | "sha1sum" | "sha224sum" | "sha256sum" | "sha384sum" | "sha512sum"
+    ) && args.iter().filter(|a| input(a)).count() <= 1
         && args.iter().all(|a| input(a) || known(a))
 }
 
@@ -297,11 +299,17 @@ impl ShellEngine {
             Md5(Md5),
             Sha1(Sha1),
             Sha256(Sha256),
+            Sha224(Sha224),
+            Sha384(Sha384),
+            Sha512(Sha512),
         }
         let mut state = match imp {
             "md5sum" => State::Md5(Md5::new()),
             "sha1sum" => State::Sha1(Sha1::new()),
             "sha256sum" => State::Sha256(Sha256::new()),
+            "sha224sum" => State::Sha224(Sha224::new()),
+            "sha384sum" => State::Sha384(Sha384::new()),
+            "sha512sum" => State::Sha512(Sha512::new()),
             _ => State::Wc(WcCounter::default()),
         };
         while let Some(block) = self.next_block(io).await {
@@ -313,6 +321,9 @@ impl ShellEngine {
                 State::Md5(h) => h.update(&block),
                 State::Sha1(h) => h.update(&block),
                 State::Sha256(h) => h.update(&block),
+                State::Sha224(h) => h.update(&block),
+                State::Sha384(h) => h.update(&block),
+                State::Sha512(h) => h.update(&block),
             }
             self.ctx.meter.give_turn().await;
         }
@@ -322,6 +333,9 @@ impl ShellEngine {
             State::Md5(h) => Measured::Digest(hex::encode(h.finalize())),
             State::Sha1(h) => Measured::Digest(hex::encode(h.finalize())),
             State::Sha256(h) => Measured::Digest(hex::encode(h.finalize())),
+            State::Sha224(h) => Measured::Digest(hex::encode(h.finalize())),
+            State::Sha384(h) => Measured::Digest(hex::encode(h.finalize())),
+            State::Sha512(h) => Measured::Digest(hex::encode(h.finalize())),
         }
     }
 
@@ -406,7 +420,8 @@ impl ShellEngine {
         let through = self.stdout_through;
         let by_line = self.stdin.kind == StdinKind::Terminal
             || self.d.option(name, "script_input").and_then(|v| v.as_str()) == Some("line");
-        let saved = self.enter_child_shell(args, Some(arg0));
+        self.next_is_piped = self.stdin.kind != StdinKind::Terminal;
+        let saved = self.enter_child_shell(args, Some(arg0), name);
         let mut sub = Response::default();
         if !through {
             self.capture += 1;

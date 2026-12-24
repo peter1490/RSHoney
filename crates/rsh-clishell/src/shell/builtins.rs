@@ -40,6 +40,16 @@ pub struct Opts {
     pub operands: Vec<String>,
 }
 
+/// Whether this is `tail` asked to follow what it reads.
+fn follows(imp: &str, args: &[String]) -> bool {
+    imp == "tail"
+        && args.iter().take_while(|a| *a != "--").any(|a| {
+            a.starts_with("--follow")
+                || a.strip_prefix('-')
+                    .is_some_and(|c| !c.starts_with('-') && c.contains(['f', 'F']))
+        })
+}
+
 impl Opts {
     /// Whether `c` was given.
     pub fn has(&self, c: char) -> bool {
@@ -324,6 +334,11 @@ impl ShellEngine {
         io: &mut dyn Interaction,
     ) -> Outcome {
         let args: Vec<String> = argv.iter().skip(1).map(|a| value_of(a)).collect();
+        if !self.applet
+            && let Some(o) = self.documentation(name, &args)
+        {
+            return o;
+        }
         // A filter without input of its own reads the enclosing compound's input, the
         // client's, or the terminal (`cat` writes what it reads as it comes).
         let mut stdin = stdin;
@@ -375,9 +390,7 @@ impl ShellEngine {
             self.stdin_file = stdin.take();
         }
         let o = if super::interp::is_language_builtin(imp)
-            && let Some(o) = self
-                .language_builtin(imp, name, &args, stdin.take(), out, io)
-                .await
+            && let Some(o) = self.language(imp, name, &args, stdin.take(), out, io).await
         {
             o
         } else {
@@ -386,6 +399,42 @@ impl ShellEngine {
         };
         self.stdin_file = None;
         o
+    }
+
+    // Every command that runs a command is a level of nesting on the stack, and in a debug
+    // build a function's frame holds every state it builds. These two, with large states,
+    // are built in frames of their own.
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn language<'a>(
+        &'a mut self,
+        imp: &'a str,
+        name: &'a str,
+        args: &'a [String],
+        stdin: Option<Vec<u8>>,
+        out: &'a mut Response,
+        io: &'a mut dyn Interaction,
+    ) -> BoxFuture<'a, Option<Outcome>> {
+        Box::pin(self.language_builtin(imp, name, args, stdin, out, io))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn tail<'a>(
+        &'a mut self,
+        imp: &'a str,
+        name: &'a str,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+        tty: bool,
+        out: &'a mut Response,
+        io: &'a mut dyn Interaction,
+    ) -> BoxFuture<'a, Outcome> {
+        Box::pin(async move {
+            let o = self.b_head_tail(imp, name, &args, stdin);
+            self.follow(o, tty, out, io).await
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -405,28 +454,54 @@ impl ShellEngine {
                 return o;
             }
             let argv_s: Vec<String> = argv.iter().map(|a| value_of(a)).collect();
+            // Each state is built in a frame of its own: a debug build gives a function's
+            // frame room for every one it names, and every command that runs a command is a
+            // level of nesting on the stack.
+            let (args, words) = (&args, &argv_s);
             match imp {
-                "env" => self.b_env(name, argv, stdin, tty, out, io).await,
-                "command" => self.b_command(name, argv, stdin, tty, out, io).await,
-                "awk" => self.b_awk(name, &args, stdin, out, io).await,
-                "su" => self.b_su(name, &args, stdin, out, io).await,
-                "sudo" => self.b_sudo(name, argv, stdin, out, io).await,
-                "wget" => self.b_wget(name, &argv_s, &stdin).await,
-                "curl" => self.b_curl(name, &argv_s, tty, &stdin).await,
-                "tftp" => self.b_tftp(name, &argv_s).await,
-                "ftpget" => self.b_ftpget(name, &argv_s).await,
-                "sh" => self.b_sh(name, argv, stdin, out, io).await,
-                "source" => self.b_source(name, &args, out, io).await,
-                "busybox" => self.b_busybox(name, argv, stdin, tty, out, io).await,
-                "nohup" => self.b_nohup(name, argv, stdin, tty, out, io).await,
-                "xargs" => self.b_xargs(name, argv, stdin, out, io).await,
-                "find" => self.b_find(name, argv, out, io).await,
-                "crontab" => self.b_crontab(name, &args, stdin).await,
-                "timeout" => self.b_timeout(name, argv, stdin, tty, out, io).await,
-                "nice" | "setsid" | "stdbuf" | "ionice" => {
-                    self.b_wrapper(imp, name, argv, stdin, tty, out, io).await
+                "tail" => {
+                    self.tail(imp, name, args.clone(), stdin, tty, out, io)
+                        .await
                 }
-                "time" => self.b_time(name, argv, stdin, tty, out, io).await,
+                "env" => apart(self, move |s| s.b_env(name, argv, stdin, tty, out, io)).await,
+                "command" => {
+                    apart(self, move |s| s.b_command(name, argv, stdin, tty, out, io)).await
+                }
+                "awk" => apart(self, move |s| s.b_awk(name, args, stdin, out, io)).await,
+                "su" => apart(self, move |s| s.b_su(name, args, stdin, out, io)).await,
+                "sudo" => apart(self, move |s| s.b_sudo(name, argv, stdin, out, io)).await,
+                "wget" => {
+                    let stdin = &stdin;
+                    apart(self, move |s| s.b_wget(name, words, stdin)).await
+                }
+                "curl" => {
+                    let stdin = &stdin;
+                    apart(self, move |s| s.b_curl(name, words, tty, stdin)).await
+                }
+                "tftp" => apart(self, move |s| s.b_tftp(name, words)).await,
+                "ftpget" => apart(self, move |s| s.b_ftpget(name, words)).await,
+                "sh" => apart(self, move |s| s.b_sh(name, argv, stdin, out, io)).await,
+                "source" => apart(self, move |s| s.b_source(name, args, out, io)).await,
+                "busybox" => {
+                    apart(self, move |s| s.b_busybox(name, argv, stdin, tty, out, io)).await
+                }
+                "nohup" => apart(self, move |s| s.b_nohup(name, argv, stdin, tty, out, io)).await,
+                "xargs" => apart(self, move |s| s.b_xargs(name, argv, stdin, out, io)).await,
+                "find" => apart(self, move |s| s.b_find(name, argv, out, io)).await,
+                "crontab" => apart(self, move |s| s.b_crontab(name, args, stdin)).await,
+                "timeout" => {
+                    apart(self, move |s| s.b_timeout(name, argv, stdin, tty, out, io)).await
+                }
+                "nice" | "setsid" | "stdbuf" | "ionice" => {
+                    apart(self, move |s| {
+                        s.b_wrapper(imp, name, argv, stdin, tty, out, io)
+                    })
+                    .await
+                }
+                "time" => apart(self, move |s| s.b_time(name, argv, stdin, tty, out, io)).await,
+                "builtin" => {
+                    apart(self, move |s| s.b_builtin(name, argv, stdin, tty, out, io)).await
+                }
                 _ => Outcome {
                     missing: Some(MissReason::NotCaptured),
                     ..Default::default()
@@ -485,7 +560,15 @@ impl ShellEngine {
         }
         Some(match imp {
             "cd" => self.b_cd(name, args),
-            "pwd" => Outcome::ok(format!("{}\n", self.cwd).into_bytes()),
+            "pwd" => {
+                // `-P`: the directory itself, whatever link it was reached by.
+                let physical = args.iter().any(|a| a == "-P" || a == "--physical");
+                let shown = physical
+                    .then(|| self.fs.canonicalize(&self.cwd).ok())
+                    .flatten()
+                    .map_or_else(|| self.cwd.to_string(), |p| p.to_string());
+                Outcome::ok(format!("{shown}\n").into_bytes())
+            }
             "echo" => self.b_echo(argv),
             "printf" => self.b_printf(name, argv),
             "export" => self.b_export(name, args),
@@ -498,9 +581,21 @@ impl ShellEngine {
             "sleep" => self.b_sleep(name, args),
             "ls" => self.b_ls(name, args, tty),
             "cat" => self.b_cat(name, args, stdin.take()),
-            "head" | "tail" => self.b_head_tail(imp, name, args, stdin.take()),
+            "tty" | "stty" | "cmp" | "diff" | "fold" | "sysctl" | "shuf" | "factor" | "comm"
+            | "install" | "more" | "whereis" | "ssh" => {
+                return self.system_program(imp, name, args, stdin, tty);
+            }
+            // `tail -f` waits, which the asynchronous dispatch does.
+            "head" | "tail" if !follows(imp, args) => {
+                self.b_head_tail(imp, name, args, stdin.take())
+            }
             "wc" => self.b_wc(name, args, stdin.take()),
-            "grep" => self.b_grep(name, args, stdin.take()),
+            "grep" => {
+                let (args, color) = self.take_color(args, tty);
+                // Where grep has no colours the option changes nothing.
+                let colors = self.d.option(name, "color").and_then(Json::as_bool) == Some(true);
+                self.b_grep(name, &args, color && colors, stdin.take())
+            }
             "sort" => self.b_sort(name, args, stdin.take()),
             "uniq" => self.b_uniq(name, args, stdin.take()),
             "cut" => self.b_cut(name, args, stdin.take()),
@@ -521,7 +616,9 @@ impl ShellEngine {
             "dd" => self.b_dd(name, args, stdin.take()),
             "tee" => self.b_tee(name, args, stdin.take()),
             "sed" => self.b_sed(name, args, stdin.take()),
-            "md5sum" | "sha1sum" | "sha256sum" => self.b_digest(imp, name, args, stdin.take()),
+            "md5sum" | "sha1sum" | "sha224sum" | "sha256sum" | "sha384sum" | "sha512sum" => {
+                self.b_digest(imp, name, args, stdin.take())
+            }
             "od" => self.b_od(name, args, stdin.take()),
             "hexdump" => self.b_hexdump(name, args, stdin.take()),
             "xxd" => self.b_xxd(name, args, stdin.take()),
@@ -588,6 +685,16 @@ impl ShellEngine {
     /// An option the emulation does not know: the dialect's text, flagged as a miss because
     /// the real command might accept it.
     pub(super) fn bad_option(&self, cmd: &str, opt: &str) -> Outcome {
+        // An option the real command has is one the emulation lacks: nothing is known of
+        // what it prints, and refusing it would give the emulation away.
+        if self.has_real_option(cmd, opt) {
+            // Not 0: with no fallback to answer, silence must not pass for success.
+            return Outcome {
+                missing: Some(MissReason::UnsupportedArguments),
+                status: 1,
+                ..Outcome::default()
+            };
+        }
         let mut o = Outcome::default();
         self.fail(
             &mut o,
@@ -722,7 +829,7 @@ impl ShellEngine {
         }
     }
 
-    fn concat(
+    pub(super) fn concat(
         &mut self,
         cmd: &str,
         files: &[String],
@@ -747,7 +854,7 @@ impl ShellEngine {
     // Shell state
     // ---------------------------------------------------------------------------------------
 
-    fn b_cd(&mut self, name: &str, args: &[String]) -> Outcome {
+    pub(super) fn b_cd(&mut self, name: &str, args: &[String]) -> Outcome {
         let mut o = Outcome::default();
         let mut print = false;
         if args.len() > 1 && self.d.text(name, "too_many").is_some() {
@@ -1018,8 +1125,34 @@ impl ShellEngine {
     ) -> Outcome {
         let mut i = 1;
         let mut tmp: Vec<(String, String)> = Vec::new();
+        // `-i` (and `-`): start from nothing; `-u NAME`: without that variable.
+        let mut empty = false;
+        let mut without: Vec<String> = Vec::new();
         while let Some(a) = argv.get(i) {
             let s = value_of(a);
+            match s.as_str() {
+                "-" | "-i" | "--ignore-environment" => {
+                    empty = true;
+                    i += 1;
+                    continue;
+                }
+                "--" => {
+                    i += 1;
+                    break;
+                }
+                "-u" | "--unset" => {
+                    without.extend(argv.get(i + 1).map(|a| value_of(a)));
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+            let attached = s.strip_prefix("--unset=");
+            if let Some(v) = attached.or_else(|| s.strip_prefix("-u")) {
+                without.push(v.to_owned());
+                i += 1;
+                continue;
+            }
             if s.starts_with('-') {
                 return self.bad_option(name, &s);
             }
@@ -1029,15 +1162,42 @@ impl ShellEngine {
             }
             i += 1;
         }
-        let saved: Vec<(String, Saved)> = tmp
+        let dropped: Vec<String> = if empty {
+            self.vars.exported().map(|(k, _)| k.to_owned()).collect()
+        } else {
+            without
+        };
+        if !self.ctx.meter.build(dropped.len().saturating_mul(64)) {
+            return Outcome::status(self.status);
+        }
+        let saved: Vec<(String, Saved)> = dropped
             .iter()
-            .map(|(k, _)| (k.clone(), self.vars.save(k)))
+            .chain(tmp.iter().map(|(k, _)| k))
+            .map(|k| (k.clone(), self.vars.save(k)))
             .collect();
+        for k in &dropped {
+            self.vars.unset(k);
+        }
         for (k, v) in tmp {
             self.set_var(k.clone(), v);
             self.vars.set_exported(&k, true);
         }
-        let o = if i >= argv.len() {
+        // Without a `PATH` the program is still looked for, which `env` itself does not show.
+        let default_path = i < argv.len() && self.vars.get("PATH").is_none();
+        let path_before = default_path.then(|| self.vars.save("PATH"));
+        if default_path {
+            self.set_var("PATH".into(), "/bin:/usr/bin".into());
+        }
+        // `env` runs programs only: a built-in of the shell is none.
+        let lost = argv
+            .get(i)
+            .map(|a| value_of(a))
+            .filter(|program| !program.contains('/') && self.find_in_path(program).is_none());
+        let o = if let Some(program) = lost.filter(|_| self.d.text(name, "not_found").is_some()) {
+            let mut o = Outcome::default();
+            self.fail(&mut o, name, "not_found", x1("arg", program), 127);
+            o
+        } else if i >= argv.len() {
             let mut s = Vec::new();
             for (k, v) in self.vars.exported() {
                 s.extend_from_slice(&octets::encode(&format!("{k}={v}\n")));
@@ -1045,6 +1205,8 @@ impl ShellEngine {
             // bash tells a program it starts its path, in `_`.
             let underscore = self.d.option(name, "underscore").and_then(Json::as_bool);
             if underscore == Some(true)
+                && !empty
+                && !self.env_cleared
                 && !argv.is_empty()
                 && let Some(path) = self.find_in_path(name)
             {
@@ -1053,8 +1215,16 @@ impl ShellEngine {
             Outcome::ok(s)
         } else {
             let rest = argv.get(i..).unwrap_or_default().to_vec();
-            self.dispatch(rest, stdin, tty, out, io).await
+            // What `env -i` starts inherits no `_` either.
+            let cleared = self.env_cleared;
+            self.env_cleared |= empty;
+            let o = self.dispatch(rest, stdin, tty, out, io).await;
+            self.env_cleared = cleared;
+            o
         };
+        if let Some(old) = path_before {
+            self.vars.restore("PATH", old);
+        }
         self.restore_variables(saved);
         o
     }
@@ -1104,7 +1274,7 @@ impl ShellEngine {
         o
     }
 
-    fn shell_builtins(&self) -> Vec<String> {
+    pub(super) fn shell_builtins(&self) -> Vec<String> {
         self.d
             .option("type", "builtins")
             .and_then(Json::as_array)
@@ -1144,6 +1314,18 @@ impl ShellEngine {
     }
 
     /// Whether `word` is one of the shell's reserved words.
+    pub(super) fn shell_keywords(&self) -> Vec<String> {
+        self.d
+            .option("type", "keywords")
+            .and_then(Json::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn is_keyword(&self, word: &str) -> bool {
         self.d
             .option("type", "keywords")
@@ -1345,6 +1527,36 @@ impl ShellEngine {
         }
     }
 
+    /// `builtin name [arg…]`: the shell's own command of that name, and nothing else.
+    async fn b_builtin(
+        &mut self,
+        name: &str,
+        argv: &[Vec<u8>],
+        stdin: Option<Vec<u8>>,
+        tty: bool,
+        out: &mut Response,
+        io: &mut dyn Interaction,
+    ) -> Outcome {
+        let Some(first) = argv.get(1).map(|a| value_of(a)) else {
+            return Outcome::default();
+        };
+        if !self.shell_builtins().contains(&first) {
+            let mut o = Outcome::default();
+            self.fail(&mut o, name, "not_builtin", x1("name", first), 1);
+            return o;
+        }
+        let rest = argv.get(1..).unwrap_or_default().to_vec();
+        if self.d.dialect.commands.contains_key(&first) {
+            self.run_named(&first, rest, stdin, tty, out, io).await
+        } else {
+            Outcome {
+                missing: Some(MissReason::NotCaptured),
+                status: 1,
+                ..Outcome::default()
+            }
+        }
+    }
+
     fn b_sleep(&self, name: &str, args: &[String]) -> Outcome {
         let mut o = Outcome::default();
         if args.is_empty() {
@@ -1497,32 +1709,83 @@ impl ShellEngine {
         })
     }
 
+    /// What `ls --color` paints the file with (option `ls.colors`, by kind).
+    fn ls_color(&self, m: &FileMeta) -> Option<&str> {
+        let kind = match m.kind {
+            FileKind::Dir if m.mode & 0o1002 == 0o1002 => "sticky_other_writable",
+            FileKind::Dir if m.mode & 0o2 != 0 => "other_writable",
+            FileKind::Dir if m.mode & 0o1000 != 0 => "sticky",
+            FileKind::Dir => "dir",
+            FileKind::Symlink => "link",
+            FileKind::Fifo => "fifo",
+            FileKind::Socket => "socket",
+            FileKind::BlockDevice => "block",
+            FileKind::CharDevice => "char",
+            FileKind::File if m.mode & 0o4000 != 0 => "setuid",
+            FileKind::File if m.mode & 0o2000 != 0 => "setgid",
+            FileKind::File if m.mode & 0o111 != 0 => "exec",
+            FileKind::File => return None,
+        };
+        self.d.option("ls", "colors")?.get(kind)?.as_str()
+    }
+
+    /// `name` in the colour of `m`; the first colour of the output is preceded by a reset.
+    fn ls_paint(&self, name: &str, m: &FileMeta, painted: &mut bool) -> String {
+        match self.ls_color(m) {
+            Some(code) => {
+                let reset = if *painted { "" } else { "\x1b[0m" };
+                *painted = true;
+                format!("{reset}\x1b[{code}m{name}\x1b[0m")
+            }
+            None => name.to_owned(),
+        }
+    }
+
     fn ls_render(
         &self,
-        name: &str,
         entries: Vec<(String, FileMeta)>,
         opts: &Opts,
         is_dir: bool,
         tty: bool,
+        color: bool,
         o: &mut Outcome,
     ) {
         let mut entries = entries;
-        let sort = self.d.dialect.ls.sort;
-        ls::sort_names(&mut entries, |e| e.0.as_str(), sort);
-        if opts.has('t') {
-            entries.sort_by_key(|e| std::cmp::Reverse(e.1.mtime));
-        } else if opts.has('S') {
-            entries.sort_by_key(|e| std::cmp::Reverse(e.1.size));
+        // -U and -f leave the directory's own order.
+        if !opts.has('U') && !opts.has('f') {
+            let sort = self.d.dialect.ls.sort;
+            ls::sort_names(&mut entries, |e| e.0.as_str(), sort);
+            if opts.has('t') {
+                entries.sort_by_key(|e| std::cmp::Reverse(e.1.mtime));
+            } else if opts.has('S') {
+                entries.sort_by_key(|e| std::cmp::Reverse(e.1.size));
+            }
+            if opts.has('r') {
+                entries.reverse();
+            }
         }
-        if opts.has('r') {
-            entries.reverse();
-        }
-        let long = opts.has('l') || opts.has('n');
+        let long = ['l', 'n', 'g', 'o'].iter().any(|c| opts.has(*c));
+        let mut painted = o.stdout.contains(&0x1b);
+        let total: u64 = entries
+            .iter()
+            .map(|(_, m)| m.blocks)
+            .fold(0, u64::saturating_add);
         if long {
-            let rows: Vec<Json> = entries
+            let mut rows: Vec<Json> = entries
                 .iter()
                 .map(|(n, m)| self.ls_entry(n, m, opts))
                 .collect();
+            if color {
+                for (row, (n, m)) in rows.iter_mut().zip(&entries) {
+                    let shown = self.ls_paint(n, m, &mut painted);
+                    let row_display = row.get("display").and_then(Json::as_str);
+                    let mark = row_display.and_then(|d| d.strip_prefix(n.as_str()));
+                    let display = format!("{shown}{}", mark.unwrap_or_default());
+                    if let Some(map) = row.as_object_mut() {
+                        map.insert("display".to_owned(), json!(display));
+                    }
+                }
+            }
             let mut widths = serde_json::Map::new();
             for k in [
                 "mode",
@@ -1536,6 +1799,7 @@ impl ShellEngine {
                 "blocks",
                 "dev_major",
                 "dev_minor",
+                "blocks",
             ] {
                 let w = rows
                     .iter()
@@ -1545,10 +1809,6 @@ impl ShellEngine {
                     .unwrap_or(0);
                 widths.insert(k.to_owned(), json!(w));
             }
-            let total: u64 = entries
-                .iter()
-                .map(|(_, m)| m.blocks)
-                .fold(0, u64::saturating_add);
             let flags: serde_json::Map<String, Json> = opts
                 .flags
                 .iter()
@@ -1580,36 +1840,74 @@ impl ShellEngine {
             }
             return;
         }
-        let names: Vec<String> = entries
+        let width_of = |it: &dyn Fn(&FileMeta) -> String| {
+            entries.iter().map(|(_, m)| it(m).len()).max().unwrap_or(0)
+        };
+        let inode_width = width_of(&|m| m.inode.to_string());
+        let block_width = width_of(&|m| m.blocks.to_string());
+        if opts.has('s') && is_dir {
+            o.stdout
+                .extend_from_slice(format!("total {total}\n").as_bytes());
+        }
+        // Each name, and the columns it takes on a terminal.
+        let names: Vec<(String, usize)> = entries
             .iter()
             .map(|(n, m)| {
                 let mut s = String::new();
                 if opts.has('i') {
-                    s.push_str(&format!("{} ", m.inode));
+                    s.push_str(&format!("{:>inode_width$} ", m.inode));
                 }
-                s.push_str(n);
-                if opts.has('F') {
-                    let row = self.ls_entry(n, m, opts);
-                    if let Some(d) = row.get("display").and_then(Json::as_str) {
-                        s = format!("{}{}", s.strip_suffix(n).unwrap_or(&s), d);
-                    }
+                if opts.has('s') {
+                    s.push_str(&format!("{:>block_width$} ", m.blocks));
                 }
-                s
+                let mut len = s.len().saturating_add(n.chars().count());
+                if color {
+                    s.push_str(&self.ls_paint(n, m, &mut painted));
+                } else {
+                    s.push_str(n);
+                }
+                let marked = opts.has('F') || (opts.has('p') && m.kind == FileKind::Dir);
+                if marked {
+                    let mark = match m.kind {
+                        FileKind::Dir => "/",
+                        FileKind::Symlink => "@",
+                        FileKind::Fifo => "|",
+                        FileKind::Socket => "=",
+                        FileKind::File if m.mode & 0o111 != 0 => "*",
+                        _ => "",
+                    };
+                    s.push_str(mark);
+                    len = len.saturating_add(mark.len());
+                }
+                (s, len)
             })
             .collect();
-        let _ = name;
+        let screen = usize::from(self.size.cols);
+        let width = if tty { screen } else { 80 };
         if opts.has('m') {
             // GNU `ls -m`: a list with commas, broken before the line would fill.
-            let width = if tty { usize::from(self.size.cols) } else { 80 };
+            let names: Vec<String> = names.into_iter().map(|n| n.0).collect();
             o.stdout
                 .extend_from_slice(ls::commas(&names, width).as_bytes());
-        } else if tty && !opts.has('1') {
-            let cols = usize::from(self.size.cols);
-            o.stdout.extend_from_slice(
-                ls::columns(&names, cols, self.d.dialect.ls.column_gap).as_bytes(),
-            );
+        } else if !opts.has('1') && (tty || opts.has('C') || opts.has('x')) {
+            let tabs = self.d.option("ls", "tabsize").and_then(Json::as_u64);
+            let out = match tabs {
+                Some(t) => {
+                    let t = if color {
+                        0
+                    } else {
+                        usize::try_from(t).unwrap_or(0)
+                    };
+                    ls::gnu_columns(&names, width, t, opts.has('x'))
+                }
+                None => {
+                    let names: Vec<String> = names.into_iter().map(|n| n.0).collect();
+                    ls::columns(&names, width, self.d.dialect.ls.column_gap)
+                }
+            };
+            o.stdout.extend_from_slice(out.as_bytes());
         } else {
-            for n in names {
+            for (n, _) in names {
                 o.stdout.extend_from_slice(n.as_bytes());
                 o.stdout.push(b'\n');
             }
@@ -1628,9 +1926,21 @@ impl ShellEngine {
     }
 
     fn b_ls(&mut self, name: &str, args: &[String], tty: bool) -> Outcome {
+        // `ls --color` alone means always.
+        let args: Vec<String> = args
+            .iter()
+            .map(|a| {
+                if a == "--color" {
+                    "--color=always".to_owned()
+                } else {
+                    a.clone()
+                }
+            })
+            .collect();
+        let (plain, color) = self.take_color(&args, tty);
         let opts = match parse_opts(
-            args,
-            "laAhd1trSinFRQm",
+            &plain,
+            "laAhd1trSinFRQmCxsucgopkNqUf",
             "",
             &[
                 ("recursive", 'R'),
@@ -1641,11 +1951,20 @@ impl ShellEngine {
                 ("classify", 'F'),
                 ("inode", 'i'),
                 ("reverse", 'r'),
+                ("size", 's'),
+                ("no-group", 'G'),
             ],
         ) {
             Ok(o) => o,
             Err(opt) => return self.bad_option(name, &opt),
         };
+        if color && self.d.option("ls", "colors").is_none() {
+            return Outcome {
+                missing: Some(MissReason::UnsupportedArguments),
+                status: 1,
+                ..Outcome::default()
+            };
+        }
         let lacks =
             |c: char| opts.has(c) && self.opt_str(name, "flags").is_some_and(|f| !f.contains(c));
         if let Some(c) = ['m', 'Q'].into_iter().find(|c| lacks(*c)) {
@@ -1657,7 +1976,7 @@ impl ShellEngine {
         } else {
             opts.operands.clone()
         };
-        let long = opts.has('l') || opts.has('n');
+        let long = ['l', 'n', 'g', 'o'].iter().any(|c| opts.has(*c));
         let mut files: Vec<(String, FileMeta)> = Vec::new();
         let mut dirs: Vec<(String, VPath)> = Vec::new();
         for op in &operands {
@@ -1687,7 +2006,7 @@ impl ShellEngine {
         let status_so_far = o.status;
         let mut groups = 0usize;
         if !files.is_empty() && self.pay_ls(files.len(), long, &o) {
-            self.ls_render(name, files, &opts, false, tty, &mut o);
+            self.ls_render(files, &opts, false, tty, color, &mut o);
             groups += 1;
         }
         let sort = self.d.dialect.ls.sort;
@@ -1711,14 +2030,15 @@ impl ShellEngine {
                 break;
             }
             let mut entries: Vec<(String, FileMeta)> = Vec::new();
-            if opts.has('a') {
+            let all = opts.has('a') || opts.has('f');
+            if all {
                 entries.push((".".into(), dm.clone()));
                 let parent = self.fs.stat(&p.parent()).unwrap_or_else(|_| dm.clone());
                 entries.push(("..".into(), parent));
             }
             let mut subdirs: Vec<(String, VPath)> = Vec::new();
             for e in list {
-                if e.name.starts_with('.') && !opts.has('a') && !opts.has('A') {
+                if e.name.starts_with('.') && !all && !opts.has('A') {
                     continue;
                 }
                 if recursive && e.meta.kind == FileKind::Dir {
@@ -1760,7 +2080,7 @@ impl ShellEngine {
                     }
                 }
             }
-            self.ls_render(name, entries, &opts, true, tty, &mut o);
+            self.ls_render(entries, &opts, true, tty, color, &mut o);
             groups += 1;
         }
         if o.status == 0 {
@@ -1829,7 +2149,12 @@ impl ShellEngine {
                 _ => rest.push(a.clone()),
             }
         }
-        let opts = match parse_opts(&rest, "nqvc", "nc", &[("lines", 'n'), ("bytes", 'c')]) {
+        let (letters, long): (_, &[(&str, char)]) = if imp == "tail" {
+            ("nqvcfF", &[("lines", 'n'), ("bytes", 'c'), ("follow", 'f')])
+        } else {
+            ("nqvc", &[("lines", 'n'), ("bytes", 'c')])
+        };
+        let opts = match parse_opts(&rest, letters, "nc", long) {
             Ok(o) => o,
             Err(opt) => return self.bad_option(name, &opt),
         };
@@ -1877,7 +2202,13 @@ impl ShellEngine {
                 return o;
             }
         };
+        // `head -c N` takes N bytes of an endless device, however many that is.
+        self.device_want = match amount {
+            text::Amount::Bytes(n) if imp == "head" => Some(n),
+            _ => None,
+        };
         let inputs = self.inputs(name, &opts.operands, &stdin, &mut o);
+        self.device_want = None;
         let headers = (opts.operands.len() > 1 || opts.has('v')) && !opts.has('q');
         for (i, (path, data)) in inputs.into_iter().enumerate() {
             if headers {
@@ -1947,10 +2278,38 @@ impl ShellEngine {
             .unwrap_or(1);
         let status = o.status;
         let multi = counts.len() > 1;
+        // GNU's columns are as wide as the size of all the files named: one column of one
+        // file needs none, and input that is no file takes seven.
+        let columns = ['l', 'w', 'c', 'm']
+            .iter()
+            .filter(|c| opts.has(**c))
+            .count();
+        let columns = if columns == 0 { 3 } else { columns };
+        let size_width = if opts.operands.is_empty() {
+            0
+        } else if opts.operands.len() == 1 && columns == 1 {
+            1
+        } else {
+            let mut size = 0u64;
+            let mut other = false;
+            for f in opts.operands.iter().take(1024) {
+                match self.path(f).and_then(|p| self.fs.stat(&p)) {
+                    Ok(m) if f != "-" && m.kind == FileKind::File => {
+                        size = size.saturating_add(m.size);
+                    }
+                    Ok(_) => other = true,
+                    Err(_) => other |= f == "-",
+                }
+            }
+            let digits = size.to_string().len();
+            if other { digits.max(7) } else { digits }
+        };
+        // It gives a total for several names, even if only one could be read.
+        let several = opts.operands.len() > 1;
         let rows = counts
             .into_iter()
             .map(|(p, c)| (p, c, false))
-            .chain(multi.then_some((None, total, true)));
+            .chain((multi || several).then_some((None, total, true)));
         for (path, c, is_total) in rows {
             let mut x = BTreeMap::new();
             x.insert("counts", to_value(&c));
@@ -1958,17 +2317,53 @@ impl ShellEngine {
             x.insert("path", Value::from(path));
             x.insert("total", Value::from(is_total));
             x.insert("width", Value::from(width));
-            x.insert("files", Value::from(multi));
+            x.insert("files", Value::from(multi || several));
+            x.insert("size_width", Value::from(size_width));
             self.say(&mut o, name, "line", x, 0, true, false);
         }
         o.status = status;
         o
     }
 
-    fn b_grep(&mut self, name: &str, args: &[String], stdin: Option<Vec<u8>>) -> Outcome {
+    /// `--color[=WHEN]` (and `--colour`) taken out of the arguments: what remains, and
+    /// whether to colour. It takes its value in the same word or not at all.
+    fn take_color(&self, args: &[String], tty: bool) -> (Vec<String>, bool) {
+        let mut color = false;
+        let mut rest: Vec<String> = Vec::with_capacity(args.len());
+        let mut ended = false;
+        // Colours "if on a terminal" are a terminal type's: none without one.
+        let auto = tty && !matches!(self.vars.get("TERM"), None | Some("" | "dumb"));
+        for a in args {
+            ended = ended || a == "--";
+            let value = a
+                .strip_prefix("--color")
+                .or_else(|| a.strip_prefix("--colour"))
+                .filter(|_| !ended);
+            match value {
+                Some("") => color = auto,
+                Some(v) if v.starts_with('=') => {
+                    color = match v {
+                        "=always" | "=yes" | "=force" => true,
+                        "=auto" | "=tty" | "=if-tty" => auto,
+                        _ => false,
+                    };
+                }
+                _ => rest.push(a.clone()),
+            }
+        }
+        (rest, color)
+    }
+
+    fn b_grep(
+        &mut self,
+        name: &str,
+        args: &[String],
+        color: bool,
+        stdin: Option<Vec<u8>>,
+    ) -> Outcome {
         let opts = match parse_opts(
             args,
-            "ivcnoqEFwsHhlerRxmABCPfLaIzbG",
+            "ivcnoqEFwsHhlerRxmABCPfLaIzbGZ",
             "emABCf",
             &[
                 ("recursive", 'r'),
@@ -1996,12 +2391,13 @@ impl ShellEngine {
                 ("files-without-match", 'L'),
                 ("text", 'a'),
                 ("basic-regexp", 'G'),
+                ("null", 'Z'),
             ],
         ) {
             Ok(o) => o,
             Err(opt) => return self.bad_option(name, &opt),
         };
-        if let Some(o) = self.refuse_options(name, args, &opts, "ivcnoqEFwsHhlerRxmABCPfLaIzbG") {
+        if let Some(o) = self.refuse_options(name, args, &opts, "ivcnoqEFwsHhlerRxmABCPfLaIzbGZ") {
             return o;
         }
         let mut o = Outcome::default();
@@ -2113,6 +2509,11 @@ impl ShellEngine {
             o.missing = err.missing;
         }
         let prefix = ((operands.len() > 1 || walked) && !opts.has('h')) || opts.has('H');
+        // `-Z`: a NUL ends each listed name. Before matching lines it is not emulated.
+        let listing = opts.has('l') || opts.has('L');
+        if opts.has('Z') && prefix && !listing {
+            o.missing = Some(MissReason::UnsupportedArguments);
+        }
         let go = text::GrepOpts {
             invert: opts.has('v'),
             count: opts.has('c'),
@@ -2128,6 +2529,7 @@ impl ShellEngine {
                 .or_else(|| count_of('C'))
                 .unwrap_or(0)
                 .min(10_000),
+            color,
         };
         let mut selected = 0u64;
         for (path, data) in inputs {
@@ -2151,8 +2553,12 @@ impl ShellEngine {
             let (text_out, n) = text::grep_bounded(&data, &re, go, prefix, room);
             selected = selected.saturating_add(n);
             if (opts.has('l') && n > 0 || opts.has('L') && n == 0) && !opts.has('q') {
-                o.stdout.extend_from_slice(shown.as_bytes());
-                o.stdout.push(b'\n');
+                if color {
+                    text::grep_paint(&mut o.stdout, "35", shown.as_bytes());
+                } else {
+                    o.stdout.extend_from_slice(shown.as_bytes());
+                }
+                o.stdout.push(if opts.has('Z') { 0 } else { b'\n' });
             }
             o.stdout.extend(text_out);
             if o.stdout.len() > self.output_bound() {
@@ -2251,9 +2657,14 @@ impl ShellEngine {
     fn b_uniq(&mut self, name: &str, args: &[String], stdin: Option<Vec<u8>>) -> Outcome {
         let opts = match parse_opts(
             args,
-            "cdu",
+            "cdui",
             "",
-            &[("count", 'c'), ("repeated", 'd'), ("unique", 'u')],
+            &[
+                ("count", 'c'),
+                ("repeated", 'd'),
+                ("unique", 'u'),
+                ("ignore-case", 'i'),
+            ],
         ) {
             Ok(o) => o,
             Err(opt) => return self.bad_option(name, &opt),
@@ -2273,7 +2684,7 @@ impl ShellEngine {
             .option(name, "count_format")
             .and_then(Json::as_str)
             .map(str::to_owned);
-        for (n, l) in text::uniq_runs(&all) {
+        for (n, l) in text::uniq_runs_by(&all, opts.has('i')) {
             if (opts.has('d') && n < 2) || (opts.has('u') && n > 1) {
                 continue;
             }
@@ -2569,6 +2980,11 @@ impl ShellEngine {
                 .and_then(Json::as_bool)
                 .unwrap_or(false),
             now: self.ctx.now_secs(),
+            style: match self.d.option(name, "style").and_then(Json::as_str) {
+                Some("mawk") => awk::AwkStyle::Mawk,
+                Some("busybox") => awk::AwkStyle::Busybox,
+                _ => awk::AwkStyle::Posix,
+            },
         };
         // What the program's commands gave: each one that is asked for runs once, and the
         // program starts again with the answer.
@@ -2670,7 +3086,7 @@ impl ShellEngine {
             Some("sh".to_owned()),
             out,
             io,
-            false,
+            Some("sh"),
         ))
         .await;
         self.stdin_stack.truncate(depth);
@@ -2760,7 +3176,7 @@ impl ShellEngine {
     // File manipulation
     // ---------------------------------------------------------------------------------------
 
-    fn parent_writable(&self, p: &VPath) -> Result<(), FsError> {
+    pub(super) fn parent_writable(&self, p: &VPath) -> Result<(), FsError> {
         let parent = self.fs.stat(&p.parent())?;
         if parent.kind != FileKind::Dir {
             return Err(FsError::NotADirectory);
@@ -2862,7 +3278,12 @@ impl ShellEngine {
     }
 
     fn b_mkdir(&mut self, name: &str, args: &[String]) -> Outcome {
-        let opts = match parse_opts(args, "pm", "m", &[("parents", 'p'), ("mode", 'm')]) {
+        let opts = match parse_opts(
+            args,
+            "pmv",
+            "m",
+            &[("parents", 'p'), ("mode", 'm'), ("verbose", 'v')],
+        ) {
             Ok(o) => o,
             Err(opt) => return self.bad_option(name, &opt),
         };
@@ -2902,6 +3323,23 @@ impl ShellEngine {
             } else {
                 vec![p.clone()]
             };
+            // The operand's own prefixes, which `-v` names the directories by.
+            let typed: Vec<(VPath, String)> = if opts.has('v') && opts.has('p') {
+                let slash =
+                    self.d.option(name, "prefix_slash").and_then(Json::as_bool) == Some(true);
+                f.match_indices('/')
+                    .map(|(k, _)| k)
+                    .filter(|k| *k > 0)
+                    .take(self.ctx.limits.max_tree_entries)
+                    .filter(|_| self.ctx.meter.work(f.len() as u64 / 8 + 1))
+                    .filter_map(|k| {
+                        let prefix = f.get(..k + usize::from(slash))?;
+                        Some((self.path(prefix).ok()?, prefix.to_owned()))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let mut failed = false;
             for t in targets {
                 match self.fs.stat(&t) {
@@ -2938,6 +3376,10 @@ impl ShellEngine {
                     sha256: String::new(),
                     cause: WriteCause::Mkdir,
                 });
+                if opts.has('v') {
+                    let shown = typed.iter().find(|(p, _)| *p == t).map_or(f, |(_, s)| s);
+                    self.note(&mut o, name, "created", x1("path", shown.clone()));
+                }
             }
             if !failed && let Some(m) = mode {
                 let _ = self.fs.set_mode(&p, m);
@@ -2947,7 +3389,12 @@ impl ShellEngine {
     }
 
     fn b_rm(&mut self, name: &str, args: &[String]) -> Outcome {
-        let opts = match parse_opts(args, "rRf", "", &[("recursive", 'r'), ("force", 'f')]) {
+        let opts = match parse_opts(
+            args,
+            "rRfv",
+            "",
+            &[("recursive", 'r'), ("force", 'f'), ("verbose", 'v')],
+        ) {
             Ok(o) => o,
             Err(opt) => return self.bad_option(name, &opt),
         };
@@ -2981,17 +3428,60 @@ impl ShellEngine {
                 self.fail_path(&mut o, name, "is_a_directory", f, 1);
                 continue;
             }
+            // What `-v` will name, listed while it still exists.
+            let gone = if opts.has('v') {
+                self.removal_list(&p, f, m.kind == FileKind::Dir)
+            } else {
+                Vec::new()
+            };
             let r = self
                 .parent_writable(&p)
                 .and_then(|()| self.fs.remove(&p, recursive));
             match r {
-                Ok(()) => self.ctx.emit(ShellEvent::FileDeleted {
-                    path: p.to_string(),
-                }),
+                Ok(()) => {
+                    self.ctx.emit(ShellEvent::FileDeleted {
+                        path: p.to_string(),
+                    });
+                    for (shown, dir) in gone {
+                        let key = if dir { "removed_dir" } else { "removed" };
+                        self.note(&mut o, name, key, x1("path", shown));
+                    }
+                }
                 Err(e) => self.fail_path(&mut o, name, e.key(), f, 1),
             }
         }
         o
+    }
+
+    /// What removing `path` (typed as `typed`) takes, each directory after its contents, as
+    /// `rm -v` lists it. Bounded by the tree limit and by the line's memory.
+    fn removal_list(&mut self, path: &VPath, typed: &str, dir: bool) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        // An entry, and whether its contents are listed already.
+        let mut stack = vec![(path.clone(), typed.to_owned(), dir, false)];
+        let mut budget = self.ctx.limits.max_tree_entries;
+        while let Some((p, shown, dir, listed)) = stack.pop() {
+            if !dir || listed {
+                out.push((shown, dir));
+                continue;
+            }
+            stack.push((p.clone(), shown.clone(), true, true));
+            let entries = self.fs.read_dir(&p).unwrap_or_default();
+            if !self.pay_entries(entries.len()) {
+                break;
+            }
+            let base = shown.trim_end_matches('/');
+            for e in entries.into_iter().rev() {
+                if budget == 0 || !self.ctx.meter.build(base.len() + e.name.len()) {
+                    return out;
+                }
+                budget -= 1;
+                let child = format!("{base}/{}", e.name);
+                let is_dir = e.meta.kind == FileKind::Dir;
+                stack.push((p.join(&e.name), child, is_dir, false));
+            }
+        }
+        out
     }
 
     fn b_rmdir(&mut self, name: &str, args: &[String]) -> Outcome {
@@ -3020,7 +3510,7 @@ impl ShellEngine {
     }
 
     /// Destination for `cp`/`mv`: inside `dest` when it is a directory.
-    fn dest_path(&self, src: &str, dest: &str) -> Result<VPath, FsError> {
+    pub(super) fn dest_path(&self, src: &str, dest: &str) -> Result<VPath, FsError> {
         let d = self.path(dest)?;
         match self.fs.stat(&d) {
             Ok(m) if m.kind == FileKind::Dir => {
@@ -3049,15 +3539,21 @@ impl ShellEngine {
     fn b_cp(&mut self, name: &str, args: &[String]) -> Outcome {
         let opts = match parse_opts(
             args,
-            "fprRad",
+            "fprRadv",
             "",
-            &[("force", 'f'), ("recursive", 'r'), ("archive", 'a')],
+            &[
+                ("force", 'f'),
+                ("recursive", 'r'),
+                ("archive", 'a'),
+                ("verbose", 'v'),
+            ],
         ) {
             Ok(o) => o,
             Err(opt) => return self.bad_option(name, &opt),
         };
         let recursive = opts.has('r') || opts.has('R') || opts.has('a');
         let keep = opts.has('p') || opts.has('a');
+        let verbose = opts.has('v');
         let mut o = Outcome::default();
         let Some((dest, srcs)) = opts.operands.split_last().filter(|(_, s)| !s.is_empty()) else {
             self.fail(&mut o, name, "missing_operand", BTreeMap::new(), 1);
@@ -3074,7 +3570,7 @@ impl ShellEngine {
             };
             if src_meta.kind == FileKind::Dir {
                 if recursive {
-                    self.copy_tree(name, s, dest, keep, &mut budget, &mut o);
+                    self.copy_tree(name, s, dest, (keep, verbose), &mut budget, &mut o);
                 } else {
                     self.fail_path(&mut o, name, "omitting_directory", s, 1);
                 }
@@ -3091,6 +3587,7 @@ impl ShellEngine {
                     continue;
                 }
             };
+            let shown = verbose.then(|| self.typed_dest(s, dest));
             let r = self.dest_path(s, dest).and_then(|d| {
                 let ds = d.to_string();
                 self.write_file(&ds, &data, false, WriteCause::Copy)
@@ -3098,6 +3595,11 @@ impl ShellEngine {
             match r {
                 Ok(d) => {
                     let _ = self.fs.set_mode(&d, src_meta.mode & 0o7777 & !self.umask);
+                    if let Some(shown) = shown {
+                        let mut x = x1("path", s.clone());
+                        x.insert("dest", Value::from(shown));
+                        self.note(&mut o, name, "copied", x);
+                    }
                 }
                 Err(e) => self.fail_path(&mut o, name, e.key(), dest, 1),
             }
@@ -3112,7 +3614,7 @@ impl ShellEngine {
         name: &str,
         src: &str,
         dest: &str,
-        keep: bool,
+        (keep, verbose): (bool, bool),
         budget: &mut usize,
         o: &mut Outcome,
     ) {
@@ -3138,7 +3640,20 @@ impl ShellEngine {
             self.fail_path(o, name, "invalid_argument", dest, 1);
             return;
         }
-        let mut stack = vec![(sp, dp)];
+        let shown = verbose.then(|| self.typed_dest(src, dest));
+        // Where directories are named after their contents (BusyBox).
+        let after = self.d.option(name, "dirs_after").and_then(Json::as_bool) == Some(true);
+        let below = |from: &VPath, base: &str| {
+            let rest = from.components().get(sp.components().len()..);
+            rest.unwrap_or_default()
+                .iter()
+                .fold(base.trim_end_matches('/').to_owned(), |s, c| {
+                    format!("{s}/{c}")
+                })
+        };
+        // A directory to name once all above it on the stack is copied.
+        let mut named: Vec<(usize, VPath)> = Vec::new();
+        let mut stack = vec![(sp.clone(), dp)];
         while let Some((from, to)) = stack.pop() {
             if *budget == 0 {
                 self.ctx.emit(ShellEvent::Anomaly {
@@ -3184,6 +3699,13 @@ impl ShellEngine {
                         let _ = self.fs.set_mode(&to, meta.mode & 0o7777);
                         let _ = self.fs.set_mtime(&to, meta.mtime);
                     }
+                    if let Some(shown) = &shown {
+                        if after {
+                            named.push((stack.len(), from.clone()));
+                        } else {
+                            self.note_copy(o, name, below(&from, src), below(&from, shown));
+                        }
+                    }
                     for e in entries.into_iter().rev() {
                         stack.push((from.join(&e.name), to.join(&e.name)));
                     }
@@ -3196,6 +3718,8 @@ impl ShellEngine {
                     });
                     if let Err(e) = r {
                         self.fail_path(o, name, e.key(), &to_s, 1);
+                    } else if let Some(shown) = &shown {
+                        self.note_copy(o, name, below(&from, src), below(&from, shown));
                     }
                 }
                 _ => {
@@ -3220,16 +3744,67 @@ impl ShellEngine {
                             if keep {
                                 let _ = self.fs.set_mtime(&d, meta.mtime);
                             }
+                            if let Some(shown) = &shown {
+                                self.note_copy(o, name, below(&from, src), below(&from, shown));
+                            }
                         }
                         Err(e) => self.fail_path(o, name, e.key(), &to_s, 1),
                     }
+                }
+            }
+            while let Some((_, dir)) = named.pop_if(|(depth, _)| *depth >= stack.len()) {
+                if let Some(shown) = &shown {
+                    self.note_copy(o, name, below(&dir, src), below(&dir, shown));
+                }
+            }
+        }
+    }
+
+    fn note_copy(&mut self, o: &mut Outcome, name: &str, from: String, to: String) {
+        let mut x = x1("path", from);
+        x.insert("dest", Value::from(to));
+        self.note(o, name, "copied", x);
+    }
+
+    /// The destination of `cp`/`mv` as their `-v` names it: what was typed, with the
+    /// source's name under it when it is a directory.
+    fn typed_dest(&mut self, src: &str, dest: &str) -> String {
+        let is_dir = self
+            .path(dest)
+            .and_then(|d| self.fs.stat(&d))
+            .is_ok_and(|m| m.kind == FileKind::Dir);
+        if !is_dir {
+            return dest.to_owned();
+        }
+        let base = src.trim_end_matches('/').rsplit('/').next().unwrap_or(src);
+        format!("{}/{base}", dest.trim_end_matches('/'))
+    }
+
+    /// A line of what a command did (`-v`): on standard output, leaving its status.
+    pub(super) fn note(
+        &mut self,
+        o: &mut Outcome,
+        cmd: &str,
+        key: &str,
+        extra: BTreeMap<&'static str, Value>,
+    ) {
+        match self.text(cmd, key, extra) {
+            Some(t) if self.ctx.meter.build(t.len()) => {
+                o.stdout.extend_from_slice(&octets::encode(&t));
+            }
+            Some(_) => {}
+            None => {
+                if o.missing.is_none() {
+                    o.missing = Some(MissReason::MissingText {
+                        key: format!("{cmd}.{key}"),
+                    });
                 }
             }
         }
     }
 
     fn b_mv(&mut self, name: &str, args: &[String]) -> Outcome {
-        let opts = match parse_opts(args, "f", "", &[("force", 'f')]) {
+        let opts = match parse_opts(args, "fv", "", &[("force", 'f'), ("verbose", 'v')]) {
             Ok(o) => o,
             Err(opt) => return self.bad_option(name, &opt),
         };
@@ -3243,6 +3818,7 @@ impl ShellEngine {
                 self.fail_same_file(&mut o, name, s, dest);
                 continue;
             }
+            let shown = opts.has('v').then(|| self.typed_dest(s, dest));
             let r = self.path(s).and_then(|sp| {
                 self.fs.lstat(&sp)?;
                 let dp = self.dest_path(s, dest)?;
@@ -3257,6 +3833,11 @@ impl ShellEngine {
                         path: sp.to_string(),
                     });
                     self.report_moved(&dp);
+                    if let Some(shown) = shown {
+                        let mut x = x1("path", s.clone());
+                        x.insert("dest", Value::from(shown));
+                        self.note(&mut o, name, "renamed", x);
+                    }
                     if self.exhausted() {
                         break;
                     }
@@ -4758,7 +5339,9 @@ impl ShellEngine {
             let arg0 = args.get(i + 1).cloned().unwrap_or_else(|| name.to_owned());
             let pos = args.get(i + 2..).unwrap_or_default().to_vec();
             self.child_opts = opts;
-            return self.interpret(&src, pos, Some(arg0), out, io, false).await;
+            return self
+                .interpret(&src, pos, Some(arg0), out, io, Some(name))
+                .await;
         }
         // `sh /dev/stdin a b` is `sh -s -- a b` with the path as `$0`.
         let as_file = args
@@ -4782,10 +5365,19 @@ impl ShellEngine {
                     outcome: "interpreted".into(),
                 });
                 let pos = args.get(i + 1..).unwrap_or_default().to_vec();
-                return self.interpret(&src, pos, Some(file), out, io, false).await;
+                return self
+                    .interpret(&src, pos, Some(file), out, io, Some(name))
+                    .await;
             }
             let rest = argv.get(i + 1..).unwrap_or_default().to_vec();
+            // The shell started says what goes wrong with its script.
+            let parent = self
+                .dialect_of_child(name)
+                .map(|d| std::mem::replace(&mut self.d, d));
             let o = self.exec_file(&file, rest, out, io, Some(name)).await;
+            if let Some(d) = parent {
+                self.d = d;
+            }
             // Nothing that was not interpreted keeps them for a later shell.
             self.child_opts = ShellOpts::default();
             return o;
@@ -4819,7 +5411,12 @@ impl ShellEngine {
                 }
                 let pos = pos.to_vec();
                 let arg0 = as_file.unwrap_or_else(|| name.to_owned());
-                self.interpret(&src, pos, Some(arg0), out, io, false).await
+                self.next_is_piped = true;
+                let o = self
+                    .interpret(&src, pos, Some(arg0), out, io, Some(name))
+                    .await;
+                self.next_is_piped = false;
+                o
             }
             // An interactive child shell: the session simply continues.
             None => Outcome::default(),
@@ -4848,8 +5445,17 @@ impl ShellEngine {
                     detail: Some(name.to_owned()),
                     outcome: "interpreted".into(),
                 });
-                let pos = args.get(1..).unwrap_or_default().to_vec();
-                self.interpret(&src, pos, None, out, io, true).await
+                // Where `.` takes no arguments of its own, those given are ignored.
+                let ignores = self
+                    .d
+                    .option("source", "ignores_args")
+                    .and_then(Json::as_bool);
+                let pos = if ignores == Some(true) {
+                    Vec::new()
+                } else {
+                    args.get(1..).unwrap_or_default().to_vec()
+                };
+                self.interpret(&src, pos, None, out, io, None).await
             }
             Err(e) => {
                 let mut key = e.key();
@@ -4990,6 +5596,12 @@ impl ShellEngine {
 }
 
 /// `grep` over one input (wrapper keeping the call site short).
+/// The future `make` builds over `shell`, boxed in this frame and not in the caller's.
+#[inline(never)]
+fn apart<S, F: std::future::Future>(shell: S, make: impl FnOnce(S) -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make(shell))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -21,6 +21,7 @@ mod find;
 pub mod fs;
 mod input;
 mod interp;
+mod introspect;
 pub mod ls;
 mod more;
 pub mod net;
@@ -28,6 +29,7 @@ mod octets;
 mod openssl;
 pub mod printf;
 mod procfs;
+mod programs;
 mod scope;
 mod sed;
 mod stack;
@@ -40,8 +42,8 @@ mod unrun;
 pub mod vars;
 
 pub use dialect::{
-    BUILTINS, CommandSpec, CompiledShell, EchoSpec, ExecSpec, LsSort, LsSpec, ScriptMode,
-    ShellDialect, Variant,
+    BUILTINS, CommandSpec, CompiledShell, ComputedVars, EchoSpec, ExecSpec, Interpreter, LsSort,
+    LsSpec, ScriptMode, ShellDialect, Variant,
 };
 pub use engine::{GrEntry, PwEntry, ShellEngine, ShellPersona, fnmatch};
 pub use fs::{

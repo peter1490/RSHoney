@@ -128,6 +128,21 @@ pub struct AwkEnv {
     pub ieee_division: bool,
     /// Seconds since the epoch (`srand()` without argument).
     pub now: i64,
+    /// Which `awk` answers, where they differ.
+    pub style: AwkStyle,
+}
+
+/// Where the implementations differ: a `substr` that starts below 1, a number of arguments
+/// that is no whole number, and an `exit` status out of range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AwkStyle {
+    /// As POSIX words it.
+    #[default]
+    Posix,
+    /// mawk: a start below 1 lengthens what is taken by as much.
+    Mawk,
+    /// BusyBox: a start below 1 is 1, and the length stays.
+    Busybox,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2073,6 +2088,7 @@ struct Interp<'p> {
     status: i32,
     now: i64,
     ieee_division: bool,
+    style: AwkStyle,
     in_end: bool,
     /// Bytes charged against `max_memory`.
     held: usize,
@@ -3106,6 +3122,13 @@ impl<'p> Interp<'p> {
                 let s = self.arg_str(args, 0)?.unwrap_or_default();
                 let m = self.arg_num(args, 1)?.unwrap_or(0.0);
                 let n = self.arg_num(args, 2)?;
+                let (m, n) = match self.style {
+                    AwkStyle::Posix => (m, n),
+                    // Both take whole numbers by cutting the fraction off.
+                    AwkStyle::Mawk if m.trunc() < 1.0 => (1.0, n.map(|n| n.trunc() - m.trunc())),
+                    AwkStyle::Busybox if m.trunc() < 1.0 => (1.0, n.map(f64::trunc)),
+                    AwkStyle::Mawk | AwkStyle::Busybox => (m.trunc(), n.map(f64::trunc)),
+                };
                 let r = substr(&s, m, n);
                 self.work(r.len())?;
                 Ok(Val::Str(r))
@@ -3514,7 +3537,12 @@ impl<'p> Interp<'p> {
             Stmt::Exit(e) => {
                 if let Some(e) = e {
                     let n = self.eval(e)?.num();
-                    self.status = if n.is_finite() { n as i64 as i32 } else { 0 };
+                    // The status a process leaves is its low byte.
+                    let whole = if n.is_finite() { n } else { 0.0 };
+                    self.status = match self.style {
+                        AwkStyle::Busybox if whole.abs() > f64::from(i32::MAX) => 0,
+                        _ => i32::from(whole as i32 as u8),
+                    };
                 }
                 Ok(Flow::Exit)
             }
@@ -3840,6 +3868,7 @@ pub fn run_with<'p>(
         status: 0,
         now: env.now,
         ieee_division: env.ieee_division,
+        style: env.style,
         in_end: false,
         held: 0,
         fields_bytes: 0,
