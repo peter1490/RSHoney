@@ -1,21 +1,21 @@
 {
   "schema": "rsh-lab/build@1",
   "bundle": "profiles/tomcat/11.0.30/bundle",
-  "bundle_digest": "b4d77f447943e110b9ea20c23938dd667511c1cb5fac389d5c5fb119510194a7",
-  "replica": "127.0.0.1:44837",
+  "bundle_digest": "779f0334b8d43ccb98059637cdbcc08e8544803ded01f4bef37113ba95454860",
+  "replica": "127.0.0.1:42563",
   "floor_us": 0,
   "floor_mode": "",
   "sets": [
     {
       "set": "tomcat",
-      "captures": "lab/out/replica-tomcat/tomcat-11.0.30-replica-replica-20261224T071247Z-04f8",
+      "captures": "lab/out/replica-tomcat/tomcat-11.0.30-replica-replica-20261224T130607Z-bc87",
       "rep_captures": [
-        "lab/out/replica-tomcat/tomcat-11.0.30-replica-replica-20261224T071247Z-04f8",
-        "lab/out/replica-tomcat/tomcat-11.0.30-replica-replica-20261224T072132Z-1877",
-        "lab/out/replica-tomcat/tomcat-11.0.30-replica-replica-20261224T073019Z-0ceb"
+        "lab/out/replica-tomcat/tomcat-11.0.30-replica-replica-20261224T130607Z-bc87",
+        "lab/out/replica-tomcat/tomcat-11.0.30-replica-replica-20261224T132026Z-06d8",
+        "lab/out/replica-tomcat/tomcat-11.0.30-replica-replica-20261224T133444Z-2d3a"
       ],
-      "probes": 1357,
-      "byte_parity": "1351/1357",
+      "probes": 1839,
+      "byte_parity": "1828/1839",
       "timing": "not measured",
       "verdict": "fail",
       "components": [
@@ -31,14 +31,14 @@
   "held_out": [
     {
       "set": "tomcat-holdout",
-      "captures": "lab/out/replica-tomcat/tomcat-11.0.30-replica-replica-20261224T073908Z-30a3",
+      "captures": "lab/out/replica-tomcat/tomcat-11.0.30-replica-replica-20261224T134909Z-171d",
       "rep_captures": [
-        "lab/out/replica-tomcat/tomcat-11.0.30-replica-replica-20261224T073908Z-30a3",
-        "lab/out/replica-tomcat/tomcat-11.0.30-replica-replica-20261224T073935Z-599e",
-        "lab/out/replica-tomcat/tomcat-11.0.30-replica-replica-20261224T074001Z-e336"
+        "lab/out/replica-tomcat/tomcat-11.0.30-replica-replica-20261224T134909Z-171d",
+        "lab/out/replica-tomcat/tomcat-11.0.30-replica-replica-20261224T134935Z-7fd7",
+        "lab/out/replica-tomcat/tomcat-11.0.30-replica-replica-20261224T135001Z-a3e2"
       ],
       "probes": 50,
-      "byte_parity": "23/50",
+      "byte_parity": "24/50",
       "timing": "not measured",
       "verdict": "fail",
       "components": [
@@ -63,7 +63,7 @@
       "probe": "tls-protected-http10",
       "tier": "failed",
       "compiled": "held-out",
-      "first_difference": "m0/h/set-cookie/0 [tls-protected-http10/1/m0/h/set-cookie/0/0]: bytes differ at byte 23 (expected ; Path=/portal; Secure; HttpOnly\\r\\n, got 1303566CB008C40C5EA83BB06C00B7B0; Path=/portal; HttpOnly\\r\\n)"
+      "first_difference": "m0/h/set-cookie/0 [tls-protected-http10/1/m0/h/set-cookie/0/0]: bytes differ at byte 23 (expected ; Path=/portal; Secure; HttpOnly\\r\\n, got 04DF0E6F4BB3B54D0A1FFD4CF44A3E58; Path=/portal; HttpOnly\\r\\n)"
     },
     {
       "set": "tomcat-holdout",
@@ -176,9 +176,8 @@
     {
       "set": "tomcat-holdout",
       "probe": "index-query",
-      "tier": "failed",
-      "compiled": "held-out",
-      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 \\r\\n, got HTTP/1.1 404 \\r\\n)"
+      "tier": "held-out",
+      "compiled": "held-out"
     },
     {
       "set": "tomcat-holdout",
@@ -383,6 +382,348 @@
   "probes": [
     {
       "set": "tomcat",
+      "probe": "deploy-put-absent-none",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "deploy-put-absent-drawn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "deploy-put-absent-pair",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "deploy-put-close-none",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "deploy-put-close-drawn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "deploy-put-close-pair",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "deploy-put-ka-none",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "deploy-put-ka-drawn",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "deploy-put-ka-pair",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "deploy-war-absent-none",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "deploy-war-absent-drawn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "deploy-war-absent-pair",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "deploy-war-close-none",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "deploy-war-close-drawn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "deploy-war-close-pair",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "deploy-war-ka-none",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "deploy-war-ka-drawn",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "deploy-war-ka-pair",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "war-upload-absent-none",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "war-upload-absent-drawn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "war-upload-absent-pair",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "war-upload-close-none",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "war-upload-close-drawn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "war-upload-close-pair",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "war-upload-ka-none",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "war-upload-ka-drawn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "war-upload-ka-pair",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "jmxproxy-absent-none",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "jmxproxy-absent-drawn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "jmxproxy-absent-pair",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "jmxproxy-close-none",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "jmxproxy-close-drawn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "jmxproxy-close-pair",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "jmxproxy-ka-none",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "jmxproxy-ka-drawn",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "jmxproxy-ka-pair",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "host-add-absent-none",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "host-add-absent-drawn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "host-add-absent-pair",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "host-add-close-none",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "host-add-close-drawn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "host-add-close-pair",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "host-add-ka-none",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "host-add-ka-drawn",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "host-add-ka-pair",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "drawn-put-jsp-slash-absent",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "drawn-put-jsp-slash-close",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "drawn-put-jsp-slash-ka",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "drawn-put-jsp-absent",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "drawn-put-jsp-close",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "drawn-put-jsp-ka",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "drawn-put-txt-absent",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "drawn-put-txt-close",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "drawn-put-txt-ka",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "drawn-delete-jsp-absent",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "drawn-delete-jsp-close",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "drawn-delete-jsp-ka",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
       "probe": "browser-root",
       "tier": "exact",
       "compiled": "exact"
@@ -438,8 +779,8 @@
     {
       "set": "tomcat",
       "probe": "browser-manager-html",
-      "tier": "class",
-      "compiled": "class"
+      "tier": "exact",
+      "compiled": "exact"
     },
     {
       "set": "tomcat",
@@ -623,6 +964,18 @@
     },
     {
       "set": "tomcat",
+      "probe": "inm-list-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "inm-star-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "ims-past-favicon-ico",
       "tier": "exact",
       "compiled": "exact"
@@ -642,6 +995,18 @@
     {
       "set": "tomcat",
       "probe": "im-other-portal-css-site-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "inm-list-portal-css-site-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "inm-star-portal-css-site-css",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -1578,8 +1943,8 @@
     {
       "set": "tomcat",
       "probe": "tls-get-ka-manager-html",
-      "tier": "class",
-      "compiled": "class"
+      "tier": "exact",
+      "compiled": "exact"
     },
     {
       "set": "tomcat",
@@ -1842,8 +2207,8 @@
     {
       "set": "tomcat",
       "probe": "tls-get-ka-docs-slash",
-      "tier": "exact",
-      "compiled": "exact"
+      "tier": "class",
+      "compiled": "class"
     },
     {
       "set": "tomcat",
@@ -2299,8 +2664,8 @@
     {
       "set": "tomcat",
       "probe": "tls-get-ka-portal-api-status",
-      "tier": "exact",
-      "compiled": "exact"
+      "tier": "class",
+      "compiled": "class"
     },
     {
       "set": "tomcat",
@@ -2347,8 +2712,8 @@
     {
       "set": "tomcat",
       "probe": "tls-auth-02-admin",
-      "tier": "class",
-      "compiled": "class"
+      "tier": "exact",
+      "compiled": "exact"
     },
     {
       "set": "tomcat",
@@ -2359,8 +2724,8 @@
     {
       "set": "tomcat",
       "probe": "tls-auth-05-tomcat",
-      "tier": "class",
-      "compiled": "class"
+      "tier": "exact",
+      "compiled": "exact"
     },
     {
       "set": "tomcat",
@@ -2389,14 +2754,14 @@
     {
       "set": "tomcat",
       "probe": "tls-auth-rand16-ka",
-      "tier": "class",
-      "compiled": "class"
+      "tier": "exact",
+      "compiled": "exact"
     },
     {
       "set": "tomcat",
       "probe": "tls-auth-rand24-ka",
-      "tier": "class",
-      "compiled": "class"
+      "tier": "exact",
+      "compiled": "exact"
     },
     {
       "set": "tomcat",
@@ -2664,6 +3029,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "tls-scan-get-ka-well-known-security-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "tls-scan-get-absent-env",
       "tier": "exact",
       "compiled": "exact"
@@ -2700,109 +3071,25 @@
     },
     {
       "set": "tomcat",
-      "probe": "tls-scan-get-absent-admin-slash",
+      "probe": "tls-scan-get-ka-git-head",
       "tier": "exact",
       "compiled": "exact"
     },
     {
       "set": "tomcat",
-      "probe": "tls-scan-get-close-admin-slash",
+      "probe": "tls-scan-get-ka-htaccess",
       "tier": "exact",
       "compiled": "exact"
     },
     {
       "set": "tomcat",
-      "probe": "tls-scan-get-ka-admin-slash",
+      "probe": "tls-scan-get-ka-ds-store",
       "tier": "exact",
       "compiled": "exact"
     },
     {
       "set": "tomcat",
-      "probe": "tls-scan-get-absent-wp-login-php",
-      "tier": "exact",
-      "compiled": "exact"
-    },
-    {
-      "set": "tomcat",
-      "probe": "tls-scan-get-close-wp-login-php",
-      "tier": "exact",
-      "compiled": "exact"
-    },
-    {
-      "set": "tomcat",
-      "probe": "tls-scan-get-ka-wp-login-php",
-      "tier": "exact",
-      "compiled": "exact"
-    },
-    {
-      "set": "tomcat",
-      "probe": "tls-scan-get-absent-phpmyadmin-slash",
-      "tier": "exact",
-      "compiled": "exact"
-    },
-    {
-      "set": "tomcat",
-      "probe": "tls-scan-get-close-phpmyadmin-slash",
-      "tier": "exact",
-      "compiled": "exact"
-    },
-    {
-      "set": "tomcat",
-      "probe": "tls-scan-get-ka-phpmyadmin-slash",
-      "tier": "exact",
-      "compiled": "exact"
-    },
-    {
-      "set": "tomcat",
-      "probe": "tls-scan-get-absent-server-status",
-      "tier": "exact",
-      "compiled": "exact"
-    },
-    {
-      "set": "tomcat",
-      "probe": "tls-scan-get-close-server-status",
-      "tier": "exact",
-      "compiled": "exact"
-    },
-    {
-      "set": "tomcat",
-      "probe": "tls-scan-get-ka-server-status",
-      "tier": "exact",
-      "compiled": "exact"
-    },
-    {
-      "set": "tomcat",
-      "probe": "tls-scan-get-absent-actuator-health",
-      "tier": "exact",
-      "compiled": "exact"
-    },
-    {
-      "set": "tomcat",
-      "probe": "tls-scan-get-close-actuator-health",
-      "tier": "exact",
-      "compiled": "exact"
-    },
-    {
-      "set": "tomcat",
-      "probe": "tls-scan-get-ka-actuator-health",
-      "tier": "exact",
-      "compiled": "exact"
-    },
-    {
-      "set": "tomcat",
-      "probe": "tls-scan-get-absent-api-v1-users",
-      "tier": "exact",
-      "compiled": "exact"
-    },
-    {
-      "set": "tomcat",
-      "probe": "tls-scan-get-close-api-v1-users",
-      "tier": "exact",
-      "compiled": "exact"
-    },
-    {
-      "set": "tomcat",
-      "probe": "tls-scan-get-ka-api-v1-users",
+      "probe": "tls-scan-get-ka-web-config",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -2826,37 +3113,241 @@
     },
     {
       "set": "tomcat",
-      "probe": "tls-scan-get-absent-test-jsp",
+      "probe": "tls-scan-get-ka-backup-tar-gz",
       "tier": "exact",
       "compiled": "exact"
     },
     {
       "set": "tomcat",
-      "probe": "tls-scan-get-close-test-jsp",
+      "probe": "tls-scan-get-ka-db-sql",
       "tier": "exact",
       "compiled": "exact"
     },
     {
       "set": "tomcat",
-      "probe": "tls-scan-get-ka-test-jsp",
+      "probe": "tls-scan-get-ka-config-json",
       "tier": "exact",
       "compiled": "exact"
     },
     {
       "set": "tomcat",
-      "probe": "tls-scan-get-absent-index-php",
+      "probe": "tls-scan-get-ka-admin",
       "tier": "exact",
       "compiled": "exact"
     },
     {
       "set": "tomcat",
-      "probe": "tls-scan-get-close-index-php",
+      "probe": "tls-scan-get-absent-admin-slash",
       "tier": "exact",
       "compiled": "exact"
     },
     {
       "set": "tomcat",
-      "probe": "tls-scan-get-ka-index-php",
+      "probe": "tls-scan-get-close-admin-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-admin-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-admin-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-administrator-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-login",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-login-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-absent-wp-login-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-close-wp-login-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-wp-login-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-wp-admin-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-xmlrpc-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-absent-phpmyadmin-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-close-phpmyadmin-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-phpmyadmin-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-phpmyadmin-index-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-absent-server-status",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-close-server-status",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-server-status",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-status",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-console-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-actuator",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-absent-actuator-health",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-close-actuator-health",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-actuator-health",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-solr-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-jenkins-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-api",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-absent-api-v1-users",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-close-api-v1-users",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-api-v1-users",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-swagger-ui-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-v2-api-docs",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-cgi-bin-luci",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-boaform-admin-formlogin",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-hnap1",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -2880,6 +3371,60 @@
     },
     {
       "set": "tomcat",
+      "probe": "tls-scan-get-ka-apple-touch-icon-png",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-absent-index-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-close-index-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-index-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-test",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-absent-test-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-close-test-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-test-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "tls-scan-get-absent-shell-jsp",
       "tier": "exact",
       "compiled": "exact"
@@ -2893,6 +3438,24 @@
     {
       "set": "tomcat",
       "probe": "tls-scan-get-ka-shell-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-cmd-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-upload",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-upload-jsp",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -2916,6 +3479,42 @@
     },
     {
       "set": "tomcat",
+      "probe": "tls-scan-get-ka-meta-inf-context-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-web-inf-classes-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-host-manager-html-add",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-manager-html-list",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-manager-html-upload",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-manager-text",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "tls-scan-get-absent-manager-text-serverinfo",
       "tier": "exact",
       "compiled": "exact"
@@ -2929,6 +3528,60 @@
     {
       "set": "tomcat",
       "probe": "tls-scan-get-ka-manager-text-serverinfo",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-manager-status-all",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-manager-index-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-manager-jmxproxy",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-manager-images-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-manager-web-inf-web-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-absent-manager-missing-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-close-manager-missing-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-manager-missing-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-docs-api-slash",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -2952,19 +3605,67 @@
     },
     {
       "set": "tomcat",
-      "probe": "tls-scan-get-absent-portal-css",
+      "probe": "tls-scan-get-ka-docs-appdev-slash",
       "tier": "exact",
       "compiled": "exact"
     },
     {
       "set": "tomcat",
-      "probe": "tls-scan-get-close-portal-css",
+      "probe": "tls-scan-get-ka-examples-jsp-index-html",
       "tier": "exact",
       "compiled": "exact"
     },
     {
       "set": "tomcat",
-      "probe": "tls-scan-get-ka-portal-css",
+      "probe": "tls-scan-get-ka-examples-jsp-snp-snoop-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-examples-servlets-servlet-helloworldexample",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-examples-websocket-index-xhtml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-portal-admin",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-portal-web-inf-web-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-portal-env",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-portal-api",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-portal-api-users",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-portal-account-slash",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -2988,6 +3689,48 @@
     },
     {
       "set": "tomcat",
+      "probe": "tls-scan-get-absent-portal-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-close-portal-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-portal-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-portal-css-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-portal-js-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-portal-img-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-portal-login-error-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "tls-scan-get-absent-portal-missing-html",
       "tier": "exact",
       "compiled": "exact"
@@ -3006,19 +3749,25 @@
     },
     {
       "set": "tomcat",
-      "probe": "tls-scan-get-absent-manager-missing-html",
+      "probe": "tls-scan-get-ka-docs-config-slash",
       "tier": "exact",
       "compiled": "exact"
     },
     {
       "set": "tomcat",
-      "probe": "tls-scan-get-close-manager-missing-html",
+      "probe": "tls-scan-get-ka-docs-config-http-html",
       "tier": "exact",
       "compiled": "exact"
     },
     {
       "set": "tomcat",
-      "probe": "tls-scan-get-ka-manager-missing-html",
+      "probe": "tls-scan-get-ka-docs-api-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-docs-manager-howto-html",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -3091,8 +3840,8 @@
     {
       "set": "tomcat",
       "probe": "tls-browser-manager-html",
-      "tier": "class",
-      "compiled": "class"
+      "tier": "exact",
+      "compiled": "exact"
     },
     {
       "set": "tomcat",
@@ -3115,8 +3864,8 @@
     {
       "set": "tomcat",
       "probe": "tls-browser-docs-slash",
-      "tier": "exact",
-      "compiled": "exact"
+      "tier": "class",
+      "compiled": "class"
     },
     {
       "set": "tomcat",
@@ -3168,6 +3917,1445 @@
     },
     {
       "set": "tomcat",
+      "probe": "tls-deploy-put-ka-none",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-deploy-put-ka-drawn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-deploy-put-ka-pair",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-deploy-war-ka-none",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-deploy-war-ka-drawn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-deploy-war-ka-pair",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-war-upload-ka-none",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-war-upload-ka-drawn",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-war-upload-ka-pair",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-jmxproxy-ka-none",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-jmxproxy-ka-drawn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-jmxproxy-ka-pair",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-host-add-ka-none",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-host-add-ka-drawn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-host-add-ka-pair",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-drawn-put-jsp-slash-ka",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-drawn-put-jsp-ka",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-drawn-put-txt-ka",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-drawn-delete-jsp-ka",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-uri-7900",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-uri-8300",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-header-7900",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-header-8300",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-header-lines-100",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-header-lines-101",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-uri-long",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-header-long",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-index-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-index-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-tomcat-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-tomcat-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-tomcat-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-tomcat-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-asf-logo-wide-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-asf-logo-wide-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-bg-nav-png",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-bg-nav-png",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-bg-upper-png",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-bg-upper-png",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-bg-middle-png",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-bg-middle-png",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-bg-button-png",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-bg-button-png",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-release-notes-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-release-notes-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-manager",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-manager",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-manager-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-manager-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-manager-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-manager-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-manager-status",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-manager-status",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-manager-text-list",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-manager-text-list",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-manager-jmxproxy-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-manager-jmxproxy-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-manager-images-tomcat-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-manager-images-tomcat-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-manager-css-manager-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-manager-css-manager-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-host-manager",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-host-manager",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-host-manager-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-host-manager-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-host-manager-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-host-manager-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-host-manager-text-list",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-host-manager-text-list",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-docs",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-docs",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-docs-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-docs-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-docs-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-docs-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-docs-changelog-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-docs-changelog-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-examples",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-examples",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-examples-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-examples-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-examples-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-examples-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-examples-servlets-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-examples-servlets-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-portal",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-portal",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-portal-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-portal-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-portal-index-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-portal-index-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-portal-products-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-portal-products-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-portal-about-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-portal-about-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-portal-contact-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-portal-contact-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-head-absent-portal-login-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-portal-login-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-portal-login-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-portal-css-site-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-portal-css-site-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-portal-js-site-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-portal-js-site-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-portal-img-logo-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-portal-img-logo-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-portal-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-portal-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-head-absent-portal-account-orders-jsp",
+      "tier": "failed",
+      "compiled": "failed",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 \\r\\n, got HTTP/1.1 404 \\r\\n)"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-portal-account-orders-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-portal-api-status",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-portal-api-status",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-portal-api-products",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-portal-api-products",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-nohost-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-nohost-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-nohost-index-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-nohost-index-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-nohost-tomcat-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-nohost-tomcat-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-nohost-manager-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-nohost-manager-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-nohost-manager-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-nohost-manager-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-nohost-host-manager-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-nohost-host-manager-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-nohost-docs-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-nohost-docs-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-nohost-examples-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-nohost-examples-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-nohost-portal-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-nohost-portal-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-close-otherhost-portal-login-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-close-nohost-portal-login-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-iphost-portal-login-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-nohost-portal-login-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-nohost-portal-login-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-close-iphost-portal-account-orders-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-close-otherhost-portal-account-orders-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-close-nohost-portal-account-orders-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-iphost-portal-account-orders-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-nohost-portal-account-orders-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-nohost-portal-account-orders-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-nohost-release-notes-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-nohost-release-notes-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-nohost-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-nohost-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-absent-10-nohost-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-get-ka-10-nohost-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-gzip-portal-login-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-referer-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-absent-10-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-scan-get-ka-10-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-rand-get-ka-plain",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-rand-get-ka-html",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-rand-get-ka-jsp",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-rand-get-ka-php",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-rand-get-ka-slash",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-rand-get-ka-portal",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-rand-get-ka-manager",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-rand-get-ka-docs",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-rand-get-ka-examples",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-rand-get-ka-host",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-pair-root",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-word-root",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-pair-index-jsp",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-word-index-jsp",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-pair-favicon-ico",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-word-favicon-ico",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-pair-tomcat-css",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-word-tomcat-css",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-pair-portal-slash",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-word-portal-slash",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-pair-portal-about-html",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-word-portal-about-html",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-pair-portal-css-site-css",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-word-portal-css-site-css",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-pair-manager-html",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-word-manager-html",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-pair-docs-slash",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-word-docs-slash",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-pair-portal-api-status",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-query-get-ka-word-portal-api-status",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-post-ka-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-options-ka-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-post-ka-portal-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-options-ka-portal-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-post-ka-manager-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-options-ka-manager-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-post-ka-portal-css-site-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-options-ka-portal-css-site-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-put-close-portal-login-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-delete-close-portal-login-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-trace-close-portal-login-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-patch-close-portal-login-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-post-absent-portal-login-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-post-ka-portal-login-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-options-absent-portal-login-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-options-ka-portal-login-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-post-ka-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-options-ka-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-post-ka-docs-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-options-ka-docs-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-post-ka-portal-api-status",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-options-ka-portal-api-status",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-post-ka-release-notes-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-options-ka-release-notes-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-auth-08-manager",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-auth-11-both",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-auth-14-j2deployer",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-auth-manager-status-02",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-auth-manager-text-list-02",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-auth-manager-jmxproxy-slash-02",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-auth-manager-html-list-02",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-login-empty-body",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-login-head",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-partial-body",
+      "tier": "failed",
+      "compiled": "exact",
+      "first_difference": ": connection outcome differs (expected timeout by None, got fin by Server)"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-proxy-get-external",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-proxy-head-external",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-proxy-connect-10",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-proxy-nmap-get-google",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-proxy-nmap-head-google",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-proxy-nmap-get-wikipedia",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-proxy-nmap-head-wikipedia",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-proxy-nmap-connect-wikipedia",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-proxy-nmap-get-history",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-proxy-nmap-connect-history",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-chunk-bad",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-nmap-request-options",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-nmap-request-fourohfour",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-keepalive-idle-open",
+      "tier": "failed",
+      "compiled": "exact",
+      "first_difference": ": connection outcome differs (expected timeout by None, got fin by Server)"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-partial-request-line-open",
+      "tier": "failed",
+      "compiled": "failed",
+      "first_difference": ": connection outcome differs (expected timeout by None, got fin by Server)"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-partial-headers-open",
+      "tier": "failed",
+      "compiled": "failed",
+      "first_difference": ": connection outcome differs (expected timeout by None, got fin by Server)"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-keepalive-idle-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "tls-partial-headers-close",
+      "tier": "failed",
+      "compiled": "failed"
+    },
+    {
+      "set": "tomcat",
       "probe": "pipelined-105",
       "tier": "exact",
       "compiled": "exact"
@@ -3211,6 +5399,18 @@
     {
       "set": "tomcat",
       "probe": "headers-105",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "header-lines-100",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "header-lines-101",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -3724,8 +5924,8 @@
     {
       "set": "tomcat",
       "probe": "auth-02-admin",
-      "tier": "class",
-      "compiled": "class"
+      "tier": "exact",
+      "compiled": "exact"
     },
     {
       "set": "tomcat",
@@ -3742,8 +5942,8 @@
     {
       "set": "tomcat",
       "probe": "auth-05-tomcat",
-      "tier": "class",
-      "compiled": "class"
+      "tier": "exact",
+      "compiled": "exact"
     },
     {
       "set": "tomcat",
@@ -3760,8 +5960,8 @@
     {
       "set": "tomcat",
       "probe": "auth-08-manager",
-      "tier": "class",
-      "compiled": "class"
+      "tier": "exact",
+      "compiled": "exact"
     },
     {
       "set": "tomcat",
@@ -3778,8 +5978,8 @@
     {
       "set": "tomcat",
       "probe": "auth-11-both",
-      "tier": "class",
-      "compiled": "class"
+      "tier": "exact",
+      "compiled": "exact"
     },
     {
       "set": "tomcat",
@@ -3796,8 +5996,8 @@
     {
       "set": "tomcat",
       "probe": "auth-14-j2deployer",
-      "tier": "class",
-      "compiled": "class"
+      "tier": "exact",
+      "compiled": "exact"
     },
     {
       "set": "tomcat",
@@ -3826,14 +6026,14 @@
     {
       "set": "tomcat",
       "probe": "auth-rand16-ka",
-      "tier": "class",
-      "compiled": "class"
+      "tier": "exact",
+      "compiled": "exact"
     },
     {
       "set": "tomcat",
       "probe": "auth-rand24-ka",
-      "tier": "class",
-      "compiled": "class"
+      "tier": "exact",
+      "compiled": "exact"
     },
     {
       "set": "tomcat",
@@ -4725,6 +6925,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-sitemap-xml",
       "tier": "exact",
       "compiled": "exact"
@@ -4732,6 +6938,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-sitemap-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-sitemap-xml",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -4749,6 +6961,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-well-known-security-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-env",
       "tier": "exact",
       "compiled": "exact"
@@ -4756,6 +6974,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-env",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-env",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -4773,6 +6997,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-git-config",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-git-head",
       "tier": "exact",
       "compiled": "exact"
@@ -4780,6 +7010,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-git-head",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-git-head",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -4797,6 +7033,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-htaccess",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-ds-store",
       "tier": "exact",
       "compiled": "exact"
@@ -4804,6 +7046,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-ds-store",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-ds-store",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -4821,6 +7069,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-web-config",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-backup-zip",
       "tier": "exact",
       "compiled": "exact"
@@ -4828,6 +7082,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-backup-zip",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-backup-zip",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -4845,6 +7105,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-backup-tar-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-db-sql",
       "tier": "exact",
       "compiled": "exact"
@@ -4852,6 +7118,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-db-sql",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-db-sql",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -4869,6 +7141,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-config-json",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-admin",
       "tier": "exact",
       "compiled": "exact"
@@ -4876,6 +7154,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-admin",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-admin",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -4893,6 +7177,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-admin-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-admin-index-html",
       "tier": "exact",
       "compiled": "exact"
@@ -4900,6 +7190,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-admin-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-admin-index-html",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -4917,6 +7213,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-administrator-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-login",
       "tier": "exact",
       "compiled": "exact"
@@ -4924,6 +7226,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-login",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-login",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -4941,6 +7249,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-login-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-wp-login-php",
       "tier": "exact",
       "compiled": "exact"
@@ -4948,6 +7262,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-wp-login-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-wp-login-php",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -4965,6 +7285,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-wp-admin-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-xmlrpc-php",
       "tier": "exact",
       "compiled": "exact"
@@ -4972,6 +7298,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-xmlrpc-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-xmlrpc-php",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -4989,6 +7321,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-phpmyadmin-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-phpmyadmin-index-php",
       "tier": "exact",
       "compiled": "exact"
@@ -4996,6 +7334,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-phpmyadmin-index-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-phpmyadmin-index-php",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5013,6 +7357,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-server-status",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-status",
       "tier": "exact",
       "compiled": "exact"
@@ -5020,6 +7370,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-status",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-status",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5037,6 +7393,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-console-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-actuator",
       "tier": "exact",
       "compiled": "exact"
@@ -5044,6 +7406,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-actuator",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-actuator",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5061,6 +7429,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-actuator-health",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-solr-slash",
       "tier": "exact",
       "compiled": "exact"
@@ -5068,6 +7442,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-solr-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-solr-slash",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5085,6 +7465,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-jenkins-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-api",
       "tier": "exact",
       "compiled": "exact"
@@ -5092,6 +7478,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-api",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-api",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5109,6 +7501,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-api-v1-users",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-swagger-ui-html",
       "tier": "exact",
       "compiled": "exact"
@@ -5116,6 +7514,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-swagger-ui-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-swagger-ui-html",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5133,6 +7537,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-v2-api-docs",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-cgi-bin-luci",
       "tier": "exact",
       "compiled": "exact"
@@ -5140,6 +7550,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-cgi-bin-luci",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-cgi-bin-luci",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5157,6 +7573,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-boaform-admin-formlogin",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-hnap1",
       "tier": "exact",
       "compiled": "exact"
@@ -5164,6 +7586,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-hnap1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-hnap1",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5181,6 +7609,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-favicon-png",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-apple-touch-icon-png",
       "tier": "exact",
       "compiled": "exact"
@@ -5188,6 +7622,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-apple-touch-icon-png",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-apple-touch-icon-png",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5205,6 +7645,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-index-php",
       "tier": "exact",
       "compiled": "exact"
@@ -5212,6 +7658,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-index-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-index-php",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5229,6 +7681,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-test",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-test-jsp",
       "tier": "exact",
       "compiled": "exact"
@@ -5236,6 +7694,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-test-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-test-jsp",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5253,6 +7717,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-shell-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-cmd-jsp",
       "tier": "exact",
       "compiled": "exact"
@@ -5260,6 +7730,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-cmd-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-cmd-jsp",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5277,6 +7753,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-upload",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-upload-jsp",
       "tier": "exact",
       "compiled": "exact"
@@ -5284,6 +7766,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-upload-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-upload-jsp",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5301,6 +7789,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-web-inf-web-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-meta-inf-context-xml",
       "tier": "exact",
       "compiled": "exact"
@@ -5308,6 +7802,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-meta-inf-context-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-meta-inf-context-xml",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5325,6 +7825,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-web-inf-classes-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-host-manager-html-add",
       "tier": "exact",
       "compiled": "exact"
@@ -5332,6 +7838,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-host-manager-html-add",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-host-manager-html-add",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5349,6 +7861,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-manager-html-list",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-manager-html-upload",
       "tier": "exact",
       "compiled": "exact"
@@ -5356,6 +7874,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-manager-html-upload",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-manager-html-upload",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5373,6 +7897,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-manager-text",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-manager-text-serverinfo",
       "tier": "exact",
       "compiled": "exact"
@@ -5380,6 +7910,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-manager-text-serverinfo",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-manager-text-serverinfo",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5397,6 +7933,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-manager-status-all",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-manager-index-jsp",
       "tier": "exact",
       "compiled": "exact"
@@ -5404,6 +7946,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-manager-index-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-manager-index-jsp",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5421,6 +7969,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-manager-jmxproxy",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-manager-images-slash",
       "tier": "exact",
       "compiled": "exact"
@@ -5428,6 +7982,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-manager-images-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-manager-images-slash",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5445,6 +8005,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-manager-web-inf-web-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-manager-missing-html",
       "tier": "exact",
       "compiled": "exact"
@@ -5452,6 +8018,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-manager-missing-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-manager-missing-html",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5469,6 +8041,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-docs-api-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-docs-release-notes-txt",
       "tier": "exact",
       "compiled": "exact"
@@ -5476,6 +8054,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-docs-release-notes-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-docs-release-notes-txt",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5493,6 +8077,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-docs-appdev-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-examples-jsp-index-html",
       "tier": "exact",
       "compiled": "exact"
@@ -5500,6 +8090,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-examples-jsp-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-examples-jsp-index-html",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5517,6 +8113,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-examples-jsp-snp-snoop-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-examples-servlets-servlet-helloworldexample",
       "tier": "exact",
       "compiled": "exact"
@@ -5524,6 +8126,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-examples-servlets-servlet-helloworldexample",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-examples-servlets-servlet-helloworldexample",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5541,6 +8149,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-examples-websocket-index-xhtml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-portal-admin",
       "tier": "exact",
       "compiled": "exact"
@@ -5548,6 +8162,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-portal-admin",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-portal-admin",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5565,6 +8185,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-portal-web-inf-web-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-portal-env",
       "tier": "exact",
       "compiled": "exact"
@@ -5572,6 +8198,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-portal-env",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-portal-env",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5589,6 +8221,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-portal-api",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-portal-api-users",
       "tier": "exact",
       "compiled": "exact"
@@ -5596,6 +8234,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-portal-api-users",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-portal-api-users",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5613,6 +8257,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-portal-account-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-portal-account",
       "tier": "exact",
       "compiled": "exact"
@@ -5620,6 +8270,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-portal-account",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-portal-account",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5637,6 +8293,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-portal-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-portal-css-slash",
       "tier": "exact",
       "compiled": "exact"
@@ -5644,6 +8306,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-portal-css-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-portal-css-slash",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5661,6 +8329,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-portal-js-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-portal-img-slash",
       "tier": "exact",
       "compiled": "exact"
@@ -5668,6 +8342,12 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-portal-img-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-portal-img-slash",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -5685,6 +8365,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "scan-get-ka-portal-login-error-jsp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
       "probe": "scan-get-absent-portal-missing-html",
       "tier": "exact",
       "compiled": "exact"
@@ -5692,6 +8378,96 @@
     {
       "set": "tomcat",
       "probe": "scan-get-close-portal-missing-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-portal-missing-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-absent-docs-config-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-close-docs-config-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-docs-config-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-absent-docs-config-http-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-close-docs-config-http-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-docs-config-http-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-absent-docs-api-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-close-docs-api-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-docs-api-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-absent-docs-manager-howto-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-close-docs-manager-howto-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-docs-manager-howto-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-absent-10-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "tomcat",
+      "probe": "scan-get-ka-10-index-html",
       "tier": "exact",
       "compiled": "exact"
     },
@@ -6333,6 +9109,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "query-get-ka-pair-root",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
       "probe": "query-get-absent-word-root",
       "tier": "class",
       "compiled": "class"
@@ -6342,6 +9124,12 @@
       "probe": "query-get-close-word-root",
       "tier": "class",
       "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "query-get-ka-word-root",
+      "tier": "parametric",
+      "compiled": "parametric"
     },
     {
       "set": "tomcat",
@@ -6363,6 +9151,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "query-get-ka-pair-index-jsp",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
       "probe": "query-get-absent-word-index-jsp",
       "tier": "parametric",
       "compiled": "parametric"
@@ -6370,6 +9164,12 @@
     {
       "set": "tomcat",
       "probe": "query-get-close-word-index-jsp",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "query-get-ka-word-index-jsp",
       "tier": "parametric",
       "compiled": "parametric"
     },
@@ -6393,6 +9193,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "query-get-ka-pair-favicon-ico",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
       "probe": "query-get-absent-word-favicon-ico",
       "tier": "class",
       "compiled": "class"
@@ -6402,6 +9208,12 @@
       "probe": "query-get-close-word-favicon-ico",
       "tier": "class",
       "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "query-get-ka-word-favicon-ico",
+      "tier": "parametric",
+      "compiled": "parametric"
     },
     {
       "set": "tomcat",
@@ -6423,6 +9235,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "query-get-ka-pair-tomcat-css",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
       "probe": "query-get-absent-word-tomcat-css",
       "tier": "parametric",
       "compiled": "parametric"
@@ -6430,6 +9248,12 @@
     {
       "set": "tomcat",
       "probe": "query-get-close-word-tomcat-css",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "query-get-ka-word-tomcat-css",
       "tier": "parametric",
       "compiled": "parametric"
     },
@@ -6453,6 +9277,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "query-get-ka-pair-portal-slash",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
       "probe": "query-get-absent-word-portal-slash",
       "tier": "class",
       "compiled": "class"
@@ -6462,6 +9292,12 @@
       "probe": "query-get-close-word-portal-slash",
       "tier": "class",
       "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "query-get-ka-word-portal-slash",
+      "tier": "parametric",
+      "compiled": "parametric"
     },
     {
       "set": "tomcat",
@@ -6483,6 +9319,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "query-get-ka-pair-portal-about-html",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
       "probe": "query-get-absent-word-portal-about-html",
       "tier": "parametric",
       "compiled": "parametric"
@@ -6490,6 +9332,12 @@
     {
       "set": "tomcat",
       "probe": "query-get-close-word-portal-about-html",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "query-get-ka-word-portal-about-html",
       "tier": "parametric",
       "compiled": "parametric"
     },
@@ -6513,6 +9361,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "query-get-ka-pair-portal-css-site-css",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
       "probe": "query-get-absent-word-portal-css-site-css",
       "tier": "parametric",
       "compiled": "parametric"
@@ -6520,6 +9374,12 @@
     {
       "set": "tomcat",
       "probe": "query-get-close-word-portal-css-site-css",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
+      "probe": "query-get-ka-word-portal-css-site-css",
       "tier": "parametric",
       "compiled": "parametric"
     },
@@ -6543,6 +9403,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "query-get-ka-pair-manager-html",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
       "probe": "query-get-absent-word-manager-html",
       "tier": "class",
       "compiled": "class"
@@ -6552,6 +9418,12 @@
       "probe": "query-get-close-word-manager-html",
       "tier": "class",
       "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "query-get-ka-word-manager-html",
+      "tier": "parametric",
+      "compiled": "parametric"
     },
     {
       "set": "tomcat",
@@ -6573,6 +9445,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "query-get-ka-pair-docs-slash",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
       "probe": "query-get-absent-word-docs-slash",
       "tier": "class",
       "compiled": "class"
@@ -6582,6 +9460,12 @@
       "probe": "query-get-close-word-docs-slash",
       "tier": "class",
       "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "query-get-ka-word-docs-slash",
+      "tier": "parametric",
+      "compiled": "parametric"
     },
     {
       "set": "tomcat",
@@ -6603,6 +9487,12 @@
     },
     {
       "set": "tomcat",
+      "probe": "query-get-ka-pair-portal-api-status",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "tomcat",
       "probe": "query-get-absent-word-portal-api-status",
       "tier": "class",
       "compiled": "class"
@@ -6612,6 +9502,12 @@
       "probe": "query-get-close-word-portal-api-status",
       "tier": "class",
       "compiled": "class"
+    },
+    {
+      "set": "tomcat",
+      "probe": "query-get-ka-word-portal-api-status",
+      "tier": "parametric",
+      "compiled": "parametric"
     },
     {
       "set": "tomcat",
@@ -7180,8 +10076,8 @@
     {
       "set": "tomcat",
       "probe": "get-ka-manager-html",
-      "tier": "class",
-      "compiled": "class"
+      "tier": "exact",
+      "compiled": "exact"
     },
     {
       "set": "tomcat",
@@ -8536,8 +11432,8 @@
     "detectors: rsh-lab runs no honeypot detector",
     "timing: response times were not measured"
   ],
-  "answers": 4410,
-  "misses": 9,
+  "answers": 5856,
+  "misses": 12,
   "verdict": "fail",
   "timing": false,
   "checks": [
@@ -8549,12 +11445,12 @@
     [
       "bytes",
       "failed",
-      "1351/1357 probes byte-identical after normalisation; replica answers 4410, misses 9"
+      "1828/1839 probes byte-identical after normalisation; replica answers 5856, misses 12"
     ],
     [
       "fingerprints",
       "failed",
-      "2324/2329 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: tomcat/head-absent-portal-account-orders-jsp http_server_headers@1"
+      "3715/3721 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: tomcat/head-absent-portal-account-orders-jsp http_server_headers@1"
     ],
     [
       "detectors",
@@ -8564,7 +11460,7 @@
     [
       "consistency",
       "passed",
-      "1/1 relations between 2 services kept"
+      "3/3 relations between 2 services kept"
     ],
     [
       "timing",
@@ -8574,16 +11470,16 @@
     [
       "generalisation",
       "failed",
-      "23/50 held-out probes, which the compiler never saw, byte-identical after normalisation"
+      "24/50 held-out probes, which the compiler never saw, byte-identical after normalisation"
     ]
   ],
   "release_gate": "failed",
   "release_reasons": [
     "tools: not measured (build runs no external tool)",
-    "bytes: failed (1351/1357 probes byte-identical after normalisation; replica answers 4410, misses 9)",
-    "fingerprints: failed (2324/2329 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: tomcat/head-absent-portal-account-orders-)",
+    "bytes: failed (1828/1839 probes byte-identical after normalisation; replica answers 5856, misses 12)",
+    "fingerprints: failed (3715/3721 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: tomcat/head-absent-portal-account-orders-)",
     "detectors: not measured (rsh-lab runs no honeypot detector)",
     "timing: not measured (response times were not measured)",
-    "generalisation: failed (23/50 held-out probes, which the compiler never saw, byte-identical after normalisation)"
+    "generalisation: failed (24/50 held-out probes, which the compiler never saw, byte-identical after normalisation)"
   ]
 }

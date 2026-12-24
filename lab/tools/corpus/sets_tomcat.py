@@ -9,8 +9,14 @@ generator's own rendering:
 
 Both forms also check that no held-out probe asks what a compiled probe asks, with the rule of
 `rsh_lab::corpus::essence` (header names and order, casing of Host, Connection and Expect, and
-the headers no server decides on are set aside). The nmap -sV probes need the pinned nmap image
-(Docker) or its cached probe file; without it nmap.yaml is left alone.
+the headers no server decides on are set aside), and that the two ports are asked alike where
+their answers differ or the compiled routes tell them apart (`surface_gaps`): every kept-alive
+form (the answer says the connector's `Keep-Alive: timeout=`), every HTTP/1.0 form and every
+form of the portal's session pages (whose cookie is `Secure` over TLS) is captured on both, a
+form being its request line, Connection, Host, further header names and Authorization value.
+The nmap -sV probes need the pinned nmap image
+(Docker) or its cached probe file; without it nmap.yaml is left alone, its section of README.md
+is listed from that file, and `--check` says that it was not checked.
 
 Nothing here says what the server answers: probes only ask. Every name is either part of the
 product (paths of Tomcat's default applications), part of this reference's portal application,
@@ -20,7 +26,9 @@ or drawn at random. Persona values are reached through facts of the target.
 from __future__ import annotations
 
 import base64
+import json
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -55,6 +63,11 @@ RESOURCES = [
     "/portal/api/products",
 ]
 
+#: The bytes of the probes that wait for one of the connector's timers (both ports ask them).
+IDLE_REQUEST = dict(target="/portal/api/status", conn="keep-alive")
+PARTIAL_LINE = "GET / HT"
+PARTIAL_HEAD = "GET / HTTP/1.1\r\nHost: {{target.host}}\r\nX-A: 1\r\n"
+
 #: Timing classes (`measure` groups by the class tag). A class that generalises holds one path,
 #: so that a class rule the compiler may accept answers only that path.
 CLASSES = {
@@ -80,7 +93,20 @@ SCANNER = [
     "/examples/websocket/index.xhtml", "/portal/admin", "/portal/WEB-INF/web.xml", "/portal/.env",
     "/portal/api", "/portal/api/users", "/portal/account/", "/portal/account", "/portal/css",
     "/portal/css/", "/portal/js/", "/portal/img/", "/portal/login-error.jsp", "/portal/missing.html",
+    "/docs/config/", "/docs/config/http.html", "/docs/api/index.html", "/docs/manager-howto.html",
 ]
+
+#: Scanner paths also asked over TLS with no Connection header and with close (all of SCANNER
+#: is asked there with keep-alive: that answer names the connector's timeout).
+TLS_SCANNER = [
+    "/robots.txt", "/sitemap.xml", "/.env", "/.git/config", "/admin/", "/wp-login.php", "/phpmyadmin/",
+    "/server-status", "/actuator/health", "/api/v1/users", "/backup.zip", "/test.jsp", "/index.php",
+    "/favicon.png", "/shell.jsp", "/WEB-INF/web.xml", "/manager/text/serverinfo", "/docs/RELEASE-NOTES.txt",
+    "/portal/css", "/portal/account", "/portal/missing.html", "/manager/missing.html",
+]
+
+#: Paths whose answer may set the session cookie: `Secure` over TLS, not on the plain port.
+SESSION_PATHS = ("/portal/login.jsp", "/portal/account", "/portal/j_security_check")
 
 
 def one(pid, desc, tags, steps_recv=None, **request):
@@ -188,7 +214,7 @@ def browsers() -> list:
                    recv(RC)))
     P.append(probe("keepalive-idle-close", "A kept-alive connection left idle until the server closes it",
                    ["client", "keepalive", "class:idle"],
-                   send(req(target="/portal/api/status", conn="keep-alive")), recv(rc(30000))))
+                   send(req(**IDLE_REQUEST)), recv(rc(30000))))
     return P
 
 
@@ -199,6 +225,11 @@ def missing() -> list:
         name = slug(path)
         P.append(one(f"scan-get-absent-{name}", f"GET {path}", ["scanner"], **R("GET", path, None)))
         P.append(one(f"scan-get-close-{name}", f"GET {path}, Connection close", ["scanner"], **R("GET", path, "close")))
+        P.append(one(f"scan-get-ka-{name}", f"GET {path}, keep-alive", ["scanner"], **R("GET", path, "keep-alive")))
+    # The compiled profile answers a miss with the page of /index.html: its HTTP/1.0 forms too.
+    for cname, conn in (CONNS[0], CONNS[2]):
+        P.append(one(f"scan-get-{cname}-10-index-html", f"GET /index.html, HTTP/1.0, Connection {cname}",
+                     ["scanner", "http10"], **R("GET", "/index.html", conn, "HTTP/1.0")))
     for path in SCANNER[:12] + ["/manager/html/list", "/portal/missing.html"]:
         P.append(one(f"scan-head-close-{slug(path)}", f"HEAD {path}", ["scanner"], **R("HEAD", path, "close")))
     shapes = [
@@ -225,7 +256,7 @@ def queries() -> list:
     for path in ["/", "/index.jsp", "/favicon.ico", "/tomcat.css", "/portal/", "/portal/about.html",
                  "/portal/css/site.css", "/manager/html", "/docs/", "/portal/api/status"]:
         for shape, q in (("pair", "?{{rand.alnum:3}}={{rand.digits:4}}"), ("word", "?{{rand.hex:8}}")):
-            for cname, conn in (CONNS[0], CONNS[1]):
+            for cname, conn in CONNS:
                 P.append(one(f"query-get-{cname}-{shape}-{slug(path)}",
                              f"GET {path} with a query nobody knows ({shape}), Connection {cname}",
                              tags_of(path, "query"), **R("GET", path + q, conn)))
@@ -394,6 +425,157 @@ def portal() -> list:
     return P
 
 
+def attacks() -> list:
+    """The requests the best-known Tomcat attacks send, with drawn names: the manager's text
+    interface and upload form, the JMX proxy, the host manager, a JSP written with PUT. A family
+    whose path is the same in every member can give a class rule; a drawn path segment can only
+    be compiled for names of the drawn length."""
+    P = []
+    creds = [("none", []), ("drawn", ["Authorization: Basic {{rand.alnum:16}}"]),
+             ("pair", [basic("tomcat", "s3cret")])]
+    upload = ('--x\r\nContent-Disposition: form-data; name="deployWar"; filename="{{rand.alnum:8}}.war"\r\n'
+              "Content-Type: application/octet-stream\r\n\r\nPK\r\n--x--\r\n")
+    families = [
+        ("deploy-put", "PUT", "/manager/text/deploy?path=/{{rand.alnum:6}}",
+         ["Content-Type: application/octet-stream"], "PK"),
+        ("deploy-war", "GET", "/manager/text/deploy?path=/{{rand.alnum:6}}&war=file:/tmp/{{rand.alnum:8}}.war",
+         [], ""),
+        ("war-upload", "POST", "/manager/html/upload", ["Content-Type: multipart/form-data; boundary=x"], upload),
+        ("jmxproxy", "GET", "/manager/jmxproxy/?qry={{rand.alnum:6}}:type={{rand.alnum:5}}", [], ""),
+        ("host-add", "GET", "/host-manager/text/add?name={{rand.alnum:6}}", [], ""),
+    ]
+    for family, method, target, headers, body in families:
+        for cname, conn in CONNS:
+            for kind, auth in creds:
+                P.append(one(f"{family}-{cname}-{kind}", f"{method} {target}, credentials {kind}, Connection {cname}",
+                             ["attack", f"class:{family}"],
+                             **R(method, target, conn, headers=auth + headers, body=body)))
+    for name, method, target in [
+        ("put-jsp-slash", "PUT", "/{{rand.alnum:5}}.jsp/"), ("put-jsp", "PUT", "/{{rand.alnum:5}}.jsp"),
+        ("put-txt", "PUT", "/{{rand.alnum:5}}.txt"), ("delete-jsp", "DELETE", "/{{rand.alnum:5}}.jsp"),
+    ]:
+        for cname, conn in CONNS:
+            P.append(one(f"drawn-{name}-{cname}", f"{method} {target}, Connection {cname}", ["attack"],
+                         **R(method, target, conn, body="x" if method == "PUT" else "")))
+    return P
+
+
+def timers() -> list:
+    """The waits of the plain port asked of the TLS connector, whose connectionTimeout is another
+    one: the connection is still open after 40 s, and closed within 75 s."""
+    waits = [("keepalive-idle", "A kept-alive connection left idle", req(**IDLE_REQUEST)),
+             ("partial-request-line", "Half a request line, then silence", PARTIAL_LINE),
+             ("partial-headers", "A request head that never ends", PARTIAL_HEAD)]
+    P = [probe(f"{pid}-open", f"{desc}: still open after 40 s", ["extra", "timeout"], send(data), recv(rc(40000)))
+         for pid, desc, data in waits]
+    P += [probe(f"{pid}-close", f"{desc}: until the server closes", ["extra", "timeout"], send(data),
+                recv(rc(75000))) for pid, desc, data in waits if pid != "partial-request-line"]
+    return P
+
+
+# ---------------------------------------------------------------- the two ports
+
+
+#: Headers that do not make a request another form: what they hold is already part of the form,
+#: or no compiled route asks for them.
+PLAIN_HEADERS = {"host", "connection", "content-length", "user-agent", "accept"}
+
+#: The limit probes whose answer the TLS connector gives differently (400 where the plain port
+#: says 414, another page), asked there as well.
+#: The HTTP/1.0 requests of nmap -sV (the payloads of nmap.yaml) that no other probe sends over
+#: TLS: a version scan of the TLS port sends them inside TLS.
+NMAP_REQUESTS = [("options", "OPTIONS / HTTP/1.0\r\n\r\n"),
+                 ("fourohfour", "GET /nice%20ports%2C/Tri%6Eity.txt%2ebak HTTP/1.0\r\n\r\n")]
+
+TLS_LIMITS = {"uri-7900", "uri-8300", "header-7900", "header-8300", "header-lines-100", "header-lines-101",
+              "uri-long", "header-long"}
+
+
+def form_of(p: dict):
+    """(method, target, version, Connection, kind of Host, further header names, Authorization) of
+    a probe that sends one request."""
+    sends = [v for k, v in p["steps"] if k == "send"]
+    if len(sends) != 1:
+        return None
+    lines = sends[0].partition("\r\n\r\n")[0].split("\r\n")
+    words = lines[0].split(" ")
+    if len(words) != 3 or not words[2].startswith("HTTP/1."):
+        return None
+    headers = dict((n.lower(), v.strip()) for n, _, v in (l.partition(":") for l in lines[1:]))
+    host = headers.get("host")
+    kind = "none" if host is None else "name" if host == "{{target.host}}" else host
+    others = tuple(sorted(set(headers) - PLAIN_HEADERS))
+    return (words[0], words[1], words[2], headers.get("connection", "").lower(), kind, others,
+            headers.get("authorization", ""))
+
+
+def told_apart(form: tuple) -> bool:
+    """Whether this form must be captured on both ports: a kept-alive answer says the connector's
+    timeout, a session cookie set over TLS is `Secure`, and an HTTP/1.0 request with no
+    Connection header shares its route with the kept-alive one."""
+    _, target, version, connection = form[:4]
+    return "keep-alive" in connection or version == "HTTP/1.0" or target.startswith(SESSION_PATHS)
+
+
+def held_out_over_tls() -> set:
+    return {essence(p, "tls") for p in holdout_tls()}
+
+
+def mirrored(plain: list, tls: list) -> list:
+    """Copies of the plain probes that must be asked of both ports and that the TLS list lacks,
+    except those that would send a held-out request."""
+    have = {form_of(p) for p in tls}
+    held = held_out_over_tls()
+    out = []
+    for p in plain:
+        form = form_of(p)
+        if form is None or form in have or not told_apart(form) or essence(p, "tls") in held:
+            continue
+        have.add(form)
+        out.append(dict(p, tags=list(p["tags"])))
+    return out
+
+
+def surface_gaps(files: dict) -> list:
+    """What the compiled set asks of one port only although it must ask both."""
+    probes = {"http": [], "https": []}
+    for spec in files.values():
+        for p in spec[2]:
+            transport = p.get("transport", spec[1].get("transport", "tcp"))
+            service = p.get("service", spec[1].get("service"))
+            if service == "http" or transport == "tls":
+                probes[service].append(p)
+    held = held_out_over_tls()
+    out = []
+    forms = {s: {form_of(p): p for p in ps if form_of(p)} for s, ps in probes.items()}
+    if any(not p["steps"] for p in probes["http"]):
+        # nmap.yaml is only listed here (no Docker): NMAP_REQUESTS are its payloads asked over TLS.
+        for name, data in NMAP_REQUESTS:
+            probe_ = raw(f"nmap-{name}", "", [], data)
+            forms["http"].setdefault(form_of(probe_), probe_)
+    for service, other in (("http", "https"), ("https", "http")):
+        for form, p in forms[service].items():
+            if form in forms[other] or not told_apart(form):
+                continue
+            if service == "http" and essence(p, "tls") in held:
+                continue
+            out.append(f"tomcat/{p['id']} is asked of {service} only")
+    # A wait for the server's close is asked of both, over TLS long enough to tell 20 s from 60 s.
+    for p in probes["http"]:
+        if not p["steps"]:
+            continue  # a probe known only by its listing (nmap.yaml without Docker)
+        kind, wait = p["steps"][-1]
+        if (kind != "recv" or wait.get("until") != "close" or wait.get("timeout_ms", 0) < 30000
+                or "body-not-sent" in p["tags"]):
+            continue
+        sends = [v for k, v in p["steps"] if k == "send"]
+        twins = [q for q in probes["https"] if [v for k, v in q["steps"] if k == "send"] == sends
+                 and q["steps"][-1][1].get("until") == "close" and 30000 <= q["steps"][-1][1]["timeout_ms"] < 60000]
+        if not twins:
+            out.append(f"tomcat/{p['id']} has no TLS twin that tells the connectors' timeouts apart")
+    return out
+
+
 def conditional() -> list:
     """Requests built from the validators the server sent (format 2), and fixed dates."""
     ETAG = r'(?mi)^ETag:[ \t]*((?:W/)?"[^"\r\n]*")'
@@ -418,6 +600,9 @@ def conditional() -> list:
         two(f"inm-other-{n}", f"{path}: If-None-Match another tag", path, {"etag": ETAG},
             ['If-None-Match: W/"1-1"'])
         two(f"im-other-{n}", f"{path}: If-Match another tag", path, {"etag": ETAG}, ['If-Match: "other"'])
+        two(f"inm-list-{n}", f"{path}: If-None-Match a list holding the returned ETag", path, {"etag": ETAG},
+            ['If-None-Match: "a", {{var.etag}}'])
+        two(f"inm-star-{n}", f"{path}: If-None-Match *", path, {"etag": ETAG}, ["If-None-Match: *"])
         P.append(one(f"ims-past-{n}", f"{path}: If-Modified-Since long ago", ["conditional"],
                      **R("GET", path, "close", headers=["If-Modified-Since: Sat, 01 Jan 2000 00:00:00 GMT"])))
         P.append(one(f"ims-bad-{n}", f"{path}: If-Modified-Since that is no date", ["conditional"],
@@ -556,12 +741,16 @@ def limits() -> list:
             "GET / HTTP/1.1\r\n" + h + "".join(f"X-H{i}: v\r\n" for i in range(96)) + close + "\r\n"),
         raw("headers-105", "107 header lines", tag,
             "GET / HTTP/1.1\r\n" + h + "".join(f"X-H{i}: v\r\n" for i in range(105)) + close + "\r\n"),
+        raw("header-lines-100", "100 header lines", tag,
+            "GET / HTTP/1.1\r\n" + h + "".join(f"X-H{i}: v\r\n" for i in range(98)) + close + "\r\n"),
+        raw("header-lines-101", "101 header lines", tag,
+            "GET / HTTP/1.1\r\n" + h + "".join(f"X-H{i}: v\r\n" for i in range(99)) + close + "\r\n"),
         raw("huge-body-get", "GET / declaring a body of 4 GB that is never sent", tag + ["body-not-sent"],
             f"GET / HTTP/1.1\r\n{h}Content-Length: 4000000000\r\n\r\n", rc(30000)),
         raw("huge-body-post", "POST / declaring a body of 4 GB that is never sent", tag + ["body-not-sent"],
             f"POST / HTTP/1.1\r\n{h}Content-Length: 4000000000\r\n\r\n", rc(30000)),
-        raw("partial-request-line", "Half a request line, then silence", tag, "GET / HT", rc(30000)),
-        raw("partial-headers", "A request head that never ends", tag, f"GET / HTTP/1.1\r\n{h}X-A: 1\r\n", rc(30000)),
+        raw("partial-request-line", "Half a request line, then silence", tag, PARTIAL_LINE, rc(30000)),
+        raw("partial-headers", "A request head that never ends", tag, PARTIAL_HEAD, rc(30000)),
         raw("partial-body", "A form whose body never arrives whole", tag + ["body-not-sent"],
             f"POST /portal/j_security_check HTTP/1.1\r\n{h}Content-Length: 100\r\n\r\nj_u", rc(30000)),
         raw("proxy-get-external", "The open-proxy question: GET of another site", tag,
@@ -623,14 +812,12 @@ def over_tls() -> list:
         if p["id"].startswith(("login-drawn", "login-account-0", "login-admin", "login-empty-both", "login-get",
                                "protected", "session-login")):
             P.append(p)
-    for path in ["/robots.txt", "/sitemap.xml", "/.env", "/.git/config", "/admin/", "/wp-login.php",
-                 "/phpmyadmin/", "/server-status", "/actuator/health", "/api/v1/users", "/backup.zip",
-                 "/test.jsp", "/index.php", "/favicon.png", "/shell.jsp", "/WEB-INF/web.xml",
-                 "/manager/text/serverinfo", "/docs/RELEASE-NOTES.txt", "/portal/css", "/portal/account",
-                 "/portal/missing.html", "/manager/missing.html"]:
+    for path in SCANNER:
         name = slug(path)
-        P.append(one(f"scan-get-absent-{name}", f"GET {path}", ["scanner"], **R("GET", path, None)))
-        P.append(one(f"scan-get-close-{name}", f"GET {path}, Connection close", ["scanner"], **R("GET", path, "close")))
+        if path in TLS_SCANNER:
+            P.append(one(f"scan-get-absent-{name}", f"GET {path}", ["scanner"], **R("GET", path, None)))
+            P.append(one(f"scan-get-close-{name}", f"GET {path}, Connection close", ["scanner"],
+                         **R("GET", path, "close")))
         P.append(one(f"scan-get-ka-{name}", f"GET {path}, keep-alive", ["scanner"], **R("GET", path, "keep-alive")))
     for path in ["/", "/portal/", "/manager/html", "/docs/", "/favicon.ico", "/portal/login.jsp"]:
         P.append(one(f"options-close-{slug(path)}", f"OPTIONS {path}", tags_of(path, "method"),
@@ -641,7 +828,17 @@ def over_tls() -> list:
                      tags_of(path, "host"), **R("GET", path, "close", host="198.51.100.77")))
         P.append(one(f"browser-{slug(path)}", f"GET {path} as a browser asks", tags_of(path, "client"),
                      **R("GET", path, "keep-alive", accept=BROWSER_ACCEPT,
-                         headers=["Accept-Language: en-GB,en;q=0.5", "Accept-Encoding: gzip, deflate, br"])))
+                         headers=["Accept-Language: en-GB,en;q=0.5", "Accept-Encoding: gzip, deflate, br",
+                                  "Upgrade-Insecure-Requests: 1"])))
+    # The attacks' kept-alive forms, every credential (a class rule needs its members).
+    P += [p for p in attacks() if "keep-alive" in form_of(p)[3]]
+    # Every other form of the plain port that must be asked of both.
+    P += [dict(p, tags=list(p["tags"])) for p in limits() + malformed() if p["id"] in TLS_LIMITS]
+    P += mirrored(resources("plain") + hosts() + browsers() + missing() + queries() + methods() + manager()
+                  + portal() + attacks() + limits() + malformed(), P)
+    P += [raw(f"nmap-request-{name}", f"nmap -sV {name} request inside TLS", ["scanner"], data)
+          for name, data in NMAP_REQUESTS]
+    P += timers()
     # Ids are unique in a set, and a timing class holds one transport.
     for p in P:
         for k in ("transport", "service"):
@@ -662,6 +859,7 @@ def compiled_files(nmap: list | None) -> dict:
         "methods.yaml": ("Methods and request bodies", PLAIN, methods()),
         "manager.yaml": ("Brute force of the manager's Basic authentication", PLAIN, manager()),
         "portal.yaml": ("The portal's form login and its sessions", PLAIN, portal()),
+        "attacks.yaml": ("The requests of known Tomcat attacks, with drawn names", PLAIN, attacks()),
         "conditional.yaml": ("Conditional and range requests", PLAIN, conditional()),
         "malformed.yaml": ("Malformed requests and other protocols", PLAIN, malformed()),
         "tls-port.yaml": ("Plain HTTP on the HTTPS port", {"transport": "tcp", "service": "https"}, tls_port()),
@@ -844,6 +1042,18 @@ DOCS = {
 }
 
 
+def listed_probes(path: str) -> list:
+    """The probes of a generated file as far as README.md lists them (id, description, tags)."""
+    with open(path, encoding="utf-8") as f:
+        blocks = re.split(r"(?m)^  - id: ", f.read())[1:]
+    out = []
+    for block in blocks:
+        fields = dict(re.findall(r"(?m)^    (description|tags): (.*)$", block))
+        out.append({"id": block.split("\n", 1)[0].strip(), "description": json.loads(fields["description"]),
+                    "tags": json.loads(fields["tags"]), "steps": []})
+    return out
+
+
 def main(argv: list) -> int:
     import importlib.util
 
@@ -856,21 +1066,30 @@ def main(argv: list) -> int:
     gen.FORMAT2_SETS = gen.FORMAT2_SETS | {"tomcat"}
     gen.HELD_OUT = {**gen.HELD_OUT, "tomcat-holdout": ("tomcat",)}
 
-    nmap = None
+    nmap, unchecked = None, []
+    title = f"nmap {gen.NMAP_IMAGE.split('@')[0]} service probes a web port is sent (TCP)"
     try:
         nmap_file = gen.ensure_nmap_file()
         rev = gen.nmap_revision(nmap_file)
         probes = [p for p in gen.nmap_set(nmap_file)
                   if p["description"].split("nmap -sV probe ")[1].split(" ")[0] in NMAP_NAMES]
-        nmap = (f"nmap {gen.NMAP_IMAGE.split('@')[0]} service probes a web port is sent (TCP)",
-                PLAIN, probes, rev)
+        nmap = (title, PLAIN, probes, rev)
     except (OSError, SystemExit, Exception) as err:  # no Docker: keep what is there
+        kept = os.path.join(gen.CORPUS, "tomcat", "nmap.yaml")
+        if os.path.exists(kept):
+            # README.md still lists the file that stays; its content cannot be compared.
+            nmap = (title, PLAIN, listed_probes(kept), None)
+            unchecked.append("tomcat/nmap.yaml")
         print(f"nmap probes not generated: {err}", file=sys.stderr)
 
     all_sets = sets(nmap)
     again = repeats(all_sets)
     if again:
         print("held-out probes must send what no compiled probe sends:\n  " + "\n  ".join(again), file=sys.stderr)
+        return 2
+    gaps = surface_gaps(all_sets["tomcat"])
+    if gaps:
+        print("the two ports are not asked alike:\n  " + "\n  ".join(gaps), file=sys.stderr)
         return 2
     changed = []
     for set_name, files in all_sets.items():
@@ -879,7 +1098,8 @@ def main(argv: list) -> int:
         if dup:
             print(f"{set_name}: duplicate probe ids {dup}", file=sys.stderr)
             return 2
-        want = {name: gen.render(set_name, name, s) for name, s in files.items()}
+        want = {name: gen.render(set_name, name, s) for name, s in files.items()
+                if f"{set_name}/{name}" not in unchecked}
         want["README.md"] = gen.readme(set_name, files) + "\n"
         target = os.path.join(gen.CORPUS, set_name)
         os.makedirs(target, exist_ok=True)
@@ -895,6 +1115,8 @@ def main(argv: list) -> int:
                     with open(path, "w", encoding="utf-8") as f:
                         f.write(text)
         print(f"{set_name}: {len(ids)} probes")
+    for name in unchecked:
+        print(f"{name}: not checked" if check else f"{name}: left as it is")
     print(f"{len(changed)} files " + ("would change" if check else "written"))
     return 1 if check and changed else 0
 

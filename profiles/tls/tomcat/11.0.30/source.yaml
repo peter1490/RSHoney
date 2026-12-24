@@ -29,11 +29,22 @@ differences:
     reason: >-
       The record version of the alerts answering broken or unusual hellos: JSSE writes TLS 1.2
       (0x0303) where the engine writes TLS 1.0 or 1.1 (0x0301, 0x0302).
-  - fields: "strict.encrypted_extensions_*, strict.fragment_tls13"
+  - fields: "strict.encrypted_extensions_*"
     reason: >-
-      JSSE lists all its groups in EncryptedExtensions and sends TLS 1.3 handshake fragments of
-      495 bytes when asked for max_fragment_length 512; the engine lists the groups it uses and
-      sends 512.
+      JSSE answers in EncryptedExtensions with the groups the client offered, in the client's
+      order (observation.json, strict.encrypted_extensions_*: each client gets its own offer
+      back; openssl 3.0.13 s_client -tls1_3 -trace on 2026-12-24 gets [X25519] for -groups
+      X25519, [X25519, P-256] for X25519:P-256, [P-256, X448, ffdhe2048] for that offer, and all
+      ten default groups in OpenSSL's order). The engine has no such rule: it sends the one list
+      of persona.yaml (supported_groups 00060018001d0017: P-384, X25519, P-256) to every client.
+      That list is what the observing client offered in one handshake, not a property of the
+      server: it is wrong for every client that offers other groups or another order, and names
+      groups a client never offered. Only a client that reads EncryptedExtensions sees it (it is
+      encrypted and no part of JA3S or JA4S).
+  - fields: "strict.fragment_tls13"
+    reason: >-
+      Asked for max_fragment_length 512, JSSE sends TLS 1.3 handshake fragments of 495 bytes;
+      the engine sends 512.
   - fields: "strict.replies.first_application_data, first_ccs, first_heartbeat, first_broken_handshake"
     reason: >-
       The alert (or silence) JSSE answers to a first record that is not a hello differs from the

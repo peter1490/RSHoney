@@ -1,32 +1,32 @@
-# Fidelity gate of tomcat-11.0.30: **failed: bytes: 1351/1357 probes byte-identical after normalisation; replica answers 4410, misses 9; fingerprints: 2324/2329 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: tomcat/head-absent-portal-account-orders-; detectors: 19 hit(s) in ports, protocols, limits; 8 of 8 check(s) ran; 0 finding(s) also on the reference; generalisation: 23/50 held-out probes, which the compiler never saw, byte-identical after normalisation**
+# Fidelity gate of tomcat-11.0.30: **failed: bytes: 1828/1839 probes byte-identical after normalisation; replica answers 5856, misses 12; fingerprints: 3715/3721 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: tomcat/head-absent-portal-account-orders-; detectors: 19 hit(s) in ports, protocols, limits; 8 of 8 check(s) ran; 0 finding(s) also on the reference; generalisation: 24/50 held-out probes, which the compiler never saw, byte-identical after normalisation**
 
-Measured 2026-12-24T07:40:28Z by rsh-lab 0.1.0.
+Measured 2026-12-24T13:50:28Z by rsh-lab 0.1.0.
 
 | Check | Required | State | Reason |
 |---|---|---|---|
 | tools | yes | incomplete | 1/1 tools with the same verdict (nmap: same verdict; whatweb: not run; nuclei: not run) |
-| bytes | yes | failed | 1351/1357 probes byte-identical after normalisation; replica answers 4410, misses 9 |
-| fingerprints | yes | failed | 2324/2329 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: tomcat/head-absent-portal-account-orders- |
+| bytes | yes | failed | 1828/1839 probes byte-identical after normalisation; replica answers 5856, misses 12 |
+| fingerprints | yes | failed | 3715/3721 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: tomcat/head-absent-portal-account-orders- |
 | detectors | yes | failed | 19 hit(s) in ports, protocols, limits; 8 of 8 check(s) ran; 0 finding(s) also on the reference |
-| consistency | yes | passed | 1/1 relations between 2 services kept |
-| timing | yes | not measured | refused: too noisy to judge: a shift of 1000 µs in manager-html alone would go unseen: the test finds a decoy that much slower in 0 % of splits of the reference's own samples (90 % needed) |
-| generalisation | yes | failed | 23/50 held-out probes, which the compiler never saw, byte-identical after normalisation |
+| consistency | yes | passed | 3/3 relations between 2 services kept |
+| timing | yes | not measured | refused: too noisy to judge: the floor of the decoy's path was 3976 µs before the rounds and 493 µs after them, so its answers may have been padded to the wrong time |
+| generalisation | yes | failed | 24/50 held-out probes, which the compiler never saw, byte-identical after normalisation |
 
 ## tools
 
 ```text
-measured 2026-12-24T07:43:00Z against tomcat-11.0.30/a
+measured 2026-12-24T13:59:01Z against tomcat-11.0.30/a
 nmap: same verdict
 whatweb: not run
-  whatweb cand-gate-32493: the decoy handled no request while the tool ran against it: it was not reached
+  whatweb cand-gate-3728: the decoy handled no request while the tool ran against it: it was not reached
 nuclei: not run
-  nuclei cand-gate-32493: the decoy handled no request while the tool ran against it: it was not reached
+  nuclei cand-gate-3728: the decoy handled no request while the tool ran against it: it was not reached
 ```
 
 ## detectors
 
 ```text
-measured 2026-12-24T07:43:00Z against tomcat-11.0.30/a
+measured 2026-12-24T13:59:01Z against tomcat-11.0.30/a
 public-detectors: clean — nuclei's honeypot templates and UnaPibaGeek/honeypots-detection, against the reference and the decoy
 ports: HIT — the ports of the bundle's surfaces against the reference's ports
   hit: the bundle's surfaces declare port(s) 18300, 18301, which the product does not offer (it offers 8080, 8443)
@@ -63,17 +63,17 @@ not automated (docs/03 §12):
 ## timing
 
 ```text
-measured 2026-12-24T07:43:00Z against tomcat-11.0.30/a
-too noisy to judge: a shift of 1000 µs in manager-html alone would go unseen: the test finds a decoy that much slower in 0 % of splits of the reference's own samples (90 % needed)
-test: interleaved rounds of reference, reference again (control) and decoy in random order; two-sample Kolmogorov-Smirnov per route class (exact), Holm-Bonferroni over the classes and the van Elteren omnibus, family-wise level 0.05; at least 20 samples per class and arm. Refused when the control differs from the reference; when a shift of 1000 µs in one class alone, either way, is found in fewer than 90 % of 200 random splits of the reference's samples at the strictest level of the family; when the two sets of the reference have medians more than 1000 µs apart (for a pass: in any class; for a failure: in every class it rests on); and no pass when a decoy median is more than 1000 µs from the reference's
-class api: n=40, median µs reference 4266 (IQR 9923), control 5257, decoy 3523 (profile's class 3586); p 1.0000 (no difference)
-class forbidden: n=40, median µs reference 7157 (IQR 7588), control 6733, decoy 5657 (profile's class 3206); p 1.0000 (no difference)
-class icon: n=40, median µs reference 5106 (IQR 9295), control 4608, decoy 4557 (profile's class 3440); p 1.0000 (no difference)
-class login-form: n=40, median µs reference 6263 (IQR 8016), control 5929, decoy 7153 (profile's class 3501); p 1.0000 (no difference)
-class manager-html: n=40, median µs reference 10303 (IQR 12995), control 8352, decoy 4520 (profile's class 3079); p 0.8737 (no difference)
-class notfound: n=40, median µs reference 4943 (IQR 7900), control 7999, decoy 8083 (profile's class 4563); p 1.0000 (no difference)
-class portal-home: n=40, median µs reference 5674 (IQR 7616), control 6682, decoy 5836 (profile's class 3116); p 1.0000 (no difference)
-class root: n=40, median µs reference 6273 (IQR 8703), control 3482, decoy 3801 (profile's class 3099); p 1.0000 (no difference)
-class tls-login-form: n=40, median µs reference 5342 (IQR 7756), control 4133, decoy 4387 (profile's class 1072); p 0.8737 (no difference)
-class tls-manager-html: n=40, median µs reference 4805 (IQR 6745), control 5370, decoy 1182 (profile's class 1082); p 0.0007 (differs)
+measured 2026-12-24T13:59:01Z against tomcat-11.0.30/a
+too noisy to judge: the floor of the decoy's path was 3976 µs before the rounds and 493 µs after them, so its answers may have been padded to the wrong time
+test: interleaved rounds of reference, reference again (control) and decoy in random order, with a wait of 5 s for the first byte; a round in which the decoy does not do what both sessions against the reference do (answer, end without an answer, send nothing) is a failure when the reference never differs from itself or differs in clearly fewer rounds (Fisher's exact test, one-sided, level 0.05), and is refused otherwise; a round in which the reference differs from itself, or sends nothing where the decoy does something, refuses; two-sample Kolmogorov-Smirnov per route class (exact), Holm-Bonferroni over the classes and the van Elteren omnibus, family-wise level 0.05; at least 20 samples per class and arm. Refused when the control differs from the reference; when a shift of 1000 µs in one class alone, either way, is found in fewer than 90 % of 200 random splits of the reference's samples at the strictest level of the family; when the two sets of the reference have medians more than 1000 µs apart (for a pass: in any class; for a failure: in every class it rests on); and no pass when a decoy median is more than 1000 µs from the reference's; and refused when the floor of the decoy's path, by which its answers are padded, differs before and after the rounds by more than half that shift
+class api: n=40, median µs reference 1555 (IQR 654), control 1608, decoy 1000 (profile's class 2672); p 0.0151 (differs)
+class forbidden: n=40, median µs reference 1540 (IQR 716), control 1653, decoy 1066 (profile's class 2494); p 0.0151 (differs)
+class icon: n=40, median µs reference 1615 (IQR 617), control 1681, decoy 1092 (profile's class 2726); p 0.0089 (differs)
+class login-form: n=40, median µs reference 2129 (IQR 1038), control 2098, decoy 1133 (profile's class 2785); p 0.0015 (differs)
+class manager-html: n=40, median µs reference 2091 (IQR 898), control 2078, decoy 2135 (profile's class 3203); p 0.1083 (no difference)
+class notfound: n=40, median µs reference 1725 (IQR 399), control 1714, decoy 1275 (profile's class 2934); p 0.0089 (differs)
+class portal-home: n=40, median µs reference 1700 (IQR 717), control 1580, decoy 1254 (profile's class 3169); p 0.1083 (no difference)
+class root: n=40, median µs reference 1703 (IQR 642), control 1870, decoy 1244 (profile's class 2501); p 0.0151 (differs)
+class tls-forbidden: n=40, median µs reference 916 (IQR 361), control 947, decoy 498 (profile's class 2497); p 0.0000 (differs)
+class tls-manager-html: n=40, median µs reference 1285 (IQR 309), control 1313, decoy 506 (profile's class 1809); p 0.0000 (differs)
 ```

@@ -42,8 +42,12 @@ a published port and the server sees every client as 10.231.30.2.
 5. `webapps/portal.war`: the portal application (`app/`, rendered by `build-app.py` for each
    persona, deterministic: two runs of `prepare.sh` give the same bytes).
 
-Default error pages, the welcome page, access logging, the `LockOutRealm` and the connector
-timeouts (20 s) are stock. There is no installer: Tomcat has none to finish.
+Default error pages, the welcome page, access logging and the `LockOutRealm` are stock. No
+connector timeout is set by the lab, so the two ports differ: **20 s on 8080**
+(`connectionTimeout="20000"` in the image's `server.xml`) and **60 s on 8443** (the added
+connector, like the commented sample in `server.xml`, sets none, so Tomcat's default applies).
+Both a kept-alive answer (`Keep-Alive: timeout=`) and the moment the server closes show it.
+There is no installer: Tomcat has none to finish.
 
 ## The portal application
 

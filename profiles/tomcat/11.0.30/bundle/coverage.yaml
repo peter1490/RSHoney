@@ -1,12 +1,12 @@
 coverage:
   connection_outcomes:
-    fin by server: 782
-    open by none: 573
-    timeout by none: 2
-  distinct_paths: 272
-  exact_share: 0.8516320474777448
+    fin by server: 915
+    open by none: 918
+    timeout by none: 6
+  distinct_paths: 390
+  exact_share: 0.8296823658269441
   families:
-  - compiled: 11
+  - compiled: 18
     family: absolute-uri
     probes:
     - tomcat/greet-rtsp
@@ -21,7 +21,14 @@ coverage:
     - tomcat/proxy-nmap-head-wikipedia
     - tomcat/request-absolute
     - tomcat/tls-port-rtsp
-  - compiled: 6
+    - tomcat/tls-proxy-get-external
+    - tomcat/tls-proxy-head-external
+    - tomcat/tls-proxy-nmap-get-google
+    - tomcat/tls-proxy-nmap-get-history
+    - tomcat/tls-proxy-nmap-get-wikipedia
+    - tomcat/tls-proxy-nmap-head-google
+    - tomcat/tls-proxy-nmap-head-wikipedia
+  - compiled: 7
     family: bad-framing
     probes:
     - tomcat/chunk-bad
@@ -30,12 +37,13 @@ coverage:
     - tomcat/cl-te
     - tomcat/cl-two
     - tomcat/te-unknown
+    - tomcat/tls-chunk-bad
   - compiled: 2
     family: duplicate-header
     probes:
     - tomcat/cl-two
     - tomcat/two-hosts
-  - compiled: 23
+  - compiled: 24
     family: invalid-method
     probes:
     - tomcat/chunk-bad
@@ -61,6 +69,7 @@ coverage:
     - tomcat/request-line-http2
     - tomcat/search
     - tomcat/ssh-on-http
+    - tomcat/tls-chunk-bad
     - tomcat/tls-port-ehlo
   - compiled: 14
     family: invalid-version
@@ -81,7 +90,7 @@ coverage:
     - tomcat/request-line-version-12
     - tomcat/tls-port-ehlo
     - tomcat/tls-port-rtsp
-  - compiled: 16
+  - compiled: 18
     family: missing-host
     probes:
     - tomcat/get-close-nohost-docs-slash
@@ -100,15 +109,22 @@ coverage:
     - tomcat/get-close-nohost-tomcat-css
     - tomcat/no-host-11
     - tomcat/request-line-http2
-  - compiled: 5
+    - tomcat/tls-get-close-nohost-portal-account-orders-jsp
+    - tomcat/tls-get-close-nohost-portal-login-jsp
+  - compiled: 10
     family: oversized-header
     probes:
     - tomcat/header-7900
     - tomcat/header-8300
     - tomcat/header-long
+    - tomcat/tls-header-7900
+    - tomcat/tls-header-8300
+    - tomcat/tls-header-long
+    - tomcat/tls-uri-8300
+    - tomcat/tls-uri-long
     - tomcat/uri-8300
     - tomcat/uri-long
-  - compiled: 28
+  - compiled: 33
     family: pipelining
     probes:
     - tomcat/auth-two-on-one-connection
@@ -124,10 +140,14 @@ coverage:
     - tomcat/inm-head-portal-about-html
     - tomcat/inm-head-portal-css-site-css
     - tomcat/inm-head-tomcat-css
+    - tomcat/inm-list-favicon-ico
+    - tomcat/inm-list-portal-css-site-css
     - tomcat/inm-other-favicon-ico
     - tomcat/inm-other-portal-css-site-css
     - tomcat/inm-portal-about-html
     - tomcat/inm-portal-css-site-css
+    - tomcat/inm-star-favicon-ico
+    - tomcat/inm-star-portal-css-site-css
     - tomcat/inm-tomcat-css
     - tomcat/keepalive-page-assets
     - tomcat/keepalive-portal
@@ -138,6 +158,7 @@ coverage:
     - tomcat/request-line-http2
     - tomcat/session-login-flow
     - tomcat/tls-auth-two-on-one-connection
+    - tomcat/tls-chunk-bad
     - tomcat/tls-session-login-flow
   - compiled: 8
     family: slow-or-partial
@@ -151,13 +172,16 @@ coverage:
     - tomcat/request-line-http09-headers
     - tomcat/request-line-no-version
     - tomcat/tls-on-http
+    - tomcat/tls-partial-headers-close
+    - tomcat/tls-partial-headers-open
+    - tomcat/tls-partial-request-line-open
   - compiled: 0
     family: unknown-header-family
     probes: []
   - compiled: 0
     family: unknown-method-family
     probes: []
-  - compiled: 24
+  - compiled: 30
     family: unknown-path-family
     probes:
     - tomcat/rand-get-absent-html
@@ -184,30 +208,36 @@ coverage:
     - tomcat/rand-head-close-plain
     - tomcat/rand-head-close-portal
     - tomcat/rand-head-close-slash
-  generalised_share: 0.14540059347181009
+    - tomcat/tls-rand-get-ka-html
+    - tomcat/tls-rand-get-ka-jsp
+    - tomcat/tls-rand-get-ka-php
+    - tomcat/tls-rand-get-ka-plain
+    - tomcat/tls-rand-get-ka-portal
+    - tomcat/tls-rand-get-ka-slash
+  generalised_share: 0.16812705366922234
   methods:
-    CONNECT: 5
+    CONNECT: 8
     DEBUG: 1
-    DELETE: 10
+    DELETE: 15
     DESCRIBE: 1
     EHLO: 2
     FOOBAR: 2
-    GET: 1113
-    HEAD: 175
+    GET: 1519
+    HEAD: 181
     HELO: 1
     'Host:': 1
     MKCOL: 1
-    OPTIONS: 41
+    OPTIONS: 52
     PASS: 1
-    PATCH: 9
-    POST: 85
+    PATCH: 10
+    POST: 110
     PRI: 1
     PROPFIND: 1
-    PUT: 13
+    PUT: 38
     SEARCH: 1
     SM: 1
     SSH-2.0-OpenSSH_9.9: 1
-    TRACE: 9
+    TRACE: 10
     USER: 1
     \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00: 1
     \x00\x00\x00\xa4\xffSMBr\x00\x00\x00\x00\x08\x01@\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00@\x06: 1
@@ -217,16 +247,16 @@ coverage:
     \x16\x03\x00\x00i\x01\x00\x00e\x03\x03U\x1c\xa7\xe4random1random2ran: 1
     get: 1
     hello: 1
-    x: 1
+    x: 2
   missing:
   - unknown-header-family
   - unknown-method-family
-  probes: 1357
+  probes: 1839
   request_anomalies:
-    absolute-form-target: 12
+    absolute-form-target: 19
     asterisk-form-target: 2
-    authority-form-target: 5
-    bad-chunk-size: 1
+    authority-form-target: 8
+    bad-chunk-size: 2
     bad-version: 6
     bare-cr: 1
     bare-lf: 1
@@ -240,13 +270,13 @@ coverage:
     invalid-method-byte: 1
     invalid-target-byte: 2
     leading-empty-lines: 1
-    missing-colon: 2
-    missing-host: 16
-    missing-target: 3
+    missing-colon: 3
+    missing-host: 18
+    missing-target: 4
     missing-version: 8
     non-http: 7
     obs-fold: 1
-    pipelined-data: 111
+    pipelined-data: 112
     request-line-whitespace: 2
     transfer-encoding-not-chunked: 1
     unknown-expectation: 1
@@ -256,26 +286,26 @@ coverage:
     unusual-version: 3
     whitespace-before-colon: 1
     whitespace-in-target: 1
-  requests: 1485
+  requests: 1969
   response_framing:
-    chunked: 91
-    closedelimited: 26
-    contentlength: 1172
-    incomplete: 142
-    nobody: 42
-    none: 9
+    chunked: 104
+    closedelimited: 48
+    contentlength: 1610
+    incomplete: 145
+    nobody: 49
+    none: 10
   stateful_flows: 31
   status_classes:
     1xx: 1
-    2xx: 692
-    3xx: 90
-    4xx: 679
-    5xx: 9
+    2xx: 841
+    3xx: 111
+    4xx: 989
+    5xx: 12
   tiers:
-    class: 134
-    exact: 1148
-    failed: 4
-    parametric: 62
+    class: 171
+    exact: 1515
+    failed: 8
+    parametric: 136
     policy: 4
     skipped: 5
 required_facts:
@@ -305,20 +335,20 @@ schema: rsh-lab/coverage@1
 tiers:
   tomcat/auth-00-admin: class
   tomcat/auth-01-admin: class
-  tomcat/auth-02-admin: class
+  tomcat/auth-02-admin: exact
   tomcat/auth-03-admin: class
   tomcat/auth-04-tomcat: class
-  tomcat/auth-05-tomcat: class
+  tomcat/auth-05-tomcat: exact
   tomcat/auth-06-tomcat: class
   tomcat/auth-07-tomcat: class
-  tomcat/auth-08-manager: class
+  tomcat/auth-08-manager: exact
   tomcat/auth-09-root: class
   tomcat/auth-10-absent: exact
   tomcat/auth-10-role1: class
-  tomcat/auth-11-both: class
+  tomcat/auth-11-both: exact
   tomcat/auth-12-admin: class
   tomcat/auth-13-qcc: class
-  tomcat/auth-14-j2deployer: class
+  tomcat/auth-14-j2deployer: exact
   tomcat/auth-bearer: class
   tomcat/auth-digest: class
   tomcat/auth-empty: class
@@ -356,14 +386,14 @@ tiers:
   tomcat/auth-post-html: exact
   tomcat/auth-rand16-absent: class
   tomcat/auth-rand16-close: class
-  tomcat/auth-rand16-ka: class
+  tomcat/auth-rand16-ka: exact
   tomcat/auth-rand24-absent: class
   tomcat/auth-rand24-close: class
-  tomcat/auth-rand24-ka: class
+  tomcat/auth-rand24-ka: exact
   tomcat/auth-two-on-one-connection: exact
   tomcat/browser-docs-slash: exact
   tomcat/browser-favicon-ico: exact
-  tomcat/browser-manager-html: class
+  tomcat/browser-manager-html: exact
   tomcat/browser-portal-login-jsp: exact
   tomcat/browser-portal-slash: exact
   tomcat/browser-root: exact
@@ -393,6 +423,36 @@ tiers:
   tomcat/delete-close-release-notes-txt: exact
   tomcat/delete-close-root: exact
   tomcat/delete-shell: exact
+  tomcat/deploy-put-absent-drawn: class
+  tomcat/deploy-put-absent-none: class
+  tomcat/deploy-put-absent-pair: class
+  tomcat/deploy-put-close-drawn: class
+  tomcat/deploy-put-close-none: class
+  tomcat/deploy-put-close-pair: class
+  tomcat/deploy-put-ka-drawn: parametric
+  tomcat/deploy-put-ka-none: parametric
+  tomcat/deploy-put-ka-pair: parametric
+  tomcat/deploy-war-absent-drawn: class
+  tomcat/deploy-war-absent-none: class
+  tomcat/deploy-war-absent-pair: class
+  tomcat/deploy-war-close-drawn: class
+  tomcat/deploy-war-close-none: class
+  tomcat/deploy-war-close-pair: class
+  tomcat/deploy-war-ka-drawn: parametric
+  tomcat/deploy-war-ka-none: parametric
+  tomcat/deploy-war-ka-pair: parametric
+  tomcat/drawn-delete-jsp-absent: parametric
+  tomcat/drawn-delete-jsp-close: parametric
+  tomcat/drawn-delete-jsp-ka: parametric
+  tomcat/drawn-put-jsp-absent: parametric
+  tomcat/drawn-put-jsp-close: parametric
+  tomcat/drawn-put-jsp-ka: parametric
+  tomcat/drawn-put-jsp-slash-absent: parametric
+  tomcat/drawn-put-jsp-slash-close: parametric
+  tomcat/drawn-put-jsp-slash-ka: parametric
+  tomcat/drawn-put-txt-absent: parametric
+  tomcat/drawn-put-txt-close: parametric
+  tomcat/drawn-put-txt-ka: parametric
   tomcat/foobar-manager: exact
   tomcat/foobar-root: exact
   tomcat/forwarded-root: class
@@ -681,7 +741,7 @@ tiers:
   tomcat/get-ka-index-jsp: exact
   tomcat/get-ka-manager: exact
   tomcat/get-ka-manager-css-manager-css: exact
-  tomcat/get-ka-manager-html: class
+  tomcat/get-ka-manager-html: exact
   tomcat/get-ka-manager-images-tomcat-svg: exact
   tomcat/get-ka-manager-jmxproxy-slash: exact
   tomcat/get-ka-manager-slash: exact
@@ -812,6 +872,8 @@ tiers:
   tomcat/header-4000: exact
   tomcat/header-7900: exact
   tomcat/header-8300: exact
+  tomcat/header-lines-100: exact
+  tomcat/header-lines-101: exact
   tomcat/header-long: exact
   tomcat/header-many: exact
   tomcat/header-no-colon: exact
@@ -821,6 +883,15 @@ tiers:
   tomcat/headers-105: exact
   tomcat/headers-60: exact
   tomcat/headers-96: exact
+  tomcat/host-add-absent-drawn: class
+  tomcat/host-add-absent-none: class
+  tomcat/host-add-absent-pair: class
+  tomcat/host-add-close-drawn: class
+  tomcat/host-add-close-none: class
+  tomcat/host-add-close-pair: class
+  tomcat/host-add-ka-drawn: parametric
+  tomcat/host-add-ka-none: parametric
+  tomcat/host-add-ka-pair: parametric
   tomcat/host-bad: exact
   tomcat/huge-body-get: exact
   tomcat/huge-body-post: exact
@@ -839,11 +910,24 @@ tiers:
   tomcat/inm-head-portal-about-html: exact
   tomcat/inm-head-portal-css-site-css: exact
   tomcat/inm-head-tomcat-css: exact
+  tomcat/inm-list-favicon-ico: exact
+  tomcat/inm-list-portal-css-site-css: exact
   tomcat/inm-other-favicon-ico: exact
   tomcat/inm-other-portal-css-site-css: exact
   tomcat/inm-portal-about-html: exact
   tomcat/inm-portal-css-site-css: exact
+  tomcat/inm-star-favicon-ico: exact
+  tomcat/inm-star-portal-css-site-css: exact
   tomcat/inm-tomcat-css: exact
+  tomcat/jmxproxy-absent-drawn: class
+  tomcat/jmxproxy-absent-none: class
+  tomcat/jmxproxy-absent-pair: class
+  tomcat/jmxproxy-close-drawn: class
+  tomcat/jmxproxy-close-none: class
+  tomcat/jmxproxy-close-pair: class
+  tomcat/jmxproxy-ka-drawn: parametric
+  tomcat/jmxproxy-ka-none: parametric
+  tomcat/jmxproxy-ka-pair: parametric
   tomcat/keepalive-idle-close: exact
   tomcat/keepalive-page-assets: exact
   tomcat/keepalive-portal: exact
@@ -1045,6 +1129,26 @@ tiers:
   tomcat/query-get-close-word-portal-slash: class
   tomcat/query-get-close-word-root: class
   tomcat/query-get-close-word-tomcat-css: parametric
+  tomcat/query-get-ka-pair-docs-slash: parametric
+  tomcat/query-get-ka-pair-favicon-ico: parametric
+  tomcat/query-get-ka-pair-index-jsp: parametric
+  tomcat/query-get-ka-pair-manager-html: parametric
+  tomcat/query-get-ka-pair-portal-about-html: parametric
+  tomcat/query-get-ka-pair-portal-api-status: parametric
+  tomcat/query-get-ka-pair-portal-css-site-css: parametric
+  tomcat/query-get-ka-pair-portal-slash: parametric
+  tomcat/query-get-ka-pair-root: parametric
+  tomcat/query-get-ka-pair-tomcat-css: parametric
+  tomcat/query-get-ka-word-docs-slash: parametric
+  tomcat/query-get-ka-word-favicon-ico: parametric
+  tomcat/query-get-ka-word-index-jsp: parametric
+  tomcat/query-get-ka-word-manager-html: parametric
+  tomcat/query-get-ka-word-portal-about-html: parametric
+  tomcat/query-get-ka-word-portal-api-status: parametric
+  tomcat/query-get-ka-word-portal-css-site-css: parametric
+  tomcat/query-get-ka-word-portal-slash: parametric
+  tomcat/query-get-ka-word-root: parametric
+  tomcat/query-get-ka-word-tomcat-css: parametric
   tomcat/query-head-close-docs-slash: parametric
   tomcat/query-head-close-favicon-ico: parametric
   tomcat/query-head-close-index-jsp: parametric
@@ -1120,6 +1224,7 @@ tiers:
   tomcat/request-line-tab: exact
   tomcat/request-line-version-12: exact
   tomcat/request-no-slash: exact
+  tomcat/scan-get-absent-10-index-html: exact
   tomcat/scan-get-absent-actuator: exact
   tomcat/scan-get-absent-actuator-health: exact
   tomcat/scan-get-absent-admin: exact
@@ -1137,8 +1242,12 @@ tiers:
   tomcat/scan-get-absent-config-json: exact
   tomcat/scan-get-absent-console-slash: exact
   tomcat/scan-get-absent-db-sql: exact
+  tomcat/scan-get-absent-docs-api-index-html: exact
   tomcat/scan-get-absent-docs-api-slash: exact
   tomcat/scan-get-absent-docs-appdev-slash: exact
+  tomcat/scan-get-absent-docs-config-http-html: exact
+  tomcat/scan-get-absent-docs-config-slash: exact
+  tomcat/scan-get-absent-docs-manager-howto-html: exact
   tomcat/scan-get-absent-docs-release-notes-txt: exact
   tomcat/scan-get-absent-ds-store: exact
   tomcat/scan-get-absent-env: exact
@@ -1219,8 +1328,12 @@ tiers:
   tomcat/scan-get-close-config-json: exact
   tomcat/scan-get-close-console-slash: exact
   tomcat/scan-get-close-db-sql: exact
+  tomcat/scan-get-close-docs-api-index-html: exact
   tomcat/scan-get-close-docs-api-slash: exact
   tomcat/scan-get-close-docs-appdev-slash: exact
+  tomcat/scan-get-close-docs-config-http-html: exact
+  tomcat/scan-get-close-docs-config-slash: exact
+  tomcat/scan-get-close-docs-manager-howto-html: exact
   tomcat/scan-get-close-docs-release-notes-txt: exact
   tomcat/scan-get-close-ds-store: exact
   tomcat/scan-get-close-env: exact
@@ -1284,6 +1397,93 @@ tiers:
   tomcat/scan-get-close-wp-admin-slash: exact
   tomcat/scan-get-close-wp-login-php: exact
   tomcat/scan-get-close-xmlrpc-php: exact
+  tomcat/scan-get-ka-10-index-html: exact
+  tomcat/scan-get-ka-actuator: exact
+  tomcat/scan-get-ka-actuator-health: exact
+  tomcat/scan-get-ka-admin: exact
+  tomcat/scan-get-ka-admin-index-html: exact
+  tomcat/scan-get-ka-admin-slash: exact
+  tomcat/scan-get-ka-administrator-slash: exact
+  tomcat/scan-get-ka-api: exact
+  tomcat/scan-get-ka-api-v1-users: exact
+  tomcat/scan-get-ka-apple-touch-icon-png: exact
+  tomcat/scan-get-ka-backup-tar-gz: exact
+  tomcat/scan-get-ka-backup-zip: exact
+  tomcat/scan-get-ka-boaform-admin-formlogin: exact
+  tomcat/scan-get-ka-cgi-bin-luci: exact
+  tomcat/scan-get-ka-cmd-jsp: exact
+  tomcat/scan-get-ka-config-json: exact
+  tomcat/scan-get-ka-console-slash: exact
+  tomcat/scan-get-ka-db-sql: exact
+  tomcat/scan-get-ka-docs-api-index-html: exact
+  tomcat/scan-get-ka-docs-api-slash: exact
+  tomcat/scan-get-ka-docs-appdev-slash: exact
+  tomcat/scan-get-ka-docs-config-http-html: exact
+  tomcat/scan-get-ka-docs-config-slash: exact
+  tomcat/scan-get-ka-docs-manager-howto-html: exact
+  tomcat/scan-get-ka-docs-release-notes-txt: exact
+  tomcat/scan-get-ka-ds-store: exact
+  tomcat/scan-get-ka-env: exact
+  tomcat/scan-get-ka-examples-jsp-index-html: exact
+  tomcat/scan-get-ka-examples-jsp-snp-snoop-jsp: exact
+  tomcat/scan-get-ka-examples-servlets-servlet-helloworldexample: exact
+  tomcat/scan-get-ka-examples-websocket-index-xhtml: exact
+  tomcat/scan-get-ka-favicon-png: exact
+  tomcat/scan-get-ka-git-config: exact
+  tomcat/scan-get-ka-git-head: exact
+  tomcat/scan-get-ka-hnap1: exact
+  tomcat/scan-get-ka-host-manager-html-add: exact
+  tomcat/scan-get-ka-htaccess: exact
+  tomcat/scan-get-ka-index-html: exact
+  tomcat/scan-get-ka-index-php: exact
+  tomcat/scan-get-ka-jenkins-slash: exact
+  tomcat/scan-get-ka-login: exact
+  tomcat/scan-get-ka-login-php: exact
+  tomcat/scan-get-ka-manager-html-list: exact
+  tomcat/scan-get-ka-manager-html-upload: exact
+  tomcat/scan-get-ka-manager-images-slash: exact
+  tomcat/scan-get-ka-manager-index-jsp: exact
+  tomcat/scan-get-ka-manager-jmxproxy: exact
+  tomcat/scan-get-ka-manager-missing-html: exact
+  tomcat/scan-get-ka-manager-status-all: exact
+  tomcat/scan-get-ka-manager-text: exact
+  tomcat/scan-get-ka-manager-text-serverinfo: exact
+  tomcat/scan-get-ka-manager-web-inf-web-xml: exact
+  tomcat/scan-get-ka-meta-inf-context-xml: exact
+  tomcat/scan-get-ka-phpmyadmin-index-php: exact
+  tomcat/scan-get-ka-phpmyadmin-slash: exact
+  tomcat/scan-get-ka-portal-account: exact
+  tomcat/scan-get-ka-portal-account-slash: exact
+  tomcat/scan-get-ka-portal-admin: exact
+  tomcat/scan-get-ka-portal-api: exact
+  tomcat/scan-get-ka-portal-api-users: exact
+  tomcat/scan-get-ka-portal-css: exact
+  tomcat/scan-get-ka-portal-css-slash: exact
+  tomcat/scan-get-ka-portal-env: exact
+  tomcat/scan-get-ka-portal-img-slash: exact
+  tomcat/scan-get-ka-portal-js-slash: exact
+  tomcat/scan-get-ka-portal-login-error-jsp: exact
+  tomcat/scan-get-ka-portal-missing-html: exact
+  tomcat/scan-get-ka-portal-web-inf-web-xml: exact
+  tomcat/scan-get-ka-robots-txt: exact
+  tomcat/scan-get-ka-server-status: exact
+  tomcat/scan-get-ka-shell-jsp: exact
+  tomcat/scan-get-ka-sitemap-xml: exact
+  tomcat/scan-get-ka-solr-slash: exact
+  tomcat/scan-get-ka-status: exact
+  tomcat/scan-get-ka-swagger-ui-html: exact
+  tomcat/scan-get-ka-test: exact
+  tomcat/scan-get-ka-test-jsp: exact
+  tomcat/scan-get-ka-upload: exact
+  tomcat/scan-get-ka-upload-jsp: exact
+  tomcat/scan-get-ka-v2-api-docs: exact
+  tomcat/scan-get-ka-web-config: exact
+  tomcat/scan-get-ka-web-inf-classes-slash: exact
+  tomcat/scan-get-ka-web-inf-web-xml: exact
+  tomcat/scan-get-ka-well-known-security-txt: exact
+  tomcat/scan-get-ka-wp-admin-slash: exact
+  tomcat/scan-get-ka-wp-login-php: exact
+  tomcat/scan-get-ka-xmlrpc-php: exact
   tomcat/scan-head-close-backup-tar-gz: exact
   tomcat/scan-head-close-backup-zip: exact
   tomcat/scan-head-close-db-sql: exact
@@ -1305,30 +1505,107 @@ tiers:
   tomcat/te-unknown: exact
   tomcat/tls-auth-00-admin: class
   tomcat/tls-auth-01-admin: class
-  tomcat/tls-auth-02-admin: class
+  tomcat/tls-auth-02-admin: exact
   tomcat/tls-auth-04-tomcat: class
-  tomcat/tls-auth-05-tomcat: class
+  tomcat/tls-auth-05-tomcat: exact
+  tomcat/tls-auth-08-manager: exact
   tomcat/tls-auth-10-absent: exact
+  tomcat/tls-auth-11-both: exact
+  tomcat/tls-auth-14-j2deployer: exact
   tomcat/tls-auth-bearer: class
   tomcat/tls-auth-empty: class
   tomcat/tls-auth-head-html: exact
   tomcat/tls-auth-host-manager: exact
+  tomcat/tls-auth-manager-html-list-02: exact
+  tomcat/tls-auth-manager-jmxproxy-slash-02: exact
   tomcat/tls-auth-manager-status-00: exact
+  tomcat/tls-auth-manager-status-02: exact
   tomcat/tls-auth-manager-text-list-00: exact
+  tomcat/tls-auth-manager-text-list-02: exact
   tomcat/tls-auth-post-html: exact
   tomcat/tls-auth-rand16-absent: class
   tomcat/tls-auth-rand16-close: class
-  tomcat/tls-auth-rand16-ka: class
+  tomcat/tls-auth-rand16-ka: exact
   tomcat/tls-auth-rand24-absent: class
   tomcat/tls-auth-rand24-close: class
-  tomcat/tls-auth-rand24-ka: class
+  tomcat/tls-auth-rand24-ka: exact
   tomcat/tls-auth-two-on-one-connection: exact
-  tomcat/tls-browser-docs-slash: exact
+  tomcat/tls-browser-docs-slash: class
   tomcat/tls-browser-favicon-ico: exact
-  tomcat/tls-browser-manager-html: class
+  tomcat/tls-browser-manager-html: exact
   tomcat/tls-browser-portal-login-jsp: exact
   tomcat/tls-browser-portal-slash: exact
   tomcat/tls-browser-root: exact
+  tomcat/tls-chunk-bad: exact
+  tomcat/tls-delete-close-portal-login-jsp: exact
+  tomcat/tls-deploy-put-ka-drawn: class
+  tomcat/tls-deploy-put-ka-none: class
+  tomcat/tls-deploy-put-ka-pair: class
+  tomcat/tls-deploy-war-ka-drawn: class
+  tomcat/tls-deploy-war-ka-none: class
+  tomcat/tls-deploy-war-ka-pair: class
+  tomcat/tls-drawn-delete-jsp-ka: parametric
+  tomcat/tls-drawn-put-jsp-ka: parametric
+  tomcat/tls-drawn-put-jsp-slash-ka: parametric
+  tomcat/tls-drawn-put-txt-ka: parametric
+  tomcat/tls-get-absent-10-asf-logo-wide-svg: exact
+  tomcat/tls-get-absent-10-bg-button-png: exact
+  tomcat/tls-get-absent-10-bg-middle-png: exact
+  tomcat/tls-get-absent-10-bg-nav-png: exact
+  tomcat/tls-get-absent-10-bg-upper-png: exact
+  tomcat/tls-get-absent-10-docs: exact
+  tomcat/tls-get-absent-10-docs-changelog-html: exact
+  tomcat/tls-get-absent-10-docs-index-html: exact
+  tomcat/tls-get-absent-10-docs-slash: exact
+  tomcat/tls-get-absent-10-examples: exact
+  tomcat/tls-get-absent-10-examples-index-html: exact
+  tomcat/tls-get-absent-10-examples-servlets-slash: exact
+  tomcat/tls-get-absent-10-examples-slash: exact
+  tomcat/tls-get-absent-10-favicon-ico: exact
+  tomcat/tls-get-absent-10-host-manager: exact
+  tomcat/tls-get-absent-10-host-manager-html: exact
+  tomcat/tls-get-absent-10-host-manager-slash: exact
+  tomcat/tls-get-absent-10-host-manager-text-list: exact
+  tomcat/tls-get-absent-10-index-jsp: exact
+  tomcat/tls-get-absent-10-manager: exact
+  tomcat/tls-get-absent-10-manager-css-manager-css: exact
+  tomcat/tls-get-absent-10-manager-html: exact
+  tomcat/tls-get-absent-10-manager-images-tomcat-svg: exact
+  tomcat/tls-get-absent-10-manager-jmxproxy-slash: exact
+  tomcat/tls-get-absent-10-manager-slash: exact
+  tomcat/tls-get-absent-10-manager-status: exact
+  tomcat/tls-get-absent-10-manager-text-list: exact
+  tomcat/tls-get-absent-10-nohost-docs-slash: exact
+  tomcat/tls-get-absent-10-nohost-examples-slash: exact
+  tomcat/tls-get-absent-10-nohost-favicon-ico: exact
+  tomcat/tls-get-absent-10-nohost-host-manager-html: exact
+  tomcat/tls-get-absent-10-nohost-index-jsp: exact
+  tomcat/tls-get-absent-10-nohost-manager-html: exact
+  tomcat/tls-get-absent-10-nohost-manager-slash: exact
+  tomcat/tls-get-absent-10-nohost-portal-account-orders-jsp: exact
+  tomcat/tls-get-absent-10-nohost-portal-login-jsp: exact
+  tomcat/tls-get-absent-10-nohost-portal-slash: exact
+  tomcat/tls-get-absent-10-nohost-release-notes-txt: exact
+  tomcat/tls-get-absent-10-nohost-robots-txt: exact
+  tomcat/tls-get-absent-10-nohost-root: exact
+  tomcat/tls-get-absent-10-nohost-tomcat-css: exact
+  tomcat/tls-get-absent-10-portal: exact
+  tomcat/tls-get-absent-10-portal-about-html: exact
+  tomcat/tls-get-absent-10-portal-api-products: exact
+  tomcat/tls-get-absent-10-portal-api-status: exact
+  tomcat/tls-get-absent-10-portal-contact-html: exact
+  tomcat/tls-get-absent-10-portal-css-site-css: exact
+  tomcat/tls-get-absent-10-portal-favicon-ico: exact
+  tomcat/tls-get-absent-10-portal-img-logo-svg: exact
+  tomcat/tls-get-absent-10-portal-index-jsp: exact
+  tomcat/tls-get-absent-10-portal-js-site-js: exact
+  tomcat/tls-get-absent-10-portal-login-jsp: exact
+  tomcat/tls-get-absent-10-portal-products-jsp: exact
+  tomcat/tls-get-absent-10-portal-slash: exact
+  tomcat/tls-get-absent-10-release-notes-txt: exact
+  tomcat/tls-get-absent-10-root: exact
+  tomcat/tls-get-absent-10-tomcat-css: exact
+  tomcat/tls-get-absent-10-tomcat-svg: exact
   tomcat/tls-get-absent-asf-logo-wide-svg: exact
   tomcat/tls-get-absent-bg-button-png: exact
   tomcat/tls-get-absent-bg-middle-png: exact
@@ -1348,6 +1625,8 @@ tiers:
   tomcat/tls-get-absent-host-manager-slash: exact
   tomcat/tls-get-absent-host-manager-text-list: exact
   tomcat/tls-get-absent-index-jsp: exact
+  tomcat/tls-get-absent-iphost-portal-account-orders-jsp: exact
+  tomcat/tls-get-absent-iphost-portal-login-jsp: exact
   tomcat/tls-get-absent-manager: exact
   tomcat/tls-get-absent-manager-css-manager-css: exact
   tomcat/tls-get-absent-manager-html: class
@@ -1396,6 +1675,7 @@ tiers:
   tomcat/tls-get-close-iphost-docs-slash: exact
   tomcat/tls-get-close-iphost-favicon-ico: exact
   tomcat/tls-get-close-iphost-manager-html: exact
+  tomcat/tls-get-close-iphost-portal-account-orders-jsp: exact
   tomcat/tls-get-close-iphost-portal-login-jsp: exact
   tomcat/tls-get-close-iphost-portal-slash: exact
   tomcat/tls-get-close-iphost-root: exact
@@ -1407,6 +1687,10 @@ tiers:
   tomcat/tls-get-close-manager-slash: exact
   tomcat/tls-get-close-manager-status: exact
   tomcat/tls-get-close-manager-text-list: exact
+  tomcat/tls-get-close-nohost-portal-account-orders-jsp: exact
+  tomcat/tls-get-close-nohost-portal-login-jsp: exact
+  tomcat/tls-get-close-otherhost-portal-account-orders-jsp: exact
+  tomcat/tls-get-close-otherhost-portal-login-jsp: exact
   tomcat/tls-get-close-portal: exact
   tomcat/tls-get-close-portal-about-html: exact
   tomcat/tls-get-close-portal-account-orders-jsp: exact
@@ -1425,6 +1709,65 @@ tiers:
   tomcat/tls-get-close-root: exact
   tomcat/tls-get-close-tomcat-css: exact
   tomcat/tls-get-close-tomcat-svg: exact
+  tomcat/tls-get-ka-10-asf-logo-wide-svg: exact
+  tomcat/tls-get-ka-10-bg-button-png: exact
+  tomcat/tls-get-ka-10-bg-middle-png: exact
+  tomcat/tls-get-ka-10-bg-nav-png: exact
+  tomcat/tls-get-ka-10-bg-upper-png: exact
+  tomcat/tls-get-ka-10-docs: exact
+  tomcat/tls-get-ka-10-docs-changelog-html: exact
+  tomcat/tls-get-ka-10-docs-index-html: exact
+  tomcat/tls-get-ka-10-docs-slash: exact
+  tomcat/tls-get-ka-10-examples: exact
+  tomcat/tls-get-ka-10-examples-index-html: exact
+  tomcat/tls-get-ka-10-examples-servlets-slash: exact
+  tomcat/tls-get-ka-10-examples-slash: exact
+  tomcat/tls-get-ka-10-favicon-ico: exact
+  tomcat/tls-get-ka-10-host-manager: exact
+  tomcat/tls-get-ka-10-host-manager-html: exact
+  tomcat/tls-get-ka-10-host-manager-slash: exact
+  tomcat/tls-get-ka-10-host-manager-text-list: exact
+  tomcat/tls-get-ka-10-index-jsp: exact
+  tomcat/tls-get-ka-10-manager: exact
+  tomcat/tls-get-ka-10-manager-css-manager-css: exact
+  tomcat/tls-get-ka-10-manager-html: exact
+  tomcat/tls-get-ka-10-manager-images-tomcat-svg: exact
+  tomcat/tls-get-ka-10-manager-jmxproxy-slash: exact
+  tomcat/tls-get-ka-10-manager-slash: exact
+  tomcat/tls-get-ka-10-manager-status: exact
+  tomcat/tls-get-ka-10-manager-text-list: exact
+  tomcat/tls-get-ka-10-nohost-docs-slash: exact
+  tomcat/tls-get-ka-10-nohost-examples-slash: exact
+  tomcat/tls-get-ka-10-nohost-favicon-ico: exact
+  tomcat/tls-get-ka-10-nohost-host-manager-html: exact
+  tomcat/tls-get-ka-10-nohost-index-jsp: exact
+  tomcat/tls-get-ka-10-nohost-manager-html: exact
+  tomcat/tls-get-ka-10-nohost-manager-slash: exact
+  tomcat/tls-get-ka-10-nohost-portal-account-orders-jsp: exact
+  tomcat/tls-get-ka-10-nohost-portal-login-jsp: exact
+  tomcat/tls-get-ka-10-nohost-portal-slash: exact
+  tomcat/tls-get-ka-10-nohost-release-notes-txt: exact
+  tomcat/tls-get-ka-10-nohost-robots-txt: exact
+  tomcat/tls-get-ka-10-nohost-root: exact
+  tomcat/tls-get-ka-10-nohost-tomcat-css: exact
+  tomcat/tls-get-ka-10-portal: exact
+  tomcat/tls-get-ka-10-portal-about-html: exact
+  tomcat/tls-get-ka-10-portal-account-orders-jsp: exact
+  tomcat/tls-get-ka-10-portal-api-products: exact
+  tomcat/tls-get-ka-10-portal-api-status: exact
+  tomcat/tls-get-ka-10-portal-contact-html: exact
+  tomcat/tls-get-ka-10-portal-css-site-css: exact
+  tomcat/tls-get-ka-10-portal-favicon-ico: exact
+  tomcat/tls-get-ka-10-portal-img-logo-svg: exact
+  tomcat/tls-get-ka-10-portal-index-jsp: exact
+  tomcat/tls-get-ka-10-portal-js-site-js: exact
+  tomcat/tls-get-ka-10-portal-login-jsp: exact
+  tomcat/tls-get-ka-10-portal-products-jsp: exact
+  tomcat/tls-get-ka-10-portal-slash: exact
+  tomcat/tls-get-ka-10-release-notes-txt: exact
+  tomcat/tls-get-ka-10-root: exact
+  tomcat/tls-get-ka-10-tomcat-css: exact
+  tomcat/tls-get-ka-10-tomcat-svg: exact
   tomcat/tls-get-ka-asf-logo-wide-svg: exact
   tomcat/tls-get-ka-bg-button-png: exact
   tomcat/tls-get-ka-bg-middle-png: exact
@@ -1433,7 +1776,7 @@ tiers:
   tomcat/tls-get-ka-docs: exact
   tomcat/tls-get-ka-docs-changelog-html: exact
   tomcat/tls-get-ka-docs-index-html: exact
-  tomcat/tls-get-ka-docs-slash: exact
+  tomcat/tls-get-ka-docs-slash: class
   tomcat/tls-get-ka-examples: exact
   tomcat/tls-get-ka-examples-index-html: exact
   tomcat/tls-get-ka-examples-servlets-slash: exact
@@ -1446,7 +1789,7 @@ tiers:
   tomcat/tls-get-ka-index-jsp: exact
   tomcat/tls-get-ka-manager: exact
   tomcat/tls-get-ka-manager-css-manager-css: exact
-  tomcat/tls-get-ka-manager-html: class
+  tomcat/tls-get-ka-manager-html: exact
   tomcat/tls-get-ka-manager-images-tomcat-svg: exact
   tomcat/tls-get-ka-manager-jmxproxy-slash: exact
   tomcat/tls-get-ka-manager-slash: exact
@@ -1456,7 +1799,7 @@ tiers:
   tomcat/tls-get-ka-portal-about-html: exact
   tomcat/tls-get-ka-portal-account-orders-jsp: exact
   tomcat/tls-get-ka-portal-api-products: exact
-  tomcat/tls-get-ka-portal-api-status: exact
+  tomcat/tls-get-ka-portal-api-status: class
   tomcat/tls-get-ka-portal-contact-html: exact
   tomcat/tls-get-ka-portal-css-site-css: exact
   tomcat/tls-get-ka-portal-favicon-ico: exact
@@ -1470,6 +1813,9 @@ tiers:
   tomcat/tls-get-ka-root: exact
   tomcat/tls-get-ka-tomcat-css: exact
   tomcat/tls-get-ka-tomcat-svg: exact
+  tomcat/tls-gzip-portal-login-jsp: exact
+  tomcat/tls-head-absent-portal-account-orders-jsp: failed
+  tomcat/tls-head-absent-portal-login-jsp: exact
   tomcat/tls-head-close-asf-logo-wide-svg: exact
   tomcat/tls-head-close-bg-button-png: exact
   tomcat/tls-head-close-bg-middle-png: exact
@@ -1515,6 +1861,19 @@ tiers:
   tomcat/tls-head-close-root: exact
   tomcat/tls-head-close-tomcat-css: exact
   tomcat/tls-head-close-tomcat-svg: exact
+  tomcat/tls-header-7900: exact
+  tomcat/tls-header-8300: exact
+  tomcat/tls-header-lines-100: exact
+  tomcat/tls-header-lines-101: exact
+  tomcat/tls-header-long: exact
+  tomcat/tls-host-add-ka-drawn: class
+  tomcat/tls-host-add-ka-none: class
+  tomcat/tls-host-add-ka-pair: class
+  tomcat/tls-jmxproxy-ka-drawn: class
+  tomcat/tls-jmxproxy-ka-none: class
+  tomcat/tls-jmxproxy-ka-pair: class
+  tomcat/tls-keepalive-idle-close: exact
+  tomcat/tls-keepalive-idle-open: exact
   tomcat/tls-login-account-0-absent: class
   tomcat/tls-login-account-0-close: class
   tomcat/tls-login-account-0-ka: class
@@ -1525,25 +1884,54 @@ tiers:
   tomcat/tls-login-drawn-long-absent: class
   tomcat/tls-login-drawn-long-close: class
   tomcat/tls-login-drawn-long-ka: class
+  tomcat/tls-login-empty-body: exact
   tomcat/tls-login-empty-both: class
   tomcat/tls-login-get-absent: exact
   tomcat/tls-login-get-close: exact
   tomcat/tls-login-get-ka: exact
+  tomcat/tls-login-head: exact
+  tomcat/tls-nmap-request-fourohfour: exact
+  tomcat/tls-nmap-request-options: exact
   tomcat/tls-on-http: failed
+  tomcat/tls-options-absent-portal-login-jsp: exact
   tomcat/tls-options-close-docs-slash: exact
   tomcat/tls-options-close-favicon-ico: exact
   tomcat/tls-options-close-manager-html: exact
   tomcat/tls-options-close-portal-login-jsp: exact
   tomcat/tls-options-close-portal-slash: exact
   tomcat/tls-options-close-root: exact
+  tomcat/tls-options-ka-docs-slash: exact
+  tomcat/tls-options-ka-favicon-ico: exact
+  tomcat/tls-options-ka-manager-html: exact
+  tomcat/tls-options-ka-portal-api-status: exact
+  tomcat/tls-options-ka-portal-css-site-css: exact
+  tomcat/tls-options-ka-portal-login-jsp: exact
+  tomcat/tls-options-ka-portal-slash: exact
+  tomcat/tls-options-ka-release-notes-txt: exact
+  tomcat/tls-options-ka-root: exact
+  tomcat/tls-partial-body: exact
+  tomcat/tls-partial-headers-close: failed
+  tomcat/tls-partial-headers-open: failed
+  tomcat/tls-partial-request-line-open: failed
+  tomcat/tls-patch-close-portal-login-jsp: exact
   tomcat/tls-port-ehlo: skipped
   tomcat/tls-port-rtsp: skipped
+  tomcat/tls-post-absent-portal-login-jsp: exact
   tomcat/tls-post-close-docs-slash: exact
   tomcat/tls-post-close-favicon-ico: exact
   tomcat/tls-post-close-manager-html: exact
   tomcat/tls-post-close-portal-login-jsp: exact
   tomcat/tls-post-close-portal-slash: exact
   tomcat/tls-post-close-root: exact
+  tomcat/tls-post-ka-docs-slash: exact
+  tomcat/tls-post-ka-favicon-ico: exact
+  tomcat/tls-post-ka-manager-html: exact
+  tomcat/tls-post-ka-portal-api-status: exact
+  tomcat/tls-post-ka-portal-css-site-css: exact
+  tomcat/tls-post-ka-portal-login-jsp: exact
+  tomcat/tls-post-ka-portal-slash: exact
+  tomcat/tls-post-ka-release-notes-txt: exact
+  tomcat/tls-post-ka-root: exact
   tomcat/tls-protected-absent-portal-account-invoices-jsp: exact
   tomcat/tls-protected-absent-portal-account-orders-jsp: exact
   tomcat/tls-protected-absent-portal-account-slash: exact
@@ -1558,6 +1946,49 @@ tiers:
   tomcat/tls-protected-stale-portal-account-invoices-jsp: exact
   tomcat/tls-protected-stale-portal-account-orders-jsp: exact
   tomcat/tls-protected-stale-portal-account-slash: exact
+  tomcat/tls-proxy-connect-10: exact
+  tomcat/tls-proxy-get-external: exact
+  tomcat/tls-proxy-head-external: exact
+  tomcat/tls-proxy-nmap-connect-history: exact
+  tomcat/tls-proxy-nmap-connect-wikipedia: exact
+  tomcat/tls-proxy-nmap-get-google: exact
+  tomcat/tls-proxy-nmap-get-history: exact
+  tomcat/tls-proxy-nmap-get-wikipedia: exact
+  tomcat/tls-proxy-nmap-head-google: exact
+  tomcat/tls-proxy-nmap-head-wikipedia: exact
+  tomcat/tls-put-close-portal-login-jsp: exact
+  tomcat/tls-query-get-ka-pair-docs-slash: class
+  tomcat/tls-query-get-ka-pair-favicon-ico: parametric
+  tomcat/tls-query-get-ka-pair-index-jsp: parametric
+  tomcat/tls-query-get-ka-pair-manager-html: parametric
+  tomcat/tls-query-get-ka-pair-portal-about-html: parametric
+  tomcat/tls-query-get-ka-pair-portal-api-status: class
+  tomcat/tls-query-get-ka-pair-portal-css-site-css: parametric
+  tomcat/tls-query-get-ka-pair-portal-slash: parametric
+  tomcat/tls-query-get-ka-pair-root: parametric
+  tomcat/tls-query-get-ka-pair-tomcat-css: parametric
+  tomcat/tls-query-get-ka-word-docs-slash: class
+  tomcat/tls-query-get-ka-word-favicon-ico: parametric
+  tomcat/tls-query-get-ka-word-index-jsp: parametric
+  tomcat/tls-query-get-ka-word-manager-html: parametric
+  tomcat/tls-query-get-ka-word-portal-about-html: parametric
+  tomcat/tls-query-get-ka-word-portal-api-status: class
+  tomcat/tls-query-get-ka-word-portal-css-site-css: parametric
+  tomcat/tls-query-get-ka-word-portal-slash: parametric
+  tomcat/tls-query-get-ka-word-root: parametric
+  tomcat/tls-query-get-ka-word-tomcat-css: parametric
+  tomcat/tls-rand-get-ka-docs: parametric
+  tomcat/tls-rand-get-ka-examples: parametric
+  tomcat/tls-rand-get-ka-host: parametric
+  tomcat/tls-rand-get-ka-html: parametric
+  tomcat/tls-rand-get-ka-jsp: parametric
+  tomcat/tls-rand-get-ka-manager: parametric
+  tomcat/tls-rand-get-ka-php: parametric
+  tomcat/tls-rand-get-ka-plain: parametric
+  tomcat/tls-rand-get-ka-portal: parametric
+  tomcat/tls-rand-get-ka-slash: parametric
+  tomcat/tls-referer-css: exact
+  tomcat/tls-scan-get-absent-10-index-html: exact
   tomcat/tls-scan-get-absent-actuator-health: exact
   tomcat/tls-scan-get-absent-admin-slash: exact
   tomcat/tls-scan-get-absent-api-v1-users: exact
@@ -1602,29 +2033,101 @@ tiers:
   tomcat/tls-scan-get-close-test-jsp: exact
   tomcat/tls-scan-get-close-web-inf-web-xml: exact
   tomcat/tls-scan-get-close-wp-login-php: exact
+  tomcat/tls-scan-get-ka-10-index-html: exact
+  tomcat/tls-scan-get-ka-actuator: exact
   tomcat/tls-scan-get-ka-actuator-health: exact
+  tomcat/tls-scan-get-ka-admin: exact
+  tomcat/tls-scan-get-ka-admin-index-html: exact
   tomcat/tls-scan-get-ka-admin-slash: exact
+  tomcat/tls-scan-get-ka-administrator-slash: exact
+  tomcat/tls-scan-get-ka-api: exact
   tomcat/tls-scan-get-ka-api-v1-users: exact
+  tomcat/tls-scan-get-ka-apple-touch-icon-png: exact
+  tomcat/tls-scan-get-ka-backup-tar-gz: exact
   tomcat/tls-scan-get-ka-backup-zip: exact
+  tomcat/tls-scan-get-ka-boaform-admin-formlogin: exact
+  tomcat/tls-scan-get-ka-cgi-bin-luci: exact
+  tomcat/tls-scan-get-ka-cmd-jsp: exact
+  tomcat/tls-scan-get-ka-config-json: exact
+  tomcat/tls-scan-get-ka-console-slash: exact
+  tomcat/tls-scan-get-ka-db-sql: exact
+  tomcat/tls-scan-get-ka-docs-api-index-html: exact
+  tomcat/tls-scan-get-ka-docs-api-slash: exact
+  tomcat/tls-scan-get-ka-docs-appdev-slash: exact
+  tomcat/tls-scan-get-ka-docs-config-http-html: exact
+  tomcat/tls-scan-get-ka-docs-config-slash: exact
+  tomcat/tls-scan-get-ka-docs-manager-howto-html: exact
   tomcat/tls-scan-get-ka-docs-release-notes-txt: exact
+  tomcat/tls-scan-get-ka-ds-store: exact
   tomcat/tls-scan-get-ka-env: exact
+  tomcat/tls-scan-get-ka-examples-jsp-index-html: exact
+  tomcat/tls-scan-get-ka-examples-jsp-snp-snoop-jsp: exact
+  tomcat/tls-scan-get-ka-examples-servlets-servlet-helloworldexample: exact
+  tomcat/tls-scan-get-ka-examples-websocket-index-xhtml: exact
   tomcat/tls-scan-get-ka-favicon-png: exact
   tomcat/tls-scan-get-ka-git-config: exact
+  tomcat/tls-scan-get-ka-git-head: exact
+  tomcat/tls-scan-get-ka-hnap1: exact
+  tomcat/tls-scan-get-ka-host-manager-html-add: exact
+  tomcat/tls-scan-get-ka-htaccess: exact
+  tomcat/tls-scan-get-ka-index-html: exact
   tomcat/tls-scan-get-ka-index-php: exact
+  tomcat/tls-scan-get-ka-jenkins-slash: exact
+  tomcat/tls-scan-get-ka-login: exact
+  tomcat/tls-scan-get-ka-login-php: exact
+  tomcat/tls-scan-get-ka-manager-html-list: exact
+  tomcat/tls-scan-get-ka-manager-html-upload: exact
+  tomcat/tls-scan-get-ka-manager-images-slash: exact
+  tomcat/tls-scan-get-ka-manager-index-jsp: exact
+  tomcat/tls-scan-get-ka-manager-jmxproxy: exact
   tomcat/tls-scan-get-ka-manager-missing-html: exact
+  tomcat/tls-scan-get-ka-manager-status-all: exact
+  tomcat/tls-scan-get-ka-manager-text: exact
   tomcat/tls-scan-get-ka-manager-text-serverinfo: exact
+  tomcat/tls-scan-get-ka-manager-web-inf-web-xml: exact
+  tomcat/tls-scan-get-ka-meta-inf-context-xml: exact
+  tomcat/tls-scan-get-ka-phpmyadmin-index-php: exact
   tomcat/tls-scan-get-ka-phpmyadmin-slash: exact
   tomcat/tls-scan-get-ka-portal-account: exact
+  tomcat/tls-scan-get-ka-portal-account-slash: exact
+  tomcat/tls-scan-get-ka-portal-admin: exact
+  tomcat/tls-scan-get-ka-portal-api: exact
+  tomcat/tls-scan-get-ka-portal-api-users: exact
   tomcat/tls-scan-get-ka-portal-css: exact
+  tomcat/tls-scan-get-ka-portal-css-slash: exact
+  tomcat/tls-scan-get-ka-portal-env: exact
+  tomcat/tls-scan-get-ka-portal-img-slash: exact
+  tomcat/tls-scan-get-ka-portal-js-slash: exact
+  tomcat/tls-scan-get-ka-portal-login-error-jsp: exact
   tomcat/tls-scan-get-ka-portal-missing-html: exact
+  tomcat/tls-scan-get-ka-portal-web-inf-web-xml: exact
   tomcat/tls-scan-get-ka-robots-txt: exact
   tomcat/tls-scan-get-ka-server-status: exact
   tomcat/tls-scan-get-ka-shell-jsp: exact
   tomcat/tls-scan-get-ka-sitemap-xml: exact
+  tomcat/tls-scan-get-ka-solr-slash: exact
+  tomcat/tls-scan-get-ka-status: exact
+  tomcat/tls-scan-get-ka-swagger-ui-html: exact
+  tomcat/tls-scan-get-ka-test: exact
   tomcat/tls-scan-get-ka-test-jsp: exact
+  tomcat/tls-scan-get-ka-upload: exact
+  tomcat/tls-scan-get-ka-upload-jsp: exact
+  tomcat/tls-scan-get-ka-v2-api-docs: exact
+  tomcat/tls-scan-get-ka-web-config: exact
+  tomcat/tls-scan-get-ka-web-inf-classes-slash: exact
   tomcat/tls-scan-get-ka-web-inf-web-xml: exact
+  tomcat/tls-scan-get-ka-well-known-security-txt: exact
+  tomcat/tls-scan-get-ka-wp-admin-slash: exact
   tomcat/tls-scan-get-ka-wp-login-php: exact
+  tomcat/tls-scan-get-ka-xmlrpc-php: exact
   tomcat/tls-session-login-flow: exact
+  tomcat/tls-trace-close-portal-login-jsp: exact
+  tomcat/tls-uri-7900: exact
+  tomcat/tls-uri-8300: exact
+  tomcat/tls-uri-long: exact
+  tomcat/tls-war-upload-ka-drawn: exact
+  tomcat/tls-war-upload-ka-none: exact
+  tomcat/tls-war-upload-ka-pair: exact
   tomcat/trace-close-docs-slash: exact
   tomcat/trace-close-favicon-ico: exact
   tomcat/trace-close-manager-html: exact
@@ -1660,3 +2163,12 @@ tiers:
   tomcat/uri-trailing-dot: exact
   tomcat/uri-upper: exact
   tomcat/uri-utf8: exact
+  tomcat/war-upload-absent-drawn: class
+  tomcat/war-upload-absent-none: class
+  tomcat/war-upload-absent-pair: class
+  tomcat/war-upload-close-drawn: class
+  tomcat/war-upload-close-none: class
+  tomcat/war-upload-close-pair: class
+  tomcat/war-upload-ka-drawn: class
+  tomcat/war-upload-ka-none: class
+  tomcat/war-upload-ka-pair: class

@@ -19,6 +19,12 @@ probes:
     steps:
       - send: 'GET /?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-pair-root
+    description: "GET / with a query nobody knows (pair), Connection ka"
+    tags: [query, "class:root"]
+    steps:
+      - send: 'GET /?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-get-absent-word-root
     description: "GET / with a query nobody knows (word), Connection absent"
     tags: [query, "class:root"]
@@ -30,6 +36,12 @@ probes:
     tags: [query, "class:root"]
     steps:
       - send: 'GET /?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-word-root
+    description: "GET / with a query nobody knows (word), Connection ka"
+    tags: [query, "class:root"]
+    steps:
+      - send: 'GET /?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-head-close-root
     description: "HEAD / with a query"
@@ -49,6 +61,12 @@ probes:
     steps:
       - send: 'GET /index.jsp?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-pair-index-jsp
+    description: "GET /index.jsp with a query nobody knows (pair), Connection ka"
+    tags: [query]
+    steps:
+      - send: 'GET /index.jsp?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-get-absent-word-index-jsp
     description: "GET /index.jsp with a query nobody knows (word), Connection absent"
     tags: [query]
@@ -60,6 +78,12 @@ probes:
     tags: [query]
     steps:
       - send: 'GET /index.jsp?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-word-index-jsp
+    description: "GET /index.jsp with a query nobody knows (word), Connection ka"
+    tags: [query]
+    steps:
+      - send: 'GET /index.jsp?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-head-close-index-jsp
     description: "HEAD /index.jsp with a query"
@@ -79,6 +103,12 @@ probes:
     steps:
       - send: 'GET /favicon.ico?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-pair-favicon-ico
+    description: "GET /favicon.ico with a query nobody knows (pair), Connection ka"
+    tags: [query, "class:icon"]
+    steps:
+      - send: 'GET /favicon.ico?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-get-absent-word-favicon-ico
     description: "GET /favicon.ico with a query nobody knows (word), Connection absent"
     tags: [query, "class:icon"]
@@ -90,6 +120,12 @@ probes:
     tags: [query, "class:icon"]
     steps:
       - send: 'GET /favicon.ico?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-word-favicon-ico
+    description: "GET /favicon.ico with a query nobody knows (word), Connection ka"
+    tags: [query, "class:icon"]
+    steps:
+      - send: 'GET /favicon.ico?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-head-close-favicon-ico
     description: "HEAD /favicon.ico with a query"
@@ -109,6 +145,12 @@ probes:
     steps:
       - send: 'GET /tomcat.css?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-pair-tomcat-css
+    description: "GET /tomcat.css with a query nobody knows (pair), Connection ka"
+    tags: [query]
+    steps:
+      - send: 'GET /tomcat.css?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-get-absent-word-tomcat-css
     description: "GET /tomcat.css with a query nobody knows (word), Connection absent"
     tags: [query]
@@ -120,6 +162,12 @@ probes:
     tags: [query]
     steps:
       - send: 'GET /tomcat.css?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-word-tomcat-css
+    description: "GET /tomcat.css with a query nobody knows (word), Connection ka"
+    tags: [query]
+    steps:
+      - send: 'GET /tomcat.css?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-head-close-tomcat-css
     description: "HEAD /tomcat.css with a query"
@@ -139,6 +187,12 @@ probes:
     steps:
       - send: 'GET /portal/?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-pair-portal-slash
+    description: "GET /portal/ with a query nobody knows (pair), Connection ka"
+    tags: [query, "class:portal-home"]
+    steps:
+      - send: 'GET /portal/?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-get-absent-word-portal-slash
     description: "GET /portal/ with a query nobody knows (word), Connection absent"
     tags: [query, "class:portal-home"]
@@ -150,6 +204,12 @@ probes:
     tags: [query, "class:portal-home"]
     steps:
       - send: 'GET /portal/?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-word-portal-slash
+    description: "GET /portal/ with a query nobody knows (word), Connection ka"
+    tags: [query, "class:portal-home"]
+    steps:
+      - send: 'GET /portal/?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-head-close-portal-slash
     description: "HEAD /portal/ with a query"
@@ -169,6 +229,12 @@ probes:
     steps:
       - send: 'GET /portal/about.html?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-pair-portal-about-html
+    description: "GET /portal/about.html with a query nobody knows (pair), Connection ka"
+    tags: [query]
+    steps:
+      - send: 'GET /portal/about.html?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-get-absent-word-portal-about-html
     description: "GET /portal/about.html with a query nobody knows (word), Connection absent"
     tags: [query]
@@ -180,6 +246,12 @@ probes:
     tags: [query]
     steps:
       - send: 'GET /portal/about.html?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-word-portal-about-html
+    description: "GET /portal/about.html with a query nobody knows (word), Connection ka"
+    tags: [query]
+    steps:
+      - send: 'GET /portal/about.html?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-head-close-portal-about-html
     description: "HEAD /portal/about.html with a query"
@@ -199,6 +271,12 @@ probes:
     steps:
       - send: 'GET /portal/css/site.css?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-pair-portal-css-site-css
+    description: "GET /portal/css/site.css with a query nobody knows (pair), Connection ka"
+    tags: [query]
+    steps:
+      - send: 'GET /portal/css/site.css?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-get-absent-word-portal-css-site-css
     description: "GET /portal/css/site.css with a query nobody knows (word), Connection absent"
     tags: [query]
@@ -210,6 +288,12 @@ probes:
     tags: [query]
     steps:
       - send: 'GET /portal/css/site.css?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-word-portal-css-site-css
+    description: "GET /portal/css/site.css with a query nobody knows (word), Connection ka"
+    tags: [query]
+    steps:
+      - send: 'GET /portal/css/site.css?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-head-close-portal-css-site-css
     description: "HEAD /portal/css/site.css with a query"
@@ -229,6 +313,12 @@ probes:
     steps:
       - send: 'GET /manager/html?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-pair-manager-html
+    description: "GET /manager/html with a query nobody knows (pair), Connection ka"
+    tags: [query, "class:manager-html"]
+    steps:
+      - send: 'GET /manager/html?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-get-absent-word-manager-html
     description: "GET /manager/html with a query nobody knows (word), Connection absent"
     tags: [query, "class:manager-html"]
@@ -240,6 +330,12 @@ probes:
     tags: [query, "class:manager-html"]
     steps:
       - send: 'GET /manager/html?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-word-manager-html
+    description: "GET /manager/html with a query nobody knows (word), Connection ka"
+    tags: [query, "class:manager-html"]
+    steps:
+      - send: 'GET /manager/html?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-head-close-manager-html
     description: "HEAD /manager/html with a query"
@@ -259,6 +355,12 @@ probes:
     steps:
       - send: 'GET /docs/?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-pair-docs-slash
+    description: "GET /docs/ with a query nobody knows (pair), Connection ka"
+    tags: [query, "class:forbidden"]
+    steps:
+      - send: 'GET /docs/?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-get-absent-word-docs-slash
     description: "GET /docs/ with a query nobody knows (word), Connection absent"
     tags: [query, "class:forbidden"]
@@ -270,6 +372,12 @@ probes:
     tags: [query, "class:forbidden"]
     steps:
       - send: 'GET /docs/?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-word-docs-slash
+    description: "GET /docs/ with a query nobody knows (word), Connection ka"
+    tags: [query, "class:forbidden"]
+    steps:
+      - send: 'GET /docs/?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-head-close-docs-slash
     description: "HEAD /docs/ with a query"
@@ -289,6 +397,12 @@ probes:
     steps:
       - send: 'GET /portal/api/status?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-pair-portal-api-status
+    description: "GET /portal/api/status with a query nobody knows (pair), Connection ka"
+    tags: [query, "class:api"]
+    steps:
+      - send: 'GET /portal/api/status?{{rand.alnum:3}}={{rand.digits:4}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-get-absent-word-portal-api-status
     description: "GET /portal/api/status with a query nobody knows (word), Connection absent"
     tags: [query, "class:api"]
@@ -300,6 +414,12 @@ probes:
     tags: [query, "class:api"]
     steps:
       - send: 'GET /portal/api/status?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: query-get-ka-word-portal-api-status
+    description: "GET /portal/api/status with a query nobody knows (word), Connection ka"
+    tags: [query, "class:api"]
+    steps:
+      - send: 'GET /portal/api/status?{{rand.hex:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: query-head-close-portal-api-status
     description: "HEAD /portal/api/status with a query"

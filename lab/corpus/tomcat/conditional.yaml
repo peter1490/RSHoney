@@ -119,6 +119,22 @@ probes:
       - recv: { until: "idle", idle_ms: 900, timeout_ms: 8000, extract: { etag: "(?mi)^ETag:[ \\t]*((?:W/)?\"[^\"\\r\\n]*\")" } }
       - send: 'GET /favicon.ico HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nIf-Match: "other"\r\nConnection: close\r\n\r\n'
       - recv: { until: "close", timeout_ms: 10000 }
+  - id: inm-list-favicon-ico
+    description: "/favicon.ico: If-None-Match a list holding the returned ETag"
+    tags: [conditional, keepalive]
+    steps:
+      - send: 'GET /favicon.ico HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 900, timeout_ms: 8000, extract: { etag: "(?mi)^ETag:[ \\t]*((?:W/)?\"[^\"\\r\\n]*\")" } }
+      - send: 'GET /favicon.ico HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nIf-None-Match: "a", {{var.etag}}\r\nConnection: close\r\n\r\n'
+      - recv: { until: "close", timeout_ms: 10000 }
+  - id: inm-star-favicon-ico
+    description: "/favicon.ico: If-None-Match *"
+    tags: [conditional, keepalive]
+    steps:
+      - send: 'GET /favicon.ico HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 900, timeout_ms: 8000, extract: { etag: "(?mi)^ETag:[ \\t]*((?:W/)?\"[^\"\\r\\n]*\")" } }
+      - send: 'GET /favicon.ico HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nIf-None-Match: *\r\nConnection: close\r\n\r\n'
+      - recv: { until: "close", timeout_ms: 10000 }
   - id: ims-past-favicon-ico
     description: "/favicon.ico: If-Modified-Since long ago"
     tags: [conditional]
@@ -146,6 +162,22 @@ probes:
       - send: 'GET /portal/css/site.css HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 900, timeout_ms: 8000, extract: { etag: "(?mi)^ETag:[ \\t]*((?:W/)?\"[^\"\\r\\n]*\")" } }
       - send: 'GET /portal/css/site.css HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nIf-Match: "other"\r\nConnection: close\r\n\r\n'
+      - recv: { until: "close", timeout_ms: 10000 }
+  - id: inm-list-portal-css-site-css
+    description: "/portal/css/site.css: If-None-Match a list holding the returned ETag"
+    tags: [conditional, keepalive]
+    steps:
+      - send: 'GET /portal/css/site.css HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 900, timeout_ms: 8000, extract: { etag: "(?mi)^ETag:[ \\t]*((?:W/)?\"[^\"\\r\\n]*\")" } }
+      - send: 'GET /portal/css/site.css HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nIf-None-Match: "a", {{var.etag}}\r\nConnection: close\r\n\r\n'
+      - recv: { until: "close", timeout_ms: 10000 }
+  - id: inm-star-portal-css-site-css
+    description: "/portal/css/site.css: If-None-Match *"
+    tags: [conditional, keepalive]
+    steps:
+      - send: 'GET /portal/css/site.css HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 900, timeout_ms: 8000, extract: { etag: "(?mi)^ETag:[ \\t]*((?:W/)?\"[^\"\\r\\n]*\")" } }
+      - send: 'GET /portal/css/site.css HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nIf-None-Match: *\r\nConnection: close\r\n\r\n'
       - recv: { until: "close", timeout_ms: 10000 }
   - id: ims-past-portal-css-site-css
     description: "/portal/css/site.css: If-Modified-Since long ago"

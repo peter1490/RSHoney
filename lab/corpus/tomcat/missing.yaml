@@ -19,6 +19,12 @@ probes:
     steps:
       - send: 'GET /robots.txt HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-robots-txt
+    description: "GET /robots.txt, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /robots.txt HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-sitemap-xml
     description: "GET /sitemap.xml"
     tags: [scanner]
@@ -30,6 +36,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /sitemap.xml HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-sitemap-xml
+    description: "GET /sitemap.xml, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /sitemap.xml HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-well-known-security-txt
     description: "GET /.well-known/security.txt"
@@ -43,6 +55,12 @@ probes:
     steps:
       - send: 'GET /.well-known/security.txt HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-well-known-security-txt
+    description: "GET /.well-known/security.txt, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /.well-known/security.txt HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-env
     description: "GET /.env"
     tags: [scanner]
@@ -54,6 +72,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /.env HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-env
+    description: "GET /.env, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /.env HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-git-config
     description: "GET /.git/config"
@@ -67,6 +91,12 @@ probes:
     steps:
       - send: 'GET /.git/config HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-git-config
+    description: "GET /.git/config, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /.git/config HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-git-head
     description: "GET /.git/HEAD"
     tags: [scanner]
@@ -78,6 +108,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /.git/HEAD HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-git-head
+    description: "GET /.git/HEAD, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /.git/HEAD HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-htaccess
     description: "GET /.htaccess"
@@ -91,6 +127,12 @@ probes:
     steps:
       - send: 'GET /.htaccess HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-htaccess
+    description: "GET /.htaccess, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /.htaccess HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-ds-store
     description: "GET /.DS_Store"
     tags: [scanner]
@@ -102,6 +144,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /.DS_Store HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-ds-store
+    description: "GET /.DS_Store, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /.DS_Store HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-web-config
     description: "GET /web.config"
@@ -115,6 +163,12 @@ probes:
     steps:
       - send: 'GET /web.config HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-web-config
+    description: "GET /web.config, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /web.config HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-backup-zip
     description: "GET /backup.zip"
     tags: [scanner]
@@ -126,6 +180,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /backup.zip HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-backup-zip
+    description: "GET /backup.zip, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /backup.zip HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-backup-tar-gz
     description: "GET /backup.tar.gz"
@@ -139,6 +199,12 @@ probes:
     steps:
       - send: 'GET /backup.tar.gz HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-backup-tar-gz
+    description: "GET /backup.tar.gz, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /backup.tar.gz HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-db-sql
     description: "GET /db.sql"
     tags: [scanner]
@@ -150,6 +216,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /db.sql HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-db-sql
+    description: "GET /db.sql, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /db.sql HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-config-json
     description: "GET /config.json"
@@ -163,6 +235,12 @@ probes:
     steps:
       - send: 'GET /config.json HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-config-json
+    description: "GET /config.json, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /config.json HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-admin
     description: "GET /admin"
     tags: [scanner]
@@ -174,6 +252,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /admin HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-admin
+    description: "GET /admin, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /admin HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-admin-slash
     description: "GET /admin/"
@@ -187,6 +271,12 @@ probes:
     steps:
       - send: 'GET /admin/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-admin-slash
+    description: "GET /admin/, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /admin/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-admin-index-html
     description: "GET /admin/index.html"
     tags: [scanner]
@@ -198,6 +288,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /admin/index.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-admin-index-html
+    description: "GET /admin/index.html, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /admin/index.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-administrator-slash
     description: "GET /administrator/"
@@ -211,6 +307,12 @@ probes:
     steps:
       - send: 'GET /administrator/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-administrator-slash
+    description: "GET /administrator/, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /administrator/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-login
     description: "GET /login"
     tags: [scanner]
@@ -222,6 +324,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /login HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-login
+    description: "GET /login, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /login HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-login-php
     description: "GET /login.php"
@@ -235,6 +343,12 @@ probes:
     steps:
       - send: 'GET /login.php HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-login-php
+    description: "GET /login.php, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /login.php HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-wp-login-php
     description: "GET /wp-login.php"
     tags: [scanner]
@@ -246,6 +360,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /wp-login.php HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-wp-login-php
+    description: "GET /wp-login.php, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /wp-login.php HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-wp-admin-slash
     description: "GET /wp-admin/"
@@ -259,6 +379,12 @@ probes:
     steps:
       - send: 'GET /wp-admin/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-wp-admin-slash
+    description: "GET /wp-admin/, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /wp-admin/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-xmlrpc-php
     description: "GET /xmlrpc.php"
     tags: [scanner]
@@ -270,6 +396,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /xmlrpc.php HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-xmlrpc-php
+    description: "GET /xmlrpc.php, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /xmlrpc.php HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-phpmyadmin-slash
     description: "GET /phpmyadmin/"
@@ -283,6 +415,12 @@ probes:
     steps:
       - send: 'GET /phpmyadmin/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-phpmyadmin-slash
+    description: "GET /phpmyadmin/, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /phpmyadmin/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-phpmyadmin-index-php
     description: "GET /phpmyadmin/index.php"
     tags: [scanner]
@@ -294,6 +432,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /phpmyadmin/index.php HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-phpmyadmin-index-php
+    description: "GET /phpmyadmin/index.php, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /phpmyadmin/index.php HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-server-status
     description: "GET /server-status"
@@ -307,6 +451,12 @@ probes:
     steps:
       - send: 'GET /server-status HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-server-status
+    description: "GET /server-status, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /server-status HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-status
     description: "GET /status"
     tags: [scanner]
@@ -318,6 +468,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /status HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-status
+    description: "GET /status, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /status HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-console-slash
     description: "GET /console/"
@@ -331,6 +487,12 @@ probes:
     steps:
       - send: 'GET /console/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-console-slash
+    description: "GET /console/, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /console/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-actuator
     description: "GET /actuator"
     tags: [scanner]
@@ -342,6 +504,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /actuator HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-actuator
+    description: "GET /actuator, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /actuator HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-actuator-health
     description: "GET /actuator/health"
@@ -355,6 +523,12 @@ probes:
     steps:
       - send: 'GET /actuator/health HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-actuator-health
+    description: "GET /actuator/health, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /actuator/health HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-solr-slash
     description: "GET /solr/"
     tags: [scanner]
@@ -366,6 +540,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /solr/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-solr-slash
+    description: "GET /solr/, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /solr/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-jenkins-slash
     description: "GET /jenkins/"
@@ -379,6 +559,12 @@ probes:
     steps:
       - send: 'GET /jenkins/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-jenkins-slash
+    description: "GET /jenkins/, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /jenkins/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-api
     description: "GET /api"
     tags: [scanner]
@@ -390,6 +576,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /api HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-api
+    description: "GET /api, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /api HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-api-v1-users
     description: "GET /api/v1/users"
@@ -403,6 +595,12 @@ probes:
     steps:
       - send: 'GET /api/v1/users HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-api-v1-users
+    description: "GET /api/v1/users, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /api/v1/users HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-swagger-ui-html
     description: "GET /swagger-ui.html"
     tags: [scanner]
@@ -414,6 +612,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /swagger-ui.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-swagger-ui-html
+    description: "GET /swagger-ui.html, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /swagger-ui.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-v2-api-docs
     description: "GET /v2/api-docs"
@@ -427,6 +631,12 @@ probes:
     steps:
       - send: 'GET /v2/api-docs HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-v2-api-docs
+    description: "GET /v2/api-docs, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /v2/api-docs HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-cgi-bin-luci
     description: "GET /cgi-bin/luci"
     tags: [scanner]
@@ -438,6 +648,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /cgi-bin/luci HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-cgi-bin-luci
+    description: "GET /cgi-bin/luci, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /cgi-bin/luci HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-boaform-admin-formlogin
     description: "GET /boaform/admin/formLogin"
@@ -451,6 +667,12 @@ probes:
     steps:
       - send: 'GET /boaform/admin/formLogin HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-boaform-admin-formlogin
+    description: "GET /boaform/admin/formLogin, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /boaform/admin/formLogin HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-hnap1
     description: "GET /HNAP1"
     tags: [scanner]
@@ -462,6 +684,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /HNAP1 HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-hnap1
+    description: "GET /HNAP1, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /HNAP1 HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-favicon-png
     description: "GET /favicon.png"
@@ -475,6 +703,12 @@ probes:
     steps:
       - send: 'GET /favicon.png HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-favicon-png
+    description: "GET /favicon.png, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /favicon.png HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-apple-touch-icon-png
     description: "GET /apple-touch-icon.png"
     tags: [scanner]
@@ -486,6 +720,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /apple-touch-icon.png HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-apple-touch-icon-png
+    description: "GET /apple-touch-icon.png, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /apple-touch-icon.png HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-index-html
     description: "GET /index.html"
@@ -499,6 +739,12 @@ probes:
     steps:
       - send: 'GET /index.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-index-html
+    description: "GET /index.html, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /index.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-index-php
     description: "GET /index.php"
     tags: [scanner]
@@ -510,6 +756,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /index.php HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-index-php
+    description: "GET /index.php, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /index.php HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-test
     description: "GET /test"
@@ -523,6 +775,12 @@ probes:
     steps:
       - send: 'GET /test HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-test
+    description: "GET /test, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /test HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-test-jsp
     description: "GET /test.jsp"
     tags: [scanner]
@@ -534,6 +792,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /test.jsp HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-test-jsp
+    description: "GET /test.jsp, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /test.jsp HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-shell-jsp
     description: "GET /shell.jsp"
@@ -547,6 +811,12 @@ probes:
     steps:
       - send: 'GET /shell.jsp HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-shell-jsp
+    description: "GET /shell.jsp, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /shell.jsp HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-cmd-jsp
     description: "GET /cmd.jsp"
     tags: [scanner]
@@ -558,6 +828,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /cmd.jsp HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-cmd-jsp
+    description: "GET /cmd.jsp, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /cmd.jsp HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-upload
     description: "GET /upload"
@@ -571,6 +847,12 @@ probes:
     steps:
       - send: 'GET /upload HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-upload
+    description: "GET /upload, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /upload HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-upload-jsp
     description: "GET /upload.jsp"
     tags: [scanner]
@@ -582,6 +864,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /upload.jsp HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-upload-jsp
+    description: "GET /upload.jsp, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /upload.jsp HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-web-inf-web-xml
     description: "GET /WEB-INF/web.xml"
@@ -595,6 +883,12 @@ probes:
     steps:
       - send: 'GET /WEB-INF/web.xml HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-web-inf-web-xml
+    description: "GET /WEB-INF/web.xml, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /WEB-INF/web.xml HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-meta-inf-context-xml
     description: "GET /META-INF/context.xml"
     tags: [scanner]
@@ -606,6 +900,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /META-INF/context.xml HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-meta-inf-context-xml
+    description: "GET /META-INF/context.xml, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /META-INF/context.xml HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-web-inf-classes-slash
     description: "GET /WEB-INF/classes/"
@@ -619,6 +919,12 @@ probes:
     steps:
       - send: 'GET /WEB-INF/classes/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-web-inf-classes-slash
+    description: "GET /WEB-INF/classes/, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /WEB-INF/classes/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-host-manager-html-add
     description: "GET /host-manager/html/add"
     tags: [scanner]
@@ -630,6 +936,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /host-manager/html/add HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-host-manager-html-add
+    description: "GET /host-manager/html/add, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /host-manager/html/add HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-manager-html-list
     description: "GET /manager/html/list"
@@ -643,6 +955,12 @@ probes:
     steps:
       - send: 'GET /manager/html/list HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-manager-html-list
+    description: "GET /manager/html/list, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /manager/html/list HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-manager-html-upload
     description: "GET /manager/html/upload"
     tags: [scanner]
@@ -654,6 +972,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /manager/html/upload HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-manager-html-upload
+    description: "GET /manager/html/upload, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /manager/html/upload HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-manager-text
     description: "GET /manager/text"
@@ -667,6 +991,12 @@ probes:
     steps:
       - send: 'GET /manager/text HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-manager-text
+    description: "GET /manager/text, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /manager/text HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-manager-text-serverinfo
     description: "GET /manager/text/serverinfo"
     tags: [scanner]
@@ -678,6 +1008,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /manager/text/serverinfo HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-manager-text-serverinfo
+    description: "GET /manager/text/serverinfo, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /manager/text/serverinfo HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-manager-status-all
     description: "GET /manager/status/all"
@@ -691,6 +1027,12 @@ probes:
     steps:
       - send: 'GET /manager/status/all HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-manager-status-all
+    description: "GET /manager/status/all, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /manager/status/all HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-manager-index-jsp
     description: "GET /manager/index.jsp"
     tags: [scanner]
@@ -702,6 +1044,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /manager/index.jsp HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-manager-index-jsp
+    description: "GET /manager/index.jsp, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /manager/index.jsp HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-manager-jmxproxy
     description: "GET /manager/jmxproxy"
@@ -715,6 +1063,12 @@ probes:
     steps:
       - send: 'GET /manager/jmxproxy HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-manager-jmxproxy
+    description: "GET /manager/jmxproxy, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /manager/jmxproxy HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-manager-images-slash
     description: "GET /manager/images/"
     tags: [scanner]
@@ -726,6 +1080,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /manager/images/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-manager-images-slash
+    description: "GET /manager/images/, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /manager/images/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-manager-web-inf-web-xml
     description: "GET /manager/WEB-INF/web.xml"
@@ -739,6 +1099,12 @@ probes:
     steps:
       - send: 'GET /manager/WEB-INF/web.xml HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-manager-web-inf-web-xml
+    description: "GET /manager/WEB-INF/web.xml, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /manager/WEB-INF/web.xml HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-manager-missing-html
     description: "GET /manager/missing.html"
     tags: [scanner]
@@ -750,6 +1116,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /manager/missing.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-manager-missing-html
+    description: "GET /manager/missing.html, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /manager/missing.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-docs-api-slash
     description: "GET /docs/api/"
@@ -763,6 +1135,12 @@ probes:
     steps:
       - send: 'GET /docs/api/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-docs-api-slash
+    description: "GET /docs/api/, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /docs/api/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-docs-release-notes-txt
     description: "GET /docs/RELEASE-NOTES.txt"
     tags: [scanner]
@@ -774,6 +1152,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /docs/RELEASE-NOTES.txt HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-docs-release-notes-txt
+    description: "GET /docs/RELEASE-NOTES.txt, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /docs/RELEASE-NOTES.txt HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-docs-appdev-slash
     description: "GET /docs/appdev/"
@@ -787,6 +1171,12 @@ probes:
     steps:
       - send: 'GET /docs/appdev/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-docs-appdev-slash
+    description: "GET /docs/appdev/, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /docs/appdev/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-examples-jsp-index-html
     description: "GET /examples/jsp/index.html"
     tags: [scanner]
@@ -798,6 +1188,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /examples/jsp/index.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-examples-jsp-index-html
+    description: "GET /examples/jsp/index.html, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /examples/jsp/index.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-examples-jsp-snp-snoop-jsp
     description: "GET /examples/jsp/snp/snoop.jsp"
@@ -811,6 +1207,12 @@ probes:
     steps:
       - send: 'GET /examples/jsp/snp/snoop.jsp HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-examples-jsp-snp-snoop-jsp
+    description: "GET /examples/jsp/snp/snoop.jsp, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /examples/jsp/snp/snoop.jsp HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-examples-servlets-servlet-helloworldexample
     description: "GET /examples/servlets/servlet/HelloWorldExample"
     tags: [scanner]
@@ -822,6 +1224,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /examples/servlets/servlet/HelloWorldExample HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-examples-servlets-servlet-helloworldexample
+    description: "GET /examples/servlets/servlet/HelloWorldExample, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /examples/servlets/servlet/HelloWorldExample HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-examples-websocket-index-xhtml
     description: "GET /examples/websocket/index.xhtml"
@@ -835,6 +1243,12 @@ probes:
     steps:
       - send: 'GET /examples/websocket/index.xhtml HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-examples-websocket-index-xhtml
+    description: "GET /examples/websocket/index.xhtml, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /examples/websocket/index.xhtml HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-portal-admin
     description: "GET /portal/admin"
     tags: [scanner]
@@ -846,6 +1260,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /portal/admin HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-portal-admin
+    description: "GET /portal/admin, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /portal/admin HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-portal-web-inf-web-xml
     description: "GET /portal/WEB-INF/web.xml"
@@ -859,6 +1279,12 @@ probes:
     steps:
       - send: 'GET /portal/WEB-INF/web.xml HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-portal-web-inf-web-xml
+    description: "GET /portal/WEB-INF/web.xml, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /portal/WEB-INF/web.xml HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-portal-env
     description: "GET /portal/.env"
     tags: [scanner]
@@ -870,6 +1296,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /portal/.env HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-portal-env
+    description: "GET /portal/.env, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /portal/.env HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-portal-api
     description: "GET /portal/api"
@@ -883,6 +1315,12 @@ probes:
     steps:
       - send: 'GET /portal/api HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-portal-api
+    description: "GET /portal/api, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /portal/api HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-portal-api-users
     description: "GET /portal/api/users"
     tags: [scanner]
@@ -894,6 +1332,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /portal/api/users HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-portal-api-users
+    description: "GET /portal/api/users, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /portal/api/users HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-portal-account-slash
     description: "GET /portal/account/"
@@ -907,6 +1351,12 @@ probes:
     steps:
       - send: 'GET /portal/account/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-portal-account-slash
+    description: "GET /portal/account/, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /portal/account/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-portal-account
     description: "GET /portal/account"
     tags: [scanner]
@@ -918,6 +1368,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /portal/account HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-portal-account
+    description: "GET /portal/account, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /portal/account HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-portal-css
     description: "GET /portal/css"
@@ -931,6 +1387,12 @@ probes:
     steps:
       - send: 'GET /portal/css HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-portal-css
+    description: "GET /portal/css, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /portal/css HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-portal-css-slash
     description: "GET /portal/css/"
     tags: [scanner]
@@ -942,6 +1404,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /portal/css/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-portal-css-slash
+    description: "GET /portal/css/, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /portal/css/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-portal-js-slash
     description: "GET /portal/js/"
@@ -955,6 +1423,12 @@ probes:
     steps:
       - send: 'GET /portal/js/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-portal-js-slash
+    description: "GET /portal/js/, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /portal/js/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-portal-img-slash
     description: "GET /portal/img/"
     tags: [scanner]
@@ -966,6 +1440,12 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /portal/img/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-portal-img-slash
+    description: "GET /portal/img/, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /portal/img/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-portal-login-error-jsp
     description: "GET /portal/login-error.jsp"
@@ -979,6 +1459,12 @@ probes:
     steps:
       - send: 'GET /portal/login-error.jsp HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-portal-login-error-jsp
+    description: "GET /portal/login-error.jsp, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /portal/login-error.jsp HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-get-absent-portal-missing-html
     description: "GET /portal/missing.html"
     tags: [scanner]
@@ -990,6 +1476,96 @@ probes:
     tags: [scanner]
     steps:
       - send: 'GET /portal/missing.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-portal-missing-html
+    description: "GET /portal/missing.html, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /portal/missing.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-absent-docs-config-slash
+    description: "GET /docs/config/"
+    tags: [scanner]
+    steps:
+      - send: 'GET /docs/config/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-close-docs-config-slash
+    description: "GET /docs/config/, Connection close"
+    tags: [scanner]
+    steps:
+      - send: 'GET /docs/config/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-docs-config-slash
+    description: "GET /docs/config/, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /docs/config/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-absent-docs-config-http-html
+    description: "GET /docs/config/http.html"
+    tags: [scanner]
+    steps:
+      - send: 'GET /docs/config/http.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-close-docs-config-http-html
+    description: "GET /docs/config/http.html, Connection close"
+    tags: [scanner]
+    steps:
+      - send: 'GET /docs/config/http.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-docs-config-http-html
+    description: "GET /docs/config/http.html, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /docs/config/http.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-absent-docs-api-index-html
+    description: "GET /docs/api/index.html"
+    tags: [scanner]
+    steps:
+      - send: 'GET /docs/api/index.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-close-docs-api-index-html
+    description: "GET /docs/api/index.html, Connection close"
+    tags: [scanner]
+    steps:
+      - send: 'GET /docs/api/index.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-docs-api-index-html
+    description: "GET /docs/api/index.html, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /docs/api/index.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-absent-docs-manager-howto-html
+    description: "GET /docs/manager-howto.html"
+    tags: [scanner]
+    steps:
+      - send: 'GET /docs/manager-howto.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-close-docs-manager-howto-html
+    description: "GET /docs/manager-howto.html, Connection close"
+    tags: [scanner]
+    steps:
+      - send: 'GET /docs/manager-howto.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-docs-manager-howto-html
+    description: "GET /docs/manager-howto.html, keep-alive"
+    tags: [scanner]
+    steps:
+      - send: 'GET /docs/manager-howto.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-absent-10-index-html
+    description: "GET /index.html, HTTP/1.0, Connection absent"
+    tags: [scanner, http10]
+    steps:
+      - send: 'GET /index.html HTTP/1.0\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: scan-get-ka-10-index-html
+    description: "GET /index.html, HTTP/1.0, Connection ka"
+    tags: [scanner, http10]
+    steps:
+      - send: 'GET /index.html HTTP/1.0\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: scan-head-close-robots-txt
     description: "HEAD /robots.txt"

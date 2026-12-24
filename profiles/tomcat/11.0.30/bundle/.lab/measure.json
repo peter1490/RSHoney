@@ -1,8 +1,8 @@
 {
   "schema": "rsh-lab/measure@1",
-  "content_sha256": "53092d2a7053905009d661bb50c1e087304ee19f36bc03acbaad76f031679637",
+  "content_sha256": "9ed894f027e231c2bf0d0c03d234ce0df80a96caf569b0ad06e4f8cfb97681ff",
   "tools": {
-    "at": "2026-12-24T07:43:00Z",
+    "at": "2026-12-24T13:59:01Z",
     "reference": "tomcat-11.0.30/a",
     "report": {
       "tools": [
@@ -14,21 +14,21 @@
           "tool": "whatweb",
           "state": "not_run",
           "evidence": [
-            "whatweb cand-gate-32493: the decoy handled no request while the tool ran against it: it was not reached"
+            "whatweb cand-gate-3728: the decoy handled no request while the tool ran against it: it was not reached"
           ]
         },
         {
           "tool": "nuclei",
           "state": "not_run",
           "evidence": [
-            "nuclei cand-gate-32493: the decoy handled no request while the tool ran against it: it was not reached"
+            "nuclei cand-gate-3728: the decoy handled no request while the tool ran against it: it was not reached"
           ]
         }
       ]
     }
   },
   "detectors": {
-    "at": "2026-12-24T07:43:00Z",
+    "at": "2026-12-24T13:59:01Z",
     "reference": "tomcat-11.0.30/a",
     "report": {
       "checks": [
@@ -101,123 +101,203 @@
     }
   },
   "timing": {
-    "at": "2026-12-24T07:43:00Z",
+    "at": "2026-12-24T13:59:01Z",
     "reference": "tomcat-11.0.30/a",
     "report": {
       "verdict": "refused",
-      "reason": "too noisy to judge: a shift of 1000 µs in manager-html alone would go unseen: the test finds a decoy that much slower in 0 % of splits of the reference's own samples (90 % needed)",
-      "procedure": "interleaved rounds of reference, reference again (control) and decoy in random order; two-sample Kolmogorov-Smirnov per route class (exact), Holm-Bonferroni over the classes and the van Elteren omnibus, family-wise level 0.05; at least 20 samples per class and arm. Refused when the control differs from the reference; when a shift of 1000 µs in one class alone, either way, is found in fewer than 90 % of 200 random splits of the reference's samples at the strictest level of the family; when the two sets of the reference have medians more than 1000 µs apart (for a pass: in any class; for a failure: in every class it rests on); and no pass when a decoy median is more than 1000 µs from the reference's",
+      "reason": "too noisy to judge: the floor of the decoy's path was 3976 µs before the rounds and 493 µs after them, so its answers may have been padded to the wrong time",
+      "procedure": "interleaved rounds of reference, reference again (control) and decoy in random order, with a wait of 5 s for the first byte; a round in which the decoy does not do what both sessions against the reference do (answer, end without an answer, send nothing) is a failure when the reference never differs from itself or differs in clearly fewer rounds (Fisher's exact test, one-sided, level 0.05), and is refused otherwise; a round in which the reference differs from itself, or sends nothing where the decoy does something, refuses; two-sample Kolmogorov-Smirnov per route class (exact), Holm-Bonferroni over the classes and the van Elteren omnibus, family-wise level 0.05; at least 20 samples per class and arm. Refused when the control differs from the reference; when a shift of 1000 µs in one class alone, either way, is found in fewer than 90 % of 200 random splits of the reference's samples at the strictest level of the family; when the two sets of the reference have medians more than 1000 µs apart (for a pass: in any class; for a failure: in every class it rests on); and no pass when a decoy median is more than 1000 µs from the reference's; and refused when the floor of the decoy's path, by which its answers are padded, differs before and after the rounds by more than half that shift",
       "shift_us": 1000,
       "alpha": 0.05,
       "classes": [
         {
           "class": "api",
           "samples": 40,
-          "reference_median_us": 4266,
-          "control_median_us": 5257,
-          "decoy_median_us": 3523,
-          "profile_median_us": 3586,
-          "reference_iqr_us": 9923,
-          "p_adjusted": 1.0,
-          "passed": true
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 1555,
+          "control_median_us": 1608,
+          "decoy_median_us": 1000,
+          "profile_median_us": 2672,
+          "reference_iqr_us": 654,
+          "p_adjusted": 0.015090920386144901,
+          "passed": false
         },
         {
           "class": "forbidden",
           "samples": 40,
-          "reference_median_us": 7157,
-          "control_median_us": 6733,
-          "decoy_median_us": 5657,
-          "profile_median_us": 3206,
-          "reference_iqr_us": 7588,
-          "p_adjusted": 1.0,
-          "passed": true
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 1540,
+          "control_median_us": 1653,
+          "decoy_median_us": 1066,
+          "profile_median_us": 2494,
+          "reference_iqr_us": 716,
+          "p_adjusted": 0.015090920386144901,
+          "passed": false
         },
         {
           "class": "icon",
           "samples": 40,
-          "reference_median_us": 5106,
-          "control_median_us": 4608,
-          "decoy_median_us": 4557,
-          "profile_median_us": 3440,
-          "reference_iqr_us": 9295,
-          "p_adjusted": 1.0,
-          "passed": true
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 1615,
+          "control_median_us": 1681,
+          "decoy_median_us": 1092,
+          "profile_median_us": 2726,
+          "reference_iqr_us": 617,
+          "p_adjusted": 0.008895700439701781,
+          "passed": false
         },
         {
           "class": "login-form",
           "samples": 40,
-          "reference_median_us": 6263,
-          "control_median_us": 5929,
-          "decoy_median_us": 7153,
-          "profile_median_us": 3501,
-          "reference_iqr_us": 8016,
-          "p_adjusted": 1.0,
-          "passed": true
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 2129,
+          "control_median_us": 2098,
+          "decoy_median_us": 1133,
+          "profile_median_us": 2785,
+          "reference_iqr_us": 1038,
+          "p_adjusted": 0.001503289445611955,
+          "passed": false
         },
         {
           "class": "manager-html",
           "samples": 40,
-          "reference_median_us": 10303,
-          "control_median_us": 8352,
-          "decoy_median_us": 4520,
-          "profile_median_us": 3079,
-          "reference_iqr_us": 12995,
-          "p_adjusted": 0.8736735941807352,
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 2091,
+          "control_median_us": 2078,
+          "decoy_median_us": 2135,
+          "profile_median_us": 3203,
+          "reference_iqr_us": 898,
+          "p_adjusted": 0.10828215496072602,
           "passed": true
         },
         {
           "class": "notfound",
           "samples": 40,
-          "reference_median_us": 4943,
-          "control_median_us": 7999,
-          "decoy_median_us": 8083,
-          "profile_median_us": 4563,
-          "reference_iqr_us": 7900,
-          "p_adjusted": 1.0,
-          "passed": true
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 1725,
+          "control_median_us": 1714,
+          "decoy_median_us": 1275,
+          "profile_median_us": 2934,
+          "reference_iqr_us": 399,
+          "p_adjusted": 0.008895700439701781,
+          "passed": false
         },
         {
           "class": "portal-home",
           "samples": 40,
-          "reference_median_us": 5674,
-          "control_median_us": 6682,
-          "decoy_median_us": 5836,
-          "profile_median_us": 3116,
-          "reference_iqr_us": 7616,
-          "p_adjusted": 1.0,
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 1700,
+          "control_median_us": 1580,
+          "decoy_median_us": 1254,
+          "profile_median_us": 3169,
+          "reference_iqr_us": 717,
+          "p_adjusted": 0.10828215496072602,
           "passed": true
         },
         {
           "class": "root",
           "samples": 40,
-          "reference_median_us": 6273,
-          "control_median_us": 3482,
-          "decoy_median_us": 3801,
-          "profile_median_us": 3099,
-          "reference_iqr_us": 8703,
-          "p_adjusted": 1.0,
-          "passed": true
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 1703,
+          "control_median_us": 1870,
+          "decoy_median_us": 1244,
+          "profile_median_us": 2501,
+          "reference_iqr_us": 642,
+          "p_adjusted": 0.015090920386144901,
+          "passed": false
         },
         {
-          "class": "tls-login-form",
+          "class": "tls-forbidden",
           "samples": 40,
-          "reference_median_us": 5342,
-          "control_median_us": 4133,
-          "decoy_median_us": 4387,
-          "profile_median_us": 1072,
-          "reference_iqr_us": 7756,
-          "p_adjusted": 0.8736735941807352,
-          "passed": true
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 916,
+          "control_median_us": 947,
+          "decoy_median_us": 498,
+          "profile_median_us": 2497,
+          "reference_iqr_us": 361,
+          "p_adjusted": 5.8626083987434185e-8,
+          "passed": false
         },
         {
           "class": "tls-manager-html",
           "samples": 40,
-          "reference_median_us": 4805,
-          "control_median_us": 5370,
-          "decoy_median_us": 1182,
-          "profile_median_us": 1082,
-          "reference_iqr_us": 6745,
-          "p_adjusted": 0.0007234580457078366,
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 1285,
+          "control_median_us": 1313,
+          "decoy_median_us": 506,
+          "profile_median_us": 1809,
+          "reference_iqr_us": 309,
+          "p_adjusted": 2.525108911966001e-7,
           "passed": false
         }
       ]

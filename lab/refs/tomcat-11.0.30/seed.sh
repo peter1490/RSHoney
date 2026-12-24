@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Entrypoint of the lab's Tomcat. Turns the official image into the installation an
-# administrator runs, then starts it. Changes (README.md, "What differs from the image"):
+# administrator runs, then starts it. Changes (README.md, "What `seed.sh` changes in the image"):
 #   1. the default web applications of the distribution (webapps.dist) are put into webapps;
 #   2. the remote-address valve of /manager is removed (the manager is used from elsewhere);
 #      /host-manager, /docs and /examples keep theirs;

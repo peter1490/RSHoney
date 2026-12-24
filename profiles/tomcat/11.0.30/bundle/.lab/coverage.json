@@ -1,29 +1,29 @@
 {
-  "probes": 1357,
-  "requests": 1485,
+  "probes": 1839,
+  "requests": 1969,
   "methods": {
-    "CONNECT": 5,
+    "CONNECT": 8,
     "DEBUG": 1,
-    "DELETE": 10,
+    "DELETE": 15,
     "DESCRIBE": 1,
     "EHLO": 2,
     "FOOBAR": 2,
-    "GET": 1113,
-    "HEAD": 175,
+    "GET": 1519,
+    "HEAD": 181,
     "HELO": 1,
     "Host:": 1,
     "MKCOL": 1,
-    "OPTIONS": 41,
+    "OPTIONS": 52,
     "PASS": 1,
-    "PATCH": 9,
-    "POST": 85,
+    "PATCH": 10,
+    "POST": 110,
     "PRI": 1,
     "PROPFIND": 1,
-    "PUT": 13,
+    "PUT": 38,
     "SEARCH": 1,
     "SM": 1,
     "SSH-2.0-OpenSSH_9.9": 1,
-    "TRACE": 9,
+    "TRACE": 10,
     "USER": 1,
     "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00": 1,
     "\\x00\\x00\\x00\\xa4\\xffSMBr\\x00\\x00\\x00\\x00\\x08\\x01@\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00@\\x06": 1,
@@ -33,21 +33,21 @@
     "\\x16\\x03\\x00\\x00i\\x01\\x00\\x00e\\x03\\x03U\\x1c\\xa7\\xe4random1random2ran": 1,
     "get": 1,
     "hello": 1,
-    "x": 1
+    "x": 2
   },
-  "distinct_paths": 272,
+  "distinct_paths": 390,
   "status_classes": {
     "1xx": 1,
-    "2xx": 692,
-    "3xx": 90,
-    "4xx": 679,
-    "5xx": 9
+    "2xx": 841,
+    "3xx": 111,
+    "4xx": 989,
+    "5xx": 12
   },
   "request_anomalies": {
-    "absolute-form-target": 12,
+    "absolute-form-target": 19,
     "asterisk-form-target": 2,
-    "authority-form-target": 5,
-    "bad-chunk-size": 1,
+    "authority-form-target": 8,
+    "bad-chunk-size": 2,
     "bad-version": 6,
     "bare-cr": 1,
     "bare-lf": 1,
@@ -61,13 +61,13 @@
     "invalid-method-byte": 1,
     "invalid-target-byte": 2,
     "leading-empty-lines": 1,
-    "missing-colon": 2,
-    "missing-host": 16,
-    "missing-target": 3,
+    "missing-colon": 3,
+    "missing-host": 18,
+    "missing-target": 4,
     "missing-version": 8,
     "non-http": 7,
     "obs-fold": 1,
-    "pipelined-data": 111,
+    "pipelined-data": 112,
     "request-line-whitespace": 2,
     "transfer-encoding-not-chunked": 1,
     "unknown-expectation": 1,
@@ -79,17 +79,17 @@
     "whitespace-in-target": 1
   },
   "response_framing": {
-    "chunked": 91,
-    "closedelimited": 26,
-    "contentlength": 1172,
-    "incomplete": 142,
-    "nobody": 42,
-    "none": 9
+    "chunked": 104,
+    "closedelimited": 48,
+    "contentlength": 1610,
+    "incomplete": 145,
+    "nobody": 49,
+    "none": 10
   },
   "connection_outcomes": {
-    "fin by server": 782,
-    "open by none": 573,
-    "timeout by none": 2
+    "fin by server": 915,
+    "open by none": 918,
+    "timeout by none": 6
   },
   "stateful_flows": 31,
   "families": [
@@ -107,9 +107,16 @@
         "tomcat/proxy-nmap-head-google",
         "tomcat/proxy-nmap-head-wikipedia",
         "tomcat/request-absolute",
-        "tomcat/tls-port-rtsp"
+        "tomcat/tls-port-rtsp",
+        "tomcat/tls-proxy-get-external",
+        "tomcat/tls-proxy-head-external",
+        "tomcat/tls-proxy-nmap-get-google",
+        "tomcat/tls-proxy-nmap-get-history",
+        "tomcat/tls-proxy-nmap-get-wikipedia",
+        "tomcat/tls-proxy-nmap-head-google",
+        "tomcat/tls-proxy-nmap-head-wikipedia"
       ],
-      "compiled": 11
+      "compiled": 18
     },
     {
       "family": "bad-framing",
@@ -119,9 +126,10 @@
         "tomcat/cl-negative",
         "tomcat/cl-te",
         "tomcat/cl-two",
-        "tomcat/te-unknown"
+        "tomcat/te-unknown",
+        "tomcat/tls-chunk-bad"
       ],
-      "compiled": 6
+      "compiled": 7
     },
     {
       "family": "duplicate-header",
@@ -157,9 +165,10 @@
         "tomcat/request-line-http2",
         "tomcat/search",
         "tomcat/ssh-on-http",
+        "tomcat/tls-chunk-bad",
         "tomcat/tls-port-ehlo"
       ],
-      "compiled": 23
+      "compiled": 24
     },
     {
       "family": "invalid-version",
@@ -201,9 +210,11 @@
         "tomcat/get-close-nohost-root",
         "tomcat/get-close-nohost-tomcat-css",
         "tomcat/no-host-11",
-        "tomcat/request-line-http2"
+        "tomcat/request-line-http2",
+        "tomcat/tls-get-close-nohost-portal-account-orders-jsp",
+        "tomcat/tls-get-close-nohost-portal-login-jsp"
       ],
-      "compiled": 16
+      "compiled": 18
     },
     {
       "family": "oversized-header",
@@ -211,10 +222,15 @@
         "tomcat/header-7900",
         "tomcat/header-8300",
         "tomcat/header-long",
+        "tomcat/tls-header-7900",
+        "tomcat/tls-header-8300",
+        "tomcat/tls-header-long",
+        "tomcat/tls-uri-8300",
+        "tomcat/tls-uri-long",
         "tomcat/uri-8300",
         "tomcat/uri-long"
       ],
-      "compiled": 5
+      "compiled": 10
     },
     {
       "family": "pipelining",
@@ -232,10 +248,14 @@
         "tomcat/inm-head-portal-about-html",
         "tomcat/inm-head-portal-css-site-css",
         "tomcat/inm-head-tomcat-css",
+        "tomcat/inm-list-favicon-ico",
+        "tomcat/inm-list-portal-css-site-css",
         "tomcat/inm-other-favicon-ico",
         "tomcat/inm-other-portal-css-site-css",
         "tomcat/inm-portal-about-html",
         "tomcat/inm-portal-css-site-css",
+        "tomcat/inm-star-favicon-ico",
+        "tomcat/inm-star-portal-css-site-css",
         "tomcat/inm-tomcat-css",
         "tomcat/keepalive-page-assets",
         "tomcat/keepalive-portal",
@@ -246,9 +266,10 @@
         "tomcat/request-line-http2",
         "tomcat/session-login-flow",
         "tomcat/tls-auth-two-on-one-connection",
+        "tomcat/tls-chunk-bad",
         "tomcat/tls-session-login-flow"
       ],
-      "compiled": 28
+      "compiled": 33
     },
     {
       "family": "slow-or-partial",
@@ -261,7 +282,10 @@
         "tomcat/request-line-empty",
         "tomcat/request-line-http09-headers",
         "tomcat/request-line-no-version",
-        "tomcat/tls-on-http"
+        "tomcat/tls-on-http",
+        "tomcat/tls-partial-headers-close",
+        "tomcat/tls-partial-headers-open",
+        "tomcat/tls-partial-request-line-open"
       ],
       "compiled": 8
     },
@@ -301,21 +325,27 @@
         "tomcat/rand-head-close-php",
         "tomcat/rand-head-close-plain",
         "tomcat/rand-head-close-portal",
-        "tomcat/rand-head-close-slash"
+        "tomcat/rand-head-close-slash",
+        "tomcat/tls-rand-get-ka-html",
+        "tomcat/tls-rand-get-ka-jsp",
+        "tomcat/tls-rand-get-ka-php",
+        "tomcat/tls-rand-get-ka-plain",
+        "tomcat/tls-rand-get-ka-portal",
+        "tomcat/tls-rand-get-ka-slash"
       ],
-      "compiled": 24
+      "compiled": 30
     }
   ],
   "tiers": {
-    "class": 134,
-    "exact": 1148,
-    "failed": 4,
-    "parametric": 62,
+    "class": 171,
+    "exact": 1515,
+    "failed": 8,
+    "parametric": 136,
     "policy": 4,
     "skipped": 5
   },
-  "exact_share": 0.8516320474777448,
-  "generalised_share": 0.14540059347181009,
+  "exact_share": 0.8296823658269441,
+  "generalised_share": 0.16812705366922234,
   "missing": [
     "unknown-header-family",
     "unknown-method-family"
