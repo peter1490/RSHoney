@@ -139,15 +139,33 @@ describe the contract: files run once on an empty volume, in lexical order,
 and `just dev-migrate` re-applies `*.sql` to a running stack (so statements
 must be idempotent).
 
+The ClickHouse image runs the `*.sql` files of a new volume without naming a
+database, so that first copy of the tables is in `default`, not in `rsh`
+(seen with 26.8.65). The tables in `rsh` come from `just dev-migrate` or from
+`rsh-api --migrate`.
+
+ClickHouse asks for 262144 open files. A Docker daemon that cannot give that
+many refuses to start it (`error setting rlimit type 7`): set
+`CLICKHOUSE_NOFILE` in `.env` to what the daemon has (`ulimit -Hn` in a
+container).
+
 ## Monitoring profile
 
 `just dev-up-monitoring` adds Prometheus (7-day retention) and Grafana with
-provisioned datasources (Prometheus, PostgreSQL) and one dashboard
-("RSHoney dev stack"). Prometheus scrapes itself, ClickHouse (`:9363`), Dex
-(`:5558`), Grafana, and RSHoney binaries on the host listed in
-`prometheus/targets/rsh.yaml` (placeholder ports 9101–9104 until each binary
-settles its metrics listener). Grafana makes no outbound calls (update checks,
-news and plugin pre-installation are off).
+provisioned datasources (Prometheus, PostgreSQL), the dashboard "RSHoney dev
+stack" and, in the folder "RSHoney platform", the six dashboards of the
+platform's metrics (`deploy/k8s/base/monitoring/dashboards`, written by
+`deploy/tools/dashboards.py`). Prometheus scrapes itself, ClickHouse (`:9363`),
+Dex (`:5558`), Grafana, and the RSHoney binaries on the host listed in
+`prometheus/targets/rsh.yaml` (rsh-farm `:9101`, rsh-workers `:9102`). Grafana
+makes no outbound calls (update checks, news and plugin pre-installation are
+off).
+
+On a Linux host `host.docker.internal` is the docker0 address, not the host's
+loopback: a binary that listens on `127.0.0.1` is not reachable from
+Prometheus. Set `ops: { listen: "172.17.0.1:9102", allow_non_loopback: true }`
+(9101 for the farm) to have it scraped; `deploy/tools/dashboards.py` draws
+nothing that is not scraped.
 
 ## What was verified (2026-12-14, Docker 29.10.1, Compose v5.8.1, arm64)
 
@@ -174,7 +192,8 @@ news and plugin pre-installation are off).
 
 ## Not verified, known gaps
 
-- x86_64 hosts: images are multi-arch, but the stack was only run on arm64.
+- x86_64 hosts: the four store images ran there (`deploy/tests/backup`, 24 December
+  2026); the monitoring profile and the demo were only run on arm64.
 - No TLS anywhere, no MFA in Dex (Dex 2.46 has MFA support; not configured).
   Production sign-in uses the organisation's identity provider.
 - No ClickHouse datasource in Grafana (needs a plugin download at start-up);

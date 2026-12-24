@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
-"""Checks of the alert rules that promtool cannot make.
+"""Checks of the alert rules and dashboards that promtool cannot make.
 
-Every rsh_* metric in an expression must be exported by the crate its prefix
-names; every alert must have a test that fires it (the target rules of each
-deployment have their own test file); every runbook named in an annotation must
-exist. Standard library only.
+Every rsh_* metric in an expression must be a family the crates export, as
+catalog.py reads them from their source; every alert must have a test that fires
+it (the target rules of each deployment have their own test file) and a section
+of the runbook its annotation names; the dashboards must be up to date and show
+every exported family. Standard library only.
 """
 
+import json
 import pathlib
 import re
+import subprocess
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import catalog  # noqa: E402 - next to this file
+
 DEPLOY = HERE.parent.parent
-CRATES = DEPLOY.parent / "crates"
 MONITORING = DEPLOY / "k8s/base/monitoring"
 # Each rule file with the test file that fires its alerts.
 RULE_FILES = (
@@ -32,65 +37,33 @@ EXTERNAL = {
     "probe_ssl_earliest_cert_expiry",
 }
 EXTERNAL_PREFIXES = ("node_", "kubelet_", "probe_")
-def source(*parts: str) -> str:
-    path = CRATES.joinpath(*parts)
-    files = sorted(path.rglob("*.rs")) if path.is_dir() else [path]
-    return "\n".join(f.read_text(errors="replace") for f in files)
+def check_metric(name: str, have: set[str]) -> str | None:
+    """None when `name` is exported, else why not. `name` may be a `__name__`
+    selector (the optional double prefix, or two components) and may carry a
+    histogram suffix."""
+    selector = name.replace("(rsh_farm_)?", "")
+    if "(" in selector:
+        found = {n for n in have if re.fullmatch(re.sub(r"_(bucket|sum|count)$", "", selector), n)}
+        return None if found else "no exported family matches"
+    if selector in have or re.sub(r"_(bucket|sum|count)$", "", selector) in have:
+        return None
+    return "no crate exports it"
 
 
-def macro_names(text: str, macro: str) -> set[str]:
-    """The identifiers listed in an invocation of `macro!{ name: "help", ... }`."""
-    out: set[str] = set()
-    for body in re.findall(rf"^{macro}! \{{\n(.*?)^\}}", text, re.M | re.S):
-        out.update(re.findall(r"^\s*([a-z][a-z0-9_]*):\s*\"", body, re.M))
-    return out
+def families_of(name: str, have: set[str]) -> set[str]:
+    """The exported families a name or selector stands for."""
+    selector = re.sub(r"_(bucket|sum|count)$", "", name.replace("(rsh_farm_)?", ""))
+    if "(" in selector:
+        return {n for n in have if re.fullmatch(selector, n)}
+    return {selector, name} & have
 
 
-def farm_gauge_names(text: str) -> set[str]:
-    """The names of the `(name, help, value)` tuples in the farm's `fn gauges`."""
-    body = re.search(r"^    fn gauges\(.*?^    \}", text, re.M | re.S)
-    if body is None:
-        return set()
-    return set(re.findall(r'\(\s*"([a-z0-9_]+)",\s*"', body[0]))
-
-
-def exported() -> dict[str, set[str]]:
-    farm_counters = macro_names(source("rsh-farm/src/metrics.rs"), "counters")
-    tunnel = macro_names(source("rsh-farm/src/frontend/tunnel/events.rs"), "tunnel_counters")
-    farm_gauges = farm_gauge_names(source("rsh-farm/src/node.rs"))
-    bus = set(re.findall(r'"([a-z0-9_]+)",', source("rsh-bus/src/telemetry.rs")))
-    return {
-        "farm_counter": farm_counters,
-        "farm_tunnel": tunnel,
-        "farm_gauge": farm_gauges,
-        "bus": bus,
-        "workers": set(re.findall(r"rsh_workers_[a-z0-9_]+", source("rsh-workers/src"))),
-        "api": set(re.findall(r"rsh_api_[a-z0-9_]+", source("rsh-api/src"))),
-    }
-
-
-def check_metric(name: str, have: dict[str, set[str]]) -> str | None:
-    """None when `name` exists, else why not. `name` may hold the optional double prefix."""
-    gauge = re.fullmatch(r"rsh_farm_\(rsh_farm_\)\?([a-z0-9_]+)", name)
-    if gauge:
-        return None if gauge[1] in have["farm_gauge"] else f"rsh-farm has no gauge {gauge[1]}"
-    bus = re.fullmatch(r"rsh_(?:\(workers\|api\)|workers|api)_bus_([a-z0-9_]+)", name)
-    if bus:
-        # Either rsh-bus's health metrics under the service's prefix, or a
-        # metric of the service whose name happens to start with `bus_`.
-        own = name in have["workers"] | have["api"]
-        return None if own or bus[1] in have["bus"] else f"rsh-bus exports no {bus[1]}"
-    if name.startswith("rsh_farm_tunnel_"):
-        return None if name.removeprefix("rsh_farm_tunnel_") in have["farm_tunnel"] else "no such tunnel counter"
-    if name.startswith("rsh_farm_"):
-        rest = name.removeprefix("rsh_farm_")
-        known = have["farm_counter"] | have["farm_gauge"]
-        return None if rest in known else "rsh-farm has no such counter or gauge"
-    if name.startswith("rsh_workers_"):
-        return None if name in have["workers"] else "not found in rsh-workers"
-    if name.startswith("rsh_api_"):
-        return None if name in have["api"] else "not found in rsh-api"
-    return "unknown prefix"
+def names_in(expr: str) -> list[str]:
+    """The metric names and `__name__` selectors of a PromQL expression."""
+    found = re.findall(r'__name__=~"([^"]+)"', expr)
+    # Label matchers and string literals hold no metric names.
+    rest = re.sub(r'\{[^{}]*\}|"[^"]*"|\[[^\]]*\]', " ", expr)
+    return found + re.findall(r"\b((?:rsh|node|kubelet|probe)_[a-z0-9_]+|up)\b", rest)
 
 
 def expressions(text: str) -> list[str]:
@@ -114,14 +87,10 @@ def expressions(text: str) -> list[str]:
     return out
 
 
-def check(rules: str, tests: str, have: dict[str, set[str]], names: set[str]) -> list[str]:
+def check(rules: str, tests: str, have: set[str], names: set[str]) -> list[str]:
     bad: list[str] = []
     for expr in expressions(rules):
-        # Label matchers and string literals hold no metric names, except the
-        # __name__ matcher, which is taken first.
-        found = re.findall(r'__name__=~"([^"]+)"', expr)
-        rest = re.sub(r'\{[^{}]*\}|"[^"]*"|\[[^\]]*\]', " ", expr)
-        found += re.findall(r"\b((?:rsh|node|kubelet|probe)_[a-z0-9_]+|up)\b", rest)
+        found = names_in(expr)
         if not found:
             bad.append(f"no metric found in expression: {expr}")
         names.update(found)
@@ -141,24 +110,56 @@ def check(rules: str, tests: str, have: dict[str, set[str]], names: set[str]) ->
         if f'job="{job}"' not in tests:
             bad.append(f"no test case for the missing target {job}")
 
-    for book in sorted(set(re.findall(r"runbook:\s*(\S+)", rules))):
-        if not (DEPLOY.parent / book).is_file():
-            bad.append(f"runbook {book} does not exist")
+    for name, book in re.findall(r"- alert:\s*(\S+)(?:(?!- alert:).)*?runbook:\s*(\S+)", rules, re.S):
+        path, _, anchor = book.partition("#")
+        if not (DEPLOY.parent / path).is_file():
+            bad.append(f"runbook {path} does not exist")
+        elif anchor != name.lower():
+            bad.append(f"alert {name}: its runbook annotation must point at #{name.lower()}")
+        elif not re.search(rf"^## {name}$", (DEPLOY.parent / path).read_text(), re.M):
+            bad.append(f"alert {name}: {path} has no section for it")
+    if len(re.findall(r"runbook:", rules)) != len(re.findall(r"- alert:", rules)):
+        bad.append("every alert needs exactly one runbook annotation")
+    return bad
+
+
+def check_dashboards(have: set[str], shown: set[str]) -> list[str]:
+    """The dashboards are what deploy/tools/dashboards.py writes, query only
+    exported families and, together, show every one of them."""
+    bad: list[str] = []
+    generator = DEPLOY / "tools/dashboards.py"
+    r = subprocess.run([sys.executable, "-B", str(generator), "--check"], capture_output=True, text=True)
+    bad += r.stdout.splitlines() if r.returncode else []
+    files = sorted((MONITORING / "dashboards").glob("*.json"))
+    if not files:
+        bad.append("no dashboard")
+    for f in files:
+        for panel in json.loads(f.read_text())["panels"]:
+            for target in panel["targets"]:
+                for name in names_in(target["expr"]):
+                    why = check_metric(name, have)
+                    if why:
+                        bad.append(f"{f.name}, panel {panel['title']!r}: metric {name}: {why}")
+                    shown.update(families_of(name, have))
+    bad += [f"no dashboard shows {n}" for n in sorted(have - shown)]
     return bad
 
 
 def main() -> int:
-    have = exported()
+    have = set().union(*catalog.families().values())
     names: set[str] = set()
+    shown: set[str] = set()
     bad: list[str] = []
     total = 0
     for rules_file, tests_file in RULE_FILES:
         rules = rules_file.read_text()
         total += len(re.findall(r"^\s*- alert:", rules, re.M))
         bad += [f"{rules_file.name}: {b}" for b in check(rules, tests_file.read_text(), have, names)]
+    bad += check_dashboards(have, shown)
     for line in bad:
-        print(f"FAIL {line}")
-    print(f"{total} alerts, {len(names)} metric names, {len(bad)} problems")
+        print(f"FAIL {line.removeprefix('FAIL ')}")
+    print(f"{total} alerts, {len(names)} metric names in rules; {len(shown)} of {len(have)} exported "
+          f"families on dashboards; {len(bad)} problems")
     return 1 if bad else 0
 
 

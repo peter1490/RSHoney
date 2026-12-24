@@ -27,6 +27,17 @@ tests:
       - { series: 'node_filesystem_avail_bytes{instance="h",mountpoint="/",fstype="ext4"}', values: '50x80' }
       - { series: 'node_filesystem_size_bytes{instance="h",mountpoint="/",fstype="ext4"}', values: '100x80' }
       - { series: 'probe_ssl_earliest_cert_expiry{instance="https://gw"}', values: '31536000x80' }
+      - { series: 'rsh_farm_kill_switches_unacknowledged{instance="farm-1",job="rsh-farm"}', values: '0x80' }
+      - { series: 'rsh_farm_kill_scan_failing{instance="farm-1",job="rsh-farm"}', values: '0x80' }
+      - { series: 'rsh_farm_kill_switch_unknown_targets{instance="farm-1",job="rsh-farm"}', values: '0x80' }
+      - { series: 'rsh_farm_twin_pools_refused{instance="farm-1",job="rsh-farm"}', values: '0x80' }
+      - { series: 'rsh_farm_events_redaction_failed{instance="farm-1",job="rsh-farm"}', values: '0x80' }
+      - { series: 'rsh_farm_reconcile_failures{instance="farm-1",job="rsh-farm"}', values: '0x80' }
+      - { series: 'rsh_farm_sessions_active{instance="farm-1",job="rsh-farm"}', values: '10x80' }
+      - { series: 'rsh_farm_sessions_capacity{instance="farm-1",job="rsh-farm"}', values: '1000x80' }
+      - { series: 'rsh_workers_quarantined_total{instance="w",job="rsh-workers"}', values: '3x80' }
+      - { series: 'rsh_workers_checkpoint_failures_total{instance="w",job="rsh-workers"}', values: '0x80' }
+      - { series: 'rsh_workers_enrich_provider_up{provider="geo",instance="w",job="rsh-workers"}', values: '1x80' }
     promql_expr_test:
       - { expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 3m, exp_samples: [] }
       - { expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 20m, exp_samples: [] }
@@ -250,3 +261,48 @@ tests:
           - { labels: '{alertname="RshDiskAlmostFull"}', value: 1 }
           - { labels: '{alertname="RshVolumeAlmostFull"}', value: 1 }
           - { labels: '{alertname="RshCertificateExpiring"}', value: 1 }
+
+  - name: switches the node cannot acknowledge, read or place, and a pool it cannot run
+    interval: 30s
+    input_series:
+      - { series: 'rsh_farm_kill_switches_unacknowledged{instance="farm-1",job="rsh-farm"}', values: '0 0 1x40' }
+      - { series: 'rsh_farm_kill_scan_failing{instance="farm-1",job="rsh-farm"}', values: '0 0 1x40' }
+      - { series: 'rsh_farm_kill_switch_unknown_targets{instance="farm-1",job="rsh-farm"}', values: '0 0 2x40' }
+      - { series: 'rsh_farm_twin_pools_refused{instance="farm-1",job="rsh-farm"}', values: '0 0 1x40' }
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertname=~"RshKill.*|RshTwinPoolsRefused",alertstate="firing"})'
+        eval_time: 15m
+        exp_samples:
+          - { labels: '{alertname="RshKillScanFailing"}', value: 1 }
+          - { labels: '{alertname="RshKillSwitchUnacknowledged"}', value: 1 }
+          - { labels: '{alertname="RshKillSwitchUnknownTarget"}', value: 1 }
+          - { labels: '{alertname="RshTwinPoolsRefused"}', value: 1 }
+
+  - name: evidence withheld, events set aside, checkpoints and enrichment failing
+    interval: 30s
+    input_series:
+      - { series: 'rsh_farm_events_redaction_failed{instance="farm-1",job="rsh-farm"}', values: '0 0 0+1x40' }
+      - { series: 'rsh_workers_quarantined_total{instance="w",job="rsh-workers"}', values: '0+1x40' }
+      - { series: 'rsh_workers_checkpoint_failures_total{instance="w",job="rsh-workers"}', values: '0+1x40' }
+      - { series: 'rsh_workers_enrich_provider_up{provider="geo",instance="w",job="rsh-workers"}', values: '0x40' }
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertname=~"RshEventsWithheld|RshQuarantinedEvents|RshCheckpointFailing|RshEnrichProviderDown",alertstate="firing"})'
+        eval_time: 12m
+        exp_samples:
+          - { labels: '{alertname="RshCheckpointFailing"}', value: 1 }
+          - { labels: '{alertname="RshEnrichProviderDown"}', value: 1 }
+          - { labels: '{alertname="RshEventsWithheld"}', value: 1 }
+          - { labels: '{alertname="RshQuarantinedEvents"}', value: 1 }
+
+  - name: a node near capacity whose new decoy version does not load
+    interval: 30s
+    input_series:
+      - { series: 'rsh_farm_sessions_active{instance="farm-1",job="rsh-farm"}', values: '950x40' }
+      - { series: 'rsh_farm_sessions_capacity{instance="farm-1",job="rsh-farm"}', values: '1000x40' }
+      - { series: 'rsh_farm_reconcile_failures{instance="farm-1",job="rsh-farm"}', values: '0 0 1x40' }
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertname=~"RshFarmNearCapacity|RshFarmReconcileFailures",alertstate="firing"})'
+        eval_time: 6m
+        exp_samples:
+          - { labels: '{alertname="RshFarmNearCapacity"}', value: 1 }
+          - { labels: '{alertname="RshFarmReconcileFailures"}', value: 1 }

@@ -1,0 +1,960 @@
+{
+  "uid": "rsh-tunnel",
+  "title": "RSHoney sensor tunnels",
+  "description": "Written by deploy/tools/dashboards.py: do not edit.",
+  "tags": [
+    "rsh"
+  ],
+  "timezone": "utc",
+  "schemaVersion": 41,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Data source",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0,
+        "refresh": 1,
+        "regex": ""
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Sensors",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "AA",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rsh_farm_tunnel_hosts",
+          "legendFormat": "{{instance}} hosts"
+        },
+        {
+          "refId": "AB",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rsh_farm_tunnel_data_listeners_open",
+          "legendFormat": "{{instance}} data_listeners_open"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Sensor tunnels",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "AA",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_sensors_authorised[5m])",
+          "legendFormat": "{{instance}} sensors_authorised"
+        },
+        {
+          "refId": "AB",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_sensors_revoked[5m])",
+          "legendFormat": "{{instance}} sensors_revoked"
+        },
+        {
+          "refId": "AC",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_sensors_refused[5m])",
+          "legendFormat": "{{instance}} sensors_refused"
+        },
+        {
+          "refId": "AD",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_sensor_up[5m])",
+          "legendFormat": "{{instance}} sensor_up"
+        },
+        {
+          "refId": "AE",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_sensor_down[5m])",
+          "legendFormat": "{{instance}} sensor_down"
+        },
+        {
+          "refId": "AF",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_sensor_roamed[5m])",
+          "legendFormat": "{{instance}} sensor_roamed"
+        },
+        {
+          "refId": "AG",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_heartbeats[5m])",
+          "legendFormat": "{{instance}} heartbeats"
+        },
+        {
+          "refId": "AH",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_address_conflicts[5m])",
+          "legendFormat": "{{instance}} address_conflicts"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Packets",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "pps"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "AA",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_packets_in[5m])",
+          "legendFormat": "{{instance}} packets_in"
+        },
+        {
+          "refId": "AB",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_packets_to_stack[5m])",
+          "legendFormat": "{{instance}} packets_to_stack"
+        },
+        {
+          "refId": "AC",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_packets_out[5m])",
+          "legendFormat": "{{instance}} packets_out"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Inbound drops",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "pps"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "AA",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_dropped_oversize[5m])",
+          "legendFormat": "{{instance}} dropped_oversize"
+        },
+        {
+          "refId": "AB",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_dropped_sensor_rate[5m])",
+          "legendFormat": "{{instance}} dropped_sensor_rate"
+        },
+        {
+          "refId": "AC",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_dropped_unparsable[5m])",
+          "legendFormat": "{{instance}} dropped_unparsable"
+        },
+        {
+          "refId": "AD",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_dropped_not_owned[5m])",
+          "legendFormat": "{{instance}} dropped_not_owned"
+        },
+        {
+          "refId": "AE",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_dropped_conflict[5m])",
+          "legendFormat": "{{instance}} dropped_conflict"
+        },
+        {
+          "refId": "AF",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_dropped_martian[5m])",
+          "legendFormat": "{{instance}} dropped_martian"
+        },
+        {
+          "refId": "AG",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_dropped_no_host[5m])",
+          "legendFormat": "{{instance}} dropped_no_host"
+        },
+        {
+          "refId": "AH",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_dropped_flow_table_full[5m])",
+          "legendFormat": "{{instance}} dropped_flow_table_full"
+        },
+        {
+          "refId": "AI",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_dropped_stack_queue[5m])",
+          "legendFormat": "{{instance}} dropped_stack_queue"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Outbound refused (reflection guard)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "pps"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "AA",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_egress_no_flow[5m])",
+          "legendFormat": "{{instance}} egress_no_flow"
+        },
+        {
+          "refId": "AB",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_egress_amplification[5m])",
+          "legendFormat": "{{instance}} egress_amplification"
+        },
+        {
+          "refId": "AC",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_egress_bad_source[5m])",
+          "legendFormat": "{{instance}} egress_bad_source"
+        },
+        {
+          "refId": "AD",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_egress_unparsable[5m])",
+          "legendFormat": "{{instance}} egress_unparsable"
+        },
+        {
+          "refId": "AE",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_egress_hub_refused[5m])",
+          "legendFormat": "{{instance}} egress_hub_refused"
+        },
+        {
+          "refId": "AF",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_egress_predictable_isn[5m])",
+          "legendFormat": "{{instance}} egress_predictable_isn"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Reflection guard",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "AA",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rsh_farm_tunnel_flow_sources",
+          "legendFormat": "{{instance}} flow_sources"
+        },
+        {
+          "refId": "AB",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rsh_farm_tunnel_flow_pairs",
+          "legendFormat": "{{instance}} flow_pairs"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Decoy address stacks",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "AA",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_hosts_started[5m])",
+          "legendFormat": "{{instance}} hosts_started"
+        },
+        {
+          "refId": "AB",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_hosts_stopped[5m])",
+          "legendFormat": "{{instance}} hosts_stopped"
+        },
+        {
+          "refId": "AC",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_host_failures[5m])",
+          "legendFormat": "{{instance}} host_failures"
+        },
+        {
+          "refId": "AD",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_stack_anomalies[5m])",
+          "legendFormat": "{{instance}} stack_anomalies"
+        },
+        {
+          "refId": "AE",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_stack_events_dropped[5m])",
+          "legendFormat": "{{instance}} stack_events_dropped"
+        },
+        {
+          "refId": "AF",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_stack_client_syns[5m])",
+          "legendFormat": "{{instance}} stack_client_syns"
+        },
+        {
+          "refId": "AG",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_client_syns_kept[5m])",
+          "legendFormat": "{{instance}} client_syns_kept"
+        },
+        {
+          "refId": "AH",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_client_syns_evicted[5m])",
+          "legendFormat": "{{instance}} client_syns_evicted"
+        },
+        {
+          "refId": "AI",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_streams_accepted[5m])",
+          "legendFormat": "{{instance}} streams_accepted"
+        },
+        {
+          "refId": "AJ",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_data_listeners_opened[5m])",
+          "legendFormat": "{{instance}} data_listeners_opened"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Stack limits reached",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 24
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "AA",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_limit_connections[5m])",
+          "legendFormat": "{{instance}} limit_connections"
+        },
+        {
+          "refId": "AB",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_limit_half_open[5m])",
+          "legendFormat": "{{instance}} limit_half_open"
+        },
+        {
+          "refId": "AC",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_limit_time_wait[5m])",
+          "legendFormat": "{{instance}} limit_time_wait"
+        },
+        {
+          "refId": "AD",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_limit_backlog[5m])",
+          "legendFormat": "{{instance}} limit_backlog"
+        },
+        {
+          "refId": "AE",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_limit_buffers[5m])",
+          "legendFormat": "{{instance}} limit_buffers"
+        },
+        {
+          "refId": "AF",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_limit_reassembly[5m])",
+          "legendFormat": "{{instance}} limit_reassembly"
+        },
+        {
+          "refId": "AG",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_limit_other[5m])",
+          "legendFormat": "{{instance}} limit_other"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Tunnel datagrams",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 32
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "AA",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_datagrams_received[5m])",
+          "legendFormat": "{{instance}} datagrams_received"
+        },
+        {
+          "refId": "AB",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_datagrams_dropped[5m])",
+          "legendFormat": "{{instance}} datagrams_dropped"
+        },
+        {
+          "refId": "AC",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_datagram_replies_dropped[5m])",
+          "legendFormat": "{{instance}} datagram_replies_dropped"
+        },
+        {
+          "refId": "AD",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_events_published[5m])",
+          "legendFormat": "{{instance}} events_published"
+        },
+        {
+          "refId": "AE",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_events_unpublished[5m])",
+          "legendFormat": "{{instance}} events_unpublished"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Hub",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 32
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "pps"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "AA",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_hub_datagrams[5m])",
+          "legendFormat": "{{instance}} hub_datagrams"
+        },
+        {
+          "refId": "AB",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_hub_delivered[5m])",
+          "legendFormat": "{{instance}} hub_delivered"
+        },
+        {
+          "refId": "AC",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_hub_sent[5m])",
+          "legendFormat": "{{instance}} hub_sent"
+        },
+        {
+          "refId": "AD",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_hub_heartbeats[5m])",
+          "legendFormat": "{{instance}} hub_heartbeats"
+        },
+        {
+          "refId": "AE",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_hub_send_not_up[5m])",
+          "legendFormat": "{{instance}} hub_send_not_up"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Hub drops",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 40
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "pps"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "AA",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_hub_unknown_keys[5m])",
+          "legendFormat": "{{instance}} hub_unknown_keys"
+        },
+        {
+          "refId": "AB",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_hub_revoked[5m])",
+          "legendFormat": "{{instance}} hub_revoked"
+        },
+        {
+          "refId": "AC",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_hub_unroutable[5m])",
+          "legendFormat": "{{instance}} hub_unroutable"
+        },
+        {
+          "refId": "AD",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_hub_handshakes_refused[5m])",
+          "legendFormat": "{{instance}} hub_handshakes_refused"
+        },
+        {
+          "refId": "AE",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_hub_garbage[5m])",
+          "legendFormat": "{{instance}} hub_garbage"
+        },
+        {
+          "refId": "AF",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_hub_inbound_dropped[5m])",
+          "legendFormat": "{{instance}} hub_inbound_dropped"
+        },
+        {
+          "refId": "AG",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_tunnel_hub_restarts[5m])",
+          "legendFormat": "{{instance}} hub_restarts"
+        }
+      ]
+    }
+  ]
+}

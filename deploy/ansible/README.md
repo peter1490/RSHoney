@@ -32,6 +32,7 @@ Tests: `tests/twin-egress-test.sh` (twin containment in containers),
 units, the fetch proxy), and `run-role-tests.sh` + `roles/*/molecule/default`
 (converge twice, idempotence, verify). The last needs privileged containers and
 the Docker socket. It first passed on 23 December 2026 (Docker Desktop, arm64)
-on stand-in containers: nothing here has converged a real host. The containers
+on stand-in containers, and on 24 December on Linux x86_64 (cgroup v1), each role
+on its own: nothing here has converged a real host. The containers
 share the Docker host's kernel, so `tests/target.Dockerfile` masks the units
 that would change it; do not run a systemd image without that there.

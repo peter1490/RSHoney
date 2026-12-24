@@ -4,6 +4,13 @@
 # the same network cannot talk to each other (invariant no-twin-to-twin of
 # deploy/zones/zones.yaml). A twin reaches only the bridge's own address,
 # where the fake internet answers. Deny only: this table permits nothing.
+#
+# It applies to every bridge of the host: the policy drops all forwarded frames
+# whatever the rules say, and no rule matches a bridge by name (`meta ibrname`
+# needs nft_meta_bridge, CONFIG_NFT_BRIDGE_META, which some kernels, such as
+# several virtual-machine kernels, are built without; a ruleset that names it
+# then does not load at all and the host has no guard). A twin driver that
+# needs forwarding between ports of its own bridges cannot run on this host.
 
 table bridge rsh_twin_l2 {}
 delete table bridge rsh_twin_l2
@@ -12,6 +19,6 @@ table bridge rsh_twin_l2 {
   counter twin_l2_blocked { }
   chain forward {
     type filter hook forward priority filter; policy drop;
-    meta ibrname "rshtw*" counter name "twin_l2_blocked" drop comment "guard:twin-l2"
+    counter name "twin_l2_blocked" drop comment "guard:twin-l2"
   }
 }
