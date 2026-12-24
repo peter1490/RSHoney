@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{EchoSpec, HexBytes, OptionLayout, RateLimit, ReplyClass, TosRule};
+use super::{EchoSpec, HexBytes, OptionLayout, RateLimit, ReplyClass, TosRule, WindowRule};
 
 /// Which bytes win where two fragments (IP) or two segments (TCP) cover the same range.
 ///
@@ -112,6 +112,10 @@ pub struct FragmentSpec {
     /// (0 accepts any length).
     #[serde(default)]
     pub min_fragment_payload: u16,
+    /// A fragment other than the last whose payload length is no multiple of 8 is cut to one
+    /// (IPv4 Linux); otherwise it is dropped.
+    #[serde(default)]
+    pub trim_unaligned: bool,
 }
 
 /// Learning the path MTU to a peer from ICMP "fragmentation needed" (IPv4, RFC 1191). Later
@@ -129,6 +133,17 @@ pub struct PathMtuSpec {
     pub clear_df_below_min: bool,
     /// Believe a quoted UDP datagram whatever its source port; otherwise only an open one.
     pub udp_any_port: bool,
+    /// A TCP quote of the sequence number that would be sent next also counts, not only one
+    /// of data in flight.
+    #[serde(default)]
+    pub quote_next_byte: bool,
+    /// The same report arriving in the second half of an entry's life starts the life again.
+    #[serde(default)]
+    pub renew_after_half: bool,
+    /// New connections to a peer with a learned path MTU advertise the MSS that fits it
+    /// (Linux), not the link's.
+    #[serde(default)]
+    pub advertise_learned: bool,
 }
 
 /// Treatment of data carried by a SYN to an open port.
@@ -201,6 +216,9 @@ pub struct HalfOpenSpec {
     /// challenge ACK (off: silence).
     #[serde(default)]
     pub challenge_rst: bool,
+    /// Any RST inside the window removes the half-open connection (Linux).
+    #[serde(default)]
+    pub reset_on_rst: bool,
 }
 
 /// Stateless SYN-ACKs whose initial sequence number encodes the handshake (SYN cookies).
@@ -233,6 +251,11 @@ pub struct SynCookieSpec {
     /// restores them. Without it a cookie connection negotiates none of them.
     #[serde(default)]
     pub options_in_timestamp: bool,
+    /// The receive window of a connection rebuilt from a cookie, evaluated with the peer's
+    /// MSS from the cookie and without the deduction for timestamps (Linux chooses it again
+    /// when the final ACK arrives). Absent: the SYN-ACK's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub established_window: Option<WindowRule>,
 }
 
 /// Where an emitted urgent pointer points, and what a received one designates.
@@ -258,6 +281,14 @@ pub struct UrgentSpec {
     /// `Stack::recv_urgent`) instead of staying inline.
     #[serde(default)]
     pub out_of_band: bool,
+    /// Under `after_last`, a received pointer of zero designates the first byte of the segment
+    /// (Linux); otherwise it designates nothing.
+    #[serde(default)]
+    pub zero_is_first: bool,
+    /// A read returns no further than the place the out-of-band byte was taken from; the next
+    /// one carries on (Linux).
+    #[serde(default)]
+    pub read_stops_at_mark: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -323,6 +354,10 @@ pub struct NeighborSpec {
     /// address).
     #[serde(default)]
     pub answer_dad: bool,
+    /// A unicast solicitation is answered without the override flag and without the
+    /// link-layer address option (Linux).
+    #[serde(default)]
+    pub bare_unicast_reply: bool,
 }
 
 /// IPv6 behaviour of a host. Hosts with an IPv6 address require it.
@@ -357,6 +392,19 @@ pub struct Ipv6Behaviour {
     /// resend (RFC 8201). Ignored when false (the default).
     #[serde(default)]
     pub path_mtu_discovery: bool,
+    /// MTU of the link, at least 1280: a longer datagram leaves as fragments, and TCP
+    /// segments are kept within it. Absent: nothing is split.
+    #[serde(default)]
+    pub mtu: Option<u16>,
+    /// Remember a Packet Too Big per peer (RFC 8201), for everything sent to it, when it
+    /// quotes a packet the host can have sent. Takes the place of `path_mtu_discovery`.
+    /// `min_mtu` is at least 1280; `clear_df_below_min` has no meaning in IPv6.
+    #[serde(default)]
+    pub path_mtu: Option<PathMtuSpec>,
+    /// A first fragment too short to hold the upper-layer header gets a parameter problem,
+    /// code 3 (RFC 7112).
+    #[serde(default)]
+    pub header_chain_errors: bool,
     /// Processing of Hop-by-Hop and Destination Options; their contents are not looked at
     /// when absent.
     #[serde(default)]
@@ -446,6 +494,9 @@ pub(crate) fn check_ipv6(v: &Ipv6Behaviour) -> Result<(), String> {
     }
     if let Some(f) = &v.fragments {
         check_fragments(f).map_err(|p| format!("fragments: {p}"))?;
+    }
+    if v.mtu.is_some_and(|m| m < 1280) || v.path_mtu.is_some_and(|p| p.min_mtu < 1280) {
+        return Err("an IPv6 MTU is at least 1280".into());
     }
     Ok(())
 }

@@ -18,6 +18,7 @@ packet crates.
 | `bridge` | Async driver task owning a `Stack` and a `PacketIo`. Streams implement `rsh_base::Io`. In-memory device for tests, Linux TUN device. |
 | `osprobe` | The standard OS-detection probe sequence, the computation of its test lines, and a p0f-style reading of a SYN-ACK, for tests and lab comparison. |
 | `events` | Typed, serde-serialisable telemetry. |
+| `observe` | What a system does on the wire: an observation document, its decoding, the compiler from an observation to a persona (`compile::persona`) and the comparison of two observations (`compare::compare`). |
 
 ## Public API sketch
 
@@ -46,7 +47,7 @@ let s: TcpStream = l.accept().await?;                  // AsyncRead + AsyncWrite
 s.conn_info("decoy-id", "session-id") -> rsh_base::ConnInfo; s.client_syn() -> Option<&Arc<ClientSyn>>;
 let h: AbortHandle = s.abort_handle(); // Clone; h.abort() sends a RST through the stack now,
 h.reset_on_drop();                     // or RST instead of FIN when the stream is dropped
-s.set_nodelay(true); s.send_urgent(&data).await? -> usize; s.take_urgent() -> Option<u8>;
+s.set_nodelay(true); s.send_urgent(&data).await? -> usize; s.take_urgent() -> Option<u8>; // a read stops at the urgent mark under `read_stops_at_mark`
 net.set_surface(addr, surface).await?; net.set_persona(addr, persona).await?;
 net.add_host(host).await?; net.remove_host(addr).await? -> bool; // NetError::Stack(StackError)
 net.connect(local, remote).await?; net.bind_udp(53).await? /* recv(), send_to() */; net.shutdown().await;
@@ -135,7 +136,25 @@ Added fields (all optional; omitted they keep the earlier behaviour):
   - `options` (default absent: options are not looked at): Hop-by-Hop and Destination Options other than Pad1, PadN and `recognised` are skipped, dropped or answered with a parameter problem as their two high bits say; a late Hop-by-Hop header is refused.
   - Router advertisements and redirects are never acted on (they appear as `Icmp` events).
 
-Not persona-controlled: the sender never cuts a short segment out of queued data while data is in flight (RFC 9293 §3.8.6.2.1).
+Fields the captured Linux persona needs (all optional; omitted they keep the earlier behaviour):
+
+- `ip`
+  - `tos: internet_control` (ICMP errors: the quoted packet's low bits under internetwork control).
+  - `ip_id_generators`: `per_destination_ticks{hz, buckets}` (a counter per destination that also jumps with idle time) and `per_flow{step, buckets}`.
+  - `fragments.trim_unaligned`, `path_mtu.{quote_next_byte, renew_after_half, advertise_learned}`; `per_class.minisocket` (segments of half-open and TIME-WAIT connections).
+- `ipv6`: `mtu` (outbound IPv6 fragmentation), `path_mtu` (a Packet Too Big remembered per destination, instead of `path_mtu_discovery`), `header_chain_errors` (RFC 7112 parameter problem, code 3).
+- `tcp`
+  - `syn_validation.ignore_wrong_sized_options`, `ecn.refuse_ect_syn`, `syn_cookies.established_window`, `active_open.window_rule`; window rule `whole_segments{limit}`.
+  - `connection.rto.{variance_min_ms, sample_handshake}`.
+  - `connection`: `quick_acks`, `ack_on_read`, `interactive_ack`, `delay_fin_ack`, `invalid_ack_interval_ms` (the challenge-ACK rate limit), `ignore_unsent_ack`, `dsack`.
+  - `connection`: `tail_loss_probe`, `probe_floor_ms`, `push_every_segments`, `nagle_minshall`.
+  - `connection`: `window_growth{per_segment, ceiling, capacity, min_segment, quick_ack}`, `unscaled_window_in_segments`.
+  - `connection`: `reset_window_current`, `reset_with_options`, `keepalive_timeout_resets`.
+  - `connection.half_open.reset_on_rst`, `connection.urgent.{zero_is_first, read_stops_at_mark}`, `neighbor.bare_unicast_reply`.
+
+Each field is documented in the rustdoc of `rsh_netstack::persona`.
+
+Not persona-controlled: the sender never cuts a short segment out of queued data while data is in flight (RFC 9293 §3.8.6.2.1); data the peer reports out of order counts as a round-trip sample and restarts the retransmission timer, as does a fast retransmission.
 
 `ExtendedLimits` (serde, with defaults) bounds fragment queues, fragments per datagram and fragment bytes, the client-SYN cache of cookie handshakes, IPv6 extension headers walked, SACK ranges remembered, and path MTUs remembered per host (1024, oldest forgotten).
 
@@ -172,6 +191,15 @@ Not expressible today:
 - IPv6 OS-detection lines (`osprobe` sends IPv4 probes only).
 - Timing signatures beyond the retransmission schedules and rate limits.
 - `SP` variance shaping beyond the ISN modes provided.
+
+## Captured persona: Linux 6.18
+
+`profiles/tcpip/linux-6.18/` holds a `provenance: captured` persona of Debian's `linux-image-6.18.15+deb13-cloud-amd64`, compiled from an observation of that kernel, with the observation, the provenance of every field and the check report (`profiles/tcpip/README.md`). It loads with `serde_yaml_ng::with::singleton_map_recursive`, as `rsh-farm` loads `netstack` descriptors.
+
+- **Observe** (`scripts/tcpip-observe.sh [--vm] OUTPUT.json`): `examples/tcpip_lab` runs a listening application on one side and a prober that writes its own packets on the other, 399 conversations over IPv4 and IPv6 (SYN option sets, probes to open and closed ports, ICMP errors and their rate, retransmission schedules, data transfers, FIN and reset handling, keep-alive, fragments, path MTU, urgent data, nmap `-O` and p0f). `--vm` boots the pinned kernel in a QEMU guest (two namespaces, a veth pair); without it two containers on an internal Docker network observe the host's kernel.
+- **Compile** (`cargo run --example tcpip_lab -- compile --observation O --out DIR --name NAME`): every value comes from the observation or from the kernel settings it records; what neither shows is marked `assumed` in `provenance.json`.
+- **Check** (`scripts/tcpip-check.sh PERSONA.yaml REFERENCE.json CHECK.json`): serves the persona on a TUN device inside the same guest, observes it with the same programs and tools, and lists what differs. `RSH_KEEP_WORK=1` keeps the observation of the stack.
+- **Tests**: `tests/captured.rs` replays every recorded probe into the stack without a network and requires the kernel's answers, except the conversations its `EXPECTED` table names with their reason; `tests/observe.rs` damages observations and packets.
 
 ## Verified, and not verified
 
@@ -211,35 +239,36 @@ Side by side, the same crafted packets to a Linux 7.2.15 socket and to the stack
 | Fragmentation needed quoting an echo reply, data in flight, or any UDP datagram of its own (even from a port with no socket) is believed; quotes of an echo request, of TCP without a connection or of another protocol are not | `ip.path_mtu`, `udp_any_port: true` |
 | A reported MTU below 552 (0 too) is taken as 552 and DF is cleared; a larger report later changes nothing; TCP retransmits at once; SYN-ACKs still advertise the link's MSS | `min_mtu: 552`, `clear_df_below_min: true`, `lifetime_ms: 600000` (the kernel's `mtu_expires`, not waited for) |
 
-Differences seen and left: Linux sets PSH every few segments, counts its congestion window in segments and resegments in buffers of two segments, delays and piggybacks ACKs on its own schedule, and keeps the first 8 bytes of a 13-byte first IPv4 fragment with MF (the stack drops it). It believes a TCP quote of the next byte it will send, not only of data in flight; the same report in the second half of its life renews it (here it always ends `lifetime_ms` after the first); a first IPv6 fragment too short for the UDP header gets parameter problem code 3, pointer 0 (here code 0, or nothing when it is empty).
+Differences seen and left, against the 6.18 capture (each is a conversation of `tests/captured.rs`'s `EXPECTED` table):
+
+- PSH inside a long write: the kernel's positions change from one run of the same scenario to the next; the stack marks every `push_every_segments`th full segment and the end of the data.
+- The kernel cuts some short segments inside long writes (at the end of a small window) and, after a path MTU report, resegments each buffered pair or triple of segments on its own; both vary with how the data was buffered.
+- The window of pure ACKs can be a unit or a few lower while the application has not read yet, and with nothing read it shrinks faster than the bytes held (memory accounting by receive buffer).
+- The kernel's congestion window counts segments, the stack's bytes.
+
+The earlier differences with Linux 7.2 about a 13-byte first IPv4 fragment, a quote of the next byte, path MTU renewal and a first IPv6 fragment too short for UDP are options of the persona now (`trim_unaligned`, `quote_next_byte`, `renew_after_half`, `header_chain_errors`).
 
 **Not verified:**
 
-- No persona has been compiled from a capture of a real reference system. The fixtures are illustrative and written from memory. Their headers say so, and Nmap found no exact OS match.
+- The illustrative fixtures under `tests/fixtures/` are written from memory; their headers say so, and Nmap found no exact OS match for them. Only `profiles/tcpip/linux-6.18` is captured, and only from a virtual Ethernet link under emulation: timers are those of an emulated guest, and offload behaviour is that of `veth`.
+- Fields `provenance.json` marks `assumed` (the delayed-ACK timer, reassembly order, SACK recovery, the SYN cookie's counter and MSS table, the bucket scope of ICMP rate limits and others) are not shown by the observation.
 - Packet too big and fragmentation needed are tested with built messages only, not behind a real router.
 - NewReno is tested against RFC 6582 by hand-written acknowledgments, not compared with a real stack.
-- TCP dynamics (RTO, congestion control, delayed ACK, keep-alive timings) are RFC-shaped, not measured against real stacks.
+- Congestion control under loss on a long path is RFC-shaped, not measured.
 - The hop-distance correction of `T` is never exercised beyond one hop.
 - Nothing was run on aarch64 in this round.
 
 ## Spike S3: what remains for a provable match
 
-Steps:
-
-1. Capture each reference system in the Golden Lab: run Nmap `-O -d`, collect p0f SYN-ACK signatures, and record pcaps of the same probe set (`osprobe::standard_probes` can replay it).
-2. Compile those captures into a `provenance: captured` persona.
-3. Scan the decoy and the reference side by side with `scripts/nmap-lab.sh`, and diff the lines.
-
-The machinery is in place and proven on illustrative values. The open questions are behaviours the model lacks, listed above. Field order and timing realism need the captures.
+Done for Linux 6.18 (above): capture, compile, serve and compare. For another system (a Windows or BSD reference): run `examples/tcpip_lab`'s prober against it, compile, and check as above; `scripts/tcpip-observe.sh` covers Linux only.
 
 ## Known gaps
 
-- No persona has captured values for the optional mechanisms (overlap policies, SACK, SYN cookies, Nagle, urgent data, SYN data, IPv6).
-- IPv6 datagrams are never fragmented on the way out, and over IPv6 a Packet Too Big lowers one connection only; nothing is remembered per destination.
-- A SYN-ACK advertises the persona's MSS whatever `ip.mtu` says: keep them consistent.
-- Challenge ACKs are not rate limited.
-- PSH placement, delayed-ACK and quick-ACK timing and Linux's segment-counted congestion window are not modelled.
-- ICMPv6 errors quote as much as fits `errors.max_reply_len`. ICMPv6 destination-unreachable codes are mapped from the surface's ICMPv4 filter code.
+- One captured persona (Linux 6.18); no Windows or BSD persona.
+- A SYN-ACK advertises the persona's MSS whatever `ip.mtu` says (a learned path MTU lowers it under `advertise_learned`): keep them consistent.
+- The congestion window counts bytes, not segments; no RACK: loss is detected by duplicate acknowledgments and SACK counts.
+- A SYN cookie's timestamp carries the options of the SYN in the low bits of the value sent; Linux encodes them before adding its per-connection offset. Both are invisible without the key.
+- ICMPv6 destination-unreachable codes are mapped from the surface's ICMPv4 filter code.
 - SYN cookies: no SYN-ACK retransmission (inherent), and the client SYN of a cookie handshake is kept only in a bounded cache (`max_cookie_syns`).
 - `set_persona` applies to new connections and stateless replies; connections in progress keep their persona. Listeners are not opened or closed by `set_surface`: the application listens on newly opened ports.
 - The observer is called synchronously in the driver task, so it must be quick.

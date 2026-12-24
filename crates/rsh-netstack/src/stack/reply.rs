@@ -142,6 +142,7 @@ fn tos_of(rule: TosRule, req: Option<ReqMeta>) -> u8 {
         TosRule::Zero => 0,
         TosRule::Echo => req.map(|r| r.tos).unwrap_or(0),
         TosRule::Fixed(v) => v,
+        TosRule::InternetControl => (req.map(|r| r.tos).unwrap_or(0) & 0x1e) | 0xc0,
     }
 }
 
@@ -174,7 +175,7 @@ pub(crate) fn emit_ip(
             };
             let tos = tos_of(cls.tos, req) | tos_or;
             // What the link and the path to this peer take.
-            let learned = host.path_mtus.get(dst4, out.now);
+            let learned = host.path_mtus.get(dst, out.now);
             let mtu = host.persona.ip.mtu.into_iter();
             let mtu = mtu.chain(learned.map(|l| l.mtu)).min();
             let split = mtu.filter(|m| l4.len().saturating_add(20) > usize::from(*m));
@@ -191,8 +192,13 @@ pub(crate) fn emit_ip(
                 .and(host.persona.ip.fragment_ip_id.as_ref())
                 .and_then(|name| host.gen_index.get(name).copied())
                 .unwrap_or(cls.id_gen);
+            let ports = if protocol == ipv4::proto::TCP || protocol == ipv4::proto::UDP {
+                l4.get(..4).unwrap_or(&[])
+            } else {
+                &[]
+            };
             let id = match host.gens.get_mut(id_gen) {
-                Some(g) => g.next(rng, dst, req.and_then(|r| r.id)),
+                Some(g) => g.next(rng, out.now, dst, ports, req.and_then(|r| r.id)),
                 None => 0,
             };
             let header = ipv4::Ipv4Out {
@@ -212,7 +218,11 @@ pub(crate) fn emit_ip(
         (IpAddr::V6(src), IpAddr::V6(dst6)) => {
             let cls = host.class_ip6(class, ov);
             let tclass = tos_of(cls.tclass, req) | tos_or;
+            // Neighbour discovery is sent outside any flow.
+            let discovery = protocol == ipv6::next::ICMPV6
+                && l4.first().is_some_and(|k| (133..=137).contains(k));
             let flow = match cls.flow {
+                _ if discovery => 0,
                 FlowLabelRule::Zero => 0,
                 FlowLabelRule::Echo => req.map(|r| r.flow).unwrap_or(0),
                 FlowLabelRule::PerFlow => {
@@ -229,18 +239,24 @@ pub(crate) fn emit_ip(
                 }
                 FlowLabelRule::Random => rng.u32() & 0x000f_ffff,
             };
-            let pkt = ipv6::build(
-                &ipv6::Ipv6Out {
-                    traffic_class: tclass,
-                    flow_label: flow,
-                    next_header: protocol,
-                    hop_limit: hop_override.unwrap_or(cls.hop_limit),
-                    src,
-                    dst: dst6,
-                },
-                l4,
-            );
-            out.packet(pkt);
+            let header = ipv6::Ipv6Out {
+                traffic_class: tclass,
+                flow_label: flow,
+                next_header: protocol,
+                hop_limit: hop_override.unwrap_or(cls.hop_limit),
+                src,
+                dst: dst6,
+            };
+            match host
+                .mtu6(dst, out.now)
+                .filter(|m| l4.len().saturating_add(ipv6::HEADER_LEN) > usize::from(*m))
+            {
+                Some(mtu) => {
+                    let id = rng.u32();
+                    out.fragments(ipv6::fragments(&header, l4, mtu, id));
+                }
+                None => out.packet(ipv6::build(&header, l4)),
+            }
         }
         _ => {}
     }
@@ -739,6 +755,7 @@ pub(crate) fn neighbor_advert(
     spec: &NeighborSpec,
     peer: Ipv6Addr,
     ns: &Solicitation,
+    multicast: bool,
     req: ReqMeta,
 ) {
     let IpAddr::V6(src) = host.addr else {
@@ -750,12 +767,15 @@ pub(crate) fn neighbor_advert(
     } else {
         peer
     };
+    // Linux leaves the override flag and the address option out of a unicast reply.
+    let bare = spec.bare_unicast_reply && !multicast && !dad;
+    let link_address = spec.link_address.as_ref().filter(|_| !bare);
     let (rest, data) = icmp6::advertisement(
         spec.router,
         !dad,
-        spec.override_flag,
+        spec.override_flag && !bare,
         ns.target,
-        spec.link_address.as_ref().map(|l| l.0.as_slice()),
+        link_address.map(|l| l.0.as_slice()),
     );
     let msg = icmp6::build(
         src,

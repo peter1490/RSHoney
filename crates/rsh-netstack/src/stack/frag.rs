@@ -135,6 +135,17 @@ impl Fragments {
         frag: Fragment<'_>,
     ) -> FragResult {
         let mut r = FragResult::default();
+        // Linux keeps the whole 8-byte units of a fragment that others follow.
+        let data = match frag.data.len() % 8 {
+            odd if odd != 0 && frag.more && spec.trim_unaligned => {
+                frag.data.get(..frag.data.len() - odd).unwrap_or(&[])
+            }
+            _ => frag.data,
+        };
+        if data.is_empty() && !frag.data.is_empty() {
+            return r;
+        }
+        let frag = Fragment { data, ..frag };
         let len = u64::try_from(frag.data.len()).unwrap_or(u64::MAX);
         let end = frag.offset.saturating_add(len);
         let invalid = (frag.more && len % 8 != 0)

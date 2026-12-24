@@ -1,0 +1,548 @@
+# Compiled from observation.json by `tcpip_lab compile`; do not edit by hand.
+# provenance.json says where each value comes from.
+name: linux-6.18
+description: Linux 6.18.15 (6.18.15+deb13-cloud-amd64), compiled from an observation of 2026-12-23T23:57:57Z
+provenance:
+  kind: captured
+  reference: Linux 6.18.15, QEMU guest of debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0, linux-image-6.18.15+deb13-cloud-amd64 from trixie-backports; Debian 13.8 iproute2=6.15.0-1 nmap=7.95+dfsg-3 p0f=3.09b-4
+  capture: observation.json
+ip:
+  ttl: 64
+  df: set
+  tos: zero
+  ip_id: zero
+  ip_id_generators:
+    flow:
+      mode: per_flow
+      step: 1
+      buckets: 4096
+    peer:
+      mode: per_destination_ticks
+      hz: 250
+      buckets: 2048
+    zero:
+      mode: zero
+  per_class:
+    established:
+      ttl: null
+      df: null
+      tos: null
+      ip_id: flow
+    open_port_reset:
+      ttl: null
+      df: null
+      tos: echo
+      ip_id: null
+    closed_port_reset:
+      ttl: null
+      df: null
+      tos: echo
+      ip_id: null
+    icmp_echo_reply:
+      ttl: null
+      df: clear
+      tos: echo
+      ip_id: peer
+    icmp_error:
+      ttl: null
+      df: clear
+      tos: internet_control
+      ip_id: peer
+    icmp_info_reply:
+      ttl: null
+      df: clear
+      tos: echo
+      ip_id: peer
+    udp:
+      ttl: null
+      df: set
+      tos: null
+      ip_id: peer
+    active_open:
+      ttl: null
+      df: null
+      tos: null
+      ip_id: flow
+    minisocket:
+      ttl: null
+      df: null
+      tos: null
+      ip_id: zero
+  fragments:
+    timeout_ms: 30000
+    overlap: discard_partial
+    time_exceeded: true
+    min_fragment_payload: 0
+    trim_unaligned: true
+  mtu: 1500
+  path_mtu:
+    min_mtu: 552
+    lifetime_ms: 600000
+    clear_df_below_min: true
+    udp_any_port: false
+    quote_next_byte: true
+    renew_after_half: true
+    advertise_learned: true
+  fragment_ip_id: null
+tcp:
+  isn:
+    mode: hashed_clock
+    clock_hz: 15625000
+  timestamps:
+    hz: 1000
+    offset: random_per_peer
+  syn_ack:
+    window:
+      rule: whole_segments
+      limit: 65535
+    window_scale: 10
+    mss:
+      value: 1460
+      clamp_to_peer: false
+    options:
+      items:
+      - when: always
+        emit:
+        - mss
+      - when:
+          all:
+          - offered: sack_permitted
+          - offered: timestamp
+        emit:
+        - sack_permitted
+        - timestamp
+      - when:
+          all:
+          - offered: sack_permitted
+          - not_offered: timestamp
+        emit:
+        - nop
+        - nop
+        - sack_permitted
+      - when:
+          all:
+          - not_offered: sack_permitted
+          - offered: timestamp
+        emit:
+        - nop
+        - nop
+        - timestamp
+      - when:
+          offered: window_scale
+        emit:
+        - nop
+        - window_scale
+      padding: eol
+    tsecr: echo
+    ecn:
+      setup_reply: E
+      mark_data_ect: true
+      refuse_ect_syn: true
+    quirks:
+      x2: 0
+      urgent: zero
+    retransmit:
+      timeouts_ms:
+      - 1000
+      - 2000
+      - 4000
+      - 8000
+      - 16000
+      - 32000
+      on_exhausted: silent
+  syn_validation:
+    malformed_options: silent
+    ignore_wrong_sized_options: true
+    max_window_scale: 14
+    min_peer_mss: 48
+    default_peer_mss: 536
+  open_port:
+    syn_fin: silent
+    syn_ack:
+      reply:
+        flags: R
+        seq: probe_ack
+        ack: zero
+        window: 0
+        options: []
+        padding: eol
+        data: ''
+        quirks:
+          x2: 0
+          urgent: zero
+        ip:
+          ttl: null
+          df: null
+          tos: null
+          ip_id: null
+    'null': silent
+    ack:
+      reply:
+        flags: R
+        seq: probe_ack
+        ack: zero
+        window: 0
+        options: []
+        padding: eol
+        data: ''
+        quirks:
+          x2: 0
+          urgent: zero
+        ip:
+          ttl: null
+          df: null
+          tos: null
+          ip_id: null
+    fin: silent
+    xmas: silent
+    other: silent
+  closed_port:
+    syn:
+      reply:
+        flags: AR
+        seq: zero
+        ack: probe_seq_plus_len
+        window: 0
+        options: []
+        padding: eol
+        data: ''
+        quirks:
+          x2: 0
+          urgent: zero
+        ip:
+          ttl: null
+          df: null
+          tos: null
+          ip_id: null
+    syn_fin:
+      reply:
+        flags: AR
+        seq: zero
+        ack: probe_seq_plus_len
+        window: 0
+        options: []
+        padding: eol
+        data: ''
+        quirks:
+          x2: 0
+          urgent: zero
+        ip:
+          ttl: null
+          df: null
+          tos: null
+          ip_id: null
+    syn_ack:
+      reply:
+        flags: R
+        seq: probe_ack
+        ack: zero
+        window: 0
+        options: []
+        padding: eol
+        data: ''
+        quirks:
+          x2: 0
+          urgent: zero
+        ip:
+          ttl: null
+          df: null
+          tos: null
+          ip_id: null
+    'null':
+      reply:
+        flags: AR
+        seq: zero
+        ack: probe_seq_plus_len
+        window: 0
+        options: []
+        padding: eol
+        data: ''
+        quirks:
+          x2: 0
+          urgent: zero
+        ip:
+          ttl: null
+          df: null
+          tos: null
+          ip_id: null
+    ack:
+      reply:
+        flags: R
+        seq: probe_ack
+        ack: zero
+        window: 0
+        options: []
+        padding: eol
+        data: ''
+        quirks:
+          x2: 0
+          urgent: zero
+        ip:
+          ttl: null
+          df: null
+          tos: null
+          ip_id: null
+    fin:
+      reply:
+        flags: AR
+        seq: zero
+        ack: probe_seq_plus_len
+        window: 0
+        options: []
+        padding: eol
+        data: ''
+        quirks:
+          x2: 0
+          urgent: zero
+        ip:
+          ttl: null
+          df: null
+          tos: null
+          ip_id: null
+    xmas:
+      reply:
+        flags: AR
+        seq: zero
+        ack: probe_seq_plus_len
+        window: 0
+        options: []
+        padding: eol
+        data: ''
+        quirks:
+          x2: 0
+          urgent: zero
+        ip:
+          ttl: null
+          df: null
+          tos: null
+          ip_id: null
+    other:
+      reply:
+        flags: AR
+        seq: zero
+        ack: probe_seq_plus_len
+        window: 0
+        options: []
+        padding: eol
+        data: ''
+        quirks:
+          x2: 0
+          urgent: zero
+        ip:
+          ttl: null
+          df: null
+          tos: null
+          ip_id: null
+  backlog: 4096
+  on_backlog_full: silent
+  connection:
+    rcv_buffer: 65160
+    snd_buffer: 4194304
+    window_growth:
+      per_segment: 2
+      ceiling: 80896
+      capacity: 91008
+      min_segment: 1448
+      quick_ack: true
+    initial_cwnd_segments: 10
+    rto:
+      initial_ms: 1000
+      min_ms: 200
+      max_ms: 120000
+      variance_min_ms: 200
+      sample_handshake: true
+    max_retransmits: 15
+    on_retransmit_exhausted: silent
+    delayed_ack_ms: 40
+    ack_every_segments: 2
+    keepalive: null
+    time_wait_ms: 60000
+    fin_wait2_timeout_ms: 60000
+    close_with_unread_data: reset
+    challenge_ack: true
+    segment_options:
+      items:
+      - when:
+          offered: timestamp
+        emit:
+        - nop
+        - nop
+        - timestamp
+      - when:
+          offered: sack_permitted
+        emit:
+        - nop
+        - nop
+        - sack_blocks
+      padding: eol
+    reset_flags: AR
+    reset_window: 0
+    reassembly: first
+    sack_recovery: true
+    newreno: true
+    nagle: true
+    nagle_minshall: true
+    unscaled_window_in_segments: true
+    urgent:
+      pointer: after_last
+      out_of_band: true
+      zero_is_first: true
+      read_stops_at_mark: true
+    data_after_close: reset
+    old_ack_limit: max_window_acked
+    half_open:
+      ack_unacceptable: true
+      reset_on_syn: true
+      challenge_rst: false
+      reset_on_rst: true
+    ignore_data_after_fin: true
+    silent_rst_in_time_wait: true
+    half_window_segments_above: 536
+    quick_acks: 16
+    ack_on_read: true
+    interactive_ack: true
+    invalid_ack_interval_ms: 500
+    ignore_unsent_ack: true
+    tail_loss_probe: true
+    probe_floor_ms: 8
+    push_every_segments: 5
+    dsack: true
+    reset_window_current: true
+    reset_with_options: true
+    keepalive_timeout_resets: true
+    delay_fin_ack: true
+  active_open:
+    window: 64240
+    window_rule:
+      rule: whole_segments
+      limit: 65535
+    options:
+    - mss
+    - sack_permitted
+    - timestamp
+    - nop
+    - window_scale
+    padding: eol
+    ecn_setup: false
+    retransmit:
+      timeouts_ms:
+      - 1000
+      - 1000
+      - 1000
+      - 1000
+      - 1000
+      - 2000
+      - 4000
+      - 8000
+      - 16000
+      - 32000
+      - 64000
+      on_exhausted: silent
+  syn_data: discard
+  syn_cookies:
+    when: overflow
+    mss_table:
+    - 536
+    - 1300
+    - 1440
+    - 1460
+    counter_bits: 8
+    mss_bits: 2
+    period_ms: 60000
+    valid_periods: 2
+    syn_ack_options: null
+    options_in_timestamp: true
+    established_window:
+      rule: whole_segments
+      limit: 65535
+icmp:
+  echo:
+    respond: true
+    respond_to_nonzero_code: true
+    code: echo
+    payload: echo
+    max_request_payload: null
+    rate_limit: null
+  unreachable:
+    quote:
+      rule: up_to
+      max_reply_len: 576
+    unused: 0
+    returned:
+      total_length: echo
+      id: echo
+      ip_checksum: echo
+      udp_checksum: echo
+      payload: echo
+    rate_limit:
+      burst: 6
+      per_second: 1
+      scope: per_destination
+  timestamp_reply: true
+  address_mask_reply: null
+  protocol_unreachable: true
+udp:
+  closed_port: port_unreachable
+ipv6:
+  hop_limit: 64
+  traffic_class: zero
+  flow_label: per_flow
+  per_class:
+    open_port_reset:
+      hop_limit: null
+      traffic_class: echo
+      flow_label: null
+    closed_port_reset:
+      hop_limit: null
+      traffic_class: echo
+      flow_label: null
+    icmp_echo_reply:
+      hop_limit: null
+      traffic_class: echo
+      flow_label: null
+    icmp_error:
+      hop_limit: null
+      traffic_class: zero
+      flow_label: null
+  mss: 1440
+  echo:
+    respond: true
+    respond_to_nonzero_code: true
+    code: echo
+    payload: echo
+    max_request_payload: null
+    rate_limit: null
+  errors:
+    max_reply_len: 1280
+    unused: 0
+    rate_limit:
+      burst: 6
+      per_second: 10
+      scope: per_destination
+  unknown_next_header: true
+  neighbor:
+    router: false
+    override_flag: true
+    link_address: null
+    answer_dad: true
+    bare_unicast_reply: true
+  fragments:
+    timeout_ms: 60000
+    overlap: discard_partial
+    time_exceeded: true
+    min_fragment_payload: 0
+    trim_unaligned: false
+  path_mtu_discovery: true
+  mtu: 1500
+  path_mtu:
+    min_mtu: 1280
+    lifetime_ms: 600000
+    clear_df_below_min: false
+    udp_any_port: false
+    quote_next_byte: true
+    renew_after_half: false
+    advertise_learned: true
+  header_chain_errors: true
+  options:
+    recognised: []
+  fragment_errors: true

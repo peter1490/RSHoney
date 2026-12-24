@@ -12,6 +12,7 @@ use rsh_base::{Env, Io, SystemEnv, Transport};
 use rsh_netstack::bridge::{
     BridgeConfig, ChannelObserver, MemPacketIo, NetError, NetStack, NoopObserver,
 };
+use rsh_netstack::persona::NetPersona;
 use rsh_netstack::surface::{PortSet, PortTable};
 use rsh_netstack::{HostConfig, NetEvent, Stack, StackConfig, StackLimits, Surface};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,11 +27,21 @@ const UDP_B: u16 = 53;
 const LIMIT: Duration = Duration::from_secs(30);
 
 fn stack(env: &Arc<dyn Env>, persona: &str, addr: Ipv4Addr, tcp: &[u16], udp: &[u16]) -> Stack {
+    stack_of(env, common::persona(persona), addr, tcp, udp)
+}
+
+fn stack_of(
+    env: &Arc<dyn Env>,
+    persona: NetPersona,
+    addr: Ipv4Addr,
+    tcp: &[u16],
+    udp: &[u16],
+) -> Stack {
     Stack::new(
         StackConfig {
             hosts: vec![HostConfig {
                 address: IpAddr::V4(addr),
-                persona: Arc::new(common::persona(persona)),
+                persona: Arc::new(persona),
                 surface: Surface {
                     tcp: PortTable {
                         open: PortSet::of(tcp),
@@ -58,6 +69,10 @@ struct Pair {
 }
 
 fn pair() -> Pair {
+    pair_with(common::persona("illustrative-beta"))
+}
+
+fn pair_with(listener: NetPersona) -> Pair {
     let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
     let (dev_a, dev_b) = MemPacketIo::pair(4096);
     let (a, _) = NetStack::spawn(
@@ -69,7 +84,7 @@ fn pair() -> Pair {
     );
     let (tx, events_b) = mpsc::channel(1024);
     let (b, _) = NetStack::spawn(
-        stack(&env, "illustrative-beta", B, &[PORT], &[UDP_B]),
+        stack_of(&env, listener, B, &[PORT], &[UDP_B]),
         dev_b,
         env,
         Arc::new(ChannelObserver(tx)),
@@ -274,4 +289,55 @@ async fn urgent_data_crosses_the_bridge_in_order() {
     let mut expected = before;
     expected.extend_from_slice(b"XYZtail");
     assert_eq!(got, expected);
+}
+
+/// A read stops where an urgent byte was taken out of the stream, although the bridge joins
+/// the stack's reads into one buffer (`urgent/middle` of the captured persona).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_stops_at_the_urgent_mark() {
+    let mut persona = common::persona("illustrative-beta");
+    persona.tcp.connection.urgent.out_of_band = true;
+    persona.tcp.connection.urgent.read_stops_at_mark = true;
+    let p = pair_with(persona);
+    let mut listener = p.b.listen(PORT).await.expect("listen");
+    let (sent, arrived) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let mut stream = listener.accept().await.expect("accept");
+        arrived.await.expect("client");
+        // Give the data time to reach the stream's buffer before the first read.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut reads = Vec::new();
+        let mut buf = [0u8; 64];
+        loop {
+            let n = stream.read(&mut buf).await.expect("read");
+            if n == 0 {
+                return (reads, stream.take_urgent());
+            }
+            reads.push(buf[..n].to_vec());
+        }
+    });
+    let mut client = timeout(
+        LIMIT,
+        p.a.connect(SocketAddr::from((A, 40_002)), SocketAddr::from((B, PORT))),
+    )
+    .await
+    .expect("in time")
+    .expect("connect");
+    client.write_all(b"ab").await.expect("write");
+    client.send_urgent(b"X").await.expect("urgent");
+    client.write_all(b"cde").await.expect("write");
+    client.shutdown().await.expect("shutdown");
+    sent.send(()).expect("server");
+
+    let (reads, urgent) = timeout(LIMIT, server)
+        .await
+        .expect("in time")
+        .expect("join");
+    assert_eq!(
+        reads.first().map(Vec::as_slice),
+        Some(&b"ab"[..]),
+        "{reads:?}"
+    );
+    assert_eq!(reads.concat(), b"abcde");
+    assert_eq!(urgent, Some(b'X'));
 }

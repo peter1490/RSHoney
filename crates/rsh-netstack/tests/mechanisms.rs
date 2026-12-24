@@ -443,6 +443,7 @@ fn reassemble(policy: OverlapPolicy, pieces: &[(usize, usize, Option<u8>)]) -> O
         overlap: policy,
         time_exceeded: true,
         min_fragment_payload: 0,
+        trim_unaligned: false,
     });
     let mut s = stack_of(p);
     let datagram = udp::build(7_000, OPEN_UDP, &[b'.'; 56], PROBER.into(), DECOY.into());
@@ -667,6 +668,8 @@ fn urgent_data_in_both_directions() {
             p.tcp.connection.urgent = UrgentSpec {
                 pointer,
                 out_of_band,
+                zero_is_first: false,
+                read_stops_at_mark: false,
             };
             let mut s = stack_of(p);
             let (c, id) = Client::connect(&mut s, 43_000, 60_000, 0);
@@ -1221,6 +1224,7 @@ fn a_half_open_connection_answers_as_the_persona_says() {
         ack_unacceptable: true,
         reset_on_syn: true,
         challenge_rst: true,
+        reset_on_rst: false,
     };
     for (rules, linux) in [(HalfOpenSpec::default(), false), (all, true)] {
         // Outside the window with a good acknowledgment: the SYN replayed with an ACK, and
@@ -1672,4 +1676,63 @@ fn fragments_take_their_own_identification_and_leave_all_or_not_at_all() {
     // Four pieces do not fit in what one call may send.
     let a = s.handle_packet(at(2), &ping(PROBER, 3_000));
     assert!(a.transmit.is_empty());
+}
+
+/// The data of the echo reply carried by `packets`: one packet, or IPv6 fragments in order.
+fn echo6_reply(packets: &[bytes::Bytes], limit: usize) -> Vec<u8> {
+    let mut message = Vec::new();
+    for (n, packet) in packets.iter().enumerate() {
+        assert!(packet.len() <= limit, "{} above {limit}", packet.len());
+        let p = rsh_netstack::wire::ipv6::parse(packet).unwrap();
+        if packets.len() == 1 {
+            assert_eq!(p.next_header, 58);
+            message.extend_from_slice(p.payload);
+        } else {
+            assert_eq!(p.next_header, 44, "a fragment header");
+            let offset = usize::from(u16::from_be_bytes([p.payload[2], p.payload[3]]) & 0xfff8);
+            let more = p.payload[3] & 1 == 1;
+            assert_eq!(offset, message.len(), "in order");
+            assert_eq!(more, n + 1 < packets.len());
+            assert!(!more || (p.payload.len() - 8).is_multiple_of(8));
+            message.extend_from_slice(&p.payload[8..]);
+        }
+    }
+    assert_eq!(message.first(), Some(&129), "an echo reply");
+    message.split_off(8)
+}
+
+/// IPv6 output is fragmented at `ipv6.mtu`, and at the smaller path MTU a Packet Too Big
+/// reported for that destination and no other (RFC 8201).
+#[test]
+fn ipv6_replies_fragment_at_the_link_and_path_mtu() {
+    let mut s = stack6_with(|v6| {
+        v6.mtu = Some(1500);
+        v6.path_mtu_discovery = false;
+        v6.path_mtu = Some(yaml(
+            "min_mtu: 1280\nlifetime_ms: 600000\nclear_df_below_min: false\nudp_any_port: true",
+        ));
+    });
+    let data = pattern(3_000);
+    let ping = |src| icmp6(src, 128, [0, 1, 0, 1], &data);
+    let reply = s.handle_packet(at(0), &ping(PEER6)).transmit;
+    assert_eq!(reply.len(), 3);
+    assert_eq!(echo6_reply(&reply, 1500), data);
+
+    // The router quotes the start of a packet the host sent to the peer.
+    let small = s
+        .handle_packet(at(1), &icmp6(PEER6, 128, [0, 1, 0, 2], &pattern(64)))
+        .transmit;
+    let mut quoted = small[0].to_vec();
+    quoted.truncate(1_232);
+    let body =
+        rsh_netstack::wire::icmp6::build(ROUTER6, DECOY6, 2, 0, 1_300u32.to_be_bytes(), &quoted);
+    let ptb = packet6(ROUTER6, 58, 255, &body);
+    assert!(s.handle_packet(at(2), &ptb).transmit.is_empty());
+
+    let reply = s.handle_packet(at(3), &ping(PEER6)).transmit;
+    assert_eq!(echo6_reply(&reply, 1300), data);
+    // Another destination still gets the link's MTU.
+    let other = s.handle_packet(at(4), &ping(ROUTER6)).transmit;
+    assert_eq!(echo6_reply(&other, 1500), data);
+    assert!(other.iter().any(|p| p.len() > 1300));
 }

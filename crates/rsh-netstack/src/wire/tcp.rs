@@ -218,6 +218,9 @@ pub struct ParsedOptions {
     pub sack_blocks: Vec<(u32, u32)>,
     /// A length byte was missing, too small, too large or inconsistent with the kind.
     pub malformed: bool,
+    /// A length byte was missing, too small or too large: what follows could not be read.
+    /// Always set together with `malformed`.
+    pub broken: bool,
     /// Non-zero bytes followed an EOL option.
     pub data_after_eol: bool,
     /// An option kind appeared twice.
@@ -274,6 +277,7 @@ pub fn parse_options(raw: &[u8]) -> ParsedOptions {
             _ => {
                 let Some(&len) = raw.get(i.saturating_add(1)) else {
                     out.malformed = true;
+                    out.broken = true;
                     out.list.push(RawOption {
                         kind,
                         len: None,
@@ -289,6 +293,7 @@ pub fn parse_options(raw: &[u8]) -> ParsedOptions {
                 };
                 let Some(data) = data else {
                     out.malformed = true;
+                    out.broken = true;
                     out.list.push(RawOption {
                         kind,
                         len: Some(len),

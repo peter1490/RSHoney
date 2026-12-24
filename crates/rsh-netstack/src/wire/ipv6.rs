@@ -352,6 +352,41 @@ pub fn build(out: &Ipv6Out, payload: &[u8]) -> Vec<u8> {
     pkt
 }
 
+/// Splits `payload` into the fragments of one datagram of at most `mtu` bytes each, with the
+/// fragment identification `id` (RFC 8200 §4.5). `out.next_header` names the fragmented
+/// protocol.
+pub(crate) fn fragments(out: &Ipv6Out, payload: &[u8], mtu: u16, id: u32) -> Vec<Vec<u8>> {
+    let payload = payload
+        .get(..payload.len().min(usize::from(u16::MAX)))
+        .unwrap_or(&[]);
+    // Every fragment but the last carries a multiple of 8 bytes.
+    let last = usize::from(mtu).saturating_sub(HEADER_LEN + 8).max(8);
+    let room = last & !7;
+    let header = Ipv6Out {
+        next_header: next::FRAGMENT,
+        ..*out
+    };
+    let mut pieces = Vec::with_capacity(payload.len() / room + 1);
+    let mut rest = payload;
+    let mut offset = 0u16;
+    loop {
+        let more = rest.len() > last;
+        let (piece, after) = rest.split_at(if more { room } else { rest.len() });
+        let mut body = Vec::with_capacity(8 + piece.len());
+        body.extend_from_slice(&[out.next_header, 0]);
+        // The offset counts 8-byte units from bit 3 up; bit 0 says more fragments follow.
+        body.extend_from_slice(&(offset.saturating_mul(8) | u16::from(more)).to_be_bytes());
+        body.extend_from_slice(&id.to_be_bytes());
+        body.extend_from_slice(piece);
+        pieces.push(build(&header, &body));
+        offset = offset.saturating_add(u16::try_from(room / 8).unwrap_or(u16::MAX));
+        rest = after;
+        if !more {
+            return pieces;
+        }
+    }
+}
+
 /// The solicited-node multicast address of `a` (RFC 4291 §2.7.1).
 pub fn solicited_node(a: Ipv6Addr) -> Ipv6Addr {
     let o = a.octets();
