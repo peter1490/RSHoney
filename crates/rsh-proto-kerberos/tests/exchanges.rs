@@ -682,3 +682,29 @@ async fn the_changepw_ticket_follows_its_persona_rules() {
         );
     }
 }
+
+/// A persona may accept very long lists: the request is still answered, and telemetry text
+/// does not grow with them.
+#[tokio::test]
+async fn long_lists_are_answered_and_summarised_in_telemetry() {
+    let mut persona = persona_a();
+    persona.decoding.limits.max_elements = 65_536;
+    persona.transport.datagram.max_request_bytes = 65_507;
+    let d = Decoy::new(persona);
+    let etypes: Vec<i32> = std::iter::once(18).chain(1000..6000).collect();
+    let reply = d
+        .udp(&Req::as_req("nobody", &etypes, d.now()).encode())
+        .await
+        .expect("a reply");
+    assert!(parse(&reply).error_code().is_some());
+    let mut seen = false;
+    for kind in d.kinds() {
+        if let KdcEventKind::Request(r) = kind {
+            seen = true;
+            assert_eq!(r.etypes.len(), 1024);
+            assert!(r.shape.len() < 1024, "shape of {} octets", r.shape.len());
+            assert!(r.shape.contains(",+4937;"), "{}", r.shape);
+        }
+    }
+    assert!(seen, "no request event");
+}

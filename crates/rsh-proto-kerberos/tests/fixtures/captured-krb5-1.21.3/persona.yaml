@@ -16,15 +16,21 @@ encoding:
   ticket_kvno: true
   as_rep_enc_part_kvno: false
   tgs_rep_enc_part_kvno: false
+  signed_nonce: true
 decoding:
-  # max_elements and max_string_octets cover the captured 200 etypes and 30000-octet name.
-  limits: { max_depth: 32, max_elements: 512, max_string_octets: 65536, max_octet_string: 65536, max_length_octets: 4 }
+  # The reference answered 5000 etypes, 5000 padata and a 100000-octet name. The numbers are
+  # the decoy's limits, chosen above what was captured.
+  limits: { max_depth: 32, max_elements: 65536, max_string_octets: 1048576, max_octet_string: 1048576, max_length_octets: 4 }
   tolerances:
     non_minimal_length: accept
     indefinite_length: reject
     non_minimal_integer: accept   # assumed
-    string_tag: accept            # assumed
-    time_format: accept           # assumed
+    string_tag: reject
+    time_format: reject
+    time_range: accept
+    microseconds_range: accept
+    nonce_range: reject
+    sequence_extension: accept
     short_bit_string: accept      # assumed
     unknown_field: accept         # assumed
     field_order: reject           # assumed
@@ -37,8 +43,8 @@ decoding:
 encryption:
   supported: [18, 17, 20, 19, 23]
   tgs_etypes: [18, 17]
-  session_etypes: [18, 17]
-  session_assumed: [18, 17]
+  session_etypes: [18, 17, 20, 19]
+  session_assumed: [18]
   reply_etype: client
   session_etype: client
   ticket_etype: service_strongest
@@ -52,6 +58,10 @@ names:
   krbtgt_name_type: 2
   tgt_sname_as_requested: true
   issue_trust_tickets: true
+  ignore_name_type: true
+accounts:
+  client_state_first: true
+  expired_password_services: true
 clock_skew_secs: 300
 as_exchange:
   state_check: before_preauth
@@ -64,6 +74,12 @@ as_exchange:
     - { kind: req_enc_pa_rep, pa_type: 149 }
     - { kind: empty, pa_type: 136 }
   encrypted_pa_data_on_request: true
+  # forwarded, proxy, cname-in-addl-tkt, enc-tkt-in-skey, renew, validate
+  invalid_options: [2, 4, 14, 28, 30, 31]
+  anonymous_needs_anonymous_name: true
+  postdate_after_preauth: true
+  preauth_attempts: 8             # assumed: two were captured
+  challenge_without_fast: preauth_failed
 tickets:
   tgt_lifetime_secs: 36000
   service_lifetime_secs: 36000
@@ -83,7 +99,10 @@ tickets:
   key_expiration: omit
   renew_policy: as_requested
   past_endtime: true
-  service_max_life: { kadmin/admin: 10800 }
+  # The accounts' own longest lifetimes: they bound tickets for them and, here, for them as
+  # the client.
+  client_max_life: true
+  service_max_life: { kadmin/admin: 10800, kadmin/changepw: 300 }
   # MIT's minimal PAC: client info and signatures, nothing about the account. The account
   # fields below are required by the engine and never written with these buffers.
   pac:
@@ -109,6 +128,20 @@ tgs_exchange:
   option_server_rules: true
   initial_only: [kadmin/changepw, kadmin/admin]
   name_client_of_service_tickets: true
+  require_preauth: true
+  extra_checksums: [2, 14, -138]
+  other_key_checksums: [12, 15, 16, 19, 20]
+  ignore_unasked_tickets: true
+  renew_service_tickets: true
+  renewable_only_on_request: true
+  reply_addresses_only_when_changed: true
+  # Not taken over: kdc-issued (4), cammac (96), auth indicator (97), PAC (128), signticket
+  # (512). Refused: mandatory-for-kdc (8). Captured: 4, 8 and 128; the rest is assumed.
+  authorization_data: { drop_types: [4, 96, 97, 128, 512], refuse_types: [8] }
+  encrypted_pa_data_on_request:
+    - { kind: req_enc_pa_rep, pa_type: 149 }
+    - { kind: empty, pa_type: 136 }
+    - { kind: pac_options, pa_type: 167, mask: 268435456 }   # resource-based delegation
 errors:
   layout: { echo_ctime: false, crealm: true, cname: true, sname: request, realm: request }
   outcomes:
@@ -199,14 +232,34 @@ errors:
     tgs_proxy_tgt: { code: 13, text: CAN'T PROXY TGT }
     tgs_server_mismatch: { code: 26, text: SERVER DIDN'T MATCH TICKET FOR RENEW/FORWARD/ETC }
     tgs_initial_only: { code: 12, text: TGT BASED NOT ALLOWED }
+    as_invalid_options: { code: 13, text: INVALID AS OPTIONS }
+    as_anonymous_name: { code: 13, text: VALIDATE_ANONYMOUS_PRINCIPAL }
+    fast_unreadable: { code: 60, text: FIND_FAST }
+    tgs_no_preauth: { code: 60, text: NO PREAUTH }
+    service_expired: { code: 2, text: SERVICE EXPIRED }
+    tgs_ap_options: { code: 12, text: PROCESS_TGS }
+    tgs_bad_version: { code: 3, text: PROCESS_TGS }
+    tgs_ticket_unknown_server:
+      code: 7
+      text: PROCESS_TGS
+      layout: { echo_ctime: false, crealm: false, cname: false, sname: request, realm: request }
+    tgs_ticket_kvno: { code: 60, text: PROCESS_TGS }
+    tgs_ticket_etype: { code: 60, text: PROCESS_TGS }
+    tgs_bad_address: { code: 38, text: PROCESS_TGS }
+    tgs_auth_data_undecryptable: { code: 31, text: HANDLE_AUTHDATA }
+    tgs_auth_data_refused: { code: 12, text: HANDLE_AUTHDATA }
+    tgs_transit_check_disabled: { code: 12, text: BAD_TRANSIT }
+    tgs_allow_postdate: { code: 13, text: TGT NOT POSTDATABLE }
+    tgs_no_second_ticket: { code: 13, text: NO_2ND_TKT }
+    tgs_checksum_key_mismatch: { code: 60, text: PROCESS_TGS }
 transport:
   stream:
-    max_request_bytes: 1048576   # 1048577 refused; the exact boundary is assumed
+    max_request_bytes: 1048572
     idle_timeout_ms: 60000       # assumed: still open after 6 s
     max_session_ms: 300000       # assumed
     max_requests: 16             # assumed: only empty records add up
     close_after_reply: true
-    empty_record: ignore
+    empty_record: close_on_next_octet
   datagram:
     max_request_bytes: 65507
     max_reply_bytes: 65507       # MIT's kdc_max_dgram_reply_size default is 65536
@@ -233,6 +286,15 @@ kpasswd:
     echo_subkey: true
     always_seq_number: true
     no_priv_timestamp: true
+    rules:
+      bad_priv: { code: 2, text: Failed decrypting request }
+      require_s_address: true
+      check_sequence: true
+      empty_priv_unread: true
+      bad_data: { code: 1, text: Failed decoding ChangePasswdData }
+      target_required: true
+      not_self: { code: 5, text: Unauthorized request }
+      empty_password: { code: 4, text: "Password is too short\n\nPassword not changed." }
   ticket:
     expired_password: true
     lifetime_secs: 300

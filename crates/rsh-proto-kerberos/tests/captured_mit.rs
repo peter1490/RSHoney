@@ -93,7 +93,7 @@ fn reference_keys() -> BTreeMap<(String, i32), Vec<u8>> {
         let name = principal.split('@').next().expect("name").to_owned();
         keys.insert((name, id), key);
     }
-    assert_eq!(keys.len(), 6, "krbtgt, kadmin/changepw and the trust");
+    assert_eq!(keys.len(), 8, "krbtgt, both kadmin services and the trust");
     keys
 }
 
@@ -154,14 +154,19 @@ impl Keys {
 
     /// The key that encrypts tickets for `name`.
     fn service(&self, side: Side, name: &str, etype: i32) -> Key {
+        self.try_service(side, name, etype)
+            .unwrap_or_else(|| panic!("no key for {name} etype {etype}"))
+    }
+
+    /// The same, for a request that may name anything.
+    fn try_service(&self, side: Side, name: &str, etype: i32) -> Option<Key> {
         let tgs = name == format!("krbtgt/{REALM}");
         if (side == Side::Reference || tgs)
             && let Some(k) = self.reference.get(&(name.to_owned(), etype))
         {
-            return Key::from_bytes(Etype::from_id(etype).expect("etype"), k).expect("key");
+            return Key::from_bytes(Etype::from_id(etype)?, k).ok();
         }
         self.of_password(name, etype)
-            .unwrap_or_else(|| panic!("no key for {name} etype {etype}"))
     }
 }
 
@@ -228,8 +233,9 @@ struct Engine {
     now_ms: u64,
 }
 
+/// The address the capture client had on the lab network: address-bound tickets name it.
 fn peer() -> SocketAddr {
-    "192.0.2.10:50123".parse().expect("address")
+    "10.231.22.50:50123".parse().expect("address")
 }
 
 impl Engine {
@@ -559,7 +565,7 @@ fn encrypted(n: &Node) -> (i32, &[u8]) {
 fn ap_req(keys: &Keys, ap: &Node, usage: u32) -> Option<(Key, Option<Key>)> {
     let ticket = ap.req(3);
     let (etype, cipher) = encrypted(ticket.req(3));
-    let tgs = keys.service(Side::Reference, &ticket.req(2).name(), etype);
+    let tgs = keys.try_service(Side::Reference, &ticket.req(2).name(), etype)?;
     let part = Node::parse(&crypto::decrypt(&tgs, 2, cipher).ok()?);
     let session = key_of(part.req(1));
     let (_, auth) = encrypted(ap.req(4));
@@ -596,7 +602,13 @@ fn request(keys: &Keys, bytes: &[u8]) -> Option<Request> {
                 None => (session, 8),
             });
         }
-    } else if let Some(fx) = pad(&pas, 136) {
+    } else if let Some(fx) = pad(&pas, 136)
+        // Some scenarios send PA-FX-FAST that is no armored request: the outer request is
+        // then all there is to read.
+        && Node::parse_one(fx).is_some_and(|(n, _)| {
+            n.id == 0xa0 && n.children.first().is_some_and(|s| s.field(0).is_some())
+        })
+    {
         let fast = Node::parse(fx);
         let fast = fast.seq();
         let explicit = fast.field(0)?;
@@ -788,11 +800,6 @@ fn same_ticket(keys: &Keys, a: &Node, b: &Node) -> Result<(), String> {
             &crypto::decrypt(&key, 2, cipher).map_err(|e| format!("ticket: {e}"))?,
         ))
     };
-    // The reference keyed `kadmin/admin` at random and its key was not extracted: that
-    // ticket is compared from the outside only.
-    if a.seq().req(2).name() == "kadmin/admin" {
-        return Ok(());
-    }
     let (x, y) = (open(a, Side::Reference)?, open(b, Side::Decoy)?);
     let strip_pac = |n: &Node| -> (Node, Option<Vec<u8>>) {
         let mut n = n.seq().clone();
@@ -872,16 +879,25 @@ fn same_rep(keys: &Keys, req: &Request, a: &Node, b: &Node) -> Result<(), String
         [2] => How::Length,
         _ => How::Exact,
     })?;
-    let open = |n: &Node, strengthen: &Option<Key>| -> Result<Node, String> {
+    let open = |n: &Node, strengthen: &Option<Key>, side: Side| -> Result<Node, String> {
         let (etype, cipher) = encrypted(n.seq().req(6));
         let (mut key, usage) = if req.tgs {
             let (k, u) = req.reply.as_ref().ok_or("no TGS reply key")?;
             (k.clone(), *u)
         } else {
             let name = req.cname.as_deref().ok_or("no client name")?;
-            let k = keys
-                .of_password(name, etype)
-                .ok_or_else(|| format!("no client key for {name}"))?;
+            // The reference keyed its administrative principals at random; the decoy has
+            // passwords for them.
+            let reference = (side == Side::Reference)
+                .then(|| keys.reference.get(&(name.to_owned(), etype)))
+                .flatten()
+                .map(|k| Key::from_bytes(Etype::from_id(etype).expect("etype"), k).expect("key"));
+            let k = match reference {
+                Some(k) => k,
+                None => keys
+                    .of_password(name, etype)
+                    .ok_or_else(|| format!("no client key for {name}"))?,
+            };
             (k, 3)
         };
         if let Some(s) = strengthen {
@@ -892,7 +908,8 @@ fn same_rep(keys: &Keys, req: &Request, a: &Node, b: &Node) -> Result<(), String
             &crypto::decrypt(&key, usage, cipher).map_err(|e| format!("enc-part: {e}"))?,
         ))
     };
-    let (p, q) = (open(a, &strengthen.0)?, open(b, &strengthen.1)?);
+    let p = open(a, &strengthen.0, Side::Reference)?;
+    let q = open(b, &strengthen.1, Side::Decoy)?;
     if p.id != q.id {
         return Err(format!("enc-part tag {:#04x} != {:#04x}", p.id, q.id));
     }
@@ -992,7 +1009,11 @@ async fn captured_requests_get_the_reference_s_answers() {
             continue;
         }
         let transport = text(&s["transport"]);
-        let port = if group == "kpasswd" { 464 } else { 88 };
+        let port = if group == "kpasswd" || group == "kpwchange" {
+            464
+        } else {
+            88
+        };
         for step in s["steps"].as_array().expect("steps") {
             let at = step["t_ms"].as_u64().expect("t_ms");
             let key = format!("{variant}/{}", sequence(&id));
@@ -1001,11 +1022,22 @@ async fn captured_requests_get_the_reference_s_answers() {
             }
             let e = &mut engine.as_mut().expect("engine").1;
             e.advance_to(at);
-            let sent = bytes(&step["sent"]);
+            let mut sent = bytes(&step["sent"]);
             let want = bytes(&step["received"]);
+            // The reference's password-change tickets, sealed for the decoy.
+            let original = sent.clone();
+            if port == 464 {
+                reseal_changepw(&keys, &mut sent, transport == "tcp");
+            }
+            let local = if port == 464 {
+                // The reference's address: MIT puts it into the reply as s-address.
+                SocketAddr::from(([10, 231, 22, 10], 464))
+            } else {
+                Engine::local(port)
+            };
             let (sent_msg, want, got) = if transport == "tcp" {
                 let half = id.contains("half-close");
-                let (got, closed) = e.stream(port, Engine::local(port), &sent, half).await;
+                let (got, closed) = e.stream(port, local, &sent, half).await;
                 let want_closed = step["closed"].as_bool().expect("closed");
                 if closed != want_closed {
                     failures.push(format!("{id}: closed {closed}, reference {want_closed}"));
@@ -1024,10 +1056,15 @@ async fn captured_requests_get_the_reference_s_answers() {
                 let sent_msg = sent.get(4..).unwrap_or_default().to_vec();
                 (sent_msg, first(&want), first(&got))
             } else {
-                let got = e.datagram(port, Engine::local(port), &sent).await;
+                let got = e.datagram(port, local, &sent).await;
                 (sent.clone(), want, got.unwrap_or_default())
             };
             replies.insert(id.clone(), (want.clone(), got.clone()));
+            let original = if transport == "tcp" {
+                original.get(4..).unwrap_or_default().to_vec()
+            } else {
+                original
+            };
             if let Some((_, mit, ours)) = DIVERGENCES.iter().find(|d| d.0 == id) {
                 let seen = (!want.is_empty()).then(|| error_code(&want)).flatten();
                 assert_eq!(seen, *mit, "{id}: the capture");
@@ -1039,7 +1076,7 @@ async fn captured_requests_get_the_reference_s_answers() {
             compared += 1;
             let result = match (want.is_empty(), got.is_empty()) {
                 (true, true) => Ok(()),
-                (false, false) if port == 464 => same_kpasswd_error(&keys, &want, &got),
+                (false, false) if port == 464 => same_kpasswd(&keys, &original, &want, &got),
                 (false, false) => same_reply(&keys, &sent_msg, &want, &got),
                 (w, _) => Err(if w {
                     format!("reference silent, engine sent {}", hex::encode(&got))
@@ -1082,6 +1119,124 @@ async fn captured_requests_get_the_reference_s_answers() {
     assert!(compared >= 297, "only {compared} exchanges compared");
 }
 
+/// The ticket of a password-change request (without its record mark) that is for
+/// `kadmin/changepw`, decrypted with the reference's key: the ciphertext and the plaintext.
+fn changepw_ticket(keys: &Keys, msg: &[u8]) -> Option<(i32, Vec<u8>, Vec<u8>)> {
+    let ap_len = usize::from(u16::from_be_bytes([*msg.get(4)?, *msg.get(5)?]));
+    let ap = Node::parse_one(msg.get(6..6 + ap_len)?)?.0;
+    let ticket = ap.field(3)?;
+    if ticket.field(2)?.name() != "kadmin/changepw" {
+        return None;
+    }
+    let (etype, cipher) = encrypted(ticket.req(3));
+    let reference = keys.service(Side::Reference, "kadmin/changepw", etype);
+    let plain = crypto::decrypt(&reference, 2, cipher).ok()?;
+    Some((etype, cipher.to_vec(), plain))
+}
+
+/// Replaces the reference's `kadmin/changepw` ticket in a request by the same ticket under
+/// the decoy's key (same plaintext, same length).
+fn reseal_changepw(keys: &Keys, sent: &mut [u8], framed: bool) {
+    let skip = if framed { 4 } else { 0 };
+    let Some(msg) = sent.get(skip..) else {
+        return;
+    };
+    let Some((etype, cipher, plain)) = changepw_ticket(keys, msg) else {
+        return;
+    };
+    let ours = keys
+        .of_password("kadmin/changepw", etype)
+        .expect("changepw");
+    let confounder = vec![0x5a; ours.etype().confounder_len()];
+    let resealed = crypto::encrypt(&ours, 2, &plain, &confounder).expect("encrypt");
+    assert_eq!(resealed.len(), cipher.len());
+    let at = sent
+        .windows(cipher.len())
+        .position(|w| w == cipher)
+        .expect("ticket in request");
+    sent[at..at + resealed.len()].copy_from_slice(&resealed);
+}
+
+/// A password-change reply: AP-REP and KRB-PRIV (compared decrypted), or a KRB-ERROR.
+fn same_kpasswd(keys: &Keys, sent: &[u8], want: &[u8], got: &[u8]) -> Result<(), String> {
+    let has_ap_rep = |b: &[u8]| b.first() != Some(&0x7e) && b.get(4..6) != Some(&[0, 0]);
+    match (has_ap_rep(want), has_ap_rep(got)) {
+        (false, false) => same_kpasswd_error(keys, want, got),
+        (true, true) => same_kpasswd_result(keys, sent, want, got),
+        (w, _) => Err(if w {
+            "reference sent AP-REP and KRB-PRIV, engine a KRB-ERROR".to_owned()
+        } else {
+            "reference sent a KRB-ERROR, engine AP-REP and KRB-PRIV".to_owned()
+        }),
+    }
+}
+
+/// The keys of a password-change exchange: the ticket's session key and the key of the
+/// KRB-PRIVs (the authenticator's subkey, else the session key).
+fn kpasswd_keys(keys: &Keys, sent: &[u8]) -> Result<(Key, Key), String> {
+    let (_, _, plain) = changepw_ticket(keys, sent).ok_or("no changepw ticket in the request")?;
+    let session = key_of(Node::parse(&plain).req(1));
+    let ap_len = usize::from(u16::from_be_bytes([sent[4], sent[5]]));
+    let ap = Node::parse(&sent[6..6 + ap_len]);
+    let (_, auth) = encrypted(ap.req(4));
+    let auth = Node::parse(
+        &crypto::decrypt(&session, 11, auth).map_err(|e| format!("authenticator: {e}"))?,
+    );
+    let subkey = auth.field(6).map_or_else(|| session.clone(), key_of);
+    Ok((session, subkey))
+}
+
+fn same_kpasswd_result(keys: &Keys, sent: &[u8], want: &[u8], got: &[u8]) -> Result<(), String> {
+    // The request is the captured one: its authenticator opens with the reference's key.
+    let (session, subkey) = kpasswd_keys(keys, sent)?;
+    let open = |msg: &[u8]| -> Result<(u16, Node, Node, Node), String> {
+        let be16 = |at: usize| u16::from_be_bytes([msg[at], msg[at + 1]]);
+        if usize::from(be16(0)) != msg.len() {
+            return Err("kpasswd length field".to_owned());
+        }
+        let ap_len = usize::from(be16(4));
+        let ap_rep = Node::parse(&msg[6..6 + ap_len]);
+        let krb_priv = Node::parse(&msg[6 + ap_len..]);
+        let (_, c) = encrypted(ap_rep.req(2));
+        let rep =
+            Node::parse(&crypto::decrypt(&session, 12, c).map_err(|e| format!("AP-REP: {e}"))?);
+        let (_, c) = encrypted(krb_priv.req(3));
+        let part =
+            Node::parse(&crypto::decrypt(&subkey, 13, c).map_err(|e| format!("KRB-PRIV: {e}"))?);
+        Ok((be16(2), krb_priv, rep, part))
+    };
+    let (v1, priv1, rep1, part1) = open(want)?;
+    let (v2, priv2, rep2, part2) = open(got)?;
+    if v1 != v2 {
+        return Err(format!("reply version {v1} != {v2}"));
+    }
+    if priv1.fields() != priv2.fields() {
+        return Err("KRB-PRIV fields".to_owned());
+    }
+    for (what, a, b) in [
+        ("EncAPRepPart", &rep1, &rep2),
+        ("EncKrbPrivPart", &part1, &part2),
+    ] {
+        if a.id != b.id {
+            return Err(format!("{what}: tag {:#04x} != {:#04x}", a.id, b.id));
+        }
+        if a.fields() != b.fields() {
+            return Err(format!(
+                "{what}: fields {:?} != {:?}",
+                a.fields(),
+                b.fields()
+            ));
+        }
+        for n in a.fields() {
+            // seq-number [3] is random in both.
+            if n != 3 {
+                same(a.req(n), b.req(n), what, &exact)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The KRB-ERROR of the password-change port, bare or framed.
 fn same_kpasswd_error(keys: &Keys, want: &[u8], got: &[u8]) -> Result<(), String> {
     let split = |b: &[u8]| -> Result<(Vec<u8>, Node), String> {
@@ -1113,8 +1268,12 @@ const TOOL_SKIPPED: &[&str] = &[
     "kpasswd-changed-login",
 ];
 
-/// Exchanges about `locked.tool` after the reference locked it (a per-account policy).
-const TOOL_LOCKED: &[(&str, usize)] = &[("impacket-getnpusers", 9), ("nmap-enum-users", 6)];
+/// Exchanges about the account the reference had locked by then (the decoy models no lockout
+/// policy), by the client they name: tools send their requests in no fixed order.
+const TOOL_LOCKED: &[(&str, &str)] = &[
+    ("impacket-getnpusers", "locked.tool"),
+    ("nmap-enum-users", "locked.tool"),
+];
 
 /// Exchanges after the reference changed an expired password: for the engine the account is
 /// still expired.
@@ -1158,7 +1317,11 @@ async fn captured_client_tool_requests_get_the_reference_s_answers() {
                 (sent.clone(), want, got.unwrap_or_default())
             };
             // The account the reference had locked by then.
-            if TOOL_LOCKED.contains(&(id.as_str(), i)) {
+            let client = || request(&keys, &sent).and_then(|r| r.cname);
+            if TOOL_LOCKED
+                .iter()
+                .any(|(scenario, name)| *scenario == id && client().as_deref() == Some(name))
+            {
                 assert_eq!(error_code(&want), Some(18), "{id}[{i}]: the capture");
                 assert!(!got.is_empty() && error_code(&got) != Some(18), "{id}[{i}]");
                 diverged += 1;

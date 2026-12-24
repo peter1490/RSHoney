@@ -209,12 +209,17 @@ pub struct FastResponse {
 impl FastResponse {
     /// DER element.
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_with(false)
+    }
+
+    /// DER element; see [`crate::msg::EncKdcRepPart::encode_with`].
+    pub fn encode_with(&self, signed_nonce: bool) -> Vec<u8> {
         der::explicit_sequence(
             &[
                 (0, Some(encode_padata(&self.padata))),
                 (1, self.strengthen_key.as_ref().map(EncryptionKey::encode)),
                 (2, self.finished.as_ref().map(FastFinished::encode)),
-                (3, Some(der::integer(i64::from(self.nonce)))),
+                (3, Some(super::kdc::nonce_integer(self.nonce, signed_nonce))),
             ],
             &[],
         )

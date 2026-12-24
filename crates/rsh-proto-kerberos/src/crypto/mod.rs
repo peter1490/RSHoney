@@ -322,17 +322,30 @@ pub fn decrypt(key: &Key, usage: u32, ciphertext: &[u8]) -> Result<Vec<u8>, Cryp
     }
 }
 
-/// The checksum of `data` of type `cksumtype` with `key` for `usage`. Keyed types must match
-/// the key's encryption type; the unkeyed rsa-md5 (7) ignores the key.
+/// The checksum of `data` of type `cksumtype` with `key` for `usage`. The unkeyed types
+/// rsa-md4 (2), rsa-md5 (7) and sha1 (14) ignore the key; hmac-md5 (-138, RFC 4757) takes the
+/// octets of any key; every other type must be the one of the key's encryption type.
 pub fn checksum(
     cksumtype: i32,
     key: &Key,
     usage: u32,
     data: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
-    if cksumtype == RSA_MD5 {
-        use md5::Digest;
-        return Ok(md5::Md5::digest(data).to_vec());
+    match cksumtype {
+        RSA_MD4 => {
+            use md4::Digest;
+            return Ok(md4::Md4::digest(data).to_vec());
+        }
+        RSA_MD5 => {
+            use md5::Digest;
+            return Ok(md5::Md5::digest(data).to_vec());
+        }
+        SHA1 => {
+            use sha1::Digest;
+            return Ok(sha1::Sha1::digest(data).to_vec());
+        }
+        HMAC_MD5 => return Ok(rc4hmac::checksum(key.bytes(), usage, data)),
+        _ => {}
     }
     if cksumtype != key.etype.checksum_type() {
         return Err(CryptoError::UnsupportedChecksum(cksumtype));
@@ -402,8 +415,14 @@ pub fn fx_cf2(
     Key::from_bytes(first.etype, &a)
 }
 
+/// The unkeyed rsa-md4 checksum type.
+pub const RSA_MD4: i32 = 2;
 /// The unkeyed rsa-md5 checksum type.
 pub const RSA_MD5: i32 = 7;
+/// The unkeyed sha1 checksum type.
+pub const SHA1: i32 = 14;
+/// The hmac-md5 checksum type of RFC 4757.
+pub const HMAC_MD5: i32 = -138;
 
 /// Constant-time equality.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {

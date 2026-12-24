@@ -10,7 +10,7 @@ import time
 from impacket.krb5 import crypto as kc
 
 from der import (app, app_tag, as_bytes, as_int, bits, ctx, fields, gstr, gtime, integer, items,
-                 octets, padata, principal, read, seq)
+                 octets, padata, principal, read, seq, tlv)
 import net
 
 REALM = "NORTHWIND-TRADING.EXAMPLE"
@@ -89,7 +89,8 @@ def tgs_name(realm=REALM):
 
 def req_body(cname=None, sname=None, realm=REALM, options=FORWARDABLE | RENEWABLE_OK,
              etypes=(18, 17), till=None, rtime=None, start=None, sname_type=None,
-             cname_type=NT_PRINCIPAL, n=None, addresses=None, additional=None, extra=b""):
+             cname_type=NT_PRINCIPAL, n=None, addresses=None, additional=None, extra=b"",
+             till_raw=None):
     sname = tgs_name() if sname is None else sname
     if sname_type is None:
         sname_type = NT_SRV_INST
@@ -102,7 +103,7 @@ def req_body(cname=None, sname=None, realm=REALM, options=FORWARDABLE | RENEWABL
         parts.append(ctx(3, principal(sname_type, sname)))
     if start is not None:
         parts.append(ctx(4, gtime(start)))
-    parts.append(ctx(5, gtime(till)))
+    parts.append(ctx(5, gtime(till) if till_raw is None else tlv(0x18, till_raw)))
     if rtime is not None:
         parts.append(ctx(6, gtime(rtime)))
     parts.append(ctx(7, integer(nonce() if n is None else n)))
@@ -171,8 +172,15 @@ def open_rep(msg, key, usage):
 CKSUM_OF = {18: 16, 17: 15, 23: -138}
 
 
+def hmac_md5_checksum(key, usage, data):
+    """The HMAC-MD5 checksum of RFC 4757 section 4, with any key's octets."""
+    ksign = hmac.new(key, b"signaturekey\x00", hashlib.md5).digest()
+    digest = hashlib.md5(struct.pack("<I", usage) + data).digest()
+    return hmac.new(ksign, digest, hashlib.md5).digest()
+
+
 def authenticator(cred, body, cksum=True, cksumtype=None, subkey=None, ctime=None, cusec=None,
-                  cname=None, crealm=None, extra_cksum=b"", flip_cksum=False):
+                  cname=None, crealm=None, extra_cksum=b"", flip_cksum=False, seqno=None):
     now = time.time() if ctime is None else ctime
     usec = int((now % 1) * 1_000_000) if cusec is None else cusec
     parts = [ctx(0, integer(5)), ctx(1, gstr(cred["crealm"] if crealm is None else crealm))]
@@ -181,7 +189,11 @@ def authenticator(cred, body, cksum=True, cksumtype=None, subkey=None, ctime=Non
         ct = CKSUM_OF[cred["session"].enctype] if cksumtype is None else cksumtype
         if ct == 7:
             value = hashlib.md5(body).digest()
-        elif ct in (15, 16, -138):
+        elif ct == 14:
+            value = hashlib.sha1(body).digest()
+        elif ct == -138 and cred["session"].enctype != 23:
+            value = hmac_md5_checksum(cred["session"].contents, 6, body)
+        elif ct in (15, 16, -138) and (ct != 15 or cred["session"].enctype == 17):
             value = checksum(ct, cred["session"], 6, body)
         else:
             value = b"\x00" * 16
@@ -192,14 +204,17 @@ def authenticator(cred, body, cksum=True, cksumtype=None, subkey=None, ctime=Non
     parts.append(ctx(5, gtime(int(now))))
     if subkey is not None:
         parts.append(ctx(6, seq(ctx(0, integer(subkey.enctype)), ctx(1, octets(subkey.contents)))))
+    if seqno is not None:
+        parts.append(ctx(7, integer(seqno)))
     return app(2, seq(*parts))
 
 
-def ap_req(cred, auth_plain, ticket=None, auth_key=None, options=0):
+def ap_req(cred, auth_plain, ticket=None, auth_key=None, options=0, pvno=5, usage=7):
+    """`usage` is 7 in a TGS-REQ and 11 in an AP-REQ sent to a service (RFC 4120 7.5.1)."""
     key = cred["session"] if auth_key is None else auth_key
-    cipher = encrypt(key, 7, auth_plain)
+    cipher = encrypt(key, usage, auth_plain)
     return app(14, seq(
-        ctx(0, integer(5)), ctx(1, integer(14)), ctx(2, bits(options)),
+        ctx(0, integer(pvno)), ctx(1, integer(14)), ctx(2, bits(options)),
         ctx(3, cred["ticket"] if ticket is None else ticket),
         ctx(4, seq(ctx(0, integer(key.enctype)), ctx(2, octets(cipher)))),
     ))
@@ -207,11 +222,10 @@ def ap_req(cred, auth_plain, ticket=None, auth_key=None, options=0):
 
 def tgs_req(cred, sname, options=FORWARDABLE | RENEWABLE_OK | CANONICALIZE, etypes=(18, 17),
             till=None, rtime=None, sname_type=None, realm=REALM, extra_pa=(), additional=None,
-            subkey_etype=None, auth_kw=None, ap_kw=None, n=None):
+            subkey_etype=None, auth_kw=None, ap_kw=None, n=None, body_extra=b"", subkey=None):
     body = req_body(sname=names(sname) if isinstance(sname, str) else sname, realm=realm,
                     options=options, etypes=etypes, till=till, rtime=rtime,
-                    sname_type=sname_type, additional=additional, n=n)
-    subkey = None
+                    sname_type=sname_type, additional=additional, n=n, extra=body_extra)
     if subkey_etype is not None:
         subkey = kc.Key(subkey_etype, bytes(random.getrandbits(8)
                                             for _ in range(32 if subkey_etype == 18 else 16)))
@@ -236,12 +250,12 @@ def pa_for_user(cred, user, realm=REALM, name_type=NT_PRINCIPAL):
 
 
 def login(host, name, etype=18, options=FORWARDABLE | RENEWABLE_OK, till=None, rtime=None,
-          etypes=(18, 17), sname=None):
+          etypes=(18, 17), sname=None, preauth=True, addresses=None):
     """An AS exchange over TCP; returns the credential (ticket, session key) and the step."""
     body = req_body(cname=names(name), sname=sname, options=options, etypes=etypes, till=till,
-                    rtime=rtime)
+                    rtime=rtime, addresses=addresses)
     key = user_key(name, etype)
-    msg = as_req(body, [pa_enc_ts(key)])
+    msg = as_req(body, [pa_enc_ts(key)] if preauth else None)
     step = net.tcp(host, 88, [net.frame(msg)])
     reply = net.first_record(bytes.fromhex(step["received"]))
     if reply is None or app_tag(reply) != 11:

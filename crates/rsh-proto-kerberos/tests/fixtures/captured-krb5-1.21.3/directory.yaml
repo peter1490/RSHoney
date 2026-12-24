@@ -1,5 +1,8 @@
-# The realm of the lab reference lab/refs/krb5-kdc-1.21.3, account for account as seed.sh
-# creates it. Every account is invented; every password is bait, not a secret of any system.
+# The realm of the lab reference lab/refs/krb5-kdc-1.21.3: the principals `kadmin.local
+# listprincs` shows there, with the state and pre-authentication flags `getprinc` gives them.
+# Longest ticket lives of the administrative principals are in persona.yaml
+# (`tickets.service_max_life`). Password policies are not modelled: locked.user and locked.tool
+# stay usable. Every account is invented; every password is bait, not a secret of any system.
 realm: NORTHWIND-TRADING.EXAMPLE
 principals:
   - { name: [krbtgt, NORTHWIND-TRADING.EXAMPLE], name_type: 2, kind: ticket_granting, state: active, preauth_required: true, etypes: [18, 17], kvno: 1 }
@@ -48,8 +51,12 @@ principals:
   # The trust used by the referral variant.
   - { name: [krbtgt, PARTNER.KESTREL.TEST], name_type: 2, kind: service, state: active, preauth_required: true, etypes: [18, 17], kvno: 1,
       bait: { role: honey_account, honeytoken_id: ht-krb-trust, password: Trust-Partner-2026 } }
+  # The master key principal of the database: DISALLOW_ALL_TIX, one aes256 key.
+  - { name: [K, M], name_type: 1, kind: user, state: disabled, preauth_required: true, etypes: [18], kvno: 1,
+      bait: { role: honey_account, honeytoken_id: ht-krb-master, password: "Lab-Master-n3Wq8!zK2vRt" } }
   # The reference keys these two at random; the decoy needs some password to serve them.
-  - { name: [kadmin, changepw], name_type: 2, kind: service, state: active, preauth_required: true, etypes: [18, 17], kvno: 1,
+  # Neither requires pre-authentication (DISALLOW_TGT_BASED and LOCKDOWN_KEYS only).
+  - { name: [kadmin, changepw], name_type: 2, kind: service, state: active, preauth_required: false, etypes: [18, 17], kvno: 1,
       bait: { role: honey_account, honeytoken_id: ht-krb-changepw, password: "Lab-Changepw-b7Qk2!xr94mZ" } }
-  - { name: [kadmin, admin], name_type: 2, kind: service, state: active, preauth_required: true, etypes: [18, 17], kvno: 1,
+  - { name: [kadmin, admin], name_type: 2, kind: service, state: active, preauth_required: false, etypes: [18, 17], kvno: 1,
       bait: { role: honey_account, honeytoken_id: ht-krb-kadmin, password: "Lab-Kadmin-s4Vd9#pL1cWq" } }

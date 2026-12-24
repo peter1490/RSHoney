@@ -78,9 +78,17 @@ impl KerberosTime {
         if text.len() > 32 {
             return Err(DecodeError::Limit("time"));
         }
-        let (unix, micros, strict) = parse(text).ok_or(DecodeError::Malformed("time"))?;
+        let Parsed {
+            unix,
+            micros,
+            strict,
+            in_range,
+        } = parse(text).ok_or(DecodeError::Malformed("time"))?;
         if !strict {
             dec.deviation(Deviation::TimeFormat, at)?;
+        }
+        if !in_range {
+            dec.deviation(Deviation::TimeRange, at)?;
         }
         Ok(Self {
             text: text.to_vec(),
@@ -106,8 +114,20 @@ fn digits(s: &[u8]) -> Option<i64> {
     Some(v)
 }
 
-/// Parses GeneralizedTime. Returns (unix seconds, fraction in µs, strictly RFC 4120 form).
-fn parse(text: &[u8]) -> Option<(i64, Option<u32>, bool)> {
+/// A parsed GeneralizedTime.
+struct Parsed {
+    /// Unix seconds, with out-of-range parts carried over.
+    unix: i64,
+    /// The fraction, in microseconds.
+    micros: Option<u32>,
+    /// Strictly the RFC 4120 form.
+    strict: bool,
+    /// Month, day, hour, minute and second are all in range.
+    in_range: bool,
+}
+
+/// Parses GeneralizedTime.
+fn parse(text: &[u8]) -> Option<Parsed> {
     let base = text.get(..14)?;
     let y = digits(base.get(0..4)?)?;
     let mo = digits(base.get(4..6)?)?;
@@ -115,9 +135,12 @@ fn parse(text: &[u8]) -> Option<(i64, Option<u32>, bool)> {
     let h = digits(base.get(8..10)?)?;
     let mi = digits(base.get(10..12)?)?;
     let s = digits(base.get(12..14)?)?;
-    if !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) || h > 23 || mi > 59 || s > 60 {
-        return None;
-    }
+    let in_range = (1..=12).contains(&mo)
+        && d >= 1
+        && d <= days_in_month(y, mo)
+        && h <= 23
+        && mi <= 59
+        && s <= 60;
     let mut rest = text.get(14..)?;
     let mut strict = true;
     let mut micros = None;
@@ -142,12 +165,16 @@ fn parse(text: &[u8]) -> Option<(i64, Option<u32>, bool)> {
         [] => strict = false,
         _ => return None,
     }
-    let days = days_from_civil(y, mo, d);
-    Some((
-        days * 86_400 + h * 3600 + mi * 60 + s.min(59),
+    // Every part is at most two digits (the year four), so nothing here can overflow.
+    let (year, month) = (y + (mo - 1).div_euclid(12), (mo - 1).rem_euclid(12) + 1);
+    let days = days_from_civil(year, month, 1) + (d - 1);
+    let seconds = if in_range { s.min(59) } else { s };
+    Some(Parsed {
+        unix: days * 86_400 + h * 3600 + mi * 60 + seconds,
         micros,
         strict,
-    ))
+        in_range,
+    })
 }
 
 fn is_leap(y: i64) -> bool {
@@ -205,8 +232,11 @@ mod tests {
         ] {
             let t = KerberosTime::format(unix, 0, TimePrecision::Seconds);
             assert_eq!(t.text.len(), 15);
-            let (u, m, strict) = parse(&t.text).unwrap_or_else(|| panic!("{unix}"));
-            assert_eq!((u, m, strict), (unix, None, true));
+            let p = parse(&t.text).unwrap_or_else(|| panic!("{unix}"));
+            assert_eq!(
+                (p.unix, p.micros, p.strict, p.in_range),
+                (unix, None, true, true)
+            );
         }
         let t = KerberosTime::format(1_767_225_600, 123_456, TimePrecision::Milliseconds);
         assert_eq!(t.text, b"20260101000000.123Z");
@@ -234,13 +264,35 @@ mod tests {
             let t = d.single(&e, 0, "t").unwrap_or_else(|e| panic!("{e}"));
             assert!(KerberosTime::decode(&mut d, &t, "t").is_ok());
         }
-        for bad in [
-            &b"2026130100000Z"[..],
-            b"20260230000000Z",
-            b"2026010100000xZ",
-            b"",
-        ] {
+        for bad in [&b"2026130100000Z"[..], b"2026010100000xZ", b""] {
             assert!(parse(bad).is_none(), "{bad:?}");
+        }
+        // A part out of range is its own deviation.
+        for text in [&b"20260230000000Z"[..], b"20261301000000Z"] {
+            let e = crate::der::tlv(crate::der::GENERALIZED_TIME, text);
+            let mut d = Decoder::new(&l, &strict);
+            let t = d.single(&e, 0, "t").unwrap_or_else(|e| panic!("{e}"));
+            assert!(KerberosTime::decode(&mut d, &t, "t").is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn parts_out_of_range_carry_over() {
+        for (text, same_as) in [
+            (&b"20261301000000Z"[..], &b"20270101000000Z"[..]),
+            (b"20260001000000Z", b"20251201000000Z"),
+            (b"20261232000000Z", b"20270101000000Z"),
+            (b"20261224250000Z", b"20261225010000Z"),
+            (b"20261224006100Z", b"20261224010100Z"),
+            (b"20261224000061Z", b"20261224000101Z"),
+            (b"20260300000000Z", b"20260228000000Z"),
+        ] {
+            let (a, b) = (parse(text), parse(same_as));
+            let (Some(a), Some(b)) = (a, b) else {
+                panic!("{text:?}");
+            };
+            assert!(!a.in_range && b.in_range, "{text:?}");
+            assert_eq!(a.unix, b.unix, "{text:?}");
         }
     }
 }

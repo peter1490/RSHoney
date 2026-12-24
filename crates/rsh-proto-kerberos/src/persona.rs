@@ -217,6 +217,22 @@ pub struct KdcPersona {
     /// with `as_exchange.fast` (or `unsupported_preauth`), and TGS armor is ignored.
     #[serde(default)]
     pub fast: Option<FastConfig>,
+    /// Which account states count first.
+    #[serde(default)]
+    pub accounts: AccountRules,
+}
+
+/// How the states of client and service accounts combine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountRules {
+    /// The client's state is answered before the service's (except that an expired service
+    /// comes before a disabled or locked client). False: the service's first.
+    #[serde(default)]
+    pub client_state_first: bool,
+    /// Tickets are issued for services whose password has expired.
+    #[serde(default)]
+    pub expired_password_services: bool,
 }
 
 /// How armored (FAST) requests are served.
@@ -317,6 +333,10 @@ pub struct EncodingConfig {
     pub as_rep_enc_part_kvno: bool,
     /// Include a kvno in the TGS-REP enc-part (it is a session key: real servers omit it).
     pub tgs_rep_enc_part_kvno: bool,
+    /// Write a nonce above 2³¹−1 back as the negative number it was sent as (the nonce is a
+    /// signed integer to such a server). False: as an unsigned number.
+    #[serde(default)]
+    pub signed_nonce: bool,
 }
 
 /// Decoding limits and tolerances.
@@ -410,6 +430,10 @@ pub struct NameConfig {
     /// Accept NT-ENTERPRISE names (`user@suffix`, name-type 10) whose suffix is an accepted
     /// realm spelling.
     pub enterprise_names: bool,
+    /// Without `enterprise_names`, look an NT-ENTERPRISE name up like any other, by its
+    /// components: the name-type changes nothing.
+    #[serde(default)]
+    pub ignore_name_type: bool,
     /// Resolve a service name by its account name as well as by its SPNs.
     pub service_by_account_name: bool,
     /// Unknown client behaviour.
@@ -498,6 +522,25 @@ pub struct AsConfig {
     /// When a client without a key of a requested type is refused.
     #[serde(default)]
     pub no_client_key: NoClientKey,
+    /// KDC option bit numbers that only a TGS-REQ may set: an AS-REQ with one is refused
+    /// (case `as_invalid_options`) before the account states are judged.
+    #[serde(default)]
+    pub invalid_options: Vec<u32>,
+    /// Refuse request-anonymous for any client name but `WELLKNOWN/ANONYMOUS` (case
+    /// `as_anonymous_name`).
+    #[serde(default)]
+    pub anonymous_needs_anonymous_name: bool,
+    /// Refuse the postdated option only once pre-authentication has passed, and not at once.
+    #[serde(default)]
+    pub postdate_after_preauth: bool,
+    /// How many PA-ENC-TIMESTAMPs (or encrypted challenges) of one request are tried until
+    /// one succeeds; the last tried one's error counts. Absent: 1 (the first).
+    #[serde(default)]
+    pub preauth_attempts: Option<u8>,
+    /// Answer to PA-ENCRYPTED-CHALLENGE outside FAST and no encrypted timestamp. Absent:
+    /// `unsupported_preauth`.
+    #[serde(default)]
+    pub challenge_without_fast: Option<Outcome>,
 }
 
 /// One flag rule set.
@@ -624,6 +667,10 @@ pub struct TicketConfig {
     /// seconds.
     #[serde(default)]
     pub service_max_life: BTreeMap<String, u32>,
+    /// The entry of `service_max_life` for the client's own name also bounds the tickets it
+    /// obtains from the AS.
+    #[serde(default)]
+    pub client_max_life: bool,
 }
 
 /// One buffer of a built PAC, in emission order.
@@ -756,6 +803,53 @@ pub struct TgsConfig {
     /// planted key, so that the `ticket_not_tgt` answer names its client.
     #[serde(default)]
     pub name_client_of_service_tickets: bool,
+    /// Refuse a ticket-granting ticket obtained without pre-authentication for a server that
+    /// requires it (case `tgs_no_preauth`), the ticket-granting service included.
+    #[serde(default)]
+    pub require_preauth: bool,
+    /// Checksum types verified besides RSA-MD5 and the session key's own: 2 (RSA-MD4), 14
+    /// (SHA-1), -138 (HMAC-MD5).
+    #[serde(default)]
+    pub extra_checksums: Vec<i32>,
+    /// Keyed checksum types that need another kind of key: one that is not the session key's
+    /// type is answered as case `tgs_checksum_key_mismatch`.
+    #[serde(default)]
+    pub other_key_checksums: Vec<i32>,
+    /// Ignore additional-tickets no option asks for, instead of refusing the request.
+    #[serde(default)]
+    pub ignore_unasked_tickets: bool,
+    /// Renew service tickets this decoy issued, not only ticket-granting tickets.
+    #[serde(default)]
+    pub renew_service_tickets: bool,
+    /// A renewed ticket is renewable only when the renewal asked for it (with the request's
+    /// renew-till rules), not because the renewed ticket was.
+    #[serde(default)]
+    pub renewable_only_on_request: bool,
+    /// Write caddr into the reply only for forwarded and proxy requests; the ticket keeps the
+    /// presented ticket's addresses either way.
+    #[serde(default)]
+    pub reply_addresses_only_when_changed: bool,
+    /// Copy the request's enc-authorization-data and the presented ticket's authorization data
+    /// into the new ticket. Absent: request authorization data is ignored.
+    #[serde(default)]
+    pub authorization_data: Option<TgsAuthData>,
+    /// encrypted-pa-data that answers the request's PA-DATA, each hint only when the request
+    /// carried what it answers (`req_enc_pa_rep`: PA-REQ-ENC-PA-REP; `empty`: the same;
+    /// `pac_options`: PA-PAC-OPTIONS). Written after `encrypted_pa_data`.
+    #[serde(default)]
+    pub encrypted_pa_data_on_request: Vec<PaHint>,
+}
+
+/// Which authorization data the TGS copies.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TgsAuthData {
+    /// ad-types dropped, also inside AD-IF-RELEVANT (which then goes as a whole).
+    #[serde(default)]
+    pub drop_types: Vec<i32>,
+    /// ad-types that make the request fail (case `tgs_auth_data_refused`).
+    #[serde(default)]
+    pub refuse_types: Vec<i32>,
 }
 
 /// One trusted realm the KDC refers clients to.
@@ -896,6 +990,49 @@ pub enum ErrorCase {
     TgsServerMismatch,
     /// A service that only the AS issues tickets for (`policy`).
     TgsInitialOnly,
+    /// AS-REQ with one of `as_exchange.invalid_options` (`bad_option`).
+    AsInvalidOptions,
+    /// AS-REQ with request-anonymous for another name than the anonymous principal, with
+    /// `as_exchange.anonymous_needs_anonymous_name` (`bad_option`).
+    AsAnonymousName,
+    /// PA-FX-FAST that is not an armored request (`malformed`). Without this entry it is
+    /// answered as `malformed`.
+    FastUnreadable,
+    /// The presented ticket-granting ticket was obtained without pre-authentication and the
+    /// server requires it, with `tgs_exchange.require_preauth` (`policy`).
+    TgsNoPreauth,
+    /// The service account has expired (`service_disabled`). Without this entry an expired
+    /// service is answered like a disabled one.
+    ServiceExpired,
+    /// PA-TGS-REQ whose ap-options ask for user-to-user or mutual authentication (`policy`).
+    TgsApOptions,
+    /// AP-REQ or ticket of another protocol version (`bad_pvno`).
+    TgsBadVersion,
+    /// A presented ticket naming a server this realm does not hold (`ticket_invalid`).
+    TgsTicketUnknownServer,
+    /// A ticket-granting ticket with a key version this decoy does not have
+    /// (`ticket_invalid`).
+    TgsTicketKvno,
+    /// A ticket-granting ticket claiming another encryption type than the one this decoy
+    /// seals them with (`ticket_invalid`).
+    TgsTicketEtype,
+    /// A ticket bound to addresses other than the sender's (`ticket_invalid`).
+    TgsBadAddress,
+    /// Request authorization data that does not decrypt or decode, with
+    /// `tgs_exchange.authorization_data` (`ticket_invalid`).
+    TgsAuthDataUndecryptable,
+    /// Authorization data of one of `tgs_exchange.authorization_data.refuse_types`
+    /// (`policy`).
+    TgsAuthDataRefused,
+    /// disable-transited-check asked for (`policy`).
+    TgsTransitCheckDisabled,
+    /// allow-postdate asked with a ticket that may not be postdated (`bad_option`).
+    TgsAllowPostdate,
+    /// enc-tkt-in-skey or cname-in-addl-tkt without a second ticket (`bad_option`).
+    TgsNoSecondTicket,
+    /// A checksum of one of `tgs_exchange.other_key_checksums` that is not the session key's
+    /// type (`checksum_invalid`).
+    TgsChecksumKeyMismatch,
 }
 
 /// e-data of a KRB-ERROR.
@@ -996,6 +1133,14 @@ pub enum PaHint {
         /// Skip the whole entry when no type qualifies.
         #[serde(default)]
         omit_if_empty: bool,
+    },
+    /// PA-PAC-OPTIONS answering the request's: its flags masked with `mask`. Nothing when the
+    /// request had none or nothing is left.
+    PacOptions {
+        /// padata-type.
+        pa_type: i32,
+        /// The option bits this KDC answers.
+        mask: u32,
     },
     /// The principal's salt as raw octets (PA-PW-SALT).
     PwSalt {
@@ -1182,6 +1327,8 @@ pub enum EmptyRecord {
     Malformed,
     /// Nothing: the next record is read.
     Ignore,
+    /// Nothing, and the connection is closed as soon as another octet arrives.
+    CloseOnNextOctet,
 }
 
 /// A replay cache: a KDC request repeated octet for octet gets the same reply octet for octet,
@@ -1409,6 +1556,31 @@ pub struct KpasswdChange {
     /// Leave timestamp and usec out of the KRB-PRIV.
     #[serde(default)]
     pub no_priv_timestamp: bool,
+    /// How a decrypted request is judged. Absent: every request that decrypts gets `result`.
+    #[serde(default)]
+    pub rules: Option<KpasswdRules>,
+}
+
+/// The judgement of a password-change request. No password is changed either way.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KpasswdRules {
+    /// Result, in a KRB-PRIV, when the authenticator verifies but the KRB-PRIV does not.
+    pub bad_priv: KpasswdResult,
+    /// The KRB-PRIV must carry an s-address.
+    pub require_s_address: bool,
+    /// The KRB-PRIV's seq-number must be the authenticator's.
+    pub check_sequence: bool,
+    /// A request whose KRB-PRIV is empty is not read (`malformed_action`).
+    pub empty_priv_unread: bool,
+    /// Result when the ChangePasswdData of a set-password request does not decode.
+    pub bad_data: KpasswdResult,
+    /// Set-password data must name both target name and realm.
+    pub target_required: bool,
+    /// Result when the target is not the ticket's client.
+    pub not_self: KpasswdResult,
+    /// Result for an empty new password.
+    pub empty_password: KpasswdResult,
 }
 
 fn yes() -> bool {
@@ -1467,6 +1639,7 @@ enum HintPlace {
     Ordinary,
     FastError,
     AsEncryptedPaData,
+    TgsOnRequest,
 }
 
 fn check_hints_in(path: &str, hints: &[PaHint], place: HintPlace) -> Result<(), PersonaError> {
@@ -1481,10 +1654,22 @@ fn check_hints_in(path: &str, hints: &[PaHint], place: HintPlace) -> Result<(), 
             PaHint::FxError { .. } if place != HintPlace::FastError => {
                 return Err(perr(p, "fx_error belongs in fast.error_padata"));
             }
-            PaHint::ReqEncPaRep { .. } if place != HintPlace::AsEncryptedPaData => {
+            PaHint::ReqEncPaRep { .. }
+                if !matches!(
+                    place,
+                    HintPlace::AsEncryptedPaData | HintPlace::TgsOnRequest
+                ) =>
+            {
                 return Err(perr(
                     p,
-                    "req_enc_pa_rep belongs in as_exchange.encrypted_pa_data",
+                    "req_enc_pa_rep belongs in as_exchange.encrypted_pa_data or \
+                     tgs_exchange.encrypted_pa_data_on_request",
+                ));
+            }
+            PaHint::PacOptions { .. } if place != HintPlace::TgsOnRequest => {
+                return Err(perr(
+                    p,
+                    "pac_options belongs in tgs_exchange.encrypted_pa_data_on_request",
                 ));
             }
             _ => {}
@@ -1581,8 +1766,8 @@ impl KdcPersona {
         if l.max_length_octets == 0 || l.max_length_octets > caps::MAX_LENGTH_OCTETS {
             return Err(perr("decoding.limits.max_length_octets", "1..=4"));
         }
-        if l.max_string_octets == 0 || l.max_string_octets > 65_536 {
-            return Err(perr("decoding.limits.max_string_octets", "1..=65536"));
+        if l.max_string_octets == 0 || l.max_string_octets > 1 << 20 {
+            return Err(perr("decoding.limits.max_string_octets", "1..=1048576"));
         }
         if l.max_octet_string == 0 || l.max_octet_string > 1 << 20 {
             return Err(perr("decoding.limits.max_octet_string", "1..=1048576"));
@@ -1618,6 +1803,40 @@ impl KdcPersona {
         check_hints("tgs_exchange.reply_padata", &self.tgs_exchange.reply_padata)?;
         if let Some(h) = &self.tgs_exchange.encrypted_pa_data {
             check_hints("tgs_exchange.encrypted_pa_data", h)?;
+        }
+        check_hints_in(
+            "tgs_exchange.encrypted_pa_data_on_request",
+            &self.tgs_exchange.encrypted_pa_data_on_request,
+            HintPlace::TgsOnRequest,
+        )?;
+        let tgs = &self.tgs_exchange;
+        if tgs
+            .extra_checksums
+            .iter()
+            .any(|c| ![2, 14, -138].contains(c))
+        {
+            return Err(perr(
+                "tgs_exchange.extra_checksums",
+                "only 2 (RSA-MD4), 14 (SHA-1) and -138 (HMAC-MD5) can be verified",
+            ));
+        }
+        if tgs.other_key_checksums.len() > 32 {
+            return Err(perr("tgs_exchange.other_key_checksums", "at most 32"));
+        }
+        if let Some(a) = &tgs.authorization_data
+            && (a.drop_types.len() > 32 || a.refuse_types.len() > 32)
+        {
+            return Err(perr("tgs_exchange.authorization_data", "at most 32 types"));
+        }
+        if self.as_exchange.invalid_options.iter().any(|b| *b > 31) {
+            return Err(perr("as_exchange.invalid_options", "bit numbers 0..=31"));
+        }
+        if self
+            .as_exchange
+            .preauth_attempts
+            .is_some_and(|n| !(1..=64).contains(&n))
+        {
+            return Err(perr("as_exchange.preauth_attempts", "1..=64"));
         }
         if let Some(f) = &self.fast {
             check_hints_in("fast.error_padata", &f.error_padata, HintPlace::FastError)?;

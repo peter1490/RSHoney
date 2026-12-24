@@ -14,7 +14,7 @@ use crate::msg::fast::{
 use crate::msg::padata as pa;
 use crate::msg::types::encode_padata;
 use crate::msg::{ApReq, Authenticator, EncTicketPart, EncryptedData, KdcReq, KrbError, PaData};
-use crate::persona::{FastConfig, Outcome, PaHint};
+use crate::persona::{ErrorCase, FastConfig, Outcome, PaHint};
 
 /// Key usages of RFC 6113 §7 and RFC 4120.
 const USAGE_ARMOR_AUTHENTICATOR: u32 = 11;
@@ -26,6 +26,28 @@ pub(crate) const USAGE_CHALLENGE_CLIENT: u32 = 54;
 pub(crate) const USAGE_CHALLENGE_KDC: u32 = 55;
 /// FAST option bits 0..=15 are critical (RFC 6113 §5.4.2).
 const CRITICAL_OPTIONS: u32 = 0xFFFF_0000;
+
+/// Why armor could not be opened: the outcome, and the case that tells it apart.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Refused {
+    pub outcome: Outcome,
+    pub case: Option<ErrorCase>,
+}
+
+impl From<Outcome> for Refused {
+    fn from(outcome: Outcome) -> Self {
+        Self {
+            outcome,
+            case: None,
+        }
+    }
+}
+
+/// PA-FX-FAST that is not an armored request.
+const UNREADABLE: Refused = Refused {
+    outcome: Outcome::Malformed,
+    case: Some(ErrorCase::FastUnreadable),
+};
 
 /// The armor of the request being served.
 #[derive(Clone, Debug)]
@@ -102,13 +124,13 @@ pub(crate) fn open_as(
     ctx: &Ctx<'_>,
     cfg: &FastConfig,
     req: &KdcReq,
-) -> Result<(KdcReq, FastState), Outcome> {
-    let bad = cfg.invalid_armor;
+) -> Result<(KdcReq, FastState), Refused> {
+    let bad = Refused::from(cfg.invalid_armor);
     // The armor ticket is telemetry whether or not it can be used.
     capture_fast_armor(ctx, req);
     let value = req.padata_of(pa::PA_FX_FAST).ok_or(bad)?;
     let mut dec = ctx.decoder();
-    let fast = decode_fast_request(&mut dec, &value.value).map_err(|_| Outcome::Malformed)?;
+    let fast = decode_fast_request(&mut dec, &value.value).map_err(|_| UNREADABLE)?;
     let armor = fast.armor.as_ref().ok_or(bad)?;
     if armor.armor_type != FX_FAST_ARMOR_AP_REQUEST {
         return Err(bad);
@@ -146,7 +168,7 @@ pub(crate) fn open_as(
         return Err(bad);
     }
     if auth.ctime.unix.saturating_sub(now).saturating_abs() > skew {
-        return Err(Outcome::ClockSkew);
+        return Err(Refused::from(Outcome::ClockSkew));
     }
     let subkey = auth
         .subkey
@@ -154,7 +176,7 @@ pub(crate) fn open_as(
         .and_then(crate::msg::EncryptionKey::to_key)
         .ok_or(bad)?;
     let key = armor_key(&subkey, &session).ok_or(bad)?;
-    open(ctx, cfg, req, &fast, key, &req.body.raw)
+    open(ctx, cfg, req, &fast, key, &req.body.raw).map_err(Refused::from)
 }
 
 /// Opens the implicit armor of a TGS-REQ: the TGT of PA-TGS-REQ is the armor ticket.
@@ -166,18 +188,18 @@ pub(crate) fn open_tgs(
     ap_req: &[u8],
     tgt_session: &Key,
     subkey: Option<&Key>,
-) -> Result<(KdcReq, FastState), Outcome> {
-    let bad = cfg.invalid_armor;
+) -> Result<(KdcReq, FastState), Refused> {
+    let bad = Refused::from(cfg.invalid_armor);
     let value = req.padata_of(pa::PA_FX_FAST).ok_or(bad)?;
     let mut dec = ctx.decoder();
-    let fast = decode_fast_request(&mut dec, &value.value).map_err(|_| Outcome::Malformed)?;
+    let fast = decode_fast_request(&mut dec, &value.value).map_err(|_| UNREADABLE)?;
     // Explicit armor is not used with a TGT that already armors the request.
     if fast.armor.is_some() {
         return Err(bad);
     }
     let subkey = subkey.ok_or(bad)?;
     let key = armor_key(subkey, tgt_session).ok_or(bad)?;
-    open(ctx, cfg, req, &fast, key, ap_req)
+    open(ctx, cfg, req, &fast, key, ap_req).map_err(Refused::from)
 }
 
 /// The e-data of an armored KRB-ERROR: METHOD-DATA holding only PA-FX-FAST, whose armored
@@ -222,9 +244,8 @@ pub(crate) fn armor_error(
 
 /// The PA-FX-FAST value carrying `response`.
 pub(crate) fn seal(ctx: &Ctx<'_>, fast: &FastState, response: &FastResponse) -> Option<Vec<u8>> {
-    let cipher =
-        crypto::encrypt_with_env(&fast.armor_key, USAGE_FAST_REP, &response.encode(), ctx.env)
-            .ok()?;
+    let plain = response.encode_with(ctx.persona.encoding.signed_nonce);
+    let cipher = crypto::encrypt_with_env(&fast.armor_key, USAGE_FAST_REP, &plain, ctx.env).ok()?;
     Some(encode_fast_reply(&EncryptedData {
         etype: fast.armor_key.etype().id(),
         kvno: None,

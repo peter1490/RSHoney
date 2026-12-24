@@ -76,5 +76,5 @@ The persona compiled from the captures, with its provenance, is in `crates/rsh-p
 ## Assumed, deviations and known gaps
 
 - The services have passwords, not random keys, so that a persona can plant the same ones.
-- A second reference for what a Windows-like domain answers (a Samba AD DC KDC) is not built; `lab/refs/samba-4.22.11` is a file server, not a domain controller.
+- No KDC capture of a Windows-like domain exists for this engine: `lab/refs/samba-ad-4.22.11` is a Samba AD domain controller, but its KDC (port 88) is not captured here; `lab/refs/samba-4.22.11` is a file server.
 - No Windows or Heimdal client was run.

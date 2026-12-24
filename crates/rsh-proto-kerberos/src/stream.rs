@@ -152,6 +152,15 @@ async fn run(
         summary.bytes_in = summary.bytes_in.saturating_add(4);
         let len = u32::from_be_bytes(hdr);
         let ctx = ctx_for(env.monotonic());
+        if len == 0 && cfg.empty_record == EmptyRecord::CloseOnNextOctet {
+            ctx.anomaly(AnomalyKind::Oversize, "record length 0".to_owned());
+            // Whatever comes next ends the session.
+            let mut next = [0u8; 1];
+            match fill(&mut io, &mut next, &lim, &mut shutdown).await {
+                Ok(()) => break EndReason::ClosedByPolicy,
+                Err(end) => break read_end(&ctx_for(env.monotonic()), end),
+            }
+        }
         if len == 0 && cfg.empty_record == EmptyRecord::Ignore {
             ctx.anomaly(AnomalyKind::Oversize, "record length 0".to_owned());
             // Bounded like requests, so that empty records cannot keep a session forever.

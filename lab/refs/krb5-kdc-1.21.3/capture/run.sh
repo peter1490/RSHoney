@@ -28,7 +28,7 @@ project="$(lab_project "$REF")"
 
 # The lab realm's own keys (throwaway) let the replay tests open the reference's tickets.
 docker exec "$project-kdc-1" sh -c "
-  kadmin.local -q 'ktadd -norandkey -k /tmp/lab.keytab krbtgt/$REALM kadmin/changepw krbtgt/PARTNER.KESTREL.TEST' >/dev/null
+  kadmin.local -q 'ktadd -norandkey -k /tmp/lab.keytab krbtgt/$REALM kadmin/changepw kadmin/admin krbtgt/PARTNER.KESTREL.TEST' >/dev/null
   klist -keK /tmp/lab.keytab; rm -f /tmp/lab.keytab" >"$OUT/klist.txt"
 {
   docker exec "$project-kdc-1" dpkg-query -W -f '${Package} ${Version}\n' krb5-kdc krb5-admin-server krb5-user libkrb5-3 libk5crypto3 libkdb5-10t64

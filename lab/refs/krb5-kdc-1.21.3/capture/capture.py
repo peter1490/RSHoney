@@ -13,6 +13,7 @@ import json
 import os
 import random
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -428,6 +429,12 @@ def tcp_cases():
     run("tcp-split", [good()[:3], good()[:0] + good()[3:40]], pause=0.3)
     msg = good()
     run("tcp-split-good", [msg[:2], msg[2:9], msg[9:]], pause=0.2)
+    # What follows a record of length zero, and the largest length that is waited for.
+    run("tcp-zero-then-request", [struct.pack(">I", 0), good()], pause=0.3)
+    run("tcp-zero-then-octet", [struct.pack(">I", 0), b"\x00"], pause=0.3)
+    run("tcp-request-then-zero", [good(), struct.pack(">I", 0)], want=2, pause=0.3)
+    for declared in (1048572, 1048573, 1048576):
+        run(f"tcp-declared-{declared}", [struct.pack(">I", declared)])
 
 
 # -- variants: too big, SPAKE, referrals --------------------------------------------------------
@@ -463,7 +470,8 @@ def kpasswd_cases():
     cred = kdc.login("kdc", "jsmith", sname=["kadmin", "changepw"], options=0, etypes=(18, 17))
     tgt = kdc.login("kdc", "jsmith")
     plain_auth = kdc.authenticator(cred, b"", cksum=False)
-    ap = kdc.ap_req(cred, plain_auth)
+    ap = kdc.ap_req(cred, plain_auth, usage=11)
+    tgs_usage_ap = kdc.ap_req(cred, plain_auth)
     tgt_ap = kdc.ap_req(tgt, kdc.authenticator(tgt, b"", cksum=False))
     cases = {
         "garbage": b"not a kpasswd request at all",
@@ -474,12 +482,371 @@ def kpasswd_cases():
         "bad-ap": kpasswd_frame(1, b"\x6e\x03\x30\x01\x00", b""),
         "tgt": kpasswd_frame(1, tgt_ap, b"\x00" * 16),
         "bad-priv": kpasswd_frame(1, ap, b"\x00" * 16),
+        "bad-authenticator": kpasswd_frame(1, tgs_usage_ap, b"\x00" * 16),
     }
     for label, msg in cases.items():
         record(f"kpasswd-{label}-udp", "kpasswd", [net.udp("kdc", 464, msg)])
         record(f"kpasswd-{label}-tcp", "kpasswd", [net.tcp("kdc", 464, [net.frame(msg)])], transport="tcp")
     record("kpasswd-tcp-high-bit", "kpasswd",
            [net.tcp("kdc", 464, [struct.pack(">I", 0x80000000 | 4) + b"\x00" * 4])], transport="tcp")
+
+
+# -- AS options that only the TGS may carry ---------------------------------------------------
+
+REQUEST_ANONYMOUS, DISABLE_TRANSITED_CHECK = 0x00008000, 0x00000020
+
+
+def option_cases():
+    g = "options"
+    options = {"forwarded": FORWARDED, "proxy": PROXY, "renew": RENEW, "validate": VALIDATE,
+               "enc-tkt-in-skey": ENC_TKT_IN_SKEY, "cname-in-addl-tkt": CNAME_IN_ADDL_TKT,
+               "anonymous": REQUEST_ANONYMOUS}
+    for label, bit in options.items():
+        for user in ("jsmith", "old.admin", "nobody"):
+            send(f"as-opt-{label}-{user}", g, plain(user, options=FORWARDABLE | bit))
+        send(f"as-opt-{label}-jsmith-preauth", g, preauthed("jsmith", options=FORWARDABLE | bit))
+    send("as-opt-forwarded-temp.contractor", g,
+         plain("temp.contractor", options=FORWARDABLE | FORWARDED))
+    send("as-opt-forwarded-legacy.scan", g, plain("legacy.scan", options=FORWARDABLE | FORWARDED))
+    send("as-opt-anonymous-legacy.scan", g,
+         plain("legacy.scan", options=FORWARDABLE | REQUEST_ANONYMOUS))
+
+
+# -- which check of the AS comes first ----------------------------------------------------------
+
+def order_cases():
+    g = "order"
+    old = kdc.names(SVC_OLD)
+    for user in ("jsmith", "old.admin", "temp.contractor", "pw.expired", "nobody"):
+        send(f"as-order-{user}-disabled-service", g, plain(user, sname=old))
+        if user != "nobody":
+            send(f"as-order-{user}-disabled-service-preauth", g, preauthed(user, sname=old))
+    postdated = dict(options=FORWARDABLE | ALLOW_POSTDATE | POSTDATED, start=int(time.time()) + 3600)
+    for user in ("nobody", "old.admin", "jsmith"):
+        send(f"as-order-{user}-postdated", g, plain(user, **postdated))
+    for target in ("temp.contractor", "pw.expired", "old.admin"):
+        send(f"as-order-service-{target}", g, preauthed("jsmith", sname=[target], sname_type=1))
+        send(f"as-order-service-{target}-nopreauth", g, plain("jsmith", sname=[target], sname_type=1))
+    right = lambda: kdc.pa_enc_ts(kdc.user_key("jsmith", 18))
+    wrong = lambda: kdc.pa_enc_ts(kdc.s2k(18, "wrong", kdc.salt_of("jsmith")))
+    send("as-order-wrong-then-right", g, kdc.as_req(body("jsmith"), [wrong(), right()]))
+    send("as-order-right-then-wrong", g, kdc.as_req(body("jsmith"), [right(), wrong()]))
+    skewed = lambda: kdc.pa_enc_ts(kdc.user_key("jsmith", 18), t=time.time() + 400)
+    for label, pas in {"skew-then-right": [skewed, right], "right-then-skew": [right, skewed],
+                       "skew-then-wrong": [skewed, wrong], "wrong-then-skew": [wrong, skewed]}.items():
+        send(f"as-order-{label}", g, kdc.as_req(body("jsmith"), [make() for make in pas]))
+    send("as-order-cname-enterprise-type", g, preauthed("jsmith", cname_type=NT_ENTERPRISE))
+    send("as-order-cname-enterprise-type-nopreauth", g, plain("jsmith", cname_type=NT_ENTERPRISE))
+    challenge = der.seq(der.ctx(0, der.integer(18)), der.ctx(2, der.octets(b"\x00" * 44)))
+    send("as-order-challenge-without-fast", g, plain("jsmith", [(138, challenge)]))
+    send("as-order-challenge-without-fast-empty", g, plain("jsmith", [(138, b"")]))
+
+
+# -- the administrative principals as clients -----------------------------------------------------
+
+def name_cases():
+    g = "names"
+    for label, name in {"kadmin-admin": "kadmin/admin", "kadmin-changepw": "kadmin/changepw",
+                        "k-m": "K/M", "krbtgt": "krbtgt/" + REALM,
+                        "krbtgt-partner": "krbtgt/PARTNER.KESTREL.TEST", "http": SVC_HTTP}.items():
+        send(f"as-client-{label}", g, plain(name))
+    for label, name in {"kadmin-admin": "kadmin/admin", "kadmin-changepw": "kadmin/changepw",
+                        "k-m": "K/M"}.items():
+        send(f"as-client-{label}-wrong", g, preauthed(name, password="wrong"))
+    send("as-client-kadmin-admin-renewable", g,
+         plain("kadmin/admin", options=FORWARDABLE | RENEWABLE, rtime=int(time.time()) + 86400 * 30))
+    send("as-client-kadmin-admin-service", g, plain("kadmin/admin", sname=kdc.names(SVC_HTTP)))
+    send("as-client-kadmin-admin-kadmin-admin", g, plain("kadmin/admin", sname=["kadmin", "admin"]))
+    send("as-client-kadmin-changepw-service", g,
+         plain("kadmin/changepw", sname=kdc.names(SVC_HTTP)))
+
+
+# -- session keys for services that hold one key type ---------------------------------------------
+
+def sesskey_cases():
+    g = "sesskey"
+    me = kdc.login("kdc", "jsmith")
+    lists = {"17": (17,), "17-23": (17, 23), "17-18": (17, 18), "23-17": (23, 17),
+             "23-18": (23, 18), "18-23": (18, 23), "23": (23,), "19-20": (19, 20),
+             "20-19-17": (20, 19, 17), "16": (16,)}
+    for label, etypes in lists.items():
+        tgs(f"tgs-sess-rc4-{label}", me, SVC_RC4, etypes=etypes, group=g)
+    for label in ("17", "17-23", "17-18", "23-18"):
+        send(f"as-sess-rc4-{label}", g,
+             preauthed("multi.etypes", sname=kdc.names(SVC_RC4), etypes=lists[label]))
+    for label, etypes in {"20-19": (20, 19), "19": (19,), "20": (20,), "23": (23,),
+                          "19-18": (19, 18)}.items():
+        tgs(f"tgs-sess-multi-{label}", me, "multi.etypes", etypes=etypes, sname_type=1, group=g)
+        send(f"as-sess-multi-{label}", g,
+             preauthed("multi.etypes", sname=["multi.etypes"], sname_type=1, etypes=etypes))
+    for label, etypes in {"23-17": (23, 17), "19-17": (19, 17)}.items():
+        tgs(f"tgs-sess-http-{label}", me, SVC_HTTP, etypes=etypes, group=g)
+
+
+# -- what the decoder lets through ------------------------------------------------------------------
+
+def str_tag(msg, text, tag):
+    """The message with the first GeneralString `text` under another string tag."""
+    return msg.replace(der.gstr(text), der.tlv(tag, text.encode()), 1)
+
+
+def reordered(body_der, order):
+    _, content, _, _ = der.read(body_der)
+    parts = {t & 0x1F: raw for t, _, raw in der.items(content)}
+    return der.seq(*[parts[n] for n in order])
+
+
+def decode_cases():
+    g = "decode"
+
+    def d(rid, msg):
+        send(rid, g, msg, transport="tcp")
+
+    for label, tag in {"utf8": 0x0C, "ia5": 0x16, "octet": 0x04, "printable": 0x13,
+                       "visible": 0x1A, "t61": 0x14}.items():
+        d(f"dec-cname-{label}", str_tag(plain("jsmith"), "jsmith", tag))
+    d("dec-realm-utf8", str_tag(plain("jsmith"), REALM, 0x0C))
+    d("dec-sname-utf8", str_tag(plain("jsmith"), "krbtgt", 0x0C))
+    for label, raw in {"fraction": b"20370913024805.123Z", "noz": b"20370913024805",
+                       "month13": b"20371301000000Z", "day32": b"20370932000000Z",
+                       "hour25": b"20370913250000Z", "sec60": b"20370913024860Z",
+                       "offset": b"20370913024805+0100", "short": b"203709130248Z",
+                       "letter": b"2037091302480aZ"}.items():
+        d(f"dec-till-{label}", kdc.as_req(body("jsmith", till_raw=raw)))
+        d(f"dec-till-{label}-rep", kdc.as_req(body("legacy.scan", till_raw=raw)))
+    now = time.gmtime()
+    near = {"hour-plus": (now.tm_year, now.tm_mon, now.tm_mday, now.tm_hour + 3),
+            "day-plus": (now.tm_year, now.tm_mon, now.tm_mday + 0, now.tm_hour + 4),
+            "month-plus": (now.tm_year - 1, now.tm_mon + 12, now.tm_mday, now.tm_hour + 5)}
+    for label, (y, mo, day, hour) in near.items():
+        raw = f"{y:04d}{mo:02d}{day:02d}{hour % 100:02d}{now.tm_min:02d}{now.tm_sec:02d}Z".encode()
+        d(f"dec-till-near-{label}", kdc.as_req(body("legacy.scan", till_raw=raw)))
+    for label, n in {"2p31m1": 2 ** 31 - 1, "2p31": 2 ** 31, "2p32m1": 2 ** 32 - 1, "minus1": -1,
+                     "zero": 0, "minus2p31": -(2 ** 31), "2p32": 2 ** 32}.items():
+        d(f"dec-nonce-{label}", plain("jsmith", n=n))
+        d(f"dec-nonce-{label}-rep", plain("legacy.scan", n=n))
+    for label, value in {"empty": b"", "garbage": b"\x30\x03\x02\x01\x01", "bytes": b"\xde\xad",
+                         "choice": der.ctx(0, der.seq())}.items():
+        d(f"dec-fast-{label}", plain("jsmith", [(136, value)]))
+        d(f"dec-fast-{label}-unknown", plain("nobody", [(136, value)]))
+    d("dec-field-repeat-etype", kdc.as_req(body("legacy.scan", extra=der.ctx(8, der.seq(der.integer(18))))))
+    d("dec-field-repeat-cname", kdc.as_req(body("legacy.scan", extra=der.ctx(1, der.principal(1, ["nobody"])))))
+    d("dec-field-unknown-last", kdc.as_req(body("legacy.scan", extra=der.ctx(13, der.integer(1)))))
+    base = body("legacy.scan")
+    d("dec-field-order-etype-nonce", kdc.as_req(reordered(base, [0, 1, 2, 3, 5, 8, 7])))
+    d("dec-field-order-realm-cname", kdc.as_req(reordered(base, [0, 2, 1, 3, 5, 7, 8])))
+    d("dec-field-repeat-nonce", kdc.as_req(reordered(base, [0, 1, 2, 3, 5, 7, 7, 8])))
+    d("dec-field-no-till", kdc.as_req(reordered(base, [0, 1, 2, 3, 7, 8])))
+    d("dec-etype-2p32", plain("legacy.scan", etypes=(2 ** 32, 18)))
+    d("dec-etype-negative", plain("legacy.scan", etypes=(-5000, 18)))
+    d("dec-etypes-600", plain("legacy.scan", etypes=tuple(range(1000, 1600)) + (18,)))
+    d("dec-etypes-5000", plain("legacy.scan", etypes=tuple(range(1000, 6000)) + (18,)))
+    d("dec-padata-600", plain("legacy.scan", [(999, b"")] * 600))
+    d("dec-padata-5000", plain("legacy.scan", [(999, b"")] * 5000))
+    d("dec-components-600", kdc.as_req(kdc.req_body(cname=["a"] * 600)))
+    d("dec-cname-100000", plain("x" * 100000))
+
+
+# -- ticket-granting service: checks on the request and its ticket ---------------------------------
+
+def reticket(ticket, vno=None, realm=None, sname=None, etype=None, kvno=None):
+    """The ticket with fields of its outer (unencrypted) part replaced."""
+    _, content, _, _ = der.read(ticket)
+    f = der.fields(content)
+    enc = der.fields(f[3])
+    sealed = [der.ctx(0, enc[0] if etype is None else der.integer(etype))]
+    if kvno is not None:
+        sealed.append(der.ctx(1, der.integer(kvno)))
+    elif 1 in enc:
+        sealed.append(der.ctx(1, enc[1]))
+    sealed.append(der.ctx(2, enc[2]))
+    return der.app(1, der.seq(
+        der.ctx(0, f[0] if vno is None else der.integer(vno)),
+        der.ctx(1, f[1] if realm is None else der.gstr(realm)),
+        der.ctx(2, f[2] if sname is None else der.principal(2, sname)),
+        der.ctx(3, der.seq(*sealed))))
+
+
+def host_addresses(ip):
+    return der.seq(der.seq(der.ctx(0, der.integer(2)), der.ctx(1, der.octets(socket.inet_aton(ip)))))
+
+
+def authz_field(key, usage, ad_type=200):
+    """enc-authorization-data [10] of a TGS-REQ body."""
+    entry = der.seq(der.ctx(0, der.integer(ad_type)), der.ctx(1, der.octets(b"lab-authorization-data")))
+    cipher = kdc.encrypt(key, usage, der.seq(entry))
+    return der.ctx(10, der.seq(der.ctx(0, der.integer(key.enctype)), der.ctx(2, der.octets(cipher))))
+
+
+def tgsx_cases():
+    g = "tgsx"
+    me = kdc.login("kdc", "jsmith")
+    krbtgt = "krbtgt/" + REALM
+
+    def t(rid, cred, sname=SVC_HTTP, **kw):
+        tgs(rid, cred, sname, group=g, **kw)
+
+    def with_ticket(cred, ticket):
+        return dict(cred, ticket=ticket)
+
+    for label, options in {"mutual": 0x20000000, "session-key": 0x40000000}.items():
+        t(f"tgs-ap-{label}", me, ap_kw={"options": options})
+    t("tgs-ap-version4", me, ap_kw={"pvno": 4})
+
+    here = kdc.login("kdc", "jsmith", addresses=host_addresses("10.231.22.50"))
+    there = kdc.login("kdc", "jsmith", addresses=host_addresses("192.0.2.77"))
+    t("tgs-caddr-own", here)
+    t("tgs-caddr-other", there)
+
+    t("tgs-authz-session-key", me, body_extra=authz_field(me["session"], 4))
+    sub = kc.Key(18, bytes(random.getrandbits(8) for _ in range(32)))
+    t("tgs-authz-subkey", me, subkey=sub, auth_kw={}, body_extra=authz_field(sub, 5))
+    t("tgs-authz-if-relevant", me, body_extra=authz_field(me["session"], 4, ad_type=1))
+    t("tgs-authz-undecryptable", me, body_extra=authz_field(kc.Key(18, bytes(32)), 4))
+    # AD-MANDATORY-FOR-KDC (8), AD-KDC-ISSUED (4), AD-WIN2K-PAC (128).
+    for label, ad_type in {"mandatory": 8, "kdc-issued": 4, "pac": 128}.items():
+        t(f"tgs-authz-{label}", me, body_extra=authz_field(me["session"], 4, ad_type=ad_type))
+
+    t("tgs-disable-transited", me, options=FORWARDABLE | DISABLE_TRANSITED_CHECK)
+    t("tgs-allow-postdate", me, options=FORWARDABLE | ALLOW_POSTDATE)
+    t("tgs-postdated-only", me, options=FORWARDABLE | POSTDATED)
+
+    edits = {"kvno2": {"kvno": 2}, "kvno0": {"kvno": 0}, "etype17": {"etype": 17},
+             "etype23": {"etype": 23}, "etype999": {"etype": 999}, "version4": {"vno": 4},
+             "other-realm": {"realm": "OTHER.EXAMPLE"},
+             "unknown-server": {"sname": ["HTTP", "nothing.northwind-trading.example"]},
+             "unknown-tgs": {"sname": ["krbtgt", "OTHER.EXAMPLE"]}}
+    for label, kw in edits.items():
+        t(f"tgs-ticket-{label}", with_ticket(me, reticket(me["ticket"], **kw)))
+
+    checksums = {"sha1": 14, "hmac-md5": -138, "rsa-md4": 2, "hmac-sha1-des3": 12,
+                 "aes128": 15, "aes128-sha2": 19, "aes256-sha2": 20, "rsa-md4-des": 3, "crc32": 1}
+    for label, cksumtype in checksums.items():
+        t(f"tgs-cksum-{label}", me, auth_kw={"cksumtype": cksumtype})
+    for label, cusec in {"2000000": 2000000, "minus1": -1, "999999": 999999}.items():
+        t(f"tgs-cusec-{label}", me, auth_kw={"cusec": cusec})
+
+    t("tgs-additional-unasked", me, additional=[me["ticket"]])
+    t("tgs-enc-tkt-in-skey-no-ticket", me, "mlopez", sname_type=1, options=ENC_TKT_IN_SKEY)
+    t("tgs-pa-enc-pa-rep", me, extra_pa=[(149, b"")])
+    pac_options = (167, der.seq(der.ctx(0, der.bits(0x10000000))))
+    t("tgs-pa-pac-options", me, extra_pa=[pac_options])
+    t("tgs-pa-pac-options-none", me, extra_pa=[(167, der.seq(der.ctx(0, der.bits(0))))])
+    t("tgs-pa-both", me, extra_pa=[(149, b""), pac_options])
+    t("tgs-pa-unknown", me, extra_pa=[(999, b"x")])
+    t("tgs-fast-empty", me, extra_pa=[(136, b"")])
+    t("tgs-fast-garbage", me, extra_pa=[(136, b"\x30\x03\x02\x01\x01")])
+
+    for target in ("temp.contractor", "pw.expired", "old.admin"):
+        t(f"tgs-service-state-{target}", me, target, sname_type=1)
+
+    renewable = kdc.login("kdc", "jsmith", options=FORWARDABLE | RENEWABLE,
+                          rtime=int(time.time()) + 86400)
+    renewals = {"plain": RENEW, "renewable-ok": RENEW | RENEWABLE_OK, "forwardable": RENEW | FORWARDABLE,
+                "proxiable": RENEW | PROXIABLE, "canonicalize": RENEW | CANONICALIZE,
+                "renewable": RENEW | RENEWABLE}
+    for label, options in renewals.items():
+        t(f"tgs-renewx-{label}", renewable, krbtgt, options=options, sname_type=2)
+    t("tgs-renewx-long-till", renewable, krbtgt, options=RENEW | RENEWABLE_OK,
+      till=int(time.time()) + 86400 * 30, sname_type=2)
+    t("tgs-renewx-rtime", renewable, krbtgt, options=RENEW, rtime=int(time.time()) + 86400, sname_type=2)
+    service = kdc.login("kdc", "jsmith", options=FORWARDABLE | RENEWABLE,
+                        rtime=int(time.time()) + 86400, sname=kdc.names(SVC_HTTP))
+    t("tgs-renewx-service-plain", service, options=RENEW)
+    t("tgs-renewx-service-renewable", service, options=RENEW | RENEWABLE | FORWARDABLE)
+    t("tgs-renewx-service-other", service, SVC_SQL, options=RENEW)
+    t("tgs-validate-renewable", renewable, krbtgt, options=VALIDATE, sname_type=2)
+
+
+# -- a ticket obtained without pre-authentication ----------------------------------------------
+
+def nopreauth_tgs_cases():
+    g = "nopreauth"
+    krbtgt = "krbtgt/" + REALM
+    scan = kdc.login("kdc", "legacy.scan", preauth=False)
+    targets = {"service": (SVC_HTTP, {}), "sql": (SVC_SQL, {}),
+               "rc4": (SVC_RC4, {"etypes": (23, 18, 17)}), "user": ("mlopez", {"sname_type": 1}),
+               "self": ("legacy.scan", {"sname_type": 1}), "disabled": (SVC_OLD, {}),
+               "expired": ("temp.contractor", {"sname_type": 1}),
+               "unknown": ("HTTP/nothing.northwind-trading.example", {}),
+               "changepw": ("kadmin/changepw", {}), "kadmin": ("kadmin/admin", {}),
+               "partner": ("krbtgt/PARTNER.KESTREL.TEST", {}), "krbtgt": (krbtgt, {"sname_type": 2}),
+               "host": (SVC_HOST, {"sname_type": NT_SRV_HST})}
+    for label, (sname, kw) in targets.items():
+        tgs(f"tgs-np-{label}", scan, sname, group=g, **kw)
+    tgs("tgs-np-forwarded", scan, krbtgt, options=FORWARDABLE | FORWARDED, sname_type=2, group=g)
+    renewable = kdc.login("kdc", "legacy.scan", preauth=False, options=FORWARDABLE | RENEWABLE,
+                          rtime=int(time.time()) + 86400)
+    tgs("tgs-np-renew", renewable, krbtgt, options=RENEW, sname_type=2, group=g)
+    with_preauth = kdc.login("kdc", "legacy.scan")
+    tgs("tgs-np-after-preauth", with_preauth, SVC_HTTP, group=g)
+
+
+# -- kpasswd: the change itself ----------------------------------------------------------------
+
+def krb_priv(key, data, seqno, s_address=True, usage=13):
+    part = [der.ctx(0, der.octets(data))]
+    if seqno is not None:
+        part.append(der.ctx(3, der.integer(seqno)))
+    if s_address:
+        part.append(der.ctx(4, der.seq(der.ctx(0, der.integer(2)),
+                                       der.ctx(1, der.octets(socket.inet_aton("10.231.22.50"))))))
+    cipher = kdc.encrypt(key, usage, der.app(28, der.seq(*part)))
+    return der.app(21, der.seq(
+        der.ctx(0, der.integer(5)), der.ctx(1, der.integer(21)),
+        der.ctx(3, der.seq(der.ctx(0, der.integer(key.enctype)), der.ctx(2, der.octets(cipher))))))
+
+
+def setpw(new, target=None, realm=REALM):
+    """ChangePasswdData of RFC 3244."""
+    parts = [der.ctx(0, der.octets(new))]
+    if target is not None:
+        parts.append(der.ctx(1, der.principal(1, target)))
+        if realm is not None:
+            parts.append(der.ctx(2, der.gstr(realm)))
+    return der.seq(*parts)
+
+
+def chpw(rid, who, data, version=0xFF80, priv=None, seq_offset=0, with_seq=True,
+         with_subkey=True, **priv_kw):
+    """One password change over TCP by `who`, with a fresh changepw ticket."""
+    cred = kdc.login("kdc", who, sname=["kadmin", "changepw"], options=0, etypes=(18, 17))
+    subkey = kc.Key(18, bytes(random.getrandbits(8) for _ in range(32))) if with_subkey else None
+    seqno = random.randint(1, 0x3FFFFFFF) if with_seq else None
+    auth = kdc.authenticator(cred, b"", cksum=False, subkey=subkey, seqno=seqno)
+    ap = kdc.ap_req(cred, auth, usage=11)
+    key = cred["session"] if subkey is None else subkey
+    number = None if seqno is None else seqno + seq_offset
+    sealed = krb_priv(key, data, number, **priv_kw) if priv is None else priv
+    msg = kpasswd_frame(version, ap, sealed)
+    step = net.tcp("kdc", 464, [net.frame(msg)])
+    record(rid, "kpwchange", [step], transport="tcp", cred=cred,
+           subkey={"etype": key.enctype, "key": key.contents.hex()})
+
+
+def kpwchange_cases():
+    # Successful changes set the password the account already has.
+    same = kdc.PASSWORDS["pw.change"].encode()
+    chpw("chpw-v1-self", "pw.change", same, version=1)
+    chpw("chpw-set-self-target", "pw.change", setpw(same, ["pw.change"]))
+    chpw("chpw-set-self-no-target", "pw.change", setpw(same))
+    new = b"New-Pw-Capture-2027!"
+    chpw("chpw-set-other", "mlopez", setpw(new, ["jsmith"]))
+    chpw("chpw-set-other-unknown", "mlopez", setpw(new, ["nobody"]))
+    chpw("chpw-set-other-realm", "mlopez", setpw(new, ["mlopez"], "OTHER.EXAMPLE"))
+    chpw("chpw-set-other-empty", "mlopez", setpw(b"", ["jsmith"]))
+    chpw("chpw-set-empty", "mlopez", setpw(b"", ["mlopez"]))
+    chpw("chpw-v1-empty", "mlopez", b"", version=1)
+    chpw("chpw-set-undecodable", "mlopez", b"not a ChangePasswdData")
+    chpw("chpw-set-empty-data", "mlopez", b"")
+    chpw("chpw-priv-usage", "mlopez", setpw(new, ["mlopez"]), usage=14)
+    chpw("chpw-priv-no-address", "mlopez", setpw(new, ["mlopez"]), s_address=False)
+    chpw("chpw-priv-sequence", "mlopez", setpw(new, ["mlopez"]), seq_offset=1)
+    chpw("chpw-priv-garbage", "mlopez", b"", priv=b"\x00" * 16)
+    chpw("chpw-priv-missing", "mlopez", b"", priv=b"")
+    chpw("chpw-set-self-no-realm", "pw.change", setpw(same, ["pw.change"], None))
+    chpw("chpw-no-sequence", "mlopez", setpw(new, ["jsmith"]), with_seq=False)
+    chpw("chpw-no-subkey", "mlopez", setpw(new, ["jsmith"]), with_subkey=False)
 
 
 # -- real client tools ------------------------------------------------------------------------
@@ -565,6 +932,7 @@ def tool_cases(t, kdc_ip):
     t.run("kinit-expired", ["kinit", "temp.contractor"], pw("temp.contractor") + "\n")
     t.run("kinit-pwexpired", ["kinit", "pw.expired"], pw("pw.expired") + "\n")
     t.run("kinit-nopreauth", ["kinit", "legacy.scan"], pw("legacy.scan") + "\n", ccache="scan")
+    t.run("kvno-nopreauth-tgt", ["kvno", SVC_HTTP], ccache="scan")
     t.run("kinit-nopreauth-wrong", ["kinit", "legacy.scan"], "wrong\n", ccache="scan")
     t.run("kinit-lockme-1", ["kinit", "locked.tool"], "wrong\n", ccache="lock")
     t.run("kinit-lockme-2", ["kinit", "locked.tool"], "wrong\n", ccache="lock")
@@ -621,10 +989,19 @@ def tool_cases(t, kdc_ip):
     nmap = ["nmap", "-Pn", "-n", "-sT", "-p", str(t.port), "--script", script,
             "--script-args", f"krb5-enum-users.realm={REALM},userdb={users}", kdc_ip]
     t.run("nmap-enum-users", nmap)
+    admins = os.path.join(t.work, "admins.txt")
+    with open(admins, "w") as f:
+        f.write("\n".join(["kadmin/admin", "kadmin/changepw", "K/M", "krbtgt", "svc-backup"]) + "\n")
+    t.run("impacket-getnpusers-admin", impacket_argv(
+        "GetNPUsers.py", f"{REALM}/", "-usersfile", admins, "-no-pass", "-format", "hashcat", *dc))
+    t.run("nmap-enum-users-admin", ["nmap", "-Pn", "-n", "-sT", "-p", str(t.port), "--script", script,
+                                    "--script-args", f"krb5-enum-users.realm={REALM},userdb={admins}", kdc_ip])
+    t.run("kvno-rc4-aes128", ["kvno", "-e", "aes128-cts-hmac-sha1-96", SVC_RC4])
     t.run("kpasswd-change", ["kpasswd", "pw.change"],
           f"{pw('pw.change')}\nChanged-Pw-2027!\nChanged-Pw-2027!\n")
     t.run("kpasswd-changed-login", ["kinit", "pw.change"], "Changed-Pw-2027!\n", ccache="changed")
     t.run("kpasswd-wrong-old", ["kpasswd", "jsmith"], "wrong\nChanged-Pw-2027!\nChanged-Pw-2027!\n")
+    t.run("kpasswd-empty", ["kpasswd", "mlopez"], f"{pw('mlopez')}\n\n\n")
     t.run("kpasswd-expired-user", ["kinit", "pw.expired"],
           f"{pw('pw.expired')}\nRenewed-Pw-2027!\nRenewed-Pw-2027!\n", ccache="exp")
 
@@ -633,7 +1010,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--target", help="HOST:PORT[:KPASSWD_PORT] of a KDC; run only the client tools")
-    ap.add_argument("--only", help="comma separated groups (as,tgs,variant,expired,lookaside,malformed,tcp,kpasswd,tool)")
+    ap.add_argument("--only", help="comma separated groups (as,tgs,options,order,names,sesskey,decode,"
+                    "tgsx,nopreauth,malformed,tcp,variant,expired,lookaside,kpasswd,kpwchange,tool)")
     args = ap.parse_args()
     work = tempfile.mkdtemp(prefix="krbcap")
     groups = args.only.split(",") if args.only else None
@@ -649,6 +1027,20 @@ def main():
             as_cases()
         if wanted("tgs"):
             tgs_cases()
+        if wanted("options"):
+            option_cases()
+        if wanted("order"):
+            order_cases()
+        if wanted("names"):
+            name_cases()
+        if wanted("sesskey"):
+            sesskey_cases()
+        if wanted("decode"):
+            decode_cases()
+        if wanted("tgsx"):
+            tgsx_cases()
+        if wanted("nopreauth"):
+            nopreauth_tgs_cases()
         if wanted("malformed"):
             malformed_cases()
         if wanted("tcp"):
@@ -661,6 +1053,8 @@ def main():
             lookaside_cases()
         if wanted("kpasswd"):
             kpasswd_cases()
+        if wanted("kpwchange"):
+            kpwchange_cases()
         if wanted("tool"):
             relay = net.Relay()
             tool_cases(Tools("127.0.0.1", 88, 464, relay, work), "127.0.0.1")
