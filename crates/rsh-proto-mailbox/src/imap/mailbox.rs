@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use super::acl::Rights;
 use super::fetch::{self, FetchStyle};
 use super::listmatch::{Name, Pattern};
-use super::parser::{self, AppendStart, FetchItem, SectionText, SelectParams};
+use super::parser::{self, AppendStart, FetchItem, SelectParams};
 use super::preview;
 use super::wire;
 use super::{End, R, Session, State, lossy};
@@ -3555,6 +3555,7 @@ impl Session {
                 };
                 let (line, needed) = expunged_line(seq, &items, &meta, &flags, e, &style, kept);
                 needed_expunged |= needed;
+                self.work.charge(line.len() as u64).await;
                 self.queue(&line).await?;
                 count = count.saturating_add(1);
                 read_uids.push(u);
@@ -3611,7 +3612,7 @@ impl Session {
                     (FetchItem::BinarySection { section, .. }, Some(t)) => {
                         match section.part.is_empty() {
                             // The text of the message itself is decoded.
-                            true => t.body.len() as u64,
+                            true => meta.size,
                             false => fetch::part_len(t, &section.part, leaf_one),
                         }
                     }
@@ -3626,13 +3627,11 @@ impl Session {
                             None => raw.len().min(scan_max) as u64,
                         }
                     }
-                    (FetchItem::Section { section, .. }, Some(t)) => match &section.text {
-                        Some(SectionText::HeaderFields { fields, .. }) => {
-                            let looked = fetch::fields_looked_at(t, section, leaf_one);
-                            work::ITEM * (looked + fields.len() as u64)
-                        }
-                        _ => 0,
-                    },
+                    // What a section gives is paid for as what is written; no more of
+                    // it than that is copied.
+                    (FetchItem::Section { section, .. }, Some(t)) => {
+                        fetch::header_fields_cost(t, section, leaf_one)
+                    }
                     _ => 0,
                 };
                 if !self.work.charge(work::ITEM.saturating_add(reads)).await {
@@ -3865,8 +3864,10 @@ impl Session {
                         fetch::section_name(&mut out, section, &style);
                         out.push(b']');
                         let data = match &top {
-                            Some(t) => fetch::section_bytes(&raw, t, section, leaf_one),
-                            None => Some(std::borrow::Cow::Borrowed(&raw[..])),
+                            Some(t) => fetch::section_bytes(&raw, t, section, leaf_one, *partial),
+                            None => {
+                                Some(std::borrow::Cow::Borrowed(fetch::window_of(&raw, *partial)))
+                            }
                         };
                         let data = match (data, p.fetch.missing_section) {
                             (None, MissingSection::Empty) => {
@@ -3876,18 +3877,12 @@ impl Session {
                         };
                         match data {
                             None => out.extend_from_slice(b" NIL"),
-                            Some(d) => {
-                                let slice: &[u8] = match partial {
-                                    Some((start, len)) => {
-                                        out.extend_from_slice(format!("<{start}>").as_bytes());
-                                        let s = (*start as usize).min(d.len());
-                                        let e = s.saturating_add(*len as usize).min(d.len());
-                                        d.get(s..e).unwrap_or(&[])
-                                    }
-                                    None => &d,
-                                };
+                            Some(slice) => {
+                                if let Some((start, _)) = partial {
+                                    out.extend_from_slice(format!("<{start}>").as_bytes());
+                                }
                                 out.push(b' ');
-                                let sent = sent_nul(slice, p.fetch.nul_sent_as);
+                                let sent = sent_nul(&slice, p.fetch.nul_sent_as);
                                 match p.fetch.section_strings {
                                     SectionStrings::Literal => wire::literal(&mut out, &sent),
                                     SectionStrings::Quoted => wire::string(&mut out, &sent, st),

@@ -17,7 +17,8 @@ use bytes::Bytes;
 use common::RustlsTls;
 use rsh_base::{BoxedIo, ConnInfo, TlsUpgrader};
 use rsh_proto_mailbox::{
-    ImapPersona, MailDate, MailStore, MailboxServices, MemoryStore, StoreLimits,
+    ImapPersona, MailDate, MailStore, MailboxServices, MemoryStore, SearchKey, SearchLimits,
+    StoreLimits, StoreSeed,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
@@ -39,8 +40,11 @@ struct Session {
 
 impl Server {
     fn new() -> Self {
-        let store =
-            Arc::new(MemoryStore::new(&lab::seed(), StoreLimits::default()).expect("store builds"));
+        Self::with_seed(&lab::seed())
+    }
+
+    fn with_seed(seed: &StoreSeed) -> Self {
+        let store = Arc::new(MemoryStore::new(seed, StoreLimits::default()).expect("store builds"));
         let tls: Arc<dyn TlsUpgrader> = Arc::new(RustlsTls::new());
         let services = Arc::new(
             MailboxServices::new(Arc::clone(&store) as Arc<dyn MailStore>)
@@ -204,11 +208,22 @@ async fn alongside(
     tag: &str,
     text: &str,
 ) -> (String, Duration, Duration) {
-    let start = Instant::now();
     let work = async {
         heavy.send(text).await;
-        let line = heavy.tagged(tag).await;
-        (line, start.elapsed())
+        heavy.tagged(tag).await
+    };
+    beside(other, work).await
+}
+
+/// The same for any work.
+async fn beside<T>(
+    other: &mut Session,
+    work: impl std::future::Future<Output = T>,
+) -> (T, Duration, Duration) {
+    let start = Instant::now();
+    let work = async {
+        let done = work.await;
+        (done, start.elapsed())
     };
     tokio::pin!(work);
     let mut gap = Duration::ZERO;
@@ -298,7 +313,7 @@ async fn bounded_after(server: &Server, folder: &str, before: &[String], text: &
         assert!(done.contains(" OK"), "{command:.80}: {done}");
     }
     let (line, took, gap) = alongside(&mut heavy, &mut other, "h", text).await;
-    let command = &text[..text.len().min(72)];
+    let command: String = text.chars().take(72).collect();
     println!(
         "{folder} {:?}: {took:?}, longest wait {gap:?}: {line:.80}",
         command.trim_end()
@@ -741,4 +756,238 @@ async fn copies_and_flags_are_held_within_a_budget() {
     // Without a budget: 26624 messages and 42 MB of flag text, ten times that in memory.
     assert!(messages < 20_000, "{messages}");
     assert!(octets < 16 << 20, "{octets}");
+}
+
+/// One header line of 16 MiB, asked for through HEADER.FIELDS in every copy and every item,
+/// one octet at a time: only what is asked is copied. Then the same with the 16 MiB in the
+/// name of the field.
+#[tokio::test]
+async fn header_fields_cost_what_is_asked_of_them_not_what_the_header_holds() {
+    let server = Server::new();
+    let line = "s".repeat(16 << 20);
+    for (folder, message) in [
+        ("Line", format!("X: {line}\r\n\r\nbody\r\n")),
+        ("Name", format!("{line}: v\r\n\r\nbody\r\n")),
+    ] {
+        server.folder(folder, message.as_bytes(), &[], 512).await;
+        let items = words(4, |i| {
+            format!(
+                "BODY.PEEK[HEADER.FIELDS (X n{i})]<0.1> \
+                 BODY.PEEK[HEADER.FIELDS.NOT (n{i})]<0.1>"
+            )
+        });
+        let line = bounded(&server, folder, &format!("FETCH 1:* ({items})")).await;
+        assert!(line.starts_with("h OK"), "{line}");
+    }
+}
+
+/// A search string outside ASCII is folded once, not for every field and part it is looked
+/// for in.
+#[tokio::test]
+async fn search_for_non_ascii_text_is_bounded() {
+    let server = Server::new();
+    let fields = format!("{}\r\nx\r\n", "Subject: x\r\n".repeat(1000));
+    server.folder("Subjects", fields.as_bytes(), &[], 256).await;
+    let parts = format!(
+        "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=p\r\n\r\n{}--p--\r\n",
+        "--p\r\n\r\nx\r\n".repeat(990)
+    );
+    server.folder("Parts", parts.as_bytes(), &[], 256).await;
+    let needle = "\u{e9}".repeat(30_000);
+    for (folder, key) in [("Subjects", "SUBJECT"), ("Parts", "BODY")] {
+        let command = format!(
+            "SEARCH CHARSET UTF-8 NOT {key} {{{}+}}\r\n{needle}",
+            needle.len()
+        );
+        let line = bounded(&server, folder, &command).await;
+        assert!(line.starts_with("h OK"), "{line}");
+    }
+}
+
+/// Octets of a header which are read again for every copy of a message count against the
+/// command: a transfer encoding, the names HEADER.FIELDS compares and those a search key
+/// compares. Counted, not timed: the budget is set to hold one such message but not all.
+#[tokio::test]
+async fn header_octets_read_again_for_each_copy_are_paid_for() {
+    let server = Server::new();
+    let encoded = format!(
+        "Content-Transfer-Encoding: {}\r\n\r\nx\r\n",
+        "x".repeat(1 << 20)
+    );
+    server.folder("Encoded", encoded.as_bytes(), &[], 64).await;
+    let long = "n".repeat(32 << 10);
+    let names: String = (0..32).map(|i| format!("{long}{i:02}: v\r\n")).collect();
+    let names = format!("{names}\r\nbody\r\n");
+    server.folder("Names", names.as_bytes(), &[], 64).await;
+    server.folder("Few", names.as_bytes(), &[], 8).await;
+    let mut persona = (*lab::imap_persona()).clone();
+    persona.limits.command_work_max = 1 << 24;
+    let mut s = server
+        .login_with(Arc::new(persona), "jsmith", "Northwind2026!")
+        .await;
+    let found = |reply: &str| {
+        reply
+            .lines()
+            .find_map(|l| l.strip_prefix("* SEARCH"))
+            .expect("a SEARCH line")
+            .split_whitespace()
+            .count()
+    };
+    let asked = format!("{{{}+}}\r\n{long}zz", long.len() + 2);
+    assert!(s.run("a", "SELECT Encoded").await.starts_with("a OK"));
+    let reply = s.run("b", "FETCH 1:* (BINARY.PEEK[1])").await;
+    assert!(reply.starts_with("b NO [SERVERBUG]"), "{reply:.200}");
+    let reply = s.whole("c", "SEARCH NOT BODY zz").await;
+    assert!(found(&reply) < 64, "{}", found(&reply));
+    assert!(s.run("d", "SELECT Names").await.starts_with("d OK"));
+    let reply = s
+        .run(
+            "e",
+            &format!("FETCH 1:* (BODY.PEEK[HEADER.FIELDS ({asked})]<0.1>)"),
+        )
+        .await;
+    assert!(reply.starts_with("e NO [SERVERBUG]"), "{reply:.200}");
+    assert!(s.run("f", "SELECT Few").await.starts_with("f OK"));
+    let keys = words(3, |_| format!("NOT HEADER {asked} zz"));
+    let reply = s.whole("g", &format!("SEARCH {keys}")).await;
+    assert!(found(&reply) < 8, "{}", found(&reply));
+    // The Date field is looked for by every key, behind all the others.
+    let dated = format!(
+        "{}Date: Mon, 7 Dec 2026 10:00:00 +0000\r\n\r\nbody\r\n",
+        "X: v\r\n".repeat(1000)
+    );
+    server.folder("Dated", dated.as_bytes(), &[], 32).await;
+    assert!(s.run("h", "SELECT Dated").await.starts_with("h OK"));
+    let keys = words(500, |_| "NOT SENTBEFORE 1-Jan-1990".into());
+    let reply = s.whole("i", &format!("SEARCH {keys}")).await;
+    assert!(found(&reply) < 32, "{}", found(&reply));
+}
+
+/// A charset name of a part is looked up for every key: one a megabyte of blanks long is
+/// read once for each message, not once for each key.
+#[tokio::test]
+async fn search_over_long_part_names_is_bounded() {
+    let server = Server::new();
+    let message = format!(
+        "Content-Type: text/plain; charset=\"{}utf-8\"\r\n\r\nx\r\n",
+        " ".repeat(1 << 20)
+    );
+    server.folder("Charset", message.as_bytes(), &[], 256).await;
+    let keys = words(200, |i| format!("NOT BODY zz{i}"));
+    let line = bounded(&server, "Charset", &format!("SEARCH {keys}")).await;
+    assert!(line.starts_with("h OK"), "{line}");
+}
+
+/// TOP reads the whole message to find where its header ends, however little it sends:
+/// pipelined, it still gives other sessions their turns. Counted, not timed: how often the
+/// other session is answered while the commands run.
+#[tokio::test]
+async fn pop3_top_pays_for_what_it_reads() {
+    // A store which keeps a bare LF as it came.
+    let mut seed = lab::seed();
+    seed.bare_lf_as_crlf = false;
+    seed.cr_as_from_lf_store = false;
+    let server = Server::with_seed(&seed);
+    // A header which ends at a bare LF: nothing later ends it the other way.
+    let message = format!("A: b\n\n{}\n", "x".repeat(1 << 20));
+    let date = MailDate {
+        unix: 1_798_000_000,
+        offset_minutes: 0,
+    };
+    server
+        .store
+        .append(
+            "jsmith",
+            "INBOX",
+            &[],
+            date,
+            Bytes::from(message.into_bytes()),
+        )
+        .await
+        .expect("appended");
+    let count = server
+        .store
+        .messages("jsmith", "INBOX")
+        .await
+        .expect("listed")
+        .len();
+    let mut other = server.other_user().await;
+    let (mut client, served) = tokio::io::duplex(1 << 20);
+    let services = Arc::clone(&server.services);
+    tokio::spawn(async move {
+        let mut conn = ConnInfo::for_test();
+        conn.tls = Some(common::tls_summary());
+        rsh_proto_mailbox::pop3::serve_connection(
+            Box::new(served) as BoxedIo,
+            conn,
+            lab::pop3_persona(),
+            services,
+            lab::LabEnv::shared(),
+        )
+        .await
+    });
+    // Signed in first, so that only the time of the TOPs is counted.
+    let login = b"USER jsmith\r\nPASS Northwind2026!\r\n";
+    client.write_all(login).await.expect("write");
+    let mut greeted = Vec::new();
+    while greeted.iter().filter(|&&b| b == b'\n').count() < 3 {
+        let mut chunk = [0u8; 1024];
+        let n = client.read(&mut chunk).await.expect("read");
+        assert!(n > 0, "closed while signing in");
+        greeted.extend_from_slice(&chunk[..n]);
+    }
+    let commands = format!("{}QUIT\r\n", format!("TOP {count} 0\r\n").repeat(96));
+    let work = async {
+        client.write_all(commands.as_bytes()).await.expect("write");
+        let mut all = Vec::new();
+        client.read_to_end(&mut all).await.expect("read");
+        String::from_utf8_lossy(&all).into_owned()
+    };
+    tokio::pin!(work);
+    let mut answered = 0u32;
+    let out = loop {
+        let tag = format!("n{answered}");
+        tokio::select! {
+            biased;
+            out = &mut work => break out,
+            _ = other.run(&tag, "NOOP") => answered += 1,
+        }
+    };
+    println!("TOP: the other session was answered {answered} times");
+    assert_eq!(out.matches("A: b").count(), 96, "{out:.600}");
+    assert!(answered >= 12, "answered {answered} times in 96 commands");
+}
+
+/// A search whose future is dropped ends on the blocking pool too. The runtime waits for
+/// that pool when it goes, so a search which went on would hold up the end of the test.
+#[test]
+fn a_search_nobody_waits_for_ends() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let server = Server::new();
+        server
+            .folder("Subjects", &long_subject(1 << 16), &[], 2048)
+            .await;
+        let keys = (0..100)
+            .map(|i| SearchKey::Not(Box::new(SearchKey::Subject(format!("z{i}").into_bytes()))));
+        let key = SearchKey::And(keys.collect());
+        let limits = SearchLimits {
+            scan_bytes: u64::MAX,
+            work: u64::MAX,
+            mime_depth: 8,
+            mime_parts: 64,
+            dateless_sent_at_epoch: false,
+        };
+        let search = server.store.search("jsmith", "Subjects", &key, limits);
+        let waited = tokio::time::timeout(Duration::from_millis(100), search).await;
+        assert!(waited.is_err(), "the search was over too soon to tell");
+    });
+    let dropped = Instant::now();
+    drop(runtime);
+    // One message is 6 MB of subjects to search; all of them are 2048 times that.
+    let took = dropped.elapsed();
+    assert!(took < Duration::from_secs(20), "it went on for {took:?}");
 }

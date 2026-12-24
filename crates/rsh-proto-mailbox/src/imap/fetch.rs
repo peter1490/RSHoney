@@ -390,11 +390,11 @@ pub(crate) fn body_structure(
 }
 
 /// The parts a message entity's part numbers index.
-fn numbered(m: &Part) -> Vec<&Part> {
+fn numbered(m: &Part) -> &[Part] {
     if m.ctype.is_multipart() && !m.children.is_empty() {
-        m.children.iter().collect()
+        &m.children
     } else {
-        vec![m]
+        std::slice::from_ref(m)
     }
 }
 
@@ -407,12 +407,12 @@ fn resolve<'p>(top: &'p Part, path: &[u32], leaf_one: bool) -> Option<&'p Part> 
     let mut of_multipart = top.ctype.is_multipart() && !top.children.is_empty();
     for (i, &n) in path.iter().enumerate() {
         let idx = usize::try_from(n).ok()?.checked_sub(1)?;
-        let p = *parts.get(idx)?;
+        let p = parts.get(idx)?;
         cur = Some(p);
         if i + 1 < path.len() {
             parts = if p.ctype.is_multipart() && !p.children.is_empty() {
                 of_multipart = true;
-                p.children.iter().collect()
+                &p.children
             } else if let Some(m) = p.message.as_deref() {
                 of_multipart = m.ctype.is_multipart() && !m.children.is_empty();
                 numbered(m)
@@ -441,52 +441,119 @@ pub(crate) fn structure_cost(p: &Part) -> u64 {
     })
 }
 
-/// Octets of the body of the part at `path`, which BINARY decodes.
+/// Octets BINARY reads of the part at `path`: its header, for the transfer encoding, and
+/// its body, which it decodes.
 pub(crate) fn part_len(top: &Part, path: &[u32], leaf_one: bool) -> u64 {
     let part = resolve(top, path, leaf_one);
-    part.map_or(0, |p| p.body.len() as u64)
+    part.map_or(0, |p| (p.header.len() + p.body.len()) as u64)
 }
 
-/// Header fields HEADER.FIELDS looks through for `s`.
-pub(crate) fn fields_looked_at(top: &Part, s: &Section, leaf_one: bool) -> u64 {
+/// The longest of the names asked for: no field with a longer name is one of them.
+fn longest(fields: &[Vec<u8>]) -> usize {
+    fields.iter().map(Vec::len).max().unwrap_or(0)
+}
+
+/// What HEADER.FIELDS reads of one message, apart from what it gives: the fields it looks
+/// through, the names asked and the octets of the names it compares with them.
+pub(crate) fn header_fields_cost(top: &Part, s: &Section, leaf_one: bool) -> u64 {
+    let Some(SectionText::HeaderFields { fields, .. }) = &s.text else {
+        return 0;
+    };
     let entity = if s.part.is_empty() {
         Some(top)
     } else {
         resolve(top, &s.part, leaf_one).and_then(|p| p.message.as_deref())
     };
-    entity.map_or(0, |m| m.fields.len() as u64)
+    let of_message = entity.map_or(&[][..], |m| &m.fields);
+    let longest = longest(fields);
+    let compared: usize = of_message
+        .iter()
+        .map(|f| f.name.len())
+        .filter(|&n| n <= longest)
+        .sum();
+    work::ITEM * (of_message.len() + fields.len()) as u64 + compared as u64
 }
 
-fn header_fields(raw: &[u8], m: &Part, not: bool, fields: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = Vec::new();
+/// The octets of a text which lie in what was asked for: `skip` are passed over, then at
+/// most `take` are kept.
+struct Window {
+    skip: usize,
+    take: usize,
+    kept: Vec<u8>,
+}
+
+impl Window {
+    fn push(&mut self, piece: &[u8]) {
+        let passed = self.skip.min(piece.len());
+        self.skip -= passed;
+        let rest = piece.get(passed..).unwrap_or(&[]);
+        let n = rest.len().min(self.take);
+        self.kept.extend_from_slice(rest.get(..n).unwrap_or(&[]));
+        self.take -= n;
+    }
+}
+
+/// The octets of `window` (a first octet and a count) of the fields asked for. Nothing else
+/// of the header is copied.
+fn header_fields(
+    raw: &[u8],
+    m: &Part,
+    not: bool,
+    fields: &[Vec<u8>],
+    window: (usize, usize),
+) -> Vec<u8> {
+    let mut out = Window {
+        skip: window.0,
+        take: window.1,
+        kept: Vec::new(),
+    };
     // Each field of the message is looked up once, however many names were asked.
     let asked: HashSet<Vec<u8>> = fields.iter().map(|w| w.to_ascii_lowercase()).collect();
+    let longest = longest(fields);
     let mut lower = Vec::new();
     for f in &m.fields {
+        if out.take == 0 {
+            break;
+        }
         let name = raw.get(f.name.clone()).unwrap_or(&[]);
-        lower.clear();
-        lower.extend(name.iter().map(u8::to_ascii_lowercase));
-        let hit = asked.contains(lower.as_slice());
+        let hit = name.len() <= longest && {
+            lower.clear();
+            lower.extend(name.iter().map(u8::to_ascii_lowercase));
+            asked.contains(lower.as_slice())
+        };
         if hit != not {
             let line = raw.get(f.line.clone()).unwrap_or(&[]);
-            out.extend_from_slice(line);
+            out.push(line);
             if !line.ends_with(b"\n") {
-                out.extend_from_slice(b"\r\n");
+                out.push(b"\r\n");
             }
         }
     }
-    out.extend_from_slice(b"\r\n");
-    out
+    out.push(b"\r\n");
+    out.kept
 }
 
-/// The bytes of a section; `None` when the part does not exist.
+/// The octets of `data` which `partial` (`<first.count>`) asks for; all without one.
+pub(crate) fn window_of(data: &[u8], partial: Option<(u32, u32)>) -> &[u8] {
+    let Some((first, count)) = partial else {
+        return data;
+    };
+    let s = (first as usize).min(data.len());
+    let e = s.saturating_add(count as usize).min(data.len());
+    data.get(s..e).unwrap_or(&[])
+}
+
+/// The bytes of a section, those of `partial` alone where one is given; `None` when the part
+/// does not exist. What is not asked for is not copied.
 pub(crate) fn section_bytes<'r>(
     raw: &'r [u8],
     top: &Part,
     s: &Section,
     leaf_one: bool,
+    partial: Option<(u32, u32)>,
 ) -> Option<Cow<'r, [u8]>> {
-    let slice = |r: std::ops::Range<usize>| Cow::Borrowed(raw.get(r).unwrap_or(&[]));
+    let slice =
+        |r: std::ops::Range<usize>| Cow::Borrowed(window_of(raw.get(r).unwrap_or(&[]), partial));
     // The message entity HEADER/TEXT apply to.
     let (entity, part) = if s.part.is_empty() {
         (Some(top), None)
@@ -496,7 +563,7 @@ pub(crate) fn section_bytes<'r>(
     };
     Some(match &s.text {
         None => match part {
-            None => Cow::Borrowed(raw),
+            None => Cow::Borrowed(window_of(raw, partial)),
             Some(p) => slice(p.body.clone()),
         },
         Some(SectionText::Mime) => match part {
@@ -512,7 +579,10 @@ pub(crate) fn section_bytes<'r>(
             None => Cow::Borrowed(&[][..]),
         },
         Some(SectionText::HeaderFields { not, fields, .. }) => match entity {
-            Some(m) => Cow::Owned(header_fields(raw, m, *not, fields)),
+            Some(m) => {
+                let window = partial.map_or((0, usize::MAX), |(a, n)| (a as usize, n as usize));
+                Cow::Owned(header_fields(raw, m, *not, fields, window))
+            }
             None => Cow::Borrowed(&[][..]),
         },
     })
@@ -637,7 +707,7 @@ pub(crate) fn binary_section<'r>(
             return Some(Some(converted(raw, m, m.body.clone())));
         }
     }
-    section_bytes(raw, top, s, leaf_one).map(Some)
+    section_bytes(raw, top, s, leaf_one, None).map(Some)
 }
 
 /// The section as echoed in the response (`1.HEADER.FIELDS (FROM)`).
@@ -741,6 +811,7 @@ mod tests {
                 text,
             },
             false,
+            None,
         )
         .map(|c| String::from_utf8_lossy(&c).into_owned())
     }

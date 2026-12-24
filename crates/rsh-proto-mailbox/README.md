@@ -268,24 +268,29 @@ The decoy's own limits, not the reference's: what one session or principal may c
 
 | Limit | Default | What it bounds | Beyond it |
 |---|---|---|---|
-| `limits.command_work_max` | 2^30 units (about one octet looked at) | one command: FETCH (messages, items, octets read and sent, flags), SEARCH, SORT and THREAD keys, the octets a SEARCH scans, LIST pattern matching | the command ends `NO` with `errors.server_failure`, what was answered stays, anomaly `WorkBudgetSpent` |
+| `limits.command_work_max` | 2^30 units (about one octet looked at) | one command: FETCH (messages, items, octets read and sent, flags), SEARCH, SORT and THREAD keys, the octets a SEARCH scans, header octets read again for each copy of a message (names compared, transfer encodings), LIST pattern matching | the command ends `NO` with `errors.server_failure`, what was answered stays, anomaly `WorkBudgetSpent` |
 | `StoreLimits.overlay_bytes_per_principal` | 32 MiB | what APPEND, COPY, MOVE and STORE make the store hold: 256 a message, 48 and its length a flag, new keywords | `append.over_quota` (`NO [OVERQUOTA]`), APPEND, COPY, MOVE and STORE alike |
 | `limits.search_scan_bytes_max` | persona | octets of messages one SEARCH scans | the rest does not match; the event says it was cut |
 | session keys resolved to ranges | 2^20 ranges | keys such as `OLDER` turned into UID ranges | refused as past `command_work_max` |
 | `limits.multiappend_messages_max` | 64 in the captured persona | messages of one MULTIAPPEND | the command is refused |
 
-Every loop over messages, items, keys, mailboxes or flags yields to the other sessions every
-65536 units of work, whether or not the loop is one the budget can refuse (STORE, COPY, MOVE,
+The loops over messages, items, keys, mailboxes and flags yield to the other sessions every
+65536 units of work (the keys relative to the session are the exception, see
+[Known gaps](#known-gaps)), whether or not the loop is one the budget can refuse (STORE, COPY, MOVE,
 EXPUNGE, STATUS and the like are bounded by the store's limits and are never refused). Parsing
 a message above 256 KiB, sorting and threading, and the store's own search and copy run on
-tokio's blocking pool.
+tokio's blocking pool. A section of FETCH copies what its partial asks for and no more of the
+message, a SEARCH string is made ready once however often it is looked for, and a SEARCH whose
+future is dropped ends after the message it is at.
 
 `tests/budgets.rs` holds the list of looping commands, each asked for as much as the persona
 and the store let through: SEARCH (flag, age, set, text and header keys), SORT, THREAD (three
 algorithms), FETCH (metadata, ENVELOPE, header fields, PREVIEW, BODY, BINARY, BODY[], long
 sets), STATUS, LIST, SELECT with QRESYNC, pipelined NOOP and CHECK, NOTIFY, MULTIAPPEND,
-STORE, COPY, MOVE, EXPUNGE, CLOSE, RENAME and DELETE. On a debug build each is answered (`OK`
-or `NO`) within 60 s and keeps no other session waiting 2 s.
+STORE, COPY, MOVE, EXPUNGE, CLOSE, RENAME and DELETE; also header fields over a 16 MiB line or
+name, non-ASCII SEARCH strings of 60 KB over 1000 fields or parts, a megabyte-long charset name
+and pipelined POP3 TOP. On a debug build each of these is answered (`OK` or `NO`) within 60 s
+and keeps no other session waiting 2 s.
 
 ## Verified against a real system, and what is not
 
@@ -406,12 +411,17 @@ What the suites cover:
   new inputs found differences in each round, so others are likely.
 - **Limits chosen differently:** the reference takes longer lists than the engine at some
   point; the captured persona bounds them at 65536 ranges of a sequence set, 4096 literals of
-  one command (a command past it is refused and the session goes on), 64 messages of a
+  one command (a command past it ends the session), 64 messages of a
   MULTIAPPEND, 1024 search keys, 256 levels of nesting, 128 FETCH items, 512 ID fields and
   flags of one command, 128 LIST patterns, and the engine at 512 STATUS items, 64 SORT
   criteria, 256 keywords per folder and 128 flags per message. Beyond them the command is
   refused or the session ends. A command the reference finishes may run past
   `command_work_max` here and be refused (FETCH of many large items on a large mailbox).
+- **Cost of one command:** the keys relative to the session (`$`, RECENT, OLD, NEW) are
+  charged in one sum and then worked out without a turn, up to 1024 keys times 10000 messages
+  (about 0.5 s in an optimised build, about 4 s in a debug build).
+- **A client that leaves during a command** is noticed when the command has ended; until then
+  it runs on, up to `command_work_max`.
 - **User names:** the reference lower-cases them (`LOGIN JSMITH` opens the mailbox of
   `jsmith`). The engine hands the name to the `AuthPolicy` as typed; the policy decides.
 - **Order of replies:** the engine answers pipelined commands in the order received.

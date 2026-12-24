@@ -2198,6 +2198,11 @@ impl Session {
             &p.maildrop.retr_ok
         };
         self.ok(r, v).await?;
+        if top.is_some() {
+            // The end of the header is looked for in all of the message, however little
+            // of it is then sent.
+            self.work.turn(raw.len() as u64).await;
+        }
         let data: &[u8] = match top {
             Some(k) => top_bytes(&raw, k),
             None => &raw,

@@ -2,11 +2,12 @@
 //! message. Public so other [`crate::MailStore`] implementations can reuse [`matches`].
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
 
 use std::sync::Arc;
 
-use crate::mime::{self, Part};
+use crate::mime::{self, Needle, Part};
 use crate::store::{MessageMeta, SearchLimits};
 
 /// One end of a sequence range.
@@ -458,6 +459,8 @@ pub(crate) struct Meter {
     pub(crate) stopped: bool,
     /// Parsed messages by where their octets are: copies of a message share both.
     parsed: Vec<((usize, usize), Arc<Part>)>,
+    /// The strings of the key, each made ready once, by where the key has them.
+    needles: HashMap<(usize, usize), Arc<Needle>>,
 }
 
 impl Meter {
@@ -468,6 +471,7 @@ impl Meter {
             done: 0,
             stopped: false,
             parsed: Vec::new(),
+            needles: HashMap::new(),
         }
     }
 
@@ -497,6 +501,20 @@ impl Meter {
         }
         self.scan -= n;
         self.spend(n)
+    }
+
+    /// `text` of the key ready to be looked for, paid for when it is first met.
+    fn needle(&mut self, text: &[u8]) -> Option<Arc<Needle>> {
+        let at = (text.as_ptr() as usize, text.len());
+        if let Some(ready) = self.needles.get(&at) {
+            return Some(Arc::clone(ready));
+        }
+        if !self.spend(text.len() as u64) {
+            return None;
+        }
+        let ready = Arc::new(Needle::new(text));
+        self.needles.insert(at, Arc::clone(&ready));
+        Some(ready)
     }
 
     /// Whether the scan budget is used up.
@@ -536,6 +554,34 @@ struct Leaf {
     charset: Vec<u8>,
 }
 
+/// Longer than any transfer encoding or charset which is known.
+const NAME_KEPT: usize = 64;
+
+/// The transfer encoding a header value names, in lower case. It is compared again for every
+/// key, so one too long to be any keeps nothing.
+fn short_encoding(value: &[u8]) -> String {
+    let value = String::from_utf8_lossy(value).to_ascii_lowercase();
+    let name = value.trim();
+    match name.len() <= NAME_KEPT {
+        true => name.to_owned(),
+        false => String::new(),
+    }
+}
+
+/// A charset label which reads as `label` does and is short: it is looked up again for every
+/// key, and blanks around a name do not count.
+fn short_label(label: &[u8]) -> Vec<u8> {
+    if label.len() <= NAME_KEPT {
+        return label.to_vec();
+    }
+    let name = label.trim_ascii();
+    match name.len() <= NAME_KEPT {
+        // The blank keeps it apart from the names taken as written.
+        true => [b" ", name].concat(),
+        false => Vec::new(),
+    }
+}
+
 struct Eval<'a> {
     meta: &'a MessageMeta,
     raw: &'a [u8],
@@ -570,8 +616,11 @@ impl Eval<'_> {
         true
     }
 
-    fn header_contains(&mut self, name: &str, needle: &[u8]) -> bool {
+    fn header_contains(&mut self, name: &str, text: &[u8]) -> bool {
         let raw = self.raw;
+        let Some(needle) = self.meter.needle(text) else {
+            return false;
+        };
         if !self.read_header() {
             return false;
         }
@@ -583,20 +632,27 @@ impl Eval<'_> {
             let Some(n) = raw.get(f.name.clone()) else {
                 continue;
             };
+            // Names of one length are compared octet by octet.
+            if n.len() != name.len() {
+                continue;
+            }
+            if !self.meter.spend(n.len() as u64) {
+                return false;
+            }
             if !n.eq_ignore_ascii_case(name.as_bytes()) {
                 continue;
             }
             found_field = true;
             let value = raw.get(f.value.clone()).unwrap_or(&[]);
-            if !self.meter.scan(value.len()) {
+            if !self.meter.spend(KEY_COST) || !self.meter.scan(value.len()) {
                 return false;
             }
             let v = mime::decode_words(&mime::unfold(value));
-            if mime::contains_text(&v, needle) {
+            if needle.is_in(&v) {
                 return true;
             }
         }
-        found_field && needle.is_empty()
+        found_field && text.is_empty()
     }
 
     fn leaves(&mut self) -> Option<Arc<[Leaf]>> {
@@ -605,15 +661,20 @@ impl Eval<'_> {
             let tree = self.tree()?;
             let mut leaves: Vec<&Part> = Vec::new();
             collect_text_leaves(&tree, &mut leaves, 0);
+            // The headers are read again for every copy of a message.
+            let headers: u64 = leaves.iter().map(|l| l.header.len() as u64).sum();
+            if !self.meter.spend(headers) {
+                return None;
+            }
             let leaves: Vec<Leaf> = leaves
                 .iter()
                 .map(|leaf| Leaf {
                     body: leaf.body.clone(),
                     encoding: leaf
                         .field(raw, "Content-Transfer-Encoding")
-                        .map(|v| String::from_utf8_lossy(&mime::unfold(v)).to_ascii_lowercase())
+                        .map(|v| short_encoding(&mime::unfold(v)))
                         .unwrap_or_default(),
-                    charset: leaf.ctype.param("charset").unwrap_or(b"").to_vec(),
+                    charset: short_label(leaf.ctype.param("charset").unwrap_or(b"")),
                 })
                 .collect();
             self.leaves = Some(leaves.into());
@@ -621,8 +682,11 @@ impl Eval<'_> {
         self.leaves.clone()
     }
 
-    fn body_contains(&mut self, needle: &[u8]) -> bool {
+    fn body_contains(&mut self, text: &[u8]) -> bool {
         let raw = self.raw;
+        let Some(needle) = self.meter.needle(text) else {
+            return false;
+        };
         let Some(leaves) = self.leaves() else {
             return false;
         };
@@ -631,12 +695,12 @@ impl Eval<'_> {
             if !self.meter.spend(KEY_COST) || !self.meter.scan(body.len()) {
                 return false;
             }
-            let decoded = match leaf.encoding.trim() {
+            let decoded = match leaf.encoding.as_str() {
                 "base64" => Cow::Owned(mime::decode_base64(body)),
                 "quoted-printable" => Cow::Owned(mime::decode_qp(body)),
                 _ => Cow::Borrowed(body),
             };
-            if mime::contains_text(&mime::utf8_lossy(&leaf.charset, &decoded), needle) {
+            if needle.is_in(&mime::utf8_lossy(&leaf.charset, &decoded)) {
                 return true;
             }
         }
@@ -645,8 +709,11 @@ impl Eval<'_> {
 
     /// Whether a header of the message, of one of its parts or of a message inside it holds
     /// `needle`.
-    fn headers_contain(&mut self, needle: &[u8]) -> bool {
+    fn headers_contain(&mut self, text: &[u8]) -> bool {
         let raw = self.raw;
+        let Some(needle) = self.meter.needle(text) else {
+            return false;
+        };
         if self.headers.is_none() {
             let Some(tree) = self.tree() else {
                 return false;
@@ -663,7 +730,7 @@ impl Eval<'_> {
             if !self.meter.spend(KEY_COST) || !self.meter.scan(h.len()) {
                 return false;
             }
-            if mime::contains_text(&mime::decode_words(h), needle) {
+            if needle.is_in(&mime::decode_words(h)) {
                 return true;
             }
         }
@@ -742,6 +809,11 @@ impl Eval<'_> {
         let raw = self.raw;
         let undated = self.limits.dateless_sent_at_epoch.then_some(0);
         if !self.read_header() {
+            return None;
+        }
+        // The field is looked for again for every key.
+        let fields = self.header.as_deref().map_or(0, <[_]>::len);
+        if !self.meter.spend(4 * fields as u64) {
             return None;
         }
         let date = self

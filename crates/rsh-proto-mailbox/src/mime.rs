@@ -1395,14 +1395,38 @@ pub(crate) fn utf8_strict(label: &[u8], bytes: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Whether `hay` holds `needle`, whatever the case of either. Letters outside ASCII are
-/// compared by their lower-case forms.
-pub(crate) fn contains_text(hay: &[u8], needle: &[u8]) -> bool {
-    if needle.is_ascii() {
-        return contains_ci(hay, needle);
+/// The lower-case form of a text, letters outside ASCII included.
+fn lower_text(b: &[u8]) -> Vec<u8> {
+    String::from_utf8_lossy(b).to_lowercase().into_bytes()
+}
+
+/// A text to look for, whatever the case of either side; letters outside ASCII are compared
+/// by their lower-case forms. It is made ready once, however many texts it is looked for in.
+pub(crate) struct Needle {
+    text: Vec<u8>,
+    /// It has letters outside ASCII, so that the texts are lowered as a whole too.
+    unicode: bool,
+}
+
+impl Needle {
+    pub(crate) fn new(needle: &[u8]) -> Self {
+        let unicode = !needle.is_ascii();
+        let text = if unicode {
+            lower_text(needle)
+        } else {
+            needle.to_vec()
+        };
+        Self { text, unicode }
     }
-    let lower = |b: &[u8]| String::from_utf8_lossy(b).to_lowercase().into_bytes();
-    contains_ci(&lower(hay), &lower(needle))
+
+    /// Whether `hay` holds it. A text too short for it is told apart without reading it.
+    pub(crate) fn is_in(&self, hay: &[u8]) -> bool {
+        if self.unicode {
+            contains_ci(&lower_text(hay), &self.text)
+        } else {
+            contains_ci(hay, &self.text)
+        }
+    }
 }
 
 /// Tolerant quoted-printable decoder.

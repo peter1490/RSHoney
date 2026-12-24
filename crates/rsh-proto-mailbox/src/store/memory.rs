@@ -10,7 +10,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use bytes::Bytes;
@@ -71,6 +72,15 @@ impl Default for StoreLimits {
             folder_name_max: 255,
             overlay_bytes_per_principal: default_overlay_bytes(),
         }
+    }
+}
+
+/// A flag a task running apart looks at, set when the future which waits for it is gone.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -945,10 +955,16 @@ impl MailStore for MemoryStore {
         let key = key.clone().ordered();
         Box::pin(async move {
             let snapshot = snapshot?;
+            // Set when nobody waits for the answer any more: the search then ends.
+            let given_up = SetOnDrop(Arc::new(AtomicBool::new(false)));
+            let gone = Arc::clone(&given_up.0);
             let evaluate_all = move || {
                 let mut meter = Meter::new(&limits);
                 let mut out = SearchOutcome::default();
                 for (m, raw) in &snapshot {
+                    if gone.load(Ordering::Relaxed) {
+                        break;
+                    }
                     if evaluate(&key, m, raw, &mut meter, &limits, true) {
                         out.uids.push(m.uid);
                     }
