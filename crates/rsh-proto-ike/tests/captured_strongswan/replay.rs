@@ -68,7 +68,20 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(persona: IkePersona, seed: u64) -> Self {
-        let h = harness(persona, seed);
+        Self::around(harness(persona, seed))
+    }
+
+    /// As [`Engine::new`], with room for `burst` datagrams at once from one source and as many
+    /// decryptions. The default operator limits are not a behaviour of any reference system.
+    pub fn bursting(persona: IkePersona, seed: u64, burst: u32) -> Self {
+        let mut config = config();
+        config.limits.source_rate.burst = burst;
+        config.limits.expensive_rate.burst = burst.saturating_add(64);
+        let auth = Arc::new(TestAuth::default());
+        Self::around(Harness::with(persona, config, seed, auth))
+    }
+
+    fn around(h: Harness) -> Self {
         let started = h.now();
         Self {
             h,

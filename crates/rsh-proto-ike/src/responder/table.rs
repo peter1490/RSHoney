@@ -118,7 +118,10 @@ pub(crate) struct Amp {
 pub(crate) struct V1Suite {
     pub encr: EncrAlg,
     pub hash: HashAlg,
+    /// The method served: the client's, or the persona's substitute for one it does not know.
     pub auth_method: u64,
+    /// The method as the client wrote it in the chosen transform.
+    pub offered_auth_method: u64,
     pub group: DhGroup,
 }
 
@@ -184,6 +187,8 @@ pub(crate) struct XauthState {
     pub iv: Vec<u8>,
     /// The farm accepted the user's credentials.
     pub accepted: bool,
+    /// The address this exchange holds from the pool.
+    pub address: Option<std::net::Ipv4Addr>,
 }
 
 /// IKEv2 exchange material.
@@ -201,6 +206,12 @@ pub(crate) struct V2State {
     pub nat_detected: bool,
     pub client_vids: Vec<Vec<u8>>,
     pub client_notifies: Vec<u16>,
+    /// What the IKE_AUTH request held that the answer's conditions look at.
+    pub auth_notifies: Vec<u16>,
+    pub auth_config_request: Vec<u16>,
+    /// The spelling of the responder's identity the initiator asked for, where it is sent
+    /// back instead of the configured one.
+    pub responder_id_asked: Option<Vec<u8>>,
     pub fragments: Option<Reassembly>,
     /// The responder's own identity and `AUTH`, made when the initiator proved the
     /// configured key (empty otherwise).
@@ -236,6 +247,11 @@ pub(crate) struct Sa {
     /// Further datagrams of the last response (fragments, or messages sent together), resent
     /// with it.
     pub last_extra: Vec<Vec<u8>>,
+    /// How many datagrams at the end of the last response the responder sent of its own accord:
+    /// a duplicate of the request does not get those again.
+    pub initiated: usize,
+    /// Whether `last_response` answered `last_request`.
+    pub answered: bool,
     pub retransmits_sent: u32,
     pub retransmit_due: Option<Duration>,
     pub generation: u64,
@@ -252,6 +268,8 @@ impl Sa {
     pub(crate) fn set_last_response(&mut self, wire: Vec<u8>) {
         self.last_response = Some(wire);
         self.last_extra.clear();
+        self.initiated = 0;
+        self.answered = true;
     }
 
     /// Records a response made of several datagrams.
@@ -259,6 +277,8 @@ impl Sa {
         let mut it = wires.into_iter();
         self.last_response = it.next();
         self.last_extra = it.collect();
+        self.initiated = 0;
+        self.answered = true;
     }
 
     /// Every datagram of the last response, in order.
@@ -443,6 +463,8 @@ pub(crate) struct Source {
     pub proposal_sets: SmallSet,
     pub identities: SmallSet,
     pub reported: u8,
+    /// Until when a cookie is demanded of this source after it met a threshold.
+    pub cookie_hold_until: Duration,
 }
 
 /// Flags for [`Source::reported`].
@@ -523,6 +545,7 @@ impl SourceTable {
             proposal_sets: SmallSet::default(),
             identities: SmallSet::default(),
             reported: 0,
+            cookie_hold_until: Duration::ZERO,
         });
         src.last_seen = now;
         src

@@ -52,14 +52,15 @@ ikev1:
   main_mode: true
   aggressive_mode: true
   transforms:
-    - transform_ids: [1, 2]
+    - transform_ids: [1]
+      any_transform_id: true
       encryption:
         - { id: 5, key_length: null }
         - { id: 7, key_length: 128 }
         - { id: 7, key_length: 192 }
         - { id: 7, key_length: 256 }
       hash: [2, 4, 5, 6]
-      auth_method: [1, 2, 3, 9, 65001, 65002, 65005]
+      auth_method: [1, 2, 3, 9, 10, 11, 64221, 64222, 65001, 65002, 65005, 65006]
       group: [14, 15, 16, 17, 18, 19, 20, 21, 28, 29, 31]
       max_lifetime_s: null
       reject_unknown_attributes: false
@@ -69,6 +70,10 @@ ikev1:
     proposal_spi: echo
     reserved: zero
     transform_number: echo
+    # A proposal or transform numbered 0 is answered as 1; of the SPIs only one of 4 or 8 bytes
+    # that is not all zero comes back, in 8.
+    zero_number_as: 1
+    spi_echo: { lengths: [4, 8], pad_to: 8 }
     doi: 1
     transform_id: 1
     attributes: !canonical
@@ -76,8 +81,10 @@ ikev1:
       lifetime_when_absent: 0
       key_length_when_absent:
         - { cipher: 7, bits: 128 }
-      known_auth_methods: [1, 2, 3, 9, 65001, 65002, 65005]
+      known_auth_methods: [1, 2, 3, 9, 10, 11, 64221, 64222, 65001, 65002, 65005, 65006]
       auth_method_otherwise: 1
+      key_length_zero_is_absent: true
+      long_lifetime_truncated: true
   main_sa_response:
     version: 0x10
     flags: 0
@@ -97,6 +104,9 @@ ikev1:
     payloads:
       - payload: key_exchange
       - payload: nonce
+      # Signature methods: a certificate request naming the lab CA (its subject name).
+      - payload: !cert_request { encoding: 4, authority: "3048310b3009060355040613024742311e301c060355040a0c154e6f72746877696e642054726164696e67204c74643119301706035504030c104e6f72746877696e642056504e204341" }
+        when: !auth_method [3, 9, 10, 11, 65005, 65006]
       - payload: !nat_d remote
         when: nat_t
       - payload: !nat_d local
@@ -146,6 +156,36 @@ ikev1:
     data: empty
     encrypted: false
   aggressive_auth_methods: [1]
+  # With the method the client wrote in the chosen transform: DSS, unknown values and 0 end
+  # main mode at its third message.
+  key_exchange_auth_methods: [1, 3, 9, 10, 11, 64221, 64222, 65001, 65002, 65005, 65006]
+  # Payloads beyond the ones a message needs. Payload types: 1 SA, 4 KE, 5 ID, 6 CERT, 8 HASH,
+  # 9 SIG, 10 NONCE, 11 N, 12 D, 13 VID, 14 ATTR, 21 NAT-OA.
+  first_message_rules:
+    refused: [5, 6, 8, 9, 12, 14]
+    limits:
+      - { payload_type: 1, max: 1 }
+      - { payload_type: 21, max: 0 }
+      - { payload_type: 11, max: 20 }
+      - { payload_type: 13, max: 20 }
+  key_exchange_rules:
+    refused: [5, 6, 8, 9, 12, 14]
+    limits:
+      - { payload_type: 4, max: 1 }
+      - { payload_type: 10, max: 1 }
+      - { payload_type: 21, max: 0 }
+  aggressive_rules:
+    ignored: [11]
+    limits:
+      - { payload_type: 1, max: 1 }
+      - { payload_type: 4, max: 1 }
+      - { payload_type: 5, max: 1 }
+      - { payload_type: 10, max: 1 }
+      - { payload_type: 21, max: 0 }
+  ignore_zero_initiator_cookie: true
+  reserved_protocol_is_no_proposal: true
+  # IKEv1 answers a repeated first message from the same port only.
+  duplicate_first_any_port: false
   # Aggressive mode: only the partner connection, and only by its key identifier.
   aggressive_psk:
     default: null
@@ -202,7 +242,7 @@ ikev1:
       cfg_type: 2
       identifier: echo
       attributes:
-        - { attr_type: 1, value: !hex "0a1e0001" }
+        - { attr_type: 1, value: pool_address }
         - { attr_type: 3, value: !hex "0a140035" }
     # N(INVALID_ID_INFORMATION) for a quick mode: no child SA here.
     finally: !notify_v1
@@ -219,6 +259,11 @@ ikev1:
       data: empty
       encrypted: true
     after_rejection: silence
+    address_pool: { first: "10.30.0.1", count: 254 }
+    mode_config_for: [1]
+    repeat_mode_config: true
+    early_quick_mode: silence
+    keep_after_finally: true
 
 ikev2:
   # charon's configured proposals, block ciphers first, then AEAD. Camellia, AES-CCM,
@@ -250,7 +295,7 @@ ikev2:
     transform_order: !fixed [1, 3, 2, 4]
     proposal_spi: echo
     reserved: zero
-    key_length: only
+    key_length: only_short
   sa_init_response:
     version: 0x20
     flags: 0x20
@@ -268,7 +313,7 @@ ikev2:
       - payload: !notify { protocol_id: 0, notify_type: 16430, spi: "", data: empty }
         when: !client_notify 16430
       - payload: !notify { protocol_id: 0, notify_type: 16431, spi: "", data: !hex "0002000300040005" }
-        when: !client_notify 16431
+        when: !client_hash_algorithm [2, 3, 4, 5]
       - payload: !notify { protocol_id: 0, notify_type: 16418, spi: "", data: empty }
       - payload: !notify { protocol_id: 0, notify_type: 16404, spi: "", data: empty }
   nonce_len: 32
@@ -277,10 +322,29 @@ ikev2:
   reject_other_transform_types: true
   require_initial_header: true
   reject_bad_inner_chain: true
-  # Payloads that belong inside the encrypted payload, found in the clear: no answer for
-  # IDi, CERT, CERTREQ, AUTH, DELETE and CP; TSi is invalid syntax.
-  silent_sa_init_payloads: [35, 37, 38, 39, 42, 47]
-  invalid_sa_init_payloads: [44]
+  # Payloads that belong to other exchanges, found in IKE_SA_INIT with a body that parses
+  # (IDi, IDr, CERT, CERTREQ, AUTH, DELETE, TSi, TSr, SK, CP, EAP, SKF): no answer. With a
+  # body that does not parse they are invalid syntax.
+  silent_sa_init_payloads: [35, 36, 37, 38, 39, 42, 44, 45, 46, 47, 48, 53]
+  invalid_sa_init_payloads: []
+  # At most 20 notifications and 20 vendor identifiers.
+  sa_init_limits:
+    - { payload_type: 41, max: 20 }
+    - { payload_type: 43, max: 20 }
+  proposal_rules:
+    refuse_number_zero: true
+    refuse_repeated_numbers: true
+    spi_sizes: [0, 8]
+  notify_data_rules:
+    - { notify_type: 16388, length: 20 }
+    - { notify_type: 16389, length: 20 }
+    - { notify_type: 16431, multiple_of: 2 }
+  require_request_flags: true
+  close_on_invalid_request: true
+  refuse_empty_encrypted: true
+  create_child_sa_required: [33, 40]
+  informational_echo: [16401]
+  informational_close: [24]
   reject_transform_count_mismatch: true
   accept_zero_shared_secret: true
   cookies:
@@ -295,6 +359,8 @@ ikev2:
     time_prefix: { offset_s: 86400, lifetime_s: 10 }
     accept_trailing_bytes: true
     first_payload_only: true
+    before_validation: true
+    hold_ms: 10000
     response: !notify_v2
       version: 0x20
       flags: 0x20
@@ -309,7 +375,9 @@ ikev2:
       encrypted: false
   fragmentation:
     accept: true
-    max_fragments: 16
+    max_fragments: 255
+    ignore_when_established: true
+    refuse_impossible_unverified: true
   auth:
     responder_id:
       id_type: 2
@@ -320,6 +388,7 @@ ikev2:
       per_identity:
         - identity: "@northwind-trading.example"
           suffix: true
+          ignore_case: true
           id_type: 3
           psk: !text "Nw-Staff-Tunnel-2026"
     on_reject:
@@ -335,9 +404,20 @@ ikev2:
       payloads:
         - payload: identification_r
         - payload: auth_shared_key
+        # MOBIKE_SUPPORTED is answered with it and NO_ADDITIONAL_ADDRESSES.
+        - payload: !notify { protocol_id: 0, notify_type: 16396, spi: "", data: empty }
+          when: !auth_notify 16396
+        - payload: !notify { protocol_id: 0, notify_type: 16399, spi: "", data: empty }
+          when: !auth_notify 16396
+        # A request for an inner address (IPv4 or IPv6): INTERNAL_ADDRESS_FAILURE.
+        - payload: !notify { protocol_id: 0, notify_type: 36, spi: "", data: empty }
+          when: !config_request [1, 8]
+        # The child SA is refused (TS_UNACCEPTABLE), unless more authentication rounds are
+        # announced or an address was asked for.
         - payload: !notify { protocol_id: 0, notify_type: 38, spi: "", data: empty }
-          when: child_sa_requested
+          when: !all [child_sa_requested, !none_of [!config_request [1, 8], !auth_notify 16405]]
     require_responder_id_match: true
+    responder_id_ignore_case: true
     established_lifetime_ms: 600000
     # The certificate connection. The responder holds no private key, so no certificate is
     # accepted: see PROVENANCE.md.
@@ -504,6 +584,47 @@ reactions:
       notify_type: 24
       data: empty
       encrypted: true
+    # N(INVALID_KEY_INFORMATION) after a random hash, in the clear.
+    unsupported_auth_method: !notify_v1
+      version: 0x10
+      exchange_type: 5
+      flags: 0
+      message_id: random
+      responder_spi: echo
+      payload_header_byte: 0
+      doi: 1
+      protocol_id: 1
+      spi: cookies
+      notify_type: 17
+      data: empty
+      encrypted: false
+      random_hash: true
+    unexpected_payload: !notify_v1
+      version: 0x10
+      exchange_type: 5
+      flags: 0
+      message_id: random
+      responder_spi: echo_or_generated
+      payload_header_byte: 0
+      doi: 1
+      protocol_id: 1
+      spi: !fixed ""
+      notify_type: 23
+      data: empty
+      encrypted: false
+    bad_ciphertext_length: !notify_v1
+      version: 0x10
+      exchange_type: 5
+      flags: 0
+      message_id: random
+      responder_spi: echo
+      payload_header_byte: 0
+      doi: 1
+      protocol_id: 1
+      spi: !fixed ""
+      notify_type: 23
+      data: empty
+      encrypted: true
     aggressive_accepted: silence
     aggressive_rejected: !delete_v1
       version: 0x10
@@ -588,6 +709,7 @@ reactions:
       data: empty
       encrypted: true
     missing_identity: silence
+    unprotected_in_sa: silence
     # A child SA asked of an authenticated IKE SA: refused (the reference tried and failed).
     established_child_sa: !notify_v2
       version: 0x20

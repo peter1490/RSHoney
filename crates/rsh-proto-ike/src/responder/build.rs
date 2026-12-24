@@ -27,6 +27,14 @@ pub(crate) struct ElemCtx<'a> {
     pub client_notifies: &'a [u16],
     pub client_certreq: bool,
     pub child_sa: bool,
+    /// Notification types of the `IKE_AUTH` request.
+    pub auth_notifies: &'a [u16],
+    /// Attribute types of the configuration request of the `IKE_AUTH` request.
+    pub config_request: &'a [u16],
+    /// Hash algorithms the client announced for signatures.
+    pub hash_algorithms: &'a [u16],
+    /// IKEv1: the chosen transform's authentication method, as the client wrote it.
+    pub auth_method: Option<u64>,
     pub nat_t: bool,
     pub sa_v1: Option<&'a SaV1>,
     pub sa_v2: Option<&'a SaV2>,
@@ -59,7 +67,18 @@ pub(crate) fn eval(c: Option<&Condition>, ctx: &ElemCtx<'_>) -> bool {
         Some(Condition::ClientNotify(t)) => ctx.client_notifies.contains(t),
         Some(Condition::ClientCertReq) => ctx.client_certreq,
         Some(Condition::ChildSaRequested) => ctx.child_sa,
+        Some(Condition::AuthNotify(t)) => ctx.auth_notifies.contains(t),
+        Some(Condition::ConfigRequest(wanted)) => {
+            wanted.iter().any(|a| ctx.config_request.contains(a))
+        }
+        Some(Condition::ClientHashAlgorithm(wanted)) => {
+            wanted.iter().any(|a| ctx.hash_algorithms.contains(a))
+        }
+        Some(Condition::AuthMethod(methods)) => {
+            ctx.auth_method.is_some_and(|m| methods.contains(&m))
+        }
         Some(Condition::Not(inner)) => !eval(Some(inner), ctx),
+        Some(Condition::NoneOf(list)) => !list.iter().any(|c| eval(Some(c), ctx)),
         Some(Condition::All(list)) => list.iter().all(|c| eval(Some(c), ctx)),
         Some(Condition::Any(list)) => list.iter().any(|c| eval(Some(c), ctx)),
     }
@@ -508,14 +527,21 @@ pub(crate) fn v1_notify(
         message_id: message_id(spec.message_id, req, env),
         length: 0,
     };
-    plain(
-        header,
-        vec![Payload::new(
-            pt::V1_N,
+    let notify = Payload::new(pt::V1_N, spec.payload_header_byte, Body::Notify(n));
+    let mut payloads = Vec::new();
+    if spec.random_hash
+        && let Some(data) = ctx.hash_v1
+    {
+        payloads.push(Payload::new(
+            pt::V1_HASH,
             spec.payload_header_byte,
-            Body::Notify(n),
-        )],
-    )
+            Body::Hash {
+                data: data.to_vec(),
+            },
+        ));
+    }
+    payloads.push(notify);
+    plain(header, payloads)
 }
 
 /// The header and notification payload of an IKEv2 notification message.

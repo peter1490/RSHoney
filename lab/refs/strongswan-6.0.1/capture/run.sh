@@ -30,7 +30,9 @@ PLAN=(
   v2-natt:survey:no v1-main:survey:no v1-main-full:survey:no v1-aggr:survey:no
   v1-aggr-noaggr:noaggr:no v2-cookie:a:yes v2-cookie-rules:a:yes v2-timers:a:yes
   v1-flood:a:yes v1-timers:a:yes v1-timers-am:a:yes v1-timers-mm4:a:yes
-  v1-timers-xauth:a:yes dpd:dpd:yes probes:survey:no
+  v1-timers-xauth:a:yes dpd:dpd:yes probes:survey:no v2-followup:survey:yes
+  v2-stray:survey:no v2-first:survey:no v1-followup:survey:yes v1-xauth-followup:survey:yes
+  v2-cookie-hold:a:yes v1-edges:survey:yes v2-edges:survey:yes
 )
 address() {
   case "$1" in

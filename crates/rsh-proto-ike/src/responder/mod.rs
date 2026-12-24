@@ -813,32 +813,39 @@ impl Responder {
         v
     }
 
-    /// Pre-shared key for `identity`: the farm's honey account first, then the persona.
     /// [`Responder::lookup_psk`] for an identity of a known type: entries that name another
-    /// type do not match.
+    /// type do not match. `identity` is its text, `raw` its bytes; entries are compared with
+    /// the bytes, except for addresses and distinguished names, which have a text form.
     pub(crate) fn lookup_psk_typed(
         &self,
         cfg: &PskConfig,
         identity: &str,
+        raw: &[u8],
         id_type: u8,
     ) -> Option<Zeroizing<Vec<u8>>> {
         if let Some(p) = self.auth.known_password(SERVICE, identity, None) {
             return Some(Zeroizing::new(p.into_bytes()));
         }
+        let name = if matches!(id_type, 1 | 5 | 9) {
+            identity.as_bytes()
+        } else {
+            raw
+        };
         cfg.per_identity
             .iter()
-            .find(|e| e.covers(identity, Some(id_type)))
+            .find(|e| e.covers(name, Some(id_type)))
             .map(|e| Zeroizing::new(e.psk.bytes()))
             .or_else(|| cfg.default.as_ref().map(|d| Zeroizing::new(d.bytes())))
     }
 
+    /// Pre-shared key for `identity`: the farm's honey account first, then the persona.
     pub(crate) fn lookup_psk(&self, cfg: &PskConfig, identity: &str) -> Option<Zeroizing<Vec<u8>>> {
         if let Some(p) = self.auth.known_password(SERVICE, identity, None) {
             return Some(Zeroizing::new(p.into_bytes()));
         }
         cfg.per_identity
             .iter()
-            .find(|e| e.covers(identity, None))
+            .find(|e| e.covers(identity.as_bytes(), None))
             .map(|e| Zeroizing::new(e.psk.bytes()))
             .or_else(|| cfg.default.as_ref().map(|d| Zeroizing::new(d.bytes())))
     }
@@ -1364,6 +1371,8 @@ impl Responder {
             last_request: req.ike.to_vec(),
             last_response: None,
             last_extra: Vec::new(),
+            initiated: 0,
+            answered: false,
             retransmits_sent: 0,
             retransmit_due: None,
             generation: 0,
@@ -1401,6 +1410,9 @@ impl Responder {
             sent: 0,
         };
         sa.last_request = req.ike.to_vec();
+        // Until this request is answered, a repeat of it gets nothing: the stored datagrams
+        // answered an earlier one (they are still what a retransmission timer sends).
+        sa.answered = false;
     }
 
     /// Answers a repeated request per the persona's duplicate policy.
@@ -1411,7 +1423,13 @@ impl Responder {
                 out.outcome = "duplicate:ignored".into();
             }
             crate::persona::DuplicatePolicy::ResendLastResponse => {
-                let all = sa.last_responses();
+                // What answered the repeated message; datagrams the responder sent of its own
+                // accord with it (an XAUTH request) are only retransmitted on their timer.
+                let mut all = sa.last_responses();
+                all.truncate(all.len().saturating_sub(sa.initiated));
+                if !sa.answered {
+                    all.clear();
+                }
                 if all.is_empty() {
                     out.outcome = "duplicate:nothing_to_resend".into();
                     return;
@@ -1431,8 +1449,16 @@ impl Responder {
                     return;
                 }
                 // A repeated first message may come from another port of the same host.
-                let peer = if self.persona.duplicate_first_any_port && sa.peer.ip() == req.peer.ip()
-                {
+                let any_port = match sa.key.version {
+                    IkeVersion::V1 => self
+                        .persona
+                        .ikev1
+                        .as_ref()
+                        .and_then(|p| p.duplicate_first_any_port),
+                    IkeVersion::V2 => None,
+                }
+                .unwrap_or(self.persona.duplicate_first_any_port);
+                let peer = if any_port && sa.peer.ip() == req.peer.ip() {
                     req.peer
                 } else {
                     sa.peer

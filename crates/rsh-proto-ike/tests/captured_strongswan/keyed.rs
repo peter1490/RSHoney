@@ -90,7 +90,11 @@ impl Session {
 
     /// `HDR, SK { list }` with the exchange, message ID and flags of the captured header.
     pub fn seal(&self, like: &Head, first_type: u8, chain: &[u8]) -> Vec<u8> {
-        let plain = self.padded(chain);
+        self.seal_exact(like, first_type, &self.padded(chain))
+    }
+
+    /// As [`Session::seal`], around exactly `plain` (padding and pad length included).
+    pub fn seal_exact(&self, like: &Head, first_type: u8, plain: &[u8]) -> Vec<u8> {
         let iv = vec![0x5a; self.suite.encr.iv_len()];
         let sk_len = 4 + iv.len() + plain.len() + self.suite.icv_len();
         let mut prefix = Vec::new();
@@ -101,6 +105,59 @@ impl Session {
         prefix.extend_from_slice(&u32::try_from(28 + sk_len).expect("length").to_be_bytes());
         prefix.extend_from_slice(&[first_type, 0]);
         prefix.extend_from_slice(&u16::try_from(sk_len).expect("length").to_be_bytes());
+        ikev2::seal(
+            &self.suite,
+            &self.keys.sk_ei,
+            &self.keys.sk_ai,
+            &prefix,
+            &iv,
+            plain,
+        )
+        .expect("seal")
+    }
+
+    /// An authentic message whose ciphertext is one byte short of a whole block: a sealed
+    /// message cut before its checksum, which is computed again.
+    pub fn seal_truncated(&self, like: &Head) -> Vec<u8> {
+        let d = self.seal(like, 0, &[]);
+        let tag = self.suite.icv_len();
+        let mut body = d[..d.len() - tag - 1].to_vec();
+        let total = u32::try_from(body.len() + tag).expect("length");
+        body[24..28].copy_from_slice(&total.to_be_bytes());
+        let sk = u16::try_from(body.len() + tag - 28).expect("length");
+        body[30..32].copy_from_slice(&sk.to_be_bytes());
+        let mac = self
+            .suite
+            .integ
+            .expect("a block cipher suite")
+            .compute(&self.keys.sk_ai, &body);
+        body.extend_from_slice(&mac);
+        body
+    }
+
+    /// `HDR, SKF` with exactly these fragment numbers, around `chain`.
+    pub fn fragment(
+        &self,
+        like: &Head,
+        first_type: u8,
+        chain: &[u8],
+        number: u16,
+        total: u16,
+    ) -> Vec<u8> {
+        let plain = self.padded(chain);
+        let seed = u8::try_from(number % 200).expect("index");
+        let iv = vec![0x30 + seed; self.suite.encr.iv_len()];
+        let skf_len = 8 + iv.len() + plain.len() + self.suite.icv_len();
+        let mut prefix = Vec::new();
+        prefix.extend_from_slice(&like.i_spi);
+        prefix.extend_from_slice(&self.spi_r);
+        prefix.extend_from_slice(&[53, 0x20, like.exchange, like.flags]);
+        prefix.extend_from_slice(&like.message_id.to_be_bytes());
+        prefix.extend_from_slice(&u32::try_from(28 + skf_len).expect("len").to_be_bytes());
+        prefix.extend_from_slice(&[first_type, 0]);
+        prefix.extend_from_slice(&u16::try_from(skf_len).expect("len").to_be_bytes());
+        prefix.extend_from_slice(&number.to_be_bytes());
+        prefix.extend_from_slice(&total.to_be_bytes());
         ikev2::seal(
             &self.suite,
             &self.keys.sk_ei,
@@ -269,13 +326,30 @@ const NOT_REPRODUCED: [&str; 5] = [
 fn wrong_key(id: &str, step: &Step) -> bool {
     matches!(
         id,
-        "psk-wrong" | "psk-wrong-gcm" | "id-unknown-user-wrong-key" | "fragmented-wrong"
+        "psk-wrong"
+            | "psk-wrong-gcm"
+            | "id-unknown-user-wrong-key"
+            | "fragmented-wrong"
+            | "mobike-cp-wrong-key"
     ) || (id == "after-failure" && step.note.contains("wrong key"))
+}
+
+/// The fragment numbers `(number, total)` of the captures that sent impossible ones.
+fn impossible_fragment(note: &str) -> Option<(u16, u16)> {
+    match note {
+        "fragment total 0" => Some((1, 0)),
+        "fragment number above the total" => Some((3, 2)),
+        "fragment number 0" => Some((0, 2)),
+        _ => None,
+    }
 }
 
 /// Replays one `IKE_AUTH` scenario and returns what differs.
 fn run(s: &Scenario, seed: u64) -> Vec<String> {
-    let mut engine = Engine::new(persona_for(&s.target), seed);
+    let fragment_count = s.steps.iter().filter(|x| x.note == "fragment").count();
+    // The captured client sent its fragments back to back.
+    let burst = u32::try_from(fragment_count).expect("count") + 16;
+    let mut engine = Engine::bursting(persona_for(&s.target), seed, burst.max(40));
     let (session, _) = init(&mut engine, s, seed);
     let mut problems = Vec::new();
     let mut last = Vec::new();
@@ -285,7 +359,7 @@ fn run(s: &Scenario, seed: u64) -> Vec<String> {
         let step = &s.steps[i];
         assert!(step.send, "{}: step {i} is not a request", s.id);
         let replies: Vec<&Step> = s.steps[i + 1..].iter().take_while(|x| !x.send).collect();
-        let name = format!("v2-auth/{} step {i} ({})", s.id, step.note);
+        let name = format!("{}/{} step {i} ({})", s.group, s.id, step.note);
         i += 1 + replies.len();
         let skip = if step.port == 4500 { 4 } else { 0 };
         let like = head(&step.bytes[skip..]).expect("header");
@@ -296,17 +370,56 @@ fn run(s: &Scenario, seed: u64) -> Vec<String> {
         };
         let datagrams: Vec<Vec<u8>> = match plain_raw(step) {
             _ if step.note == "the same bytes again" => vec![last.clone()],
+            // What nothing was encrypted or authenticated in (a clear message, an encrypted
+            // payload of noise): the captured one, addressed to this responder.
+            _ if step.note == "in the clear" || step.note == "raw" => {
+                let mut d = step.bytes[skip..].to_vec();
+                d[8..16].copy_from_slice(&session.spi_r);
+                vec![d]
+            }
+            _ if step.note == "bad padding" => {
+                let mut plain = vec![0; 15];
+                plain.push(0xff);
+                vec![session.seal_exact(&like, 0, &plain)]
+            }
+            _ if step.note == "no plaintext" => vec![session.seal_exact(&like, 0, &[])],
+            _ if step.note == "not a whole block" => vec![session.seal_truncated(&like)],
+            _ if impossible_fragment(&step.note).is_some() => {
+                let (number, total) = impossible_fragment(&step.note).expect("checked");
+                let mut list = standard_auth(&session, psk);
+                list.retain(|p| matches!(p.0, 35 | 39));
+                let (first, bytes) = chain(&list);
+                let first = if number == 1 { first } else { 0 };
+                vec![session.fragment(&like, first, &bytes, number, total)]
+            }
+            _ if step.note.starts_with("delete fragment ") => {
+                // A delete for the IKE SA, in two fragments.
+                let (first, bytes) = chain(&[(42, 0, vec![1, 0, 0, 0])]);
+                let number = u16::from(step.note.ends_with('2')) + 1;
+                let (front, back) = bytes.split_at(bytes.len().div_ceil(2));
+                let (part, first) = if number == 1 {
+                    (front, first)
+                } else {
+                    (back, 0)
+                };
+                vec![session.fragment(&like, first, part, number, 2)]
+            }
             Some(list) => {
                 let (first, bytes) = chain(&re_authenticated(&session, list, psk));
                 vec![session.seal(&like, first, &bytes)]
             }
             None if step.note == "fragment" => {
-                // Three fragments of one IKE_AUTH, as the captured client split it.
+                // The fragments of one IKE_AUTH, as many as the captured client sent.
                 fragments += 1;
                 if fragments > 1 {
                     Vec::new()
                 } else {
-                    split(&session, &like, &standard_auth(&session, psk), 3)
+                    let mut list = standard_auth(&session, psk);
+                    if s.group == "v2-followup" {
+                        // These clients asked for no child SA.
+                        list.retain(|p| matches!(p.0, 35 | 39));
+                    }
+                    split(&session, &like, &list, fragment_count)
                 }
             }
             None if step.note == "inner length too large" => {
@@ -419,34 +532,18 @@ fn run(s: &Scenario, seed: u64) -> Vec<String> {
 fn split(session: &Session, like: &Head, list: &[Raw], n: usize) -> Vec<Vec<u8>> {
     let (first, bytes) = chain(list);
     let size = bytes.len().div_ceil(n);
-    let parts: Vec<&[u8]> = bytes.chunks(size).collect();
-    assert_eq!(parts.len(), n);
+    let mut parts: Vec<&[u8]> = bytes.chunks(size).collect();
+    assert!(parts.len() <= n);
+    // More fragments than there are bytes to fill them: the rest are empty.
+    parts.resize(n, &[]);
+    let total = u16::try_from(n).expect("total");
     parts
         .iter()
         .enumerate()
         .map(|(i, part)| {
-            let plain = session.padded(part);
-            let iv = vec![0x30 + u8::try_from(i).expect("index"); session.suite.encr.iv_len()];
-            let skf_len = 8 + iv.len() + plain.len() + session.suite.icv_len();
-            let mut prefix = Vec::new();
-            prefix.extend_from_slice(&like.i_spi);
-            prefix.extend_from_slice(&session.spi_r);
-            prefix.extend_from_slice(&[53, 0x20, like.exchange, like.flags]);
-            prefix.extend_from_slice(&like.message_id.to_be_bytes());
-            prefix.extend_from_slice(&u32::try_from(28 + skf_len).expect("len").to_be_bytes());
-            prefix.extend_from_slice(&[if i == 0 { first } else { 0 }, 0]);
-            prefix.extend_from_slice(&u16::try_from(skf_len).expect("len").to_be_bytes());
-            prefix.extend_from_slice(&u16::try_from(i + 1).expect("index").to_be_bytes());
-            prefix.extend_from_slice(&u16::try_from(n).expect("total").to_be_bytes());
-            ikev2::seal(
-                &session.suite,
-                &session.keys.sk_ei,
-                &session.keys.sk_ai,
-                &prefix,
-                &iv,
-                &plain,
-            )
-            .expect("seal")
+            let number = u16::try_from(i + 1).expect("index");
+            let first = if i == 0 { first } else { 0 };
+            session.fragment(like, first, part, number, total)
         })
         .collect()
 }
@@ -458,6 +555,52 @@ fn ike_auth_outcomes() {
     assert!(all.len() >= 40);
     for (i, s) in all.iter().enumerate() {
         problems.extend(run(s, 0x0a07 + i as u64));
+    }
+    assert!(
+        problems.is_empty(),
+        "{} differences\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
+}
+
+/// The answer the persona cannot give: it does not evaluate traffic selectors, so an address
+/// request next to a child SA with disjoint selectors gets no TS_UNACCEPTABLE after
+/// INTERNAL_ADDRESS_FAILURE.
+const SELECTORS_NOT_EVALUATED: &str = "cp-ts-mismatch";
+
+/// Requests after `IKE_AUTH` and unusual `IKE_AUTH` requests: repeats, unprotected and broken
+/// messages, deletions, COOKIE2, fragments, MOBIKE and configuration payloads.
+#[test]
+fn ike_sa_follow_ups() {
+    let mut problems = Vec::new();
+    let all = load("v2-followup");
+    assert!(all.len() >= 40);
+    for (i, s) in all.iter().enumerate() {
+        let found = run(s, 0x0f01 + i as u64);
+        if s.id == SELECTORS_NOT_EVALUATED {
+            assert_eq!(found.len(), 1, "{}: the stated gap: {found:?}", s.id);
+            continue;
+        }
+        problems.extend(found);
+    }
+    assert!(
+        problems.is_empty(),
+        "{} differences\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
+}
+
+/// Encrypted payloads that are judged before their checksum, fragments after authentication,
+/// and a responder name asked for in other letters.
+#[test]
+fn encrypted_payload_edges() {
+    let mut problems = Vec::new();
+    let all = load("v2-edges");
+    assert!(all.len() >= 24);
+    for (i, s) in all.iter().enumerate() {
+        problems.extend(run(s, 0x0e01 + i as u64));
     }
     assert!(
         problems.is_empty(),

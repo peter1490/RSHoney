@@ -169,20 +169,36 @@ pub struct PskEntry {
     /// Absent: any type.
     #[serde(default)]
     pub id_type: Option<u8>,
-    /// `identity` is how the identity must end (`@example.test`). Absent: `false`, the whole
-    /// identity.
+    /// `identity` is how the identity must end (`@example.test`), with something before it.
+    /// Absent: `false`, the whole identity.
     #[serde(default)]
     pub suffix: bool,
+    /// Letters of either case are the same. Absent: `false`, the bytes must be equal.
+    #[serde(default)]
+    pub ignore_case: bool,
 }
 
 impl PskEntry {
     /// Whether this entry is the key of `identity`, given with type `id_type`.
-    pub(crate) fn covers(&self, identity: &str, id_type: Option<u8>) -> bool {
-        let name = if self.suffix {
-            identity.ends_with(&self.identity)
+    pub(crate) fn covers(&self, identity: &[u8], id_type: Option<u8>) -> bool {
+        let mine = self.identity.as_bytes();
+        let tail = if self.suffix {
+            // Something has to stand before the suffix.
+            identity
+                .len()
+                .checked_sub(mine.len())
+                .filter(|n| *n > 0)
+                .and_then(|n| identity.get(n..))
         } else {
-            identity == self.identity
+            Some(identity)
         };
+        let name = tail.is_some_and(|t| {
+            if self.ignore_case {
+                t.eq_ignore_ascii_case(mine)
+            } else {
+                t == mine
+            }
+        });
         name && self.id_type.is_none_or(|t| id_type.is_none_or(|u| u == t))
     }
 }
@@ -230,6 +246,20 @@ pub enum Condition {
     ClientCertReq,
     /// The client's `IKE_AUTH` asked for a child SA (it carried an SA payload).
     ChildSaRequested,
+    /// The client's `IKE_AUTH` carried a notification of this type.
+    AuthNotify(u16),
+    /// The client's `IKE_AUTH` carried a configuration request (`CFG_REQUEST`) with at least one
+    /// of these attribute types.
+    ConfigRequest(Vec<u16>),
+    /// IKEv2: `SIGNATURE_HASH_ALGORITHMS` of the client's request lists one of these hash
+    /// algorithms (RFC 7427 §4).
+    ClientHashAlgorithm(Vec<u16>),
+    /// IKEv1: the authentication method of the chosen transform, as the client wrote it, is one
+    /// of these.
+    AuthMethod(Vec<u64>),
+    /// None of these conditions holds. (Unlike `not`, this can be written around a condition
+    /// with a value: YAML allows one tag per node.)
+    NoneOf(Vec<Condition>),
     Not(Box<Condition>),
     All(Vec<Condition>),
     Any(Vec<Condition>),
@@ -685,6 +715,66 @@ pub struct V1Persona {
     /// and deletion, and no longer counts as half-open. Absent: discarded at once.
     #[serde(default)]
     pub established_lifetime_ms: Option<u64>,
+    /// Overrides the persona's `duplicate_first_any_port` for IKEv1. Absent: that one.
+    #[serde(default)]
+    pub duplicate_first_any_port: Option<bool>,
+    /// Methods, as the client wrote them in the chosen transform, with which main mode goes on
+    /// after the key exchange message; another gets `unsupported_auth_method`. Absent: every
+    /// method.
+    #[serde(default)]
+    pub key_exchange_auth_methods: Option<Vec<u64>>,
+    /// Payloads looked at in the first main-mode message. Absent: none is refused or counted.
+    #[serde(default)]
+    pub first_message_rules: Option<PayloadRules>,
+    /// As `first_message_rules`, for the second main-mode message from the initiator.
+    #[serde(default)]
+    pub key_exchange_rules: Option<PayloadRules>,
+    /// As `first_message_rules`, for the first aggressive-mode message.
+    #[serde(default)]
+    pub aggressive_rules: Option<PayloadRules>,
+    /// A first message whose initiator cookie is zero gets no answer. Absent: `false`.
+    #[serde(default)]
+    pub ignore_zero_initiator_cookie: bool,
+    /// A security association whose proposals are all for protocol 0 (reserved), or which has
+    /// none, is `no_proposal_chosen` and not `wrong_protocol`. Absent: `false`.
+    #[serde(default)]
+    pub reserved_protocol_is_no_proposal: bool,
+}
+
+/// What a product looks at in the payloads of a message beyond the ones it needs. The checks
+/// run in the order of the fields.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PayloadRules {
+    /// A message holding one of these gets no answer.
+    #[serde(default)]
+    pub ignored: Vec<u8>,
+    /// A message holding one of these gets the reaction for an unexpected payload.
+    #[serde(default)]
+    pub refused: Vec<u8>,
+    /// A message with more payloads of a type than this is malformed.
+    #[serde(default)]
+    pub limits: Vec<PayloadLimit>,
+}
+
+/// The most payloads of one type a message may hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PayloadLimit {
+    pub payload_type: u8,
+    pub max: u16,
+}
+
+/// The first payload limit of `limits` that `types` breaks.
+pub(crate) fn over_limit(limits: &[PayloadLimit], types: impl Iterator<Item = u8>) -> bool {
+    let mut count = [0u16; 256];
+    for t in types {
+        let n = &mut count[usize::from(t)];
+        *n = n.saturating_add(1);
+    }
+    limits
+        .iter()
+        .any(|l| count[usize::from(l.payload_type)] > l.max)
 }
 
 /// IKEv1 fragmentation: the vendor extension (payload type 132) that splits a message into
@@ -771,6 +861,37 @@ pub struct V1Xauth {
     /// Answer to the acknowledgement of a rejected status. Absent: `finally`.
     #[serde(default)]
     pub after_rejection: Option<Reaction>,
+    /// Addresses handed out to mode-config requests (`!pool_address` in `mode_config_reply`):
+    /// the lowest one that no other exchange holds. An exchange keeps its address as long as it
+    /// lasts.
+    #[serde(default)]
+    pub address_pool: Option<AddressPool>,
+    /// Attributes of a mode-config request that make the reply carry data. The reply repeats
+    /// each attribute of `mode_config_reply` of one of these types once for every time the
+    /// request asked for it and holds the others once; a request that asked for none of them is
+    /// answered with no attributes. Empty (the default): the reply is as written.
+    #[serde(default)]
+    pub mode_config_for: Vec<u16>,
+    /// Further mode-config requests after the first reply are answered too. Absent: `false`,
+    /// the next one gets `finally`.
+    #[serde(default)]
+    pub repeat_mode_config: bool,
+    /// A quick mode request before XAUTH is over; the exchange is discarded. Absent:
+    /// `finally`.
+    #[serde(default)]
+    pub early_quick_mode: Option<Reaction>,
+    /// After `finally` answered a request of an accepted user, the SA stays (dead-peer
+    /// detection is still answered). Absent: `false`, it is discarded.
+    #[serde(default)]
+    pub keep_after_finally: bool,
+}
+
+/// A range of IPv4 addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddressPool {
+    pub first: std::net::Ipv4Addr,
+    pub count: u16,
 }
 
 /// A configuration message of a transaction exchange.
@@ -811,6 +932,8 @@ pub struct V1CfgAttribute {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CfgValue {
+    /// The address of the exchange from `V1Xauth::address_pool` (four bytes).
+    PoolAddress,
     Short(u16),
     Hex(#[serde(with = "hex_bytes")] Vec<u8>),
     Text(String),
@@ -856,6 +979,9 @@ impl UnknownIdentity {
 pub struct V1TransformPolicy {
     /// Transform identifiers (1 = KEY_IKE).
     pub transform_ids: Vec<u8>,
+    /// Accept a transform whatever its identifier. Absent: `false`, only `transform_ids`.
+    #[serde(default)]
+    pub any_transform_id: bool,
     pub encryption: Vec<V1Cipher>,
     /// Hash algorithm attribute values.
     pub hash: Vec<u64>,
@@ -891,6 +1017,14 @@ pub struct V1SaResponse {
     pub reserved: EchoOrZero,
     /// Transform number: the client's, or this value.
     pub transform_number: NumberRule,
+    /// A proposal or transform number of 0 that would be echoed is sent as this instead.
+    /// Absent: echoed.
+    #[serde(default)]
+    pub zero_number_as: Option<u8>,
+    /// Which proposal SPIs `proposal_spi: echo` sends back, and at what length. Absent: every
+    /// SPI, as it came.
+    #[serde(default)]
+    pub spi_echo: Option<SpiEcho>,
     pub attributes: V1AttributeRule,
     /// Domain of interpretation sent; absent: the client's.
     #[serde(default)]
@@ -914,6 +1048,16 @@ pub enum SituationRule {
 pub enum EchoOrEmpty {
     Echo,
     Empty,
+}
+
+/// The SPIs an echo sends back. An SPI of zeros only is dropped like one of another length.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpiEcho {
+    /// Lengths of the SPIs sent back; others are dropped.
+    pub lengths: Vec<u8>,
+    /// Zero bytes are appended up to this length.
+    pub pad_to: u8,
 }
 
 /// Number rule.
@@ -957,6 +1101,13 @@ pub struct CanonicalTransform {
     pub known_auth_methods: Vec<u64>,
     /// What any other authentication method is sent back as.
     pub auth_method_otherwise: u16,
+    /// A key length of zero is one that is absent. Absent: `false`.
+    #[serde(default)]
+    pub key_length_zero_is_absent: bool,
+    /// A lifetime written with more than four bytes is read as its last four. Absent: `false`,
+    /// it comes back as sent.
+    #[serde(default)]
+    pub long_lifetime_truncated: bool,
 }
 
 /// The key length assumed for one encryption algorithm.
@@ -1044,6 +1195,69 @@ pub struct V2Persona {
     /// with that secret. Absent: `false`, the key exchange is refused (RFC 8031).
     #[serde(default)]
     pub accept_zero_shared_secret: bool,
+    /// An `IKE_SA_INIT` request with more payloads of a type than this is invalid syntax.
+    #[serde(default)]
+    pub sa_init_limits: Vec<PayloadLimit>,
+    /// Checks on the proposals of `IKE_SA_INIT`. Absent: none.
+    #[serde(default)]
+    pub proposal_rules: Option<ProposalRules>,
+    /// Lengths that the data of some notifications in `IKE_SA_INIT` must have, else invalid
+    /// syntax.
+    #[serde(default)]
+    pub notify_data_rules: Vec<NotifyDataRule>,
+    /// A request in an IKE SA without the initiator flag, or with the response flag, gets no
+    /// answer. Absent: `false`.
+    #[serde(default)]
+    pub require_request_flags: bool,
+    /// An authentic request whose content is wrong (padding, fragment number, payload chain) is
+    /// answered with `invalid_syntax` and the IKE SA ends. Absent: `false`: bad padding and
+    /// fragment numbers get no answer, and the SA stays after a bad payload chain.
+    #[serde(default)]
+    pub close_on_invalid_request: bool,
+    /// An encrypted payload with nothing in it, so that there is no checksum to test, is
+    /// answered with `invalid_syntax` and the IKE SA ends. Absent: `false`, no answer.
+    #[serde(default)]
+    pub refuse_empty_encrypted: bool,
+    /// Payload types a `CREATE_CHILD_SA` request in an established IKE SA must hold. One
+    /// without any of them is an invalid request (see `close_on_invalid_request`). Absent:
+    /// none is looked for.
+    #[serde(default)]
+    pub create_child_sa_required: Vec<u8>,
+    /// Notifications of an `INFORMATIONAL` request whose data comes back in the answer (the
+    /// last of each type, if it has data), after the payloads of `informational_response`.
+    #[serde(default)]
+    pub informational_echo: Vec<u16>,
+    /// Notifications of an `INFORMATIONAL` request that end the IKE SA after the answer.
+    #[serde(default)]
+    pub informational_close: Vec<u16>,
+}
+
+/// Checks on the IKE proposals of `IKE_SA_INIT`, before one is chosen.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalRules {
+    /// Proposal number 0 is invalid syntax.
+    #[serde(default)]
+    pub refuse_number_zero: bool,
+    /// Two proposals with one number: `no_proposal_chosen`.
+    #[serde(default)]
+    pub refuse_repeated_numbers: bool,
+    /// SPI sizes allowed in a proposal for the IKE SA (else invalid syntax). Empty: any.
+    #[serde(default)]
+    pub spi_sizes: Vec<u8>,
+}
+
+/// The length the data of one notification type must have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotifyDataRule {
+    pub notify_type: u16,
+    /// The exact length, when set.
+    #[serde(default)]
+    pub length: Option<u16>,
+    /// The length is a multiple of this, when set.
+    #[serde(default)]
+    pub multiple_of: Option<u16>,
 }
 
 /// One acceptable IKEv2 proposal.
@@ -1097,6 +1311,8 @@ pub enum KeyLengthRule {
     Short,
     /// Only the key length comes back, as sent; other attributes are dropped.
     Only,
+    /// Only the first key length comes back, written in the short form.
+    OnlyShort,
 }
 
 /// When a cookie is demanded.
@@ -1155,6 +1371,10 @@ pub struct CookiePolicy {
     /// responder could not use is asked for one too. Absent: `false`, after validation.
     #[serde(default)]
     pub before_validation: bool,
+    /// Cookies are still demanded from a source this long after a request of it met a
+    /// threshold. Absent: `0`, only while a threshold is met.
+    #[serde(default)]
+    pub hold_ms: u64,
 }
 
 /// The clock of a cookie's time prefix.
@@ -1182,6 +1402,15 @@ pub struct V2Fragmentation {
     /// `null` or absent: never.
     #[serde(default)]
     pub fragment_responses_over: Option<usize>,
+    /// Fragments of a request in an established IKE SA are ignored. Absent: `false`, they
+    /// are reassembled like those of `IKE_AUTH`.
+    #[serde(default)]
+    pub ignore_when_established: bool,
+    /// Before authentication, a fragment with no data or with numbers that cannot be is
+    /// answered with `invalid_syntax` without its checksum being looked at, and the IKE SA
+    /// ends. Absent: `false`, only a fragment that passes the checksum is judged.
+    #[serde(default)]
+    pub refuse_impossible_unverified: bool,
 }
 
 /// IKEv2 authentication behaviour.
@@ -1202,6 +1431,10 @@ pub struct V2AuthPersona {
     /// whatever the key. Absent: `false`, it is only reported.
     #[serde(default)]
     pub require_responder_id_match: bool,
+    /// `require_responder_id_match` takes letters of either case as the same, and the
+    /// initiator's spelling is the one sent back. Absent: `false`.
+    #[serde(default)]
+    pub responder_id_ignore_case: bool,
     /// After `on_accept` the IKE SA stays this long, answering `INFORMATIONAL` requests (a
     /// delete removes it). It then no longer counts as half-open. Absent: discarded at once.
     #[serde(default)]
@@ -1321,6 +1554,11 @@ pub struct V1NotifySpec {
     pub data: NotifyData,
     /// Inside an exchange with keys: encrypt, with a leading HASH(1) payload.
     pub encrypted: bool,
+    /// A `HASH` payload of random bytes, as long as the digest of the hash negotiated for the
+    /// exchange, goes before the notification, unencrypted (for a refusal sent after the SA
+    /// was chosen). Absent: `false`.
+    #[serde(default)]
+    pub random_hash: bool,
 }
 
 /// Notify SPI rule for IKEv1.
@@ -1407,6 +1645,17 @@ pub struct V1Reactions {
     /// A third aggressive-mode message the farm's policy accepted. Absent: `auth_accepted`.
     #[serde(default)]
     pub aggressive_accepted: Option<Reaction>,
+    /// The key exchange message after a transform with a method outside
+    /// `key_exchange_auth_methods`. Absent: `no_proposal_chosen`.
+    #[serde(default)]
+    pub unsupported_auth_method: Option<Reaction>,
+    /// A payload named in a `refused` rule. Absent: `malformed`.
+    #[serde(default)]
+    pub unexpected_payload: Option<Reaction>,
+    /// An encrypted authentication message whose body is empty or not a whole number of blocks.
+    /// Absent: `decryption_failed`.
+    #[serde(default)]
+    pub bad_ciphertext_length: Option<Reaction>,
 }
 
 impl V1Reactions {
@@ -1452,6 +1701,9 @@ pub struct V2Reactions {
     /// An `IKE_AUTH` whose payloads parse but hold no `IDi`. Absent: `invalid_syntax`.
     #[serde(default)]
     pub missing_identity: Option<Reaction>,
+    /// A message of a known IKE SA that is not encrypted. Absent: `invalid_syntax`.
+    #[serde(default)]
+    pub unprotected_in_sa: Option<Reaction>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1553,6 +1805,17 @@ impl IkePersona {
             ("wrong_protocol", &v1.wrong_protocol, Ctx::V1),
             ("aggressive_rejected", &v1.aggressive_rejected, Ctx::V1Keyed),
             ("aggressive_accepted", &v1.aggressive_accepted, Ctx::V1Keyed),
+            (
+                "unsupported_auth_method",
+                &v1.unsupported_auth_method,
+                Ctx::V1,
+            ),
+            ("unexpected_payload", &v1.unexpected_payload, Ctx::V1),
+            (
+                "bad_ciphertext_length",
+                &v1.bad_ciphertext_length,
+                Ctx::V1Keyed,
+            ),
         ] {
             if let Some(re) = re {
                 check_reaction(&format!("reactions.v1.{name}"), re, ctx)?;
@@ -1581,6 +1844,7 @@ impl IkePersona {
             ("early_child_sa", &v2.early_child_sa, Ctx::V2),
             ("established_child_sa", &v2.established_child_sa, Ctx::V2),
             ("missing_identity", &v2.missing_identity, Ctx::V2),
+            ("unprotected_in_sa", &v2.unprotected_in_sa, Ctx::V2),
         ] {
             if let Some(re) = re {
                 check_reaction(&format!("reactions.v2.{name}"), re, ctx)?;
@@ -1717,6 +1981,23 @@ impl V1Persona {
         }
         if self.nonce_i_len.is_some_and(|r| r.min > r.max) {
             return Err(err("ikev1.nonce_i_len", "need min <= max"));
+        }
+        if self
+            .xauth
+            .as_ref()
+            .is_some_and(|x| x.address_pool.is_some_and(|p| p.count == 0))
+        {
+            return Err(err("ikev1.xauth.address_pool.count", "must be positive"));
+        }
+        if let Some(x) = &self.xauth
+            && x.address_pool.is_none()
+            && x.mode_config_reply.as_ref().is_some_and(|m| {
+                m.attributes
+                    .iter()
+                    .any(|a| matches!(a.value, CfgValue::PoolAddress))
+            })
+        {
+            return Err(err("ikev1.xauth.address_pool", "pool_address needs a pool"));
         }
         if self
             .aggressive_auth_methods
@@ -1890,7 +2171,7 @@ impl V1Persona {
                         ));
                     }
                     let len = match &a.value {
-                        CfgValue::Short(_) => 0,
+                        CfgValue::Short(_) | CfgValue::PoolAddress => 0,
                         CfgValue::Hex(b) => b.len(),
                         CfgValue::Text(t) => t.len(),
                     };
@@ -1903,6 +2184,9 @@ impl V1Persona {
                 }
             }
             check_reaction("ikev1.xauth.finally", &x.finally, Ctx::V1Keyed)?;
+            if let Some(r) = &x.early_quick_mode {
+                check_reaction("ikev1.xauth.early_quick_mode", r, Ctx::V1Keyed)?;
+            }
             if let Some(r) = &x.after_rejection {
                 check_reaction("ikev1.xauth.after_rejection", r, Ctx::V1Keyed)?;
             }
@@ -1917,9 +2201,11 @@ pub(crate) fn is_v1_psk(m: u64) -> bool {
 }
 
 /// IKEv1 signature authentication methods whose keys do not depend on a secret: DSS (2), RSA
-/// signatures (3, XAUTH variants 65005/65006) and ECDSA (9 to 11, RFC 4754).
+/// signatures (3, XAUTH variants 65005/65006), ECDSA (9 to 11, RFC 4754) and the hybrid
+/// methods (64221/64222, draft-ietf-ipsec-isakmp-hybrid-auth), whose phase-1 keys are those
+/// of a signature method.
 pub(crate) fn is_v1_sig(m: u64) -> bool {
-    matches!(m, 2 | 3 | 9..=11 | 65005 | 65006)
+    matches!(m, 2 | 3 | 9..=11 | 64221 | 64222 | 65005 | 65006)
 }
 
 impl SignatureAuth {
@@ -2010,6 +2296,19 @@ impl V2Persona {
             return Err(err(
                 "ikev2.cookies.length",
                 "inconsistent with hash and version id",
+            ));
+        }
+        if c.hold_ms > MAX_MS {
+            return Err(err("ikev2.cookies.hold_ms", "at most 600000"));
+        }
+        if self
+            .notify_data_rules
+            .iter()
+            .any(|r| r.multiple_of == Some(0))
+        {
+            return Err(err(
+                "ikev2.notify_data_rules",
+                "multiple_of must be positive",
             ));
         }
         if c.secret_rotation_s == 0 {

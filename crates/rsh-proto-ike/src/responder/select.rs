@@ -7,8 +7,8 @@ use crate::codec::{
 use crate::crypto::{DhGroup, EncrAlg, HashAlg, Integ};
 use crate::persona::{
     CanonicalTransform, EchoOrEmpty, EchoOrZero, KeyLengthRule, LifetimeRule, NumberRule,
-    SelectionOrder, SituationRule, TransformOrder, V1AttributeRule, V1Persona, V1TransformPolicy,
-    V2Persona, V2ProposalPolicy,
+    SelectionOrder, SituationRule, TransformOrder, V1AttributeRule, V1Persona, V1SaResponse,
+    V1TransformPolicy, V2Persona, V2ProposalPolicy,
 };
 
 use super::table::V1Suite;
@@ -40,7 +40,7 @@ fn v1_accepts(
     t: &TransformV1,
     canonical: Option<&CanonicalTransform>,
 ) -> Option<V1Suite> {
-    if !policy.transform_ids.contains(&t.transform_id) {
+    if !policy.any_transform_id && !policy.transform_ids.contains(&t.transform_id) {
         return None;
     }
     let mut enc = None;
@@ -75,7 +75,11 @@ fn v1_accepts(
         }
     }
     let (enc, hash, mut auth, group) = (enc?, hash?, auth?, group?);
+    let offered_auth_method = auth;
     if let Some(rule) = canonical {
+        if rule.key_length_zero_is_absent && key_len == Some(0) {
+            key_len = None;
+        }
         if !rule.known_auth_methods.contains(&auth) {
             auth = u64::from(rule.auth_method_otherwise);
         }
@@ -103,6 +107,7 @@ fn v1_accepts(
         encr: EncrAlg::from_ikev1(enc, key_len)?,
         hash: HashAlg::from_ikev1_hash(hash)?,
         auth_method: auth,
+        offered_auth_method,
         group: DhGroup::from_id(u16::try_from(group).ok()?)?,
     })
 }
@@ -155,7 +160,8 @@ fn canonical_attributes(rule: &CanonicalTransform, client: &[Attribute]) -> Vec<
         attr_type,
         value: AttrValue::Short(v),
     };
-    let first = |t: u16| client.iter().find(|a| a.attr_type == t);
+    // The value that was judged: of an attribute given twice, the later one.
+    let given = |t: u16| client.iter().rfind(|a| a.attr_type == t);
     // The duration that follows the life type "seconds", before any other life type.
     let seconds = client
         .iter()
@@ -167,7 +173,7 @@ fn canonical_attributes(rule: &CanonicalTransform, client: &[Attribute]) -> Vec<
         rule.lifetime_when_absent
             .map(|v| short(attr::LIFE_DURATION, v))
     });
-    let cipher = first(attr::ENCRYPTION).and_then(Attribute::as_u64);
+    let cipher = given(attr::ENCRYPTION).and_then(Attribute::as_u64);
     let mut out = Vec::new();
     let mut seen = Vec::new();
     for t in &rule.order {
@@ -177,18 +183,29 @@ fn canonical_attributes(rule: &CanonicalTransform, client: &[Attribute]) -> Vec<
         seen.push(*t);
         let a = match *t {
             attr::LIFE_TYPE => lifetime.as_ref().map(|_| short(attr::LIFE_TYPE, 1)),
-            attr::LIFE_DURATION => lifetime.clone(),
-            attr::KEY_LENGTH => first(*t).cloned().or_else(|| {
-                rule.key_length_when_absent
-                    .iter()
-                    .find(|d| Some(d.cipher) == cipher)
-                    .map(|d| short(*t, d.bits))
+            attr::LIFE_DURATION => lifetime.clone().map(|mut a| {
+                if rule.long_lifetime_truncated
+                    && let AttrValue::Long(v) = &a.value
+                    && let Some(tail) = v.len().checked_sub(4).and_then(|n| v.get(n..))
+                {
+                    a.value = AttrValue::Long(tail.to_vec());
+                }
+                a
             }),
-            attr::AUTH_METHOD => first(*t).map(|a| match a.as_u64() {
+            attr::KEY_LENGTH => given(*t)
+                .filter(|a| !(rule.key_length_zero_is_absent && a.as_u64() == Some(0)))
+                .cloned()
+                .or_else(|| {
+                    rule.key_length_when_absent
+                        .iter()
+                        .find(|d| Some(d.cipher) == cipher)
+                        .map(|d| short(*t, d.bits))
+                }),
+            attr::AUTH_METHOD => given(*t).map(|a| match a.as_u64() {
                 Some(m) if rule.known_auth_methods.contains(&m) => a.clone(),
                 _ => short(*t, rule.auth_method_otherwise),
             }),
-            _ => first(*t).cloned(),
+            _ => given(*t).cloned(),
         };
         out.extend(a.map(shortest));
     }
@@ -217,6 +234,29 @@ fn reserved<T: Default>(rule: EchoOrZero, v: T) -> T {
         EchoOrZero::Echo => v,
         EchoOrZero::Zero => T::default(),
     }
+}
+
+/// A proposal or transform number as it goes back.
+fn echoed_number(rule: &V1SaResponse, number: u8) -> u8 {
+    match rule.zero_number_as {
+        Some(n) if number == 0 => n,
+        _ => number,
+    }
+}
+
+/// A proposal SPI as it goes back.
+fn echoed_spi(rule: &V1SaResponse, spi: &[u8]) -> Vec<u8> {
+    let Some(echo) = &rule.spi_echo else {
+        return spi.to_vec();
+    };
+    let kept = u8::try_from(spi.len()).is_ok_and(|n| echo.lengths.contains(&n))
+        && spi.iter().any(|b| *b != 0);
+    if !kept {
+        return Vec::new();
+    }
+    let mut out = spi.to_vec();
+    out.resize(out.len().max(usize::from(echo.pad_to)), 0);
+    out
 }
 
 /// The SA payload body sent back for an IKEv1 selection.
@@ -256,7 +296,7 @@ pub(crate) fn v1_response_sa(
         next: 0,
         reserved: reserved(rule.reserved, ct.reserved),
         number: match rule.transform_number {
-            NumberRule::Echo => ct.number,
+            NumberRule::Echo => echoed_number(rule, ct.number),
             NumberRule::Fixed(n) => n,
         },
         transform_id: rule.transform_id.unwrap_or(ct.transform_id),
@@ -272,10 +312,10 @@ pub(crate) fn v1_response_sa(
         proposals: vec![ProposalV1 {
             next: 0,
             reserved: reserved(rule.reserved, cp.reserved),
-            number: cp.number,
+            number: echoed_number(rule, cp.number),
             protocol_id: cp.protocol_id,
             spi: match rule.proposal_spi {
-                EchoOrEmpty::Echo => cp.spi.clone(),
+                EchoOrEmpty::Echo => echoed_spi(rule, &cp.spi),
                 EchoOrEmpty::Empty => Vec::new(),
             },
             declared_transforms: 1,
@@ -472,6 +512,19 @@ pub(crate) fn v2_response_sa(
                     .iter()
                     .filter(|a| a.attr_type == 14)
                     .cloned()
+                    .collect(),
+                KeyLengthRule::OnlyShort => t
+                    .attributes
+                    .iter()
+                    .filter(|a| a.attr_type == 14)
+                    .take(1)
+                    .map(|a| match a.as_u64().map(u16::try_from) {
+                        Some(Ok(v)) => Attribute {
+                            attr_type: 14,
+                            value: AttrValue::Short(v),
+                        },
+                        _ => a.clone(),
+                    })
                     .collect(),
                 KeyLengthRule::Short => t
                     .attributes

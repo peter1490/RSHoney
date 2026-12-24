@@ -183,6 +183,12 @@ pub fn open(
     Ok(body)
 }
 
+/// Whether [`open`] failed on what an authentic message holds (no plaintext, a pad length
+/// that does not fit) and not on its checksum or its shape.
+pub(crate) fn is_content_error(e: &CryptoError) -> bool {
+    matches!(e, CryptoError::Invalid("empty" | "padding"))
+}
+
 /// `InitiatorSignedOctets = RealMessage1 | NonceRData | prf(SK_pi, IDi')` (and the responder
 /// equivalent with message 2, Ni and SK_pr).
 pub fn signed_octets(

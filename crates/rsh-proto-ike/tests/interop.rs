@@ -796,6 +796,7 @@ async fn strongswan_main_mode_key_by_identity() {
         psk: SecretValue::Text("the-key-of-this-identity".into()),
         id_type: None,
         suffix: false,
+        ignore_case: false,
     });
     let mut case = psk_case(Mode::V1Main, "aes128-sha1-modp2048");
     case.key = "the-key-of-this-identity";

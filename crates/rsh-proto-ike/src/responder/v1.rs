@@ -15,8 +15,9 @@ use crate::codec::{
 use crate::crypto::{cipher, dh, ikev1, sigauth};
 use crate::event::{CloseReason, DropReason, IdentitySource, ProtocolAnomaly};
 use crate::persona::{
-    MainModePsk, MessageIdRule, NotifySpi, Reaction, ResponseKind, SelectionOrder, SignatureAnswer,
-    SpiChoice, V1DeleteSpec, V1Fragmentation, V1NotifySpec, V1Persona, is_v1_psk,
+    MainModePsk, MessageIdRule, NotifySpi, PayloadRules, Reaction, ResponseKind, SelectionOrder,
+    SignatureAnswer, SpiChoice, V1DeleteSpec, V1Fragmentation, V1NotifySpec, V1Persona, is_v1_psk,
+    over_limit,
 };
 
 use super::build::{self, ElemCtx};
@@ -31,6 +32,7 @@ use super::{
 pub(crate) const EXCH_MAIN: u8 = 2;
 pub(crate) const EXCH_AGGRESSIVE: u8 = 4;
 pub(crate) const EXCH_INFO: u8 = 5;
+pub(crate) const EXCH_QUICK: u8 = 32;
 
 /// Dead peer detection notify types (RFC 3706 §5.3).
 const N_R_U_THERE: u16 = 36136;
@@ -392,6 +394,10 @@ impl Responder {
         let persona = Arc::clone(&self.persona);
         let rx = &persona.reactions.v1;
         let h = &req.msg.header;
+        if p1.ignore_zero_initiator_cookie && h.initiator_spi == [0u8; 8] {
+            out.outcome = "dropped:zero_cookie".into();
+            return;
+        }
         let ik = self.init_key(req, V1);
         if let Some(k) = self.sas.by_init(&ik)
             && let Some(mut sa) = self.take_sa(&k)
@@ -441,6 +447,13 @@ impl Responder {
             self.react(req, out, &rx.malformed, "malformed", ReactExtras::default());
             return;
         }
+        let rules = match h.exchange_type {
+            EXCH_MAIN => p1.first_message_rules.as_ref(),
+            _ => p1.aggressive_rules.as_ref(),
+        };
+        if rules.is_some_and(|r| self.v1_refused_payloads(req, out, r)) {
+            return;
+        }
         let Some((client_sa, sa_payload)) = body_sa(req.msg) else {
             self.protocol_anomaly(
                 req,
@@ -461,6 +474,8 @@ impl Responder {
         self.offer(req, V1);
         if let Some(reaction) = &rx.wrong_protocol
             && !client_sa.proposals.iter().any(|p| p.protocol_id == 1)
+            && !(p1.reserved_protocol_is_no_proposal
+                && client_sa.proposals.iter().all(|p| p.protocol_id == 0))
         {
             self.react(req, out, reaction, "wrong_protocol", ReactExtras::default());
             return;
@@ -490,6 +505,29 @@ impl Responder {
         } else {
             self.v1_aggressive(req, out, p1, client_sa, &choice, sai_b, natt, &vids);
         }
+    }
+
+    /// Applies the persona's payload rules to a message; returns whether that dealt with it.
+    fn v1_refused_payloads(&mut self, req: &Req<'_>, out: &mut Out, rules: &PayloadRules) -> bool {
+        let types = || req.msg.payloads.iter().map(|p| p.payload_type);
+        if types().any(|t| rules.ignored.contains(&t)) {
+            out.outcome = "dropped:unexpected_payload".into();
+            return true;
+        }
+        let persona = Arc::clone(&self.persona);
+        let rx = &persona.reactions.v1;
+        let (reaction, label) = if types().any(|t| rules.refused.contains(&t)) {
+            match &rx.unexpected_payload {
+                Some(r) => (r, "unexpected_payload"),
+                None => (&rx.malformed, "malformed"),
+            }
+        } else if over_limit(&rules.limits, types()) {
+            (&rx.malformed, "malformed")
+        } else {
+            return false;
+        };
+        self.react(req, out, reaction, label, ReactExtras::default());
+        true
     }
 
     fn v1_ctx<'a>(
@@ -633,7 +671,7 @@ impl Responder {
         if p1
             .aggressive_auth_methods
             .as_ref()
-            .is_some_and(|m| !m.contains(&choice.suite.auth_method))
+            .is_some_and(|m| !m.contains(&choice.suite.offered_auth_method))
         {
             match p1.unknown_identity.reaction() {
                 Some(r) => {
@@ -680,7 +718,7 @@ impl Responder {
         self.note_identity(req, &idii.data);
         let keys_of_identity = p1.aggressive_psk.as_ref().unwrap_or(&p1.psk);
         let (psk, random_key) =
-            match self.lookup_psk_typed(keys_of_identity, &identity, idii.id_type) {
+            match self.lookup_psk_typed(keys_of_identity, &identity, &idii.data, idii.id_type) {
                 Some(k) => (k, false),
                 None => match p1.unknown_identity.reaction() {
                     None => (Zeroizing::new(self.random(32)), true),
@@ -868,8 +906,7 @@ impl Responder {
             }
             (Stage::V1MainSa, EXCH_MAIN) => {
                 self.refresh(sa, req);
-                self.v1_main_ke(req, out, p1, sa, anomalies);
-                true
+                self.v1_main_ke(req, out, p1, sa, anomalies)
             }
             (Stage::V1MainKe, EXCH_MAIN) => {
                 self.refresh(sa, req);
@@ -882,6 +919,23 @@ impl Responder {
             (Stage::V1Xauth, EXCH_TRANSACTION) => {
                 self.refresh(sa, req);
                 self.v1_transaction(req, out, sa)
+            }
+            (Stage::V1Xauth, EXCH_QUICK)
+                if sa
+                    .v1
+                    .as_ref()
+                    .and_then(|st| st.xauth.as_ref())
+                    .is_some_and(|x| {
+                        matches!(
+                            x.phase,
+                            XauthPhase::AwaitReply
+                                | XauthPhase::AwaitDecision
+                                | XauthPhase::AwaitAck
+                        )
+                    }) =>
+            {
+                self.refresh(sa, req);
+                self.v1_xauth_early_quick(req, out, sa)
             }
             (Stage::V1Xauth, _) => {
                 self.refresh(sa, req);
@@ -918,10 +972,26 @@ impl Responder {
         p1: &V1Persona,
         sa: &mut Sa,
         anomalies: &[Anomaly],
-    ) {
+    ) -> bool {
         let persona = Arc::clone(&self.persona);
         let rx = &persona.reactions.v1;
         let (unreadable, unreadable_label) = rx.unreadable();
+        // A payload that does not parse is named as such; after that, payloads that do not
+        // belong are refused before the rest of the chain is judged.
+        if anomalies
+            .iter()
+            .any(|a| matches!(a.kind, codec::AnomalyKind::MalformedPayload { .. }))
+        {
+            self.react(req, out, &rx.malformed, "malformed", ReactExtras::default());
+            return true;
+        }
+        if p1
+            .key_exchange_rules
+            .as_ref()
+            .is_some_and(|r| self.v1_refused_payloads(req, out, r))
+        {
+            return true;
+        }
         if is_malformed(anomalies) {
             self.react(
                 req,
@@ -930,7 +1000,7 @@ impl Responder {
                 unreadable_label,
                 ReactExtras::default(),
             );
-            return;
+            return true;
         }
         if let Some(t) = missing(req.msg, &[pt::V1_KE, pt::V1_NONCE]) {
             self.protocol_anomaly(req, V1, ProtocolAnomaly::MissingPayload { payload_type: t });
@@ -941,19 +1011,19 @@ impl Responder {
                 unreadable_label,
                 ReactExtras::default(),
             );
-            return;
+            return true;
         }
         let (Some(g_xi), Some(ni_b)) =
             (data_of(req.msg, pt::V1_KE), data_of(req.msg, pt::V1_NONCE))
         else {
-            return;
+            return true;
         };
         let Some(suite) = sa.v1.as_ref().map(|s| s.suite) else {
-            return;
+            return true;
         };
         if p1.nonce_i_len.is_some_and(|r| !r.contains(ni_b.len())) {
             self.react(req, out, &rx.malformed, "malformed", ReactExtras::default());
-            return;
+            return true;
         }
         if g_xi.len() != suite.group.public_len() {
             self.protocol_anomaly(
@@ -971,14 +1041,28 @@ impl Responder {
                 "invalid_key_exchange",
                 ReactExtras::default(),
             );
-            return;
+            return true;
+        }
+        if p1
+            .key_exchange_auth_methods
+            .as_ref()
+            .is_some_and(|m| !m.contains(&suite.offered_auth_method))
+        {
+            let (reaction, label) = match &rx.unsupported_auth_method {
+                Some(r) => (r, "unsupported_auth_method"),
+                None => (&rx.no_proposal_chosen, "no_proposal_chosen"),
+            };
+            let dest = Dest::from_req(req);
+            self.v1_keyed_reaction(&dest, sa, reaction, label, out, &req.msg.header);
+            self.close(sa, CloseReason::Finished);
+            return false;
         }
         if !self.expensive_ok(req.now) {
             self.react(req, out, &rx.overload, "overload", ReactExtras::default());
-            return;
+            return true;
         }
         let Ok(kp) = dh::generate(suite.group, self.env.as_ref()) else {
-            return;
+            return true;
         };
         let Ok(shared) = kp.agree(&g_xi) else {
             self.protocol_anomaly(
@@ -996,7 +1080,7 @@ impl Responder {
                 "invalid_key_exchange",
                 ReactExtras::default(),
             );
-            return;
+            return true;
         };
         let nr_b = self.random(p1.nonce_len);
         // Main mode chooses the key before the identity is known: by peer address.
@@ -1008,6 +1092,7 @@ impl Responder {
             .and_then(|i| self.persona.nat_traversal.v1_variants.get(i))
             .map(|v| v.response_vendor_id.clone());
         let mut ctx = self.v1_ctx(req, sa.key.r_spi, natt, suite.hash, &vids, &notifies);
+        ctx.auth_method = Some(suite.offered_auth_method);
         ctx.ke = Some(&kp.public);
         ctx.nonce = Some(&nr_b);
         ctx.natt_vid = natt_vid.as_deref();
@@ -1025,7 +1110,7 @@ impl Responder {
             length: 0,
         };
         let Some(bytes) = build::plain(header, payloads) else {
-            return;
+            return true;
         };
         if let Some(st) = sa.v1.as_mut() {
             st.g_xi = g_xi;
@@ -1042,6 +1127,7 @@ impl Responder {
             self.arm_retransmit(sa, req.now.saturating_add(delay), ResponseKind::V1MainKe);
         }
         out.outcome = "main_ke_sent".into();
+        true
     }
 
     /// Decrypts a phase-1 body with `iv`; returns the payloads and the last ciphertext block.
@@ -1237,16 +1323,16 @@ impl Responder {
             };
             self.emit_credential(&conn, &credential, Some(false), Vec::new());
             self.protocol_anomaly(req, V1, ProtocolAnomaly::DecryptionFailed);
+            let broken = req.msg.encrypted_v1.as_ref().is_some_and(|c| {
+                c.is_empty() || c.len().checked_rem(st.suite.encr.block_len()) != Some(0)
+            });
             sa.v1 = Some(st);
             let dest = Dest::from_req(req);
-            self.v1_keyed_reaction(
-                &dest,
-                sa,
-                &rx.decryption_failed,
-                "decryption_failed",
-                out,
-                h,
-            );
+            let (reaction, label) = match &rx.bad_ciphertext_length {
+                Some(r) if broken => (r, "bad_ciphertext_length"),
+                _ => (&rx.decryption_failed, "decryption_failed"),
+            };
+            self.v1_keyed_reaction(&dest, sa, reaction, label, out, h);
             if persona
                 .ikev1
                 .as_ref()
@@ -1687,11 +1773,20 @@ impl Responder {
         out: &mut Out,
         req_header: &Header,
     ) {
+        // A refusal after the proposal was chosen may carry a hash of nothing.
+        let random_hash = match reaction {
+            Reaction::NotifyV1(spec) if spec.random_hash => sa
+                .v1
+                .as_ref()
+                .map(|st| self.random(st.suite.hash.output_len())),
+            _ => None,
+        };
         let ctx = ElemCtx {
             peer: Some(dest.peer),
             local: Some(dest.local),
             i_spi: sa.key.i_spi,
             r_spi: sa.key.r_spi,
+            hash_v1: random_hash.as_deref(),
             ..ElemCtx::default()
         };
         let mut hdr = req_header.clone();
@@ -1719,6 +1814,9 @@ impl Responder {
                 } else {
                     format!("reaction:{label}:withheld")
                 };
+                if let Some((wire, _)) = sent {
+                    sa.set_last_response(wire);
+                }
             }
         }
     }

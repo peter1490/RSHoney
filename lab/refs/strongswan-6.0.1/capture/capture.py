@@ -1633,6 +1633,747 @@ def _drain_after(self, got):
 V1Session.drain_after = _drain_after
 
 
+# --- Follow-up groups -------------------------------------------------------------------------
+# Repeated requests, unprotected messages, protected messages that are wrong, MOBIKE and
+# configuration requests, every IKEv2 payload type, IKEv1 authentication methods and stray
+# payloads.
+
+def again(rec, conn, note="the same bytes again", wait=2.0, session=None):
+    """Sends the last datagram sent once more, from `conn`."""
+    last = next(s for s in reversed(rec.steps) if s["dir"] == "send")
+    conn.send(bytes.fromhex(last["hex"]), note)
+    replies = []
+    r = conn.recv(wait)
+    while r is not None:
+        replies.append(r)
+        r = conn.recv(0.15)
+    if session is not None and replies:
+        decoded = session.open_replies(replies)
+        if decoded is not None:
+            rec.plain("recv", decoded)
+    return replies
+
+
+def sealed_raw(v, exch, msgid, first, plain, flags=0x08):
+    """An SK message around exactly `plain` (the padding and its length byte included)."""
+    suite, keys = v.suite, v.keys
+    iv = os.urandom(16)
+    tag = INTEGS[suite.integ][2]
+    plen = 4 + len(iv) + len(plain) + tag
+    hdr = header(v.spi_i, v.spi_r, SK, 0x20, exch, flags, msgid, 28 + plen)
+    body = hdr + struct.pack("!BBH", first, 0, plen) + iv
+    if plain:
+        body += cbc(keys.ei, iv, plain, True)
+    h = INTEGS[suite.integ][0]
+    return body + prf(h, keys.ai, body)[:tag]
+
+
+def send_and_open(v, data, note, wait=2.0):
+    v.c.send(data, note)
+    replies = []
+    r = v.c.recv(wait)
+    while r is not None:
+        replies.append(r)
+        r = v.c.recv(0.15)
+    if replies:
+        decoded = v.open_replies(replies)
+        if decoded is not None:
+            v.rec.plain("recv", decoded)
+    return replies
+
+
+def cp_payload(cfg_type, *attributes):
+    body = b"".join(struct.pack("!HH", a, 0) for a in attributes)
+    return struct.pack("!B3x", cfg_type) + body
+
+
+CP = 47
+CHILD_REKEY = [(SA2, sa2([(1, 3, b"\x11\x22\x33\x44", ESP_AES256_SHA256)])),
+               (NONCE2, bytes(32)),
+               (TSI, ts_payload([("0.0.0.0", "255.255.255.255")])),
+               (TSR, ts_payload([("10.20.0.1", "10.20.0.254")]))]
+MISMATCH = (("192.168.200.1", "192.168.200.9"),)
+
+
+@group("v2-followup")
+def v2_followup(run):
+    def keyed(sid, about, fn, **session):
+        run.scenario(sid, about, lambda rec: fn(rec, V2Session(rec, **session)))
+
+    def established(sid, about, fn, **auth):
+        def f(rec, v):
+            v.auth(child=False, **auth)
+            fn(rec, v)
+        keyed(sid, about, f)
+
+    def probe_alive(v, note="empty INFORMATIONAL afterwards"):
+        v.request(37, [], note=note)
+
+    def dup_info(rec, v):
+        v.request(37, [], note="empty INFORMATIONAL")
+        again(rec, v.c, session=v)
+        again(rec, v.c, session=v)
+        probe_alive(v)
+
+    established("dup-info-after-auth", "an INFORMATIONAL request repeated twice", dup_info)
+
+    def dup_child(rec, v):
+        v.request(36, CHILD_REKEY, note="CREATE_CHILD_SA")
+        again(rec, v.c, session=v)
+        probe_alive(v)
+
+    established("dup-child-after-auth", "a CREATE_CHILD_SA request repeated", dup_child)
+
+    def dup_early(rec, v):
+        v.request(37, [], note="INFORMATIONAL before IKE_AUTH")
+        again(rec, v.c, session=v)
+        v.auth(child=False)
+
+    keyed("dup-info-before-auth", "an INFORMATIONAL before IKE_AUTH, repeated", dup_early)
+
+    def clear_auth(rec, v):
+        data = message(v.spi_i, v.spi_r, v.auth_payloads(child=False), 0x20, 35, 0x08, 1)
+        send_and_open(v, data, "in the clear", wait=1.5)
+        v.auth(child=False, msgid=1)
+
+    keyed("auth-in-clear", "IKE_AUTH not encrypted, then encrypted", clear_auth)
+
+    def clear_info(rec, v):
+        send_and_open(v, message(v.spi_i, v.spi_r, [], 0x20, 37, 0x08, v.next_id),
+                      "in the clear", wait=1.5)
+        send_and_open(v, message(v.spi_i, v.spi_r, [(DELETE2, struct.pack("!BBH", 1, 0, 0))],
+                                 0x20, 37, 0x08, v.next_id), "in the clear", wait=1.5)
+        probe_alive(v)
+
+    established("info-in-clear", "INFORMATIONAL not encrypted to an established SA", clear_info)
+
+    def flags(value):
+        def f(rec, v):
+            v.request(35, v.auth_payloads(child=False), msgid=1, flags=value,
+                      note="IKE_AUTH with flags %#x" % value)
+            v.auth(child=False, msgid=1)
+        return f
+
+    keyed("auth-no-initiator-flag", "IKE_AUTH without the initiator flag", flags(0x00))
+    keyed("auth-response-flag", "IKE_AUTH with the response flag", flags(0x28))
+
+    esp_delete = [(DELETE2, struct.pack("!BBH", 3, 4, 1) + b"\xde\xad\xbe\xef")]
+
+    def delete_esp(rec, v):
+        v.request(37, esp_delete, note="delete of an ESP SA")
+        probe_alive(v)
+
+    established("info-delete-esp", "a delete payload naming an ESP SPI", delete_esp)
+
+    def delete_ike(rec, v):
+        v.delete()
+        probe_alive(v)
+
+    established("info-delete-ike", "a delete payload for the IKE SA", delete_ike)
+
+    def notify(data, crit=0):
+        def f(rec, v):
+            v.request(37, [(data[0], data[1], crit)], note="INFORMATIONAL", wait=1.5)
+            probe_alive(v)
+        return f
+
+    established("info-auth-failed", "N(AUTHENTICATION_FAILED) received",
+                notify((NOTIFY2, notify2(24))))
+    established("info-initial-contact", "a status notify received",
+                notify((NOTIFY2, notify2(16384))))
+    established("info-unknown-notify", "an unknown error notify received",
+                notify((NOTIFY2, notify2(9999))))
+    established("info-malformed", "a notify of one byte", notify((NOTIFY2, b"\x00")))
+    established("info-critical-unknown", "an unknown critical payload",
+                notify((200, b"abcd"), 0x80))
+    established("info-unknown", "an unknown payload", notify((200, b"abcd")))
+
+    def cookie2(rec, v):
+        v.request(37, [(NOTIFY2, notify2(16401, bytes(range(16))))], note="COOKIE2")
+        v.request(37, [(NOTIFY2, notify2(16401, b"\xaa" * 40)),
+                       (NOTIFY2, notify2(16401, b"\xbb" * 8))], note="two COOKIE2")
+        v.request(37, [(NOTIFY2, notify2(16401, b""))], note="empty COOKIE2")
+        probe_alive(v)
+
+    established("info-cookie2", "the return routability check of MOBIKE", cookie2,
+                extra=[(NOTIFY2, notify2(16396))])
+    established("info-cookie2-nomobike", "COOKIE2 without MOBIKE", cookie2)
+
+    def bad_pad(rec, v):
+        send_and_open(v, sealed_raw(v, 37, v.next_id, 0, bytes(15) + b"\xff"), "bad padding")
+        v.next_id += 1
+        probe_alive(v)
+
+    established("sk-bad-pad", "a pad length beyond the plaintext", bad_pad)
+
+    def empty_sk(rec, v):
+        send_and_open(v, sealed_raw(v, 37, v.next_id, 0, b""), "no plaintext")
+        v.next_id += 1
+        probe_alive(v)
+
+    established("sk-empty", "an encrypted payload with no plaintext", empty_sk)
+
+    def odd_block(rec, v):
+        d = v.seal(37, [], v.next_id)
+        # Cut one byte of the ciphertext and recompute the checksum.
+        tag = INTEGS[v.suite.integ][2]
+        body = bytearray(d[:-tag - 1])
+        body[24:28] = struct.pack("!I", len(body) + tag)
+        body[30:32] = struct.pack("!H", len(body) + tag - 28)
+        mac = prf(INTEGS[v.suite.integ][0], v.keys.ai, bytes(body))[:tag]
+        send_and_open(v, bytes(body) + mac, "not a whole block")
+        probe_alive(v, "the same message ID again")
+
+    established("sk-bad-block", "a ciphertext that is not a whole block", odd_block)
+
+    def fragment_numbers(number, total, note):
+        def f(rec, v):
+            first, body = chain(v.auth_payloads(child=False))
+            d = sk_seal(v.suite, v.keys, True, v.hdr(35, 1), first if number == 1 else 0, body,
+                        (number, total))
+            send_and_open(v, d, note)
+            v.auth(child=False, msgid=1)
+        return f
+
+    keyed("frag-total-zero", "a fragment of zero", fragment_numbers(1, 0, "fragment total 0"))
+    keyed("frag-number-over", "fragment 3 of 2",
+          fragment_numbers(3, 2, "fragment number above the total"))
+    keyed("frag-number-zero", "fragment 0 of 2",
+          fragment_numbers(0, 2, "fragment number 0"))
+
+    def many_fragments(n):
+        def f(rec, v):
+            first, body = chain(v.auth_payloads(child=False))
+            size = -(-len(body) // n)
+            parts = [body[i:i + size] for i in range(0, len(body), size)]
+            assert len(parts) <= n
+            parts += [b""] * (n - len(parts))
+            for i, part in enumerate(parts):
+                d = sk_seal(v.suite, v.keys, True, v.hdr(35, 1), first if i == 0 else 0, part,
+                            (i + 1, n))
+                v.c.send(d, "fragment")
+            replies = []
+            r = v.c.recv(3.0)
+            while r is not None:
+                replies.append(r)
+                r = v.c.recv(0.3)
+            if replies:
+                rec.plain("recv", v.open_replies(replies))
+        return f
+
+    for n in (20, 255, 256):
+        keyed("fragments-%d" % n, "IKE_AUTH in %d fragments" % n, many_fragments(n))
+
+    def with_auth(sid, about, then=None, **kw):
+        def f(rec, v):
+            v.auth(**kw)
+            if then:
+                then(v)
+        keyed(sid, about, f)
+
+    mobike = (NOTIFY2, notify2(16396))
+    cp4 = (CP, cp_payload(1, 1, 3))
+    cp6 = (CP, cp_payload(1, 8))
+    cpdns = (CP, cp_payload(1, 3))
+    cpset = (CP, cp_payload(3, 1))
+    stock = [(NOTIFY2, notify2(16384, b"", 1)), mobike, (NOTIFY2, notify2(16399)),
+             (NOTIFY2, notify2(16404)), (NOTIFY2, notify2(16417)), (NOTIFY2, notify2(16420))]
+    for sid, about, extra in [("mobike", "MOBIKE_SUPPORTED", [mobike]),
+                              ("cp-address", "a configuration request for an address", [cp4]),
+                              ("cp-address6", "a request for an IPv6 address", [cp6]),
+                              ("cp-dns", "a configuration request for DNS only", [cpdns]),
+                              ("cp-set", "a configuration set", [cpset]),
+                              ("mobike-cp", "MOBIKE and a configuration request", [mobike, cp4]),
+                              ("cp-mobike", "a configuration request and MOBIKE", [cp4, mobike]),
+                              ("stock-notifies", "what a stock client sends", stock),
+                              ("another-auth", "ANOTHER_AUTH_FOLLOWS",
+                               [(NOTIFY2, notify2(16404)), (NOTIFY2, notify2(16405))])]:
+        with_auth(sid, about, child=False, extra=extra)
+    with_auth("mobike-ts-mismatch", "MOBIKE, a child SA with disjoint selectors",
+              ts=MISMATCH, extra=[mobike])
+    with_auth("cp-ts-match", "a child SA and an address request", extra=[cp4])
+    with_auth("mobike-cp-ts-match", "a child SA, MOBIKE and an address request",
+              extra=[mobike, cp4])
+    with_auth("cp-ts-mismatch", "disjoint selectors and an address request", ts=MISMATCH,
+              extra=[cp4])
+    with_auth("another-auth-child", "ANOTHER_AUTH_FOLLOWS with a child SA", ts=MISMATCH,
+              extra=[(NOTIFY2, notify2(16404)), (NOTIFY2, notify2(16405))])
+    with_auth("mobike-cp-wrong-key", "MOBIKE, configuration and a wrong key", psk=b"nope",
+              child=False, extra=[mobike, cp4])
+
+
+@group("v2-stray")
+def v2_stray(run):
+    """Every IKEv2 payload type in IKE_SA_INIT, well-formed and not."""
+    ts = ts_payload([("0.0.0.0", "255.255.255.255")])
+    good = {33: sa2([DEFAULT2]), 34: ke2(14, bytes(range(256))), 35: id2(2, b"x.example"),
+            36: id2(2, b"x.example"), 37: b"\x04certificate", 38: b"\x04" + bytes(20),
+            39: b"\x02\0\0\0" + bytes(32), 40: bytes(32), 41: notify2(50000),
+            42: struct.pack("!BBH", 1, 0, 0), 43: b"vendor-id-x", 44: ts, 45: ts,
+            46: bytes(64), 47: cp_payload(1, 1), 48: b"\x02\x01\x00\x04", 49: b"abcd",
+            50: b"abcd", 51: b"abcd", 52: b"abcd",
+            53: struct.pack("!HH", 1, 1) + bytes(60), 54: b"abcd"}
+
+    def stray(sid, about, t, body):
+        run.scenario(sid, about, lambda rec: init_once(rec, extra=[(t, body)], wait=1.0))
+
+    for t in range(33, 55):
+        stray("good-%d" % t, "payload %d, well formed" % t, t, good[t])
+        stray("empty-%d" % t, "payload %d, empty" % t, t, b"")
+        stray("zeros-%d" % t, "payload %d, eight zero bytes" % t, t, bytes(8))
+    for t in (36, 39, 41, 47, 53):
+        stray("one-%d" % t, "payload %d, one byte" % t, t, b"\x01")
+    stray("skf-total-zero", "a fragment payload, total 0", 53, struct.pack("!HH", 1, 0) + bytes(60))
+    stray("skf-number-over", "a fragment payload, 3 of 2", 53,
+          struct.pack("!HH", 3, 2) + bytes(60))
+
+
+def raw_proposal(num, transforms, protocol=1, spi=b"", last=True):
+    """`transforms`: [(type, id, attribute bytes)]."""
+    body = b""
+    for i, (t, tid, attrs) in enumerate(transforms):
+        body += struct.pack("!BBHBBH", 0 if i + 1 == len(transforms) else 3, 0,
+                            8 + len(attrs), t, 0, tid) + attrs
+    return struct.pack("!BBHBBBB", 0 if last else 2, 0, 8 + len(spi) + len(body), num, protocol,
+                       len(spi), len(transforms)) + spi + body
+
+
+STD = [(1, 12, tv(14, 256)), (3, 12, b""), (2, 5, b""), (4, 14, b"")]
+
+
+@group("v2-first")
+def v2_first(run):
+    """What an IKE_SA_INIT may hold and still be answered."""
+    def first(sid, about, **kw):
+        kw.setdefault("wait", 1.0)
+        run.scenario(sid, about, lambda rec: init_once(rec, **kw))
+
+    def sa(sid, about, body):
+        first(sid, about, which=(), payloads=[(SA2, body), (KE2, ke2(14, DH(14).public)),
+                                              (NONCE2, os.urandom(32))])
+
+    for n in (20, 21):
+        first("vids-%d" % n, "%d vendor IDs" % n,
+              extra=[(43, b"vendor-%d" % i) for i in range(n)])
+    for n in (15, 16, 20, 21):
+        first("notifies-%d" % n, "%d notifies of its own" % n,
+              extra=[(NOTIFY2, notify2(50000 + i)) for i in range(n)])
+    sa("proposal-0", "proposal number 0", raw_proposal(0, STD))
+    sa("proposal-2", "a single proposal numbered 2", raw_proposal(2, STD))
+    sa("proposal-duplicate", "two proposals numbered 1",
+       raw_proposal(1, STD, last=False) + raw_proposal(1, STD))
+    sa("proposal-1-3", "proposals numbered 1 and 3",
+       raw_proposal(1, STD, last=False) + raw_proposal(3, STD))
+    for n in (4, 8, 16):
+        sa("spi-%d" % n, "an IKE proposal with a %d-byte SPI" % n,
+           raw_proposal(1, STD, spi=b"s" * n))
+    sa("keylen-twice", "two key lengths, 256 then 128",
+       raw_proposal(1, [(1, 12, tv(14, 256) + tv(14, 128))] + STD[1:]))
+    sa("keylen-twice-reversed", "two key lengths, 128 then 256",
+       raw_proposal(1, [(1, 12, tv(14, 128) + tv(14, 256))] + STD[1:]))
+    sa("keylen-long-form", "a key length in the long form",
+       raw_proposal(1, [(1, 12, tlv(14, struct.pack("!H", 256)))] + STD[1:]))
+    sa("transforms-240", "240 transforms",
+       raw_proposal(1, [(1, 1000 + i, b"") for i in range(236)] + STD))
+    for n in (0, 4, 19, 21):
+        first("natd-%d" % n, "a NAT detection hash of %d bytes" % n, which=(),
+              extra=[(NOTIFY2, notify2(16388, bytes(n)))])
+    for sid, data in [("sighash-sha1", struct.pack("!H", 1)), ("sighash-empty", b""),
+                      ("sighash-odd", b"\x00\x02\x00"), ("sighash-unknown", struct.pack("!H", 77)),
+                      ("sighash-sha2-256", struct.pack("!H", 2)),
+                      ("sighash-identity", struct.pack("!H", 5))]:
+        first(sid, "SIGNATURE_HASH_ALGORITHMS " + data.hex(), which=(),
+              extra=[(NOTIFY2, notify2(16431, data))])
+
+
+@group("v1-followup")
+def v1_followup(run):
+    """Authentication methods, stray payloads and unusual first messages."""
+    def s(sid, about, fn):
+        run.scenario(sid, about, fn)
+
+    methods = (list(range(0, 13)) + [64220, 64221, 64222, 64223, 64224] +
+               [65000, 65001, 65002, 65003, 65004, 65005, 65006, 65007, 65008, 65009, 65010, 65535])
+
+    def first(sid, about, **kw):
+        kw.setdefault("wait", 1.0)
+        s(sid, about, lambda rec: v1_first(rec, **kw))
+
+    def send_mm3(v, extra=()):
+        v.dh = DH(v.group)
+        v.ni = os.urandom(32)
+        payloads = [(KE1, v.dh.public), (NONCE1, v.ni)] + list(extra)
+        v.send(message(v.cky_i, v.cky_r, payloads, 0x10, 2, 0), "MM3")
+        got = []
+        r = v.recv(1.5)
+        while r is not None:
+            got.append(r)
+            r = v.recv(0.3)
+        return got
+
+    def am1(v, sa_body, extra=(), note="AM1"):
+        v.dh = DH(14)
+        v.ni = os.urandom(32)
+        ident = struct.pack("!BBH", 11, 0, 0) + b"northwind-partners"
+        pl = [(SA1, sa_body), (KE1, v.dh.public), (NONCE1, v.ni), (ID1, ident)] + list(extra)
+        v.send(message(v.cky_i, bytes(8), pl, 0x10, 4, 0), note)
+        r = v.recv(1.0)
+        while r is not None:
+            r = v.recv(0.3)
+
+    for m in methods:
+        first("mm1-auth-%d" % m, "main mode offering method %d" % m,
+              transforms=[attrs1("aes256", "sha1", m, 14)])
+
+        def mm3(rec, m=m):
+            v = V1Session(rec, auth=m)
+            v.mm1()
+            send_mm3(v)
+        s("mm3-auth-%d" % m, "a key exchange after method %d was chosen" % m, mm3)
+        s("am1-auth-%d" % m, "aggressive mode offering method %d" % m,
+          lambda rec, m=m: am1(V1Session(rec), sa1([attrs1("aes256", "sha1", m, 14)])))
+
+    for hsh in ("sha256", "sha512"):
+        def mm3(rec, hsh=hsh):
+            v = V1Session(rec, auth=4, hsh=hsh)
+            v.mm1()
+            send_mm3(v)
+        s("mm3-auth-4-%s" % hsh, "an unsupported method with %s" % hsh, mm3)
+
+    def again_after_refusal(rec):
+        v = V1Session(rec, auth=4)
+        v.mm1()
+        send_mm3(v)
+        again(rec, v.c, wait=1.0)
+
+    s("mm3-auth-4-again", "the refused key exchange repeated", again_after_refusal)
+
+    for a, b in [(4, 1), (1, 4), (2, 1), (1, 2), (64221, 1), (1, 64221), (0, 1), (1, 0),
+                 (4, 3), (3, 4)]:
+        trs = [attrs1("aes256", "sha1", a, 14), attrs1("aes256", "sha1", b, 14)]
+
+        def mm3(rec, trs=trs):
+            v = V1Session(rec)
+            v.mm1(trs)
+            send_mm3(v)
+        s("mm3-auth-%d-then-%d" % (a, b), "two transforms, methods %d and %d" % (a, b), mm3)
+        s("am1-auth-%d-then-%d" % (a, b), "aggressive mode, methods %d then %d" % (a, b),
+          lambda rec, trs=trs: am1(V1Session(rec), sa1(trs)))
+
+    # The methods that need signature keys, read with pre-shared keys.
+    for m in (3, 10, 11, 64221, 65005, 65006):
+        def mm5(rec, m=m):
+            v = V1Session(rec, auth=m)
+            v.mm1()
+            v.mm3()
+            v.mm5()
+        s("mm5-auth-%d" % m, "message 5 under pre-shared keys for method %d" % m, mm5)
+
+    for n in (0, 15):
+        def odd(rec, n=n):
+            v = V1Session(rec)
+            v.mm1()
+            v.mm3()
+            v.c.send(message(v.cky_i, v.cky_r, [], 0x10, 2, 1) if n == 0 else
+                     header(v.cky_i, v.cky_r, 5, 0x10, 2, 1, 0, 28 + n) + bytes(n), "MM5")
+            v.drain(1.5)
+        s("mm5-length-%d" % n, "message 5 with an encrypted body of %d bytes" % n, odd)
+
+    bodies = {1: sa1([DEF1]), 4: bytes(range(256)), 5: b"\x02\0\0\0x.example",
+              6: b"\x04certificate", 7: b"\x04" + bytes(20), 8: bytes(20), 9: bytes(64),
+              10: bytes(range(32)), 11: struct.pack("!IBBH", 1, 1, 0, 16),
+              12: struct.pack("!IBBH", 1, 1, 0, 1) + bytes(8), 13: b"vendor-x",
+              14: b"\x01\0\0\0", 20: bytes(20), 21: b"abcd", 130: bytes(20), 132: b"\0\1\1\0abcd",
+              200: b"abcd", 2: b"abcd", 15: b"abcd"}
+    for t, body in bodies.items():
+        first("mm1-stray-%d" % t, "payload %d in message 1" % t, extra=[(t, body)])
+
+        def mm3(rec, t=t, body=body):
+            v = V1Session(rec)
+            v.mm1()
+            send_mm3(v, extra=[(t, body)])
+        s("mm3-stray-%d" % t, "payload %d in message 3" % t, mm3)
+        s("am1-stray-%d" % t, "payload %d in aggressive message 1" % t,
+          lambda rec, t=t, body=body: am1(V1Session(rec), sa1([DEF1]), extra=[(t, body)]))
+
+    for n in (20, 21):
+        first("mm1-vids-%d" % n, "%d vendor IDs" % n,
+              vids=[b"vendor-%d" % i for i in range(n)])
+    for n in (10, 11, 20, 21):
+        first("mm1-notifies-%d" % n, "%d notifications" % n,
+              extra=[(11, struct.pack("!IBBH", 1, 1, 0, 30000 + i)) for i in range(n)])
+
+    def cookie_zero(rec):
+        c = rec.conn()
+        c.exchange(v1_msg1(bytes(8), sa1([DEF1])), wait=1.0)
+
+    s("mm1-initiator-cookie-zero", "an initiator cookie of zero", cookie_zero)
+
+    def other_port(rec):
+        c = rec.conn()
+        c.exchange(v1_msg1(os.urandom(8), sa1([DEF1])), wait=1.0)
+        other = rec.conn()
+        data = next(s for s in reversed(rec.steps) if s["dir"] == "send")["hex"]
+        other.send(bytes.fromhex(data), "the same bytes from another port")
+        # The answer to that goes to the first port: read it there at once, so that its time
+        # is the time it was sent.
+        c.recv(1.0)
+        other.recv(1.0)
+        again(rec, c, wait=1.0)
+
+    s("mm1-other-port", "message 1 repeated from another source port", other_port)
+
+    for tid in (0, 3, 255):
+        first("mm1-transform-id-%d" % tid, "transform ID %d" % tid,
+              sa=sa1([DEF1], ids=[tid]))
+    first("mm1-keylen-0", "AES with key length 0",
+          transforms=[tv(1, 7) + tv(14, 0) + tv(2, 2) + tv(4, 14) + tv(3, 1)])
+    first("mm1-life-8byte", "a life duration of eight bytes",
+          transforms=[tv(1, 7) + tv(14, 256) + tv(2, 2) + tv(4, 14) + tv(3, 1) + tv(11, 1) +
+                      tlv(12, struct.pack("!Q", 5000000000))])
+    first("mm1-proposal-protocol-0", "a proposal for protocol 0", sa=sa1([DEF1], proto=0))
+    first("mm1-sa-without-proposal", "an SA of DOI and situation only",
+          sa=struct.pack("!II", 1, 1))
+
+
+@group("v1-xauth-followup")
+def v1_xauth_followup(run):
+    """XAUTH and mode config. Needs a fresh instance: addresses are handed out in order."""
+    def cfg_request(v, msgid, attributes, note):
+        v.cfg(msgid, 1, 0x1234, [(a, b"") for a in attributes], note)
+        v.drain(2.0)
+
+    def signed_in(rec, **kw):
+        v = V1Session(rec)
+        got = v.main()
+        v.xauth(got, mode_config=False, **kw)
+        return v
+
+    def first_address(rec):
+        v = signed_in(rec)
+        cfg_request(v, 0x0101, (1, 3), "mode-config request")
+        cfg_request(v, 0x0102, (1, 3), "a second mode-config request")
+
+    run.scenario("cfg-first", "the first client asks twice", first_address)
+
+    def second_address(rec):
+        v = signed_in(rec)
+        cfg_request(v, 0x0201, (3, 4), "mode-config request for name servers only")
+        cfg_request(v, 0x0202, (13,), "mode-config request for a netmask only")
+        cfg_request(v, 0x0203, (1,), "mode-config request for an address only")
+        cfg_request(v, 0x0204, (1, 1, 3, 1), "mode-config request with the address thrice")
+
+    run.scenario("cfg-second", "the second client", second_address)
+
+    def before_done(rec):
+        v = V1Session(rec)
+        got = v.main()
+        v.quick("quick mode before the XAUTH reply")
+        v.xauth(got, mode_config=False)
+        cfg_request(v, 0x0301, (1, 3), "mode-config request")
+
+    run.scenario("quick-before-xauth", "quick mode while XAUTH is pending", before_done)
+
+    def reply_twice(rec):
+        v = V1Session(rec)
+        got = v.main()
+        req = [g for g in got if g["header"]["exchange"] == 6]
+        msgid = req[-1]["header"]["msgid"]
+        attr = parse_cfg(bytes.fromhex([p for p in req[-1]["plain"] if p["type"] == ATTR1][0]["body"]))
+        v.cfg(msgid, 2, attr["identifier"], [(16521, b"jsmith"), (16522, b"Northwind2026!")],
+              "XAUTH reply")
+        v.drain(2.0)
+        again(rec, v.c, wait=1.5)
+
+    run.scenario("xauth-reply-again", "the XAUTH reply repeated", reply_twice)
+
+    def mm5_twice(rec):
+        v = V1Session(rec)
+        v.mm1()
+        v.mm3()
+        v.mm5()
+        again(rec, v.c, note="MM5 again", wait=1.5)
+
+    run.scenario("mm5-again", "message 5 repeated once XAUTH has started", mm5_twice)
+
+    def kept(rec):
+        v = signed_in(rec)
+        v.quick("quick mode after XAUTH")
+        v.dpd(1)
+        v.dpd(2, "R-U-THERE again")
+
+    run.scenario("quick-then-dpd", "is the SA still there after a refused quick mode", kept)
+
+
+@group("v2-cookie-hold")
+def v2_cookie_hold(run):
+    """How long cookies stay demanded, and what is looked at first. Needs a fresh stock
+    instance; about forty seconds."""
+    def hold(rec):
+        start = time.monotonic()
+
+        def at(seconds):
+            time.sleep(max(0.0, seconds - (time.monotonic() - start)))
+
+        for _ in range(3):
+            init_once(rec, wait=1.0)
+        init_once(rec, wait=1.0)
+        init_once(rec, nonce=b"\x01", wait=1.0)
+        init_once(rec, extra=[(200, b"abcd", 0x80)], wait=1.0)
+        init_once(rec, which=(), payloads=[(SA2, sa2([DEFAULT2])), (NONCE2, os.urandom(32))],
+                  wait=1.0)
+        at(27.0)
+        init_once(rec, wait=1.0)
+        at(35.0)
+        init_once(rec, wait=1.0)
+        at(38.5)
+        init_once(rec, wait=1.0)
+
+    run.scenario("hold", "after the threshold is no longer met", hold)
+
+
+@group("v1-edges")
+def v1_edges(run):
+    """Delete payloads in phase-1 messages, and the numbers and SPIs of a chosen proposal."""
+    s = run.scenario
+    delete = struct.pack("!IBBH", 1, 1, 16, 1) + bytes(16)
+
+    def first(sid, about, **kw):
+        kw.setdefault("wait", 1.0)
+        s(sid, about, lambda rec: v1_first(rec, **kw))
+
+    def drain(v):
+        r = v.recv(1.5)
+        while r is not None:
+            r = v.recv(0.3)
+
+    def mm3_delete(rec):
+        v = V1Session(rec)
+        v.mm1()
+        v.dh = DH(v.group)
+        v.ni = os.urandom(32)
+        payloads = [(KE1, v.dh.public), (NONCE1, v.ni), (DELETE1, delete)]
+        v.send(message(v.cky_i, v.cky_r, payloads, 0x10, 2, 0), "MM3")
+        drain(v)
+
+    def am1(v, sa_body, extra=()):
+        v.dh = DH(14)
+        v.ni = os.urandom(32)
+        ident = struct.pack("!BBH", 11, 0, 0) + b"northwind-partners"
+        pl = [(SA1, sa_body), (KE1, v.dh.public), (NONCE1, v.ni), (ID1, ident)] + list(extra)
+        v.send(message(v.cky_i, bytes(8), pl, 0x10, 4, 0), "AM1")
+        drain(v)
+
+    first("mm1-delete", "a delete payload in message 1", extra=[(DELETE1, delete)])
+    s("mm3-delete", "a delete payload in message 3", mm3_delete)
+    s("am1-delete", "a delete payload in aggressive message 1",
+      lambda rec: am1(V1Session(rec), sa1([DEF1]), [(DELETE1, delete)]))
+    for n in (1, 3, 4, 5, 7, 8, 9, 12, 16):
+        first("spi-%d" % n, "a proposal SPI of %d bytes" % n,
+              sa=sa1([DEF1], spi=bytes(range(0x61, 0x61 + n))))
+    first("spi-4-low-byte", "a 4-byte SPI with one bit set", sa=sa1([DEF1], spi=b"\0\0\0\x01"))
+    first("spi-8-zero", "an 8-byte SPI of zeros", sa=sa1([DEF1], spi=bytes(8)))
+    for n in (0, 200):
+        first("proposal-number-%d" % n, "proposal number %d" % n, sa=sa1([DEF1], pnum=n))
+        first("transform-number-%d" % n, "transform number %d" % n, sa=sa1([DEF1], tnums=[n]))
+    s("am1-numbers-and-spi", "aggressive mode, numbers of zero and a long SPI",
+      lambda rec: am1(V1Session(rec), sa1([DEF1], pnum=0, tnums=[0], spi=b"abcdefgh" * 2)))
+    for g in (17, 18, 28, 29):
+        first("group-%d" % g, "only group %d" % g, transforms=[attrs1("aes256", "sha1", 1, g)])
+    first("two-groups", "a transform with group 2 and then group 14", transforms=[
+        tv(1, 7) + tv(14, 256) + tv(2, 2) + tv(4, 2) + tv(4, 14) + tv(3, 1)])
+
+
+@group("v2-edges")
+def v2_edges(run):
+    """Encrypted payloads judged before their checksum, fragments after authentication, and the
+    spelling of the responder's name."""
+    def keyed(sid, about, fn):
+        run.scenario(sid, about, lambda rec: fn(rec, V2Session(rec)))
+
+    def raw(v, kind, exch, msgid, first, body):
+        """A message whose encrypted payload holds exactly `body`."""
+        h = v.hdr(exch, msgid)
+        return (h[:16] + bytes([kind]) + h[17:24] + struct.pack("!I", 32 + len(body))
+                + struct.pack("!BBH", first, 0, 4 + len(body)) + body)
+
+    def before_auth(kind, body):
+        def f(rec, v):
+            send_and_open(v, raw(v, kind, 35, 1, IDI, body), "raw", wait=1.0)
+            v.auth(child=False, msgid=1)
+        return f
+
+    def after_auth(kind, body):
+        def f(rec, v):
+            v.auth(child=False)
+            send_and_open(v, raw(v, kind, 37, v.next_id, 0, body), "raw", wait=1.0)
+            v.request(37, [], note="liveness", wait=1.0)
+        return f
+
+    def noise(number, total):
+        return struct.pack("!HH", number, total) + os.urandom(48)
+
+    cases = [("empty-sk", "an SK payload with nothing in it", SK, b""),
+             ("empty-skf", "an SKF payload with nothing in it", SKF, b""),
+             ("skf-three-bytes", "an SKF payload of 3 bytes", SKF, b"\0\1\0"),
+             ("skf-no-data", "fragment 1 of 1 without data", SKF, struct.pack("!HH", 1, 1)),
+             ("skf-over", "fragment 3 of 2, not authentic", SKF, noise(3, 2)),
+             ("skf-total-zero", "a fragment of zero, not authentic", SKF, noise(1, 0)),
+             ("skf-noise", "fragment 1 of 2, not authentic", SKF, noise(1, 2))]
+    for sid, about, kind, body in cases:
+        keyed("before-" + sid, about + ", before IKE_AUTH", before_auth(kind, body))
+        keyed("after-" + sid, about + ", after IKE_AUTH", after_auth(kind, body))
+
+    def fragmented(what, inner):
+        def f(rec, v):
+            v.auth(child=False, extra=[(NOTIFY2, notify2(16396))])
+            first, body = chain(inner)
+            half = (len(body) + 1) // 2
+            for i, part in enumerate([body[:half], body[half:]]):
+                d = sk_seal(v.suite, v.keys, True, v.hdr(37, v.next_id), first if i == 0 else 0,
+                            part, (i + 1, 2))
+                v.c.send(d, "%s fragment %d" % (what, i + 1))
+            r = v.c.recv(1.0)
+            if r is not None:
+                rec.plain("recv", v.open_replies([r]))
+            v.request(37, [], note="liveness", wait=1.0)
+        return f
+
+    keyed("fragmented-delete", "a delete in two fragments after IKE_AUTH",
+          fragmented("delete", [(DELETE2, struct.pack("!BBH", 1, 0, 0))]))
+
+    def child(payloads):
+        def f(rec, v):
+            v.auth(child=False)
+            v.request(36, payloads, note="incomplete CREATE_CHILD_SA")
+            v.request(37, [], note="liveness", wait=1.0)
+        return f
+
+    child_sa = (SA2, sa2([(1, 3, b"abcd", ESP_AES256_SHA256)]))
+    for sid, about, payloads in [("child-empty", "nothing", []),
+                                 ("child-sa-only", "no nonce", [child_sa]),
+                                 ("child-nonce-only", "no SA", [(NONCE2, bytes(range(32)))])]:
+        keyed(sid, "a CREATE_CHILD_SA request with " + about, child(payloads))
+
+    def named(rec, v):
+        v.auth(child=False, idr=(2, b"VPN.Northwind-Trading.EXAMPLE"))
+
+    keyed("idr-other-case", "IDr in other letters than the responder's", named)
+
+    for sid, about, idtype, identity in [
+            ("id-other-case", "the identity in other letters", 3,
+             b"JSmith@NorthWind-Trading.EXAMPLE"),
+            ("id-bare-suffix", "nothing before the domain", 3, b"@northwind-trading.example"),
+            ("id-not-utf8", "a local part that is not text", 3,
+             b"j\xffsmith@northwind-trading.example"),
+            ("id-trailing-nul", "a NUL after the domain", 3,
+             b"jsmith@northwind-trading.example\0"),
+            ("id-as-fqdn", "the address sent as an FQDN", 2, b"jsmith@northwind-trading.example")]:
+        def who(rec, v, idtype=idtype, identity=identity):
+            v.auth(child=False, idtype=idtype, identity=identity)
+        keyed(sid, about, who)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", required=True)

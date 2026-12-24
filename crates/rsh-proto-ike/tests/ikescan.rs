@@ -292,7 +292,7 @@ async fn ike_scan_prints_the_same_about_the_engine_as_about_the_reference() {
 
     let mut failures = Vec::new();
     let all = cases();
-    assert_eq!(all.len(), 10, "cases.tsv");
+    assert_eq!(all.len(), 16, "cases.tsv");
     for (name, args) in all {
         let engine = against_engine(&net, &name, |port| {
             let mut c = vec!["ike-scan".to_owned()];

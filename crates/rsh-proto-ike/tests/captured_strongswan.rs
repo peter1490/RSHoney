@@ -123,6 +123,31 @@ fn ikev2_cookies_and_half_open_limits() {
     replay_group("v2-cookie-rules", &[]);
 }
 
+/// Every IKEv2 payload type in IKE_SA_INIT, well-formed and not, and unusual counts, sizes
+/// and numbers in a first request.
+#[test]
+fn ikev2_first_request_variations() {
+    replay_group("v2-stray", &[]);
+    replay_group("v2-first", &[]);
+}
+
+#[test]
+fn ikev2_cookies_stay_demanded_for_a_while() {
+    replay_group("v2-cookie-hold", &[]);
+}
+
+/// Authentication methods, payloads that do not belong, and odd SA payloads of IKEv1.
+#[test]
+fn ikev1_message_variations() {
+    replay_group("v1-followup", &[]);
+}
+
+/// Delete payloads in phase-1 messages, and the numbers and SPIs of the chosen proposal.
+#[test]
+fn ikev1_delete_payloads_and_proposal_numbers() {
+    replay_group("v1-edges", &[]);
+}
+
 #[test]
 fn ikev1_main_mode_offers() {
     // Camellia is not computed (see `NOT_COMPUTED`).
@@ -157,20 +182,28 @@ fn conversations() -> &'static [transcript::Scenario] {
             "probes",
             "v1-aggr",
             "v1-aggr-noaggr",
+            "v1-edges",
             "v1-flood",
+            "v1-followup",
             "v1-main",
             "v1-main-full",
             "v1-timers",
             "v1-timers-am",
             "v1-timers-mm4",
             "v1-timers-xauth",
+            "v1-xauth-followup",
             "v2-auth",
             "v2-cookie",
+            "v2-cookie-hold",
             "v2-cookie-rules",
             "v2-duplicate",
+            "v2-edges",
             "v2-errors",
+            "v2-first",
+            "v2-followup",
             "v2-init",
             "v2-natt",
+            "v2-stray",
             "v2-timers",
         ]
         .iter()

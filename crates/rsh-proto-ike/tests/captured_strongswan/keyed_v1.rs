@@ -295,7 +295,7 @@ impl Run<'_> {
         let wire = &step.bytes[skip..];
         let h = head(wire).expect("header");
         let encrypted = h.flags & 1 != 0;
-        let d = if step.note == "MM5 again" {
+        let d = if step.note == "MM5 again" || step.note == "the same bytes again" {
             self.last.clone()
         } else if !encrypted && h.next == 132 {
             unreachable!("fragments are handled together")
@@ -609,9 +609,14 @@ fn group_of_len(public: usize) -> Option<DhGroup> {
 
 /// Replays one scenario; `timed` lets the engine's timers run between and after the steps.
 fn run(s: &Scenario, seed: u64, timed: bool) -> Vec<String> {
+    run_on(Engine::new(persona_for(&s.target), seed), s, seed, timed).0
+}
+
+/// As [`run`], on a responder that may already hold exchanges; returns it for the next one.
+fn run_on(engine: Engine, s: &Scenario, seed: u64, timed: bool) -> (Vec<String>, Engine) {
     let mut r = Run {
         s,
-        engine: Engine::new(persona_for(&s.target), seed),
+        engine,
         peer: Peer::default(),
         group: DhGroup::from_id(14).expect("group"),
         seed,
@@ -670,7 +675,7 @@ fn run(s: &Scenario, seed: u64, timed: bool) -> Vec<String> {
             head(extra)
         ));
     }
-    r.problems
+    (r.problems, r.engine)
 }
 
 fn report(problems: Vec<String>) {
@@ -689,6 +694,22 @@ fn main_mode_xauth_and_mode_config() {
     let mut problems = Vec::new();
     for (i, s) in all.iter().enumerate() {
         problems.extend(run(s, 0x0100 + i as u64, false));
+    }
+    report(problems);
+}
+
+/// Configuration requests, quick mode before and after XAUTH, and repeated messages, all
+/// against one responder: the address a client is given depends on who holds one.
+#[test]
+fn xauth_follow_ups() {
+    let all = load("v1-xauth-followup");
+    assert!(all.len() >= 6);
+    let mut engine = Engine::new(persona_for(&all[0].target), 0x0901);
+    let mut problems = Vec::new();
+    for (i, s) in all.iter().enumerate() {
+        let (found, next) = run_on(engine, s, 0x0900 + i as u64, false);
+        problems.extend(found);
+        engine = next;
     }
     report(problems);
 }

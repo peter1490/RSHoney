@@ -5,6 +5,12 @@ default	-M
 offer-aes256	-M --trans=7/256,2,1,14
 offer-3des	-M --trans=5,2,1,14
 offer-refused	-M --trans=7/256,1,1,2
+auth-10	-M --trans=7/256,2,10,14
+auth-11	-M --trans=7/256,2,11,14
+auth-64221	-M --trans=7/256,2,64221,14
+auth-64222	-M --trans=7/256,2,64222,14
+auth-65006	-M --trans=7/256,2,65006,14
+aggressive-auth-64221	-M --aggressive --id=northwind-partners --idtype=11 --trans=7/256,2,64221,14 --dhgroup=14
 aggressive	-M --aggressive --id=northwind-partners --idtype=11 --trans=7/256,2,1,14 --dhgroup=14
 aggressive-unknown-id	-M --aggressive --id=nobody --idtype=11 --trans=7/256,2,1,14 --dhgroup=14
 ikev2	-M --ikev2

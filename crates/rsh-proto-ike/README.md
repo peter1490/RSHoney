@@ -107,7 +107,7 @@ The persona is strict serde (`deny_unknown_fields`) and YAML or JSON. In YAML, e
   - `main_final_response`: the main-mode message 6 template (`identification` and `hash` are required);
   - `version`, `flags`, `payload_header_byte`: the transaction-exchange headers (exchange 6, `HASH(1), ATTR`);
   - the messages `request` (`cfg_type` 1), `on_reject` and `on_accept` (`cfg_type` 3, XAUTH_STATUS), and an optional `mode_config_reply` (`cfg_type` 2). Each message has `cfg_type`, `reserved`, `identifier` (`random`, `echo`, `!fixed n`), and `attributes` `{attr_type, value: !short n | !hex … | !text …}`;
-  - `finally`: the reaction to whatever comes after (quick mode, a second request), after which the exchange closes;
+  - `finally`: the reaction to whatever comes after (quick mode, a second request), after which the exchange closes unless `keep_after_finally` is set and the user was accepted;
   - `after_rejected_phase_1` (default `false`): run XAUTH even when the farm's policy rejected the phase-1 proof, so that the user name and password are still captured from an initiator that holds the group key (one whose proof is wrong gets `auth_rejected`).
 
   The flow: main mode first sends message 6. Then come the XAUTH request, the reply (captured), the farm's verdict, the status set, and the initiator's acknowledgement. If the user was accepted and `mode_config_reply` is set, the initiator's mode-config request is captured and answered. The flow ends with `finally`.
@@ -149,11 +149,18 @@ The persona is strict serde (`deny_unknown_fields`) and YAML or JSON. In YAML, e
 | `ikev1.psk`, `ikev2.auth.psk` entries | `id_type`, `suffix` | the identification type a key needs; a domain suffix |
 | `ikev1` | `unknown_identity: !notify_v1 {…}`, `xauth.after_rejection`, `padding.v1_pad_when_aligned` | |
 | `ikev2` | `nonce_i_len`, `require_initial_header`, `reject_repeated_payloads`, `reject_other_transform_types`, `reject_transform_count_mismatch`, `reject_bad_inner_chain`, `silent_sa_init_payloads`, `invalid_sa_init_payloads`, `accept_zero_shared_secret` | request checks and their exceptions |
-| `ikev2.sa_response` | `key_length: only` | only the key-length attribute comes back |
-| `ikev2.cookies` | `per_source_at_least`, `time_prefix`, `accept_trailing_bytes`, `first_payload_only`, `before_validation` | cookie demand and format |
-| `ikev2.auth` | `require_responder_id_match`, `established_lifetime_ms` | |
-| conditions | `!client_vendor_id_prefix`, `child_sa_requested` | |
-| reactions | `!delete_v1`, `mirror_initiator_flag`, `responder_spi: echo_or_generated`; v1 `missing_payload`, `unencrypted_auth`, `wrong_protocol`, `aggressive_rejected`, `aggressive_accepted`; v2 `invalid_key_exchange`, `early_child_sa`, `established_child_sa`, `missing_identity` | |
+| `ikev2.sa_response` | `key_length: only`, `only_short` | only the key-length attribute comes back; `only_short`: the first one, in the short form |
+| `ikev2.cookies` | `per_source_at_least`, `time_prefix`, `accept_trailing_bytes`, `first_payload_only`, `before_validation`, `hold_ms` | cookie demand and format; how long a source stays asked after it last met the threshold |
+| `ikev2.auth` | `require_responder_id_match`, `responder_id_ignore_case`, `established_lifetime_ms`; `psk` entries `ignore_case` | identities compared in either case; the initiator's spelling of the responder's name is sent back |
+| `ikev1` | `first_message_rules`, `key_exchange_rules`, `aggressive_rules` | payload types ignored, refused, or limited in number |
+| `ikev1` | `ignore_zero_initiator_cookie`, `reserved_protocol_is_no_proposal`, `key_exchange_auth_methods`, `duplicate_first_any_port` | first-message checks; methods message 3 can follow; the IKEv1 override of the top-level field |
+| `ikev1.transforms`, `ikev1.sa_response` | `any_transform_id`; `zero_number_as`, `spi_echo`, `key_length_zero_is_absent`, `long_lifetime_truncated` | how odd numbers, SPIs, key lengths and lifetimes come back |
+| `ikev1.xauth` | `address_pool` (attribute value `pool_address`), `mode_config_for`, `repeat_mode_config`, `early_quick_mode`, `keep_after_finally` | per-client addresses, per-attribute replies, repeated requests, quick mode before and after XAUTH |
+| `ikev2` | `sa_init_limits`, `proposal_rules`, `notify_data_rules` | payload counts, proposal numbers and SPI sizes, notification data lengths |
+| `ikev2` | `require_request_flags`, `close_on_invalid_request`, `refuse_empty_encrypted`, `create_child_sa_required`, `informational_echo`, `informational_close` | requests inside an IKE SA |
+| `ikev2.fragmentation` | `ignore_when_established`, `refuse_impossible_unverified` | fragments after authentication; fragments judged without a checksum |
+| conditions | `!client_vendor_id_prefix`, `child_sa_requested`, `!auth_notify`, `!config_request`, `!client_hash_algorithm`, `!auth_method`, `!none_of` | what the request held |
+| reactions | `!delete_v1`, `mirror_initiator_flag`, `responder_spi: echo_or_generated`, `random_hash`; v1 `missing_payload`, `unencrypted_auth`, `wrong_protocol`, `aggressive_rejected`, `aggressive_accepted`, `unsupported_auth_method`, `unexpected_payload`, `bad_ciphertext_length`; v2 `invalid_key_exchange`, `early_child_sa`, `established_child_sa`, `missing_identity`, `unprotected_in_sa` | |
 
 A persona's `auth_shared_key` in `ikev2.auth.on_accept` is sent only when the initiator proved the configured key, and is then made with that key.
 
@@ -247,13 +254,13 @@ cargo fmt --check
 | `proptests` | Arbitrary and mutated input; no panic, bounded actions and state |
 | `udp` | The reference driver on loopback sockets |
 | `signature` | Certificates built in the test: valid, wrong key, intermediate, chains through a non-CA or beyond a path length, expired, none, garbage, another anchor; method 14 (DER, `r ‖ s`, unknown algorithm); IKEv1 ECDSA's HASH_I; arbitrary certificates and signatures (property); `ke_reserved` |
-| `captured_strongswan` | The captured conversations of strongSwan 6.0.1, replayed and compared (below); changed copies of them never panic |
+| `captured_strongswan` | The captured conversations of strongSwan 6.0.1, replayed and compared (below): offers, odd and malformed first messages, authentication, repeated and unreadable requests, fragments, XAUTH follow-ups, cookie timing; changed copies of them never panic |
 | `ikescan` | ike-scan and psk-crack print the same about the engine as about the reference (Linux and Docker; `SKIPPED` otherwise) |
 | `interop` | A real strongSwan initiator (see below) |
 
 ## Captured persona: strongSwan 6.0.1 (Debian 13)
 
-`tests/fixtures/captured-strongswan-6.0.1/` holds the persona, 439 captured conversations and the output of ike-scan against the reference; `PROVENANCE.md` there names the capture behind every value, lists the assumed ones and the known differences. The reference is `lab/refs/strongswan-6.0.1/`.
+`tests/fixtures/captured-strongswan-6.0.1/` holds the persona, 828 captured conversations and the output of ike-scan against the reference; `PROVENANCE.md` there names the capture behind every value, lists the assumed ones and the known differences. The reference is `lab/refs/strongswan-6.0.1/`.
 
 - `cargo test --test captured_strongswan`: the client's datagrams are sent to the engine at the captured times; header fields, payload order, types, critical bits and bodies are compared (SPIs, key exchange values, nonces, NAT detection hashes and cookies masked). Exchanges under keys (IKE_AUTH, main mode, XAUTH, mode-config, aggressive-mode message 3, IKEv1 fragments, DPD answers) are driven by a client that derives the keys of the run. Retransmissions must be due within 100 ms of the reference's.
 - `cargo test --test ikescan`: default, offered-transform, aggressive-mode and IKEv2 probes, `--showbackoff` and `psk-crack`, run in a container on an internal network of the test's own; outputs must be equal after removing addresses, cookies, message identifiers, hashes and times, and backoff delays within 0.5 s. About 90 s. Needs the client image:
@@ -301,11 +308,12 @@ This is alpine 3.22 with strongSwan 5.9.14, about 36 MB. The test passes `tests/
 
 ## Known gaps
 
-- **Against the captured strongSwan:** AES-CCM, AES-GCM with 8- and 12-byte tags, Camellia and groups 30 and 32 are not computed (offers of only these are refused); the responder holds no private key, so certificate authentication is always refused; no child SA is created; the responder answers dead peer detection and does not start it.
+- **Against the captured strongSwan:** AES-CCM, AES-GCM with 8- and 12-byte tags, Camellia and groups 30 and 32 are not computed (offers of only these are refused, mixed offers answered with the next computed one); the responder holds no private key, so certificate authentication is always refused; no child SA is created, traffic selectors are not evaluated and the IKE SA cannot be rekeyed; the responder answers dead peer detection and does not start it. The full list is in the fixtures' `PROVENANCE.md`.
+- The default `Limits` drop one source's datagrams beyond a burst of 40 (decryptions beyond 64); a reference under test may take more, such as 255 fragments at once.
 - **IKEv1 coverage:**
   - DSS (method 2) and the RSA-encryption methods (4, 5) are not verified;
   - a persona cannot accept signature methods and aggressive mode at once (the responder would have to sign in AM2), so enabling main-mode signatures turns aggressive-mode PSK capture off for that persona;
-  - XAUTH follows pre-shared-key phase 1 only (no hybrid or signature XAUTH); no quick mode, by design. The initiator's quick mode request is reported as an `UnsupportedExchange` anomaly and gets the `finally` reaction;
+  - XAUTH follows pre-shared-key phase 1 only (no hybrid or signature XAUTH); no quick mode, by design. The initiator's quick mode request is reported as an `UnsupportedExchange` anomaly and gets the `early_quick_mode` reaction before XAUTH is done and the `finally` reaction after it;
 - **IKEv2 coverage:**
   - the responder never signs its own AUTH; certificate requests (CERTREQ) are not matched against anchors; chain checks are names, signatures, validity period and the CA constraints above (no name constraints, revocation or extended key usage); only X.509 signature certificates (encoding 4) are decoded, others make the attempt `malformed`. Verification spends one expensive-work token; over budget, the attempt is not verified and the farm's policy decides as before;
   - a fragment whose `Total Fragments` differs from the first one's discards the reassembly; RFC 7383 §2.6 would start again with the larger total;
