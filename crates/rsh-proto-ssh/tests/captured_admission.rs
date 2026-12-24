@@ -82,10 +82,13 @@ impl Replay {
 /// How a connection of an experiment's `kind` ends.
 fn outcome(kind: Option<&str>) -> Outcome {
     match kind {
-        Some("password-wrong" | "publickey-unknown") => Outcome::AuthFailed,
+        Some("password-wrong" | "publickey-unknown" | "password-nouser") => Outcome::AuthFailed,
         Some("password-right") => Outcome::Authenticated,
-        // `none` reaches no check; the others only connect.
-        Some("none" | "kex-only") | None => Outcome::NoAuth,
+        // `none`, a key for no account and a password change reach no check; the others only
+        // connect.
+        Some("none" | "kex-only" | "publickey-nouser" | "password-change") | None => {
+            Outcome::NoAuth
+        }
         Some(other) => panic!("unknown kind {other}"),
     }
 }
@@ -178,6 +181,9 @@ fn penalties_match_the_reference() {
         "success",
         "grace-parallel",
         "grace",
+        "publickey-nouser",
+        "password-nouser",
+        "password-change",
     ] {
         let lines = experiment(name);
         let mut failures = Vec::new();
@@ -189,7 +195,7 @@ fn penalties_match_the_reference() {
         assert!(explained, "{name} at no phase: {failures:#?}");
         replayed += lines.len();
     }
-    assert!(replayed >= 117, "{replayed} lines");
+    assert!(replayed >= 178, "{replayed} lines");
 }
 
 /// The refused connection is sent the reference's line.

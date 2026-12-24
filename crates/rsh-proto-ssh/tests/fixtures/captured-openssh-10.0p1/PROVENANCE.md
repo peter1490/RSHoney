@@ -1,6 +1,6 @@
 # Provenance: `captured-openssh-10.0p1`
 
-`persona.yaml`, `probe-views.json`, `corpus-replay.json`, `sftp-exchanges.json`,
+`persona.yaml`, `probe-views.json`, `gap-views.json`, `corpus-replay.json`, `sftp-exchanges.json`,
 `scp-transcripts.json`, `close-orders.json` and the files of the "Sessions of 2026-12-23 and
 2026-12-24" below were all read from captures of one reference, built from the same pinned
 inputs. None of them was written from memory.
@@ -130,7 +130,8 @@ data flows depends on when it writes the data on; the engine's one threshold
 
 ## Field by field
 
-Evidence names refer to `probe-views.json` scenarios (S:) and `corpus-replay.json` probes (C:).
+Evidence names refer to `probe-views.json` and `gap-views.json` scenarios (S:) and
+`corpus-replay.json` probes (C:).
 
 | Field | Value | Evidence |
 |---|---|---|
@@ -292,16 +293,19 @@ Same Dockerfile and package versions, built on an x86_64 Linux host (kernel 6.18
 2026-12-23T18:42:21Z), `openssh-server 1:10.0p1-7+deb13u4`, `libssl3t64 3.5.9-1~deb13u1`,
 `libpam-modules 1.7.0-5`, `bash 5.2.37`, Debian 13.8. Scenarios are those of
 `src/probe/conversations.rs`, run with `cargo run --example lab_probe -- --target ... --out DIR
---reps N --scenario NAME`, and merged with `probe_views.py probe-views.json add DIR`.
+--reps N --scenario NAME`, and merged with `probe_views.py gap-views.json add DIR`. The
+scenarios of these two days are in `gap-views.json`: each needs a server set up for it (files,
+a directory for sockets, an authorised key), so whoever replays `probe-views.json` against a
+server of its own is not asked for them.
 
 This host has no IPv6 loopback in the containers: `::1` and `localhost` forwards behave as on
 the earlier arm64 captures only where noted, and the earlier values were not overwritten.
 
 | What | Server it was captured from | Files |
 |---|---|---|
-| `user-*` (12 repetitions of the three password orders), `close-while-*`, `eof-close-*`, `rekey-*`, `window-*`, `data-before-*`, `socket-forward-*`, `direct-streamlocal-*`, `stray-method-*` | the lab reference (`lab/up.sh openssh-10.0p1`, port 18120) | `probe-views.json` |
-| `user-*-publickey*` | a second container of the image with the probe's public key (Ed25519, seed of 32 bytes `0x5a`) in `jsmith`'s `authorized_keys` | `probe-views.json` |
-| `gssapi-*` with stock configuration | the same container | `probe-views.json` |
+| `user-*` (12 repetitions of the three password orders), `close-while-*`, `eof-close-*`, `rekey-*`, `window-*`, `data-before-*`, `socket-forward-*`, `direct-streamlocal-*`, `stray-method-*` | the lab reference (`lab/up.sh openssh-10.0p1`, port 18120) | `gap-views.json` |
+| `user-*-publickey*` | a second container of the image with the probe's public key (Ed25519, seed of 32 bytes `0x5a`) in `jsmith`'s `authorized_keys` | `gap-views.json` |
+| `gssapi-*` with stock configuration | the same container | `gap-views.json` |
 | `gssapi-*` with `GSSAPIAuthentication yes`, without and then with `/etc/krb5.keytab` (made with `ktutil`: `host/nwt-bastion01@NORTHWIND-TRADING.EXAMPLE` and `host/nwt-bastion01.northwind-trading.example@NORTHWIND-TRADING.EXAMPLE`, `aes256-cts-hmac-sha1-96`, mode 0600) | the same container | `gssapi-nokeytab-views.json`, `gssapi-views.json` |
 | `ssh -v` with an authorised key: the "key options" DEBUG after success, once for each publickey request the key matched (two for a query and a signed request) | a third copy, `ssh` in the container | `auth.publickey.accepted_key_debug` |
 | hard links over SFTP (`fs.protected_hardlinks` 1), `scp -f` with 39 bracket expressions in the POSIX locale | the lab reference with `/srv/rsh-shared` (root's, mode 0666) | `sftp-links.json`, `scp-classes.json` (`capture_more.py`) |
@@ -368,6 +372,49 @@ Still different (captured, not modelled):
 - an exchange of GSSAPI tokens for a mechanism the persona lists ends in a failure after the
   first token; the reference's further rounds need a KDC of its realm;
 - the order of EOF and `exit-status` at the end of a session remains the reference's race (below).
+
+### A second pass on 2026-12-24 (after review)
+
+Same image (ID above), a container of it on a Docker network without a route out, `jsmith` with
+the probe's public key, `/tmp/rsh-download` (29 bytes of text) and `/tmp/rsh-large` (200000
+zero bytes) made in it for the `scp` scenarios, and a second container with
+`RSHLAB_PENALTY_EXEMPT` empty for the penalties. 36 scenarios were added to `gap-views.json`
+with `probe_views.py ... add` (none that was there before changed):
+
+| Scenarios (3 to 5 repetitions each, `close-after-sftp-request` 35) | What the reference did |
+|---|---|
+| `close-while-writing-later`, `-stderr`, `-then-exit`, `close-while-exiting`, `close-then-requests-while-sleeping`, `close-then-signal-while-sleeping`, `signal-while-sleeping` | after a client's CLOSE the program's first write ends it (`exit-signal` PIPE, CLOSE); a program that writes nothing ends by itself (`exit-status`); meanwhile channel requests are answered and a `signal` is delivered |
+| `close-while-scp-download`, `-upload`, `-download-large`, `close-after-input-for-cat`, `close-after-sftp-request`, `scp-upload-eof-midway`, `scp-download-eof-unanswered` | `scp` ends with status 1 when its input ends; a sink mid-file first sends `\x01scp: Broken pipe`; a source whose output still filled the pipe is ended by PIPE; `sftp-server` ended with status 0 in 29 of 35 runs and by PIPE in 6 |
+| `window-used-up-*`, `window-zero-*`, `window-one-to-spare` | output that uses the window to the last byte gets no EOF or CLOSE until the window is opened; one byte to spare gets both |
+| `window-excess-*` | data past the window is passed to the program up to 10 per cent of the 2 MiB window (209715 bytes) past it; one byte more ends the connection; an empty data message starts the count again |
+| `user-role-style-*` | `user/role:style` is a user, a role and a style |
+| `direct-streamlocal-*` | a NUL, a cut open or one that stops after its path ends the connection; a relative path reaches the forward of the same path under `/`; when the far end refuses, EOF comes at once and CLOSE only after the client's EOF, data or CLOSE |
+
+Besides the scenarios:
+
+- **Memory.** A client that alternates data past the window with empty data messages is taken
+  without end as far as the window rule goes. A channel whose program does not read took
+  134283264 bytes (128 MiB and 64 KiB) of that pattern; 1 KiB more ended the connection with no
+  DISCONNECT (`sshd`'s log: "append data: insufficient buffer space"). Hence
+  `connection.window_overrun.buffer_bytes: 134217728`.
+- **Penalties** (`capture_penalties.py`, kinds `publickey-nouser`, `password-nouser` and
+  `password-change`, paramiko 5.1.0, one restart of the server per experiment, from one host
+  address). A signed request for an account that does not exist costs what `none` costs (refused
+  at the 20th connection, admitted after 17.9 s), a password for one what a wrong password costs
+  (8th, 18.9 s), a refused password change what `none` costs (30th, 16.9 s). `auth.accounts` is
+  the reference's `/etc/passwd`.
+- **Empty password** (paramiko, `PermitEmptyPasswords no`): refused after 6 to 17 ms for
+  `jsmith`, `root` and a name without account, a wrong password after 2.1 to 3.8 s. Hence
+  `auth.refuse_empty_password`.
+- **`scp` bracket expressions** (`bash 5.2.37` of the image): a backslash quotes a character in a
+  bracket expression (`[a\-z]` is `a`, `-` or `z`), and a negated set that ends in an
+  equivalence class matches nothing (`[![=a=]]`, `[^:[=a=]]`), one followed by another item does
+  not.
+
+Still different after this pass, besides what is listed below: data past window, pipe and grace
+for a program that reads late is dropped where the reference passes it on; a program's output
+beyond the window waits in the engine, not in a pipe, so its status can come early; the
+`PIPE` ending of `sftp-server` in one run of six is not reproduced.
 
 ## Known reference variability
 

@@ -1,4 +1,6 @@
-"""Puts `lab_probe` captures into `probe-views.json`, which `captured_openssh.rs` replays.
+"""Puts `lab_probe` captures into a views fixture, which `captured_openssh.rs` replays:
+`probe-views.json`, or `gap-views.json` for scenarios that need a server set up for them
+(`rsh-farm` replays the former against its own shell and files).
 
     cargo run --example lab_probe -- --target 127.0.0.1:18120 --out DIR --reps 10 \
         --scenario NAME ...

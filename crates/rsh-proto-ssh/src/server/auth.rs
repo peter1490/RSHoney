@@ -98,31 +98,32 @@ fn keyboard_attempt(pending: KbdPending, raw: &[Vec<u8>], secret_prompt: usize) 
     }
 }
 
-/// What a request offers, as far as it can be read, for one the server ends the connection
-/// on before weighing it.
-/// The account and the style of a user name: the role is cut off first, then the style
-/// (`None`: there is no style, or the persona knows no suffixes).
+/// The account and the style of a user name: the role is cut off first, then the style is
+/// looked for in what is left and, when there is none there, in the role (`None`: there is
+/// no style, or the persona knows no suffixes).
 fn split_user_name(name: &[u8], suffixes: Option<UserNameSuffixes>) -> (&[u8], Option<&[u8]>) {
     let Some(x) = suffixes else {
         return (name, None);
     };
-    let before = |s: &[u8], c: char| {
+    // What comes before the first `c` of `s`, and what follows it.
+    fn cut(s: &[u8], c: char) -> Option<(&[u8], &[u8])> {
         let mut b = [0u8; 4];
         let needle = c.encode_utf8(&mut b).as_bytes();
-        s.windows(needle.len())
-            .position(|w| w == needle)
-            .map(|i| (i, needle.len()))
-    };
-    let without_role = before(name, x.role).map_or(name, |(i, _)| name.get(..i).unwrap_or(name));
-    match before(without_role, x.style) {
-        Some((i, n)) => (
-            without_role.get(..i).unwrap_or(without_role),
-            without_role.get(i.saturating_add(n)..),
+        let at = s.windows(needle.len()).position(|w| w == needle)?;
+        Some((s.get(..at)?, s.get(at.checked_add(needle.len())?..)?))
+    }
+    let (user, role) = cut(name, x.role).map_or((name, None), |(u, r)| (u, Some(r)));
+    match cut(user, x.style) {
+        Some((account, style)) => (account, Some(style)),
+        None => (
+            user,
+            role.and_then(|r| cut(r, x.style)).map(|(_, style)| style),
         ),
-        None => (without_role, None),
     }
 }
 
+/// What a request offers, as far as it can be read, for one the server ends the connection
+/// on before weighing it.
 fn offered_attempt(username: &str, service: &str, method: &str, mut r: Reader<'_>) -> Attempt {
     let mut attempt = Attempt {
         method: method.to_owned(),
@@ -579,7 +580,6 @@ impl Session {
                         )
                         .await;
                 };
-                self.auth.attempted |= offered("password");
                 let password = self.c_string("the password", password, &mut bad_nul);
                 let new_password = if change {
                     r.string().ok().map(|p| {
@@ -591,17 +591,22 @@ impl Session {
                 };
                 password_change_cut = change && new_password.is_none();
                 let refused_change = change && persona.auth.refuse_password_change;
+                let refused_empty = persona.auth.refuse_empty_password && password.is_empty();
+                // A change the server does not support, or cannot read, is refused before
+                // anybody looks at the password.
+                self.auth.attempted |=
+                    offered("password") && !refused_change && !password_change_cut;
                 Attempt {
                     method: method.clone(),
                     service,
                     credential: base("password", secret_from_bytes(password)),
-                    persona_ok: offered("password") && !refused_change,
+                    persona_ok: offered("password") && !refused_change && !refused_empty,
                     with_signature: None,
                     signature: None,
                     new_password,
                     responses: Vec::new(),
                     query: None,
-                    work: !refused_change,
+                    work: !refused_change && !refused_empty,
                     invalid_service,
                     certificate: None,
                     security_key: None,
@@ -648,7 +653,10 @@ impl Session {
                     && !matches!(parsed_cert, Some(None))
                     && (userkey::VERIFIABLE.contains(&alg_s.as_str())
                         || accepted_algs.contains(&alg_s));
-                self.auth.attempted |= offered("publickey") && alg_ok && publickey_readable;
+                let accounts = &persona.auth.accounts;
+                let account_exists = accounts.is_empty() || accounts.contains(&account);
+                self.auth.attempted |=
+                    offered("publickey") && alg_ok && publickey_readable && account_exists;
                 if !has_sig {
                     let cert_ok = match &parsed_cert {
                         None => true,
@@ -792,7 +800,9 @@ impl Session {
                         r.string().ok()?,
                     ))
                 })();
-                self.auth.attempted |= offered("hostbased");
+                let accounts = &persona.auth.accounts;
+                self.auth.attempted |=
+                    offered("hostbased") && (accounts.is_empty() || accounts.contains(&account));
                 let mut credential = base("hostbased", CapturedSecret::None);
                 let mut claim = None;
                 let mut signature = None;

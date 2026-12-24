@@ -124,6 +124,16 @@ async fn main() {
             .unwrap_or(0);
         let fs = reference::reference_fs(now);
         reference::add_probe_files(&fs, now);
+        // What the probe scenarios name besides: a directory for sockets and the files two
+        // `scp` captures had made.
+        let node = |node, mode| memfs::Entry::new(node, mode);
+        fs.insert("/tmp", node(memfs::Node::Dir, 0o1777));
+        let download = memfs::Node::File(b"rsh probe file for downloads\n".to_vec());
+        fs.insert("/tmp/rsh-download", node(download, 0o644));
+        fs.insert(
+            "/tmp/rsh-large",
+            node(memfs::Node::File(vec![0; 200_000]), 0o644),
+        );
         services = services.with_file_system(fs.clone()).with_file_sink(fs);
     }
     let handler: Arc<dyn rsh_proto_ssh::SshHandler> = Arc::new(services);

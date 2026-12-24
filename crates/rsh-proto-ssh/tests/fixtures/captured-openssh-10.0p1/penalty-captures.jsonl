@@ -135,3 +135,67 @@
 {"src": 108, "n": 3, "closed_after": 122.1, "sent": "", "t": 366.252}
 {"src": 108, "after": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 366.558}
 {"src": 108, "expired_after": 0.31, "t": 366.867}
+{"experiment": "publickey-nouser"}
+{"src": 111, "kind": "publickey-nouser", "n": 1, "result": "admitted", "data": "", "t": 0.096}
+{"src": 111, "kind": "publickey-nouser", "n": 2, "result": "admitted", "data": "", "t": 0.23}
+{"src": 111, "kind": "publickey-nouser", "n": 3, "result": "admitted", "data": "", "t": 0.358}
+{"src": 111, "kind": "publickey-nouser", "n": 4, "result": "admitted", "data": "", "t": 0.53}
+{"src": 111, "kind": "publickey-nouser", "n": 5, "result": "admitted", "data": "", "t": 0.666}
+{"src": 111, "kind": "publickey-nouser", "n": 6, "result": "admitted", "data": "", "t": 0.81}
+{"src": 111, "kind": "publickey-nouser", "n": 7, "result": "admitted", "data": "", "t": 0.946}
+{"src": 111, "kind": "publickey-nouser", "n": 8, "result": "admitted", "data": "", "t": 1.122}
+{"src": 111, "kind": "publickey-nouser", "n": 9, "result": "admitted", "data": "", "t": 1.237}
+{"src": 111, "kind": "publickey-nouser", "n": 10, "result": "admitted", "data": "", "t": 1.358}
+{"src": 111, "kind": "publickey-nouser", "n": 11, "result": "admitted", "data": "", "t": 1.495}
+{"src": 111, "kind": "publickey-nouser", "n": 12, "result": "admitted", "data": "", "t": 1.63}
+{"src": 111, "kind": "publickey-nouser", "n": 13, "result": "admitted", "data": "", "t": 1.762}
+{"src": 111, "kind": "publickey-nouser", "n": 14, "result": "admitted", "data": "", "t": 1.895}
+{"src": 111, "kind": "publickey-nouser", "n": 15, "result": "admitted", "data": "", "t": 2.026}
+{"src": 111, "kind": "publickey-nouser", "n": 16, "result": "admitted", "data": "", "t": 2.15}
+{"src": 111, "kind": "publickey-nouser", "n": 17, "result": "admitted", "data": "", "t": 2.286}
+{"src": 111, "kind": "publickey-nouser", "n": 18, "result": "admitted", "data": "", "t": 2.462}
+{"src": 111, "kind": "publickey-nouser", "n": 19, "result": "admitted", "data": "", "t": 2.599}
+{"src": 111, "kind": "publickey-nouser", "n": 20, "result": "refused", "data": "Not allowed at this time\r\n", "t": 2.65}
+{"src": 111, "expired_after": 17.85, "t": 20.503}
+{"experiment": "password-nouser"}
+{"src": 112, "kind": "password-nouser", "n": 1, "result": "admitted", "data": "", "t": 2.865}
+{"src": 112, "kind": "password-nouser", "n": 2, "result": "admitted", "data": "", "t": 5.785}
+{"src": 112, "kind": "password-nouser", "n": 3, "result": "admitted", "data": "", "t": 8.709}
+{"src": 112, "kind": "password-nouser", "n": 4, "result": "admitted", "data": "", "t": 11.617}
+{"src": 112, "kind": "password-nouser", "n": 5, "result": "admitted", "data": "", "t": 14.517}
+{"src": 112, "kind": "password-nouser", "n": 6, "result": "admitted", "data": "", "t": 17.425}
+{"src": 112, "kind": "password-nouser", "n": 7, "result": "admitted", "data": "", "t": 20.369}
+{"src": 112, "kind": "password-nouser", "n": 8, "result": "refused", "data": "Not allowed at this time\r\n", "t": 20.42}
+{"src": 112, "expired_after": 18.85, "t": 39.267}
+{"experiment": "password-change"}
+{"src": 113, "kind": "password-change", "n": 1, "result": "admitted", "data": "", "t": 0.436}
+{"src": 113, "kind": "password-change", "n": 2, "result": "admitted", "data": "", "t": 0.908}
+{"src": 113, "kind": "password-change", "n": 3, "result": "admitted", "data": "", "t": 1.394}
+{"src": 113, "kind": "password-change", "n": 4, "result": "admitted", "data": "", "t": 1.87}
+{"src": 113, "kind": "password-change", "n": 5, "result": "admitted", "data": "", "t": 2.343}
+{"src": 113, "kind": "password-change", "n": 6, "result": "admitted", "data": "", "t": 2.795}
+{"src": 113, "kind": "password-change", "n": 7, "result": "admitted", "data": "", "t": 3.255}
+{"src": 113, "kind": "password-change", "n": 8, "result": "admitted", "data": "", "t": 3.712}
+{"src": 113, "kind": "password-change", "n": 9, "result": "admitted", "data": "", "t": 4.183}
+{"src": 113, "kind": "password-change", "n": 10, "result": "admitted", "data": "", "t": 4.7}
+{"src": 113, "kind": "password-change", "n": 11, "result": "admitted", "data": "", "t": 5.168}
+{"src": 113, "kind": "password-change", "n": 12, "result": "admitted", "data": "", "t": 5.654}
+{"src": 113, "kind": "password-change", "n": 13, "result": "admitted", "data": "", "t": 6.13}
+{"src": 113, "kind": "password-change", "n": 14, "result": "admitted", "data": "", "t": 6.629}
+{"src": 113, "kind": "password-change", "n": 15, "result": "admitted", "data": "", "t": 7.119}
+{"src": 113, "kind": "password-change", "n": 16, "result": "admitted", "data": "", "t": 7.626}
+{"src": 113, "kind": "password-change", "n": 17, "result": "admitted", "data": "", "t": 8.147}
+{"src": 113, "kind": "password-change", "n": 18, "result": "admitted", "data": "", "t": 8.668}
+{"src": 113, "kind": "password-change", "n": 19, "result": "admitted", "data": "", "t": 9.17}
+{"src": 113, "kind": "password-change", "n": 20, "result": "admitted", "data": "", "t": 9.629}
+{"src": 113, "kind": "password-change", "n": 21, "result": "admitted", "data": "", "t": 10.144}
+{"src": 113, "kind": "password-change", "n": 22, "result": "admitted", "data": "", "t": 10.633}
+{"src": 113, "kind": "password-change", "n": 23, "result": "admitted", "data": "", "t": 11.124}
+{"src": 113, "kind": "password-change", "n": 24, "result": "admitted", "data": "", "t": 11.618}
+{"src": 113, "kind": "password-change", "n": 25, "result": "admitted", "data": "", "t": 12.116}
+{"src": 113, "kind": "password-change", "n": 26, "result": "admitted", "data": "", "t": 12.569}
+{"src": 113, "kind": "password-change", "n": 27, "result": "admitted", "data": "", "t": 13.031}
+{"src": 113, "kind": "password-change", "n": 28, "result": "admitted", "data": "", "t": 13.53}
+{"src": 113, "kind": "password-change", "n": 29, "result": "admitted", "data": "", "t": 14.018}
+{"src": 113, "kind": "password-change", "n": 30, "result": "refused", "data": "Not allowed at this time\r\n", "t": 14.069}
+{"src": 113, "expired_after": 16.89, "t": 30.961}

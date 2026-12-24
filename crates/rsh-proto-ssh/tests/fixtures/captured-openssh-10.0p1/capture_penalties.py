@@ -4,18 +4,21 @@ lines of `penalty-captures.jsonl`, which `tests/captured_admission.rs` replays.
 The reference is the lab's `openssh-10.0p1` image started with `RSHLAB_PENALTY_EXEMPT` empty on a
 network of its own; this runs in a second container of that network which has python3 with
 paramiko 5.1.0, the addresses `PREFIX100` to `PREFIX250` added to its interface, and an Ed25519
-key the server does not know in `/tmp/unknown_key`:
+key the server does not know in `/tmp/unknown_key` (or where `RSH_UNKNOWN_KEY` says):
 
     capture_penalties.py SERVER PREFIX EXPERIMENT...
 
 `PREFIX` is the network's address up to the host number. Restart the server first, so that no
 penalty is left over; the captured file holds `authfail noauth none-only publickey banner-only
 success grace-parallel maxstartups authed-frees`, in this order, and then `grace` from a second
-run against a server started again.
+run against a server started again, and then `publickey-nouser`, `password-nouser` and
+`password-change`, each against a server started again. With `-` for `PREFIX` the connections
+come from this host's one address, which is all that one experiment needs.
 """
-import json, socket, sys, threading, time
+import json, os, socket, sys, threading, time
 import paramiko
 
+KEY = os.environ.get("RSH_UNKNOWN_KEY", "/tmp/unknown_key")
 SERVER = sys.argv[1]
 NET = sys.argv[2]
 T0 = time.monotonic()
@@ -29,7 +32,8 @@ def note(**kw):
 def sock(src, timeout=10):
     s = socket.socket()
     s.settimeout(timeout)
-    s.bind((NET + str(src), 0))
+    if NET != "-":
+        s.bind((NET + str(src), 0))
     s.connect((SERVER, 22))
     return s
 
@@ -94,9 +98,35 @@ def auth(src, kind):
                 pass
         elif kind == "publickey-unknown":
             try:
-                t.auth_publickey("jsmith", paramiko.Ed25519Key.from_private_key_file("/tmp/unknown_key"))
+                t.auth_publickey("jsmith", paramiko.Ed25519Key.from_private_key_file(KEY))
             except paramiko.AuthenticationException:
                 pass
+        elif kind == "publickey-nouser":
+            try:
+                t.auth_publickey("rsh-nobody", paramiko.Ed25519Key.from_private_key_file(KEY))
+            except paramiko.AuthenticationException:
+                pass
+        elif kind == "password-nouser":
+            try:
+                t.auth_password("rsh-nobody", "wrong-Pass-1")
+            except paramiko.AuthenticationException:
+                pass
+        elif kind == "password-change":
+            # A `password` request with the change flag, which the server does not support.
+            try:
+                t.auth_none("jsmith")
+            except paramiko.BadAuthenticationType:
+                pass
+            m = paramiko.Message()
+            m.add_byte(paramiko.common.cMSG_USERAUTH_REQUEST)
+            for field in ("jsmith", "ssh-connection", "password"):
+                m.add_string(field)
+            m.add_boolean(True)
+            m.add_string("Northwind2026!")
+            m.add_string("New-Pass-2")
+            t._send_user_message(m)
+            # Long enough for the server to read it, not for the source's penalty to drain.
+            time.sleep(0.3)
         elif kind == "kex-only":
             pass
     finally:
@@ -193,6 +223,10 @@ def experiment(WHAT):
         note(src=109, after=kind, data=data.decode("latin1"))
         note(src=110, other=probe(110)[0])
         expiry(109, 0.5)
+    elif WHAT in ("publickey-nouser", "password-nouser", "password-change"):
+        src = {"publickey-nouser": 111, "password-nouser": 112, "password-change": 113}[WHAT]
+        series(src, WHAT, 40, 0.05)
+        expiry(src, 0.5)
     elif WHAT == "maxstartups":
         import random
         for trial in range(8):

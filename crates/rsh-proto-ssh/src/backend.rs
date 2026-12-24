@@ -8,8 +8,8 @@
 //! dropped if the client closes the channel or the connection.
 
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -257,6 +257,8 @@ struct ClosingState {
     bytes: AtomicUsize,
     writes: AtomicUsize,
     failures: AtomicUsize,
+    /// Told of the first write thrown away.
+    watcher: OnceLock<Arc<Notify>>,
 }
 
 impl Closing {
@@ -268,9 +270,26 @@ impl Closing {
         self.0.set.load(Ordering::Relaxed)
     }
 
+    /// [`Closing::set`], with `watcher` told of the first write thrown away.
+    pub(crate) fn set_watched(&self, watcher: Arc<Notify>) {
+        let _ = self.0.watcher.set(watcher);
+        self.set();
+    }
+
     /// Whether anything was written after [`Closing::set`].
     pub(crate) fn written(&self) -> bool {
         self.0.writes.load(Ordering::Relaxed) > 0
+    }
+
+    /// Counts a write that is thrown away; how many came before it.
+    fn count(&self) -> usize {
+        let before = self.0.writes.fetch_add(1, Ordering::Relaxed);
+        if before == 0
+            && let Some(watcher) = self.0.watcher.get()
+        {
+            watcher.notify_one();
+        }
+        before
     }
 
     /// Takes a write of `len` bytes and throws it away.
@@ -283,7 +302,7 @@ impl Closing {
                 Poll::Pending
             };
         }
-        let writes = state.writes.fetch_add(1, Ordering::Relaxed);
+        let writes = self.count();
         if writes % CLOSING_WRITES_PER_TURN == CLOSING_WRITES_PER_TURN - 1 {
             cx.waker().wake_by_ref();
             return Poll::Pending;
@@ -335,6 +354,14 @@ impl ChannelWriter {
 
     pub(crate) fn closing(&self) -> Closing {
         self.closing.clone()
+    }
+
+    /// Records, once the client is done with the channel, that there was something to
+    /// write which was not written.
+    pub(crate) fn note_discarded(&self) {
+        if self.closing.is_set() {
+            self.closing.count();
+        }
     }
 }
 

@@ -99,6 +99,11 @@ auth:
   on_unknown_service: { action: close }
   unknown_service_fails_auth: true
   refuse_password_change: true
+  # An empty password is answered at once (PermitEmptyPasswords no).
+  refuse_empty_password: true
+  # The reference's /etc/passwd (PROVENANCE.md): a key for any other name is no attempt.
+  accounts: [root, daemon, bin, sys, sync, games, man, lp, mail, news, uucp, proxy, www-data,
+    backup, list, irc, _apt, nobody, systemd-network, sshd, jsmith, mlopez, deploy]
   after_success: { action: unimplemented }
   # `user:style` and `user/role` name the account `user` (PROVENANCE.md session 2026-12-23).
   user_name_suffixes: { style: ":", role: "/" }
@@ -132,8 +137,9 @@ connection:
   adjust_window_by_use: true
   # A session's program input is a pipe of 64 KiB.
   program_input_buffer: 65536
-  window_overrun: { grace_percent: 10 }
+  window_overrun: { grace_percent: 10, buffer_bytes: 134217728 }
   direct_streamlocal: { code: 2, description: "open failed" }
+  relay_close_waits_for_client: true
   max_channels: 10
   # The limit is on sessions: a forward is neither counted nor refused for them.
   max_channels_scope: sessions
@@ -148,6 +154,7 @@ connection:
     # A client's CLOSE while the program runs: the session stays until the program ends.
     close_while_running: { terminal_signal: HUP, broken_pipe_signal: PIPE }
     exit_status_before_held_output: true
+    eof_waits_for_window: true
     close_sequence_pty: [exit_status, eow, eof, close]
     # The reference races the child's end of output against its exit status (PROVENANCE.md,
     # "Known reference variability"). The weights are the counts of close-orders.json: they
@@ -399,6 +406,7 @@ scp:
   posix_paths: true
   shell_expansion: true
   end_without_directory_ends: true
+  lost_connection: { file_cut: "{program}: Broken pipe" }
   # Not captured: the reference has no such limit (PROVENANCE.md).
   expansion_limit_error: not_found
   four_digit_modes: true

@@ -5,6 +5,8 @@
 //!
 //! - `probe-views.json`: the `rsh_proto_ssh::probe` scenarios (authentication, sessions,
 //!   channels, transport after the key exchange), as comparable server views.
+//! - `gap-views.json`: the scenarios for the gaps closed on 2026-12-23 and 2026-12-24, whose
+//!   server had files, a socket directory and an authorised key set up for them.
 //! - `gssapi-views.json`: the `gssapi-*` scenarios against the reference with
 //!   `GSSAPIAuthentication yes`, with and without a keytab.
 //! - `corpus-replay.json`: the `lab/corpus/ssh` probes of `rsh-lab` (identification and
@@ -46,6 +48,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream
 
 const PERSONA: &str = include_str!("fixtures/captured-openssh-10.0p1/persona.yaml");
 const PROBE_VIEWS: &str = include_str!("fixtures/captured-openssh-10.0p1/probe-views.json");
+/// The scenarios for the gaps closed since, which need a server set up for them (`rsh-farm`
+/// replays `probe-views.json` against its own shell and files).
+const GAP_VIEWS: &str = include_str!("fixtures/captured-openssh-10.0p1/gap-views.json");
 const GSSAPI_VIEWS: &str = include_str!("fixtures/captured-openssh-10.0p1/gssapi-views.json");
 const GSSAPI_NOKEYTAB_VIEWS: &str =
     include_str!("fixtures/captured-openssh-10.0p1/gssapi-nokeytab-views.json");
@@ -211,6 +216,11 @@ fn files() -> Arc<MemFs> {
         let mut bashrc = memfs::Entry::new(Node::File(Vec::new()), 0o644);
         (bashrc.owner, bashrc.uid, bashrc.gid) = ("jsmith", 1000, 1000);
         fs.insert("/home/jsmith/.bashrc", bashrc);
+        // What the `close-while-scp-download` captures had made on the reference.
+        let download = Node::File(b"rsh probe file for downloads\n".to_vec());
+        fs.insert("/tmp/rsh-download", memfs::Entry::new(download, 0o644));
+        let large = Node::File(vec![0; 200_000]);
+        fs.insert("/tmp/rsh-large", memfs::Entry::new(large, 0o644));
         fs
     })
     .clone()
@@ -435,12 +445,14 @@ fn first_difference(a: &[String], b: &[String]) -> String {
 /// `e` with the random part of a socket path (`rsh-own-<12 hex digits>`, different in every
 /// run) set to zeros. The bytes are in hexadecimal.
 fn without_unique(e: &str) -> String {
-    let marker = hex(b"rsh-own-");
     let mut out = e.to_owned();
-    if let Some(at) = out.find(&marker) {
-        let start = at + marker.len();
-        let end = (start + 24).min(out.len());
-        out.replace_range(start..end, &"30".repeat((end - start) / 2));
+    for stem in ["own", "rel", "ref", "early", "gone"] {
+        let marker = hex(format!("rsh-{stem}-").as_bytes());
+        if let Some(at) = out.find(&marker) {
+            let start = at + marker.len();
+            let end = (start + 24).min(out.len());
+            out.replace_range(start..end, &"30".repeat((end - start) / 2));
+        }
     }
     out
 }
@@ -490,8 +502,8 @@ fn close_order_weights_are_the_captured_counts() {
 
 #[test]
 fn probe_scenarios_match_the_reference() {
-    let compared = replay(PROBE_VIEWS, persona(), |_| true);
-    assert!(compared >= 150, "only {compared} scenarios compared");
+    let compared = replay(probe_views(), persona(), |_| true);
+    assert!(compared >= 194, "only {compared} scenarios compared");
 }
 
 /// `GSSAPIAuthentication yes`, with and without a keytab: the captured persona with the
@@ -508,16 +520,35 @@ fn gssapi_scenarios_match_the_reference() {
             .to_vec();
         p.auth.gssapi_mechanisms = mechanisms;
         p.auth.gssapi_accounts = vec!["jsmith".to_owned()];
-        let compared = replay(fixture, Arc::new(p), |name| name.starts_with("gssapi-"));
+        let compared = replay(views(fixture), Arc::new(p), |name| {
+            name.starts_with("gssapi-")
+        });
         assert_eq!(compared, 9);
     }
 }
 
-/// Replays the scenarios `wanted` of a views fixture against the engine serving `persona`,
-/// fails for any that differs from every captured view, and returns how many were compared.
-fn replay(fixture: &str, persona: Arc<SshPersona>, wanted: fn(&str) -> bool) -> usize {
+fn views(fixture: &str) -> ProbeViews {
     let fixture: ProbeViews = serde_json::from_str(fixture).expect("views fixture");
     assert_eq!(fixture.schema, "rsh-proto-ssh/reference-views@1");
+    fixture
+}
+
+/// The probe scenarios' captures, from both files.
+fn probe_views() -> ProbeViews {
+    let (mut all, more) = (views(PROBE_VIEWS), views(GAP_VIEWS));
+    assert_eq!(all.params, more.params);
+    for (name, captured) in more.scenarios {
+        assert!(
+            all.scenarios.insert(name.clone(), captured).is_none(),
+            "{name} is in both files"
+        );
+    }
+    all
+}
+
+/// Replays the scenarios `wanted` of a views fixture against the engine serving `persona`,
+/// fails for any that differs from every captured view, and returns how many were compared.
+fn replay(fixture: ProbeViews, persona: Arc<SshPersona>, wanted: fn(&str) -> bool) -> usize {
     let rt = paused_runtime();
     let mut failures = Vec::new();
     let mut compared = 0;
@@ -742,7 +773,7 @@ fn live_reference_matches_fixtures() {
         eprintln!("skipped: RSH_PROTO_SSH_LIVE_TARGET not set");
         return;
     };
-    let fixture: ProbeViews = serde_json::from_str(PROBE_VIEWS).expect("probe-views.json");
+    let fixture = probe_views();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

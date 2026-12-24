@@ -280,6 +280,83 @@ async fn publickey_as(p: &mut Probe, user: &str, message_user: &str) {
     p.recv_idle(SHORT, LONG).await;
 }
 
+/// A session running `command`, the client's CLOSE, a wait past the program's next write,
+/// then another session: which number it gets says whether the first one's is free.
+async fn close_then_open(p: &mut Probe, a: &ScenarioParams, command: &str) {
+    if !authed(p, a).await {
+        return;
+    }
+    let Some(c) = open_session(p).await else {
+        return;
+    };
+    exec(p, c, command).await;
+    let _ = p.send(&build::close(c)).await;
+    p.recv_idle(Duration::from_millis(2000), LONG).await;
+    open_numbered(p, 9).await;
+}
+
+/// A session command whose output fills `window` exactly, then a byte of window at a time.
+async fn used_up(p: &mut Probe, a: &ScenarioParams, window: u32, command: &str, adjusts: &[u32]) {
+    if !authed(p, a).await {
+        return;
+    }
+    let Some(c) = open_windowed(p, 7, window).await else {
+        return;
+    };
+    exec(p, c, command).await;
+    p.recv_idle(Duration::from_millis(1500), LONG).await;
+    for n in adjusts {
+        let _ = p.send(&window_adjust(c, *n)).await;
+        p.recv_idle(Duration::from_millis(1500), LONG).await;
+    }
+}
+
+/// The window of a session whose command does not read, filled exactly: 2 MiB, then the
+/// 64 KiB the server grants once it has moved them into the program's input pipe.
+async fn fill_window(p: &mut Probe, a: &ScenarioParams) -> Option<u32> {
+    if !authed(p, a).await {
+        return None;
+    }
+    let c = open_session(p).await?;
+    exec(p, c, "sleep 3").await;
+    flood(p, c, 2_097_152).await;
+    p.recv_idle(Duration::from_millis(500), LONG).await;
+    flood(p, c, 65_536).await;
+    p.recv_idle(Duration::from_millis(500), LONG).await;
+    Some(c)
+}
+
+/// Whether the connection is still there.
+async fn still_there(p: &mut Probe) {
+    p.recv_idle(Duration::from_millis(500), LONG).await;
+    ask_global(
+        p,
+        &build::global_request("keepalive@openssh.com", true, &[]),
+    )
+    .await;
+}
+
+/// The server's channel number in an open confirmation or in a channel it opened.
+fn number_at(m: Option<&Vec<u8>>, after_type: bool) -> Option<u32> {
+    let m = m?;
+    let mut r = Reader::new(m.get(1..).unwrap_or(&[]));
+    if after_type {
+        r.string().ok()?;
+    } else {
+        r.u32().ok()?;
+    }
+    r.u32().ok()
+}
+
+/// A socket forward, then a `direct-streamlocal` open of `open_as` of its path; the
+/// forwarded open the server makes back is returned.
+async fn loop_back(p: &mut Probe, path: &str, open_as: &str) -> Option<u32> {
+    ask_global(p, &forward_path(path)).await;
+    let _ = p.send(&direct_streamlocal(5, open_as)).await;
+    let opened = p.recv_until(&[msg::CHANNEL_OPEN], LONG).await;
+    number_at(opened.as_ref(), true)
+}
+
 /// Kerberos 5 (1.2.840.113554.1.2.2), SPNEGO (1.3.6.1.5.5.2) and an identifier of nothing,
 /// DER with their tag and length.
 const KRB5: &[u8] = &[6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 1, 2, 2];
@@ -1053,6 +1130,521 @@ pub(super) fn scenarios() -> Vec<Scenario> {
                 ask_global(p, &forward_path(&path)).await;
                 let _ = p.send(&direct_streamlocal(5, &path)).await;
                 p.recv_idle(SHORT, LONG).await;
+            }
+        ),
+        scenario!(
+            "close-while-writing-later",
+            "CLOSE while a command that writes a second later runs, then another session",
+            |p, a| {
+                close_then_open(p, a, "sleep 1; echo hi; sleep 5").await;
+            }
+        ),
+        scenario!(
+            "close-while-writing-stderr",
+            "CLOSE while a command that writes to stderr a second later runs",
+            |p, a| {
+                close_then_open(p, a, "sleep 1; echo oh >&2; sleep 5").await;
+            }
+        ),
+        scenario!(
+            "close-while-writing-then-exit",
+            "CLOSE while a command that writes and exits at once a second later runs",
+            |p, a| {
+                close_then_open(p, a, "sleep 1; echo hi; exit 5").await;
+            }
+        ),
+        scenario!(
+            "close-while-exiting",
+            "CLOSE while a command that exits with a status and no output runs",
+            |p, a| {
+                close_then_open(p, a, "sleep 1; exit 5").await;
+            }
+        ),
+        scenario!(
+            "close-then-requests-while-sleeping",
+            "CLOSE while a command sleeps, then channel requests for the same channel",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let Some(c) = open_session(p).await else {
+                    return;
+                };
+                exec(p, c, "sleep 2").await;
+                let _ = p.send(&build::close(c)).await;
+                let mut size = Writer::new();
+                size.u32(100).u32(40).u32(0).u32(0);
+                let mut length = Writer::new();
+                length.u32(500);
+                let mut subsystem = Writer::new();
+                subsystem.str("sftp");
+                let requests = [
+                    build::env(c, "LANG", "C", true),
+                    build::exec(c, "echo x"),
+                    build::channel_request(c, "shell", true, &[]),
+                    build::channel_request(c, "subsystem", true, subsystem.as_slice()),
+                    build::pty_req(c),
+                    build::channel_request(c, "window-change", true, size.as_slice()),
+                    build::channel_request(c, "break", true, length.as_slice()),
+                    build::channel_request(c, "bogus@rsh.invalid", true, &[]),
+                    build::channel_request(c, "keepalive@openssh.com", true, &[]),
+                    build::channel_request(c, "eow@openssh.com", false, &[]),
+                    build::channel_request(c, "auth-agent-req@openssh.com", true, &[]),
+                ];
+                for request in requests {
+                    let _ = p.send(&request).await;
+                    p.recv_idle(Duration::from_millis(60), LONG).await;
+                }
+                p.recv_idle(AFTER_SLEEP, LONG).await;
+            }
+        ),
+        scenario!(
+            "close-then-signal-while-sleeping",
+            "CLOSE while a command sleeps, then a signal for the same channel",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let Some(c) = open_session(p).await else {
+                    return;
+                };
+                exec(p, c, "sleep 5").await;
+                p.recv_idle(Duration::from_millis(500), LONG).await;
+                let _ = p.send(&build::close(c)).await;
+                let mut name = Writer::new();
+                name.str("TERM");
+                let _ = p
+                    .send(&build::channel_request(c, "signal", true, name.as_slice()))
+                    .await;
+                p.recv_idle(AFTER_SLEEP, LONG).await;
+                open_numbered(p, 9).await;
+            }
+        ),
+        scenario!(
+            "signal-while-sleeping",
+            "A signal for a command that sleeps",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let Some(c) = open_session(p).await else {
+                    return;
+                };
+                exec(p, c, "sleep 5").await;
+                p.recv_idle(Duration::from_millis(500), LONG).await;
+                let mut name = Writer::new();
+                name.str("TERM");
+                let _ = p
+                    .send(&build::channel_request(c, "signal", true, name.as_slice()))
+                    .await;
+                p.recv_idle(AFTER_SLEEP, LONG).await;
+            }
+        ),
+        scenario!(
+            "window-used-up-exit",
+            "A command whose output is exactly the window, which then opens",
+            |p, a| {
+                used_up(p, a, 11, "echo abcdefghij", &[1]).await;
+            }
+        ),
+        scenario!(
+            "window-used-up-after-adjust",
+            "A command whose output is the window and one byte, then exactly the adjustment",
+            |p, a| {
+                used_up(p, a, 10, "echo abcdefghij", &[1, 1]).await;
+            }
+        ),
+        scenario!(
+            "window-used-up-stderr",
+            "A command whose error output is exactly the window, which then opens",
+            |p, a| {
+                used_up(p, a, 11, "echo abcdefghij >&2", &[1]).await;
+            }
+        ),
+        scenario!(
+            "window-zero-used-up",
+            "No window, then exactly the output, then more",
+            |p, a| {
+                used_up(p, a, 0, "echo abcdefghij", &[11, 1]).await;
+            }
+        ),
+        scenario!(
+            "window-one-to-spare",
+            "A command whose output leaves one byte of window",
+            |p, a| {
+                used_up(p, a, 12, "echo abcdefghij", &[1]).await;
+            }
+        ),
+        scenario!(
+            "window-excess-at-limit",
+            "A tenth of the window past it, to the byte",
+            |p, a| {
+                if let Some(c) = fill_window(p, a).await {
+                    flood(p, c, 209_715).await;
+                    still_there(p).await;
+                }
+            }
+        ),
+        scenario!(
+            "window-excess-over-limit",
+            "One byte more than a tenth of the window past it",
+            |p, a| {
+                if let Some(c) = fill_window(p, a).await {
+                    flood(p, c, 209_716).await;
+                    still_there(p).await;
+                }
+            }
+        ),
+        scenario!(
+            "window-excess-reset-by-empty",
+            "Excess, an empty data packet, and excess again",
+            |p, a| {
+                if let Some(c) = fill_window(p, a).await {
+                    flood(p, c, 200_000).await;
+                    let _ = p.send(&build::data(c, b"")).await;
+                    flood(p, c, 200_000).await;
+                    still_there(p).await;
+                }
+            }
+        ),
+        scenario!(
+            "window-excess-accumulates",
+            "Excess twice with nothing between",
+            |p, a| {
+                if let Some(c) = fill_window(p, a).await {
+                    flood(p, c, 200_000).await;
+                    flood(p, c, 20_000).await;
+                    still_there(p).await;
+                }
+            }
+        ),
+        scenario!(
+            "user-role-style-password",
+            "The right password under user/role:style",
+            |p, a| {
+                let user = name_of(a, "/r:s");
+                login_as(p, a, &user).await;
+            }
+        ),
+        scenario!(
+            "user-role-style-publickey",
+            "A signature by an authorized key under user/r:s, user:s signed",
+            |p, a| {
+                let user = name_of(a, "/r:s");
+                publickey_as(p, &user, &name_of(a, ":s")).await;
+            }
+        ),
+        scenario!(
+            "user-role-style-publickey-bare",
+            "A signature by an authorized key under user/r:s, the bare name signed",
+            |p, a| {
+                let user = name_of(a, "/r:s");
+                publickey_as(p, &user, &a.user).await;
+            }
+        ),
+        scenario!(
+            "user-role-style-publickey-empty",
+            "A signature by an authorized key under user/r: with nothing after",
+            |p, a| {
+                let user = name_of(a, "/r:");
+                publickey_as(p, &user, &a.user).await;
+            }
+        ),
+        scenario!(
+            "direct-streamlocal-nul",
+            "direct-streamlocal to a path with a NUL",
+            |p, a| {
+                direct_open(p, a, "/tmp/rsh\0nul").await;
+            }
+        ),
+        scenario!(
+            "direct-streamlocal-cut",
+            "A direct-streamlocal open that stops in its path",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let mut w = Writer::message(msg::CHANNEL_OPEN);
+                w.str("direct-streamlocal@openssh.com")
+                    .u32(5)
+                    .u32(2_097_152)
+                    .u32(32_768)
+                    .u32(40);
+                let _ = p.send(&w.into_vec()).await;
+                p.recv_idle(SHORT, LONG).await;
+                open_numbered(p, 7).await;
+            }
+        ),
+        scenario!(
+            "direct-streamlocal-no-originator",
+            "A direct-streamlocal open that stops after its path",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let mut w = Writer::message(msg::CHANNEL_OPEN);
+                w.str("direct-streamlocal@openssh.com")
+                    .u32(5)
+                    .u32(2_097_152)
+                    .u32(32_768)
+                    .str("/nonexistent-rsh/probe.sock");
+                let _ = p.send(&w.into_vec()).await;
+                p.recv_idle(SHORT, LONG).await;
+                open_numbered(p, 7).await;
+            }
+        ),
+        scenario!(
+            "direct-streamlocal-own-relative",
+            "direct-streamlocal to a socket this connection forwards, by a relative path",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let path = unique_path(p, "rel");
+                loop_back(p, &path, path.trim_start_matches('/')).await;
+                p.recv_idle(SHORT, LONG).await;
+            }
+        ),
+        scenario!(
+            "direct-streamlocal-own-refused",
+            "direct-streamlocal to a forwarded socket, whose forwarded open is refused",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let path = unique_path(p, "ref");
+                let Some(b) = loop_back(p, &path, &path).await else {
+                    return;
+                };
+                let confirmed = p.recv_until(&[msg::CHANNEL_OPEN_CONFIRMATION], LONG).await;
+                let Some(own) = number_at(confirmed.as_ref(), false) else {
+                    return;
+                };
+                let mut w = Writer::message(msg::CHANNEL_OPEN_FAILURE);
+                w.u32(b).u32(1).str("no").str("");
+                let _ = p.send(&w.into_vec()).await;
+                p.recv_idle(SHORT, LONG).await;
+                let _ = p.send(&build::eof(own)).await;
+                p.recv_idle(SHORT, LONG).await;
+                let _ = p.send(&build::close(own)).await;
+                p.recv_idle(SHORT, LONG).await;
+                open_numbered(p, 7).await;
+            }
+        ),
+        scenario!(
+            "direct-streamlocal-own-refused-data",
+            "data on a socket channel whose far end is gone",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let path = unique_path(p, "gone");
+                let Some(b) = loop_back(p, &path, &path).await else {
+                    return;
+                };
+                let confirmed = p.recv_until(&[msg::CHANNEL_OPEN_CONFIRMATION], LONG).await;
+                let Some(own) = number_at(confirmed.as_ref(), false) else {
+                    return;
+                };
+                let mut w = Writer::message(msg::CHANNEL_OPEN_FAILURE);
+                w.u32(b).u32(1).str("no").str("");
+                let _ = p.send(&w.into_vec()).await;
+                p.recv_idle(SHORT, LONG).await;
+                let _ = p.send(&build::data(own, b"x\n")).await;
+                p.recv_idle(SHORT, LONG).await;
+                open_numbered(p, 7).await;
+            }
+        ),
+        scenario!(
+            "direct-streamlocal-own-closed-early",
+            "direct-streamlocal to a forwarded socket, closed before the far end confirms",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let path = unique_path(p, "early");
+                let Some(b) = loop_back(p, &path, &path).await else {
+                    return;
+                };
+                let confirmed = p.recv_until(&[msg::CHANNEL_OPEN_CONFIRMATION], LONG).await;
+                let Some(own) = number_at(confirmed.as_ref(), false) else {
+                    return;
+                };
+                let _ = p.send(&build::close(own)).await;
+                p.recv_idle(SHORT, LONG).await;
+                let mut w = Writer::message(msg::CHANNEL_OPEN_CONFIRMATION);
+                w.u32(b).u32(9).u32(2_097_152).u32(32_768);
+                let _ = p.send(&w.into_vec()).await;
+                p.recv_idle(SHORT, LONG).await;
+                let _ = p.send(&build::eof(b)).await;
+                p.recv_idle(SHORT, LONG).await;
+                let _ = p.send(&build::close(b)).await;
+                p.recv_idle(SHORT, LONG).await;
+                open_numbered(p, 7).await;
+            }
+        ),
+        scenario!(
+            "window-zero-silent-exit",
+            "No window for a command that writes nothing, then some",
+            |p, a| {
+                used_up(p, a, 0, "exit 3", &[1]).await;
+            }
+        ),
+        scenario!(
+            "window-used-up-then-close",
+            "A command whose output is exactly the window, then the client's CLOSE",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let Some(c) = open_windowed(p, 7, 11).await else {
+                    return;
+                };
+                exec(p, c, "echo abcdefghij").await;
+                p.recv_idle(Duration::from_millis(1500), LONG).await;
+                let _ = p.send(&build::close(c)).await;
+                p.recv_idle(SHORT, LONG).await;
+                open_numbered(p, 9).await;
+            }
+        ),
+        scenario!(
+            "close-while-scp-download",
+            "CLOSE while scp sends a file into a full window",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let Some(c) = open_windowed(p, 7, 20).await else {
+                    return;
+                };
+                exec(p, c, "scp -f /tmp/rsh-download").await;
+                // Ready, then ready for the data: the header and the file fill the window.
+                let _ = p.send(&build::data(c, b"\0")).await;
+                p.recv_idle(SHORT, LONG).await;
+                let _ = p.send(&build::data(c, b"\0")).await;
+                p.recv_idle(SHORT, LONG).await;
+                let _ = p.send(&build::close(c)).await;
+                p.recv_idle(AFTER_SLEEP, LONG).await;
+                open_numbered(p, 9).await;
+            }
+        ),
+        scenario!(
+            "close-while-scp-download-large",
+            "CLOSE while scp sends a file larger than a pipe into a full window",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let Some(c) = open_windowed(p, 7, 20).await else {
+                    return;
+                };
+                exec(p, c, "scp -f /tmp/rsh-large").await;
+                let _ = p.send(&build::data(c, b"\0")).await;
+                p.recv_idle(SHORT, LONG).await;
+                let _ = p.send(&build::data(c, b"\0")).await;
+                p.recv_idle(SHORT, LONG).await;
+                let _ = p.send(&build::close(c)).await;
+                p.recv_idle(AFTER_SLEEP, LONG).await;
+                open_numbered(p, 9).await;
+            }
+        ),
+        scenario!(
+            "close-while-scp-upload",
+            "CLOSE in the middle of an scp upload",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let Some(c) = open_session(p).await else {
+                    return;
+                };
+                exec(p, c, "scp -t /tmp/rsh-upload").await;
+                p.recv_idle(SHORT, LONG).await;
+                let _ = p.send(&build::data(c, b"C0644 10 rsh-upload\n")).await;
+                p.recv_idle(SHORT, LONG).await;
+                let together = [build::data(c, b"01234"), build::close(c)];
+                let _ = p.send_together(&together).await;
+                p.recv_idle(AFTER_SLEEP, LONG).await;
+                open_numbered(p, 9).await;
+            }
+        ),
+        scenario!(
+            "scp-upload-eof-midway",
+            "EOF in the middle of an scp upload",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let Some(c) = open_session(p).await else {
+                    return;
+                };
+                exec(p, c, "scp -t /tmp/rsh-upload").await;
+                p.recv_idle(SHORT, LONG).await;
+                let _ = p.send(&build::data(c, b"C0644 10 rsh-upload\n")).await;
+                p.recv_idle(SHORT, LONG).await;
+                let _ = p.send(&build::data(c, b"01234")).await;
+                let _ = p.send(&build::eof(c)).await;
+                p.recv_idle(AFTER_SLEEP, LONG).await;
+            }
+        ),
+        scenario!(
+            "scp-download-eof-unanswered",
+            "EOF while scp waits for the client's acknowledgement",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let Some(c) = open_session(p).await else {
+                    return;
+                };
+                exec(p, c, "scp -f /tmp/rsh-download").await;
+                let _ = p.send(&build::data(c, b"\0")).await;
+                p.recv_idle(SHORT, LONG).await;
+                let _ = p.send(&build::eof(c)).await;
+                p.recv_idle(AFTER_SLEEP, LONG).await;
+            }
+        ),
+        scenario!(
+            "close-after-input-for-cat",
+            "Input for cat and CLOSE together",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let Some(c) = open_session(p).await else {
+                    return;
+                };
+                exec(p, c, "cat").await;
+                p.recv_idle(SHORT, LONG).await;
+                let together = [build::data(c, b"rsh\n"), build::close(c)];
+                let _ = p.send_together(&together).await;
+                p.recv_idle(AFTER_SLEEP, LONG).await;
+                open_numbered(p, 9).await;
+            }
+        ),
+        scenario!(
+            "close-after-sftp-request",
+            "An sftp request and CLOSE together",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let Some(c) = open_session(p).await else {
+                    return;
+                };
+                let _ = p.send(&build::subsystem(c, "sftp")).await;
+                let _ = p
+                    .recv_until(&[msg::CHANNEL_SUCCESS, msg::CHANNEL_FAILURE], LONG)
+                    .await;
+                // SSH_FXP_INIT, version 3.
+                let _ = p.send(&build::data(c, &[0, 0, 0, 5, 1, 0, 0, 0, 3])).await;
+                let _ = p.recv_until(&[msg::CHANNEL_DATA], LONG).await;
+                // SSH_FXP_REALPATH 1 ".".
+                let realpath = [0, 0, 0, 10, 16, 0, 0, 0, 1, 0, 0, 0, 1, b'.'];
+                let together = [build::data(c, &realpath), build::close(c)];
+                let _ = p.send_together(&together).await;
+                p.recv_idle(AFTER_SLEEP, LONG).await;
+                open_numbered(p, 9).await;
             }
         ),
     ]

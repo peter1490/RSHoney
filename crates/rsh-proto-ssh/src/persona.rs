@@ -727,6 +727,11 @@ pub struct AuthBehaviour {
     /// `failure_delay` (no verification takes place).
     #[serde(default)]
     pub refuse_password_change: bool,
+    /// An empty password never authenticates and fails without `failure_delay`, as with a
+    /// server that does not permit empty passwords and refuses one before it verifies
+    /// anything.
+    #[serde(default)]
+    pub refuse_empty_password: bool,
     /// Reaction to SERVICE_REQUEST and USERAUTH_REQUEST after authentication. `None`:
     /// USERAUTH_REQUEST is ignored and SERVICE_REQUEST gets `violations.unknown_service`.
     #[serde(default)]
@@ -749,6 +754,12 @@ pub struct AuthBehaviour {
     /// only for an account that exists. Empty: any name.
     #[serde(default)]
     pub gssapi_accounts: Vec<String>,
+    /// The accounts that exist, as far as a source is held to account: a `publickey` or
+    /// `hostbased` request for another name fails like any other but is not an attempt
+    /// ([`crate::admission::Outcome`]), as with a server that never looks at the key of an
+    /// account it does not have. Empty: every name exists.
+    #[serde(default)]
+    pub accounts: Vec<String>,
     /// Numbers of the authentication method range (60 to 79) that end the connection,
     /// without a word, when they arrive after the first USERAUTH_REQUEST and no exchange is
     /// waiting for them: the reference has taken their handlers away. Others get
@@ -958,6 +969,10 @@ pub struct SessionPolicy {
     /// CLOSE follow that output.
     #[serde(default)]
     pub exit_status_before_held_output: bool,
+    /// A session whose output used up the client's window to the last byte keeps its EOF
+    /// and CLOSE until the window is opened again, as it does while output waits.
+    #[serde(default)]
+    pub eof_waits_for_window: bool,
 }
 
 /// A server that keeps a session after the client's CLOSE until its program has ended: the
@@ -1007,6 +1022,7 @@ impl Default for SessionPolicy {
             agent_listener_channels: 0,
             close_while_running: None,
             exit_status_before_held_output: false,
+            eof_waits_for_window: false,
         }
     }
 }
@@ -1279,6 +1295,12 @@ pub struct ConnectionBehaviour {
     /// `None`: `unknown_channel_type`.
     #[serde(default)]
     pub direct_streamlocal: Option<Refusal>,
+    /// A forwarding channel whose far end has ended gets EOF only: CLOSE follows once the
+    /// client has sent EOF, sends data there is nobody to take, or closes the channel, as
+    /// with a server that closes a channel when both its directions are done. Off: EOF and
+    /// CLOSE go together.
+    #[serde(default)]
+    pub relay_close_waits_for_client: bool,
 }
 
 /// The slack a server gives a client that sends more than the window allows.
@@ -1288,6 +1310,13 @@ pub struct WindowOverrun {
     /// Excess tolerated, in percent of the channel's largest window. The count starts again
     /// with each packet that fits.
     pub grace_percent: u32,
+    /// What the server holds for a channel, in bytes its program or relay has not read
+    /// (beyond a pipe's worth, `program_input_buffer`), before it ends the connection
+    /// without a word: OpenSSH's channel output buffer, 128 MiB. `None`: the connection
+    /// goes on. The engine itself keeps no more than the window, a pipe and the grace for
+    /// a channel; what a client sends beyond that is counted here and dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_bytes: Option<u64>,
 }
 
 /// Global request listing the server's host keys, sent after USERAUTH_SUCCESS (OpenSSH
@@ -1453,6 +1482,7 @@ impl Default for ConnectionBehaviour {
             program_input_buffer: 0,
             adjust_window_by_use: false,
             direct_streamlocal: None,
+            relay_close_waits_for_client: false,
         }
     }
 }
@@ -2161,9 +2191,24 @@ pub struct ScpPersona {
     /// Exit status after errors.
     #[serde(default = "default_scp_failure")]
     pub exit_failure: u32,
+    /// What the command does when its input ends before the transfer does. `None`: it ends
+    /// as after a transfer.
+    #[serde(default)]
+    pub lost_connection: Option<ScpLostConnection>,
     /// Bounds.
     #[serde(default)]
     pub limits: ScpLimits,
+}
+
+/// An `scp` whose input ends while it waits for an acknowledgement or inside a file's data:
+/// it exits with `exit_failure`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScpLostConnection {
+    /// Warning sent when the input ends inside the data of a file being received
+    /// (`\x01`, newline appended); placeholder `{program}`. Empty: nothing is sent.
+    #[serde(default)]
+    pub file_cut: String,
 }
 
 impl ScpPersona {

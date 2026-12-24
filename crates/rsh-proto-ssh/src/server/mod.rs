@@ -994,7 +994,10 @@ impl Session {
                 }
                 Ev::Output(Some(o)) => self.queue_output(o)?,
                 Ev::Output(None) => {}
-                Ev::Consumed => self.send_window_adjusts()?,
+                Ev::Consumed => {
+                    self.send_window_adjusts()?;
+                    self.end_broken_programs().await?;
+                }
                 Ev::Backend(Some((channel, status))) => self.backend_finished(channel, status)?,
                 Ev::Backend(None) => {}
                 Ev::Forwarded(i, Some(c)) => self.open_forwarded(i, c)?,
