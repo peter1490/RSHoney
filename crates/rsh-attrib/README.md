@@ -282,7 +282,8 @@ or escaping, when it is all the check sends: a `..` segment and `etc/passwd`, `e
 `etc/hosts`, `etc/group`, `win.ini`, `boot.ini`, `proc/self/environ` or `WEB-INF/web.xml`,
 with no header value of the template's own and no other word that at most `max_labels`
 templates use. A half-encoded segment (`.%2e`, as in CVE-2021-41773) is excepted when the
-request writes one too. `tests/traversal.rs` sweeps depths 1 to 17.
+request writes one too. The form `%%32%65%%32%65` (CVE-2021-42013) is not read as a dot
+segment and still names its CVE. `tests/traversal.rs` sweeps depths 1 to 17.
 
 The one-fetch exception has a cost: a page that is itself the exposure is
 named for whoever opens it (`GET /playground`, CVE-2026-40293, in the recorded page loads of
