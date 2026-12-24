@@ -24,6 +24,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=guest / /guest
 RUN cp /guest/kernel.sha256 /kernel.sha256 \
+ && grep -h '^CONFIG_HZ=' /guest/boot/config-* >/guest/etc/rsh-kernel-config \
  && cp "$(find /guest/boot /guest/usr/lib -name 'vmlinuz*' | head -1)" /vmlinuz \
  && cd /guest \
  && find . -xdev \( -path ./proc -o -path ./sys -o -path ./dev -o -path ./boot \) -prune \

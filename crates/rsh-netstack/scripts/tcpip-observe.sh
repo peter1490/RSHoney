@@ -50,7 +50,7 @@ if [ -n "$vm" ]; then
     printf 'sh /job/inside-observe.sh /job/tcpip_lab /out %s\n' "$*" >"$work/lab/job.sh"
     run_vm "$work/lab" "$work/out"
     kernel=$(sed -n 's/.*guest kernel \([^ \r]*\).*/\1/p' "$work/out/console.log" | head -1)
-    description="QEMU guest of debian@$(base_digest), linux-image-$kernel from trixie-backports; $(cat "$work/out/versions.txt")"
+    description="QEMU guest ($(cat "$work/out/machine.txt")) of debian@$(base_digest), linux-image-$kernel from trixie-backports; $(cat "$work/out/versions.txt")"
     merge "Linux ${kernel%%+*}" "$description" veth "scripts/tcpip-observe.sh --vm"
     echo "wrote $out"
     exit 0

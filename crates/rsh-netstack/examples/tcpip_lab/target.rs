@@ -6,7 +6,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 
@@ -79,13 +79,19 @@ fn command_connection(mut s: TcpStream) {
             line.clear();
             let done = match command {
                 Command::Write(n) => s.write_all(&pattern(n)).is_err(),
-                Command::Writes(size, count, gap) => (0..count).any(|_| {
-                    let failed = s.write_all(&pattern(size)).is_err();
-                    if gap > 0 {
-                        std::thread::sleep(Duration::from_millis(gap));
-                    }
-                    failed
-                }),
+                Command::Writes(size, count, gap) => {
+                    // Each write at its own time after the first, so that late wake-ups do
+                    // not add up: a replay writes at those times.
+                    let start = Instant::now();
+                    (0..count).any(|i| {
+                        let failed = s.write_all(&pattern(size)).is_err();
+                        if gap > 0 {
+                            let next = start + Duration::from_millis(gap * (i as u64 + 1));
+                            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                        }
+                        failed
+                    })
+                }
                 Command::WriteClose(n) => {
                     let _ = s.write_all(&pattern(n));
                     true

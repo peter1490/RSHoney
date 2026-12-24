@@ -6,7 +6,7 @@
 //! conversation that differs is put in the first class whose allowance makes the two equal,
 //! so that a difference in PSH placement is not mistaken for a different reply.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -31,11 +31,15 @@ pub enum Class {
     Timing,
     /// Equal once PSH is ignored.
     Push,
-    /// Equal once PSH and acknowledgments without data are ignored.
+    /// Equal once PSH and acknowledgments without data are ignored, apart from the flags
+    /// such acknowledgments ever carry besides ACK.
     AckPacing,
     /// Equal once, besides, the windows of established segments are ignored.
     Window,
-    /// Equal once, besides, the cutting of the byte stream into segments is ignored.
+    /// Equal once, besides, the cutting of the byte stream into segments is ignored. Data
+    /// segments are still held to the ranges of the stream they cover, whether any byte went
+    /// twice, the header values, flags and option kinds that occur on them, and the last
+    /// acknowledgment number they carry.
     Segmentation,
     /// The number of answers to a flood differs by more than a tenth.
     Count,
@@ -158,6 +162,8 @@ enum Answer {
 #[derive(Clone, Debug)]
 struct Line {
     at_ms: f64,
+    /// The values of the IP header that do not depend on the length.
+    fixed: String,
     header: String,
     answer: Answer,
 }
@@ -261,24 +267,23 @@ fn answers(c: &Conversation) -> Vec<Line> {
         } else {
             String::new()
         };
-        let header = if ip.src.is_ipv4() {
+        let fixed = if ip.src.is_ipv4() {
             format!(
-                "ttl={} tos={:#04x}{}{} len={}{fragment}",
+                "ttl={} tos={:#04x}{}{}",
                 ip.ttl,
                 ip.tos,
                 if ip.df { " df" } else { "" },
-                if ip.id == 0 { " id=0" } else { " id=n" },
-                ip.len
+                if ip.id == 0 { " id=0" } else { " id=n" }
             )
         } else {
             format!(
-                "hl={} tc={:#04x}{} len={}{fragment}",
+                "hl={} tc={:#04x}{}",
                 ip.ttl,
                 ip.tos,
-                if ip.flow_label == 0 { " fl=0" } else { " fl=n" },
-                ip.len
+                if ip.flow_label == 0 { " fl=0" } else { " fl=n" }
             )
         };
+        let header = format!("{fixed} len={}{fragment}", ip.len);
         let answer = match &ip.body {
             Body::Tcp(t) => {
                 let sport = if outgoing { 0 } else { t.sport };
@@ -340,6 +345,7 @@ fn answers(c: &Conversation) -> Vec<Line> {
         };
         lines.push(Line {
             at_ms: s.ms(),
+            fixed,
             header,
             answer,
         });
@@ -347,9 +353,60 @@ fn answers(c: &Conversation) -> Vec<Line> {
     lines
 }
 
+/// What the data segments of one direction of a connection amount to, however they are cut.
+#[derive(Default)]
+struct Stream {
+    ranges: Vec<(u32, u32)>,
+    /// The header values, flags and option kinds seen on them.
+    shapes: BTreeSet<String>,
+    last_ack: String,
+}
+
+impl Stream {
+    fn add(&mut self, fixed: &str, t: &Segment) {
+        self.ranges.push((t.seq, t.seq.saturating_add(t.payload)));
+        let kinds: Vec<&str> = t
+            .options
+            .split(',')
+            .filter_map(|o| o.split(' ').next())
+            .collect();
+        self.shapes.insert(format!(
+            "{fixed} {} [{}]",
+            TcpFlags(t.flags).letters(),
+            kinds.join(",")
+        ));
+        self.last_ack.clone_from(&t.ack);
+    }
+
+    fn text(mut self, ports: (u16, u16)) -> String {
+        self.ranges.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::new();
+        let mut resent = false;
+        for (a, b) in self.ranges {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => {
+                    resent |= a < last.1;
+                    last.1 = last.1.max(b);
+                }
+                _ => merged.push((a, b)),
+            }
+        }
+        format!(
+            "stream {}>{} {merged:?}{} ack={} as {:?}",
+            ports.0,
+            ports.1,
+            if resent { " resent" } else { "" },
+            self.last_ack,
+            self.shapes
+        )
+    }
+}
+
 /// What may be ignored, cumulatively.
 fn allow(lines: &[Line], class: Class) -> Vec<String> {
     let mut lines: Vec<Line> = lines.to_vec();
+    // What is left of lines that are dropped.
+    let mut remains: BTreeSet<String> = BTreeSet::new();
     if class >= Class::Push {
         for l in &mut lines {
             if let Answer::Tcp(t) = &mut l.answer {
@@ -360,7 +417,15 @@ fn allow(lines: &[Line], class: Class) -> Vec<String> {
     if class >= Class::AckPacing {
         lines.retain(|l| match &l.answer {
             Answer::Tcp(t) => {
-                t.payload > 0 || t.flags & !(TcpFlags::ECE | TcpFlags::CWR) != TcpFlags::ACK
+                let marks = t.flags & (TcpFlags::ECE | TcpFlags::CWR);
+                let bare = t.payload == 0 && t.flags & !marks == TcpFlags::ACK;
+                if bare && marks != 0 {
+                    remains.insert(format!(
+                        "bare acknowledgments with {}",
+                        TcpFlags(marks).letters()
+                    ));
+                }
+                !bare
             }
             Answer::Other(_) => true,
         });
@@ -376,33 +441,17 @@ fn allow(lines: &[Line], class: Class) -> Vec<String> {
         }
     }
     if class >= Class::Segmentation {
-        // Data segments become the ranges of the stream they carry.
-        let mut covered: BTreeMap<(u16, u16), Vec<(u32, u32)>> = BTreeMap::new();
-        let mut rest = Vec::new();
-        for l in lines {
-            match &l.answer {
-                Answer::Tcp(t) if t.payload > 0 && t.seq_relative => {
-                    let ranges = covered.entry(t.ports).or_default();
-                    ranges.push((t.seq, t.seq.saturating_add(t.payload)));
-                }
-                _ => rest.push(l),
+        let mut streams: BTreeMap<(u16, u16), Stream> = BTreeMap::new();
+        lines.retain(|l| match &l.answer {
+            Answer::Tcp(t) if t.payload > 0 && t.seq_relative => {
+                streams.entry(t.ports).or_default().add(&l.fixed, t);
+                false
             }
-        }
-        let mut out: Vec<String> = rest.iter().map(Line::text).collect();
-        for (ports, mut ranges) in covered {
-            ranges.sort_unstable();
-            let mut merged: Vec<(u32, u32)> = Vec::new();
-            for (a, b) in ranges {
-                match merged.last_mut() {
-                    Some(last) if a <= last.1 => last.1 = last.1.max(b),
-                    _ => merged.push((a, b)),
-                }
-            }
-            out.push(format!("stream {}>{} {merged:?}", ports.0, ports.1));
-        }
-        return out;
+            _ => true,
+        });
+        remains.extend(streams.into_iter().map(|(ports, s)| s.text(ports)));
     }
-    lines.iter().map(Line::text).collect()
+    lines.iter().map(Line::text).chain(remains).collect()
 }
 
 /// Whether two lists of equal answers came at the same times: each time after the first

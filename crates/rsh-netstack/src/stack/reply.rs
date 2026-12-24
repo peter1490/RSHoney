@@ -390,6 +390,9 @@ pub(crate) fn icmp_error(
     now: Duration,
     kind: u8,
     code: u8,
+    // The four bytes after the checksum when the message has a use for them (the pointer of a
+    // parameter problem); else the persona's.
+    rest: Option<[u8; 4]>,
     peer: IpAddr,
     packet: &[u8],
     req: ReqMeta,
@@ -459,7 +462,8 @@ pub(crate) fn icmp_error(
             rest.fill(0);
         }
     }
-    let msg = icmp::build(kind, code, spec.unused.to_be_bytes(), &q);
+    let rest = rest.unwrap_or_else(|| spec.unused.to_be_bytes());
+    let msg = icmp::build(kind, code, rest, &q);
     emit_ip(
         host,
         rng,

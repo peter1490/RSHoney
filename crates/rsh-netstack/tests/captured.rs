@@ -60,7 +60,10 @@ fn observation() -> Observation {
 #[derive(Debug, Clone)]
 enum Step {
     Write(usize),
+    /// Go on reading and carrying out commands.
     Read,
+    /// The same, when the application gets to it.
+    Resume,
 }
 
 #[derive(Default)]
@@ -87,6 +90,11 @@ struct App {
     order: u64,
     /// What the stack emitted between two commands, in order.
     emitted: Vec<Actions>,
+    /// When the listener of the observed system was seen to send new data, per pair of ports
+    /// (the prober's, the system's): the time it took to answer is the application's.
+    answered: HashMap<(u16, u16), Vec<Duration>>,
+    /// The prober's port of each accepted connection.
+    peers: HashMap<ConnId, u16>,
 }
 
 fn pattern(from: usize, n: usize) -> Vec<u8> {
@@ -97,7 +105,7 @@ impl App {
     fn later(&mut self, due: Duration, conn: ConnId, step: Step) {
         let (kind, n) = match step {
             Step::Write(n) => (0, n),
-            Step::Read => (1, 0),
+            Step::Read | Step::Resume => (1, 0),
         };
         self.order += 1;
         self.timers
@@ -176,6 +184,14 @@ impl App {
         }
     }
 
+    /// The first time from `now` at which the observed listener sent new data on this
+    /// connection, if it did within a second.
+    fn written_at(&self, conn: ConnId, now: Duration) -> Option<Duration> {
+        let key = (*self.peers.get(&conn)?, *self.conns.get(&conn)?);
+        let at = self.answered.get(&key)?.iter().find(|t| **t >= now)?;
+        (*at <= now + Duration::from_secs(1)).then_some(*at)
+    }
+
     fn hold(&mut self, conn: ConnId) {
         if let Some(s) = self.sessions.get_mut(&conn) {
             s.held = true;
@@ -187,6 +203,19 @@ impl App {
         let verb = words.next().unwrap_or("");
         let n: Vec<u64> = words.map_while(|w| w.parse().ok()).collect();
         let ms = Duration::from_millis;
+        // The listener writes when the observed one did: its own thinking time, which no
+        // stack decides.
+        if matches!(verb, "W" | "M" | "C")
+            && let Some(at) = self.written_at(conn, now)
+            && at > now
+        {
+            if let Some(s) = self.sessions.get_mut(&conn) {
+                s.commands.push_front(line.to_owned());
+                s.held = true;
+            }
+            self.later(at, conn, Step::Resume);
+            return;
+        }
         match (verb, n.as_slice()) {
             ("W", [a]) => self.write(stack, conn, *a as usize),
             ("M", [size, count, gap]) => {
@@ -286,6 +315,7 @@ impl App {
                 AppEvent::Incoming { local } => {
                     while let Some(a) = stack.accept_on(*local) {
                         self.conns.insert(a.conn, a.local.port());
+                        self.peers.insert(a.conn, a.remote.port());
                         self.sessions.insert(a.conn, Session::default());
                         self.read(stack, a.conn, now);
                     }
@@ -385,6 +415,11 @@ fn checksummed(mut packet: Vec<u8>) -> Vec<u8> {
 
 /// The initial sequence numbers of one conversation: the kernel's and the stack's, per pair of
 /// ports (the prober's, the system's).
+/// (when, TSval, sequence number, length) of a segment of the kernel's.
+type KernelStamp = (u64, u32, u32, u32);
+/// (sequence number, length, TSval) of a segment of the stack's.
+type OurStamp = (u32, u32, u32);
+
 #[derive(Default)]
 struct Numbers {
     kernel: HashMap<(u16, u16), Vec<(u64, u32)>>,
@@ -395,12 +430,25 @@ struct Numbers {
     ours_ts: HashMap<(u16, u16), u32>,
     /// Port the kernel chose for an outgoing connection, and the one the stack did.
     ports: Option<(u16, u16)>,
+    /// Every later segment with a timestamp, so that the prober's echo of one can be turned
+    /// into the echo of the stack's.
+    kernel_stamps: HashMap<(u16, u16), Vec<KernelStamp>>,
+    ours_stamps: HashMap<(u16, u16), Vec<OurStamp>>,
 }
 
 impl Numbers {
     fn of(c: &Conversation) -> Numbers {
         let mut n = Numbers::default();
         for p in c.packets.iter().filter(|p| p.dir == Dir::Rx) {
+            if let Some(d) = decode::packet(p)
+                && let Body::Tcp(t) = &d.body
+                && let Some((value, _)) = t.parsed.timestamp
+            {
+                n.kernel_stamps
+                    .entry((t.dport, t.sport))
+                    .or_default()
+                    .push((p.t_us, value, t.seq, t.payload));
+            }
             if let Some(d) = decode::packet(p)
                 && let Body::Tcp(t) = &d.body
                 && t.syn()
@@ -415,6 +463,25 @@ impl Numbers {
             }
         }
         n
+    }
+
+    /// The stack's TSval of the segment the kernel stamped `echo`: the same bytes, sent for
+    /// the same time.
+    fn echo(&self, key: (u16, u16), echo: u32, at: u64) -> Option<u32> {
+        let kernel = self.kernel_stamps.get(&key)?;
+        let index = kernel.iter().position(|s| s.0 <= at && s.1 == echo)?;
+        let (_, _, seq, length) = kernel[index];
+        let same = |a: u32, b: u32| a == seq && b == length;
+        let time = kernel[..index].iter().filter(|s| same(s.2, s.3)).count();
+        let seq = self.translate(key, seq, at);
+        let ours: Vec<u32> = self
+            .ours_stamps
+            .get(&key)?
+            .iter()
+            .filter(|s| s.0 == seq && s.1 == length)
+            .map(|s| s.2)
+            .collect();
+        ours.get(time).or_else(|| ours.last()).copied()
     }
 
     /// What the stack calls a sequence number the kernel calls `value`, at time `at`.
@@ -507,11 +574,17 @@ fn translate(numbers: &Numbers, p: &Packet) -> Vec<u8> {
                         let len = usize::from(bytes[i + 1]).max(2);
                         if kind == 8
                             && len == 10
-                            && get(&bytes, i + 6) == numbers.kernel_ts.get(&key).copied()
-                            && let Some(ours) = numbers.ours_ts.get(&key)
+                            && let Some(echo) = get(&bytes, i + 6)
                         {
-                            put(&mut bytes, i + 6, *ours);
-                            changed = true;
+                            let ours = if numbers.kernel_ts.get(&key) == Some(&echo) {
+                                numbers.ours_ts.get(&key).copied()
+                            } else {
+                                numbers.echo(key, echo, p.t_us)
+                            };
+                            if let Some(ours) = ours {
+                                put(&mut bytes, i + 6, ours);
+                                changed = true;
+                            }
                         }
                         if kind == 5 {
                             let mut b = i + 2;
@@ -528,19 +601,28 @@ fn translate(numbers: &Numbers, p: &Packet) -> Vec<u8> {
                 }
             }
         }
-        // An error quoting one of the system's segments names its sequence number.
-        Body::Icmp { quote: Some(q), .. } => {
-            if let Body::Tcp(t) = &q.body {
-                let inner = at
-                    + 8
-                    + match q.src {
-                        IpAddr::V4(_) => 20,
-                        IpAddr::V6(_) => 40,
-                    };
-                let key = (t.dport, t.sport);
-                let v = numbers.translate(key, t.seq, p.t_us);
-                put(&mut bytes, inner + 4, v);
-                changed = true;
+        // An error quoting one of the system's segments names its sequence number. An ICMP
+        // quote may hold no more than the ports and that number.
+        Body::Icmp { .. } => {
+            let quoted = at + 8;
+            let inner = match bytes.get(quoted).map(|b| b >> 4) {
+                Some(4) if bytes.get(quoted + 9) == Some(&6) => {
+                    Some(quoted + usize::from(bytes[quoted] & 0x0f) * 4)
+                }
+                Some(6) if bytes.get(quoted + 6) == Some(&6) => Some(quoted + 40),
+                _ => None,
+            };
+            if let Some(inner) = inner
+                && let Some(word) = get(&bytes, inner)
+                && let Some(seq) = get(&bytes, inner + 4)
+            {
+                // The quote is of the system's segment: its source is the system's port.
+                let key = ((word & 0xffff) as u16, (word >> 16) as u16);
+                let v = numbers.translate(key, seq, p.t_us);
+                if v != seq {
+                    put(&mut bytes, inner + 4, v);
+                    changed = true;
+                }
             }
         }
         _ => {}
@@ -583,6 +665,16 @@ impl Replay {
                 if let Some((value, _)) = t.parsed.timestamp {
                     self.numbers.ours_ts.insert((t.dport, port), value);
                 }
+            }
+            if let Some(d) = decode::packet(&packet)
+                && let Body::Tcp(t) = &d.body
+                && let Some((value, _)) = t.parsed.timestamp
+            {
+                self.numbers
+                    .ours_stamps
+                    .entry((t.dport, t.sport))
+                    .or_default()
+                    .push((t.seq, t.payload, value));
             }
             self.out.push(packet);
         }
@@ -692,6 +784,33 @@ fn link_address(o: &Observation) -> Option<HexBytes> {
         })
 }
 
+/// When the observed system sent data it had not sent before, per pair of ports.
+fn new_data_times(c: &Conversation) -> HashMap<(u16, u16), Vec<Duration>> {
+    let mut highest: HashMap<(u16, u16), u32> = HashMap::new();
+    let mut times: HashMap<(u16, u16), Vec<Duration>> = HashMap::new();
+    for p in c.packets.iter().filter(|p| p.dir == Dir::Rx) {
+        let Some(Body::Tcp(t)) = decode::packet(p).map(|d| d.body) else {
+            continue;
+        };
+        let key = (t.dport, t.sport);
+        let end = t.seq.wrapping_add(t.payload);
+        if t.syn() {
+            highest.remove(&key);
+        } else if t.payload > 0
+            && highest
+                .get(&key)
+                .is_none_or(|h| end.wrapping_sub(*h).cast_signed() > 0)
+        {
+            highest.insert(key, end);
+            times
+                .entry(key)
+                .or_default()
+                .push(ORIGIN + Duration::from_micros(p.t_us));
+        }
+    }
+    times
+}
+
 fn replay(o: &Observation, c: &Conversation, persona: &NetPersona) -> Conversation {
     let mut persona = variant(persona.clone(), &c.variant);
     if let Some(n) = persona.ipv6.as_mut().and_then(|v| v.neighbor.as_mut()) {
@@ -721,7 +840,10 @@ fn replay(o: &Observation, c: &Conversation, persona: &NetPersona) -> Conversati
     let stack = Stack::new(StackConfig { hosts, limits }, env).expect("stack");
     let mut r = Replay {
         stack,
-        app: App::default(),
+        app: App {
+            answered: new_data_times(c),
+            ..App::default()
+        },
         numbers: Numbers::of(c),
         out: Vec::new(),
     };
@@ -749,10 +871,9 @@ fn replay(o: &Observation, c: &Conversation, persona: &NetPersona) -> Conversati
     }
 }
 
-/// Conversations that are not identical in a replay, the worst class allowed, and why.
-/// `*` at the end of a name matches any ending.
-/// Conversations that differ, with the most they may differ by. A name ending in `*` covers
-/// every conversation it begins; the first entry that covers a conversation counts.
+/// Conversations that are not identical in a replay, with the most they may differ by and
+/// why. A name ending in `*` covers every conversation it begins; the first entry that covers
+/// a conversation counts.
 const EXPECTED: &[(&str, Class, &str)] = &[
     (
         "data4/push-smallwin",
@@ -806,7 +927,71 @@ const EXPECTED: &[(&str, Class, &str)] = &[
     ("window/zero", Class::Push, "the same"),
     ("data4/*", Class::Push, "the same"),
     ("data6/*", Class::Push, "the same"),
+    ("zerowin4/closed", Class::Push, "the same"),
+    ("zerowin6/closed", Class::Push, "the same"),
+    ("zerowin4/nosack-loss", Class::Push, "the same"),
+    ("zerowin4/nosack-spurious", Class::Push, "the same"),
+    // What the last flight sends beyond the kernel's is cut off first (`without_overshoot`).
+    ("ecn4/echo", Class::Push, "the same"),
+    ("ecn6/echo", Class::Push, "the same"),
+    // The conversations below depend on how long the emulated guest took; the captures that
+    // were not used as the reference show the other answer.
+    (
+        "zerowin4/closed-partial",
+        Class::Segmentation,
+        "the replay sends a tail loss probe, as the kernel did in two other captures of this \
+         conversation; in this one the window closed before the kernel sent it",
+    ),
+    ("zerowin6/closed-partial", Class::Segmentation, "the same"),
+    (
+        "ecn4/retransmit",
+        Class::AckPacing,
+        "the replay acknowledges before its application answers, as the kernel did in two other \
+         captures of this conversation; in this one the answer carried the acknowledgment",
+    ),
+    (
+        "ecn6/retransmit",
+        Class::Timing,
+        "the kernel's retransmission timeout holds a round trip it measured inside the guest, \
+         which the prober's capture does not show (300 to 410 ms in three captures)",
+    ),
 ];
+
+/// Takes off `replayed` the data beyond the last byte the kernel sent, and says how many
+/// segments that was. The stack grows its window after an ECE by a segment a round trip and
+/// CUBIC by less, so its last flight of `ecn*/echo`, which is never acknowledged, is one
+/// segment longer.
+fn without_overshoot(replayed: &mut Conversation, kernel: &Conversation) -> usize {
+    let last = data_ends(kernel).into_iter().flatten().max().unwrap_or(0);
+    let mut beyond = data_ends(replayed)
+        .into_iter()
+        .map(|end| end.is_some_and(|end| end > last));
+    let before = replayed.packets.len();
+    replayed.packets.retain(|_| !beyond.next().unwrap_or(false));
+    before - replayed.packets.len()
+}
+
+/// For each packet, where it ends if it is data the system sent, counted from the system's
+/// initial sequence number.
+fn data_ends(c: &Conversation) -> Vec<Option<u32>> {
+    let mut isn = None;
+    let mut ends = Vec::new();
+    for p in &c.packets {
+        let mut end = None;
+        if p.dir == Dir::Rx
+            && let Some(Body::Tcp(t)) = decode::packet(p).map(|d| d.body)
+        {
+            if t.syn() {
+                isn = Some(t.seq);
+            }
+            if let (Some(isn), true) = (isn, t.payload > 0) {
+                end = Some(t.seq.wrapping_add(t.payload).wrapping_sub(isn));
+            }
+        }
+        ends.push(end);
+    }
+    ends
+}
 
 fn expected(id: &str) -> Class {
     EXPECTED
@@ -822,7 +1007,7 @@ fn expected(id: &str) -> Class {
 fn the_captured_persona_answers_as_the_kernel_did() {
     let persona = persona();
     let reference = observation();
-    let replayed = Observation {
+    let mut replayed = Observation {
         schema: reference.schema.clone(),
         reference: reference.reference.clone(),
         sysctls: BTreeMap::new(),
@@ -837,6 +1022,16 @@ fn the_captured_persona_answers_as_the_kernel_did() {
     if let Some(path) = std::env::var_os("RSH_REPLAY_DUMP") {
         let text = serde_json::to_string(&replayed).expect("serialises");
         std::fs::write(path, text).expect("dump written");
+    }
+    for (ours, kernel) in replayed
+        .conversations
+        .iter_mut()
+        .zip(&reference.conversations)
+    {
+        if matches!(ours.id.as_str(), "ecn4/echo" | "ecn6/echo") {
+            let cut = without_overshoot(ours, kernel);
+            assert!(cut <= 1, "{}: {cut} segments beyond the kernel's", ours.id);
+        }
     }
     let report = compare(&reference, &replayed);
     let unexpected: Vec<String> = report
@@ -875,4 +1070,120 @@ fn the_captured_persona_is_the_compiled_observation() {
         stored["provenance"],
         serde_json::to_value(&compiled.provenance).expect("serialises")
     );
+}
+
+/// Packets the system sent in a conversation that `keep` takes.
+fn sent_tcp(c: &Conversation, keep: impl Fn(&decode::Tcp) -> bool) -> Vec<decode::Tcp> {
+    c.packets
+        .iter()
+        .filter(|p| p.dir == Dir::Rx)
+        .filter_map(|p| match decode::packet(p)?.body {
+            Body::Tcp(t) if keep(&t) => Some(t),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Full-sized data segments that carry PSH. Where in a long write they fall moves from run to
+/// run (class `push` above), but how many there are does not.
+fn pushed_full(c: &Conversation) -> usize {
+    let data = sent_tcp(c, |t| t.payload > 0);
+    let full = data.iter().map(|t| t.payload).max().unwrap_or(0);
+    data.iter()
+        .filter(|t| t.payload == full && t.flags & 0x08 != 0)
+        .count()
+}
+
+#[test]
+fn the_captured_persona_pushes_as_often_as_the_kernel() {
+    let persona = persona();
+    let reference = observation();
+    let (mut kernel, mut stack) = (0, 0);
+    for c in reference
+        .conversations
+        .iter()
+        .filter(|c| c.id.starts_with("data"))
+    {
+        let ours = replay(&reference, c, &persona);
+        let (theirs, ours) = (pushed_full(c), pushed_full(&ours));
+        assert!(
+            theirs < 4 || ours * 3 >= theirs,
+            "{}: {ours} against {theirs}",
+            c.id
+        );
+        kernel += theirs;
+        stack += ours;
+    }
+    assert!(kernel > 50, "the observation has long writes: {kernel}");
+    assert!(
+        stack * 4 >= kernel * 3 && stack * 10 <= kernel * 13,
+        "full segments with PSH: {stack} against {kernel}"
+    );
+}
+
+/// The number of acknowledgments without data says how long the receiver acknowledged at
+/// once, which the classes above do not see.
+#[test]
+fn the_captured_persona_acknowledges_as_often_as_the_kernel() {
+    let persona = persona();
+    let reference = observation();
+    for c in reference
+        .conversations
+        .iter()
+        .filter(|c| c.id.starts_with("ack/"))
+    {
+        let bare = |c: &Conversation| sent_tcp(c, |t| t.payload == 0 && t.flags == 0x10).len();
+        let ours = bare(&replay(&reference, c, &persona));
+        assert!(
+            ours.abs_diff(bare(c)) <= 1,
+            "{}: {ours} against {}",
+            c.id,
+            bare(c)
+        );
+    }
+}
+
+/// New data segments the system sent between one bare acknowledgment of the prober and the
+/// next.
+fn flights(c: &Conversation) -> Vec<usize> {
+    let mut flights = vec![0];
+    let mut highest = None::<u32>;
+    for p in &c.packets {
+        let Some(d) = decode::packet(p) else { continue };
+        let Body::Tcp(t) = d.body else { continue };
+        if p.dir == Dir::Tx {
+            if !t.syn() && !t.rst() && t.payload == 0 {
+                flights.push(0);
+            }
+            continue;
+        }
+        let end = t.seq.wrapping_add(t.payload);
+        if t.payload > 0 && highest.is_none_or(|h| end.wrapping_sub(h).cast_signed() > 0) {
+            highest = Some(end);
+            *flights.last_mut().expect("never empty") += 1;
+        }
+    }
+    flights.retain(|&n| n > 0);
+    flights
+}
+
+/// What an ECE does to the flight, and how the window grows before and after it, is the
+/// kernel's. The last flight is left out by one segment: by then CUBIC, which the stack does
+/// not model, departs from growth by one segment a round trip.
+#[test]
+fn the_captured_persona_sends_the_flights_the_kernel_sent_around_an_ece() {
+    let persona = persona();
+    let reference = observation();
+    for id in ["ecn4/echo", "ecn6/echo"] {
+        let c = reference.conversation(id).expect(id);
+        let kernel = flights(c);
+        let stack = flights(&replay(&reference, c, &persona));
+        assert_eq!(kernel.len(), 6, "{id}: {kernel:?}");
+        assert_eq!(stack.len(), 6, "{id}: {stack:?}");
+        assert_eq!(stack[..5], kernel[..5], "{id}: {stack:?} {kernel:?}");
+        assert!(
+            stack[5].abs_diff(kernel[5]) <= 1,
+            "{id}: {stack:?} {kernel:?}"
+        );
+    }
 }

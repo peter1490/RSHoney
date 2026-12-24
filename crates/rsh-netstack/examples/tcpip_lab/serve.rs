@@ -36,11 +36,14 @@ async fn command_connection(mut s: TcpStream) {
             let done = match command {
                 Command::Write(n) => write(&mut s, n).await.is_err(),
                 Command::Writes(size, count, gap) => {
+                    // At the times the listener of `target.rs` writes at.
+                    let start = tokio::time::Instant::now();
                     let mut failed = false;
-                    for _ in 0..count {
+                    for i in 0..count {
                         failed |= write(&mut s, size).await.is_err();
                         if gap > 0 {
-                            tokio::time::sleep(Duration::from_millis(gap)).await;
+                            let next = Duration::from_millis(gap * (i as u64 + 1));
+                            tokio::time::sleep_until(start + next).await;
                         }
                     }
                     failed

@@ -33,8 +33,11 @@ base_digest() {
 }
 
 # run_vm JOB-DIRECTORY OUTPUT-DIRECTORY: boots the guest with the job.
+# The guest is emulated, so a busy host shows in every timing. VM_RUN_FLAGS adds flags to its
+# container, for example a --cgroup-parent of its own on a host that builds at the same time.
 run_vm() {
-    docker run --rm --name rsh-netstack-vm --network none \
+    # shellcheck disable=SC2086
+    docker run --rm --name rsh-netstack-vm --network none ${VM_RUN_FLAGS:-} \
         -v "$1:/job:ro" -v "$2:/out" "$vm_image" sh /job/vm-run.sh
 }
 

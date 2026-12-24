@@ -178,6 +178,12 @@ pub fn sysctls() -> Result<(), String> {
             map.insert((*name).to_owned(), v);
         }
     }
+    // The guest of scripts/vm.Dockerfile carries the tick rate its kernel was built with.
+    if let Ok(build) = std::fs::read_to_string("/etc/rsh-kernel-config")
+        && let Some(hz) = build.trim().strip_prefix("CONFIG_HZ=")
+    {
+        map.insert("build/config_hz".to_owned(), hz.to_owned());
+    }
     println!(
         "{}",
         serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?

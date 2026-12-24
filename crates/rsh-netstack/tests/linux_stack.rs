@@ -3,8 +3,8 @@
 //! Builds `examples/linux_lab` as a static binary and runs it in one throwaway container
 //! (`rsh-netstack-lab-<pid>`, `alpine:3`) that has its own network namespace
 //! (`--network none`), `CAP_NET_ADMIN`, `CAP_NET_RAW` and `/dev/net/tun`. Nothing on the
-//! host is configured. The test skips when Docker, the image, the TUN device or the static C
-//! library is missing, and never pulls.
+//! host is configured. The test skips when Docker, the image, the TUN device, IPv6 in the
+//! kernel or the static C library is missing, and never pulls.
 //!
 //! `RSH_NETLAB_ONLY=<substring>` runs only the scenarios whose name contains it.
 //!
@@ -26,6 +26,10 @@ fn succeeds(cmd: &mut Command) -> bool {
 fn missing_prerequisite(image: &str) -> Option<&'static str> {
     if !Path::new("/dev/net/tun").exists() {
         return Some("no /dev/net/tun");
+    }
+    // The container cannot be given IPv6 sysctls the kernel does not have.
+    if !Path::new("/proc/sys/net/ipv6").exists() {
+        return Some("the kernel has no IPv6");
     }
     if !succeeds(Command::new("docker").args(["image", "inspect", image])) {
         return Some("Docker or the image is not available");
@@ -131,7 +135,7 @@ static CONTAINER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[test]
 fn the_stack_interoperates_with_the_linux_kernel() {
     if let Some(why) = missing_prerequisite(IMAGE) {
-        eprintln!("skipping linux_stack: {why}");
+        eprintln!("linux_stack SKIPPED: {why}");
         return;
     }
     let _one = CONTAINER.lock().unwrap_or_else(|e| e.into_inner());
@@ -142,7 +146,7 @@ fn the_stack_interoperates_with_the_linux_kernel() {
 #[test]
 fn nmap_and_p0f_read_the_stack_as_osprobe_does() {
     if let Some(why) = missing_prerequisite(SCAN_IMAGE) {
-        eprintln!("skipping the OS-detection run: {why}");
+        eprintln!("OS-detection run SKIPPED: {why}");
         return;
     }
     let _one = CONTAINER.lock().unwrap_or_else(|e| e.into_inner());

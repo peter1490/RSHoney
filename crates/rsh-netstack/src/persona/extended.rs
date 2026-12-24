@@ -382,6 +382,17 @@ pub struct Ipv6Behaviour {
     pub errors: Icmp6ErrorSpec,
     /// Answer packets whose next header is not handled with a parameter problem (code 1).
     pub unknown_next_header: bool,
+    /// Next headers that are taken without a word, however `unknown_next_header` says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub silent_next_headers: Vec<u8>,
+    /// Extension headers the system does not process: each counts as the upper layer (51:
+    /// a system with no AH treats it as an unknown protocol).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprocessed_headers: Vec<u8>,
+    /// With segments left in a routing header: the types that are dropped in silence, any
+    /// other being reported as an erroneous header field. Absent: every one is dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent_routing_types: Option<Vec<u8>>,
     /// Neighbour discovery; solicitations are reported and not answered when absent.
     #[serde(default)]
     pub neighbor: Option<NeighborSpec>,
@@ -426,6 +437,19 @@ pub struct Ipv6OptionSpec {
     /// Option types accepted besides Pad1 and PadN.
     #[serde(default)]
     pub recognised: Vec<u8>,
+    /// A header with more than this many bytes of padding in a row is dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_padding: Option<u8>,
+    /// A header whose PadN holds anything but zeroes is dropped.
+    #[serde(default)]
+    pub zero_padding: bool,
+    /// A header with more than this many options other than padding is dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_options: Option<u8>,
+    /// A Jumbo Payload option (RFC 2675) in a Hop-by-Hop header that says 65,535 or less is
+    /// reported as an erroneous header field, pointing at its value.
+    #[serde(default)]
+    pub report_small_jumbo: bool,
 }
 
 pub(crate) fn check_fragments(f: &FragmentSpec) -> Result<(), String> {

@@ -1,11 +1,12 @@
 # Where the observation in this directory was taken.
 system: Linux 6.18.15
 kernel: 6.18.15+deb13-cloud-amd64
-image: "QEMU guest of debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0, linux-image-6.18.15+deb13-cloud-amd64 from trixie-backports; Debian 13.8 iproute2=6.15.0-1 nmap=7.95+dfsg-3 p0f=3.09b-4"
-observed_at: "2026-12-23T23:57:57Z"
+image: "QEMU guest (2 virtual CPUs, 8192 MB of memory) of debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0, linux-image-6.18.15+deb13-cloud-amd64 from trixie-backports; Debian 13.8 iproute2=6.15.0-1 nmap=7.95+dfsg-3 p0f=3.09b-4"
+observed_at: "2026-12-24T06:54:28Z"
 link: veth (MTU 1500)
 tool: rsh-netstack examples/tcpip_lab
 commands:
   - "scripts/tcpip-observe.sh --vm"
   - "nmap -O -sS -Pn -n -p 80,81 --osscan-guess -d <target>"
   - "p0f -i eth0 'tcp and host <target>' while connecting to port 80"
+  - "scripts/tcpip-observe.sh --vm again at 2026-12-24T06:54:28Z, same image and kernel: the 124 conversations added since 2026-12-23T23:57:57Z and fin4/peer-first, fin6/peer-first come from this run, the others from the first"

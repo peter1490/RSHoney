@@ -1,10 +1,10 @@
 # Compiled from observation.json by `tcpip_lab compile`; do not edit by hand.
 # provenance.json says where each value comes from.
 name: linux-6.18
-description: Linux 6.18.15 (6.18.15+deb13-cloud-amd64), compiled from an observation of 2026-12-23T23:57:57Z
+description: Linux 6.18.15 (6.18.15+deb13-cloud-amd64), compiled from an observation of 2026-12-24T06:54:28Z
 provenance:
   kind: captured
-  reference: Linux 6.18.15, QEMU guest of debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0, linux-image-6.18.15+deb13-cloud-amd64 from trixie-backports; Debian 13.8 iproute2=6.15.0-1 nmap=7.95+dfsg-3 p0f=3.09b-4
+  reference: Linux 6.18.15, QEMU guest (2 virtual CPUs, 8192 MB of memory) of debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0, linux-image-6.18.15+deb13-cloud-amd64 from trixie-backports; Debian 13.8 iproute2=6.15.0-1 nmap=7.95+dfsg-3 p0f=3.09b-4
   capture: observation.json
 ip:
   ttl: 64
@@ -84,6 +84,8 @@ ip:
     renew_after_half: true
     advertise_learned: true
   fragment_ip_id: null
+  drop_source_routed: true
+  report_bad_options: true
 tcp:
   isn:
     mode: hashed_clock
@@ -138,6 +140,9 @@ tcp:
       setup_reply: E
       mark_data_ect: true
       refuse_ect_syn: true
+      echo_congestion: true
+      window_on_echo_percent: 70
+      retransmissions_not_ect: true
     quirks:
       x2: 0
       urgent: zero
@@ -151,11 +156,17 @@ tcp:
       - 32000
       on_exhausted: silent
   syn_validation:
-    malformed_options: silent
+    malformed_options: accept
     ignore_wrong_sized_options: true
     max_window_scale: 14
     min_peer_mss: 48
     default_peer_mss: 536
+  option_filter:
+    min_remaining: 5
+    drop_kinds:
+    - 19
+    - 29
+    drop_bad_length: true
   open_port:
     syn_fin: silent
     syn_ack:
@@ -342,7 +353,7 @@ tcp:
       per_segment: 2
       ceiling: 80896
       capacity: 91008
-      min_segment: 1448
+      min_segment: 1400
       quick_ack: true
     initial_cwnd_segments: 10
     rto:
@@ -404,13 +415,35 @@ tcp:
     invalid_ack_interval_ms: 500
     ignore_unsent_ack: true
     tail_loss_probe: true
-    probe_floor_ms: 8
+    probe_floor_ms: 12
     push_every_segments: 5
     dsack: true
     reset_window_current: true
     reset_with_options: true
     keepalive_timeout_resets: true
     delay_fin_ack: true
+    half_open_icmp_aborts:
+    - - 3
+      - 0
+    - - 3
+      - 1
+    - - 11
+      - 0
+    - - 12
+      - 0
+    half_open_icmp6_aborts:
+    - - 1
+      - 1
+    - - 1
+      - 4
+    - - 4
+      - 0
+    - - 4
+      - 1
+    retransmit_into_zero_window: true
+    undo_spurious_recovery: true
+    window_grows_by_acked: true
+    accept_straddling_window: true
   active_open:
     window: 64240
     window_rule:
@@ -481,6 +514,9 @@ icmp:
   timestamp_reply: true
   address_mask_reply: null
   protocol_unreachable: true
+  silent_protocols:
+  - 2
+  - 136
 udp:
   closed_port: port_unreachable
 ipv6:
@@ -520,6 +556,14 @@ ipv6:
       per_second: 10
       scope: per_destination
   unknown_next_header: true
+  silent_next_headers:
+  - 136
+  unprocessed_headers:
+  - 51
+  silent_routing_types:
+  - 2
+  - 3
+  - 4
   neighbor:
     router: false
     override_flag: true
@@ -545,4 +589,8 @@ ipv6:
   header_chain_errors: true
   options:
     recognised: []
+    max_padding: 7
+    zero_padding: true
+    max_options: 8
+    report_small_jumbo: true
   fragment_errors: true

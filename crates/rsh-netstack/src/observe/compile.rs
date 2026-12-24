@@ -25,6 +25,8 @@ use crate::persona::{
 };
 use crate::wire::tcp::TcpFlags;
 
+mod edge;
+
 /// A persona and where each of its values comes from.
 #[derive(Clone, Debug)]
 pub struct Compiled {
@@ -289,6 +291,8 @@ impl Build<'_> {
         let fragments = Some(self.fragments4()?);
         let path_mtu = Some(self.path_mtu(4)?);
         self.note("ip.mtu", "the link of the observation");
+        let drop_source_routed = self.drop_source_routed()?;
+        let report_bad_options = self.report_bad_options()?;
         Ok(IpBehaviour {
             ttl: sa.ip.ttl,
             df,
@@ -300,6 +304,8 @@ impl Build<'_> {
             mtu: Some(self.o.reference.mtu),
             path_mtu,
             fragment_ip_id: None,
+            drop_source_routed,
+            report_bad_options,
         })
     }
 
@@ -322,15 +328,28 @@ impl Build<'_> {
                 }
             }
         }
-        let hz = [100u32, 250, 300, 1000]
-            .into_iter()
-            .find(|c| f64::from(*c) * 1.1 >= fastest)
-            .ok_or_else(|| format!("identifiers grow faster than any clock ({fastest:.0}/s)"))?;
+        // Replies are timed where they arrive, which stretches and shrinks single steps:
+        // the tick the kernel was built with is taken where the observation records it.
+        let (hz, how) = match self.o.sysctl("build/config_hz") {
+            Some(hz) => (
+                u32::try_from(hz).map_err(|e| e.to_string())?,
+                "the kernel's build (CONFIG_HZ)",
+            ),
+            None => (
+                [100u32, 250, 300, 1000]
+                    .into_iter()
+                    .find(|c| f64::from(*c) * 1.1 >= fastest)
+                    .ok_or_else(|| {
+                        format!("identifiers grow faster than any clock ({fastest:.0}/s)")
+                    })?,
+                "the slowest common tick that covers the fastest step",
+            ),
+        };
         self.note(
             "ip.ip_id_generators.peer",
             format!(
                 "icmp4/echo-series, udp4/closed-series, udp4/echo: increments of up to \
-                 {fastest:.0} a second, so a {hz} Hz clock"
+                 {fastest:.0} a second; a {hz} Hz clock, {how}"
             ),
         );
         self.note(
@@ -743,10 +762,14 @@ impl Build<'_> {
         let refuse = ect.flags & TcpFlags::ECE == 0;
         self.note("tcp.syn_ack.ecn.setup_reply", "syn4/ecn");
         self.note("tcp.syn_ack.ecn.refuse_ect_syn", "syn4/ecn-ect");
-        self.assumed(
-            "tcp.syn_ack.ecn.mark_data_ect",
-            "no data was sent on a connection that negotiated ECN",
-        );
+        let ecn = self.ecn_feedback(EcnSpec {
+            setup_reply,
+            mark_data_ect: false,
+            refuse_ect_syn: refuse,
+            echo_congestion: false,
+            window_on_echo_percent: None,
+            retransmissions_not_ect: false,
+        })?;
 
         let retransmit = self.schedule("rto4/synack", "tcp.syn_ack.retransmit", &[32_000])?;
         Ok(SynAckSpec {
@@ -758,11 +781,7 @@ impl Build<'_> {
             },
             options: layout,
             tsecr: TsEcrRule::Echo,
-            ecn: EcnSpec {
-                setup_reply,
-                mark_data_ect: true,
-                refuse_ect_syn: refuse,
-            },
+            ecn,
             quirks: ReplyQuirks::default(),
             retransmit,
         })
@@ -1037,7 +1056,8 @@ impl Build<'_> {
         let minshall = self.short_segment_overtakes()?;
         let unscaled = self.unscaled_window_is_kept()?;
         let window_growth = self.window_growth()?;
-        let probe_floor_ms = self.probe_floor()?;
+        let timestamp_hz = self.timestamps()?.hz;
+        let probe_floor_ms = self.probe_floor(timestamp_hz)?;
         let sample_handshake = self.handshake_is_sampled()?;
 
         let unread = self.seen("fin4/unread")?;
@@ -1153,6 +1173,12 @@ impl Build<'_> {
             keepalive: None,
             keepalive_timeout_resets: keepalive_resets,
             delay_fin_ack,
+            half_open_icmp_aborts: self.half_open_aborts(4)?,
+            half_open_icmp6_aborts: self.half_open_aborts(6)?,
+            retransmit_into_zero_window: self.retransmit_into_zero_window()?,
+            undo_spurious_recovery: self.undo_spurious_recovery()?,
+            window_grows_by_acked: self.window_grows_by_acked()?,
+            accept_straddling_window: self.accept_straddling_window()?,
             time_wait_ms: time_wait,
             fin_wait2_timeout_ms: u32::try_from(fin_wait * 1000).map_err(|e| e.to_string())?,
             close_with_unread_data: close_unread,
@@ -1420,7 +1446,7 @@ impl Build<'_> {
         u32::try_from(ms).map_err(|e| e.to_string())
     }
 
-    /// The most frequent number of full segments from one PSH to the next in long writes.
+    /// The usual number of full segments from one PSH to the next in long writes.
     fn push_every(&mut self) -> Result<u8> {
         let mut runs: BTreeMap<u8, u32> = BTreeMap::new();
         for c in &self.o.conversations {
@@ -1458,46 +1484,51 @@ impl Build<'_> {
             }
         }
         let total: u32 = runs.values().sum();
-        // The median run: the positions vary from run to run, so the most frequent length does
-        // too.
-        let mut seen_runs = 0u32;
-        let every = runs
+        // The mean run: where the marks fall varies from run to run, and what is to be kept
+        // is how often one comes.
+        let sum: u32 = runs
             .iter()
-            .find(|(_, n)| {
-                seen_runs = seen_runs.saturating_add(**n);
-                seen_runs.saturating_mul(2) >= total
-            })
-            .map(|(length, _)| *length)
+            .map(|(length, n)| u32::from(*length).saturating_mul(*n))
+            .sum();
+        let every = sum
+            .saturating_add(total / 2)
+            .checked_div(total)
+            .and_then(|m| u8::try_from(m).ok())
             .ok_or("data4: no pushed segment")?;
         self.note(
             "tcp.connection.push_every_segments",
             format!(
-                "data4/*: the median of {total} runs of full segments that end with PSH; the \
+                "data4/*: the mean of {total} runs of full segments that end with PSH; the \
                  kernel's positions vary from run to run"
             ),
         );
         Ok(every)
     }
 
-    /// Whether the peer's FIN is answered by the system's own FIN, without an
-    /// acknowledgment of its own first.
+    /// Whether the peer's FIN waits to be acknowledged with the system's own. An application
+    /// that does not close within the delayed-ACK time gets a bare acknowledgment even so,
+    /// while a system that acknowledged at once would never send the two together.
     fn fin_ack_waits(&mut self) -> Result<bool> {
-        let v = self.seen("fin4/peer-first")?;
-        let at = v
-            .iter()
-            .position(|s| s.tx() && s.tcp().is_some_and(Tcp::fin))
-            .ok_or("fin4/peer-first: no FIN from the prober")?;
-        let first = v
-            .iter()
-            .skip(at.saturating_add(1))
-            .filter(|s| s.rx())
-            .find_map(Seen::tcp)
-            .ok_or("fin4/peer-first: no answer to the FIN")?;
+        let mut together = false;
+        for id in ["fin4/peer-first", "fin6/peer-first"] {
+            let v = self.seen(id)?;
+            let at = v
+                .iter()
+                .position(|s| s.tx() && s.tcp().is_some_and(Tcp::fin))
+                .ok_or_else(|| format!("{id}: no FIN from the prober"))?;
+            let first = v
+                .iter()
+                .skip(at.saturating_add(1))
+                .filter(|s| s.rx())
+                .find_map(Seen::tcp)
+                .ok_or_else(|| format!("{id}: no answer to the FIN"))?;
+            together |= first.fin();
+        }
         self.note(
             "tcp.connection.delay_fin_ack",
-            "fin4/peer-first: the answer to the FIN is the system's FIN",
+            "fin4/peer-first, fin6/peer-first: an answer to the FIN is the system's own FIN",
         );
-        Ok(first.fin())
+        Ok(together)
     }
 
     /// Whether data is timed by the round trip of the handshake: a FIN nobody acknowledges
@@ -1523,7 +1554,7 @@ impl Build<'_> {
     /// number of the segments they advertise.
     /// The wait a tail loss probe adds to two round trips: `data4/loss` leaves a flight
     /// unacknowledged, and the last segment comes again; the round trip is the handshake's.
-    fn probe_floor(&mut self) -> Result<u32> {
+    fn probe_floor(&mut self, timestamp_hz: u32) -> Result<u32> {
         let v = self.seen("data4/loss")?;
         let syn_ack = v
             .iter()
@@ -1533,18 +1564,27 @@ impl Build<'_> {
             .iter()
             .find(|s| s.tx() && s.tcp().is_some_and(|t| !t.syn() && t.has_ack()))
             .map(|s| s.t_us);
-        let mut sent: Vec<(u32, u64)> = Vec::new();
+        let mut sent: Vec<(u32, u64, Option<u32>)> = Vec::new();
         let mut gap = None;
         for s in v.iter().filter(|s| !s.tx()) {
             let Some(t) = s.tcp().filter(|t| t.payload > 0) else {
                 continue;
             };
-            match sent.iter().find(|(seq, _)| *seq == t.seq) {
-                Some((_, first)) => {
-                    gap = Some(s.t_us.saturating_sub(*first));
+            let stamp = t.parsed.timestamp.map(|x| x.0);
+            match sent.iter().find(|x| x.0 == t.seq) {
+                Some((_, arrived, first)) => {
+                    // The sender's own clock where it is on the segment: the path can hold
+                    // the first copy back until the second follows.
+                    gap = Some(match (stamp, first) {
+                        (Some(b), Some(a)) => {
+                            u64::from(b.wrapping_sub(*a)) * 1_000_000
+                                / u64::from(timestamp_hz.max(1))
+                        }
+                        _ => s.t_us.saturating_sub(*arrived),
+                    });
                     break;
                 }
-                None => sent.push((t.seq, s.t_us)),
+                None => sent.push((t.seq, s.t_us, stamp)),
             }
         }
         let (Some(syn_ack), Some(ack), Some(gap)) = (syn_ack, ack, gap) else {
@@ -1604,11 +1644,20 @@ impl Build<'_> {
         let (_, _, unread) = series(self, "window/fill")?;
         // Whether shorter segments raise the window too.
         let (start, smaller, shorter) = series(self, "ack/pairs")?;
-        let min_segment = if shorter.iter().any(|(_, w)| *w > start.saturating_add(1024)) {
+        let mut min_segment = if shorter.iter().any(|(_, w)| *w > start.saturating_add(1024)) {
             smaller
         } else {
             segment
         };
+        // A segment a little shorter than a full one that was seen to raise the window
+        // lowers the bar.
+        let (start, straddling, out_of_order) = series(self, "overwin4/straddle")?;
+        if out_of_order
+            .iter()
+            .any(|(_, w)| *w > start.saturating_add(1024))
+        {
+            min_segment = min_segment.min(straddling);
+        }
         let capacity = unread
             .iter()
             .rfind(|(_, w)| *w > 0)
@@ -1618,7 +1667,8 @@ impl Build<'_> {
             "tcp.connection.window_growth",
             format!(
                 "ack/full: the window after the first segment is {first}, at most {ceiling}; \
-                 window/fill: the last window with nothing read"
+                 window/fill: the last window with nothing read; at least {min_segment} bytes to \
+                 grow (overwin4/straddle, ack/pairs)"
             ),
         );
         let sent = self
@@ -1868,12 +1918,16 @@ impl Build<'_> {
             "tcp.syn_data",
             "syn4/data: the SYN-ACK acknowledges the SYN alone",
         );
-        let malformed = if self.answered("syn4/badlen")? {
+        let malformed = if self.answered("opt4/overrun")? {
             MalformedPolicy::Accept
         } else {
             MalformedPolicy::Silent
         };
-        self.note("tcp.syn_validation.malformed_options", "syn4/badlen");
+        self.note(
+            "tcp.syn_validation.malformed_options",
+            "opt4/overrun: an option that runs past the header ends the list",
+        );
+        let option_filter = self.option_filter()?;
         let wrong_size = self.seen("syn4/shortmss")?;
         let wrong_size = analyze::syn_ack(&wrong_size).is_some();
         self.note(
@@ -1899,6 +1953,7 @@ impl Build<'_> {
                 min_peer_mss: u16::try_from(min_peer_mss).map_err(|e| e.to_string())?,
                 default_peer_mss,
             },
+            option_filter,
             open_port: self.open_port()?,
             closed_port: self.closed_port()?,
             backlog: u16::try_from(backlog).unwrap_or(u16::MAX),
@@ -2054,6 +2109,8 @@ impl Build<'_> {
         let v = self.seen("icmp4/protocol")?;
         let protocol_unreachable = analyze::rx_icmp(&v).any(|(_, m)| m.kind == 3 && m.code == 2);
         self.note("icmp.protocol_unreachable", "icmp4/protocol");
+        let silent_protocols = self.silent_protocols(4)?;
+        self.note("icmp.silent_protocols", "proto4/numbers");
         Ok(IcmpBehaviour {
             echo,
             unreachable: UnreachableSpec {
@@ -2071,6 +2128,7 @@ impl Build<'_> {
             timestamp_reply,
             address_mask_reply: None,
             protocol_unreachable,
+            silent_protocols,
         })
     }
 
@@ -2155,6 +2213,20 @@ impl Build<'_> {
         let v = self.seen("icmp6/next-header")?;
         let unknown = analyze::rx_icmp(&v).any(|(_, m)| m.kind == 4 && m.code == 1);
         self.note("ipv6.unknown_next_header", "icmp6/next-header");
+        let mut silent_next_headers = self.silent_protocols(6)?;
+        // A system with no AH answers it like any other unknown number.
+        let unprocessed_headers = if silent_next_headers.contains(&51) {
+            Vec::new()
+        } else {
+            vec![51]
+        };
+        silent_next_headers.retain(|n| *n != 51);
+        self.note("ipv6.silent_next_headers", "proto6/numbers");
+        self.note(
+            "ipv6.unprocessed_headers",
+            "proto6/numbers: 51 is reported as an unknown next header",
+        );
+        let silent_routing_types = self.silent_routing_types()?;
 
         let neighbor = self.neighbor()?;
         let fragments = {
@@ -2220,9 +2292,10 @@ impl Build<'_> {
             mtu: Some(self.o.reference.mtu),
             path_mtu: Some(path_mtu),
             header_chain_errors: header_chain,
-            options: Some(Ipv6OptionSpec {
-                recognised: Vec::new(),
-            }),
+            options: Some(self.option_limits(Ipv6OptionSpec::default())?),
+            silent_next_headers,
+            unprocessed_headers,
+            silent_routing_types,
             fragment_errors,
         })
     }

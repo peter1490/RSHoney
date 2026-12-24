@@ -47,6 +47,22 @@ pub fn parse(buf: &[u8]) -> Result<UdpDatagram<'_>, WireError> {
     })
 }
 
+/// The part of an IP payload `buf` that a datagram covers by its length field, which is what a
+/// receiver checksums and delivers. `None` when the field is below the header length or past
+/// the payload, and the datagram is to be dropped. Over IPv6 a zero stands for the whole
+/// payload (RFC 2675).
+pub fn covered(src: IpAddr, buf: &[u8]) -> Option<&[u8]> {
+    let field = buf.get(4..6)?;
+    let mut length = usize::from(u16::from_be_bytes([field[0], field[1]]));
+    if length == 0 && src.is_ipv6() {
+        length = buf.len();
+    }
+    if length < HEADER_LEN {
+        return None;
+    }
+    buf.get(..length)
+}
+
 /// True when the checksum verifies, or is absent (zero) over IPv4.
 pub fn checksum_ok(src: IpAddr, dst: IpAddr, datagram: &[u8]) -> bool {
     let csum = datagram
@@ -92,5 +108,23 @@ mod tests {
         let p = parse(&d).expect("parse");
         assert_eq!(p.payload, b"abc");
         assert!(!p.length_mismatch);
+    }
+
+    #[test]
+    fn the_length_field_says_what_is_covered() {
+        let v4 = IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4));
+        let v6 = IpAddr::V6("fd00::1".parse().expect("address"));
+        let mut d = build(1, 2, b"0123456789", v4, v4);
+        assert_eq!(covered(v4, &d).map(<[u8]>::len), Some(18));
+        for (length, want) in [(12u16, Some(12)), (8, Some(8)), (7, None), (19, None)] {
+            d[4..6].copy_from_slice(&length.to_be_bytes());
+            assert_eq!(covered(v4, &d).map(<[u8]>::len), want, "length {length}");
+            assert_eq!(covered(v6, &d).map(<[u8]>::len), want, "length {length}");
+        }
+        // Zero is no length over IPv4, and the whole payload over IPv6.
+        d[4..6].copy_from_slice(&[0, 0]);
+        assert_eq!(covered(v4, &d), None);
+        assert_eq!(covered(v6, &d).map(<[u8]>::len), Some(18));
+        assert_eq!(covered(v4, &d[..5]), None);
     }
 }

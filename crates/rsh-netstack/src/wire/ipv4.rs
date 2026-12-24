@@ -202,6 +202,68 @@ fn build_raw(out: &Ipv4Out, flags_fragment: u16, payload: &[u8]) -> Vec<u8> {
     pkt
 }
 
+/// Checks an options area the way Linux does before it uses a received datagram
+/// (`ip_options_compile`): `Ok` says whether it asks for a source route, `Err` gives the
+/// offset inside the area of the byte that makes it unusable.
+pub fn check_options(options: &[u8]) -> Result<bool, usize> {
+    let (mut at, mut source_route) = (0usize, false);
+    let (mut record_route, mut timestamp) = (false, false);
+    while let Some(&kind) = options.get(at) {
+        match kind {
+            0 => break,
+            1 => {
+                at += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let left = options.len() - at;
+        let length = usize::from(options.get(at + 1).copied().unwrap_or(0));
+        if left < 2 || length < 2 || length > left {
+            return Err(at);
+        }
+        let byte = |n: usize| options.get(at + n).map_or(0, |&b| usize::from(b));
+        match kind {
+            // Loose and strict source route.
+            131 | 137 => {
+                if length < 3 {
+                    return Err(at + 1);
+                }
+                if byte(2) < 4 {
+                    return Err(at + 2);
+                }
+                if source_route {
+                    return Err(at);
+                }
+                source_route = true;
+            }
+            // Record route and time stamp: the pointer must leave room for an entry.
+            7 | 68 => {
+                let (seen, least, first) = if kind == 7 {
+                    (&mut record_route, 3, 4)
+                } else {
+                    (&mut timestamp, 4, 5)
+                };
+                if std::mem::replace(seen, true) {
+                    return Err(at);
+                }
+                if length < least {
+                    return Err(at + 1);
+                }
+                let pointer = byte(2);
+                if pointer < first || (kind == 7 && pointer <= length && pointer + 3 > length) {
+                    return Err(at + 2);
+                }
+            }
+            // Router alert.
+            148 if length < 4 => return Err(at + 1),
+            _ => {}
+        }
+        at += length;
+    }
+    Ok(source_route)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +337,29 @@ mod tests {
         let last = parse(pieces.last().expect("some")).expect("parse");
         let end = usize::from(last.header.frag_offset) * 8 + last.payload.len();
         assert_eq!((end, last.header.flags & 1), (65_515, 0));
+    }
+
+    #[test]
+    fn options_are_checked_as_linux_checks_them() {
+        // As captured: profiles/tcpip/linux-6.18, ipopt4/*. The pointer counts from the
+        // start of the header, twenty bytes before the options.
+        for (options, want) in [
+            (&[131, 7, 4, 10, 1, 2, 3, 0][..], Ok(true)),
+            (&[137, 7, 8, 10, 1, 2, 3, 0], Ok(true)),
+            (&[1, 1, 1, 1], Ok(false)),
+            (&[0x5e, 4, 0, 0, 1, 1, 1, 1], Ok(false)),
+            (&[7, 2, 4, 0, 0, 0, 0, 0], Err(1)),
+            (&[148, 1, 0, 0, 0, 0, 0, 0], Err(0)),
+            (&[68, 15, 5, 0, 0, 0, 0, 0], Err(0)),
+            (&[7, 7, 1, 0, 0, 0, 0, 0], Err(2)),
+            (&[68, 3, 5, 0, 0, 0, 0, 0], Err(1)),
+            (&[148, 3, 0, 0, 0, 0, 0, 0], Err(1)),
+            // Cut off after the kind, and the end of the list.
+            (&[1, 1, 1, 7], Err(3)),
+            (&[0, 7, 0, 0], Ok(false)),
+        ] {
+            assert_eq!(check_options(options), want, "{options:?}");
+        }
     }
 
     #[test]

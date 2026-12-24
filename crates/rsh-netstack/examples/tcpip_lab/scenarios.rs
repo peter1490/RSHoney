@@ -38,10 +38,10 @@ pub struct Scenario {
     pub run: Run,
 }
 
-struct List(Vec<Scenario>);
+pub struct List(Vec<Scenario>);
 
 impl List {
-    fn add(
+    pub fn add(
         &mut self,
         id: impl Into<String>,
         v6: bool,
@@ -1270,6 +1270,8 @@ fn close_scenarios(l: &mut List) {
             let Some(mut c) = Client::open(p, 48000, OPEN, LINUX, 65535) else {
                 return;
             };
+            // Time for the listener to take the connection and wait for data.
+            p.listen(ms(100));
             c.fin(p);
             c.drain(p, ms(300), SEC, 1);
             // The connection is gone on both sides.
@@ -1584,6 +1586,7 @@ pub fn all() -> Vec<Scenario> {
     active_scenarios(&mut l);
     neighbor_scenarios(&mut l);
     rate_scenarios(&mut l);
+    super::edge::scenarios(&mut l);
     l.0
 }
 

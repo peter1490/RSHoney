@@ -171,6 +171,15 @@ pub struct IpBehaviour {
     /// Absent: that of the reply class.
     #[serde(default)]
     pub fragment_ip_id: Option<String>,
+    /// Drop a datagram whose options ask for a source route (Linux with
+    /// `accept_source_route` off).
+    #[serde(default)]
+    pub drop_source_routed: bool,
+    /// Answer a datagram with a malformed option by a parameter problem that points at it.
+    /// Options are not looked at when neither this nor `drop_source_routed` is set, and are
+    /// never repeated in replies.
+    #[serde(default)]
+    pub report_bad_options: bool,
 }
 
 /// Per-class override of IP-level fields.
@@ -299,6 +308,10 @@ pub struct TcpBehaviour {
     pub syn_ack: SynAckSpec,
     /// How odd SYNs to open ports are treated.
     pub syn_validation: SynValidation,
+    /// Segments dropped for their options before the port or the connection is looked at
+    /// (default: none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_filter: Option<OptionFilter>,
     /// Replies to non-SYN probes on open (listening) ports.
     pub open_port: OpenPortProbes,
     /// Replies to probes on closed ports.
@@ -488,6 +501,17 @@ pub struct EcnSpec {
     /// An ECN-setup SYN whose IP header already carries an ECN codepoint gets no ECN.
     #[serde(default)]
     pub refuse_ect_syn: bool,
+    /// Data marked CE is answered with ECE on every segment until the peer sends CWR
+    /// (RFC 3168 §6.1.3). Off: congestion marks are ignored.
+    #[serde(default)]
+    pub echo_congestion: bool,
+    /// An ECE from the peer cuts the congestion window to this percentage, once per window,
+    /// and the next new data carries CWR (RFC 3168 §6.1.2). Absent: ECE is ignored.
+    #[serde(default)]
+    pub window_on_echo_percent: Option<u8>,
+    /// Retransmitted data leaves without ECT (RFC 3168 §6.1.5).
+    #[serde(default)]
+    pub retransmissions_not_ect: bool,
 }
 
 /// Oddities of an emitted TCP header.
@@ -553,6 +577,49 @@ pub struct SynValidation {
     pub min_peer_mss: u16,
     /// MSS assumed when the SYN carries none.
     pub default_peer_mss: u16,
+}
+
+/// A pass over the options of every segment before it reaches a port or a connection: what it
+/// refuses gets no answer of any kind, not even a reset. Linux makes it looking for the
+/// authentication options when no key is configured.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptionFilter {
+    /// The pass ends when fewer bytes than this are left, counted from an option's kind byte.
+    pub min_remaining: u8,
+    /// Option kinds that get the segment dropped (19: MD5 signature, 29: authentication).
+    #[serde(default)]
+    pub drop_kinds: Vec<u8>,
+    /// Drop a segment with an option whose length is below two or runs past the header.
+    #[serde(default)]
+    pub drop_bad_length: bool,
+}
+
+impl OptionFilter {
+    /// Whether a segment with this options area is dropped.
+    pub fn refuses(&self, options: &[u8]) -> bool {
+        let mut rest = options;
+        while rest.len() >= usize::from(self.min_remaining).max(1) {
+            let Some((&kind, after)) = rest.split_first() else {
+                break;
+            };
+            match kind {
+                0 => break,
+                1 => rest = after,
+                _ => {
+                    let length = after.first().map_or(0, |&n| usize::from(n));
+                    let Some(next) = (length >= 2).then(|| rest.get(length..)).flatten() else {
+                        return self.drop_bad_length;
+                    };
+                    if self.drop_kinds.contains(&kind) {
+                        return true;
+                    }
+                    rest = next;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Treatment of a SYN with malformed options.
@@ -951,6 +1018,29 @@ pub struct ConnectionSpec {
     /// data usually carries it.
     #[serde(default)]
     pub delay_fin_ack: bool,
+    /// ICMP errors, as `[type, code]`, that remove a half-open connection when they quote its
+    /// SYN-ACK (none: errors leave it alone).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub half_open_icmp_aborts: Vec<[u8; 2]>,
+    /// The same for ICMPv6 errors over IPv6.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub half_open_icmp6_aborts: Vec<[u8; 2]>,
+    /// Data in flight when the peer closes its window is retransmitted on timeout, as it
+    /// stands, rather than replaced by window probes.
+    #[serde(default)]
+    pub retransmit_into_zero_window: bool,
+    /// Recovery is undone when an acknowledgment echoes a timestamp older than the first
+    /// retransmission: the original arrived after all (RFC 3522, Linux).
+    #[serde(default)]
+    pub undo_spurious_recovery: bool,
+    /// The congestion window grows by what an acknowledgment newly covers (Linux), in slow
+    /// start and in congestion avoidance, not once for each acknowledgment (RFC 5681).
+    #[serde(default)]
+    pub window_grows_by_acked: bool,
+    /// A segment that starts inside the receive window is taken whole, even where it ends
+    /// past it (Linux).
+    #[serde(default)]
+    pub accept_straddling_window: bool,
 }
 
 /// Retransmission timeout bounds (RFC 6298).
@@ -1041,6 +1131,9 @@ pub struct IcmpBehaviour {
     pub address_mask_reply: Option<Ipv4Addr>,
     /// Answer packets of an unhandled IP protocol with ICMP protocol unreachable.
     pub protocol_unreachable: bool,
+    /// Protocol numbers that are taken without a word, however `protocol_unreachable` says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub silent_protocols: Vec<u8>,
 }
 
 /// Echo replies.
@@ -1304,6 +1397,13 @@ impl NetPersona {
         }
         if sa.ecn.setup_reply.0 & !(TcpFlags::ECE | TcpFlags::CWR) != 0 {
             return Err(err("syn_ack.ecn.setup_reply may only hold C and E".into()));
+        }
+        if sa
+            .ecn
+            .window_on_echo_percent
+            .is_some_and(|p| !(1..=100).contains(&p))
+        {
+            return Err(err("syn_ack.ecn.window_on_echo_percent is 1..=100".into()));
         }
         if let WindowRule::Table { cases, .. } = &sa.window
             && cases.len() > 64

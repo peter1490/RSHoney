@@ -373,7 +373,14 @@ fn everything_on(cookies_always: bool) -> Stack {
     v6.fragment_errors = true;
     v6.options = Some(rsh_netstack::persona::Ipv6OptionSpec {
         recognised: vec![5],
+        max_padding: Some(7),
+        zero_padding: true,
+        max_options: Some(8),
+        report_small_jumbo: true,
     });
+    v6.silent_next_headers = vec![136];
+    v6.unprocessed_headers = vec![51];
+    v6.silent_routing_types = Some(vec![2, 3, 4]);
     let mut p = common::persona("illustrative-alpha");
     v6.fragments = v6.fragments.map(|mut f| {
         f.overlap = rsh_netstack::persona::OverlapPolicy::DiscardPartial;
@@ -468,6 +475,26 @@ fn everything_on(cookies_always: bool) -> Stack {
         six.header_chain_errors = true;
     }
     p.tcp.syn_data = rsh_netstack::persona::SynDataPolicy::Accept;
+    p.tcp.option_filter = Some(rsh_netstack::persona::OptionFilter {
+        min_remaining: 5,
+        drop_kinds: vec![19, 29],
+        drop_bad_length: true,
+    });
+    let ecn = &mut p.tcp.syn_ack.ecn;
+    ecn.setup_reply = rsh_netstack::wire::tcp::TcpFlags(rsh_netstack::wire::tcp::TcpFlags::ECE);
+    ecn.mark_data_ect = true;
+    ecn.echo_congestion = true;
+    ecn.window_on_echo_percent = Some(70);
+    ecn.retransmissions_not_ect = true;
+    p.tcp.connection.retransmit_into_zero_window = true;
+    p.tcp.connection.undo_spurious_recovery = true;
+    p.tcp.connection.window_grows_by_acked = true;
+    p.tcp.connection.accept_straddling_window = true;
+    p.tcp.connection.half_open_icmp_aborts = vec![[3, 0], [3, 1], [11, 0], [12, 0]];
+    p.tcp.connection.half_open_icmp6_aborts = vec![[1, 1], [1, 4], [4, 0], [4, 1]];
+    p.icmp.silent_protocols = vec![2, 136];
+    p.ip.drop_source_routed = true;
+    p.ip.report_bad_options = true;
     p.tcp.syn_cookies = serde_yaml_ng::from_value(yaml(&format!(
         "when: {}\nmss_table: [536, 1300, 1440]\ncounter_bits: 5\nmss_bits: 2\nperiod_ms: 1000\n\
          valid_periods: 2\noptions_in_timestamp: true",
