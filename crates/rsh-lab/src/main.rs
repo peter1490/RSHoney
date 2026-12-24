@@ -439,10 +439,11 @@ struct MeasureArgs {
     /// A protected path of the product, for the authentication check (repeatable).
     #[arg(long = "auth-path")]
     auth_paths: Vec<String>,
-    /// Exit 3 unless these gate checks passed in the bundle (needs recording).
-    #[arg(long = "require", value_delimiter = ',')]
+    /// Exit 3 unless these gate checks passed in the bundle. Not with --no-record.
+    #[arg(long = "require", value_delimiter = ',', conflicts_with = "no_record")]
     require: Vec<rsh_profile::GateCheck>,
-    /// Markdown report of the bundle's gate with the evidence.
+    /// Markdown report of the bundle's gate with the evidence; with --no-record, of what was
+    /// just measured.
     #[arg(long)]
     report: Option<PathBuf>,
 }
@@ -945,6 +946,31 @@ fn bundle_verdict(
     Ok(if report.passed() { 0 } else { FAILED })
 }
 
+/// Runs `work` unless the process is asked to stop first. The work is then dropped, which ends
+/// what it started (tool containers, gateways); ending by the signal would leave them behind.
+async fn unless_stopped<T>(work: impl std::future::Future<Output = T>) -> Result<T> {
+    let terminated = async {
+        #[cfg(unix)]
+        if let Ok(mut term) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            term.recv().await;
+            return;
+        }
+        std::future::pending::<()>().await;
+    };
+    let interrupted = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        out = work => Ok(out),
+        () = interrupted => bail!("interrupted: what was running has been removed"),
+        () = terminated => bail!("terminated: what was running has been removed"),
+    }
+}
+
 /// Runs `measure` and says what each component came out as.
 async fn measure(a: MeasureArgs) -> Result<u8> {
     use rsh_lab::runner::gate;
@@ -993,7 +1019,7 @@ async fn measure(a: MeasureArgs) -> Result<u8> {
         auth_paths: a.auth_paths.clone(),
         docker: "docker".into(),
     };
-    let out = gate::measure(&options, Arc::new(SystemEnv::new())).await?;
+    let out = unless_stopped(gate::measure(&options, Arc::new(SystemEnv::new()))).await??;
     for (check, record) in &out.records {
         println!(
             "{:<10} {} — {}",
@@ -1020,6 +1046,11 @@ async fn measure(a: MeasureArgs) -> Result<u8> {
                 return Ok(code);
             }
         }
+    } else {
+        write_report(
+            report::measurement_markdown(&out.bundle, &out.records, &out.evidence),
+            a.report.as_deref(),
+        )?;
     }
     let passed = out
         .records
@@ -1829,5 +1860,45 @@ async fn main() -> ExitCode {
             eprintln!("rsh-lab: {e:#}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::unless_stopped;
+
+    struct OnDrop(Arc<AtomicBool>);
+
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The process is signalled once the handler is in place: work that is running is dropped,
+    /// so that its guards run, and the process lives to say so.
+    #[tokio::test]
+    async fn work_is_dropped_when_the_process_is_asked_to_stop() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = OnDrop(dropped.clone());
+        let work = async move {
+            let _guard = guard;
+            // Running, so the handlers are installed: ask this process to stop.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let pid = std::process::id().to_string();
+            let _ = tokio::process::Command::new("kill")
+                .args(["-TERM", &pid])
+                .status()
+                .await;
+            std::future::pending::<()>().await;
+        };
+        let out = tokio::time::timeout(Duration::from_secs(20), unless_stopped(work)).await;
+        let why = out.expect("the signal is handled").expect_err("stopped");
+        assert!(why.to_string().starts_with("terminated"), "{why}");
+        assert!(dropped.load(Ordering::SeqCst), "the work was not dropped");
     }
 }

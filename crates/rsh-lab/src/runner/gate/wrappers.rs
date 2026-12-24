@@ -44,21 +44,83 @@ fn tail_of(path: &Path, lines: usize) -> String {
         .join(" | ")
 }
 
-fn newest_dir(root: &Path) -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(root)
+/// A new, empty directory under `root`. A work directory may serve many measurements, and
+/// nothing an earlier run left in it can be read as this run's.
+fn fresh_dir(root: &Path) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(root)?;
+    for n in 1..=100_000u32 {
+        let dir = root.join(format!("run-{n}"));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other(
+        "the work directory holds too many runs",
+    ))
+}
+
+/// The run a wrapper made of `target` under `out`, a directory that was empty before it:
+/// `<tool>/<target>-<variant>/<stamp>/` (`tool_outdir` of `lab/tools/lib.sh`), with the
+/// wrapper's default variant when none was given. Only that target's, and only one.
+fn run_dir(out: &Path, tool: &str, target: &str, variant: Option<&str>) -> Option<PathBuf> {
+    let variant = variant.unwrap_or("a").to_ascii_lowercase();
+    let of_target = out.join(tool).join(format!("{target}-{variant}"));
+    let mut runs = std::fs::read_dir(of_target)
         .ok()?
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    // The names are UTC stamps.
-    dirs.sort();
-    dirs.pop()
+        .filter(|p| p.is_dir());
+    let run = runs.next()?;
+    runs.next().is_none().then_some(run)
+}
+
+/// Kills every process of the group `leader` started: a script leaves its own children behind
+/// when only it is killed.
+pub(super) fn kill_group(leader: u32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", "--", &format!("-{leader}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// A wrapper that has not ended. Dropped unfinished (the run took too long, or the
+/// measurement is being stopped), it takes its processes with it and the tool container,
+/// which `tool_run` of `lab/tools/lib.sh` names `rshlab-tool-<tool>-<pid of the script>`.
+struct Unfinished {
+    docker: String,
+    tool: String,
+    script: Option<u32>,
+}
+
+impl Unfinished {
+    fn ended(&mut self) {
+        self.script = None;
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        let Some(pid) = self.script.take() else {
+            return;
+        };
+        // First the processes, so that nothing can start the container after it was removed.
+        kill_group(pid);
+        let _ = std::process::Command::new(&self.docker)
+            .args(["rm", "-f", &format!("rshlab-tool-{}-{pid}", self.tool)])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 impl Wrappers {
-    /// Runs `lab/tools/<tool>.sh <target> [variant]` and returns its run directory. `role`
-    /// names a directory of its own under `work`, so that runs never mix.
+    /// Runs `lab/tools/<tool>.sh <target> [variant]` and returns its run directory, which is
+    /// under a directory of this run alone, `work/<role>/run-<n>/`.
     pub async fn run(
         &self,
         tool: &str,
@@ -67,15 +129,16 @@ impl Wrappers {
         role: &str,
     ) -> Result<PathBuf, String> {
         let script = self.lab.join("tools").join(format!("{tool}.sh"));
-        let out = self.work.join(role);
-        std::fs::create_dir_all(&out).map_err(|e| format!("{tool}: {e}"))?;
+        let out = fresh_dir(&self.work.join(role)).map_err(|e| format!("{tool}: {e}"))?;
         let log = out.join(format!("{tool}.log"));
         let log_file = std::fs::File::create(&log).map_err(|e| format!("{tool}: {e}"))?;
         let errors = log_file.try_clone().map_err(|e| format!("{tool}: {e}"))?;
         // Absolute: the wrappers write to the path they are given from another directory.
         let out = std::fs::canonicalize(&out).map_err(|e| format!("{tool}: {e}"))?;
-        let mut command = Command::new(&script);
+        // Through bash, as their first line asks: no executable bit is relied on.
+        let mut command = Command::new("bash");
         command
+            .arg(&script)
             .arg(target)
             .args(variant)
             .env("RSHLAB_TOOL_OUT", &out)
@@ -83,42 +146,35 @@ impl Wrappers {
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(errors))
             .kill_on_drop(true);
+        // A group of its own, so that abandoning the run can end all of it.
+        #[cfg(unix)]
+        command.process_group(0);
         let mut child = command
             .spawn()
             .map_err(|e| format!("{tool}: cannot start {}: {e}", script.display()))?;
         // `$$` of the script, which names its tool container.
-        let pid = child.id();
+        let mut running = Unfinished {
+            docker: self.docker.clone(),
+            tool: tool.to_owned(),
+            script: child.id(),
+        };
         match tokio::time::timeout(TOOL_LIMIT, child.wait()).await {
-            Ok(Ok(status)) if status.success() => {}
             Ok(Ok(status)) => {
-                return Err(format!("{tool} {target}: {status}: {}", tail_of(&log, 3)));
+                running.ended();
+                if !status.success() {
+                    return Err(format!("{tool} {target}: {status}: {}", tail_of(&log, 3)));
+                }
             }
             Ok(Err(e)) => return Err(format!("{tool} {target}: {e}")),
             Err(_) => {
-                if let Some(pid) = pid {
-                    let _ = Command::new(&self.docker)
-                        .args(["rm", "-f", &format!("rshlab-tool-{tool}-{pid}")])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .await;
-                }
-                let _ = child.kill().await;
                 return Err(format!(
                     "{tool} {target}: not done in {} s",
                     TOOL_LIMIT.as_secs()
                 ));
             }
         }
-        // `<tool>/<ref>-<variant>/<stamp>/`.
-        std::fs::read_dir(out.join(tool))
-            .ok()
-            .and_then(|d| {
-                d.filter_map(Result::ok)
-                    .map(|e| e.path())
-                    .find_map(|target| newest_dir(&target))
-            })
-            .ok_or_else(|| format!("{tool} {target}: it wrote no run directory"))
+        run_dir(&out, tool, target, variant)
+            .ok_or_else(|| format!("{tool} {target}: it wrote no run directory of this target"))
     }
 
     /// Compares the conclusions of two runs of `tool`.

@@ -8,6 +8,13 @@
 //! reference; on a Linux engine a [`LoopbackBridge`] carries the gateway's connections to the
 //! decoy on the host's loopback. Response times are measured through the same number of local
 //! hops on both sides.
+//!
+//! Nothing is judged about a decoy that was not reached: before the tools run, the decoy must
+//! answer through the gateway as it answers on its own port ([`decoy::reachable`]), and each
+//! tool run counts only when the decoy handled a request during it.
+//!
+//! Dropping the future of [`measure`] (an interrupt) ends the running tool, removes its
+//! container and takes the gateway down.
 
 pub mod decoy;
 pub mod timing;
@@ -171,6 +178,8 @@ pub fn load_evidence(bundle: &Path, content_sha256: &str) -> Option<Evidence> {
 /// What [`measure`] did.
 #[derive(Debug)]
 pub struct Outcome {
+    /// The bundle's identifier.
+    pub bundle: String,
     pub evidence: Evidence,
     /// The records of the components measured.
     pub records: Vec<(GateCheck, CheckRecord)>,
@@ -547,7 +556,7 @@ pub async fn measure(opts: &Options, env: Arc<dyn Env>) -> Result<Outcome, LabEr
     let mut ports = vec![replica.addr().port()];
     ports.extend(replica.tls_addr().map(|a| a.port()));
     // Held while the gateway is used: it reaches the decoy on the loopback through this.
-    let _bridge = LoopbackBridge::open(&opts.docker, &ports).await;
+    let (_bridge, unbridged) = LoopbackBridge::open_reporting(&opts.docker, &ports).await;
     let mut services = Vec::new();
     for (service, host_port) in [
         ("http", Some(replica.addr().port())),
@@ -576,11 +585,24 @@ pub async fn measure(opts: &Options, env: Arc<dyn Env>) -> Result<Outcome, LabEr
         work: opts.work.clone(),
         docker: opts.docker.clone(),
     };
-    let sides = gateway.as_ref().map(|g| ToolSides {
+    // The candidate's name in the lab, or why nothing can be pointed at the decoy.
+    let candidate = match &gateway {
+        Err(why) => Err(format!("no gateway: {why}")),
+        Ok(g) => match through_gateway(g, &replica, &main.endpoint.host).await {
+            Ok(()) => Ok(format!("cand-{}", g.name)),
+            Err(why) if unbridged.is_empty() => Err(why),
+            Err(why) => Err(format!("{why}; {}", unbridged.join("; "))),
+        },
+    };
+    let sides = candidate.map(|candidate| ToolSides {
         reference: opts.reference.clone(),
         variant: opts.variant.clone(),
-        candidate: format!("cand-{}", g.name),
+        candidate,
     });
+    let seen = || {
+        let (answers, misses) = replica.counts();
+        answers.saturating_add(misses)
+    };
 
     let mut evidence =
         load_evidence(&opts.bundle, &content).unwrap_or_else(|| Evidence::new(&content));
@@ -589,14 +611,14 @@ pub async fn measure(opts: &Options, env: Arc<dyn Env>) -> Result<Outcome, LabEr
 
     if has(Component::Tools) {
         let report = match &sides {
-            Ok(sides) => verdicts::tool_verdicts(&wrappers, sides).await,
+            Ok(sides) => verdicts::tool_verdicts(&wrappers, sides, &seen).await,
             Err(why) => ToolReport {
                 tools: verdicts::tools_for(&opts.reference)
                     .iter()
                     .map(|t| ToolVerdict {
                         tool: (*t).to_owned(),
                         state: ToolState::NotRun,
-                        evidence: vec![format!("no gateway: {why}")],
+                        evidence: vec![why.clone()],
                     })
                     .collect(),
             },
@@ -611,16 +633,8 @@ pub async fn measure(opts: &Options, env: Arc<dyn Env>) -> Result<Outcome, LabEr
 
     if has(Component::Detectors) {
         let public = match &sides {
-            Ok(sides) => verdicts::public_detectors(&wrappers, sides).await,
-            Err(why) => {
-                let mut c = crate::detectors::CheckResult::new(
-                    "public-detectors",
-                    "public honeypot-detection tools",
-                    "",
-                );
-                c.skipped(format!("no gateway: {why}"));
-                c
-            }
+            Ok(sides) => verdicts::public_detectors(&wrappers, sides, &seen).await,
+            Err(why) => verdicts::public_detectors_skipped(why),
         };
         let second = second_installation(opts, &main, &persona, tls_persona, &at, &env).await;
         let product_ports = decoy::product_ports(&main.target);
@@ -675,11 +689,15 @@ pub async fn measure(opts: &Options, env: Arc<dyn Env>) -> Result<Outcome, LabEr
 
     // Last, with nothing else of this run on the machine.
     if has(Component::Timing) {
-        let report = match &gateway {
-            Ok(g) => time_decoy(opts, &bundle, &main.target, &g.target, &replica, &env)
+        let report = match (&gateway, &sides) {
+            (Ok(g), Ok(_)) => time_decoy(opts, &bundle, &main.target, &g.target, &replica, &env)
                 .await
                 .unwrap_or_else(|e| refused(&opts.timing, e.to_string())),
-            Err(why) => refused(
+            (_, Err(why)) => refused(
+                &opts.timing,
+                format!("no path like the reference's to the decoy: {why}"),
+            ),
+            (Err(why), _) => refused(
                 &opts.timing,
                 format!("no path like the reference's to the decoy: {why}"),
             ),
@@ -717,10 +735,17 @@ pub async fn measure(opts: &Options, env: Arc<dyn Env>) -> Result<Outcome, LabEr
         None
     };
     Ok(Outcome {
+        bundle: bundle.id().to_owned(),
         evidence,
         records,
         recorded,
     })
+}
+
+/// [`decoy::reachable`] through the gateway `g`, for the decoy `replica`.
+async fn through_gateway(g: &Gateway, replica: &Replica, host: &str) -> Result<(), String> {
+    let gateway = decoy::endpoint_of(&g.target).map_err(|e| e.to_string())?;
+    decoy::reachable(&gateway, &endpoint(replica, host)).await
 }
 
 #[cfg(test)]

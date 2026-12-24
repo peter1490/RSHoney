@@ -2,6 +2,10 @@
 //! served decoy. Every check compares the decoy with the real reference wherever the reference
 //! is the only source of what is right: no product knowledge is written here (rule R1). What
 //! both show is reported and not counted.
+//!
+//! A difference counts only when the reference shows the same thing when asked again, where
+//! asking again is possible: the authentication check is not repeated, because a product that
+//! locks an account answers a second run of wrong passwords differently for that reason.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
@@ -83,6 +87,18 @@ fn list(ports: &[u16]) -> String {
         .map(u16::to_string)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Counts that the decoy does `decoy` where the reference does `reference`, if the reference
+/// does the same when asked `again`; else says that this could not be judged.
+fn counted(c: &mut CheckResult, what: &str, reference: &str, again: &str, decoy: &str) {
+    if again == reference {
+        c.hit(format!("{what}: reference {reference}; decoy {decoy}"));
+    } else {
+        c.skipped(format!(
+            "{what}: the reference answered {reference} and then {again}"
+        ));
+    }
 }
 
 /// §12 "No answer on a protocol or port the product does not offer", the port half: the bundle's
@@ -277,9 +293,14 @@ pub async fn protocols(s: &Subject) -> CheckResult {
             let a = class(&exchange(r, None, get.as_bytes(), GREETING_WAIT).await);
             let b = class(&exchange(d, None, get.as_bytes(), GREETING_WAIT).await);
             if a != b {
-                c.hit(format!(
-                    "{port}, plain HTTP request: reference {a}; decoy {b}"
-                ));
+                let again = class(&exchange(r, None, get.as_bytes(), GREETING_WAIT).await);
+                counted(
+                    &mut c,
+                    &format!("{port}, plain HTTP request"),
+                    &a,
+                    &again,
+                    &b,
+                );
             }
         }
         for (name, bytes) in GREETINGS {
@@ -291,21 +312,15 @@ pub async fn protocols(s: &Subject) -> CheckResult {
             if a == b {
                 continue;
             }
-            // A difference counts only when the reference says the same twice.
             let again = class(&exchange(r, tls_r.as_ref(), bytes, GREETING_WAIT).await);
-            if again == a {
-                c.hit(format!("{port}, {name}: reference {a}; decoy {b}"));
-            } else {
-                c.skipped(format!(
-                    "{port}, {name}: the reference answered {a} and then {again}"
-                ));
-            }
+            counted(&mut c, &format!("{port}, {name}"), &a, &again, &b);
         }
         if tls {
             let a = h2_exchange(r, &reference.host).await;
             let b = h2_exchange(d, &reference.host).await;
             if a != b {
-                c.hit(format!("{port}: reference {a}; decoy {b}"));
+                let again = h2_exchange(r, &reference.host).await;
+                counted(&mut c, port, &a, &again, &b);
             }
         }
     }
@@ -382,38 +397,70 @@ fn nonce(env: &dyn Env) -> String {
     hex::encode(rsh_base::random_array::<6>(env))
 }
 
-/// The requests whose answers carry versions and dates: a page, a missing page, a method and a
-/// protocol version nobody uses, and a malformed target.
-fn version_requests(host: &str, missing: &str) -> Vec<(&'static str, Vec<u8>)> {
+/// Most linked pages whose dates and tags are read besides the front page.
+const MAX_LINKED: usize = 8;
+
+/// The requests whose answers carry versions and dates: a page, the pages it links to, a
+/// missing page, a method and a protocol version nobody uses, and a malformed target.
+fn version_requests(host: &str, missing: &str, linked: &[String]) -> Vec<(String, Vec<u8>)> {
     let get = |method: &str, target: &str, version: &str| {
         format!("{method} {target} HTTP/{version}\r\nHost: {host}\r\nConnection: close\r\n\r\n")
             .into_bytes()
     };
-    vec![
-        ("GET /", get("GET", "/", "1.1")),
+    let mut out = vec![("GET /".to_owned(), get("GET", "/", "1.1"))];
+    for path in linked {
+        out.push((format!("GET {path}"), get("GET", path, "1.1")));
+    }
+    for (name, request) in [
         ("missing page", get("GET", &format!("/{missing}"), "1.1")),
         ("unknown method", get("BOGUS", "/", "1.1")),
         ("unknown version", get("GET", "/", "7.3")),
         ("bad target", get("GET", "/%%", "1.1")),
-    ]
+    ] {
+        out.push((name.to_owned(), request));
+    }
+    out
 }
 
-async fn observe(e: &Endpoint, missing: &str) -> Vec<(String, HttpAnswer)> {
+/// One of those answers.
+struct Observed {
+    /// Scheme and what was asked.
+    name: String,
+    https: bool,
+    request: Vec<u8>,
+    answer: HttpAnswer,
+    /// The clock when it came, in Unix seconds.
+    at: i64,
+}
+
+async fn ask(e: &Endpoint, https: bool, request: &[u8]) -> Option<HttpAnswer> {
+    let addr = if https { e.https? } else { e.http? };
+    let tls = match https {
+        true => Some(Tls::new(&e.host, &["http/1.1"], addr).ok()?),
+        false => None,
+    };
+    response(
+        &exchange(addr, tls.as_ref(), request, Wait::SHORT)
+            .await
+            .data,
+    )
+}
+
+async fn observe(e: &Endpoint, missing: &str, linked: &[String], env: &dyn Env) -> Vec<Observed> {
     let mut out = Vec::new();
-    for (scheme, addr) in [("http", e.http), ("https", e.https)] {
-        let Some(addr) = addr else { continue };
-        let tls = if scheme == "https" {
-            match Tls::new(&e.host, &["http/1.1"], addr) {
-                Ok(t) => Some(t),
-                Err(_) => continue,
-            }
-        } else {
-            None
-        };
-        for (name, request) in version_requests(&e.host, missing) {
-            let a = exchange(addr, tls.as_ref(), &request, Wait::SHORT).await;
-            if let Some(h) = response(&a.data) {
-                out.push((format!("{scheme} {name}"), h));
+    for (scheme, https) in [("http", false), ("https", true)] {
+        if (if https { e.https } else { e.http }).is_none() {
+            continue;
+        }
+        for (name, request) in version_requests(&e.host, missing, linked) {
+            if let Some(answer) = ask(e, https, &request).await {
+                out.push(Observed {
+                    name: format!("{scheme} {name}"),
+                    https,
+                    request,
+                    answer,
+                    at: now_s(env),
+                });
             }
         }
     }
@@ -453,14 +500,14 @@ fn etag_of_mtime_and_length(h: &HttpAnswer) -> Option<bool> {
 
 /// What disagrees within one server's answers.
 fn version_violations(
-    answers: &[(String, HttpAnswer)],
+    answers: &[Observed],
     product: Option<&str>,
     version: &str,
-    now: i64,
     etag_rule: bool,
 ) -> Vec<String> {
     let mut out = BTreeSet::new();
-    for (name, h) in answers {
+    for o in answers {
+        let (name, h) = (&o.name, &o.answer);
         if let Some(product) = product {
             let body = String::from_utf8_lossy(&h.body);
             for (place, text) in [
@@ -478,8 +525,8 @@ fn version_violations(
         }
         let date = h.header("date").and_then(parse_http_date);
         match date {
-            Some(d) if (d - now).abs() > 10 => {
-                out.insert(format!("{name}: the Date header is {} s off", d - now));
+            Some(d) if (d - o.at).abs() > 10 => {
+                out.insert(format!("{name}: the Date header is {} s off", d - o.at));
             }
             None if h.header("date").is_some() => {
                 out.insert(format!("{name}: the Date header cannot be read"));
@@ -499,6 +546,14 @@ fn version_violations(
         }
     }
     out.into_iter().collect()
+}
+
+/// The decoys of a subject, each with the words that say which a finding is about.
+fn decoys(s: &Subject) -> Vec<(&'static str, &Pair)> {
+    match &s.second {
+        Some(second) => vec![("first decoy: ", &s.main), ("second decoy: ", second)],
+        None => vec![("", &s.main)],
+    }
 }
 
 async fn leaf_of(e: &Endpoint) -> Option<Vec<u8>> {
@@ -538,64 +593,105 @@ pub async fn versions(s: &Subject) -> CheckResult {
     let mut c = CheckResult::new(
         "versions",
         "version strings, asset dates and certificate dates agree",
-        "Server headers and error pages against the bundle's version; Date, Last-Modified and \
-         ETag of pages and errors; validity and names of the certificate",
+        "for each decoy: Server headers and error pages against the bundle's version; Date, \
+         Last-Modified and ETag of the front page, the pages it links to and errors; validity \
+         and names of the certificate",
     );
-    let missing = format!("rsh-{}", nonce(s.env.as_ref()));
+    if s.second.is_none() {
+        c.compared
+            .push_str(" (one decoy: there is no second installation)");
+    }
+    for (of, pair) in decoys(s) {
+        versions_of(s, pair, of, &mut c).await;
+    }
+    c
+}
+
+async fn versions_of(s: &Subject, pair: &Pair, of: &str, c: &mut CheckResult) {
+    let env = s.env.as_ref();
+    let missing = format!("rsh-{}", nonce(env));
+    let mut linked = get(&pair.reference, "/")
+        .await
+        .map(|h| links(&h.body))
+        .unwrap_or_default();
+    let mut seen = BTreeSet::new();
+    linked.retain(|p| p != "/" && seen.insert(p.clone()));
+    linked.truncate(MAX_LINKED);
     let (r, d) = (
-        observe(&s.main.reference, &missing).await,
-        observe(&s.main.replica, &missing).await,
+        observe(&pair.reference, &missing, &linked, env).await,
+        observe(&pair.replica, &missing, &linked, env).await,
     );
     if r.is_empty() || d.is_empty() {
-        c.skipped("the reference or the decoy answered no request");
-        return c;
+        c.skipped(format!(
+            "{of}the reference or the decoy answered no request"
+        ));
+        return;
     }
     // The product's name in the Server header is the reference's own word for itself.
     let product = r
         .iter()
-        .filter_map(|(_, h)| h.header("server"))
+        .filter_map(|o| o.answer.header("server"))
         .find_map(|v| v.split_once('/').map(|(n, _)| n.to_ascii_lowercase()));
     let product = product.as_deref();
     let etag_rule = {
         let of: Vec<bool> = r
             .iter()
-            .filter(|(_, h)| h.status == 200)
-            .filter_map(|(_, h)| etag_of_mtime_and_length(h))
+            .filter(|o| o.answer.status == 200)
+            .filter_map(|o| etag_of_mtime_and_length(&o.answer))
             .collect();
         !of.is_empty() && of.iter().all(|x| *x)
     };
-    let now = now_s(s.env.as_ref());
     let version = s.product_version.as_str();
-    let mut reference = version_violations(&r, product, version, now, etag_rule);
-    let mut decoy = version_violations(&d, product, version, now, etag_rule);
+    let mut reference = version_violations(&r, product, version, etag_rule);
+    let mut decoy = version_violations(&d, product, version, etag_rule);
     // The same request shows the version on one side only.
-    for (name, h) in &r {
-        let Some((_, other)) = d.iter().find(|(n, _)| n == name) else {
-            c.hit(format!("{name}: the decoy gives no answer"));
+    for o in &r {
+        let name = &o.name;
+        let Some(other) = d.iter().find(|x| &x.name == name) else {
+            let again = ask(&pair.reference, o.https, &o.request).await;
+            let again = if again.is_some() { "an answer" } else { "none" };
+            counted(c, &format!("{of}{name}"), "an answer", again, "none");
             continue;
         };
-        let (a, b) = (h.header("server"), other.header("server"));
-        if a != b {
+        let server = |h: &HttpAnswer| h.header("server").map(str::to_owned);
+        let (a, b) = (server(&o.answer), server(&other.answer));
+        if a == b {
+            continue;
+        }
+        let again = ask(&pair.reference, o.https, &o.request).await;
+        let absent = |v: &Option<String>| v.clone().unwrap_or_else(|| "absent".into());
+        if again.as_ref().map(&server) == Some(a.clone()) {
             c.hit(format!(
-                "{name}: Server is {:?} on the reference and {:?} on the decoy",
-                a.unwrap_or("absent"),
-                b.unwrap_or("absent")
+                "{of}{name}: Server is {:?} on the reference and {:?} on the decoy",
+                absent(&a),
+                absent(&b)
+            ));
+        } else {
+            c.skipped(format!(
+                "{of}{name}: the reference's Server header was {:?} and then another",
+                absent(&a)
             ));
         }
     }
+    let now = now_s(env);
     for (side, list, e) in [
-        ("reference", &mut reference, &s.main.reference),
-        ("decoy", &mut decoy, &s.main.replica),
+        ("reference", &mut reference, &pair.reference),
+        ("decoy", &mut decoy, &pair.replica),
     ] {
         if e.https.is_some() {
             match leaf_of(e).await {
                 Some(der) => list.extend(certificate_violations(&der, &e.host, now)),
-                None => c.skipped(format!("no certificate from the {side}")),
+                None => c.skipped(format!("{of}no certificate from the {side}")),
             }
         }
     }
-    c.judge(&reference, &decoy);
-    c
+    for line in decoy {
+        if reference.contains(&line) {
+            c.also_on_reference(format!("{of}{line}"));
+        } else {
+            c.hit(format!("{of}{line}"));
+        }
+    }
 }
 
 // ---- per-install values -------------------------------------------------------------------
@@ -607,23 +703,6 @@ fn cookies(h: &HttpAnswer) -> BTreeMap<String, String> {
         .filter_map(|(_, v)| v.split(';').next()?.split_once('='))
         .map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned()))
         .collect()
-}
-
-async fn get_root(e: &Endpoint) -> Option<HttpAnswer> {
-    let request = format!(
-        "GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-        e.host
-    );
-    let (addr, tls) = match (e.http, e.https) {
-        (Some(a), _) => (a, None),
-        (None, Some(a)) => (a, Tls::new(&e.host, &["http/1.1"], a).ok()),
-        (None, None) => return None,
-    };
-    response(
-        &exchange(addr, tls.as_ref(), request.as_bytes(), Wait::SHORT)
-            .await
-            .data,
-    )
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -665,51 +744,67 @@ pub async fn per_install(s: &Subject) -> CheckResult {
     let mut c = CheckResult::new(
         "per-install",
         "nothing the product generates per installation is copied from the reference",
-        "certificate and serial, private keys and certificates in the bundle's files, cookies",
+        "for each decoy: certificate and serial, private keys and certificates in the bundle's \
+         files, cookies",
     );
-    let leaf_r = leaf_of(&s.main.reference).await;
-    let leaf_d = leaf_of(&s.main.replica).await;
+    if s.second.is_none() {
+        c.compared
+            .push_str(" (one decoy: there is no second installation)");
+    }
+    for (of, pair) in decoys(s) {
+        per_install_of(s, pair, of, &mut c).await;
+    }
+    c
+}
+
+async fn per_install_of(s: &Subject, pair: &Pair, of: &str, c: &mut CheckResult) {
+    let leaf_r = leaf_of(&pair.reference).await;
+    let leaf_d = leaf_of(&pair.replica).await;
     match (&leaf_r, &leaf_d) {
         (Some(r), Some(d)) => {
             if r == d {
-                c.hit("the decoy presents the reference's certificate");
+                c.hit(format!(
+                    "{of}the decoy presents the reference's certificate"
+                ));
             }
             let serial = |x: &[u8]| parse_certificate(x).ok().map(|p| p.values.serial_hex);
             if r != d && serial(r).is_some() && serial(r) == serial(d) {
-                c.hit("the decoy's certificate has the reference's serial number");
+                c.hit(format!(
+                    "{of}the decoy's certificate has the reference's serial number"
+                ));
             }
         }
         (None, None) => {}
-        _ => c.skipped("only one of the reference and the decoy gave a certificate"),
+        _ => c.skipped(format!(
+            "{of}only one of the reference and the decoy gave a certificate"
+        )),
     }
     for line in secrets_in_bundle(&s.bundle_files, leaf_r.as_deref()) {
         c.hit(line);
     }
     let (r1, r2) = (
-        get_root(&s.main.reference).await,
-        get_root(&s.main.reference).await,
+        get(&pair.reference, "/").await,
+        get(&pair.reference, "/").await,
     );
-    let (d1, d2) = (
-        get_root(&s.main.replica).await,
-        get_root(&s.main.replica).await,
-    );
+    let (d1, d2) = (get(&pair.replica, "/").await, get(&pair.replica, "/").await);
     let (Some(r1), Some(r2), Some(d1), Some(d2)) = (r1, r2, d1, d2) else {
-        c.skipped("the reference or the decoy did not answer GET /");
-        return c;
+        c.skipped(format!(
+            "{of}the reference or the decoy did not answer GET /"
+        ));
+        return;
     };
     let (r1, r2, d1, d2) = (cookies(&r1), cookies(&r2), cookies(&d1), cookies(&d2));
     for (name, value) in &d1 {
         let random_on_reference = r1.get(name).is_some_and(|a| r2.get(name) != Some(a));
         if random_on_reference && r1.get(name) == Some(value) {
-            c.hit(format!("cookie {name} has the reference's value"));
+            c.hit(format!("{of}cookie {name} has the reference's value"));
         }
         if random_on_reference && d2.get(name) == Some(value) {
             c.hit(format!(
-                "cookie {name} is the same twice; the reference's changes"
+                "{of}cookie {name} is the same twice; the reference's changes"
             ));
         }
     }
-    c
 }
 
 // ---- values shared between two decoys -----------------------------------------------------
@@ -773,13 +868,176 @@ async fn get(e: &Endpoint, path: &str) -> Option<HttpAnswer> {
     )
 }
 
+/// The runs of letters, digits and non-ASCII bytes of a field that are at least `min` bytes
+/// long: the words and identifiers in it, and the parts of a header value.
+fn values_of(field: &[u8], min: usize) -> impl Iterator<Item = &[u8]> {
+    field
+        .split(|b| b.is_ascii() && !b.is_ascii_alphanumeric())
+        .filter(move |v| v.len() >= min)
+        .take(MAX_VALUES)
+}
+
+/// Most values read from one field.
+const MAX_VALUES: usize = 100_000;
+
+/// Shortest value compared: in a header, and in a body, where short words say little.
+const HEADER_VALUE: usize = 3;
+const BODY_VALUE: usize = 4;
+
+/// A long run of letters and digits mixed: what an identifier made for one installation looks
+/// like, and a word or a number does not.
+fn is_identifier(v: &[u8]) -> bool {
+    v.len() >= 16
+        && v.iter().all(u8::is_ascii_alphanumeric)
+        && v.iter().filter(|b| b.is_ascii_digit()).count() >= 3
+        && v.iter().filter(|b| b.is_ascii_alphabetic()).count() >= 3
+}
+
+/// A value found in a field of a path.
+type Value = (String, String, String);
+
+/// What two decoys have in common that two installations would not.
+#[derive(Default)]
+struct Common {
+    /// (field, path): the field differs between the references and not between the decoys.
+    fields: BTreeSet<(String, String)>,
+    /// (field, value, path): a value of one installation only that both decoys carry.
+    copied: BTreeSet<Value>,
+    /// (field, value, path): an identifier both decoys carry and neither installation.
+    invented: BTreeSet<Value>,
+    /// Paths a server did not answer.
+    unanswered: BTreeSet<String>,
+    compared: usize,
+}
+
+impl Common {
+    fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.copied.is_empty() && self.invented.is_empty()
+    }
+
+    /// Keeps what `again` found too.
+    fn confirmed_by(&mut self, again: &Common) {
+        self.fields.retain(|x| again.fields.contains(x));
+        self.copied.retain(|x| again.copied.contains(x));
+        self.invented.retain(|x| again.invented.contains(x));
+        self.unanswered.extend(again.unanswered.iter().cloned());
+    }
+}
+
+/// Asks two references and two decoys for every path and compares what they say.
+async fn common(paths: &[String], references: [&Endpoint; 2], decoys: [&Endpoint; 2]) -> Common {
+    let mut out = Common::default();
+    let mut answers = Vec::new();
+    for path in paths {
+        let (Some(a), Some(b), Some(x), Some(y)) = (
+            get(references[0], path).await,
+            get(references[1], path).await,
+            get(decoys[0], path).await,
+            get(decoys[1], path).await,
+        ) else {
+            out.unanswered.insert(path.clone());
+            continue;
+        };
+        answers.push((path, [fields(&a), fields(&b)], [fields(&x), fields(&y)]));
+    }
+    out.compared = answers.len();
+    // Every value each installation shows anywhere.
+    let mut shown: [BTreeSet<&[u8]>; 2] = Default::default();
+    for (_, installations, _) in &answers {
+        for (all, fields) in shown.iter_mut().zip(installations) {
+            for value in fields.values() {
+                all.extend(values_of(value, HEADER_VALUE));
+            }
+        }
+    }
+    for (path, [a, b], [x, y]) in &answers {
+        for (name, value) in a {
+            let Some(other) = b.get(name) else { continue };
+            if value != other && x.contains_key(name) && x.get(name) == y.get(name) {
+                out.fields.insert((name.clone(), (*path).clone()));
+            }
+        }
+        for (name, first) in x {
+            if name == "status" || out.fields.contains(&(name.clone(), (*path).clone())) {
+                continue;
+            }
+            let Some(second) = y.get(name) else { continue };
+            let min = if name == "body" {
+                BODY_VALUE
+            } else {
+                HEADER_VALUE
+            };
+            let of = |f: &BTreeMap<String, Vec<u8>>| -> BTreeSet<Vec<u8>> {
+                f.get(name)
+                    .map(|v| values_of(v, min).map(<[u8]>::to_vec).collect())
+                    .unwrap_or_default()
+            };
+            let (own_a, own_b) = (of(a), of(b));
+            let second: BTreeSet<&[u8]> = values_of(second, min).collect();
+            for v in values_of(first, min).filter(|v| second.contains(v)) {
+                let one_installation = (own_a.contains(v) && !shown[1].contains(v))
+                    || (own_b.contains(v) && !shown[0].contains(v));
+                let neither = !shown[0].contains(v) && !shown[1].contains(v) && is_identifier(v);
+                let found = || {
+                    let text = String::from_utf8_lossy(v).chars().take(40).collect();
+                    (name.clone(), text, (*path).clone())
+                };
+                if one_installation {
+                    out.copied.insert(found());
+                } else if neither {
+                    out.invented.insert(found());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Up to `n` of `items`, comma separated, and how many are left.
+fn some(items: &[&str], n: usize) -> String {
+    let shown = items
+        .get(..items.len().min(n))
+        .unwrap_or_default()
+        .join(", ");
+    match items.len().saturating_sub(n) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
+/// One line per field for values found in it.
+fn value_lines(found: &BTreeSet<Value>, what: &str) -> Vec<String> {
+    let mut by_field: BTreeMap<&str, (BTreeSet<&str>, BTreeSet<&str>)> = BTreeMap::new();
+    for (field, value, path) in found {
+        let e = by_field.entry(field).or_default();
+        e.0.insert(value);
+        e.1.insert(path);
+    }
+    by_field
+        .into_iter()
+        .map(|(field, (values, paths))| {
+            let (values, paths): (Vec<&str>, Vec<&str>) =
+                (values.into_iter().collect(), paths.into_iter().collect());
+            format!(
+                "the {field} carries in both decoys {what}: {} ({} path(s): {})",
+                some(&values, 6),
+                paths.len(),
+                some(&paths, 4)
+            )
+        })
+        .collect()
+}
+
 /// §12 "No value shared between decoys that should be unique". A value counts as one that must
-/// be unique when two real installations differ in it.
+/// be unique when two real installations differ in it: a whole field (a header, a body), or a
+/// word, identifier or part of a header value inside fields that differ elsewhere. An
+/// identifier both decoys carry and neither installation shows counts too.
 pub async fn shared(s: &Subject) -> CheckResult {
     let mut c = CheckResult::new(
         "shared",
         "no value shared between decoys that two real installations differ in",
-        "certificates, statuses, headers and bodies of two decoys against two references",
+        "certificates, statuses, headers and bodies of two decoys against two references, \
+         whole and value by value",
     );
     let Some(second) = &s.second else {
         c.skipped(format!("no second installation: {}", s.no_second));
@@ -817,39 +1075,39 @@ pub async fn shared(s: &Subject) -> CheckResult {
             _ => c.skipped("a decoy gave no certificate"),
         }
     }
-    // Field → the paths where the references differ and the decoys do not.
-    let mut same: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut compared = 0usize;
-    for path in &paths {
-        let (Some(a), Some(b), Some(x), Some(y)) = (
-            get(ra, path).await,
-            get(rb, path).await,
-            get(da, path).await,
-            get(db, path).await,
-        ) else {
-            c.skipped(format!("{path}: a server did not answer"));
-            continue;
-        };
-        compared += 1;
-        let (fa, fb, fx, fy) = (fields(&a), fields(&b), fields(&x), fields(&y));
-        for (name, value) in &fa {
-            let Some(other) = fb.get(name) else { continue };
-            if value != other && fx.contains_key(name) && fx.get(name) == fy.get(name) {
-                same.entry(name.clone()).or_default().push(path.clone());
-            }
-        }
+    let mut found = common(&paths, [ra, rb], [da, db]).await;
+    if !found.is_empty() {
+        // Asked again later, so that a value of the moment does not count.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let again = common(&paths, [ra, rb], [da, db]).await;
+        found.confirmed_by(&again);
     }
-    if compared == 0 {
+    for path in &found.unanswered {
+        c.skipped(format!("{path}: a server did not answer"));
+    }
+    if found.compared == 0 {
         c.skipped("no page could be compared");
     }
+    let mut same: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (name, path) in &found.fields {
+        same.entry(name).or_default().push(path);
+    }
     for (name, paths) in same {
-        let shown: Vec<&str> = paths.iter().take(4).map(String::as_str).collect();
         c.hit(format!(
             "the {name} differs between the two references and not between the two decoys \
              ({} path(s): {})",
             paths.len(),
-            shown.join(", ")
+            some(&paths, 4)
         ));
+    }
+    for line in value_lines(&found.copied, "values of one installation only")
+        .into_iter()
+        .chain(value_lines(
+            &found.invented,
+            "identifiers neither installation shows",
+        ))
+    {
+        c.hit(line);
     }
     c
 }
@@ -1013,21 +1271,15 @@ pub async fn limits(s: &Subject) -> CheckResult {
             }
         }
     }
-    for (name, a, b) in [
-        (
-            "pipelining",
-            pipelined(r, host).await,
-            pipelined(d, host).await,
-        ),
-        (
-            "idle connections",
-            crowded(r, host).await,
-            crowded(d, host).await,
-        ),
-    ] {
-        if a != b {
-            c.hit(format!("{name}: reference {a}; decoy {b}"));
-        }
+    let (a, b) = (pipelined(r, host).await, pipelined(d, host).await);
+    if a != b {
+        let again = pipelined(r, host).await;
+        counted(&mut c, "pipelining", &a, &again, &b);
+    }
+    let (a, b) = (crowded(r, host).await, crowded(d, host).await);
+    if a != b {
+        let again = crowded(r, host).await;
+        counted(&mut c, "idle connections", &a, &again, &b);
     }
     if s.quick {
         c.skipped("server timeouts were not waited for (--quick)");
@@ -1051,12 +1303,24 @@ pub async fn limits(s: &Subject) -> CheckResult {
     let wait = s.timeout_wait;
     let [x, y, z] = cases;
     let one = |(name, send): (&'static str, Vec<u8>)| async move {
-        let (a, b) = tokio::join!(stall(r, send.clone(), wait), stall(d, send, wait));
-        (name, a, b)
+        let (a, b) = tokio::join!(stall(r, send.clone(), wait), stall(d, send.clone(), wait));
+        // The reference once more, when the two differ.
+        let again = match a.differs(&b) {
+            true => Some(stall(r, send, wait).await),
+            false => None,
+        };
+        (name, a, b, again)
     };
     let (x, y, z) = tokio::join!(one(x), one(y), one(z));
-    for (name, a, b) in [x, y, z] {
-        if a.differs(&b) {
+    for (name, a, b, again) in [x, y, z] {
+        let Some(again) = again else { continue };
+        if a.differs(&again) {
+            c.skipped(format!(
+                "{name}: the reference gave {} and then {}",
+                a.words(wait),
+                again.words(wait)
+            ));
+        } else {
             c.hit(format!(
                 "{name}: reference {}; decoy {}",
                 a.words(wait),

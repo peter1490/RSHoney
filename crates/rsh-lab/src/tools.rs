@@ -401,24 +401,44 @@ impl LoopbackBridge {
     /// Opens the bridge for `ports` of 127.0.0.1 as the engine `docker` needs it. `None` when
     /// none is needed (Docker Desktop, no engine) or the port already answers on the gateway.
     pub async fn open(docker: &str, ports: &[u16]) -> Option<Self> {
-        let gateway = Self::gateway(docker).await?;
-        Self::on(gateway, ports).await
+        Self::open_reporting(docker, ports).await.0
+    }
+
+    /// [`LoopbackBridge::open`], with a line for each port that has no bridge. Whether that
+    /// matters depends on the engine, so a caller that then finds a port unreachable has the
+    /// reason here.
+    pub async fn open_reporting(docker: &str, ports: &[u16]) -> (Option<Self>, Vec<String>) {
+        match Self::gateway(docker).await {
+            Some(gateway) => Self::bind(gateway, ports).await,
+            None => (
+                None,
+                vec!["the engine named no gateway of its bridge network".to_owned()],
+            ),
+        }
     }
 
     /// Listens on `address` for each of `ports` and relays to 127.0.0.1. Ports that cannot
     /// be bound there are left out; `None` when none could.
     pub async fn on(address: IpAddr, ports: &[u16]) -> Option<Self> {
+        Self::bind(address, ports).await.0
+    }
+
+    async fn bind(address: IpAddr, ports: &[u16]) -> (Option<Self>, Vec<String>) {
         let mut relays = Vec::new();
+        let mut failed = Vec::new();
         for &port in ports {
             let to = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
             match Relay::start(SocketAddr::new(address, port), to).await {
                 Ok(r) => relays.push(r),
                 // AddrNotAvailable: no such interface here. AddrInUse: a service already
                 // listens there.
-                Err(e) => tracing::debug!("no bridge on {address}:{port}: {e}"),
+                Err(e) => {
+                    tracing::debug!("no bridge on {address}:{port}: {e}");
+                    failed.push(format!("no loopback bridge on {address}:{port}: {e}"));
+                }
             }
         }
-        (!relays.is_empty()).then_some(Self { relays })
+        ((!relays.is_empty()).then_some(Self { relays }), failed)
     }
 
     /// The ports relayed.

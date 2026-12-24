@@ -118,6 +118,23 @@ pub fn ks_two_sample(a: &[f64], b: &[f64]) -> Option<KsResult> {
     x.sort_by(f64::total_cmp);
     y.sort_by(f64::total_cmp);
     let (n, m) = (x.len(), y.len());
+    let d = ks_distance(&x, &y)?;
+    let (p_value, exact) = ks_p_value(d, n, m);
+    Some(KsResult {
+        d,
+        p_value,
+        n,
+        m,
+        exact,
+    })
+}
+
+/// The KS statistic of two samples sorted in ascending order. `None` when one is empty.
+pub fn ks_distance(x: &[f64], y: &[f64]) -> Option<f64> {
+    let (n, m) = (x.len(), y.len());
+    if n == 0 || m == 0 {
+        return None;
+    }
     let (mut i, mut j) = (0usize, 0usize);
     let mut d = 0.0f64;
     while i < n && j < m {
@@ -133,14 +150,7 @@ pub fn ks_two_sample(a: &[f64], b: &[f64]) -> Option<KsResult> {
         let fb = j as f64 / m as f64;
         d = d.max((fa - fb).abs());
     }
-    let (p_value, exact) = ks_p_value(d, n, m);
-    Some(KsResult {
-        d,
-        p_value,
-        n,
-        m,
-        exact,
-    })
+    Some(d)
 }
 
 /// Smallest p-value the KS test can produce for sizes `n`, `m` (at `D = 1`).

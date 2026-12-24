@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rsh_base::{Env, SystemEnv};
@@ -57,6 +58,20 @@ struct Site {
     /// Whether HTTP/2 is answered after ALPN agreed on it.
     speaks_h2: bool,
     set_cookie: Option<String>,
+    /// The time the files were written: pages then carry `Last-Modified` and an ETag
+    /// `<time>-<length>`, as some servers make them, instead of `etag_tag`.
+    stamped: Option<i64>,
+    /// A path whose ETag states this length instead of the body's.
+    wrong_length: Option<(String, usize)>,
+    /// Behaves unlike itself the first time only: the first `GET /a.html` has another `Server`
+    /// header, and the first connection of pipelined requests stays open.
+    moody: Option<Arc<Moods>>,
+}
+
+#[derive(Default)]
+struct Moods {
+    page: AtomicBool,
+    pipe: AtomicBool,
 }
 
 impl Site {
@@ -82,6 +97,9 @@ impl Site {
             alpn: Vec::new(),
             speaks_h2: false,
             set_cookie: None,
+            stamped: None,
+            wrong_length: None,
+            moody: None,
         }
     }
 
@@ -111,19 +129,35 @@ impl Site {
             || headers
                 .iter()
                 .any(|h| h.eq_ignore_ascii_case("connection: close"));
-        let now = time::OffsetDateTime::now_utc();
-        let date = now
-            .format(&time::macros::format_description!(
-                "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
-            ))
-            .expect("date");
+        let date = http_date(time::OffsetDateTime::now_utc().unix_timestamp());
+        let first = |seen: fn(&Moods) -> &AtomicBool| {
+            self.moody
+                .as_deref()
+                .is_some_and(|m| !seen(m).swap(true, Ordering::Relaxed))
+        };
+        let server = if line == "GET /a.html HTTP/1.1" && first(|m| &m.page) {
+            "warming-up"
+        } else {
+            self.server.as_str()
+        };
         let mut out = format!(
-            "HTTP/1.1 {status} X\r\nServer: {}\r\nDate: {date}\r\nContent-Length: {}\r\n\
-             ETag: \"{}\"\r\n",
-            self.server,
+            "HTTP/1.1 {status} X\r\nServer: {server}\r\nDate: {date}\r\nContent-Length: {}\r\n",
             body.len(),
-            self.etag_tag
         );
+        match self.stamped {
+            Some(t) if status == 200 => {
+                let path = parts.get(1).copied().unwrap_or_default();
+                let length = match &self.wrong_length {
+                    Some((p, n)) if p == path => *n,
+                    _ => body.len(),
+                };
+                out.push_str(&format!(
+                    "Last-Modified: {}\r\nETag: \"{t:x}-{length:x}\"\r\n",
+                    http_date(t)
+                ));
+            }
+            _ => out.push_str(&format!("ETag: \"{}\"\r\n", self.etag_tag)),
+        }
         if status == 401 {
             out.push_str("WWW-Authenticate: Basic realm=\"r\"\r\n");
         }
@@ -140,12 +174,22 @@ impl Site {
     }
 }
 
+fn http_date(unix: i64) -> String {
+    time::OffsetDateTime::from_unix_timestamp(unix)
+        .expect("time")
+        .format(&time::macros::format_description!(
+            "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
+        ))
+        .expect("date")
+}
+
 async fn serve_one<S>(mut s: S, site: Site)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let mut buf = Vec::new();
     let mut served = 0;
+    let mut keep_alive = site.keep_alive;
     loop {
         // A request head, or a first line that is not HTTP at all.
         let head = loop {
@@ -175,11 +219,20 @@ where
             }
         };
         served += 1;
+        if served == 1
+            && head.starts_with(b"GET /rsh-pipe ")
+            && site
+                .moody
+                .as_deref()
+                .is_some_and(|m| !m.pipe.swap(true, Ordering::Relaxed))
+        {
+            keep_alive = true;
+        }
         let (answer, close) = site.answer(&head);
         if s.write_all(&answer).await.is_err() {
             return;
         }
-        if close || (!site.keep_alive && served >= 1) {
+        if close || (!keep_alive && served >= 1) {
             let _ = s.shutdown().await;
             // What is still being sent is read, so that no reset overtakes the answer.
             let mut sink = [0u8; 8192];
@@ -473,6 +526,145 @@ async fn a_value_two_decoys_share_that_two_installations_do_not() {
     let mut s = subject(&ra, &decoy).await;
     s.second = Some(pair(&rb, &decoy).await);
     assert_hit(&detectors_checks::shared(&s).await, "the same certificate");
+}
+
+/// An installation of the illustrative product: its own title and install identifier.
+fn installation(title: &str, install: &str) -> Site {
+    let mut site = Site::good();
+    site.pages.insert(
+        "/".into(),
+        format!(
+            "<title>{title}</title><a href=\"/a.html\">A</a> <p>install-id {install}</p> \
+             <p>the same words on every installation</p>"
+        ),
+    );
+    site
+}
+
+const ID_A: &str = "5f1c9a77e0b24d6c";
+const ID_B: &str = "c3d8e2146a9b7f05";
+
+#[tokio::test]
+async fn an_identifier_shared_within_pages_that_differ_elsewhere() {
+    let a = installation("Shop Arabica", ID_A);
+    let b = installation("Shop Sencha", ID_B);
+    let mut s = subject(&a, &a).await;
+    s.second = Some(pair(&b, &b).await);
+    assert_clean(&detectors_checks::shared(&s).await);
+
+    // The second decoy has its own title and the first installation's identifier: no page is
+    // the same on both decoys, and the identifier is.
+    let bad = installation("Shop Sencha", ID_A);
+    s.second = Some(pair(&b, &bad).await);
+    let c = detectors_checks::shared(&s).await;
+    assert_hit(&c, ID_A);
+    assert_hit(&c, "body");
+    assert_eq!(c.hits.len(), 1, "{c:#?}");
+
+    // An identifier neither installation has, on both decoys.
+    let invented = "9ab31f0c77de4a52";
+    let (x, y) = (
+        installation("Shop Arabica", invented),
+        installation("Shop Sencha", invented),
+    );
+    let mut s = subject(&a, &x).await;
+    s.second = Some(pair(&b, &y).await);
+    assert_hit(&detectors_checks::shared(&s).await, invented);
+}
+
+#[tokio::test]
+async fn a_part_of_a_header_shared_by_both_decoys() {
+    let mut a = Site::good();
+    a.etag_tag = "aaaa0000-564".into();
+    let mut b = Site::good();
+    b.etag_tag = "bbbb1111-501".into();
+    let mut bad = Site::good();
+    // Its own first half, the first installation's second half.
+    bad.etag_tag = "bbbb1111-564".into();
+    let mut s = subject(&a, &a).await;
+    s.second = Some(pair(&b, &b).await);
+    assert_clean(&detectors_checks::shared(&s).await);
+    s.second = Some(pair(&b, &bad).await);
+    let c = detectors_checks::shared(&s).await;
+    assert_hit(&c, "header etag");
+    assert_hit(&c, "564");
+}
+
+#[tokio::test]
+async fn a_second_decoy_that_contradicts_itself() {
+    let mut a = Site::good();
+    a.stamped = Some(0x69b5_29dd);
+    let mut b = Site::good();
+    b.stamped = Some(0x69c0_11aa);
+    b.pages
+        .insert("/a.html".into(), "page a of the second".into());
+    let mut s = subject(&a, &a).await;
+    s.second = Some(pair(&b, &b).await);
+    assert_clean(&detectors_checks::versions(&s).await);
+
+    // The ETag of the second decoy keeps the first installation's length.
+    let mut bad = b.clone();
+    let first = a.pages["/"].len();
+    bad.wrong_length = Some(("/".into(), first + 40));
+    s.second = Some(pair(&b, &bad).await);
+    assert_hit(
+        &detectors_checks::versions(&s).await,
+        "second decoy: http GET /: the ETag",
+    );
+
+    // The same on a linked page only.
+    let mut bad = b.clone();
+    bad.wrong_length = Some(("/a.html".into(), a.pages["/a.html"].len()));
+    s.second = Some(pair(&b, &bad).await);
+    assert_hit(
+        &detectors_checks::versions(&s).await,
+        "second decoy: http GET /a.html: the ETag",
+    );
+}
+
+#[tokio::test]
+async fn a_difference_the_reference_does_not_show_twice_is_not_counted() {
+    let mut reference = Site::good();
+    reference.keep_alive = false;
+    reference.moody = Some(Arc::default());
+    let mut decoy = Site::good();
+    decoy.keep_alive = false;
+
+    let s = subject(&reference, &decoy).await;
+    let c = detectors_checks::versions(&s).await;
+    assert!(c.hits.is_empty(), "{c:#?}");
+    assert!(
+        c.not_run.iter().any(|l| l.contains("and then another")),
+        "{c:#?}"
+    );
+    let c = detectors_checks::limits(&s).await;
+    assert!(c.hits.is_empty(), "{c:#?}");
+    assert!(
+        c.not_run.iter().any(|l| l.starts_with("pipelining: ")),
+        "{c:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_second_decoy_that_copies_what_is_per_installation() {
+    let mut a = Site::good();
+    a.cert = Some(cert((2025, 2035)));
+    let mut b = Site::good();
+    b.cert = Some(cert((2025, 2035)));
+    let mut own = a.clone();
+    own.cert = Some(cert((2025, 2035)));
+    let mut own_b = b.clone();
+    own_b.cert = Some(cert((2025, 2035)));
+    let mut s = subject(&a, &own).await;
+    s.second = Some(pair(&b, &own_b).await);
+    assert_clean(&detectors_checks::per_install(&s).await);
+
+    // Only the second decoy presents its reference's certificate.
+    s.second = Some(pair(&b, &b).await);
+    assert_hit(
+        &detectors_checks::per_install(&s).await,
+        "second decoy: the decoy presents the reference's certificate",
+    );
 }
 
 #[tokio::test]

@@ -1,6 +1,10 @@
 //! Tool verdicts (docs/03 §10 "Tool verdicts") and public honeypot detectors, both from the
 //! pinned wrappers of `lab/tools`, run against the reference and against the decoy behind the
 //! lab's gateway.
+//!
+//! A wrapper that ends well says nothing about what it reached: nuclei writes no file when
+//! nothing matched, and also when nothing answered. So a run against the decoy counts only when
+//! the decoy handled at least one request while it ran ([`Seen`]).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -114,19 +118,47 @@ pub struct ToolSides {
     pub candidate: String,
 }
 
+/// Requests the decoy has handled so far.
+pub type Seen<'a> = &'a (dyn Fn() -> u64 + Sync);
+
+/// Why a run that the decoy never saw gives no verdict.
+const NEVER_REACHED: &str = "the decoy handled no request while the tool ran against it: it \
+                             was not reached";
+
+/// Runs a wrapper against the decoy, which must see it.
+async fn against_decoy(
+    wrappers: &Wrappers,
+    sides: &ToolSides,
+    tool: &str,
+    role: &str,
+    seen: Seen<'_>,
+) -> Result<std::path::PathBuf, String> {
+    let before = seen();
+    let run = wrappers.run(tool, &sides.candidate, None, role).await?;
+    if seen() == before {
+        return Err(format!("{tool} {}: {NEVER_REACHED}", sides.candidate));
+    }
+    Ok(run)
+}
+
 /// Runs each tool against the reference and the candidate and compares. A difference is kept
 /// only when the tool concludes the same about the reference twice.
-pub async fn tool_verdicts(wrappers: &Wrappers, sides: &ToolSides) -> ToolReport {
+pub async fn tool_verdicts(wrappers: &Wrappers, sides: &ToolSides, seen: Seen<'_>) -> ToolReport {
     let mut report = ToolReport::default();
     for tool in tools_for(&sides.reference) {
-        let verdict = one_tool(wrappers, sides, tool).await;
+        let verdict = one_tool(wrappers, sides, tool, seen).await;
         tracing::info!(tool, state = verdict.state.name(), "tool verdict");
         report.tools.push(verdict);
     }
     report
 }
 
-async fn one_tool(wrappers: &Wrappers, sides: &ToolSides, tool: &str) -> ToolVerdict {
+async fn one_tool(
+    wrappers: &Wrappers,
+    sides: &ToolSides,
+    tool: &str,
+    seen: Seen<'_>,
+) -> ToolVerdict {
     let not_run = |why: String| ToolVerdict {
         tool: tool.to_owned(),
         state: ToolState::NotRun,
@@ -145,9 +177,7 @@ async fn one_tool(wrappers: &Wrappers, sides: &ToolSides, tool: &str) -> ToolVer
         Ok(d) => d,
         Err(e) => return not_run(e),
     };
-    let candidate = match wrappers
-        .run(tool, &sides.candidate, None, &format!("decoy-{tool}"))
-        .await
+    let candidate = match against_decoy(wrappers, sides, tool, &format!("decoy-{tool}"), seen).await
     {
         Ok(d) => d,
         Err(e) => return not_run(e),
@@ -214,13 +244,31 @@ fn findings(run: &Path) -> Result<BTreeSet<String>, String> {
     Ok(out)
 }
 
-/// The public honeypot templates against the reference and the decoy.
-pub async fn public_detectors(wrappers: &Wrappers, sides: &ToolSides) -> CheckResult {
+/// What the public detectors compare.
+const PUBLIC_COMPARED: &str = "nuclei's honeypot templates and UnaPibaGeek/honeypots-detection, \
+                               against the reference and the decoy";
+
+/// The public detectors, when they could not be pointed at the decoy.
+pub fn public_detectors_skipped(why: &str) -> CheckResult {
     let mut check = CheckResult::new(
         "public-detectors",
         "public honeypot-detection tools",
-        "nuclei's honeypot templates and UnaPibaGeek/honeypots-detection, against the reference \
-         and the decoy",
+        PUBLIC_COMPARED,
+    );
+    check.skipped(why);
+    check
+}
+
+/// The public honeypot templates against the reference and the decoy.
+pub async fn public_detectors(
+    wrappers: &Wrappers,
+    sides: &ToolSides,
+    seen: Seen<'_>,
+) -> CheckResult {
+    let mut check = CheckResult::new(
+        "public-detectors",
+        "public honeypot-detection tools",
+        PUBLIC_COMPARED,
     );
     let runs = async {
         let r = wrappers
@@ -231,9 +279,7 @@ pub async fn public_detectors(wrappers: &Wrappers, sides: &ToolSides) -> CheckRe
                 "reference-honeypot",
             )
             .await?;
-        let c = wrappers
-            .run("honeypot", &sides.candidate, None, "decoy-honeypot")
-            .await?;
+        let c = against_decoy(wrappers, sides, "honeypot", "decoy-honeypot", seen).await?;
         Ok::<_, String>((findings(&r)?, findings(&c)?))
     };
     match runs.await {

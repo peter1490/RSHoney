@@ -14,12 +14,14 @@ use tokio::process::Command;
 
 use crate::compiler::lab_runtime;
 use crate::detectors_checks::Endpoint;
-use crate::detectors_net::{Conn, Tls};
+use crate::detectors_net::{Conn, HttpAnswer, Tls, Wait, exchange, response};
 use crate::error::LabError;
 use crate::isolation::DockerCli;
 use crate::replica::{self, Replica, ReplicaTls};
 use crate::target::{ServiceDef, TargetDef, load_target};
 use crate::tlsref::certificate;
+
+use super::wrappers::kill_group;
 
 fn invalid(what: impl Into<String>) -> LabError {
     LabError::Invalid(what.into())
@@ -186,6 +188,74 @@ pub async fn chain_of(e: &Endpoint) -> Result<Vec<Vec<u8>>, LabError> {
     Ok(conn.chain)
 }
 
+// ---- reachability -------------------------------------------------------------------------
+
+/// Attempts at the answer through the gateway, which may only just have started.
+const REACH_ATTEMPTS: usize = 5;
+
+/// What two answers of one server to one request have in common.
+fn answer_of(h: &HttpAnswer) -> (u16, Option<String>, Option<String>) {
+    (
+        h.status,
+        h.header("server").map(str::to_owned),
+        h.header("content-type").map(str::to_owned),
+    )
+}
+
+async fn front_page(addr: SocketAddr, tls: bool, host: &str) -> Option<HttpAnswer> {
+    let tls = match tls {
+        true => Some(Tls::new(host, &["http/1.1"], addr).ok()?),
+        false => None,
+    };
+    let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    let answer = exchange(addr, tls.as_ref(), request.as_bytes(), Wait::SHORT).await;
+    response(&answer.data)
+}
+
+/// Whether what is behind the gateway is the decoy: a request to each web port of the gateway
+/// must be answered as the decoy answers it on its own port. The tools reach the decoy this
+/// way, and a decoy nobody answers for would look the same to many of them as one that gives
+/// nothing away.
+pub async fn reachable(gateway: &Endpoint, decoy: &Endpoint) -> Result<(), String> {
+    for (scheme, through, own) in [
+        ("http", gateway.http, decoy.http),
+        ("https", gateway.https, decoy.https),
+    ] {
+        let Some(own) = own else { continue };
+        let tls = scheme == "https";
+        let through = through.ok_or_else(|| format!("the gateway has no {scheme} port"))?;
+        let direct = front_page(own, tls, &decoy.host)
+            .await
+            .ok_or_else(|| format!("the decoy does not answer on its own {scheme} port {own}"))?;
+        let mut last = None;
+        for attempt in 0..REACH_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            last = front_page(through, tls, &decoy.host).await;
+            if last.is_some() {
+                break;
+            }
+        }
+        let Some(seen) = last else {
+            return Err(format!(
+                "the decoy does not answer through the gateway over {scheme} ({through})"
+            ));
+        };
+        if answer_of(&seen) != answer_of(&direct) {
+            return Err(format!(
+                "what answers through the gateway over {scheme} is not the decoy: status {} \
+                 and {:?} there, status {} and {:?} from the decoy",
+                seen.status,
+                seen.header("server"),
+                direct.status,
+                direct.header("server")
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The DNS names of a chain's leaf.
 fn names_of(chain: &[Vec<u8>]) -> Vec<String> {
     chain
@@ -332,16 +402,38 @@ pub struct Gateway {
     up: bool,
 }
 
+/// The processes of a script that has not ended: dropped with it, so that none of them goes on
+/// creating what is being removed.
+struct Group(Option<u32>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(leader) = self.0.take() {
+            kill_group(leader);
+        }
+    }
+}
+
 async fn script(path: &Path, args: &[String]) -> Result<(), LabError> {
-    let run = Command::new(path)
+    let mut command = Command::new("bash");
+    command
+        .arg(path)
         .args(args)
         .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let out = tokio::time::timeout(GATEWAY_LIMIT, run)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    let child = command
+        .spawn()
+        .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+    let mut group = Group(child.id());
+    let out = tokio::time::timeout(GATEWAY_LIMIT, child.wait_with_output())
         .await
         .map_err(|_| invalid(format!("{}: not done in time", path.display())))?
         .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+    group.0 = None;
     if out.status.success() {
         return Ok(());
     }
@@ -354,6 +446,32 @@ async fn script(path: &Path, args: &[String]) -> Result<(), LabError> {
         out.status,
         last.into_iter().rev().collect::<Vec<_>>().join(" | ")
     )))
+}
+
+/// Runs `candidate.sh down <name>` to its end, from a place that cannot wait asynchronously.
+fn down_now(script: &Path, name: &str) {
+    let _ = std::process::Command::new("bash")
+        .arg(script)
+        .args(["down", name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// A candidate being brought up: taken down again if that is given up half way.
+struct Pending {
+    script: PathBuf,
+    name: String,
+    armed: bool,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if self.armed {
+            down_now(&self.script, &self.name);
+        }
+    }
 }
 
 impl Gateway {
@@ -373,6 +491,11 @@ impl Gateway {
                 .map(|(service, port, host)| format!("{service}={port}:{host}")),
         );
         args.extend(["--like".to_owned(), like.to_owned()]);
+        let mut pending = Pending {
+            script: path.clone(),
+            name: name.to_owned(),
+            armed: true,
+        };
         let result = script(&path, &args).await;
         let target = result.and_then(|()| {
             load_target(
@@ -383,15 +506,19 @@ impl Gateway {
             )
         });
         match target {
-            Ok(target) => Ok(Self {
-                script: path,
-                name: name.to_owned(),
-                target,
-                up: true,
-            }),
+            Ok(target) => {
+                pending.armed = false;
+                Ok(Self {
+                    script: path,
+                    name: name.to_owned(),
+                    target,
+                    up: true,
+                })
+            }
             Err(e) => {
                 // A gateway half made is removed.
                 let _ = script(&path, &["down".to_owned(), name.to_owned()]).await;
+                pending.armed = false;
                 Err(e)
             }
         }
@@ -399,8 +526,10 @@ impl Gateway {
 
     /// Takes the gateway down.
     pub async fn down(mut self) -> Result<(), LabError> {
+        let result = script(&self.script, &["down".to_owned(), self.name.clone()]).await;
+        // Not before: a measurement stopped during `down` still has to remove it.
         self.up = false;
-        script(&self.script, &["down".to_owned(), self.name.clone()]).await
+        result
     }
 }
 
@@ -408,12 +537,7 @@ impl Drop for Gateway {
     fn drop(&mut self) {
         // Reached only when a measurement is abandoned: the gateway must not stay.
         if self.up {
-            let _ = std::process::Command::new(&self.script)
-                .args(["down", &self.name])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            down_now(&self.script, &self.name);
         }
     }
 }

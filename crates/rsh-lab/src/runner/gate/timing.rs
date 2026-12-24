@@ -13,13 +13,18 @@
 //!
 //! 1. **A/A**: the test finds no difference between the reference and itself. If it does, the
 //!    machine's noise, or its drift, already exceeds what the test would blame on a decoy.
-//! 2. **Power**: the same test does find a shift of `shift_us` added to the control's samples,
-//!    in every class. If it cannot, a pass would only say that nothing was seen.
+//! 2. **Power**: a shift of `shift_us` in one class alone, slower or faster, would be found.
+//!    Estimated for every class by splitting the reference's own samples (both of its sets)
+//!    into two at random, shifting one part and testing them at the strictest level of the
+//!    family: at least [`MIN_POWER`] of [`POWER_TRIALS`] splits must show it. If not, a pass
+//!    would only say that nothing was seen.
 //!
-//! Otherwise the measurement is refused: *not measured*, never passed or failed. A pass is also
-//! refused when, in any class, the two medians of the reference itself are more than `shift_us`
-//! apart: a test on distributions can accept that, but the run then cannot say that decoy and
-//! reference are within that distance of each other.
+//! Otherwise the measurement is refused: *not measured*, never passed or failed. The same holds
+//! where the two medians of the reference itself are more than `shift_us` apart: no pass when
+//! that happens in any class, and no failure when every difference found lies in such classes
+//! (or only the omnibus test sees one): the reference then moves as much as what is judged.
+//! Nor is a decoy passed whose median is more than `shift_us` from the reference's, even when
+//! the test on the distributions finds nothing.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -32,8 +37,13 @@ use serde::{Deserialize, Serialize};
 use crate::capture::rig::{RigConfig, RunIds, run_probe};
 use crate::corpus::{Probe, RecvSpec, Step, TransportKind, Until};
 use crate::differ::{DiffOptions, TimingClass, timing_family};
-use crate::stats::{median_u64, quantile_u64};
+use crate::stats::{ks_critical_d, ks_distance, median_u64, quantile_u64};
 use crate::target::TargetDef;
+
+/// Splits of the power estimate, for each class and direction.
+pub const POWER_TRIALS: u32 = 200;
+/// Share of them in which a shift must be found for a run to judge at all.
+pub const MIN_POWER: f64 = 0.9;
 
 /// Samples of one arm, per class, in µs.
 pub type Samples = BTreeMap<String, Vec<u64>>;
@@ -150,10 +160,19 @@ fn procedure(opts: &TimingOptions) -> String {
     format!(
         "interleaved rounds of reference, reference again (control) and decoy in random order; \
          two-sample Kolmogorov-Smirnov per route class (exact), Holm-Bonferroni over the classes \
-         and the van Elteren omnibus, family-wise level {}; refused when the control differs \
-         from the reference or a {} µs shift would go unseen; at least {} samples per class and \
-         arm",
-        opts.alpha, opts.shift_us, opts.min_samples
+         and the van Elteren omnibus, family-wise level {alpha}; at least {n} samples per class \
+         and arm. Refused when the control differs from the reference; when a shift of {shift} \
+         µs in one class alone, either way, is found in fewer than {power:.0} % of {trials} \
+         random splits of the reference's samples at the strictest level of the family; when \
+         the two sets of the reference have medians \
+         more than {shift} µs apart (for a pass: in any class; for a failure: in every class it \
+         rests on); and no pass when a decoy median is more than {shift} µs from the \
+         reference's",
+        alpha = opts.alpha,
+        n = opts.min_samples,
+        shift = opts.shift_us,
+        power = MIN_POWER * 100.0,
+        trials = POWER_TRIALS,
     )
 }
 
@@ -182,6 +201,76 @@ fn names(v: &[String]) -> String {
     } else {
         shown.join(", ")
     }
+}
+
+/// The next number of a fixed sequence (splitmix64), so that one set of samples has one
+/// verdict.
+fn next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut x = *state;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// The share of random splits of `pool` into sets of `n` and the rest in which the test of one
+/// class finds, at `level`, a shift of `shift` µs of the second set (slower when `slower`, else
+/// faster). The samples of `pool` are draws from one distribution, so every split is two
+/// independent sets of them, as the reference's two sets are.
+fn power(pool: &[u64], n: usize, shift: u64, slower: bool, level: f64, seed: u64) -> f64 {
+    let m = pool.len().saturating_sub(n);
+    // The smallest distance the test rejects at this level.
+    let Some(critical) = ks_critical_d(n, m, level) else {
+        return 0.0;
+    };
+    let mut state = seed;
+    let mut order: Vec<u64> = pool.to_vec();
+    let mut found = 0u32;
+    for _ in 0..POWER_TRIALS {
+        for i in (1..order.len()).rev() {
+            let r = next(&mut state) % (u64::try_from(i).unwrap_or(0) + 1);
+            order.swap(i, usize::try_from(r).unwrap_or(0));
+        }
+        let (first, second) = order.split_at(n.min(order.len()));
+        let mut a: Vec<f64> = first.iter().map(|&x| x as f64).collect();
+        let mut b: Vec<f64> = second
+            .iter()
+            .map(|&x| match slower {
+                true => x.saturating_add(shift) as f64,
+                false => x.saturating_sub(shift) as f64,
+            })
+            .collect();
+        a.sort_by(f64::total_cmp);
+        b.sort_by(f64::total_cmp);
+        if ks_distance(&a, &b).is_some_and(|d| d >= critical - 1e-9) {
+            found += 1;
+        }
+    }
+    f64::from(found) / f64::from(POWER_TRIALS)
+}
+
+/// The class, direction and share of the weakest power below [`MIN_POWER`], if any.
+fn unseen_shift(
+    reference: &Samples,
+    control: &Samples,
+    opts: &TimingOptions,
+) -> Option<(String, bool, f64)> {
+    // Holm rejects a single difference only at the strictest level of the family: the classes
+    // and the omnibus test.
+    let level = opts.alpha / (reference.len() + 1) as f64;
+    let mut weakest: Option<(String, bool, f64)> = None;
+    for (i, (class, r)) in reference.iter().enumerate() {
+        let mut pool = r.clone();
+        pool.extend(control.get(class).into_iter().flatten().copied());
+        for slower in [true, false] {
+            let seed = (i as u64) * 2 + u64::from(slower) + 1;
+            let p = power(&pool, r.len(), opts.shift_us, slower, level, seed);
+            if p < MIN_POWER && weakest.as_ref().is_none_or(|w| p < w.2) {
+                weakest = Some((class.clone(), slower, p));
+            }
+        }
+    }
+    weakest
 }
 
 /// Judges the three arms. Pure: every condition of a verdict is here.
@@ -261,43 +350,31 @@ pub fn judge(
             ),
         );
     }
-    let shifted: Samples = control
-        .iter()
-        .map(|(k, v)| {
-            (
-                k.clone(),
-                v.iter().map(|x| x.saturating_add(opts.shift_us)).collect(),
-            )
-        })
-        .collect();
-    let (power, _, _) = timing_family(reference, &shifted, &diff);
-    let unseen: Vec<String> = power
-        .iter()
-        .filter(|c| c.passed != Some(false))
-        .map(|c| c.class.clone())
-        .collect();
-    if !unseen.is_empty() {
+    if let Some((class, slower, share)) = unseen_shift(reference, control, opts) {
         return report(
             TimingVerdict::Refused,
             format!(
-                "too noisy to judge: a shift of {} µs added to the control would go unseen in \
-                 {}",
+                "too noisy to judge: a shift of {} µs in {class} alone would go unseen: the \
+                 test finds a decoy that much {} in {:.0} % of splits of the reference's own \
+                 samples ({:.0} % needed)",
                 opts.shift_us,
-                names(&unseen)
+                if slower { "slower" } else { "faster" },
+                share * 100.0,
+                MIN_POWER * 100.0
             ),
         );
     }
 
     let (test, passed, _) = timing_family(reference, decoy, &diff);
-    // A difference found stands: the level of the test holds whatever the noise. Equality is
-    // not claimed when the reference alone moves by more than what the test claims to see.
+    let apart = |a: u64, b: u64| a.abs_diff(b) > opts.shift_us;
+    // Classes in which the reference alone moves by more than what the test claims to see.
     let wandering: Vec<String> = classes
         .iter()
-        .filter(|c| c.control_median_us.abs_diff(c.reference_median_us) > opts.shift_us)
+        .filter(|c| apart(c.control_median_us, c.reference_median_us))
         .map(|c| c.class.clone())
         .collect();
-    if passed == Some(true) && !wandering.is_empty() {
-        return report(
+    match passed {
+        Some(true) if !wandering.is_empty() => report(
             TimingVerdict::Refused,
             format!(
                 "too noisy to claim equality: the reference's own median moves by more than \
@@ -305,23 +382,63 @@ pub fn judge(
                 opts.shift_us,
                 names(&wandering)
             ),
-        );
-    }
-    match passed {
-        Some(true) => report(
-            TimingVerdict::Passed,
-            format!(
-                "no class differs: {} classes, {} samples each, a shift of {} µs would have \
-                 been seen",
-                classes.len(),
-                classes.iter().map(|c| c.samples).min().unwrap_or(0),
-                opts.shift_us
-            ),
         ),
+        Some(true) => {
+            let far: Vec<String> = classes
+                .iter()
+                .filter(|c| apart(c.decoy_median_us, c.reference_median_us))
+                .map(|c| c.class.clone())
+                .collect();
+            if !far.is_empty() {
+                return report(
+                    TimingVerdict::Refused,
+                    format!(
+                        "not claimed equal: the decoy's median is more than {} µs from the \
+                         reference's in {}, though the test of the distributions finds no \
+                         difference",
+                        opts.shift_us,
+                        names(&far)
+                    ),
+                );
+            }
+            report(
+                TimingVerdict::Passed,
+                format!(
+                    "no class differs: {} classes, {} samples each; a shift of {shift} µs in \
+                     any one class, either way, would have been found (in at least {:.0} % of \
+                     splits of the reference's samples), and every median of the control and \
+                     the decoy is within {shift} µs of the reference's",
+                    classes.len(),
+                    classes.iter().map(|c| c.samples).min().unwrap_or(0),
+                    MIN_POWER * 100.0,
+                    shift = opts.shift_us,
+                ),
+            )
+        }
         Some(false) => {
             let found = rejected(&test);
+            // What the verdict rests on: the classes rejected, or all of them when only the
+            // omnibus test sees a difference.
+            let unsteady = if found.is_empty() {
+                !wandering.is_empty()
+            } else {
+                found.iter().all(|c| wandering.contains(c))
+            };
+            if unsteady {
+                return report(
+                    TimingVerdict::Refused,
+                    format!(
+                        "too noisy to judge: a difference is seen only where the reference's \
+                         own median moves by more than {} µs between two sets of sessions ({})",
+                        opts.shift_us,
+                        names(&wandering)
+                    ),
+                );
+            }
             let worst = classes
                 .iter()
+                .filter(|c| !wandering.contains(&c.class))
+                .filter(|c| found.is_empty() || found.contains(&c.class))
                 .max_by_key(|c| c.decoy_median_us.abs_diff(c.reference_median_us));
             let example = worst.map_or_else(String::new, |w| {
                 format!(
@@ -620,9 +737,108 @@ mod tests {
         let t = verdict(&r, &c, &two_modes(22));
         assert_eq!(t.verdict, TimingVerdict::Refused, "{}", t.reason);
         assert!(t.reason.contains("own median moves"), "{}", t.reason);
-        // What is found to differ is still reported as a failure.
+        // A difference in a class whose reference is steady is still a failure; one seen only
+        // where the reference wanders is not.
+        let with_static = |mut s: Samples, us: u64| {
+            s.insert("static".to_owned(), vec![us; 40]);
+            s
+        };
         let slow: Samples = BTreeMap::from([("root".to_owned(), vec![9000; 40])]);
-        assert_eq!(verdict(&r, &c, &slow).verdict, TimingVerdict::Failed);
+        let t = verdict(&r, &c, &slow);
+        assert_eq!(t.verdict, TimingVerdict::Refused, "{}", t.reason);
+        let t = verdict(
+            &with_static(r, 800),
+            &with_static(c, 800),
+            &with_static(two_modes(22), 9000),
+        );
+        assert_eq!(t.verdict, TimingVerdict::Failed, "{}", t.reason);
+        assert!(t.reason.contains("static"), "{}", t.reason);
+    }
+
+    /// One class with two modes, as on a loaded machine: `fast` answers of 700 µs, the rest
+    /// of 5000 µs.
+    fn two_modes(fast: usize) -> Samples {
+        let mut v = vec![700; fast];
+        v.resize(40, 5000);
+        BTreeMap::from([("root".to_owned(), v)])
+    }
+
+    #[test]
+    fn a_decoy_whose_median_is_far_from_the_references_is_never_a_pass() {
+        // No test of the distributions rejects this; the decoy's median is 4.3 ms off.
+        let r = two_modes(24);
+        let t = verdict(&r, &two_modes(24), &two_modes(14));
+        let c = &t.classes[0];
+        assert_eq!((c.reference_median_us, c.decoy_median_us), (700, 5000));
+        assert_eq!(t.verdict, TimingVerdict::Refused, "{}", t.reason);
+        assert!(t.reason.contains("decoy's median"), "{}", t.reason);
+    }
+
+    /// Ten classes of uniform noise, `spread` µs wide.
+    fn ten_classes(seed: u64, spread: u64) -> Samples {
+        (0..10u64)
+            .map(|c| {
+                (
+                    format!("class-{c}"),
+                    (0..40)
+                        .map(|i| 1000 + noise(seed.wrapping_mul(1009) + c * 101 + 7, i, spread))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_slower_class_is_not_passed_where_the_test_may_miss_it() {
+        // One class alone is 1000 µs slower, in noise 2800 µs wide: the test of one class
+        // finds that in about 86 of 100 runs, fewer than the 90 a pass claims, so no run may
+        // pass.
+        let mut passed = Vec::new();
+        for seed in 0..60 {
+            let mut decoy = ten_classes(3 * seed + 2, 2800);
+            for x in decoy.get_mut("class-4").expect("class") {
+                *x += 1000;
+            }
+            let t = verdict(
+                &ten_classes(3 * seed, 2800),
+                &ten_classes(3 * seed + 1, 2800),
+                &decoy,
+            );
+            if t.verdict == TimingVerdict::Passed {
+                passed.push(seed);
+            }
+        }
+        assert!(passed.is_empty(), "passed with a slower class: {passed:?}");
+    }
+
+    #[test]
+    fn power_is_high_in_quiet_samples_and_low_in_wide_noise() {
+        let pool = |spread| -> Vec<u64> { (0..80).map(|i| 1000 + noise(5, i, spread)).collect() };
+        let level = 0.05 / 11.0;
+        for slower in [true, false] {
+            assert!(power(&pool(200), 40, 1000, slower, level, 1) > 0.99);
+            assert!(power(&pool(40_000), 40, 1000, slower, level, 1) < 0.1);
+        }
+        // Nothing to draw from, nothing seen.
+        assert!(power(&[], 40, 1000, true, level, 1) < 0.1);
+    }
+
+    #[test]
+    fn a_difference_found_only_where_the_reference_wanders_is_refused() {
+        // The reference's median is 2963 µs in one set of sessions and 1208 µs in the other:
+        // a decoy at 606 µs cannot be judged by it.
+        let modes = |fast: usize| -> Samples {
+            let mut v = vec![1208; fast];
+            v.resize(40, 2963);
+            BTreeMap::from([("bad-uri".to_owned(), v)])
+        };
+        let decoy: Samples = BTreeMap::from([("bad-uri".to_owned(), vec![606; 40])]);
+        let t = verdict(&modes(18), &modes(23), &decoy);
+        let c = &t.classes[0];
+        assert_eq!((c.reference_median_us, c.control_median_us), (2963, 1208));
+        assert_eq!(t.verdict, TimingVerdict::Refused, "{}", t.reason);
+        assert!(t.reason.contains("own median moves"), "{}", t.reason);
+        assert_eq!(t.record().state, CheckState::NotMeasured);
     }
 
     #[test]

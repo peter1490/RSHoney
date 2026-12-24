@@ -478,15 +478,44 @@ pub fn verdict_markdown(
     }
     if let Some(e) = evidence {
         for c in &report.checks {
-            let lines = evidence_lines(c.check, e);
-            if !lines.is_empty() {
-                let _ = writeln!(o, "\n## {}\n\n```text", c.check);
-                for l in lines {
-                    let _ = writeln!(o, "{}", l.replace("```", "~~~"));
-                }
-                let _ = writeln!(o, "```");
-            }
+            evidence_section(&mut o, c.check, e);
         }
+    }
+    o
+}
+
+/// The evidence of one check as a section of a report; nothing when there is none.
+fn evidence_section(o: &mut String, check: rsh_profile::GateCheck, e: &Evidence) {
+    let lines = evidence_lines(check, e);
+    if lines.is_empty() {
+        return;
+    }
+    let _ = writeln!(o, "\n## {check}\n\n```text");
+    for l in lines {
+        let _ = writeln!(o, "{}", l.replace("```", "~~~"));
+    }
+    let _ = writeln!(o, "```");
+}
+
+/// What `rsh-lab measure --no-record` just measured, as Markdown: the gate recorded in the
+/// bundle says nothing about it.
+pub fn measurement_markdown(
+    bundle: &str,
+    records: &[(rsh_profile::GateCheck, rsh_profile::CheckRecord)],
+    evidence: &Evidence,
+) -> String {
+    let mut o = String::new();
+    let _ = writeln!(
+        o,
+        "# Measurement of {bundle} (not recorded in the bundle)\n"
+    );
+    let _ = writeln!(o, "| Check | State | Detail |");
+    let _ = writeln!(o, "|---|---|---|");
+    for (check, record) in records {
+        let _ = writeln!(o, "| {check} | {} | {} |", record.state, md(&record.detail));
+    }
+    for (check, _) in records {
+        evidence_section(&mut o, *check, evidence);
     }
     o
 }
@@ -495,4 +524,30 @@ pub fn verdict_markdown(
 pub fn template_line(parts: &[TPart], a: &Analysis) -> String {
     let fields: HashMap<&str, &Field> = a.fields.iter().map(|f| (f.id.as_str(), f)).collect();
     render_template(parts, &fields, 200)
+}
+
+#[cfg(test)]
+mod tests {
+    use rsh_profile::{CheckRecord, CheckState, GateCheck};
+
+    use super::*;
+
+    #[test]
+    fn a_measurement_that_is_not_recorded_can_still_be_reported() {
+        let record = CheckRecord {
+            state: CheckState::NotMeasured,
+            value: None,
+            detail: "refused: a | b".into(),
+        };
+        let evidence: Evidence =
+            serde_json::from_str(r#"{"schema":"rsh-lab/measure@1","content_sha256":"00"}"#)
+                .expect("evidence");
+        let md = measurement_markdown("x/1", &[(GateCheck::Timing, record)], &evidence);
+        assert!(
+            md.contains("# Measurement of x/1 (not recorded in the bundle)"),
+            "{md}"
+        );
+        assert!(md.contains("| timing | "), "{md}");
+        assert!(md.contains(r"refused: a \| b"), "{md}");
+    }
 }
