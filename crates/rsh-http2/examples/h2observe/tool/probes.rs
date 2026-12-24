@@ -1805,7 +1805,7 @@ pub fn probes(authority: &str) -> Vec<Probe> {
         let x = b().open();
         let start = raw_frame(1, 1, 1, &x.request_block("GET", "/", &[]));
         p.push(
-            long(x.send("HEADERS without END_HEADERS", start), 100)
+            long(x.send("HEADERS without END_HEADERS", start), 150)
                 .slow("timeout-header-block", "a header block never finished"),
         );
         let x = b().open();
@@ -1833,7 +1833,442 @@ pub fn probes(authority: &str) -> Vec<Probe> {
     abuse_probes(&mut p, &b);
     request_probes(&mut p, &b, authority);
     idle_and_close_probes(&mut p, &b);
+    connection_error_probes(&mut p, &b);
+    connect_probes(&mut p, &b, authority);
+    request_value_probes(&mut p, &b, authority);
+    slow_input_probes(&mut p, &b);
     p
+}
+
+/// A PING of three bytes: a connection error that every server must raise.
+fn bad_ping() -> Vec<u8> {
+    raw_frame(6, 0, 0, b"abc")
+}
+
+/// What is already queued, and what is under way, when a connection error comes.
+fn connection_error_probes(p: &mut Vec<Probe>, b: &dyn Fn() -> B) {
+    let mut first = PREFACE.to_vec();
+    first.extend(settings_frame(&[]));
+    first.extend(bad_ping());
+    p.push(
+        b().send("preface, SETTINGS, bad PING", first)
+            .closed()
+            .done(
+                "error-after-settings",
+                "a connection error right behind the client's SETTINGS",
+            ),
+    );
+    p.push(
+        b().open()
+            .send("PING, bad PING", [ping(0x72), bad_ping()].concat())
+            .closed()
+            .done("error-after-ping", "a connection error right behind a PING"),
+    );
+    let x = b().open();
+    let both = [x.get(1, "/"), bad_ping()].concat();
+    p.push(x.send("GET, bad PING", both).closed().done(
+        "error-after-request",
+        "a connection error right behind a request",
+    ));
+    let x = b().open();
+    let both = [x.request(1, "GET", "/", &[("X-Test", "1")]), bad_ping()].concat();
+    p.push(x.send("bad GET, bad PING", both).closed().done(
+        "error-after-bad-request",
+        "a connection error right behind a refused request",
+    ));
+
+    // A response held back by a window of zero.
+    let held = || b().open_with(&[(SettingId::INITIAL_WINDOW_SIZE, 0)], None);
+    let x = held();
+    let get = x.get(1, "/");
+    p.push(
+        x.send("GET /", get)
+            .quiet(600)
+            .send("bad PING", bad_ping())
+            .closed()
+            .done(
+                "error-while-blocked",
+                "a connection error while a response waits for window",
+            ),
+    );
+    let x = held();
+    let get = x.get(1, "/");
+    p.push(
+        x.send("GET /", get)
+            .quiet(600)
+            .send("RST_STREAM", raw_frame(3, 0, 1, &8u32.to_be_bytes()))
+            .quiet(600)
+            .send("bad PING", bad_ping())
+            .closed()
+            .done(
+                "reset-blocked-then-error",
+                "a connection error after a blocked response was cancelled",
+            ),
+    );
+    let x = held();
+    let get = x.get(1, "/");
+    let again = x.get(1, "/");
+    p.push(
+        x.send("GET /", get)
+            .quiet(600)
+            .probe_then_ping("HEADERS again on stream 1", again)
+            .done(
+                "headers-half-closed",
+                "HEADERS on a stream whose request ended and whose response waits",
+            ),
+    );
+    let x = held();
+    let get = x.get(1, "/");
+    p.push(
+        x.send("GET /", get)
+            .quiet(600)
+            .probe_then_ping("DATA on stream 1", data(1, b"x", false))
+            .done(
+                "data-half-closed-blocked",
+                "DATA on a stream whose request ended and whose response waits",
+            ),
+    );
+
+    // A field with an empty value that is refused, then a literal field with a new name.
+    let fields: [FieldsThenLiteral; 5] = [
+        (
+            "uppercase-empty-then-literal",
+            "an uppercase name with an empty value, then a new literal name",
+            &[("Ab", "")],
+        ),
+        (
+            "name-space-empty-then-literal",
+            "a name with a space and an empty value, then a new literal name",
+            &[("a b", "")],
+        ),
+        (
+            "pseudo-unknown-empty-then-literal",
+            "an unknown empty pseudo-header, then a new literal name",
+            &[(":foo", "")],
+        ),
+        (
+            "content-length-empty-then-literal",
+            "an empty content-length, then a new literal name",
+            &[("content-length", "")],
+        ),
+        (
+            "error-before-empty-then-literal",
+            "a bad field, then an empty one, then a new literal name",
+            &[("a b", "1"), ("Ab", "")],
+        ),
+    ];
+    for (id, what, extra) in fields {
+        let x = b().open();
+        let mut block = x.request_block("GET", "/", extra);
+        block.extend(literal_field(b"x-after", b"1"));
+        p.push(
+            x.send(what, headers_frame(1, &block, true))
+                .wait(Until::Ended { streams: vec![1] }, 3_000)
+                .send("PING", ping(0x70))
+                .wait(pong_of(0x70), 5_000)
+                .done(id, what),
+        );
+    }
+    // The encoder would take `host: ` whole from the static table, so it is written out.
+    for (id, what, host) in [
+        (
+            "host-empty-then-literal",
+            "an empty host written out, then a new literal name",
+            literal_field(b"host", b""),
+        ),
+        (
+            "host-indexed-then-literal",
+            "an empty host taken from the table, then a new literal name",
+            vec![0x80 | 38],
+        ),
+    ] {
+        let x = b().open();
+        let mut block = x.request_block("GET", "/", &[]);
+        block.extend(host);
+        block.extend(literal_field(b"x-after", b"1"));
+        p.push(
+            x.send(what, headers_frame(1, &block, true))
+                .wait(Until::Ended { streams: vec![1] }, 3_000)
+                .send("PING", ping(0x70))
+                .wait(pong_of(0x70), 5_000)
+                .done(id, what),
+        );
+    }
+    let x = held();
+    let mut block = x.request_block("GET", "/", &[("Ab", "")]);
+    block.extend(literal_field(b"x-after", b"1"));
+    p.push(
+        x.probe_then_ping("GET with such fields", headers_frame(1, &block, true))
+            .done(
+                "empty-then-literal-blocked",
+                "such a request with no window for the response body",
+            ),
+    );
+}
+
+/// A probe: its id, what it is, and the fields before the literal one.
+type FieldsThenLiteral = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+
+/// A literal field with a new name, not added to the dynamic table (name and value under
+/// 127 bytes).
+fn literal_field(name: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut out = vec![0, name.len() as u8];
+    out.extend_from_slice(name);
+    out.push(value.len() as u8);
+    out.extend_from_slice(value);
+    out
+}
+
+/// The authorities of the CONNECT probes with a port, and the host and port a server
+/// that names them back writes: probe, `:authority`, host, port.
+pub const CONNECT_AUTHORITIES: [(&str, &str); 2] = [
+    ("connect-port", "Tunnel.Example.COM.:8443"),
+    ("connect-port-ipv6", "[2001:DB8::1]:8443"),
+];
+
+/// Probe, the host its authority names and the port.
+pub const CONNECT_AUTHORITY_HOSTS: [(&str, &str, &str); 2] = [
+    ("connect-port", "tunnel.example.com", "8443"),
+    ("connect-port-ipv6", "2001:db8::1", "8443"),
+];
+
+/// CONNECT in its forms.
+fn connect_probes(p: &mut Vec<Probe>, b: &dyn Fn() -> B, authority: &str) {
+    let connect = |id: &'static str, what: &'static str, fields: &[(&str, &str)]| {
+        let x = b().open();
+        let f = x.raw_headers(1, fields, true);
+        x.send(what, f)
+            .wait(Until::Ended { streams: vec![1] }, 3_000)
+            .send("PING", ping(0x70))
+            .wait(pong_of(0x70), 5_000)
+            .done(id, what)
+    };
+    let method = (":method", "CONNECT");
+    let scheme = (":scheme", "https");
+    let path = (":path", "/");
+    let name = (":authority", authority);
+    let [(plain, host_port), (six, six_port)] = CONNECT_AUTHORITIES;
+    let port = (":authority", host_port);
+    p.push(connect(
+        plain,
+        "CONNECT to a host and port",
+        &[method, port],
+    ));
+    p.push(connect(
+        six,
+        "CONNECT to an IPv6 address and port",
+        &[method, (":authority", six_port)],
+    ));
+    p.push(connect(
+        "connect-userinfo",
+        "CONNECT with userinfo in :authority",
+        &[method, (":authority", "u@tunnel.example:8443")],
+    ));
+    p.push(connect(
+        "connect-scheme-path",
+        "CONNECT with :scheme and :path",
+        &[method, scheme, name, path],
+    ));
+    p.push(connect(
+        "connect-scheme",
+        "CONNECT with :scheme",
+        &[method, scheme, port],
+    ));
+    p.push(connect(
+        "connect-path",
+        "CONNECT with :path",
+        &[method, port, path],
+    ));
+}
+
+/// Fields a request may hold once, and values some servers refuse.
+fn request_value_probes(p: &mut Vec<Probe>, b: &dyn Fn() -> B, authority: &str) {
+    // Each name once, then twice. `expect` has a probe of its own: a server may answer
+    // the second one in a way of its own.
+    let fields = single_fields(authority);
+    let (expect, others): (Vec<_>, Vec<_>) = fields.into_iter().partition(|(n, _)| *n == "expect");
+    for (id, what, list) in [
+        (
+            "single-value-fields",
+            "a field once and a field twice",
+            others,
+        ),
+        ("single-value-expect", "expect once and twice", expect),
+    ] {
+        let mut x = b().open();
+        let mut stream = 1u32;
+        for batch in list.chunks(8) {
+            let mut out = Vec::new();
+            let mut streams = Vec::new();
+            for (name, value) in batch {
+                for twice in [false, true] {
+                    let mut extra = vec![(*name, value.as_str())];
+                    if twice {
+                        extra.push((*name, value.as_str()));
+                    }
+                    out.extend(x.request(stream, "GET", "/robots.txt", &extra));
+                    streams.push(stream);
+                    stream += 2;
+                }
+            }
+            x = x
+                .send("GETs with one field once, then twice", out)
+                .ended(&streams);
+        }
+        p.push(
+            x.send("PING", ping(0x70))
+                .wait(pong_of(0x70), 5_000)
+                .done(id, what),
+        );
+    }
+
+    let base = [
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", authority),
+        (":path", "/"),
+    ];
+    let single = |id: &'static str, what: &'static str, fields: &[(&str, &str)]| {
+        let x = b().open();
+        let f = x.raw_headers(1, fields, true);
+        x.send(what, f)
+            .wait(Until::Ended { streams: vec![1] }, 3_000)
+            .send("PING", ping(0x70))
+            .wait(pong_of(0x70), 5_000)
+            .done(id, what)
+    };
+    p.push(single(
+        "scheme-uppercase",
+        ":scheme HTTPS",
+        &[base[0], (":scheme", "HTTPS"), base[2], base[3]],
+    ));
+    p.push(single(
+        "scheme-malformed",
+        ":scheme a:b",
+        &[base[0], (":scheme", "a:b"), base[2], base[3]],
+    ));
+    let userinfo = format!("user@{authority}");
+    p.push(single(
+        "authority-userinfo",
+        "userinfo in :authority",
+        &[base[0], base[1], (":authority", &userinfo), base[3]],
+    ));
+    p.push(single(
+        "host-empty",
+        "an empty host beside :authority",
+        &[base[0], base[1], base[2], base[3], ("host", "")],
+    ));
+    p.push(single(
+        "host-empty-only",
+        "an empty host and no :authority",
+        &[base[0], base[1], base[3], ("host", "")],
+    ));
+
+    // A value x-t: a?b for some control bytes, a tab and a byte above 0x7f.
+    let mut x = b().open();
+    let mut out = Vec::new();
+    let mut streams = Vec::new();
+    for (i, byte) in CONTROL_BYTES.iter().enumerate() {
+        let stream = 1 + 2 * i as u32;
+        let value = [b'a', *byte, b'b'];
+        let block = encode_block(&[
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":authority", authority.as_bytes()),
+            (b":path", b"/robots.txt"),
+            (b"x-t", &value),
+        ]);
+        out.extend(headers_frame(stream, &block, true));
+        streams.push(stream);
+    }
+    x = x
+        .send("GETs with a control byte in a value", out)
+        .ended(&streams);
+    p.push(
+        x.send("PING", ping(0x70))
+            .wait(pong_of(0x70), 5_000)
+            .done("value-control-bytes", "a value a?b for some bytes"),
+    );
+}
+
+/// The bytes of `value-control-bytes`, in stream order.
+pub const CONTROL_BYTES: [u8; 5] = [0x01, 0x09, 0x1f, 0x7f, 0x80];
+
+/// The fields of `single-value-fields`, in stream order, with a value each is served with.
+pub fn single_fields(authority: &str) -> Vec<(&'static str, String)> {
+    let date = "Sat, 14 Mar 2026 09:26:53 GMT";
+    let credentials = "Basic dXNlcjpwYXNz";
+    [
+        ("host", authority),
+        ("content-length", "0"),
+        ("content-type", "text/plain"),
+        ("content-range", "bytes 0-1/2"),
+        ("authorization", credentials),
+        ("proxy-authorization", credentials),
+        ("cookie", "a=1"),
+        ("user-agent", "probe/1"),
+        ("referer", "https://x.example/"),
+        ("accept", "*/*"),
+        ("range", "bytes=0-1"),
+        ("if-modified-since", date),
+        ("if-unmodified-since", date),
+        ("if-match", "*"),
+        ("if-none-match", "\"x\""),
+        ("if-range", "\"x\""),
+        ("expect", "100-continue"),
+        ("x-forwarded-for", "192.0.2.1"),
+        ("date", date),
+        ("via", "1.1 x"),
+        ("max-forwards", "5"),
+        ("transfer-encoding", "chunked"),
+    ]
+    .into_iter()
+    .map(|(n, v)| (n, v.to_string()))
+    .collect()
+}
+
+/// A client that is slow to send, or sends only PINGs while a response waits.
+fn slow_input_probes(p: &mut Vec<Probe>, b: &dyn Fn() -> B) {
+    let x = b().open();
+    let get = x.get(1, "/");
+    // The frame header and three bytes of the block, then a byte every 8 s.
+    let mut x = x.send("HEADERS frame header and 3 bytes", get[..12].to_vec());
+    for byte in get.iter().skip(12).take(7) {
+        x = x
+            .wait(Until::Closed, 8_000)
+            .send("one more byte", vec![*byte]);
+    }
+    p.push(x.wait(Until::Closed, 150_000).slow(
+        "timeout-trickled-headers",
+        "a HEADERS frame that arrives a byte at a time",
+    ));
+    let x = b().open();
+    let get = x.get(1, "/");
+    p.push(
+        x.send("HEADERS frame header and 3 bytes", get[..12].to_vec())
+            .wait(Until::Closed, 150_000)
+            .slow(
+                "timeout-partial-headers-frame",
+                "a HEADERS frame never finished",
+            ),
+    );
+    let x = b().open_with(&[(SettingId::INITIAL_WINDOW_SIZE, 0)], None);
+    let get = x.get(1, "/");
+    p.push(x.send("GET /", get).pinged(10_000, 100_000).slow(
+        "timeout-send-stall-pinged",
+        "a blocked response and a PING every 10 s",
+    ));
+    let x = b().open();
+    let bad = x.request(1, "GET", "/", &[("X-Test", "1")]);
+    p.push(
+        x.send("GET with an uppercase name", bad)
+            .wait(Until::Closed, 100_000)
+            .slow("timeout-idle-after-refused", "idle after a refused request"),
+    );
 }
 
 /// Cancelled requests and floods, paced and in bursts: what limits the server has on them.

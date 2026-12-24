@@ -49,6 +49,11 @@ pub struct H2Persona {
     /// Request checks beyond RFC 9113 that some servers apply. Absent: none.
     #[serde(default)]
     pub request_checks: RequestChecks,
+    /// Request fields (lowercase names) a server takes once only: a second field of the
+    /// same name raises [`Violation::DuplicateSingleField`] where the persona lists it.
+    /// Absent: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub single_value_fields: Vec<String>,
 }
 
 /// Where the engine's HPACK decoder is more lenient than RFC 7541.
@@ -65,7 +70,7 @@ pub struct DecoderPolicy {
 
 /// Checks on request values that RFC 9113 does not make a protocol error but that some
 /// servers refuse. Each failed check raises its [`Violation`]; CONNECT requests are not
-/// checked for a path.
+/// checked for a path or a scheme (the CONNECT violations judge those).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RequestChecks {
@@ -82,14 +87,20 @@ pub struct RequestChecks {
     pub options_asterisk: bool,
     /// `:authority` or `host` must be present ([`Violation::MissingAuthority`]).
     pub require_authority: bool,
-    /// `:authority` and `host` must hold no byte of 0x20 or below, or 0x7f
-    /// ([`Violation::InvalidAuthority`]).
+    /// `:authority` and `host` must hold no byte of 0x20 or below, or 0x7f, and a `host`
+    /// field must not be empty ([`Violation::InvalidAuthority`]).
     pub authority_token: bool,
+    /// `:authority` and `host` must not hold `@`, so no userinfo
+    /// ([`Violation::InvalidAuthority`]).
+    pub authority_no_userinfo: bool,
+    /// No field value may hold a byte below 0x20 other than tab, or 0x7f
+    /// ([`Violation::InvalidHeaderValue`]; NUL, CR and LF are refused in any case).
+    pub value_no_controls: bool,
     /// When both are sent, `host` must equal `:authority` (ASCII case aside)
     /// ([`Violation::HostMismatch`]).
     pub host_matches_authority: bool,
-    /// `:scheme` of a request other than CONNECT must be `http` or `https`
-    /// ([`Violation::InvalidScheme`]).
+    /// `:scheme` of a request other than CONNECT must be `http` or `https`, ASCII case
+    /// aside ([`Violation::InvalidScheme`]).
     pub scheme_http_or_https: bool,
     /// Bytes a regular field name may hold besides the uppercase letters, which are
     /// judged on their own ([`Violation::UppercaseHeaderName`]); any other byte raises
@@ -662,6 +673,9 @@ pub enum LastStreamPolicy {
     /// [`LastStreamPolicy::HighestOpened`], but a stream above
     /// `limits.max_concurrent_streams` is not counted.
     HighestWithinLimit,
+    /// Highest client stream whose request was handed to the handler or answered by the
+    /// engine: a stream reset before that is not counted.
+    HighestAnswered,
     Zero,
 }
 
@@ -696,6 +710,10 @@ pub enum ClientGoawayReaction {
 #[serde(deny_unknown_fields)]
 pub struct GoawayPolicy {
     pub last_stream: LastStreamPolicy,
+    /// The last-stream policy of a GOAWAY with NO_ERROR (a shutdown the server starts on
+    /// its own: timeouts, the answer to a client GOAWAY). Absent: `last_stream`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shutdown_last_stream: Option<LastStreamPolicy>,
     /// After a GOAWAY that ends the connection, keep reading and discarding for this long
     /// (lets the peer receive the GOAWAY before the socket closes).
     pub linger_ms: u64,
@@ -753,8 +771,12 @@ pub enum Reaction {
     Deliver,
     /// For request-level violations: the engine answers the request itself with this
     /// response; the handler does not see it and an [`crate::H2Event::RequestRefused`] is
-    /// emitted. `{date}` in a header value is replaced by the current date in the IMF
-    /// format of RFC 9110 §5.6.7. Otherwise the same as `rfc`.
+    /// emitted. In a header value, `{date}` is replaced by the current date in the IMF
+    /// format of RFC 9110 §5.6.7 and `{body_length}` by the number of body bytes. In the
+    /// body, `{authority_host}` and `{authority_port}` are replaced by the parts of the
+    /// request's `:authority` as a server names its virtual host: the host lowercased,
+    /// without a trailing dot or IPv6 brackets and HTML-escaped; the port as a number (0
+    /// where it is not one, empty where there is none). Otherwise the same as `rfc`.
     Respond {
         status: u16,
         /// Name and value of each regular field, in order.
@@ -763,9 +785,9 @@ pub enum Reaction {
         #[serde(default)]
         body: String,
         /// A server that cannot go on reading the header block after it has refused the
-        /// request: for [`Violation::EmptyPseudoHeader`], GOAWAY with this code follows
-        /// the response when a later field is a literal with a literal name that is not
-        /// added to the dynamic table. Absent: never.
+        /// request: GOAWAY with this code follows the response headers when the first
+        /// field found at fault has an empty value and a later field is a literal with a
+        /// literal name that is not added to the dynamic table. Absent: never.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         goaway_on_later_literal_names: Option<ErrorCode>,
     },
@@ -821,6 +843,21 @@ pub struct ErrorPolicy {
     /// `close_notify`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub abrupt_close: Vec<Violation>,
+    /// The same for every violation that ends the connection, while a response waits for
+    /// flow-control window or after the client has reset a stream whose response was not
+    /// all written (a server that leaves such output behind). Absent: `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub abrupt_close_when_held: bool,
+    /// A connection error drops the frames queued and not yet written (SETTINGS
+    /// acknowledgements, PING answers, RST_STREAM, responses): only the server preface and
+    /// the GOAWAY are written. Absent: `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discard_queued_frames: bool,
+    /// The GOAWAY of a connection error goes into a transport write of its own when a
+    /// response ended in the output not yet written (a server that writes each response
+    /// out as it completes). Absent: `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub goaway_apart_from_response: bool,
 }
 
 /// A [`Reaction`] that applies to a violation only when it comes from a given frame type
@@ -981,6 +1018,15 @@ pub struct Timeouts {
     /// is still judged by the last input). Absent: `true`.
     #[serde(default = "default_true")]
     pub idle_resets_on_input: bool,
+    /// Whether bytes from the client restart the send-stall time of a blocked response.
+    /// Absent: `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub send_stall_resets_on_input: bool,
+    /// Whether the header-block time starts when the frame header of a HEADERS frame has
+    /// arrived, before the frame has: a client that sends the frame slowly is timed.
+    /// Absent: `false` (it starts at a HEADERS frame received without END_HEADERS).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub header_block_from_frame_header: bool,
 }
 
 /// HTTP/2 over cleartext TCP.
@@ -1148,6 +1194,24 @@ pub enum Violation {
     SettingsAckFirst,
     /// A HEADERS frame with neither a fragment nor END_HEADERS (else: accepted).
     EmptyHeadersFragment,
+    /// A CONNECT without `:protocol`, `:scheme` or `:path` whose `:authority` is a host
+    /// and a port in digits (else: `connect_request`).
+    ConnectAuthorityForm,
+    /// A CONNECT without `:protocol` with both `:scheme` and `:path` (else:
+    /// `connect_request`).
+    ConnectWithTarget,
+    /// A CONNECT without `:protocol` with one of `:scheme` and `:path` (else:
+    /// `connect_request`).
+    ConnectWithPartialTarget,
+    /// A `:scheme` that is not a URI scheme (RFC 3986 §3.1), judged where the persona
+    /// lists it; `invalid_scheme` is then not judged.
+    MalformedScheme,
+    /// HEADERS on a stream whose request has ended and whose response has not (else:
+    /// `stream_closed`).
+    HeadersAfterEndStream,
+    /// A second field of a name in `single_value_fields`, judged where the persona lists
+    /// it.
+    DuplicateSingleField,
 }
 
 /// What RFC 9113 prescribes for a violation.
@@ -1211,7 +1275,13 @@ impl Violation {
             | InvalidAuthority
             | HostMismatch
             | InvalidScheme => Stream(ErrorCode::PROTOCOL_ERROR),
-            ConnectRequest | HeadersAfterReset | RequestTrailers | EmptyHeadersFragment => Ignore,
+            ConnectRequest | ConnectAuthorityForm | HeadersAfterReset | RequestTrailers
+            | EmptyHeadersFragment => Ignore,
+            ConnectWithTarget
+            | ConnectWithPartialTarget
+            | MalformedScheme
+            | DuplicateSingleField => Stream(ErrorCode::PROTOCOL_ERROR),
+            HeadersAfterEndStream => Stream(ErrorCode::STREAM_CLOSED),
             SettingsAckFirst => Connection(ErrorCode::PROTOCOL_ERROR),
             EmptyPseudoHeader => Stream(ErrorCode::PROTOCOL_ERROR),
             NewStreamsExceeded => Stream(ErrorCode::REFUSED_STREAM),
@@ -1282,6 +1352,11 @@ impl Violation {
                 | InvalidScheme
                 | HeaderFieldExcessive
                 | HeaderFieldsExcessive
+                | ConnectAuthorityForm
+                | ConnectWithTarget
+                | ConnectWithPartialTarget
+                | MalformedScheme
+                | DuplicateSingleField
         )
     }
 }
@@ -1401,6 +1476,11 @@ impl H2Persona {
             && (b.buffer == 0 || b.buffer > 1 << 24 || b.count == 0 || b.count > 64)
         {
             return Err("data.read_buffers: buffer in 1..=2^24, count in 1..=64".into());
+        }
+        if self.single_value_fields.len() > 64
+            || !self.single_value_fields.iter().all(|n| is_lower_token(n))
+        {
+            return Err("single_value_fields: at most 64 lowercase field names".into());
         }
         self.errors.fallback.validate()?;
         if self.errors.overrides.len() > 64 {

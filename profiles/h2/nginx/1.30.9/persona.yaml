@@ -206,6 +206,7 @@ errors:
       - - content-length
         - '157'
       body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+      goaway_on_later_literal_names: PROTOCOL_ERROR
     duplicate_pseudo_header:
       action: respond
       status: 400
@@ -245,6 +246,7 @@ errors:
       - - content-length
         - '157'
       body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+      goaway_on_later_literal_names: PROTOCOL_ERROR
     invalid_header_name:
       action: respond
       status: 400
@@ -258,6 +260,7 @@ errors:
       - - content-length
         - '157'
       body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+      goaway_on_later_literal_names: PROTOCOL_ERROR
     invalid_header_value:
       action: respond
       status: 400
@@ -400,6 +403,7 @@ errors:
       - - content-length
         - '157'
       body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+      goaway_on_later_literal_names: PROTOCOL_ERROR
     host_mismatch:
       action: respond
       status: 400
@@ -413,6 +417,7 @@ errors:
       - - content-length
         - '157'
       body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+      goaway_on_later_literal_names: PROTOCOL_ERROR
     header_field_too_large:
       action: goaway
       code: ENHANCE_YOUR_CALM
@@ -448,7 +453,8 @@ errors:
     invalid_scheme:
       action: deliver
     data_after_end_stream:
-      action: ignore
+      action: rst_stream
+      code: STREAM_CLOSED
     zero_increment_on_closed_stream:
       action: goaway
       code: PROTOCOL_ERROR
@@ -478,6 +484,49 @@ errors:
       action: goaway
       code: FRAME_SIZE_ERROR
       debug: ''
+    connect_with_target:
+      action: respond
+      status: 405
+      headers:
+      - - server
+        - nginx/1.30.9
+      - - date
+        - '{date}'
+      - - content-type
+        - text/html
+      - - content-length
+        - '157'
+      body: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    malformed_scheme:
+      action: respond
+      status: 400
+      headers:
+      - - server
+        - nginx/1.30.9
+      - - date
+        - '{date}'
+      - - content-type
+        - text/html
+      - - content-length
+        - '157'
+      body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    headers_after_end_stream:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: ''
+    duplicate_single_field:
+      action: respond
+      status: 400
+      headers:
+      - - server
+        - nginx/1.30.9
+      - - date
+        - '{date}'
+      - - content-type
+        - text/html
+      - - content-length
+        - '157'
+      body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
   overrides:
   - violation: invalid_setting_value
     setting: 8
@@ -489,6 +538,8 @@ errors:
       action: ignore
   abrupt_close:
   - refused_streams_exceeded
+  abrupt_close_when_held: true
+  goaway_apart_from_response: true
 limits:
   max_concurrent_streams: 128
   max_streams_per_connection: 2000
@@ -541,6 +592,7 @@ timeouts:
   idle_after_request_ms: 65000
   header_block_ms: 61000
   idle_resets_on_input: false
+  header_block_from_frame_header: true
 cleartext:
   prior_knowledge: false
   h2c_upgrade: null
@@ -561,6 +613,8 @@ request_checks:
   options_asterisk: false
   require_authority: true
   authority_token: true
+  authority_no_userinfo: true
+  value_no_controls: false
   host_matches_authority: true
   scheme_http_or_https: false
   name_bytes:
@@ -568,3 +622,16 @@ request_checks:
   - 3b-40
   - 5b-7e
   - 80-ff
+single_value_fields:
+- host
+- content-length
+- content-range
+- authorization
+- proxy-authorization
+- if-modified-since
+- if-unmodified-since
+- if-match
+- if-none-match
+- if-range
+- transfer-encoding
+- expect

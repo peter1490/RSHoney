@@ -20,6 +20,7 @@ use rsh_http2::persona::{
 use rsh_http2::{ErrorCode, H2Persona, SettingEntry};
 
 use super::model::{Event, FrameRec, Observation, ProbeRecord};
+use super::probes::{CONNECT_AUTHORITY_HOSTS, CONTROL_BYTES, single_fields};
 
 /// Why a value is not derived from a probe.
 const ASSUMED: &str = "assumed";
@@ -227,6 +228,20 @@ impl<'a> Ctx<'a> {
 
     fn seen(&self, id: &str) -> Option<Seen> {
         self.probe(id).map(|p| seen_in(after_trigger(p)))
+    }
+
+    /// What the server did first: the events up to its first RST_STREAM or GOAWAY.
+    fn first_seen(&self, id: &str) -> Option<Seen> {
+        self.probe(id).map(|p| {
+            let run = after_trigger(p);
+            let end = run
+                .iter()
+                .position(|e| {
+                    matches!(e, Event::Frame(f) if f.kind == "RST_STREAM" || f.kind == "GOAWAY")
+                })
+                .map_or(run.len(), |i| i + 1);
+            seen_in(run.get(..end).unwrap_or(run))
+        })
     }
 
     fn note(&mut self, field: &str, text: impl Into<String>) {
@@ -459,13 +474,26 @@ fn hpack(c: &mut Ctx) -> HpackEncoderPolicy {
         },
     );
 
-    // The default representation: what a server does with a field it has no rule for.
-    let mut counts: BTreeMap<u8, usize> = BTreeMap::new();
+    // The default representation: what a server does with a field it has no rule for. It
+    // is the usual one of most names (then of most fields): how often a probe happens to
+    // bring one field says nothing about the others.
+    let mut usual_of: BTreeMap<&str, (LiteralKind, usize)> = BTreeMap::new();
     for f in &fields {
         let Some(kind) = f.literal else { continue };
         if static_name || f.name_index.is_none() {
-            *counts.entry(kind as u8).or_default() += 1;
+            let entry = usual_of.entry(f.name.as_str()).or_insert((kind, 0));
+            // Several representations happen when the table is too small.
+            if kind == LiteralKind::IncrementalIndexing {
+                entry.0 = kind;
+            }
+            entry.1 += 1;
         }
+    }
+    let mut counts: BTreeMap<u8, (usize, usize)> = BTreeMap::new();
+    for (kind, fields) in usual_of.values() {
+        let entry = counts.entry(*kind as u8).or_default();
+        entry.0 += 1;
+        entry.1 += fields;
     }
     let default_literal = match counts.iter().max_by_key(|(_, n)| **n).map(|(k, _)| *k) {
         Some(k) if k == LiteralKind::IncrementalIndexing as u8 => LiteralKind::IncrementalIndexing,
@@ -474,7 +502,7 @@ fn hpack(c: &mut Ctx) -> HpackEncoderPolicy {
     };
     c.note(
         "hpack.default_literal",
-        "the representation of the response fields (with literal names, where the server has such)",
+        "the usual representation of most names of the response fields (with literal names, where the server has such)",
     );
 
     // Huffman: the string rule that fits, then fields that are always raw although shorter.
@@ -1065,8 +1093,21 @@ fn goaway(c: &mut Ctx, max_concurrent: u32) -> GoawayPolicy {
         "limit-requests-per-connection: the GOAWAY among 1100 requests (absent: none came)",
     );
     c.assume("goaway.linger_ms", "not observable from a client");
+    // The shutdown a server starts on its own, after a request it refused without
+    // processing: does the GOAWAY name that stream?
+    let shutdown_last_stream = match c.seen("timeout-idle-after-refused") {
+        Some(Seen::Goaway { last: 0, .. }) => {
+            c.note(
+                "goaway.shutdown_last_stream",
+                "timeout-idle-after-refused: the idle GOAWAY does not name a reset request",
+            );
+            Some(LastStreamPolicy::HighestAnswered)
+        }
+        _ => None,
+    };
     GoawayPolicy {
         last_stream,
+        shutdown_last_stream,
         linger_ms: 50,
         on_client_goaway,
         after_streams,
@@ -1130,7 +1171,8 @@ fn sources() -> Vec<(Violation, Vec<Source>)> {
             vec![f("data-idle", 0), f("rst-idle", 3), f("wu-idle", 8)],
         ),
         (StreamClosed, vec![any("data-closed-stream")]),
-        (DataAfterEndStream, vec![any("data-half-closed")]),
+        (DataAfterEndStream, vec![any("data-half-closed-blocked")]),
+        (HeadersAfterEndStream, vec![any("headers-half-closed")]),
         (
             SelfDependency,
             vec![
@@ -1241,6 +1283,15 @@ fn sources() -> Vec<(Violation, Vec<Source>)> {
         ),
         (ContentLengthMismatch, vec![any("content-length-no-body")]),
         (ConnectRequest, vec![any("connect")]),
+        (
+            ConnectAuthorityForm,
+            vec![any("connect-port"), any("connect-port-ipv6")],
+        ),
+        (ConnectWithTarget, vec![any("connect-scheme-path")]),
+        (
+            ConnectWithPartialTarget,
+            vec![any("connect-scheme"), any("connect-path")],
+        ),
         (ProtocolNotEnabled, vec![any("connect-protocol")]),
         (InvalidMethod, vec![any("method-empty")]),
         (InvalidPath, vec![any("path-relative"), any("path-space")]),
@@ -1248,6 +1299,7 @@ fn sources() -> Vec<(Violation, Vec<Source>)> {
         (InvalidAuthority, vec![any("authority-bad")]),
         (HostMismatch, vec![any("host-differs")]),
         (InvalidScheme, vec![any("scheme-ftp")]),
+        (MalformedScheme, vec![any("scheme-malformed")]),
         (ConcurrentStreamsExceeded, vec![any("limit-blocked-200")]),
         (SendStall, vec![any("timeout-send-stall")]),
         (IdleTimeout, vec![any("timeout-idle-new")]),
@@ -1290,6 +1342,118 @@ fn reaction_for(v: Violation, seen: &Seen) -> Reaction {
         Seen::Served { status: Some(_) } if v.is_request_level() => Reaction::Deliver,
         Seen::Served { .. } => Reaction::Ignore,
     }
+}
+
+/// The answer on `stream`: a response of status 400 or above, an RST_STREAM that is not
+/// NO_ERROR, or served.
+fn on_stream(events: &[Event], stream: u32) -> Seen {
+    let own: Vec<Event> = events
+        .iter()
+        .filter(|e| matches!(e, Event::Frame(f) if f.stream == stream))
+        .cloned()
+        .collect();
+    seen_in(&own)
+}
+
+/// Whether a request was refused: an error response or a stream reset.
+fn is_refusal(seen: &Seen) -> bool {
+    !matches!(seen, Seen::Served { .. })
+}
+
+/// `reaction` with the host and port of the probe's authority in the body made
+/// placeholders, and the content length too.
+fn templated(reaction: Reaction, id: &str) -> Reaction {
+    let Some((_, host, port)) = CONNECT_AUTHORITY_HOSTS.iter().find(|(p, ..)| *p == id) else {
+        return reaction;
+    };
+    let Reaction::Respond {
+        status,
+        mut headers,
+        body,
+        goaway_on_later_literal_names,
+    } = reaction
+    else {
+        return reaction;
+    };
+    let template = body
+        .replace(port, "{authority_port}")
+        .replace(host, "{authority_host}");
+    if template != body {
+        for (name, value) in &mut headers {
+            if name == "content-length" && *value == body.len().to_string() {
+                *value = "{body_length}".to_string();
+            }
+        }
+    }
+    Reaction::Respond {
+        status,
+        headers,
+        body: template,
+        goaway_on_later_literal_names,
+    }
+}
+
+/// The names of the `single-value-*` probes whose second field is refused as a second
+/// `host` is, and that answer.
+fn single_value_fields(c: &Ctx) -> Option<(Vec<String>, Seen)> {
+    let (expect, others): (Vec<_>, Vec<_>) = single_fields(&c.obs.authority)
+        .into_iter()
+        .partition(|(n, _)| *n == "expect");
+    // In each probe a name is sent once on stream 1 + 4i and twice on stream 3 + 4i.
+    let outcomes: Vec<(&str, Seen, Seen)> = [
+        ("single-value-fields", others),
+        ("single-value-expect", expect),
+    ]
+    .into_iter()
+    .filter_map(|(id, fields)| Some((c.probe(id)?, fields)))
+    .flat_map(|(probe, fields)| {
+        fields.into_iter().enumerate().map(|(i, (name, _))| {
+            let once = 1 + 4 * i as u32;
+            (
+                name,
+                on_stream(&probe.events, once),
+                on_stream(&probe.events, once + 2),
+            )
+        })
+    })
+    .collect();
+    let (_, once, refusal) = outcomes.iter().find(|(n, ..)| *n == "host")?;
+    if is_refusal(once) || !is_refusal(refusal) {
+        return None;
+    }
+    let refusal = refusal.clone();
+    let names = outcomes
+        .iter()
+        .filter(|(_, once, twice)| !is_refusal(once) && twice.key() == refusal.key())
+        .map(|(name, ..)| (*name).to_string())
+        .collect();
+    Some((names, refusal))
+}
+
+/// Whether the reference wrote nothing that was queued before a connection error: no PING
+/// answer and no SETTINGS acknowledgement.
+fn discards(c: &Ctx) -> Option<bool> {
+    let pong = c
+        .probe("error-after-ping")
+        .map(|p| frames(after_trigger(p)).any(|f| f.kind == "PING" && f.flags & 1 == 1))?;
+    let ack = c
+        .probe("error-after-settings")
+        .map(|p| frames(&p.events).any(|f| f.kind == "SETTINGS" && f.flags & 1 == 1))?;
+    Some(!pong && !ack)
+}
+
+/// Whether the GOAWAY came in another TLS record than the last frame of the response
+/// before it.
+fn goaway_apart(c: &Ctx) -> bool {
+    let apart = |id: &str| {
+        c.probe(id).is_some_and(|p| {
+            let sent: Vec<&FrameRec> = frames(after_trigger(p))
+                .filter(|f| f.kind == "DATA" || f.kind == "GOAWAY")
+                .collect();
+            matches!(sent.as_slice(), [.., d, g] if d.kind == "DATA" && g.kind == "GOAWAY" && d.record != g.record)
+        })
+    };
+    apart("error-after-request") && apart("error-after-bad-request")
 }
 
 /// The count of RST_STREAM REFUSED_STREAM frames in a compact probe.
@@ -1370,6 +1534,10 @@ fn abrupt(c: &Ctx, id: &str) -> bool {
 
 /// The error policy, and the probes whose answer is a `respond` reaction.
 fn errors(c: &mut Ctx, max_frame: u32, batch: Option<u32>) -> (ErrorPolicy, BTreeSet<String>) {
+    let abrupt_close_when_held =
+        abrupt(c, "error-while-blocked") && abrupt(c, "reset-blocked-then-error");
+    let discard_queued_frames = discards(c).unwrap_or(false);
+    let goaway_apart_from_response = goaway_apart(c);
     let mut refused_by = BTreeSet::new();
     let mut reactions: BTreeMap<Violation, Reaction> = BTreeMap::new();
     let mut overrides = Vec::new();
@@ -1384,12 +1552,21 @@ fn errors(c: &mut Ctx, max_frame: u32, batch: Option<u32>) -> (ErrorPolicy, BTre
         let mut base: Option<Reaction> = None;
         let mut said = Vec::new();
         for (id, frame, setting) in list {
-            let Some(seen) = c.seen(id) else { continue };
-            if matches!(seen, Seen::Goaway { .. } | Seen::Closed) && abrupt(c, id) {
+            // A server that resets a stream when its header block times out closes the
+            // connection much later, for want of anything else to do.
+            let seen = if v == Violation::HeaderBlockTimeout {
+                c.first_seen(id)
+            } else {
+                c.seen(id)
+            };
+            let Some(seen) = seen else { continue };
+            // A probe with a response held back is covered by `abrupt_close_when_held`.
+            let held = abrupt_close_when_held && id == "headers-half-closed";
+            if matches!(seen, Seen::Goaway { .. } | Seen::Closed) && abrupt(c, id) && !held {
                 abrupt_close.insert(v);
             }
             // A limit that the server does not have leaves nothing to react to.
-            let reaction = reaction_for(v, &seen);
+            let reaction = templated(reaction_for(v, &seen), id);
             if matches!(reaction, Reaction::Respond { .. }) {
                 refused_by.insert(id.to_string());
             }
@@ -1415,7 +1592,26 @@ fn errors(c: &mut Ctx, max_frame: u32, batch: Option<u32>) -> (ErrorPolicy, BTre
             Violation::RequestTrailers
                 | Violation::SettingsAckFirst
                 | Violation::EmptyHeadersFragment
+                | Violation::ConnectAuthorityForm
+                | Violation::ConnectWithTarget
+                | Violation::ConnectWithPartialTarget
+                | Violation::MalformedScheme
+                | Violation::HeadersAfterEndStream
         );
+        // A form of CONNECT answered as any CONNECT is needs no reaction of its own.
+        if matches!(
+            v,
+            Violation::ConnectAuthorityForm
+                | Violation::ConnectWithTarget
+                | Violation::ConnectWithPartialTarget
+        ) && base.as_ref() == reactions.get(&Violation::ConnectRequest)
+        {
+            c.note(
+                &format!("errors.reactions.{name}"),
+                format!("not listed, as connect_request: {}", said.join("; ")),
+            );
+            continue;
+        }
         match base {
             Some(Reaction::Ignore | Reaction::Deliver) if optional => {
                 c.note(
@@ -1431,25 +1627,75 @@ fn errors(c: &mut Ctx, max_frame: u32, batch: Option<u32>) -> (ErrorPolicy, BTre
         }
     }
 
-    // The GOAWAY that follows the response to an empty pseudo-header when the server
-    // cannot go on reading the block.
-    let later = c
-        .probe("method-empty-then-literal-name")
-        .map(after_trigger)
-        .filter(|run| frames(run).any(|f| status(f).is_some_and(|s| s >= 400)))
-        .and_then(goaway_in);
-    if let Some(Seen::Goaway { code, .. }) = later
-        && let Some(Reaction::Respond {
-            goaway_on_later_literal_names,
-            ..
-        }) = reactions.get_mut(&Violation::EmptyPseudoHeader)
-    {
-        *goaway_on_later_literal_names = Some(code);
-        c.note(
-            "errors.reactions.empty_pseudo_header.goaway_on_later_literal_names",
-            "method-empty-then-literal-name (none with a name added to the table: method-empty-then-indexed-name)",
-        );
+    // The GOAWAY that follows the response when the field at fault has an empty value and
+    // the server cannot go on reading the block.
+    let later_probes: [(Violation, &str); 6] = [
+        (
+            Violation::EmptyPseudoHeader,
+            "method-empty-then-literal-name",
+        ),
+        (
+            Violation::UppercaseHeaderName,
+            "uppercase-empty-then-literal",
+        ),
+        (
+            Violation::InvalidHeaderName,
+            "name-space-empty-then-literal",
+        ),
+        (
+            Violation::UnknownPseudoHeader,
+            "pseudo-unknown-empty-then-literal",
+        ),
+        (Violation::InvalidAuthority, "host-empty-then-literal"),
+        (Violation::HostMismatch, "host-empty-then-literal"),
+    ];
+    for (v, id) in later_probes {
+        let later = c
+            .probe(id)
+            .map(after_trigger)
+            .filter(|run| frames(run).any(|f| status(f).is_some_and(|s| s >= 400)))
+            .and_then(goaway_in);
+        if let Some(Seen::Goaway { code, .. }) = later
+            && let Some(Reaction::Respond {
+                goaway_on_later_literal_names,
+                ..
+            }) = reactions.get_mut(&v)
+        {
+            *goaway_on_later_literal_names = Some(code);
+            let name = rsh_http2::violation_name(v);
+            c.note(
+                &format!("errors.reactions.{name}.goaway_on_later_literal_names"),
+                format!("{id} (none after content-length-empty-then-literal, a name added to the table or an earlier fault)"),
+            );
+        }
     }
+    if let Some((_, seen)) = single_value_fields(c) {
+        let v = Violation::DuplicateSingleField;
+        let reaction = reaction_for(v, &seen);
+        if matches!(reaction, Reaction::Respond { .. }) {
+            refused_by.insert("single-value-fields".to_string());
+        }
+        // A second `expect` is refused one way or another: its answer says nothing of the
+        // order in which a server writes the fields of what it serves.
+        refused_by.insert("single-value-expect".to_string());
+        c.note(
+            "errors.reactions.duplicate_single_field",
+            format!("single-value-fields, a second host: {}", seen.describe()),
+        );
+        reactions.insert(v, reaction);
+    }
+    c.note(
+        "errors.discard_queued_frames",
+        "error-after-ping and error-after-settings: whether the PING answer and the SETTINGS acknowledgement are written before the GOAWAY",
+    );
+    c.note(
+        "errors.goaway_apart_from_response",
+        "error-after-request, error-after-bad-request: whether the GOAWAY is in another TLS record than the response",
+    );
+    c.note(
+        "errors.abrupt_close_when_held",
+        "error-while-blocked, reset-blocked-then-error: whether the close came with a close_notify",
+    );
     if let Some(taken) = batch {
         reactions.insert(
             Violation::NewStreamsExceeded,
@@ -1591,6 +1837,9 @@ fn errors(c: &mut Ctx, max_frame: u32, batch: Option<u32>) -> (ErrorPolicy, BTre
         reactions,
         overrides,
         abrupt_close: abrupt_close.into_iter().collect(),
+        abrupt_close_when_held,
+        discard_queued_frames,
+        goaway_apart_from_response,
     };
     (policy, refused_by)
 }
@@ -1602,7 +1851,16 @@ fn request_checks(c: &mut Ctx) -> RequestChecks {
         Some(Seen::Response { status, .. }) => Some(status),
         _ => None,
     };
+    // Per byte of `value-control-bytes`: whether the value was served.
+    let value_no_controls = c.probe("value-control-bytes").is_some_and(|p| {
+        CONTROL_BYTES.iter().enumerate().all(|(i, &b)| {
+            let served = !is_refusal(&on_stream(&p.events, 1 + 2 * i as u32));
+            served != (b < 0x20 && b != b'\t' || b == 0x7f)
+        })
+    });
     let checks = RequestChecks {
+        value_no_controls,
+        authority_no_userinfo: refused("authority-userinfo"),
         // Refused for its case, not as any unknown method is.
         method_uppercase: status_of("method-lowercase").is_some()
             && status_of("method-lowercase") != status_of("unknown-method"),
@@ -1626,6 +1884,8 @@ fn request_checks(c: &mut Ctx) -> RequestChecks {
     c.note("request_checks.authority_token", "authority-bad");
     c.note("request_checks.host_matches_authority", "host-differs");
     c.note("request_checks.scheme_http_or_https", "scheme-ftp");
+    c.note("request_checks.value_no_controls", "value-control-bytes");
+    c.note("request_checks.authority_no_userinfo", "authority-userinfo");
     checks
 }
 
@@ -1976,6 +2236,38 @@ fn timeouts(c: &mut Ctx) -> Timeouts {
             true
         }
     };
+    // A HEADERS frame that stops half way: a reset of the stream, or an end at the
+    // header-block time where that differs from the idle time, shows that the header-block
+    // time runs from the frame header.
+    let header_block_from_frame_header =
+        ["timeout-partial-headers-frame", "timeout-trickled-headers"]
+            .iter()
+            .all(|id| {
+                let frame = c
+                    .frames_of(id)
+                    .into_iter()
+                    .find(|f| f.kind == "RST_STREAM" || f.kind == "GOAWAY");
+                let at = frame
+                    .as_ref()
+                    .and_then(|f| f.after_s)
+                    .or_else(|| c.closed_at(id));
+                frame.is_some_and(|f| f.kind == "RST_STREAM")
+                    || at.zip(block).is_some_and(|(at, block)| {
+                        at.abs_diff(block) <= 2 && block.abs_diff(idle_ms / 1000) > 5
+                    })
+            });
+    c.note(
+        "timeouts.header_block_from_frame_header",
+        "timeout-partial-headers-frame, timeout-trickled-headers: whether the end is that of a header block",
+    );
+    let send_stall_resets_on_input = c.probe("timeout-send-stall-pinged").is_some_and(|p| {
+        !frames(&p.events).any(|f| f.kind == "RST_STREAM" || f.kind == "GOAWAY")
+            && !p.events.iter().any(|e| matches!(e, Event::Closed { .. }))
+    });
+    c.note(
+        "timeouts.send_stall_resets_on_input",
+        "timeout-send-stall-pinged: whether PINGs held the end off",
+    );
     c.assume(
         "timeouts.write_ms",
         "a client that stops reading is not probed",
@@ -1994,6 +2286,8 @@ fn timeouts(c: &mut Ctx) -> Timeouts {
         idle_after_request_ms: after_ms,
         header_block_ms: block.map(|s| s.max(1) * 1000),
         idle_resets_on_input,
+        send_stall_resets_on_input,
+        header_block_from_frame_header,
     }
 }
 
@@ -2138,6 +2432,11 @@ pub fn compile(label: &str, obs: &Observation) -> Result<Compiled, String> {
         "only the TLS port was observed: no h2c, no prior knowledge",
     );
     c.note("push", "no probe brought a PUSH_PROMISE");
+    let single = single_value_fields(&c).map(|(names, _)| names);
+    c.note(
+        "single_value_fields",
+        "single-value-fields: the names whose second field is refused as a second host is",
+    );
 
     let persona = H2Persona {
         label: label.to_string(),
@@ -2164,6 +2463,7 @@ pub fn compile(label: &str, obs: &Observation) -> Result<Compiled, String> {
         push: None,
         decoder,
         request_checks,
+        single_value_fields: single.unwrap_or_default(),
     };
     persona.validate()?;
     Ok(Compiled {

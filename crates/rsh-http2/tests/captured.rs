@@ -13,14 +13,14 @@
 #[path = "../examples/h2observe/tool/mod.rs"]
 mod tool;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use rsh_http2::H2Persona;
 use tool::diff::{Difference, difference};
-use tool::model::{Observation, unpack_hex};
+use tool::model::{Event, Observation, unpack_hex};
 use tool::replay::{Candidate, Site, acceptor, listen, over_pipe};
 
 const PROFILES: [&str; 3] = ["nginx/1.30.9", "nginx/1.28.3", "apache-httpd/2.4.72"];
@@ -341,4 +341,101 @@ fn script_hex_runs() {
     ] {
         assert!(unpack_hex(bad).is_err(), "{bad}");
     }
+}
+
+/// The probes whose refusals are the engine's to make, not a handler's.
+const ENGINE_REFUSES: [&str; 20] = [
+    "single-value-fields",
+    "single-value-expect",
+    "connect",
+    "connect-port",
+    "connect-port-ipv6",
+    "connect-userinfo",
+    "connect-scheme-path",
+    "connect-scheme",
+    "connect-path",
+    "scheme-uppercase",
+    "scheme-malformed",
+    "authority-userinfo",
+    "host-empty",
+    "host-empty-only",
+    "value-control-bytes",
+    "uppercase-empty-then-literal",
+    "name-space-empty-then-literal",
+    "pseudo-unknown-empty-then-literal",
+    "host-empty-then-literal",
+    "host-indexed-then-literal",
+];
+
+/// Per stream, a status 400 or 405 or a reset.
+fn refusals(events: &[Event]) -> BTreeMap<u32, String> {
+    events
+        .iter()
+        .filter_map(|e| {
+            let Event::Frame(f) = e else { return None };
+            if f.kind == "RST_STREAM" {
+                let code = f.code.clone().filter(|c| c != "NO_ERROR")?;
+                return Some((f.stream, code));
+            }
+            let status = f.fields.iter().flatten().find(|x| x.name == ":status")?;
+            matches!(status.value.as_str(), "400" | "405").then(|| (f.stream, status.value.clone()))
+        })
+        .collect()
+}
+
+/// A candidate whose handler serves everything, so that every refusal in a run is the
+/// engine's. The probes to run it with are those of the observation returned: the handler
+/// answers a stream with the status they hold.
+fn serving_everything(persona: H2Persona, obs: &Observation) -> (Candidate, Observation) {
+    let mut served = obs.clone();
+    for p in &mut served.probes {
+        for events in std::iter::once(&mut p.events).chain(p.variants.iter_mut()) {
+            for e in events {
+                let Event::Frame(f) = e else { continue };
+                for x in f.fields.iter_mut().flatten() {
+                    if x.name == ":status" {
+                        x.value = "200".to_string();
+                    }
+                }
+            }
+        }
+    }
+    let candidate = Candidate {
+        tls: acceptor(&obs.authority).expect("certificate"),
+        persona: Arc::new(persona),
+        site: Arc::new(Site::new(&served)),
+        authority: obs.authority.clone(),
+    };
+    (candidate, served)
+}
+
+/// The replays above answer with the reference's own status, so a refusal the engine did
+/// not make would pass them. Here the handler serves everything.
+#[tokio::test(start_paused = true)]
+async fn what_the_reference_refuses_the_engine_refuses_itself() {
+    let probe = |obs: &Observation, id: &str| {
+        let found = obs.probes.iter().find(|p| p.id == id);
+        found.unwrap_or_else(|| panic!("no probe {id}")).clone()
+    };
+    for profile in PROFILES {
+        let obs = observation(profile);
+        let (candidate, served) = serving_everything(persona(profile), &obs);
+        let mut refused = 0;
+        for id in ENGINE_REFUSES {
+            let want = refusals(&probe(&obs, id).events);
+            let got = refusals(&over_pipe(&candidate, &probe(&served, id)).await);
+            assert_eq!(got, want, "{profile} {id}");
+            refused += want.len();
+        }
+        assert!(refused >= 20, "{profile}: {refused} refusals compared");
+    }
+
+    // A persona that takes every field more than once is noticed here.
+    let obs = observation("nginx/1.30.9");
+    let mut lenient = persona("nginx/1.30.9");
+    lenient.single_value_fields.clear();
+    let (candidate, served) = serving_everything(lenient, &obs);
+    let id = "single-value-fields";
+    let got = refusals(&over_pipe(&candidate, &probe(&served, id)).await);
+    assert_ne!(got, refusals(&probe(&obs, id).events));
 }

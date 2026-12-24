@@ -21,3 +21,7 @@ tool: "rsh-http2 h2observe 1"
 # reference whose configuration adds a location `/app/` with `proxy_pass` to an
 # application behind it (`nginx:1.30.9-alpine` answering 200 "received"), so that the server
 # reads the request body.
+# 2026-12-24T11:30Z to 12:22Z, 34 probes: connection errors behind queued frames and held
+# responses, the forms of CONNECT, fields sent twice, empty field values, schemes,
+# userinfo, control bytes in values, and slow input (5 runs each, the timeouts 3). The
+# probe `timeout-header-block` was taken again with a longer wait.
