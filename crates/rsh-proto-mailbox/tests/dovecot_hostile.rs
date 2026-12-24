@@ -94,7 +94,6 @@ fn run(pop3: bool, tls_on: bool, input: Vec<u8>, chunk: usize) -> (MailboxSummar
     })
 }
 
-/// Arguments that reach the options of the captured persona.
 /// SEARCH, SORT and THREAD keys nested as deep as the persona takes are served on the stack
 /// of an ordinary thread; each step over them walks the whole key.
 #[tokio::test]
@@ -143,6 +142,7 @@ async fn keys_nested_as_deep_as_the_persona_takes_are_served() {
     task.abort();
 }
 
+/// Arguments that reach the options of the captured persona.
 fn token() -> impl Strategy<Value = String> {
     prop_oneof![
         Just("1".to_owned()),

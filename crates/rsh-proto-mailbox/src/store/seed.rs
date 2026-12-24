@@ -8,7 +8,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{MailDate, canonical_flag, same_folder};
+use super::{Flags, MailDate, canonical_flag, same_folder};
 use crate::persona::{PersonaError, perr};
 
 /// Every seeded mailbox of a decoy.
@@ -195,7 +195,7 @@ pub(crate) struct FolderState {
     /// Modification sequences at or below this one are no longer covered by `vanished`.
     pub vanished_floor: u64,
     /// The flags and mod-sequence recently removed messages had, oldest first, bounded.
-    pub gone_flags: Vec<(u32, Vec<String>, u64)>,
+    pub gone_flags: Vec<(u32, Flags, u64)>,
     /// Access control list, once a client has changed it.
     pub acl: Option<super::Acl>,
     /// Annotations set by clients.
@@ -205,7 +205,7 @@ pub(crate) struct FolderState {
 #[derive(Clone, Debug)]
 pub(crate) struct Msg {
     pub uid: u32,
-    pub flags: Vec<String>,
+    pub flags: Flags,
     pub internal_date: MailDate,
     pub raw: Bytes,
     pub guid: String,
@@ -337,7 +337,7 @@ impl MailboxSeed {
                     .unwrap_or_else(|| derive_guid(f.uid_validity, uid, &raw));
                 state.messages.push(Msg {
                     uid,
-                    flags,
+                    flags: flags.into(),
                     internal_date,
                     raw: Bytes::from(raw),
                     guid,

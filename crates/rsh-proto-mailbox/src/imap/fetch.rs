@@ -2,12 +2,15 @@
 //! §7.4.2, computed from the tolerant MIME parser.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::ops::Range;
 
 use super::parser::{Section, SectionText};
 use super::wire::{self, StringStyle};
 use crate::mime::{self, Address, Part};
 use crate::persona::{BodyCase, FieldCase, Rfc2231Mode};
 use crate::persona::{EnvelopeStyle, StructureStyle};
+use crate::work;
 
 /// Most fields of one name read for an ENVELOPE.
 const MAX_DUPLICATES: usize = 16;
@@ -423,11 +426,47 @@ fn resolve<'p>(top: &'p Part, path: &[u32], leaf_one: bool) -> Option<&'p Part> 
     cur
 }
 
+/// What BODY and BODYSTRUCTURE read of a message: every header, and the bodies whose
+/// lines are counted.
+pub(crate) fn structure_cost(p: &Part) -> u64 {
+    let counted = if p.message.is_some() || p.ctype.mtype.eq_ignore_ascii_case(b"text") {
+        p.body.len()
+    } else {
+        0
+    };
+    let own = work::ITEM + (p.header.len() + counted) as u64;
+    let inner = p.message.as_deref().map_or(0, structure_cost);
+    p.children.iter().fold(own.saturating_add(inner), |n, c| {
+        n.saturating_add(structure_cost(c))
+    })
+}
+
+/// Octets of the body of the part at `path`, which BINARY decodes.
+pub(crate) fn part_len(top: &Part, path: &[u32], leaf_one: bool) -> u64 {
+    let part = resolve(top, path, leaf_one);
+    part.map_or(0, |p| p.body.len() as u64)
+}
+
+/// Header fields HEADER.FIELDS looks through for `s`.
+pub(crate) fn fields_looked_at(top: &Part, s: &Section, leaf_one: bool) -> u64 {
+    let entity = if s.part.is_empty() {
+        Some(top)
+    } else {
+        resolve(top, &s.part, leaf_one).and_then(|p| p.message.as_deref())
+    };
+    entity.map_or(0, |m| m.fields.len() as u64)
+}
+
 fn header_fields(raw: &[u8], m: &Part, not: bool, fields: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::new();
+    // Each field of the message is looked up once, however many names were asked.
+    let asked: HashSet<Vec<u8>> = fields.iter().map(|w| w.to_ascii_lowercase()).collect();
+    let mut lower = Vec::new();
     for f in &m.fields {
         let name = raw.get(f.name.clone()).unwrap_or(&[]);
-        let hit = fields.iter().any(|w| w.eq_ignore_ascii_case(name));
+        lower.clear();
+        lower.extend(name.iter().map(u8::to_ascii_lowercase));
+        let hit = asked.contains(lower.as_slice());
         if hit != not {
             let line = raw.get(f.line.clone()).unwrap_or(&[]);
             out.extend_from_slice(line);
@@ -479,29 +518,94 @@ pub(crate) fn section_bytes<'r>(
     })
 }
 
+/// The transfer encoding the header of `p` names, in lower case.
+fn transfer_encoding(raw: &[u8], p: &Part) -> String {
+    p.field(raw, "Content-Transfer-Encoding")
+        .map(|v| {
+            let v = crate::mime::unfold(v);
+            String::from_utf8_lossy(&v).trim().to_ascii_lowercase()
+        })
+        .unwrap_or_default()
+}
+
+/// `range` of `raw`, which `entity` and the parts inside it make up, as BINARY gives it:
+/// each encoded part in it is decoded, and its header says `binary` in its last line
+/// (captured: `r4-args-binary-nested`). Borrowed where nothing in it is encoded.
+fn converted<'r>(raw: &'r [u8], entity: &Part, range: Range<usize>) -> Cow<'r, [u8]> {
+    /// The octets to put in place of others, in the order of the message.
+    fn edits(raw: &[u8], p: &Part, out: &mut Vec<(Range<usize>, Vec<u8>)>) {
+        if let Some(message) = p.message.as_deref() {
+            return edits(raw, message, out);
+        }
+        if p.ctype.is_multipart() {
+            p.children.iter().for_each(|c| edits(raw, c, out));
+            return;
+        }
+        let decoded = match transfer_encoding(raw, p).as_str() {
+            "base64" => crate::mime::decode_base64(raw.get(p.body.clone()).unwrap_or(&[])),
+            "quoted-printable" => crate::mime::decode_qp(raw.get(p.body.clone()).unwrap_or(&[])),
+            _ => return,
+        };
+        let header = p.fields.iter().find(|f| {
+            raw.get(f.name.clone())
+                .is_some_and(|n| n.eq_ignore_ascii_case(b"Content-Transfer-Encoding"))
+        });
+        if let Some(field) = header {
+            // The line moves to the end of the header, before the blank line.
+            let block = raw.get(p.header.clone()).unwrap_or(&[]);
+            let blank = if block.ends_with(b"\n\r\n") {
+                2
+            } else {
+                usize::from(block.ends_with(b"\n\n"))
+            };
+            let at = p.header.end.saturating_sub(blank).max(field.line.end);
+            out.push((field.line.clone(), Vec::new()));
+            out.push((at..at, b"Content-Transfer-Encoding: binary\r\n".to_vec()));
+        }
+        out.push((p.body.clone(), decoded));
+    }
+    let whole = raw.get(range.clone()).unwrap_or(&[]);
+    let mut changes = Vec::new();
+    edits(raw, entity, &mut changes);
+    changes.retain(|(r, _)| r.start >= range.start && r.end <= range.end);
+    if changes.is_empty() {
+        return Cow::Borrowed(whole);
+    }
+    let mut out = Vec::with_capacity(whole.len());
+    let mut at = range.start;
+    for (replaced, with) in changes {
+        out.extend_from_slice(raw.get(at..replaced.start).unwrap_or(&[]));
+        out.extend_from_slice(&with);
+        at = replaced.end;
+    }
+    out.extend_from_slice(raw.get(at..range.end).unwrap_or(&[]));
+    Cow::Owned(out)
+}
+
 /// The content of a BINARY section (RFC 3516): `None` when the part does not exist,
 /// `Some(None)` when its transfer encoding is not one the engine removes. An empty path is
-/// the whole message as stored.
+/// the whole message. With `nested`, encoded parts inside a multipart or a message are
+/// decoded too (`fetch.binary_sections`).
 pub(crate) fn binary_bytes<'r>(
     raw: &'r [u8],
     top: &Part,
     path: &[u32],
     leaf_one: bool,
+    nested: bool,
 ) -> Option<Option<Cow<'r, [u8]>>> {
     if path.is_empty() {
-        return Some(Some(Cow::Borrowed(raw)));
+        return Some(Some(match nested {
+            true => converted(raw, top, 0..raw.len()),
+            false => Cow::Borrowed(raw),
+        }));
     }
     let p = resolve(top, path, leaf_one)?;
     let body = raw.get(p.body.clone()).unwrap_or(&[]);
-    let cte = p
-        .field(raw, "Content-Transfer-Encoding")
-        .map(|v| {
-            let v = crate::mime::unfold(v);
-            String::from_utf8_lossy(&v).trim().to_ascii_lowercase()
-        })
-        .unwrap_or_default();
-    Some(match cte.as_str() {
-        "" | "7bit" | "8bit" | "binary" => Some(Cow::Borrowed(body)),
+    Some(match transfer_encoding(raw, p).as_str() {
+        "" | "7bit" | "8bit" | "binary" => Some(match nested {
+            true => converted(raw, p, p.body.clone()),
+            false => Cow::Borrowed(body),
+        }),
         "base64" if !p.ctype.is_multipart() && p.message.is_none() => {
             Some(Cow::Owned(crate::mime::decode_base64(body)))
         }
@@ -510,6 +614,30 @@ pub(crate) fn binary_bytes<'r>(
         }
         _ => None,
     })
+}
+
+/// `BINARY[section]` naming `HEADER`, `TEXT` or `MIME`: what `BODY[section]` gives, save that
+/// the text of a message which is not a multipart has its transfer encoding removed. The
+/// answer is as of [`binary_bytes`].
+pub(crate) fn binary_section<'r>(
+    raw: &'r [u8],
+    top: &Part,
+    s: &Section,
+    leaf_one: bool,
+) -> Option<Option<Cow<'r, [u8]>>> {
+    if matches!(s.text, Some(SectionText::Text)) {
+        if s.part.is_empty() {
+            // The text of a message which is not a multipart is its one part.
+            return match top.ctype.is_multipart() {
+                true => Some(Some(converted(raw, top, top.body.clone()))),
+                false => binary_bytes(raw, top, &[1], true, true),
+            };
+        }
+        if let Some(m) = resolve(top, &s.part, leaf_one)?.message.as_deref() {
+            return Some(Some(converted(raw, m, m.body.clone())));
+        }
+    }
+    section_bytes(raw, top, s, leaf_one).map(Some)
 }
 
 /// The section as echoed in the response (`1.HEADER.FIELDS (FROM)`).

@@ -40,6 +40,8 @@ const KNOWN_DIFFERENCES: &[(&str, usize, &str)] = &[
          than it can handle; the decoy says the mailbox does not exist",
     ),
     ("r3-rename-order", 4, "as r2-names#17, for RENAME"),
+    ("r4-long-names", 6, "as r2-names#17, for DELETE"),
+    ("r4-long-names", 8, "as r2-names#17, for RENAME"),
     (
         "imap-literal-limits",
         2,
@@ -374,6 +376,62 @@ const GAPS: &[(&str, &[usize], &str)] = &[
     ),
     ("fix-create-nested-ops", &[18, 20], "LIST order, as above"),
     ("fix-list-inbox-case", &[14], "LIST order, as above"),
+    (
+        "r4-preview-charsets-4",
+        &[13],
+        "PREVIEW does not convert UTF-7",
+    ),
+    (
+        "r4-preview-unreadable-4",
+        &[9, 10],
+        "PREVIEW keeps the blanks at the end of a quoted-printable line, which the reference \
+         drops before it converts the text",
+    ),
+    (
+        "r4-preview-unreadable-5",
+        &[12],
+        "in EUC-KR the reference passes the byte 0x81 on as a control character",
+    ),
+    (
+        "r4-notify-flags",
+        &[6],
+        "after NOTIFY SET STATUS the reference reports every mailbox once more before the \
+         first change it tells",
+    ),
+    ("r4-notify-status-min", &[6], "as r4-notify-flags#6"),
+    ("r4-notify-then-commands", &[3], "as r4-notify-flags#6"),
+    ("r4-notify-told-status", &[3], "as r4-notify-flags#6"),
+    (
+        "r4-notify-flag-change-condstore",
+        &[10],
+        "APPEND into a mailbox nobody has selected raises the reference's HIGHESTMODSEQ by two",
+    ),
+    (
+        "r4-notify-new-condstore",
+        &[7],
+        "as r4-notify-flag-change-condstore#10",
+    ),
+    (
+        "r4-notify-flag-change-condstore",
+        &[11],
+        "the reference tells of the APPEND a second time at the next command",
+    ),
+    (
+        "r4-notify-then-commands",
+        &[5],
+        "with NOTIFY set and no SELECTED item the reference sends no FETCH line for STORE",
+    ),
+    (
+        "r4-gone-fetch-condstore",
+        &[6],
+        "HIGHESTMODSEQ, as for fix-idle-condstore",
+    ),
+    (
+        "r4-append-dates",
+        &[16],
+        "SAVEDATE of an appended message is its INTERNALDATE in the store, the time of the \
+         APPEND on the reference",
+    ),
 ];
 
 /// The conversations, what the reference answered, when it was asked (the clock the replay
@@ -415,6 +473,12 @@ const SUITES: &[(&str, &str, u64, Option<&str>)] = &[
         "round3-transcripts.json",
         lab::THIRD_CAPTURE_TIME,
         Some("24-Dec-2026 11:28:00 +0000"),
+    ),
+    (
+        "round4-scenarios.yaml",
+        "round4-transcripts.json",
+        lab::FOURTH_CAPTURE_TIME,
+        None,
     ),
 ];
 

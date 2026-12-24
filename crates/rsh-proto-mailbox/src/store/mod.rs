@@ -8,7 +8,8 @@
 mod memory;
 mod seed;
 
-use std::ops::Range;
+use std::ops::{Deref, Range};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use bytes::Bytes;
@@ -96,7 +97,7 @@ pub struct MessageMeta {
     pub uid: u32,
     /// Flags (system flags spelled `\Seen`, `\Answered`, `\Flagged`, `\Deleted`, `\Draft`)
     /// and keywords. `\Recent` is never stored here.
-    pub flags: Vec<String>,
+    pub flags: Flags,
     /// Internal date.
     pub internal_date: MailDate,
     /// Size in octets.
@@ -110,6 +111,53 @@ pub struct MessageMeta {
     /// When the message was put into the folder, if the store saw it happen (RFC 8514).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<MailDate>,
+}
+
+/// The flags of one message. Copies of a message, and the views sessions hold of a mailbox,
+/// share one list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Flags(Arc<[String]>);
+
+impl Flags {
+    /// Whether both are one list in memory.
+    pub(crate) fn shares(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Deref for Flags {
+    type Target = [String];
+
+    fn deref(&self) -> &[String] {
+        &self.0
+    }
+}
+
+impl From<Vec<String>> for Flags {
+    fn from(flags: Vec<String>) -> Self {
+        Self(flags.into())
+    }
+}
+
+impl<'a> IntoIterator for &'a Flags {
+    type Item = &'a String;
+    type IntoIter = std::slice::Iter<'a, String>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl Serialize for Flags {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Flags {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Vec::deserialize(d).map(Self::from)
+    }
 }
 
 impl MessageMeta {
@@ -153,6 +201,9 @@ pub struct AppendResult {
 pub struct SearchLimits {
     /// Message bytes text keys may scan in total.
     pub scan_bytes: u64,
+    /// Work the whole search may do, in units of about one octet looked at: keys taken up
+    /// per message, flags compared, octets parsed and decoded.
+    pub work: u64,
     /// MIME depth parsed per message.
     pub mime_depth: usize,
     /// MIME parts parsed per message.
@@ -167,7 +218,7 @@ pub struct SearchLimits {
 pub struct SearchOutcome {
     /// Matching UIDs in ascending order.
     pub uids: Vec<u32>,
-    /// The scan budget ran out; text keys stopped matching.
+    /// The scan budget or the work budget ran out; the search stopped where it was.
     pub budget_exhausted: bool,
 }
 
@@ -210,7 +261,7 @@ pub enum StoreError {
 pub type StoreResult<T> = Result<T, StoreError>;
 
 /// New flag lists after a flag change, by UID.
-pub type FlagUpdates = Vec<(u32, Vec<String>)>;
+pub type FlagUpdates = Vec<(u32, Flags)>;
 
 /// One message of [`MailStore::append_all`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -419,7 +470,7 @@ pub trait MailStore: Send + Sync + 'static {
         principal: &'a str,
         folder: &'a str,
         uid: u32,
-    ) -> BoxFuture<'a, Option<(Vec<String>, u64)>> {
+    ) -> BoxFuture<'a, Option<(Flags, u64)>> {
         let _ = (principal, folder, uid);
         Box::pin(async { None })
     }

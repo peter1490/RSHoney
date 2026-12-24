@@ -2,7 +2,7 @@
 //! silent (every `notify.poll_secs`), during IDLE and before a command is executed. After a
 //! command the new state is taken as seen, so a client is not told about its own changes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use tokio::time::Instant;
@@ -10,9 +10,10 @@ use tokio::time::Instant;
 use super::{End, R, Session, State, lossy, wire};
 use crate::persona::{ImapNotify, ImapReply};
 use crate::search::SeqSet;
-use crate::store::{Annotations, FolderStatus, same_folder};
+use crate::store::{Annotations, FolderStatus};
 use crate::stream::{EarlyLine, Line, StreamError};
 use crate::template::Values;
+use crate::work;
 
 use super::parser::{FetchItem, NotifyFilter, NotifyGroup, NotifySet};
 
@@ -140,9 +141,12 @@ struct Snapshot {
 #[derive(Debug)]
 pub(super) struct Watch {
     selected: Option<SelectedWatch>,
-    /// Filters with their mailbox names decoded, and their events.
-    others: Vec<(NotifyFilter, Vec<String>, u8)>,
+    /// Filters with their mailbox names decoded, and their events. A client may name many
+    /// mailboxes: the names are looked up, after every command, not gone through.
+    others: Vec<(NotifyFilter, BTreeSet<String>, u8)>,
     seen: Snapshot,
+    /// Mailboxes the client has been given a status of.
+    told: BTreeSet<String>,
 }
 
 impl Watch {
@@ -154,13 +158,14 @@ impl Watch {
                 // Every mailbox here is personal, and any of them may be delivered to.
                 NotifyFilter::Personal | NotifyFilter::Inboxes => true,
                 NotifyFilter::Subscribed => subscribed,
-                NotifyFilter::Mailboxes(_) => names.iter().any(|n| same_folder(n, name)),
-                NotifyFilter::Subtree(_) => names.iter().any(|n| {
-                    same_folder(n, name)
+                NotifyFilter::Mailboxes(_) => names.contains(name),
+                NotifyFilter::Subtree(_) => {
+                    names.contains(name)
                         || name
-                            .strip_prefix(n.as_str())
-                            .is_some_and(|r| r.starts_with(delim))
-                }),
+                            .match_indices(delim)
+                            .filter_map(|(at, _)| name.get(..at))
+                            .any(|above| names.contains(above))
+                }
             })
             .fold(0, |m, (.., events)| m | events)
     }
@@ -198,6 +203,9 @@ impl Session {
             if seen.mask & event::MESSAGES != 0 && seen.readable && f.selectable() {
                 seen.status = store.status(&principal, &f.name).await.ok();
             }
+            // Each mailbox watched is looked through, after every command.
+            let looked = seen.status.as_ref().map_or(0, |s| u64::from(s.messages));
+            self.work.turn(work::ITEM + work::FLAG * looked).await;
             if seen.mask & event::MAILBOX_METADATA_CHANGE != 0 && seen.readable {
                 seen.metadata = store
                     .metadata(&principal, Some(&f.name))
@@ -296,9 +304,19 @@ impl Session {
             if selected.as_deref() != Some(name.as_str())
                 && let (Some(a), Some(b)) = (&old.status, &new.status)
             {
-                let items = changed_items(a, b, new.mask, self.condstore);
+                let (full_first, inbox_twice) =
+                    self.p.notify.as_ref().map_or((false, false), |n| {
+                        (n.full_first_status, n.inbox_first_change_twice)
+                    });
+                let told = full_first.then(|| watch.told.contains(name));
+                let items = changed_items(a, b, new.mask, self.condstore, told);
                 if !items.is_empty() {
-                    out.extend_from_slice(&self.status_line(name, b, Default::default(), &items));
+                    let line = self.status_line(name, b, Default::default(), &items);
+                    if inbox_twice && told == Some(false) && name.eq_ignore_ascii_case("INBOX") {
+                        out.extend_from_slice(&line);
+                    }
+                    out.extend_from_slice(&line);
+                    watch.told.insert(name.clone());
                 }
             }
             let changed = changed_entries(&old.metadata, &new.metadata);
@@ -310,6 +328,9 @@ impl Session {
         if !changed.is_empty() {
             metadata_line(&mut out, b"", &changed, quoting, st);
         }
+        // A name which has gone is forgotten, so that no more are kept than there are
+        // mailboxes.
+        watch.told.retain(|name| now.folders.contains_key(name));
         watch.seen = now;
         self.queue(&out).await
     }
@@ -356,6 +377,9 @@ impl Session {
             }
         };
         let mut watch = watch;
+        if set.status && n.status_flag_change_enables_condstore && watch.wants(event::FLAG_CHANGE) {
+            self.enable_condstore();
+        }
         let snap = self.notify_snapshot(&watch).await;
         let watched = snap.folders.values().filter(|s| s.mask != 0).count();
         if watched > p.limits.notify_mailboxes_max {
@@ -429,6 +453,7 @@ impl Session {
                     items.push("HIGHESTMODSEQ".into());
                 }
                 out.extend_from_slice(&self.status_line(name, s, Default::default(), &items));
+                watch.told.insert(name.clone());
             }
         }
         self.queue(&out).await?;
@@ -447,6 +472,7 @@ impl Session {
             selected: None,
             others: Vec::new(),
             seen: Snapshot::default(),
+            told: BTreeSet::new(),
         };
         for group in &set.groups {
             let mask = group_mask(group, offered)
@@ -548,15 +574,40 @@ enum Refusal {
     Arguments,
 }
 
-/// The STATUS items that tell the change from `a` to `b` to a client that asked for `mask`
-/// (§5.1 to §5.3); empty when there is nothing to tell.
-fn changed_items(a: &FolderStatus, b: &FolderStatus, mask: u8, condstore: bool) -> Vec<String> {
+/// The STATUS items that tell the change from `a` to `b` to a client that asked for `mask`;
+/// empty when there is nothing to tell. `told`: absent for the items of RFC 5465 (§5.1 to
+/// §5.3), else whether the client was given a status of this mailbox before, for the items of
+/// `notify.full_first_status`.
+fn changed_items(
+    a: &FolderStatus,
+    b: &FolderStatus,
+    mask: u8,
+    condstore: bool,
+    told: Option<bool>,
+) -> Vec<String> {
     let messages = mask & (event::MESSAGE_NEW | event::MESSAGE_EXPUNGE) != 0
         && (a.messages != b.messages || a.uid_next != b.uid_next);
     let flags = mask & event::FLAG_CHANGE != 0
-        && (a.unseen != b.unseen || condstore && a.highest_modseq != b.highest_modseq);
+        && (a.unseen != b.unseen
+            || (condstore || told.is_some()) && a.highest_modseq != b.highest_modseq);
     let validity = mask & event::MESSAGES != 0 && a.uid_validity != b.uid_validity;
     let mut items: Vec<&str> = Vec::new();
+    if let Some(told) = told {
+        if !(messages || flags || validity) {
+            return Vec::new();
+        }
+        if !told || validity {
+            items.extend(["MESSAGES", "UIDNEXT", "UIDVALIDITY", "UNSEEN"]);
+        } else if messages {
+            items.extend(["MESSAGES", "UIDNEXT", "UNSEEN"]);
+        } else if a.unseen != b.unseen {
+            items.push("UNSEEN");
+        }
+        if condstore {
+            items.push("HIGHESTMODSEQ");
+        }
+        return items.into_iter().map(String::from).collect();
+    }
     if messages {
         items.extend(["UIDNEXT", "MESSAGES"]);
     }
@@ -649,18 +700,38 @@ mod tests {
             keywords: Vec::new(),
         };
         let mut b = a.clone();
-        assert!(changed_items(&a, &b, 255, true).is_empty());
+        assert!(changed_items(&a, &b, 255, true, None).is_empty());
         b.messages = 2;
         b.uid_next = 3;
-        assert_eq!(changed_items(&a, &b, 3, false), ["UIDNEXT", "MESSAGES"]);
+        assert_eq!(
+            changed_items(&a, &b, 3, false, None),
+            ["UIDNEXT", "MESSAGES"]
+        );
         let mut c = a.clone();
         c.unseen = 0;
         c.highest_modseq = 6;
-        assert!(changed_items(&a, &c, 3, true).is_empty());
-        assert_eq!(changed_items(&a, &c, 7, false), ["UNSEEN"]);
+        assert!(changed_items(&a, &c, 3, true, None).is_empty());
+        assert_eq!(changed_items(&a, &c, 7, false, None), ["UNSEEN"]);
         assert_eq!(
-            changed_items(&a, &c, 7, true),
+            changed_items(&a, &c, 7, true, None),
             ["HIGHESTMODSEQ", "UIDVALIDITY"]
         );
+        // `notify.full_first_status` (captured: `r4-notify-*`).
+        let first = Some(false);
+        let later = Some(true);
+        let all = ["MESSAGES", "UIDNEXT", "UIDVALIDITY", "UNSEEN"];
+        assert_eq!(changed_items(&a, &b, 3, false, first), all);
+        assert_eq!(
+            changed_items(&a, &b, 3, false, later),
+            ["MESSAGES", "UIDNEXT", "UNSEEN"]
+        );
+        assert_eq!(changed_items(&a, &c, 7, false, later), ["UNSEEN"]);
+        // A flag other than `\\Seen`: told only the first time, or by its mod-sequence.
+        let mut d = a.clone();
+        d.highest_modseq = 6;
+        assert_eq!(changed_items(&a, &d, 7, false, first), all);
+        assert!(changed_items(&a, &d, 7, false, later).is_empty());
+        assert_eq!(changed_items(&a, &d, 7, true, later), ["HIGHESTMODSEQ"]);
+        assert!(changed_items(&a, &d, 3, true, first).is_empty());
     }
 }

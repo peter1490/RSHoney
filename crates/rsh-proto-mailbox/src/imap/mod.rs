@@ -38,6 +38,7 @@ use crate::persona::{
 use crate::sasl::{self, SaslHost, SaslOutcome, SaslParams, Step};
 use crate::stream::{EXCERPT, EarlyLine, Line, Stream, StreamError};
 use crate::template::{RenderContext, Values};
+use crate::work::{self, Work};
 use crate::{ImapError, ImapSummary, MailboxSummary};
 
 use parser::{AppendStart, Args, Command, FailKind, ParseLimits};
@@ -176,6 +177,8 @@ pub(crate) struct Session {
     compressed: bool,
     /// IMAP4rev2 is enabled (RFC 9051): UTF-8 names, ESEARCH, no \Recent.
     rev2: bool,
+    /// What the current command may still do, and the turns owed to other sessions.
+    work: Work,
 }
 
 /// What IMAP4rev2 folded into the base protocol (RFC 9051, appendix E item 2). Only the FETCH
@@ -252,6 +255,7 @@ impl Session {
             flags: l.flags_max,
             case_insensitive: p.syntax.verbs_case_insensitive,
             binary: advertised("BINARY"),
+            binary_sections: p.fetch.binary_sections,
             preview: advertised("PREVIEW"),
             extra_ignored: p.syntax.extra_arguments_ignored.clone(),
             aliases: p.syntax.verb_aliases.clone(),
@@ -335,6 +339,7 @@ impl Session {
             named_keywords: Vec::new(),
             compressed: false,
             rev2: false,
+            work: Work::default(),
         }
     }
 
@@ -373,6 +378,7 @@ impl Session {
         self.greet().await?;
         loop {
             let input = self.read_command().await?;
+            self.begin_work().await;
             // What others changed is told before the command is answered.
             let told = if matches!(input, Input::Skip) || self.stream.lost().is_some() {
                 Ok(())
@@ -384,6 +390,7 @@ impl Session {
                 return told.and(Err(End(EndReason::ClientClosed)));
             }
             told?;
+            self.begin_work().await;
             match input {
                 Input::Skip => {}
                 Input::Command { bytes, literals } => self.execute(bytes, literals).await?,
@@ -397,6 +404,13 @@ impl Session {
         }
     }
 
+    /// A command, or a look the server takes of its own, has the whole work budget; every
+    /// one costs something, so that pipelined commands give other sessions their turns.
+    async fn begin_work(&mut self) {
+        self.work.begin(self.p.limits.command_work_max);
+        self.work.turn(work::COMMAND).await;
+    }
+
     // -----------------------------------------------------------------------------------
     // Context, events, responses
     // -----------------------------------------------------------------------------------
@@ -407,6 +421,7 @@ impl Session {
             conn: &self.conn,
             hostname: &self.p.identity.hostname,
             date_format: self.p.date_format.as_ref(),
+            echo_max: self.p.limits.echo_chars_max as usize,
             values,
         }
     }
@@ -841,26 +856,44 @@ impl Session {
         }
     }
 
-    async fn over_long(&mut self, line: &Line) -> R {
+    /// Answers a line past `limits.line_max`. `command`: the command so far, when the line
+    /// goes on after a literal of it.
+    async fn over_long(&mut self, line: &Line, command: Option<&[u8]>) -> R {
         let p = Arc::clone(&self.p);
         self.anomaly(
             AnomalyKind::OverLongLine,
             format!("line of {} bytes", line.length),
             Some(&line.content),
         );
+        let head = command.unwrap_or(&line.content);
         let tag = if p.errors.over_long_line.tagged {
-            parser::tag_of(&line.content).map(|t| lossy(&t))
+            parser::tag_of(head).map(|t| lossy(&t))
         } else {
             None
         };
-        let raw_verb = parser::raw_verb_of(&line.content).unwrap_or_default();
+        let raw_verb = parser::raw_verb_of(head).unwrap_or_default();
+        let mut verb = self.normalise_verb(&raw_verb);
+        if verb.eq_ignore_ascii_case("UID")
+            && let Some(of) = head.split(|&b| b == b' ').nth(2)
+            && of.len() <= 16
+        {
+            verb = format!("{verb} {}", self.normalise_verb(&lossy(of)));
+        }
         self.cur = CurCmd {
             tag: tag.clone(),
-            verb: self.normalise_verb(&raw_verb),
+            verb,
             ..CurCmd::default()
         };
         let prefix = tag.unwrap_or_else(|| "*".to_owned());
-        self.send(&p.errors.over_long_line.reply, &prefix, Values::default())
+        // Words to the end of what was kept: it is the line which is too long, not one
+        // argument of it.
+        let kept = &line.content;
+        let many_words = kept
+            .get(kept.len() / 2..)
+            .is_some_and(|half| half.contains(&b' '));
+        let over = &p.errors.over_long_line;
+        let reply = over.many_words.as_ref().filter(|_| many_words);
+        self.send(reply.unwrap_or(&over.reply), &prefix, Values::default())
             .await
     }
 
@@ -874,7 +907,7 @@ impl Session {
         self.cmd_start = Some(Instant::now());
         self.waited = Duration::ZERO;
         if line.too_long {
-            self.over_long(&line).await?;
+            self.over_long(&line, None).await?;
             return Ok(Input::Skip);
         }
         if line.content.is_empty() {
@@ -885,6 +918,9 @@ impl Session {
         }
         let mut cmd = line.content;
         let mut literals = 0u32;
+        // Read once: a tag may be as long as a line, and a command bring many literals.
+        let tag = parser::tag_of(&cmd).map(|t| lossy(&t));
+        let tag_s = tag.as_deref().unwrap_or("*").to_owned();
         loop {
             let Some((size, nonsync)) = parser::literal_marker(&cmd) else {
                 return Ok(Input::Command {
@@ -892,26 +928,29 @@ impl Session {
                     literals,
                 });
             };
-            if p.append.judged_before_literal
-                && self.authenticated()
-                && let Some(head) = parser::append_head(&cmd, &self.limits)
-                && self.judge_append(head, &cmd, size, nonsync).await?
-            {
-                return Ok(Input::Skip);
-            }
-            if self.authenticated() && self.judge_replace(&cmd, size, nonsync).await? {
-                return Ok(Input::Skip);
-            }
-            if let Some(start) = parser::parse_append_start(&cmd, &self.limits) {
-                return Ok(Input::Append {
-                    start,
-                    prefix: cmd,
-                    literals,
-                });
+            // The message of an APPEND or REPLACE is its first literal, or its second when
+            // the mailbox name is one: later ones are not looked at for it, as each look
+            // reads the command so far.
+            if literals < 2 {
+                if p.append.judged_before_literal
+                    && self.authenticated()
+                    && let Some(head) = parser::append_head(&cmd, &self.limits)
+                    && self.judge_append(head, &cmd, size, nonsync).await?
+                {
+                    return Ok(Input::Skip);
+                }
+                if self.authenticated() && self.judge_replace(&cmd, size, nonsync).await? {
+                    return Ok(Input::Skip);
+                }
+                if let Some(start) = parser::parse_append_start(&cmd, &self.limits) {
+                    return Ok(Input::Append {
+                        start,
+                        prefix: cmd,
+                        literals,
+                    });
+                }
             }
             literals = literals.saturating_add(1);
-            let tag = parser::tag_of(&cmd).map(|t| lossy(&t));
-            let tag_s = tag.clone().unwrap_or_else(|| "*".to_owned());
             if nonsync {
                 self.profile.nonsync_literals = true;
             }
@@ -991,7 +1030,7 @@ impl Session {
             self.waited = self.waited.saturating_add(waiting.elapsed());
             self.note_line(&rest);
             if rest.too_long {
-                self.over_long(&rest).await?;
+                self.over_long(&rest, Some(&cmd)).await?;
                 return Ok(Input::Skip);
             }
             cmd.extend_from_slice(&rest.content);
@@ -2811,6 +2850,7 @@ impl Session {
                     }
                     let pushed = watch.take_due(now);
                     if pushed || now >= next_poll {
+                        self.begin_work().await;
                         self.notify_poll(true).await?;
                         self.idle_resync().await?;
                         self.flush().await?;

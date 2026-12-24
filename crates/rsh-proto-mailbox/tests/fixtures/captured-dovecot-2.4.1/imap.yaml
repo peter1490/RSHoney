@@ -49,12 +49,18 @@ limits:
   line_max: 65536
   command_max: 131072
   literal_max: 65536
-  literals_per_command: 64
+  # The reference served 100 literals in one SEARCH and was not asked for more; a command
+  # holds at most command_max octets however many it brings.
+  literals_per_command: 4096
+  multiappend_messages_max: 64
   # The reference accepts any size it has quota for; this bounds the decoy's memory.
   append_max: 33554432
   # The reference took far more than any client sends of each of these; the decoy's own
   # bounds are set where they cost little.
-  sequence_ranges_max: 8192
+  # r4-args-line-under: a set of 30,000 ranges is served.
+  sequence_ranges_max: 65536
+  # r4-long-names: a name of 8,000 characters is repeated whole.
+  echo_chars_max: 65536
   search_keys_max: 1024
   nesting_max: 256
   fetch_items_max: 128
@@ -95,7 +101,11 @@ errors:
   read_only: "NO Mailbox is read-only ({timing} secs)."
   invalid_sequence: "BAD Error in IMAP command {command}: Invalid messageset ({timing} secs)."
   server_failure: "NO [SERVERBUG] Internal error occurred. Refer to server log for more information. ({timing} secs)."
-  over_long_line: { reply: "BAD Error in IMAP command {command}: Too long argument ({timing} secs).", tagged: true }
+  over_long_line:
+    reply: "BAD Error in IMAP command {command}: Too long argument ({timing} secs)."
+    # r4-args-line-atoms.
+    many_words: "BAD Error in IMAP command {command}: IMAP command line too large ({timing} secs)."
+    tagged: true
   command_too_large: { line: "BYE Too long argument", close: true }
   bad_limit: 20
   bad_limit_reply: "BYE Too many invalid IMAP commands."
@@ -166,6 +176,9 @@ errors:
     invalid_sort_argument: "BAD Error in IMAP command {command}: Invalid sort argument ({timing} secs)."
     sort_ends_reverse: "BAD Error in IMAP command {command}: Sort list ends with REVERSE ({timing} secs)."
     missing_search_parameters: "BAD Error in IMAP command {command}: Missing search parameters ({timing} secs)."
+    missing_charset: "BAD Error in IMAP command {command}: Invalid charset argument ({timing} secs)."
+    invalid_qresync: "BAD Error in IMAP command {command}: Invalid QRESYNC parameters ({timing} secs)."
+    section_trailing: "BAD Error in IMAP command {command}: Invalid BODY[..] parameter: Unexpected data after ']' ({timing} secs)."
     recursivematch_alone: "BAD Error in IMAP command {command}: RECURSIVEMATCH must not be the only selection ({timing} secs)."
     unknown_list_select: "BAD Error in IMAP command {command}: Unknown select options ({timing} secs)."
     unknown_list_return: "BAD Error in IMAP command {command}: Unknown return options ({timing} secs)."
@@ -348,6 +361,8 @@ fetch:
   # The reference gave its seeded messages the time its Maildirs were first read.
   seeded_save_date: "23-Dec-2026 19:00:00 +0000"
   binary_literal8: true
+  # r4-args-fetch, r4-args-binary-text: BINARY also takes HEADER, TEXT and MIME.
+  binary_sections: true
   repeated_items_once: true
   nul_sent_as: 128
   expunged:
@@ -418,6 +433,8 @@ append:
   empty_message: "NO Can't save a zero byte message ({timing} secs)."
   empty_refused_early: true
   dates_in_server_zone: true
+  # r4-append-dates.
+  internaldate_kept: { from: 0, before: 2147483647 }
   trycreate: "NO [TRYCREATE] Mailbox doesn't exist: {mailbox} ({timing} secs)."
   too_big: "NO [TOOBIG] Message is too large ({timing} secs)."
   over_quota: "NO [OVERQUOTA] Not enough disk quota ({timing} secs)."
@@ -482,4 +499,8 @@ notify:
   empty_set_ok: true
   status_unseen: true
   status_inbox_first: true
+  # r4-notify-*: what the STATUS of a change carries.
+  status_flag_change_enables_condstore: true
+  full_first_status: true
+  inbox_first_change_twice: true
   too_complex: "NO [NOTIFICATIONOVERFLOW] NOTIFY error: Too many mailboxes ({timing} secs)."

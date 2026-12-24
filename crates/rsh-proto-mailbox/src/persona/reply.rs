@@ -374,6 +374,7 @@ mod tests {
             conn,
             hostname: "h",
             date_format: None,
+            echo_max: crate::template::ECHO_CHARS,
             values: Values {
                 capabilities: Some("IMAP4rev1 IDLE"),
                 ..Values::default()

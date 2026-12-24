@@ -3,7 +3,8 @@
 //! of the selected mailbox with changes made by other sessions of the same principal.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -12,13 +13,13 @@ use sha2::{Digest, Sha256};
 use super::acl::Rights;
 use super::fetch::{self, FetchStyle};
 use super::listmatch::{Name, Pattern};
-use super::parser::{self, AppendStart, FetchItem, SelectParams};
+use super::parser::{self, AppendStart, FetchItem, SectionText, SelectParams};
 use super::preview;
 use super::wire;
 use super::{End, R, Session, State, lossy};
 use crate::events::{AnomalyKind, EndReason, FlagOp, FolderOp, MailboxEventKind, uid_ranges};
 use crate::handler::{AppendInfo, AppendOutcome};
-use crate::mime::{self, MimeLimits};
+use crate::mime::{self, MimeLimits, Part};
 use crate::persona::{
     ExpungeOrder, ExpungedFetch, ImapPersona, ImapReply, MissingSection, SectionStrings,
     SelectCondition, UidPlacement, ViolationAction,
@@ -26,9 +27,11 @@ use crate::persona::{
 use crate::search::{SearchKey, SeqSet, format_ranges};
 use crate::sortthread::{self, Criterion, Entry, SortKey};
 use crate::store::{
-    AppendMessage, MailDate, MessageMeta, SearchLimits, SearchOutcome, StoreError, canonical_flag,
+    AppendMessage, Flags, MailDate, MessageMeta, SearchLimits, SearchOutcome, StoreError,
+    canonical_flag,
 };
 use crate::template::Values;
+use crate::work::{self, ByOctets};
 
 /// UID ranges kept in one event.
 const EVENT_RANGES: usize = 64;
@@ -69,6 +72,19 @@ fn header_of(raw: &[u8]) -> &[u8] {
     raw.get(..end.unwrap_or(raw.len())).unwrap_or(raw)
 }
 
+/// Messages of the selected mailbox which have been removed and which the client has not yet
+/// been told are gone.
+#[derive(Default)]
+pub(super) struct Gone {
+    /// Those whose last state has been taken into the view.
+    pub(super) seen: BTreeSet<u32>,
+    /// Those whose body this session asked for: they are `\Seen` to it, as of the
+    /// mod-sequence given.
+    read: BTreeMap<u32, u64>,
+    /// Those this session replaced: it goes on showing what it knew of them.
+    replaced: BTreeSet<u32>,
+}
+
 /// The selected mailbox as this session sees it.
 pub(super) struct Selected {
     /// Store folder name.
@@ -82,8 +98,8 @@ pub(super) struct Selected {
     pub uid_validity: u32,
     /// HIGHESTMODSEQ of the mailbox when it was opened.
     pub highest_modseq: u64,
-    /// Removed messages, not yet announced, whose last state has been taken into the view.
-    pub(super) seen_gone: BTreeSet<u32>,
+    /// What is known of messages which are gone and not yet announced.
+    pub(super) gone: Box<Gone>,
     /// Keywords of the mailbox as announced to the client.
     pub(super) keywords: Vec<String>,
     /// The saved search result, `$` (RFC 5182): UIDs, ascending.
@@ -232,12 +248,17 @@ impl Selected {
 
     /// Takes the last state of a removed message into the view, once. Returns whether its
     /// flags changed.
-    fn take_last(&mut self, uid: u32, last: Option<(Vec<String>, u64)>) -> bool {
-        let Some((flags, modseq)) = last else {
+    fn take_last(&mut self, uid: u32, last: Option<(Flags, u64)>) -> bool {
+        let Some((mut flags, modseq)) = last else {
             return false;
         };
-        if !self.seen_gone.insert(uid) {
+        if !self.gone.seen.insert(uid) {
             return false;
+        }
+        let mut modseq = modseq;
+        if let Some(&read_at) = self.gone.read.get(&uid) {
+            flags = with_seen(&flags);
+            modseq = read_at;
         }
         let Some(m) = self.seq_of(uid).and_then(|s| self.msgs.get_mut(s - 1)) else {
             return false;
@@ -249,7 +270,7 @@ impl Selected {
     }
 
     fn flags_with_recent(&self, m: &MessageMeta, order: &[String]) -> String {
-        let mut f = m.flags.clone();
+        let mut f = m.flags.to_vec();
         if self.is_recent(m.uid) && !f.iter().any(|x| x.eq_ignore_ascii_case("\\Recent")) {
             f.push("\\Recent".into());
         }
@@ -388,7 +409,6 @@ fn uses_modseq(k: &SearchKey) -> bool {
     }
 }
 
-/// `1.2.3`.
 /// Drops the second and later asking for an item which takes no argument.
 fn once_each(items: &mut Vec<FetchItem>) {
     let mut seen: Vec<FetchItem> = Vec::new();
@@ -396,6 +416,7 @@ fn once_each(items: &mut Vec<FetchItem>) {
         FetchItem::Section { .. }
         | FetchItem::Binary { .. }
         | FetchItem::BinarySize(_)
+        | FetchItem::BinarySection { .. }
         | FetchItem::Preview
         | FetchItem::PreviewAs { .. } => true,
         _ if seen.contains(i) => false,
@@ -416,6 +437,24 @@ fn sent_nul(data: &[u8], with: Option<u8>) -> Cow<'_, [u8]> {
     }
 }
 
+/// `flags` with `\Seen`.
+fn with_seen(flags: &Flags) -> Flags {
+    if flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen")) {
+        return flags.clone();
+    }
+    let mut all = flags.to_vec();
+    all.push("\\Seen".to_owned());
+    all.into()
+}
+
+/// What a session still knows of a removed message, beyond its flags.
+struct Kept<'a> {
+    /// Its INTERNALDATE and SAVEDATE texts and size, where the session removed it itself.
+    own: Option<(String, u64)>,
+    /// `FLAGS (...)` to say unasked, and whether ahead of the items.
+    unasked: Option<(&'a str, bool)>,
+}
+
 /// The FETCH line of a message which has been removed, and whether an item needed the
 /// message itself.
 fn expunged_line(
@@ -425,8 +464,17 @@ fn expunged_line(
     flags: &str,
     texts: &ExpungedFetch,
     style: &FetchStyle,
+    kept: Kept<'_>,
 ) -> (Vec<u8>, bool) {
     let mut out = format!("* {seq} FETCH (").into_bytes();
+    let (date, size) = match &kept.own {
+        Some((date, size)) => (date.as_str(), *size),
+        None => (texts.internal_date.as_str(), 0),
+    };
+    if let Some((unasked, true)) = kept.unasked {
+        out.extend_from_slice(unasked.as_bytes());
+        out.push(b' ');
+    }
     let mut needed = false;
     let origin = |out: &mut Vec<u8>, partial: &Option<(u64, u64)>| {
         if let Some((start, _)) = partial {
@@ -437,13 +485,15 @@ fn expunged_line(
         if i > 0 {
             out.push(b' ');
         }
-        needed |= !matches!(item, FetchItem::Uid | FetchItem::Flags | FetchItem::Modseq);
+        needed |= !matches!(item, FetchItem::Uid | FetchItem::Flags | FetchItem::Modseq)
+            && !(kept.own.is_some()
+                && matches!(item, FetchItem::InternalDate | FetchItem::Rfc822Size));
         let text = match item {
             FetchItem::Uid => format!("UID {}", meta.uid),
             FetchItem::Flags => format!("FLAGS ({flags})"),
             FetchItem::Modseq => format!("MODSEQ ({})", meta.modseq),
-            FetchItem::InternalDate => format!("INTERNALDATE \"{}\"", texts.internal_date),
-            FetchItem::Rfc822Size => "RFC822.SIZE 0".to_owned(),
+            FetchItem::InternalDate => format!("INTERNALDATE \"{date}\""),
+            FetchItem::Rfc822Size => format!("RFC822.SIZE {size}"),
             FetchItem::SaveDate => "SAVEDATE NIL".to_owned(),
             FetchItem::Envelope => format!("ENVELOPE {}", texts.envelope),
             FetchItem::Body => format!("BODY {}", texts.body),
@@ -455,6 +505,22 @@ fn expunged_line(
             FetchItem::PreviewAs { snippet: false, .. } => "PREVIEW NIL".to_owned(),
             FetchItem::PreviewAs { snippet: true, .. } => "SNIPPET NIL".to_owned(),
             FetchItem::BinarySize(part) => format!("BINARY.SIZE[{}] 0", part_path(part)),
+            FetchItem::BinarySection {
+                section,
+                size: true,
+                ..
+            } => format!("BINARY.SIZE[{}] 0", section_label(section, style)),
+            FetchItem::BinarySection {
+                section, partial, ..
+            } => {
+                let label = section_label(section, style);
+                out.extend_from_slice(format!("BINARY[{label}]").as_bytes());
+                origin(
+                    &mut out,
+                    &partial.map(|(a, b)| (u64::from(a), u64::from(b))),
+                );
+                " NIL".to_owned()
+            }
             FetchItem::Binary { part, partial, .. } => {
                 out.extend_from_slice(format!("BINARY[{}]", part_path(part)).as_bytes());
                 origin(
@@ -478,15 +544,44 @@ fn expunged_line(
         };
         out.extend_from_slice(text.as_bytes());
     }
+    if let Some((unasked, false)) = kept.unasked {
+        out.push(b' ');
+        out.extend_from_slice(unasked.as_bytes());
+    }
     out.extend_from_slice(b")\r\n");
     (out, needed)
 }
 
+/// The INTERNALDATE an APPEND which gives `asked` is stored with.
+fn kept_date(p: &ImapPersona, asked: Option<MailDate>, now: MailDate, offset: i16) -> MailDate {
+    let Some(mut date) = asked else {
+        return now;
+    };
+    if let Some(range) = p.append.internaldate_kept {
+        if date.unix >= range.before {
+            return now;
+        }
+        date.unix = date.unix.max(range.from);
+    }
+    if p.append.dates_in_server_zone {
+        date.offset_minutes = offset;
+    }
+    date
+}
+
+/// `1.2.3`.
 fn part_path(part: &[u32]) -> String {
     part.iter()
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(".")
+}
+
+/// The name of a section inside the brackets (`1.MIME`, `TEXT`).
+fn section_label(section: &parser::Section, st: &FetchStyle) -> String {
+    let mut out = Vec::new();
+    fetch::section_name(&mut out, section, st);
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Messages whose PREVIEW a session remembers working out.
@@ -541,6 +636,10 @@ fn item_name(i: &FetchItem, st: &FetchStyle) -> String {
             v
         }
         FetchItem::BinarySize(part) => format!("BINARY.SIZE[{}]", part_path(part)),
+        FetchItem::BinarySection { section, size, .. } => {
+            let kind = if *size { "BINARY.SIZE" } else { "BINARY" };
+            format!("{kind}[{}]", section_label(section, st))
+        }
         FetchItem::Section {
             peek,
             section,
@@ -660,6 +759,7 @@ impl Session {
         let Ok(metas) = handler.mail_store().messages(&principal, &folder).await else {
             return;
         };
+        self.work.turn(work::MESSAGE * metas.len() as u64).await;
         if let State::Selected(sel) = &mut self.state {
             for m in metas {
                 if let Some(s) = sel.seq_of(m.uid)
@@ -873,6 +973,7 @@ impl Session {
             .filter(|c| c.len() <= PATTERN_MAX)
             .collect();
         let mut returned = 0u32;
+        let mut refused = false;
         let mut statuses: Vec<String> = Vec::new();
         if !compiled.is_empty() {
             // Candidates: real folders (subscribed ones for LSUB) and their missing ancestors.
@@ -894,6 +995,7 @@ impl Session {
                     attrs.extend(i.extended.iter().cloned());
                 }
             };
+            let real_names: HashSet<&str> = folders.iter().map(|f| f.name.as_str()).collect();
             let mut base: Vec<Cand> = folders
                 .iter()
                 .filter(|f| !subscribed_only || f.subscribed || opts.recursive)
@@ -912,7 +1014,7 @@ impl Session {
                 if opts.special_only && special.is_none() {
                     continue;
                 }
-                if folders.iter().any(|f| f.name == *name) {
+                if real_names.contains(name.as_str()) {
                     continue;
                 }
                 let mut after = Vec::new();
@@ -960,13 +1062,13 @@ impl Session {
                         }
                         acc.push_str(seg);
                         // A real mailbox is listed by itself when the pattern matches it.
-                        if !wildcard_level && folders.iter().any(|x| x.name == acc) {
+                        if !wildcard_level && real_names.contains(acc.as_str()) {
                             continue;
                         }
                         if known.insert(acc.clone()) {
                             // A mailbox not shown here, one which was deleted and left its
                             // children, or a name which never was one.
-                            let real = folders.iter().any(|x| x.name == acc);
+                            let real = real_names.contains(acc.as_str());
                             let noselect = || vec!["\\Noselect".to_owned()];
                             let (mut attrs, mut after) = (Vec::new(), Vec::new());
                             match implied {
@@ -1036,8 +1138,13 @@ impl Session {
             } else {
                 Default::default()
             };
+            let per_name = work::ITEM * (1 + compiled.len() as u64);
             for (i, c) in cands.iter().enumerate() {
                 if returned as usize >= p.limits.list_results_max {
+                    break;
+                }
+                if !self.work.charge(per_name).await {
+                    refused = true;
                     break;
                 }
                 // Other sessions have their turn while many names are gone through.
@@ -1124,6 +1231,9 @@ impl Session {
                     if self.rights_on(&c.name).await.has('r')
                         && let Ok(s) = store.status(&principal, &c.name).await
                     {
+                        // The counters are worked out from every message.
+                        let looked = work::FLAG * u64::from(s.messages);
+                        self.work.charge(looked).await;
                         let totals = self.status_totals(&c.name, &opts.status).await;
                         let line = self.status_line(&c.name, &s, totals, &opts.status);
                         self.queue(&line).await?;
@@ -1146,6 +1256,9 @@ impl Session {
                 folder,
                 items: opts.status.clone(),
             });
+        }
+        if refused {
+            return self.work_refused(tag).await;
         }
         self.send(ok, tag, Values::default()).await
     }
@@ -1183,6 +1296,7 @@ impl Session {
         let Ok(metas) = handler.mail_store().messages(&principal, folder).await else {
             return t;
         };
+        self.work.turn(work::MESSAGE * metas.len() as u64).await;
         for m in metas {
             t.size = t.size.saturating_add(m.size);
             if m.has_flag("\\Deleted") {
@@ -1287,6 +1401,8 @@ impl Session {
                 Err(e) => return self.send_mb(Self::store_reply(&p, &e), tag, &shown).await,
             },
         };
+        // The counters are worked out from every message.
+        self.work.turn(work::FLAG * u64::from(s.messages)).await;
         // What is recent for this session is what it was told was recent.
         if selected && let State::Selected(sel) = &self.state {
             s.recent = u32::try_from(sel.recent.len()).unwrap_or(u32::MAX);
@@ -1312,9 +1428,10 @@ impl Session {
     // SELECT / EXAMINE
     // -----------------------------------------------------------------------------------
 
-    /// The `select.keyword_update` lines, if a message of the selected mailbox, or
-    /// `named`, has a keyword the client was not told about.
-    fn keyword_update(&mut self, named: &[String]) -> Vec<u8> {
+    /// The `select.keyword_update` lines, if a message of the selected mailbox, `named` or
+    /// `shown` has a keyword the client was not told about. A keyword of `named` stays known
+    /// for the rest of the session.
+    fn keyword_update(&mut self, named: &[String], shown: &[String]) -> Vec<u8> {
         let p = Arc::clone(&self.p);
         if p.select.keyword_update.is_empty() {
             return Vec::new();
@@ -1322,16 +1439,34 @@ impl Session {
         let State::Selected(sel) = &mut self.state else {
             return Vec::new();
         };
-        let mut added = false;
-        for f in sel.msgs.iter().flat_map(|m| &m.flags).chain(named) {
-            if !f.starts_with('\\') && !sel.keywords.iter().any(|k| k.eq_ignore_ascii_case(f)) {
-                if sel.keywords.len() >= KEYWORDS_ANNOUNCED_MAX {
-                    break;
-                }
-                sel.keywords.push(f.clone());
-                added = true;
+        // Every flag of every message is looked at: each is looked up, not searched for,
+        // and a list which copies share is read once.
+        let listed: HashSet<&str> = sel.keywords.iter().map(String::as_str).collect();
+        let mut taken: HashSet<String> = sel
+            .keywords
+            .iter()
+            .map(|k| k.to_ascii_lowercase())
+            .collect();
+        let mut fresh: Vec<String> = Vec::new();
+        let mut last: Option<&Flags> = None;
+        let of_messages = sel.msgs.iter().filter_map(|m| {
+            let again = last.is_some_and(|l| l.shares(&m.flags));
+            last = Some(&m.flags);
+            (!again).then_some(&m.flags)
+        });
+        for f in of_messages.flatten().chain(named).chain(shown) {
+            if f.starts_with('\\') || listed.contains(f.as_str()) {
+                continue;
+            }
+            if sel.keywords.len() + fresh.len() >= KEYWORDS_ANNOUNCED_MAX {
+                break;
+            }
+            if taken.insert(f.to_ascii_lowercase()) {
+                fresh.push(f.clone());
             }
         }
+        let added = !fresh.is_empty();
+        sel.keywords.extend(fresh);
         if !added {
             return Vec::new();
         }
@@ -1429,7 +1564,7 @@ impl Session {
                 self.named_keywords.push((folder.clone(), k.clone()));
             }
         }
-        let lines = self.keyword_update(&named);
+        let lines = self.keyword_update(&named, &[]);
         self.queue(&lines).await
     }
 
@@ -1550,6 +1685,9 @@ impl Session {
             Err(e) => return self.send_mb(Self::store_reply(&p, &e), tag, &shown).await,
         };
         let mut msgs = snap.messages;
+        let flags: usize = msgs.iter().map(|m| m.flags.len()).sum();
+        let cost = work::MESSAGE * msgs.len() as u64 + work::FLAG * flags as u64;
+        self.work.turn(cost).await;
         msgs.sort_by_key(|m| m.uid);
         // RFC 9051 has no \Recent: nothing is recent for an IMAP4rev2 session.
         let mut recent = if self.rev2 { Vec::new() } else { snap.recent };
@@ -1618,7 +1756,7 @@ impl Session {
             recent,
             uid_validity,
             highest_modseq: snap_modseq,
-            seen_gone: BTreeSet::new(),
+            gone: Box::default(),
             keywords,
             saved: Vec::new(),
             rights,
@@ -1639,16 +1777,23 @@ impl Session {
                 None if last > 0 => vec![(1, last)],
                 None => Vec::new(),
             };
-            let mut out = self.vanished_earlier(&name, &scope, q.modseq).await;
-            if let State::Selected(sel) = &self.state {
-                for (i, m) in sel.msgs.iter().enumerate() {
-                    if m.modseq > q.modseq && (q.known_uids.is_none() || in_ranges(&scope, m.uid)) {
-                        let body = self.flag_items(sel, m, true);
-                        out.extend_from_slice(format!("* {} FETCH ({body})\r\n", i + 1).as_bytes());
-                    }
-                }
-            }
+            let out = self.vanished_earlier(&name, &scope, q.modseq).await;
             self.queue(&out).await?;
+            let mut i = 0;
+            while i < usize::try_from(count).unwrap_or(0) {
+                let mut out = Vec::new();
+                if let State::Selected(sel) = &self.state
+                    && let Some(m) = sel.msgs.get(i)
+                    && m.modseq > q.modseq
+                    && (q.known_uids.is_none() || in_ranges(&scope, m.uid))
+                {
+                    let body = self.flag_items(sel, m, true);
+                    out.extend_from_slice(format!("* {} FETCH ({body})\r\n", i + 1).as_bytes());
+                }
+                self.work.turn(work::ITEM + out.len() as u64).await;
+                self.queue(&out).await?;
+                i += 1;
+            }
         }
         self.event(MailboxEventKind::FolderSelected {
             folder: name,
@@ -1873,16 +2018,27 @@ impl Session {
 
     /// Which of `uids` the mailbox no longer holds.
     async fn expunged_among(&mut self, folder: &str, uids: &[u32]) -> BTreeSet<u32> {
-        let handler = Arc::clone(&self.handler);
-        let principal = self.principal();
-        let Ok(metas) = handler.mail_store().messages(&principal, folder).await else {
+        let Some(present) = self.flags_now(folder).await else {
             return BTreeSet::new();
         };
-        let present: BTreeSet<u32> = metas.iter().map(|m| m.uid).collect();
         uids.iter()
             .copied()
-            .filter(|u| !present.contains(u))
+            .filter(|u| !present.contains_key(u))
             .collect()
+    }
+
+    /// The flags every message of `folder` has now, which the client may not have been
+    /// told yet.
+    async fn flags_now(&mut self, folder: &str) -> Option<HashMap<u32, Flags>> {
+        let handler = Arc::clone(&self.handler);
+        let principal = self.principal();
+        let metas = handler
+            .mail_store()
+            .messages(&principal, folder)
+            .await
+            .ok()?;
+        self.work.turn(work::MESSAGE * metas.len() as u64).await;
+        Some(metas.into_iter().map(|m| (m.uid, m.flags)).collect())
     }
 
     /// Whether the selected mailbox was deleted or renamed since it was opened, for a
@@ -1894,13 +2050,16 @@ impl Session {
         let State::Selected(sel) = &self.state else {
             return false;
         };
+        let (folder, uid_validity) = (sel.folder.clone(), sel.uid_validity);
+        // The counters of a mailbox are worked out from every message of it.
+        self.work.turn(work::FLAG * sel.msgs.len() as u64).await;
         let handler = Arc::clone(&self.handler);
         match handler
             .mail_store()
-            .status(&self.principal(), &sel.folder)
+            .status(&self.principal(), &folder)
             .await
         {
-            Ok(s) => s.uid_validity != sel.uid_validity,
+            Ok(s) => s.uid_validity != uid_validity,
             Err(e) => matches!(e, StoreError::NoSuchFolder | StoreError::NotSelectable),
         }
     }
@@ -2029,6 +2188,11 @@ impl Session {
             let mut gone: Vec<u32> = uids.to_vec();
             gone.sort_unstable();
             sel.msgs.retain(|m| gone.binary_search(&m.uid).is_err());
+            for uid in &gone {
+                sel.gone.seen.remove(uid);
+                sel.gone.read.remove(uid);
+                sel.gone.replaced.remove(uid);
+            }
             let recent = sel.recent.len();
             sel.recent.retain(|u| gone.binary_search(u).is_err());
             if self.p.syntax.recent_after_expunge && sel.recent.len() != recent {
@@ -2103,6 +2267,10 @@ impl Session {
             return Ok(Vec::new());
         };
         metas.sort_by_key(|m| m.uid);
+        // What is looked at here is paid for; other sessions get their turns meanwhile.
+        let flags: usize = metas.iter().map(|m| m.flags.len()).sum();
+        let cost = work::MESSAGE * metas.len() as u64 + work::FLAG * flags as u64;
+        self.work.turn(cost).await;
         let gone: Vec<u32> = match &self.state {
             State::Selected(sel) => sel
                 .msgs
@@ -2145,9 +2313,12 @@ impl Session {
                     && let Some(old) = sel.msgs.get_mut(seq - 1)
                 {
                     old.modseq = m.modseq;
-                    if old.flags != m.flags {
+                    if !old.flags.shares(&m.flags) {
+                        if old.flags != m.flags {
+                            changed.push(seq);
+                        }
+                        // The view and the store go on holding one list.
                         old.flags = m.flags.clone();
-                        changed.push(seq);
                     }
                 }
             }
@@ -2175,6 +2346,7 @@ impl Session {
                 if let State::Selected(sel) = &mut self.state {
                     let before = sel.recent.len();
                     let claimed = std::mem::take(&mut sel.unclaimed);
+                    let free: HashSet<u32> = free.into_iter().collect();
                     sel.recent
                         .extend(claimed.into_iter().filter(|u| free.contains(u)));
                     sel.recent.sort_unstable();
@@ -2185,7 +2357,7 @@ impl Session {
                 }
             }
         }
-        out.extend(self.keyword_update(&[]));
+        out.extend(self.keyword_update(&[], &[]));
         let uid = how.uid || self.uid_in_updates();
         if let State::Selected(sel) = &self.state {
             for seq in changed {
@@ -2350,6 +2522,7 @@ impl Session {
         {
             let handler = Arc::clone(&self.handler);
             let principal = self.principal();
+            self.charge_selected().await;
             if let Ok(gone) = handler
                 .mail_store()
                 .expunge(&principal, &folder, None)
@@ -2399,6 +2572,7 @@ impl Session {
         };
         let handler = Arc::clone(&self.handler);
         let principal = self.principal();
+        self.charge_selected().await;
         let gone = match handler
             .mail_store()
             .expunge(&principal, &folder, only.as_deref())
@@ -2440,9 +2614,20 @@ impl Session {
     // -----------------------------------------------------------------------------------
 
     /// The selected folder, and `key` with everything relative to this session resolved.
-    fn resolve_key(&self, key: SearchKey) -> Option<(String, SearchKey)> {
+    /// Each such key is worked out over the whole mailbox: the work is paid for first, and
+    /// the UID ranges written out are bounded.
+    async fn resolve_key(&mut self, key: SearchKey) -> Resolved {
         let State::Selected(sel) = &self.state else {
-            return None;
+            return Resolved::Unselected;
+        };
+        let cost = key
+            .relative_keys()
+            .saturating_mul(work::ITEM + sel.msgs.len() as u64);
+        if !self.work.charge(cost).await {
+            return Resolved::TooCostly;
+        }
+        let State::Selected(sel) = &self.state else {
+            return Resolved::Unselected;
         };
         let recent = to_ranges(&sel.recent);
         let now = MailDate::from_system(self.env.now(), 0).unix;
@@ -2459,23 +2644,50 @@ impl Session {
                 .saturating_add(i64::from(d.offset_minutes) * 60)
                 .div_euclid(86_400)
         };
-        let resolved = key.map_relative(&|k| match k {
-            SearchKey::Seq(set) => Some(SearchKey::Uids(sel.seq_to_uid_ranges(set))),
-            SearchKey::UidSet(set) => Some(SearchKey::Uids(sel.uid_ranges(set))),
-            SearchKey::Recent => Some(SearchKey::Uids(recent.clone())),
-            SearchKey::New => Some(SearchKey::And(vec![
-                SearchKey::Uids(recent.clone()),
-                SearchKey::Unseen,
-            ])),
-            SearchKey::Old => Some(SearchKey::Not(Box::new(SearchKey::Uids(recent.clone())))),
-            SearchKey::Older(n) => Some(uids_where(&|m| age(m).is_ok_and(|a| a >= *n))),
-            SearchKey::Younger(n) => Some(uids_where(&|m| age(m).map_or(true, |a| a <= *n))),
-            SearchKey::SavedBefore(d) => Some(uids_where(&|m| saved_day(m) < *d)),
-            SearchKey::SavedOn(d) => Some(uids_where(&|m| saved_day(m) == *d)),
-            SearchKey::SavedSince(d) => Some(uids_where(&|m| saved_day(m) >= *d)),
-            _ => None,
+        let written = Cell::new(0usize);
+        let resolved = key.map_relative(&|k| {
+            if k.relative() && written.get() > RESOLVED_RANGES_MAX {
+                return Some(SearchKey::Uids(Vec::new()));
+            }
+            let found = match k {
+                SearchKey::Seq(set) => SearchKey::Uids(sel.seq_to_uid_ranges(set)),
+                SearchKey::UidSet(set) => SearchKey::Uids(sel.uid_ranges(set)),
+                SearchKey::Recent => SearchKey::Uids(recent.clone()),
+                SearchKey::New => {
+                    SearchKey::And(vec![SearchKey::Uids(recent.clone()), SearchKey::Unseen])
+                }
+                SearchKey::Old => SearchKey::Not(Box::new(SearchKey::Uids(recent.clone()))),
+                SearchKey::Older(n) => uids_where(&|m| age(m).is_ok_and(|a| a >= *n)),
+                SearchKey::Younger(n) => uids_where(&|m| age(m).map_or(true, |a| a <= *n)),
+                SearchKey::SavedBefore(d) => uids_where(&|m| saved_day(m) < *d),
+                SearchKey::SavedOn(d) => uids_where(&|m| saved_day(m) == *d),
+                SearchKey::SavedSince(d) => uids_where(&|m| saved_day(m) >= *d),
+                _ => return None,
+            };
+            written.set(written.get().saturating_add(found.range_count()));
+            Some(found)
         });
-        Some((sel.folder.clone(), resolved))
+        if written.get() > RESOLVED_RANGES_MAX {
+            return Resolved::TooCostly;
+        }
+        Resolved::Key(sel.folder.clone(), resolved)
+    }
+
+    /// The bounds of one SEARCH, after the work of looking at the whole mailbox.
+    async fn search_limits(&mut self) -> SearchLimits {
+        let messages = match &self.state {
+            State::Selected(sel) => sel.msgs.len() as u64,
+            _ => 0,
+        };
+        self.work.turn(work::MESSAGE * messages).await;
+        let l = &self.p.limits;
+        SearchLimits {
+            scan_bytes: l.search_scan_bytes_max,
+            work: self.work.left(),
+            mime_depth: l.mime_depth_max,
+            mime_parts: l.mime_parts_max,
+            dateless_sent_at_epoch: self.p.search.dateless_sent_at_epoch,
+        }
     }
 
     /// When the persona says the messages it did not see arrive were saved.
@@ -2576,18 +2788,22 @@ impl Session {
                 .await;
         };
         self.announce_modseq().await?;
-        let criteria: String = key.to_string().chars().take(1024).collect();
-        let Some((folder, resolved)) = self.resolve_key(key) else {
-            return self
-                .send(&p.errors.needs_selected, tag, Values::default())
-                .await;
+        let criteria = criteria_text(&key);
+        let (folder, resolved) = match self.resolve_key(key).await {
+            Resolved::Key(folder, resolved) => (folder, resolved),
+            Resolved::Unselected => {
+                return self
+                    .send(&p.errors.needs_selected, tag, Values::default())
+                    .await;
+            }
+            Resolved::TooCostly => {
+                if save {
+                    self.save_result(Vec::new());
+                }
+                return self.work_refused(tag).await;
+            }
         };
-        let limits = SearchLimits {
-            scan_bytes: p.limits.search_scan_bytes_max,
-            mime_depth: p.limits.mime_depth_max,
-            mime_parts: p.limits.mime_parts_max,
-            dateless_sent_at_epoch: p.search.dateless_sent_at_epoch,
-        };
+        let limits = self.search_limits().await;
         let mut keywords = Vec::new();
         resolved.keywords(&mut keywords, SEARCH_KEYWORDS_MAX);
         let handler = Arc::clone(&self.handler);
@@ -2781,18 +2997,17 @@ impl Session {
                 .await;
         };
         self.announce_modseq().await?;
-        let criteria: String = key.to_string().chars().take(1024).collect();
-        let Some((folder, resolved)) = self.resolve_key(key) else {
-            return self
-                .send(&p.errors.needs_selected, tag, Values::default())
-                .await;
+        let criteria = criteria_text(&key);
+        let (folder, resolved) = match self.resolve_key(key).await {
+            Resolved::Key(folder, resolved) => (folder, resolved),
+            Resolved::Unselected => {
+                return self
+                    .send(&p.errors.needs_selected, tag, Values::default())
+                    .await;
+            }
+            Resolved::TooCostly => return self.work_refused(tag).await,
         };
-        let limits = SearchLimits {
-            scan_bytes: p.limits.search_scan_bytes_max,
-            mime_depth: p.limits.mime_depth_max,
-            mime_parts: p.limits.mime_parts_max,
-            dateless_sent_at_epoch: p.search.dateless_sent_at_epoch,
-        };
+        let limits = self.search_limits().await;
         let mut keywords = Vec::new();
         resolved.keywords(&mut keywords, SEARCH_KEYWORDS_MAX);
         let handler = Arc::clone(&self.handler);
@@ -2856,7 +3071,9 @@ impl Session {
             if need_header {
                 let want = meta.size.min(p.limits.sort_header_bytes_max);
                 read = read.saturating_add(want);
-                if read > p.limits.search_scan_bytes_max {
+                if read > p.limits.search_scan_bytes_max
+                    || !self.work.charge(work::MESSAGE.saturating_add(want)).await
+                {
                     exhausted = true;
                     break;
                 }
@@ -2884,12 +3101,17 @@ impl Session {
             ));
         }
         let matches = u32::try_from(entries.len()).unwrap_or(u32::MAX);
-        let (mut line, ok) = match order {
+        let sorting = matches!(order, Ordering::Sort(..));
+        let empty_thread_space = p.sort.as_ref().is_some_and(|s| s.empty_thread_space);
+        let owned_tag = tag.to_owned();
+        // Ordering the matches takes a moment of its own: it runs where it keeps no other
+        // session waiting.
+        let order_them = move || match order {
             Ordering::Sort(criteria, ret) => {
                 let sorted = sortthread::sort(&mut entries, &criteria);
                 let modseq = highest.filter(|_| modseq_key && !sorted.is_empty());
-                let line = match &ret {
-                    Some(opts) => esort_line(tag, uid, opts, &sorted, modseq),
+                match &ret {
+                    Some(opts) => esort_line(&owned_tag, uid, opts, &sorted, modseq),
                     None => {
                         let mut line = String::from("* SORT");
                         for n in &sorted {
@@ -2902,8 +3124,7 @@ impl Session {
                         }
                         line
                     }
-                };
-                (line, &texts.sort_ok)
+                }
             }
             Ordering::References | Ordering::Refs | Ordering::OrderedSubject => {
                 let threads = match order {
@@ -2912,12 +3133,22 @@ impl Session {
                     _ => sortthread::ordered_subject(&entries),
                 };
                 let mut line = String::from("* THREAD");
-                if !threads.is_empty() || p.sort.as_ref().is_some_and(|s| s.empty_thread_space) {
+                if !threads.is_empty() || empty_thread_space {
                     line.push(' ');
                     line.push_str(&threads);
                 }
-                (line, &texts.thread_ok)
+                line
             }
+        };
+        let Ok(mut line) = tokio::task::spawn_blocking(order_them).await else {
+            return self
+                .send(&p.errors.server_failure, tag, Values::default())
+                .await;
+        };
+        let ok = if sorting {
+            &texts.sort_ok
+        } else {
+            &texts.thread_ok
         };
         line.push_str("\r\n");
         self.queue(line.as_bytes()).await?;
@@ -2934,6 +3165,43 @@ impl Session {
         self.keywords_named(&keywords).await?;
         self.sync(Sync::quick(uid), BTreeMap::new()).await?;
         self.send(ok, tag, Values::default()).await
+    }
+
+    /// The work of taking up each of the messages `uids` of the selected mailbox with all
+    /// its flags, and `named` flags more.
+    fn message_costs(&self, uids: &[u32], named: usize) -> u64 {
+        let State::Selected(sel) = &self.state else {
+            return 0;
+        };
+        let flags: usize = uids
+            .iter()
+            .filter_map(|&u| sel.seq_of(u).and_then(|s| sel.msgs.get(s - 1)))
+            .map(|m| m.flags.len())
+            .sum();
+        let messages = uids.len() as u64;
+        let flags = flags as u64 + messages.saturating_mul(named as u64);
+        work::MESSAGE * messages + work::FLAG.saturating_mul(flags)
+    }
+
+    /// Pays for a step which looks at every message of the selected mailbox and its flags.
+    async fn charge_selected(&mut self) {
+        let cost = match &self.state {
+            State::Selected(sel) => {
+                let flags: usize = sel.msgs.iter().map(|m| m.flags.len()).sum();
+                work::MESSAGE * sel.msgs.len() as u64 + work::FLAG * flags as u64
+            }
+            _ => 0,
+        };
+        self.work.turn(cost).await;
+    }
+
+    /// The answer to a command which spent its work budget.
+    pub(super) async fn work_refused(&mut self, tag: &str) -> R {
+        let p = Arc::clone(&self.p);
+        let detail = format!("{} units of work spent", p.limits.command_work_max);
+        self.anomaly(AnomalyKind::WorkBudgetSpent, detail, None);
+        self.send(&p.errors.server_failure, tag, Values::default())
+            .await
     }
 
     // -----------------------------------------------------------------------------------
@@ -3042,14 +3310,22 @@ impl Session {
             FetchItem::Section { section, .. } => {
                 !section.part.is_empty() || section.text.is_some()
             }
-            FetchItem::Binary { part, .. } | FetchItem::BinarySize(part) => !part.is_empty(),
+            // The whole message too, where the parts inside it are decoded.
+            FetchItem::Binary { part, .. } | FetchItem::BinarySize(part) => {
+                !part.is_empty() || p.fetch.binary_sections
+            }
+            FetchItem::BinarySection { .. } => true,
             FetchItem::Preview | FetchItem::PreviewAs { .. } => true,
             _ => false,
         });
-        if items
-            .iter()
-            .any(|i| matches!(i, FetchItem::Binary { .. } | FetchItem::BinarySize(_)))
-            && !(self.has_cap("BINARY") || self.rev2)
+        if items.iter().any(|i| {
+            matches!(
+                i,
+                FetchItem::Binary { .. }
+                    | FetchItem::BinarySize(_)
+                    | FetchItem::BinarySection { .. }
+            )
+        }) && !(self.has_cap("BINARY") || self.rev2)
         {
             return self
                 .send(&p.errors.syntax_error, tag, Values::default())
@@ -3065,6 +3341,7 @@ impl Session {
                         | FetchItem::Rfc822Text
                         | FetchItem::Section { peek: false, .. }
                         | FetchItem::Binary { peek: false, .. }
+                        | FetchItem::BinarySection { peek: false, .. }
                 )
             });
         if self.selected_is_gone().await {
@@ -3073,10 +3350,18 @@ impl Session {
         let handler = Arc::clone(&self.handler);
         let store = handler.mail_store();
         let principal = self.principal();
+        // FLAGS are answered as the store has them; what the client was last told stays
+        // in the view until the command has said what it asked for, and then it hears of
+        // the change.
+        let mut now = self.flags_now(&folder).await;
         // Messages of the view which another session has removed.
-        let expunged = match &p.fetch.expunged {
-            Some(_) => self.expunged_among(&folder, &uids).await,
-            None => BTreeSet::new(),
+        let expunged: BTreeSet<u32> = match (&p.fetch.expunged, &now, &self.state) {
+            (Some(_), Some(now), State::Selected(sel)) => uids
+                .iter()
+                .copied()
+                .filter(|u| !now.contains_key(u) && !sel.gone.replaced.contains(u))
+                .collect(),
+            _ => BTreeSet::new(),
         };
         let expunged_modseq = match expunged.is_empty() {
             true => 0,
@@ -3101,7 +3386,13 @@ impl Session {
                             && sel
                                 .seq_of(*u)
                                 .and_then(|s| sel.msgs.get(s - 1))
-                                .is_some_and(|m| !m.has_flag("\\Seen"))
+                                .is_some_and(|m| {
+                                    let flags = now.as_ref().and_then(|n| n.get(u));
+                                    !flags
+                                        .unwrap_or(&m.flags)
+                                        .iter()
+                                        .any(|f| f.eq_ignore_ascii_case("\\Seen"))
+                                })
                     })
                     .collect(),
                 _ => Vec::new(),
@@ -3129,8 +3420,12 @@ impl Session {
             {
                 if let State::Selected(sel) = &mut self.state {
                     for (u, f) in &updated {
+                        // A message changed elsewhere stays as the client knows it, so
+                        // that the change is told.
+                        let had = now.as_mut().and_then(|n| n.insert(*u, f.clone()));
                         if let Some(s) = sel.seq_of(*u)
                             && let Some(m) = sel.msgs.get_mut(s - 1)
+                            && had.is_none_or(|had| had == m.flags)
                         {
                             m.flags = f.clone();
                         }
@@ -3161,28 +3456,104 @@ impl Session {
         let mut full = 0u32;
         let mut count = 0u32;
         let mut read_uids: Vec<u32> = Vec::with_capacity(uids.len());
+        // Copies of a message share their octets: what was worked out for one serves the
+        // others.
+        let mut trees: ByOctets<(), Arc<Part>> = ByOctets::new(MESSAGES_REMEMBERED);
+        let mut previews: ByOctets<(), Arc<str>> = ByOctets::new(MESSAGES_REMEMBERED);
+        let mut sizes: ByOctets<Vec<u32>, Option<usize>> = ByOctets::new(SIZES_REMEMBERED);
+        let scan_max = p.limits.preview_scan_bytes_max;
+        // The work budget ran out before every message was answered for.
+        let mut cut = false;
+        // A reply which shows flags comes after the announcing of the keywords other
+        // sessions have brought to the mailbox (captured: `r4-pending-fetch`).
+        let mut about_to_show: Vec<String> = Vec::new();
+        if flags_requested && let (Some(now), State::Selected(sel)) = (&now, &self.state) {
+            let mut met: HashSet<&str> = HashSet::new();
+            for m in &sel.msgs {
+                if let Some(flags) = now.get(&m.uid)
+                    && !flags.shares(&m.flags)
+                {
+                    about_to_show.extend(
+                        flags
+                            .iter()
+                            .filter(|f| !f.starts_with('\\') && met.insert(f.as_str()))
+                            .cloned(),
+                    );
+                }
+            }
+        }
+        if !about_to_show.is_empty() {
+            let lines = self.keyword_update(&[], &about_to_show);
+            self.queue(&lines).await?;
+        }
         for &u in &uids {
             let (seq, mut meta, flags) = match &self.state {
                 State::Selected(sel) => {
                     match sel.seq_of(u).and_then(|s| Some((s, sel.msgs.get(s - 1)?))) {
-                        Some((s, m)) => (s, m.clone(), sel.flags_with_recent(m, &p.flags.order)),
+                        Some((s, m)) => {
+                            let mut m = m.clone();
+                            if let Some(flags) = now.as_ref().and_then(|n| n.get(&u)) {
+                                m.flags = flags.clone();
+                            }
+                            let shown = sel.flags_with_recent(&m, &p.flags.order);
+                            (s, m, shown)
+                        }
                         None => continue,
                     }
                 }
                 _ => break,
             };
-            if let Some(e) = p.fetch.expunged.as_ref().filter(|_| expunged.contains(&u)) {
-                // The flags as last set, which the client may not know yet.
-                let last = store.expunged_state(&principal, &folder, u).await;
-                let flags = match (last, &self.state) {
-                    (Some((last, _)), State::Selected(sel)) => {
-                        meta.flags = last;
-                        sel.flags_with_recent(&meta, &p.flags.order)
-                    }
-                    _ => flags,
+            let cost = work::MESSAGE + work::FLAG * meta.flags.len() as u64;
+            if !self.work.charge(cost).await {
+                cut = true;
+                break;
+            }
+            let replaced =
+                matches!(&self.state, State::Selected(s) if s.gone.replaced.contains(&u));
+            if let Some(e) = p
+                .fetch
+                .expunged
+                .as_ref()
+                .filter(|_| replaced || expunged.contains(&u))
+            {
+                self.work.charge(work::ITEM * items.len() as u64).await;
+                // The flags as last set, which the client may not know yet; a message this
+                // session replaced is as it knew it.
+                let last = match replaced {
+                    true => None,
+                    false => store.expunged_state(&principal, &folder, u).await,
                 };
-                meta.modseq = expunged_modseq;
-                let (line, needed) = expunged_line(seq, &items, &meta, &flags, e, &style);
+                let mut flags = flags;
+                let mut newly_read = false;
+                if let State::Selected(sel) = &mut self.state {
+                    if let Some((last, _)) = last {
+                        meta.flags = last;
+                    }
+                    let seen = meta.has_flag("\\Seen") || sel.gone.read.contains_key(&u);
+                    if sets_seen && !seen && !replaced {
+                        // The change is told after the line, as any other.
+                        let at = expunged_modseq.saturating_add(1);
+                        newly_read = sel.gone.read.insert(u, at).is_none();
+                        sel.gone.seen.remove(&u);
+                    }
+                    if sel.gone.read.contains_key(&u) {
+                        meta.flags = with_seen(&meta.flags);
+                    }
+                    flags = sel.flags_with_recent(&meta, &p.flags.order);
+                }
+                if !replaced {
+                    meta.modseq = expunged_modseq;
+                }
+                let unasked = format!("FLAGS ({flags})");
+                let kept = Kept {
+                    own: replaced.then(|| {
+                        let date = wire::date_time(meta.internal_date, p.fetch.internaldate_day);
+                        (date, meta.size)
+                    }),
+                    unasked: (newly_read && p.fetch.report_implicit_seen && !flags_requested)
+                        .then_some((unasked.as_str(), p.fetch.implicit_seen_first)),
+                };
+                let (line, needed) = expunged_line(seq, &items, &meta, &flags, e, &style, kept);
                 needed_expunged |= needed;
                 self.queue(&line).await?;
                 count = count.saturating_add(1);
@@ -3197,7 +3568,17 @@ impl Session {
             } else {
                 Bytes::new()
             };
-            let top = needs_mime.then(|| mime::parse(&raw, lim));
+            let top: Option<Arc<Part>> = match trees.get(&raw, &()) {
+                _ if !needs_mime => None,
+                Some(t) => Some(t),
+                None => {
+                    let t = parse_apart(&raw, lim).await;
+                    // A charge refused here stops the command before anything is written.
+                    self.work.charge(t.scanned()).await;
+                    trees.put(&raw, (), Arc::clone(&t));
+                    Some(t)
+                }
+            };
             let mut out = format!("* {seq} FETCH (").into_bytes();
             if let Some(&old) = old_modseq.get(&u) {
                 meta.modseq = old;
@@ -3216,6 +3597,48 @@ impl Session {
             // Part of the line has been handed on already.
             let mut begun = false;
             for (i, item) in items.iter().enumerate() {
+                // What the item reads is paid for before it is read.
+                let reads = match (item, top.as_deref()) {
+                    (FetchItem::Envelope, Some(t)) => t.header.len() as u64,
+                    (FetchItem::Body | FetchItem::BodyStructure, Some(t)) => {
+                        fetch::structure_cost(t)
+                    }
+                    (FetchItem::Binary { part, .. }, Some(t)) => match part.is_empty() {
+                        // The whole message is gone through.
+                        true => meta.size,
+                        false => fetch::part_len(t, part, leaf_one),
+                    },
+                    (FetchItem::BinarySection { section, .. }, Some(t)) => {
+                        match section.part.is_empty() {
+                            // The text of the message itself is decoded.
+                            true => t.body.len() as u64,
+                            false => fetch::part_len(t, &section.part, leaf_one),
+                        }
+                    }
+                    (FetchItem::BinarySize(part), Some(t)) => match sizes.get(&raw, part) {
+                        Some(_) => 0,
+                        None if part.is_empty() => meta.size,
+                        None => fetch::part_len(t, part, leaf_one),
+                    },
+                    (FetchItem::Preview | FetchItem::PreviewAs { .. }, Some(_)) => {
+                        match previews.get(&raw, &()) {
+                            Some(_) => 0,
+                            None => raw.len().min(scan_max) as u64,
+                        }
+                    }
+                    (FetchItem::Section { section, .. }, Some(t)) => match &section.text {
+                        Some(SectionText::HeaderFields { fields, .. }) => {
+                            let looked = fetch::fields_looked_at(t, section, leaf_one);
+                            work::ITEM * (looked + fields.len() as u64)
+                        }
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                if !self.work.charge(work::ITEM.saturating_add(reads)).await {
+                    cut = true;
+                    break;
+                }
                 if flags_first && i == ahead {
                     if begun || out.len() > line_start {
                         out.push(b' ');
@@ -3244,10 +3667,7 @@ impl Session {
                         if *lazy && !self.previewed.contains(&(folder.clone(), u)) {
                             out.extend_from_slice(b"NIL");
                         } else {
-                            let text = top
-                                .as_ref()
-                                .map(|t| preview::preview(&raw, t, p.limits.preview_scan_bytes_max))
-                                .unwrap_or_default();
+                            let text = preview_of(&mut previews, &raw, top.as_deref(), scan_max);
                             if !*lazy {
                                 out.extend_from_slice(b"(FUZZY ");
                             }
@@ -3316,12 +3736,47 @@ impl Session {
                         wire::literal(&mut out, &sent_nul(d, p.fetch.nul_sent_as));
                         content_bytes = content_bytes.saturating_add(d.len() as u64);
                     }
-                    FetchItem::Binary { part, partial, .. } => {
-                        out.extend_from_slice(format!("BINARY[{}]", part_path(part)).as_bytes());
-                        let data = match &top {
-                            Some(t) => fetch::binary_bytes(&raw, t, part, leaf_one),
-                            None => Some(Some(std::borrow::Cow::Borrowed(&raw[..]))),
+                    FetchItem::BinarySection {
+                        section,
+                        size: true,
+                        ..
+                    } => {
+                        let n = top
+                            .as_ref()
+                            .and_then(|t| fetch::binary_section(&raw, t, section, leaf_one))
+                            .flatten()
+                            .map_or(0, |d| d.len());
+                        let label = section_label(section, &style);
+                        out.extend_from_slice(format!("BINARY.SIZE[{label}] {n}").as_bytes());
+                    }
+                    FetchItem::Binary { .. } | FetchItem::BinarySection { .. } => {
+                        // The name as echoed, the content, the partial and whether this is
+                        // the whole message.
+                        let (label, data, partial, whole) = match item {
+                            FetchItem::Binary { part, partial, .. } => {
+                                let data = match &top {
+                                    Some(t) => fetch::binary_bytes(
+                                        &raw,
+                                        t,
+                                        part,
+                                        leaf_one,
+                                        p.fetch.binary_sections,
+                                    ),
+                                    None => Some(Some(std::borrow::Cow::Borrowed(&raw[..]))),
+                                };
+                                (part_path(part), data, partial, part.is_empty())
+                            }
+                            FetchItem::BinarySection {
+                                section, partial, ..
+                            } => {
+                                let data = top.as_ref().and_then(|t| {
+                                    fetch::binary_section(&raw, t, section, leaf_one)
+                                });
+                                (section_label(section, &style), data, partial, false)
+                            }
+                            _ => continue,
                         };
+                        out.extend_from_slice(format!("BINARY[{label}]").as_bytes());
                         let data = match (data, p.fetch.missing_section) {
                             (None, MissingSection::Empty) => {
                                 Some(Some(std::borrow::Cow::Borrowed(&[][..])))
@@ -3357,17 +3812,14 @@ impl Session {
                                     wire::literal8(&mut out, slice);
                                 }
                                 content_bytes = content_bytes.saturating_add(slice.len() as u64);
-                                if part.is_empty() && partial.is_none() {
+                                if whole && partial.is_none() {
                                     full = full.saturating_add(1);
                                 }
                             }
                         }
                     }
                     FetchItem::Preview => {
-                        let text = top
-                            .as_ref()
-                            .map(|t| preview::preview(&raw, t, p.limits.preview_scan_bytes_max))
-                            .unwrap_or_default();
+                        let text = preview_of(&mut previews, &raw, top.as_deref(), scan_max);
                         out.extend_from_slice(b"PREVIEW ");
                         let st = self.string_style();
                         wire::string(&mut out, text.as_bytes(), st);
@@ -3375,19 +3827,33 @@ impl Session {
                         content_bytes = content_bytes.saturating_add(text.len() as u64);
                     }
                     FetchItem::BinarySize(part) => {
-                        let data = match &top {
-                            Some(t) => fetch::binary_bytes(&raw, t, part, leaf_one),
-                            None => Some(Some(std::borrow::Cow::Borrowed(&raw[..]))),
-                        };
-                        let n = match data {
-                            Some(Some(d)) => d.len(),
-                            Some(None) => {
-                                unknown_cte = true;
-                                no_value = p.fetch.unknown_cte_omits_item;
-                                0
+                        // `None`: the transfer encoding is not one the engine removes.
+                        let size = match sizes.get(&raw, part) {
+                            Some(size) => size,
+                            None => {
+                                let data = match &top {
+                                    Some(t) => fetch::binary_bytes(
+                                        &raw,
+                                        t,
+                                        part,
+                                        leaf_one,
+                                        p.fetch.binary_sections,
+                                    ),
+                                    None => Some(Some(std::borrow::Cow::Borrowed(&raw[..]))),
+                                };
+                                let size = match data {
+                                    Some(data) => data.map(|d| d.len()),
+                                    None => Some(0),
+                                };
+                                sizes.put(&raw, part.clone(), size);
+                                size
                             }
-                            None => 0,
                         };
+                        let n = size.unwrap_or_else(|| {
+                            unknown_cte = true;
+                            no_value = p.fetch.unknown_cte_omits_item;
+                            0
+                        });
                         out.extend_from_slice(
                             format!("BINARY.SIZE[{}] {n}", part_path(part)).as_bytes(),
                         );
@@ -3440,17 +3906,25 @@ impl Session {
                 if no_value {
                     out.truncate(before_item);
                 }
+                // What was written is part of what the command costs.
+                let written = out.len().saturating_sub(before_item);
+                self.work.charge(written as u64).await;
                 // A command may ask for the same large part many times: what is ready is
                 // handed on, so that a line costs no more memory than its largest item.
-                if matches!(item, FetchItem::Binary { .. } | FetchItem::BinarySize(_)) {
-                    tokio::task::yield_now().await;
-                }
                 if out.len() > FETCH_LINE_CHUNK {
                     self.queue(&out).await?;
                     out.clear();
                     line_start = 0;
                     begun = true;
                 }
+            }
+            if cut {
+                // The line is closed where it stands; one with nothing in it is left out.
+                if begun || out.len() > line_start {
+                    out.extend_from_slice(b")\r\n");
+                    self.queue(&out).await?;
+                }
+                break;
             }
             // A line with nothing to show says whose it is.
             if !begun && out.len() == line_start {
@@ -3518,6 +3992,9 @@ impl Session {
             ..Sync::quick(uid)
         };
         self.sync(how, BTreeMap::new()).await?;
+        if cut {
+            return self.work_refused(tag).await;
+        }
         if needed_expunged && let Some(e) = &p.fetch.expunged {
             return self.send(&e.ok, tag, Values::default()).await;
         }
@@ -3581,10 +4058,28 @@ impl Session {
             .into_iter()
             .filter(|f| f != "\\Recent")
             .collect();
+        // What the change will read and write is counted before it is made.
+        let cost = self.message_costs(&uids, flags.len());
+        self.work.turn(cost).await;
+        // What the messages have now, and which of them were changed elsewhere since the
+        // client was told of them: those are answered for, whatever the STORE does.
+        let now = self.flags_now(&folder).await.unwrap_or_default();
+        let pending: HashSet<u32> = match &self.state {
+            State::Selected(sel) => uids
+                .iter()
+                .copied()
+                .filter(|&u| {
+                    let told = sel.seq_of(u).and_then(|s| sel.msgs.get(s - 1));
+                    told.zip(now.get(&u))
+                        .is_some_and(|(m, flags)| m.flags != *flags)
+                })
+                .collect(),
+            _ => HashSet::new(),
+        };
         // RFC 7162 §3.1.3: messages changed after UNCHANGEDSINCE are left alone and listed.
         let mut failed: Vec<u32> = Vec::new();
-        let mut before: Vec<(u32, u64)> = Vec::new();
-        let mut old_flags: Vec<(u32, Vec<String>)> = Vec::new();
+        let mut before: HashMap<u32, u64> = HashMap::new();
+        let mut old_flags: HashMap<u32, Vec<String>> = HashMap::new();
         if let State::Selected(sel) = &self.state {
             before = uids
                 .iter()
@@ -3598,17 +4093,14 @@ impl Session {
                     .iter()
                     .filter_map(|&u| {
                         let m = sel.seq_of(u).and_then(|s| sel.msgs.get(s - 1))?;
-                        Some((u, sorted_flags(&m.flags)))
+                        Some((u, sorted_flags(now.get(&u).unwrap_or(&m.flags))))
                     })
                     .collect();
             }
             if let Some(n) = unchanged_since {
-                let (keep, fail): (Vec<u32>, Vec<u32>) = uids.iter().partition(|&&u| {
-                    before
-                        .iter()
-                        .find(|(x, _)| *x == u)
-                        .is_some_and(|(_, m)| *m <= n)
-                });
+                let (keep, fail): (Vec<u32>, Vec<u32>) = uids
+                    .iter()
+                    .partition(|&&u| before.get(&u).is_some_and(|m| *m <= n));
                 uids = keep;
                 failed = fail;
             }
@@ -3631,24 +4123,26 @@ impl Session {
         if nothing {
             return self.send_mb(Self::denial(&p, rights), tag, &folder).await;
         }
-        // REPLACE with partial rights keeps the protected flags of each message.
+        // REPLACE with partial rights keeps the protected flags of each message; messages
+        // which keep the same ones are changed together.
         let per_message: Vec<(Vec<u32>, Vec<String>)> =
             if op == FlagOp::Replace && !rights.all_flags() {
-                uids.iter()
-                    .map(|&u| {
-                        let kept = match &self.state {
-                            State::Selected(sel) => sel
-                                .seq_of(u)
-                                .and_then(|s| sel.msgs.get(s - 1))
-                                .map(|m| m.flags.as_slice())
-                                .unwrap_or_default(),
-                            _ => &[],
-                        };
-                        let mut new = allowed.clone();
-                        new.extend(kept.iter().filter(|f| !rights.may_change(f)).cloned());
-                        (vec![u], new)
-                    })
-                    .collect()
+                let mut groups: BTreeMap<Vec<String>, Vec<u32>> = BTreeMap::new();
+                for &u in &uids {
+                    let kept = match (now.get(&u), &self.state) {
+                        (Some(flags), _) => &**flags,
+                        (None, State::Selected(sel)) => sel
+                            .seq_of(u)
+                            .and_then(|s| sel.msgs.get(s - 1))
+                            .map(|m| &*m.flags)
+                            .unwrap_or_default(),
+                        _ => &[],
+                    };
+                    let mut new = allowed.clone();
+                    new.extend(kept.iter().filter(|f| !rights.may_change(f)).cloned());
+                    groups.entry(new).or_default().push(u);
+                }
+                groups.into_iter().map(|(new, uids)| (uids, new)).collect()
             } else {
                 vec![(uids.clone(), allowed)]
             };
@@ -3657,6 +4151,8 @@ impl Session {
             if targets.is_empty() {
                 continue;
             }
+            // Each change reads the list of keywords of the mailbox.
+            self.work.turn(work::MESSAGE).await;
             match handler
                 .mail_store()
                 .set_flags(&principal, &folder, targets, op, new, allow_new)
@@ -3682,27 +4178,39 @@ impl Session {
         // A message which was removed but not yet announced is answered for from the view.
         if p.fetch.expunged.is_some() {
             let store = handler.mail_store();
+            let group_of: HashMap<u32, usize> = per_message
+                .iter()
+                .enumerate()
+                .flat_map(|(i, (targets, _))| targets.iter().map(move |&u| (u, i)))
+                .collect();
             for u in self.expunged_among(&folder, &uids).await {
                 let last = store.expunged_state(&principal, &folder, u).await;
-                let Some((_, new)) = per_message.iter().find(|(t, _)| t.contains(&u)) else {
+                let Some((_, new)) = group_of.get(&u).and_then(|&i| per_message.get(i)) else {
                     continue;
                 };
+                let named: HashSet<String> = new.iter().map(|f| f.to_ascii_lowercase()).collect();
+                self.work.turn(work::FLAG * named.len() as u64).await;
                 if let State::Selected(sel) = &mut self.state {
                     sel.take_last(u, last);
                     if let Some(m) = sel.seq_of(u).and_then(|s| sel.msgs.get_mut(s - 1)) {
-                        match op {
-                            FlagOp::Replace => m.flags = new.clone(),
+                        let flags = match op {
+                            FlagOp::Replace => new.clone(),
                             FlagOp::Add => {
-                                for f in new {
-                                    if !m.has_flag(f) {
-                                        m.flags.push(f.clone());
-                                    }
-                                }
+                                let had: HashSet<String> =
+                                    m.flags.iter().map(|f| f.to_ascii_lowercase()).collect();
+                                let added = new
+                                    .iter()
+                                    .filter(|f| !had.contains(&f.to_ascii_lowercase()));
+                                m.flags.iter().chain(added).cloned().collect()
                             }
                             FlagOp::Remove => m
                                 .flags
-                                .retain(|x| !new.iter().any(|f| f.eq_ignore_ascii_case(x))),
-                        }
+                                .iter()
+                                .filter(|x| !named.contains(&x.to_ascii_lowercase()))
+                                .cloned()
+                                .collect(),
+                        };
+                        m.flags = flags.into();
                         updated.push((u, m.flags.clone()));
                     }
                 }
@@ -3720,11 +4228,13 @@ impl Session {
                 };
                 if silent {
                     // With CONDSTORE the new mod-sequence is reported even for .SILENT.
-                    let moved = before.iter().any(|(x, old)| x == u && *old != m.modseq);
+                    let moved = before.get(u).is_some_and(|old| *old != m.modseq);
                     // RFC 7162 §3.1.3: a conditional store always reports the MODSEQ (some
                     // products stay silent about what they did not change).
                     let conditional = unchanged_since.is_some() && !p.store.unchanged_silent;
-                    if self.condstore && (moved || conditional) {
+                    if pending.contains(u) {
+                        lines.insert(seq, self.update_items(sel, m, with_uid));
+                    } else if self.condstore && (moved || conditional) {
                         let body = format!("MODSEQ ({})", m.modseq);
                         lines.insert(seq, self.with_uid(body, *u, with_uid));
                     }
@@ -3732,9 +4242,10 @@ impl Session {
                     continue;
                 }
                 if p.store.unchanged_silent
+                    && !pending.contains(u)
                     && old_flags
-                        .iter()
-                        .any(|(x, old)| x == u && *old == sorted_flags(&m.flags))
+                        .get(u)
+                        .is_some_and(|old| *old == sorted_flags(&m.flags))
                 {
                     continue;
                 }
@@ -3872,6 +4383,8 @@ impl Session {
             self.sync(how, BTreeMap::new()).await?;
             return self.send_mb(r, tag, &shown).await;
         }
+        let cost = self.message_costs(&uids, 0);
+        self.work.turn(cost).await;
         let res = if is_move {
             store.move_messages(&principal, &folder, &uids, &to).await
         } else {
@@ -3886,27 +4399,29 @@ impl Session {
         };
         // Flags the user may not set in the destination are not carried over.
         if !target.all_flags() {
-            let strip: Vec<(u32, Vec<String>)> = match &self.state {
-                State::Selected(sel) => r
-                    .mapping
-                    .iter()
-                    .filter_map(|&(s, d)| {
-                        let m = sel.seq_of(s).and_then(|n| sel.msgs.get(n - 1))?;
-                        let lost: Vec<String> = m
-                            .flags
-                            .iter()
-                            .filter(|f| !target.may_change(f))
-                            .cloned()
-                            .collect();
-                        (!lost.is_empty()).then_some((d, lost))
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            for (uid, lost) in strip {
+            // Copies which lose the same flags lose them together.
+            let mut strip: BTreeMap<Vec<String>, Vec<u32>> = BTreeMap::new();
+            if let State::Selected(sel) = &self.state {
+                for &(s, d) in &r.mapping {
+                    let Some(m) = sel.seq_of(s).and_then(|n| sel.msgs.get(n - 1)) else {
+                        continue;
+                    };
+                    let lost: Vec<String> = m
+                        .flags
+                        .iter()
+                        .filter(|f| !target.may_change(f))
+                        .cloned()
+                        .collect();
+                    if !lost.is_empty() {
+                        strip.entry(lost).or_default().push(d);
+                    }
+                }
+            }
+            for (lost, uids) in strip {
+                self.work.turn(work::MESSAGE).await;
                 // Best effort: the copy itself has been made.
                 let _ = store
-                    .set_flags(&principal, &to, &[uid], FlagOp::Remove, &lost, true)
+                    .set_flags(&principal, &to, &uids, FlagOp::Remove, &lost, true)
                     .await;
             }
         }
@@ -4128,9 +4643,14 @@ impl Session {
                 uids: uid_ranges(&gone, EVENT_RANGES),
             });
         }
-        // This session removed it: there are no last flags to report.
+        // This session removed it: there are no last flags to report. Until the client is
+        // told that a message of the selected mailbox has gone, it goes on showing what was
+        // known of it.
         if let State::Selected(sel) = &mut self.state {
-            sel.seen_gone.extend(gone.iter().copied());
+            sel.gone.seen.extend(gone.iter().copied());
+            if !crate::store::same_folder(&folder, into) {
+                sel.gone.replaced.extend(gone.iter().copied());
+            }
         }
         // Where the new message went into the selected mailbox the client is told at once,
         // otherwise with whatever next may report it.
@@ -4323,6 +4843,7 @@ impl Session {
                 None
             };
             received.push((part.clone(), kept, sha256, got));
+            self.work.turn(work::MESSAGE.saturating_add(got)).await;
             if !rest.too_long && tail.is_empty() {
                 break;
             }
@@ -4330,7 +4851,7 @@ impl Session {
             let refused = match &next {
                 None => true,
                 Some(n) => {
-                    count >= p.limits.literals_per_command
+                    count >= p.limits.messages_per_append()
                         || n.size > p.limits.append_max
                         || !self.append_part_allowed(n)
                 }
@@ -4387,14 +4908,7 @@ impl Session {
                     .into_iter()
                     .filter(|f| f != "\\Recent" && rights.may_change(f))
                     .collect(),
-                internal_date: part.date.as_ref().map_or(now, |(d, _)| MailDate {
-                    unix: d.unix,
-                    offset_minutes: if p.append.dates_in_server_zone {
-                        offset
-                    } else {
-                        d.offset_minutes
-                    },
-                }),
+                internal_date: kept_date(&p, part.date.as_ref().map(|(d, _)| *d), now, offset),
                 message: Bytes::from(bytes),
             });
         }
@@ -4483,7 +4997,7 @@ impl Session {
             literal8: s.literal8,
             utf8: s.utf8,
         };
-        for _ in 0..p.limits.literals_per_command.max(1) {
+        for _ in 0..p.limits.messages_per_append().max(1) {
             if part.size > p.limits.append_max {
                 self.anomaly(
                     AnomalyKind::OversizedLiteral,
@@ -4493,6 +5007,7 @@ impl Session {
                 return self.drain(part.size).await;
             }
             let (_, sha256, got) = self.receive_append(&folder, &part, tag, 0).await?;
+            self.work.turn(work::MESSAGE.saturating_add(got)).await;
             self.event(Self::appended_event(&folder, &part, got, &sha256, false));
             let secs = self.command_secs();
             let rest = self
@@ -4754,6 +5269,72 @@ fn sorted_flags(flags: &[String]) -> Vec<String> {
     let mut out = flags.to_vec();
     out.sort_unstable();
     out
+}
+
+/// UID ranges the session-relative keys of one SEARCH may be written out as.
+const RESOLVED_RANGES_MAX: usize = 1 << 20;
+/// Characters of the criteria of a SEARCH kept in its event.
+const CRITERIA_MAX: usize = 1024;
+
+/// What [`Session::resolve_key`] made of a key.
+enum Resolved {
+    Key(String, SearchKey),
+    Unselected,
+    TooCostly,
+}
+
+/// The criteria as the event of a SEARCH shows them; formatting stops at its bound.
+fn criteria_text(key: &SearchKey) -> String {
+    struct Bounded(String, usize);
+    impl std::fmt::Write for Bounded {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            for c in s.chars() {
+                if self.1 == 0 {
+                    return Err(std::fmt::Error);
+                }
+                self.1 -= 1;
+                self.0.push(c);
+            }
+            Ok(())
+        }
+    }
+    let mut out = Bounded(String::new(), CRITERIA_MAX);
+    // An error here only says that the text is cut.
+    let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{key}"));
+    out.0
+}
+
+/// Messages above this size are parsed away from the tasks which serve sessions.
+const PARSE_APART: usize = 256 * 1024;
+/// Messages whose tree and preview one FETCH keeps.
+const MESSAGES_REMEMBERED: usize = 16;
+/// Decoded sizes one FETCH keeps.
+const SIZES_REMEMBERED: usize = 128;
+
+async fn parse_apart(raw: &Bytes, limits: MimeLimits) -> Arc<Part> {
+    if raw.len() > PARSE_APART {
+        let owned = raw.clone();
+        let parsed = tokio::task::spawn_blocking(move || mime::parse(&owned, limits)).await;
+        if let Ok(part) = parsed {
+            return Arc::new(part);
+        }
+    }
+    Arc::new(mime::parse(raw, limits))
+}
+
+fn preview_of(
+    kept: &mut ByOctets<(), Arc<str>>,
+    raw: &Bytes,
+    top: Option<&Part>,
+    scan_max: usize,
+) -> Arc<str> {
+    if let Some(text) = kept.get(raw, &()) {
+        return text;
+    }
+    let text = top.map(|t| preview::preview(raw, t, scan_max));
+    let text: Arc<str> = text.unwrap_or_default().into();
+    kept.put(raw, (), Arc::clone(&text));
+    text
 }
 
 #[cfg(test)]

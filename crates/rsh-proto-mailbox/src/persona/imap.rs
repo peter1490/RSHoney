@@ -100,6 +100,9 @@ pub(crate) const ARGUMENT_REASONS: &[&str] = &[
     "partial_end",
     "partial_unclosed",
     "partial_trailing",
+    "section_trailing",
+    "missing_charset",
+    "invalid_qresync",
     "invalid_date",
     "no_arguments",
     "missing_message_size",
@@ -250,6 +253,20 @@ pub struct ImapNotify {
     /// (otherwise by name).
     #[serde(default)]
     pub status_inbox_first: bool,
+    /// `NOTIFY SET STATUS` which asks for FlagChange enables CONDSTORE, so that its STATUS
+    /// lines carry HIGHESTMODSEQ.
+    #[serde(default)]
+    pub status_flag_change_enables_condstore: bool,
+    /// Items of the STATUS which tells a change, where the product does not follow RFC 5465
+    /// §5: the first one about a mailbox the client was given no status of has MESSAGES,
+    /// UIDNEXT, UIDVALIDITY and UNSEEN; later ones MESSAGES, UIDNEXT and UNSEEN for messages
+    /// which came or went, UNSEEN for `\Seen`, and nothing for other flags; HIGHESTMODSEQ
+    /// goes with each once CONDSTORE is on.
+    #[serde(default)]
+    pub full_first_status: bool,
+    /// The first such line about INBOX is written twice (needs `full_first_status`).
+    #[serde(default)]
+    pub inbox_first_change_twice: bool,
     /// More mailboxes than `limits.notify_mailboxes_max`.
     pub too_complex: ImapReply,
 }
@@ -697,6 +714,18 @@ pub struct ImapLimits {
     pub literal_max: u64,
     /// Literals per command.
     pub literals_per_command: u32,
+    /// Messages one APPEND brings (MULTIAPPEND); `literals_per_command` when not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiappend_messages_max: Option<u32>,
+    /// Work one command may do before the engine gives it up, in units of about one octet
+    /// looked at: a message taken up, a search key, a FETCH item and a flag count some units
+    /// more. Within it, a long command lets other sessions run at every 65536 units.
+    #[serde(default = "default_command_work")]
+    pub command_work_max: u64,
+    /// Characters of a value a client sent (a mailbox name, an argument) which a reply
+    /// repeats.
+    #[serde(default = "default_echo_chars")]
+    pub echo_chars_max: u32,
     /// Largest APPEND message (`{limit}` in `append.too_big`).
     pub append_max: u64,
     /// Ranges in one sequence set.
@@ -752,6 +781,14 @@ pub struct ImapLimits {
     pub session: SessionLimits,
 }
 
+impl ImapLimits {
+    /// Messages one APPEND brings.
+    pub(crate) fn messages_per_append(&self) -> u32 {
+        self.multiappend_messages_max
+            .unwrap_or(self.literals_per_command)
+    }
+}
+
 /// Timers, in seconds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -794,6 +831,10 @@ pub struct CommandStates {
 pub struct OverLongLine {
     /// The response (use `close` to disconnect).
     pub reply: ImapReply,
+    /// The response where the line is one of many words, not one long argument, when the
+    /// product says that differently.
+    #[serde(default)]
+    pub many_words: Option<ImapReply>,
     /// Prefix it with the command's tag when one could be read; otherwise `*`.
     pub tagged: bool,
 }
@@ -1194,6 +1235,14 @@ fn default_list_patterns() -> usize {
 
 fn default_preview_scan_bytes() -> usize {
     1 << 20
+}
+
+fn default_echo_chars() -> u32 {
+    crate::template::ECHO_CHARS as u32
+}
+
+fn default_command_work() -> u64 {
+    1 << 30
 }
 
 fn default_acl_entries() -> usize {
@@ -1607,6 +1656,10 @@ pub struct ImapFetch {
     /// BINARY data is always a literal8 (`~{n}`), not only when it holds a NUL.
     #[serde(default)]
     pub binary_literal8: bool,
+    /// The BINARY items also take `HEADER`, `TEXT` and `MIME`; `TEXT` of a message which is
+    /// not a multipart has its transfer encoding removed.
+    #[serde(default)]
+    pub binary_sections: bool,
     /// An item which takes no argument (`FLAGS`, `UID`, `ENVELOPE`, …) and is asked for
     /// twice is answered once. Sections, BINARY items and previews are answered as asked.
     #[serde(default)]
@@ -1821,11 +1874,24 @@ pub struct ImapAppend {
     /// (`date_format.utc_offset_minutes`), not in the zone it was written in.
     #[serde(default)]
     pub dates_in_server_zone: bool,
+    /// Instants of INTERNALDATE the product keeps; absent: any.
+    #[serde(default)]
+    pub internaldate_kept: Option<DateRange>,
     /// The command is judged as it is read: mailbox, then flags, then date, then size, and a
     /// fault answers at once without reading the literal, whose bytes a client that sends
     /// them uninvited will see taken as commands.
     #[serde(default)]
     pub judged_before_literal: bool,
+}
+
+/// A range of instants, in seconds since 1970.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DateRange {
+    /// Earlier dates are stored as this one.
+    pub from: i64,
+    /// This date and later ones are stored as the time of the APPEND.
+    pub before: i64,
 }
 
 /// Periodic untagged response during IDLE.
@@ -2113,7 +2179,30 @@ impl ImapPersona {
             1,
             4096,
         )?;
+        if let Some(n) = l.multiappend_messages_max {
+            check_range("limits.multiappend_messages_max", u64::from(n), 1, 4096)?;
+        }
+        check_range(
+            "limits.command_work_max",
+            l.command_work_max,
+            1 << 16,
+            1 << 40,
+        )?;
         check_range("limits.append_max", l.append_max, 1, 1 << 30)?;
+        if let Some(r) = self.append.internaldate_kept
+            && r.from >= r.before
+        {
+            return Err(perr(
+                "append.internaldate_kept",
+                "`from` must be before `before`",
+            ));
+        }
+        check_range(
+            "limits.echo_chars_max",
+            u64::from(l.echo_chars_max),
+            16,
+            1 << 20,
+        )?;
         check_range(
             "limits.sequence_ranges_max",
             l.sequence_ranges_max as u64,
@@ -2465,6 +2554,9 @@ impl ImapPersona {
             }
             if let Some(o) = &n.over_long_line {
                 f("not_authenticated.over_long_line", o.tagged, &o.reply);
+                if let Some(r) = &o.many_words {
+                    f("not_authenticated.over_long_line", o.tagged, r);
+                }
             }
             for r in n.argument_errors.values() {
                 f("not_authenticated.argument_errors", true, r);
@@ -2597,6 +2689,13 @@ impl ImapPersona {
         }
         if let Some(r) = &e.empty_line {
             f("errors.empty_line", false, r);
+        }
+        if let Some(r) = &e.over_long_line.many_words {
+            f(
+                "errors.over_long_line.many_words",
+                e.over_long_line.tagged,
+                r,
+            );
         }
         if let ViolationAction::Reject { reply } = &self.literals.nonsync_unadvertised {
             f("literals.nonsync_unadvertised.reply", true, reply);

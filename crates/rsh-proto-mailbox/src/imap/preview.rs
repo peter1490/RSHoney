@@ -8,6 +8,8 @@
 
 use std::borrow::Cow;
 
+use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_874, WINDOWS_1254};
+
 use super::entities::ENTITIES;
 use crate::mime::Part;
 
@@ -171,9 +173,9 @@ impl Snippet {
     }
 }
 
-/// The body of a part as text: transfer encoding removed, charset read as ISO-8859-1 or
-/// UTF-8. Only the first `scan_max` bytes of the body are read.
-fn decoded<'r>(raw: &'r [u8], part: &Part, scan_max: usize) -> Cow<'r, str> {
+/// The body of a part as text: transfer encoding removed, then the charset converted. Only
+/// the first `scan_max` bytes of the body are read.
+fn decoded(raw: &[u8], part: &Part, scan_max: usize) -> String {
     let body = raw.get(part.body.clone()).unwrap_or(&[]);
     let body = body.get(..scan_max).unwrap_or(body);
     let cte = part
@@ -184,26 +186,112 @@ fn decoded<'r>(raw: &'r [u8], part: &Part, scan_max: usize) -> Cow<'r, str> {
                 .to_ascii_lowercase()
         })
         .unwrap_or_default();
-    let bytes: Cow<'r, [u8]> = match cte.as_str() {
+    let bytes: Cow<'_, [u8]> = match cte.as_str() {
         "base64" => Cow::Owned(crate::mime::decode_base64(body)),
         "quoted-printable" => Cow::Owned(crate::mime::decode_qp(body)),
         _ => Cow::Borrowed(body),
     };
-    let charset = part
-        .ctype
-        .param("charset")
-        .unwrap_or(b"")
-        .to_ascii_lowercase();
-    if matches!(
-        charset.as_slice(),
-        b"iso-8859-1" | b"latin1" | b"windows-1252" | b"iso-8859-15"
-    ) {
-        return Cow::Owned(bytes.iter().map(|&b| char::from(b)).collect());
+    text_of(part.ctype.param("charset").unwrap_or(b""), &bytes)
+}
+
+/// Names of ISO-8859-1, which the Encoding Standard reads as windows-1252.
+const LATIN_1: [&str; 10] = [
+    "iso-8859-1",
+    "iso8859-1",
+    "iso88591",
+    "iso_8859-1",
+    "iso_8859-1:1987",
+    "latin1",
+    "l1",
+    "cp819",
+    "ibm819",
+    "iso-ir-100",
+];
+/// Names of ISO-8859-11, which the Encoding Standard reads as windows-874.
+const LATIN_THAI: [&str; 3] = ["iso-8859-11", "iso8859-11", "iso885911"];
+/// Names of ISO-8859-9, which the Encoding Standard reads as windows-1254.
+const LATIN_5: [&str; 7] = [
+    "iso-8859-9",
+    "iso8859-9",
+    "iso_8859-9",
+    "latin5",
+    "l5",
+    "iso-ir-148",
+    "iso_8859-9:1989",
+];
+
+/// `bytes` of the charset `label` as the reference converts them (captured: `r4-preview-*`).
+/// The labels are those of the Encoding Standard, which `SEARCH` takes too, read as the
+/// reference's converter reads them where the two differ: ISO-8859-1, -9 and -11 keep
+/// their control characters, a byte a windows code page does not define is unreadable, and
+/// `UTF-16` without a byte order mark is little-endian. A name nothing knows is read as
+/// UTF-8. Unreadable bytes which follow each other make one U+FFFD.
+fn text_of(label: &[u8], bytes: &[u8]) -> String {
+    let label = String::from_utf8_lossy(label).trim().to_ascii_lowercase();
+    let label = label.as_str();
+    if LATIN_1.contains(&label) {
+        return bytes.iter().map(|&b| char::from(b)).collect();
     }
-    match bytes {
-        Cow::Borrowed(b) => String::from_utf8_lossy(b),
-        Cow::Owned(v) => Cow::Owned(String::from_utf8_lossy(&v).into_owned()),
+    let (encoding, bytes) = match label {
+        // ASCII is read as UTF-8, as is a text which names nothing.
+        "" | "us-ascii" | "ascii" | "ansi_x3.4-1968" => (UTF_8, bytes),
+        "utf-16" => match bytes {
+            [0xfe, 0xff, rest @ ..] => (UTF_16BE, rest),
+            [0xff, 0xfe, rest @ ..] => (UTF_16LE, rest),
+            _ => (UTF_16LE, bytes),
+        },
+        _ => (
+            Encoding::for_label(label.as_bytes()).unwrap_or(UTF_8),
+            bytes,
+        ),
+    };
+    // The single-byte sets whose C1 controls stay, and the page read for the other bytes.
+    let keeps_c1 = if LATIN_5.contains(&label) {
+        Some(WINDOWS_1254)
+    } else if LATIN_THAI.contains(&label) {
+        Some(WINDOWS_874)
+    } else {
+        None
+    };
+    // Where a control character of the C1 range can only stand for a byte nothing defines.
+    let undefined = encoding != UTF_8
+        && encoding != UTF_16LE
+        && encoding != UTF_16BE
+        && !encoding.name().starts_with("ISO-8859");
+    let text = if let Some(page) = keeps_c1 {
+        let decode = |b: u8| match b {
+            0x80..=0x9f => char::from(b),
+            _ => page
+                .decode_without_bom_handling(&[b])
+                .0
+                .chars()
+                .next()
+                .unwrap_or(char::REPLACEMENT_CHARACTER),
+        };
+        return bytes.iter().map(|&b| decode(b)).collect();
+    } else if label == "tis-620" && encoding == WINDOWS_874 {
+        // TIS-620 has nothing below 0xA0 but ASCII.
+        let marked: Vec<u8> = bytes
+            .iter()
+            .map(|&b| if (0x80..=0x9f).contains(&b) { 0xff } else { b })
+            .collect();
+        encoding.decode_without_bom_handling(&marked).0.into_owned()
+    } else {
+        encoding.decode_without_bom_handling(bytes).0.into_owned()
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut unreadable = false;
+    for c in text.chars() {
+        let bad =
+            c == char::REPLACEMENT_CHARACTER || undefined && ('\u{80}'..='\u{9f}').contains(&c);
+        if !bad {
+            out.push(c);
+        } else if !unreadable {
+            out.push(char::REPLACEMENT_CHARACTER);
+        }
+        unreadable = bad;
     }
+    out
 }
 
 /// Where the reducer is in an HTML document.
@@ -552,6 +640,33 @@ mod tests {
         let top = parse(raw.as_bytes(), LIM);
         assert_eq!(preview(raw.as_bytes(), &top, 50), "");
         assert_eq!(preview(raw.as_bytes(), &top, 1000), "tail");
+    }
+
+    /// Text of other charsets than UTF-8 is converted (captured: `r4-preview-*`).
+    #[test]
+    fn converts_the_charset_of_the_part() {
+        let of_charset = |charset: &str, body: &[u8]| {
+            let mut m = format!("Content-Type: text/plain; charset={charset}\r\n\r\n").into_bytes();
+            m.extend_from_slice(body);
+            preview(&m, &parse(&m, LIM), 1 << 20)
+        };
+        assert_eq!(
+            of_charset("windows-1251", b"\xcf\xf0\xe8\xe2\xe5\xf2 \xec\xe8\xf0"),
+            "\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442} \u{43c}\u{438}\u{440}"
+        );
+        assert_eq!(
+            of_charset("windows-1252", b"5 \x80 \x93ok\x94"),
+            "5 \u{20ac} \u{201c}ok\u{201d}"
+        );
+        assert_eq!(of_charset("iso-8859-15", b"\xa4"), "\u{20ac}");
+        assert_eq!(of_charset("iso-8859-1", b"a\x80b"), "a\u{80}b");
+        assert_eq!(of_charset("iso-8859-11", b"a\x80\xa1"), "a\u{80}\u{e01}");
+        assert_eq!(
+            of_charset("ANSI_X3.4-1968", b"a \xff\xfe b"),
+            "a \u{fffd} b"
+        );
+        assert_eq!(of_charset("utf-16", b"h\0i\0"), "hi");
+        assert_eq!(of_charset("no-such-charset", b"a\xc3\xa9"), "a\u{e9}");
     }
 
     #[test]

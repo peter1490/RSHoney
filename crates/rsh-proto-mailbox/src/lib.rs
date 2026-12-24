@@ -43,6 +43,7 @@ mod sortthread;
 mod store;
 mod stream;
 mod template;
+mod work;
 
 use rsh_base::TlsSummary;
 use serde::{Deserialize, Serialize};
@@ -59,7 +60,7 @@ pub use penalty::LoginPenalties;
 pub use persona::*;
 pub use search::{SearchKey, SeqNum, SeqSet, matches as search_matches};
 pub use store::{
-    AccountHistory, Acl, Annotations, AppendMessage, AppendResult, CopyResult, FlagUpdates,
+    AccountHistory, Acl, Annotations, AppendMessage, AppendResult, CopyResult, FlagUpdates, Flags,
     FolderHistory, FolderInfo, FolderSeed, FolderSnapshot, FolderStatus, MailDate, MailStore,
     MailboxSeed, MemoryStore, MessageMeta, MessageSeed, SearchLimits, SearchOutcome, StoreError,
     StoreLimits, StoreResult, StoreSeed,

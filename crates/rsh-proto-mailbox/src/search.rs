@@ -4,6 +4,8 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use std::sync::Arc;
+
 use crate::mime::{self, Part};
 use crate::store::{MessageMeta, SearchLimits};
 
@@ -274,6 +276,66 @@ impl SearchKey {
         }
     }
 
+    /// Whether the key itself is relative to a session and has to be resolved.
+    pub(crate) fn relative(&self) -> bool {
+        matches!(
+            self,
+            Self::Seq(_)
+                | Self::UidSet(_)
+                | Self::Recent
+                | Self::New
+                | Self::Old
+                | Self::Older(_)
+                | Self::Younger(_)
+                | Self::SavedBefore(_)
+                | Self::SavedOn(_)
+                | Self::SavedSince(_)
+        )
+    }
+
+    /// How many keys anywhere in this one are relative to a session.
+    pub(crate) fn relative_keys(&self) -> u64 {
+        match self {
+            Self::Not(k) => k.relative_keys(),
+            Self::Or(a, b) => a.relative_keys().saturating_add(b.relative_keys()),
+            Self::And(v) => v.iter().fold(0, |n, k| n.saturating_add(k.relative_keys())),
+            key => u64::from(key.relative()),
+        }
+    }
+
+    /// UID ranges the key holds.
+    pub(crate) fn range_count(&self) -> usize {
+        match self {
+            Self::Uids(r) => r.len(),
+            Self::Not(k) => k.range_count(),
+            Self::Or(a, b) => a.range_count().saturating_add(b.range_count()),
+            Self::And(v) => v.iter().fold(0, |n, k| n.saturating_add(k.range_count())),
+            _ => 0,
+        }
+    }
+
+    /// The key with every list of UID ranges ascending and apart, so that it can be
+    /// searched by halves.
+    pub(crate) fn ordered(self) -> Self {
+        match self {
+            Self::Uids(mut r) => {
+                r.sort_unstable();
+                let mut merged: Vec<(u32, u32)> = Vec::with_capacity(r.len());
+                for (a, b) in r {
+                    match merged.last_mut() {
+                        Some(last) if a <= last.1.saturating_add(1) => last.1 = last.1.max(b),
+                        _ => merged.push((a, b)),
+                    }
+                }
+                Self::Uids(merged)
+            }
+            Self::Not(k) => Self::Not(Box::new(k.ordered())),
+            Self::Or(a, b) => Self::Or(Box::new(a.ordered()), Box::new(b.ordered())),
+            Self::And(v) => Self::And(v.into_iter().map(Self::ordered).collect()),
+            other => other,
+        }
+    }
+
     /// Replaces session-relative keys using `resolve`, which maps a key to resolved UID
     /// ranges (or returns `None` to keep it).
     pub fn map_relative(self, resolve: &dyn Fn(&SearchKey) -> Option<SearchKey>) -> SearchKey {
@@ -379,32 +441,145 @@ impl fmt::Display for SearchKey {
     }
 }
 
-struct Eval<'a> {
-    meta: &'a MessageMeta,
-    raw: &'a [u8],
-    limits: &'a SearchLimits,
-    parsed: Option<Part>,
-    budget: &'a mut u64,
+/// Trees of the messages parsed last which one search keeps.
+const PARSED_KEPT: usize = 16;
+/// What one key, flag aside, costs for one message.
+const KEY_COST: u64 = 32;
+
+/// What one search may still spend, and what it keeps between messages.
+pub(crate) struct Meter {
+    /// Message octets text keys may still scan.
+    scan: u64,
+    /// Units of work left: keys evaluated, flags compared, octets parsed and decoded.
+    work: u64,
+    /// Units spent in all, for the turns a caller gives.
+    pub(crate) done: u64,
+    /// One of the two ran out: the search stops.
+    pub(crate) stopped: bool,
+    /// Parsed messages by where their octets are: copies of a message share both.
+    parsed: Vec<((usize, usize), Arc<Part>)>,
 }
 
-impl Eval<'_> {
-    fn part(&mut self) -> &Part {
-        let raw = self.raw;
-        let limits = mime::MimeLimits {
-            depth: self.limits.mime_depth,
-            parts: self.limits.mime_parts,
+impl Meter {
+    pub(crate) fn new(limits: &SearchLimits) -> Self {
+        Self {
+            scan: limits.scan_bytes,
+            work: limits.work,
+            done: 0,
+            stopped: false,
+            parsed: Vec::new(),
+        }
+    }
+
+    /// Spends `n` units of work; false, and the search is over, when they are not there.
+    fn spend(&mut self, n: u64) -> bool {
+        self.done = self.done.saturating_add(n);
+        match self.work.checked_sub(n) {
+            Some(left) => {
+                self.work = left;
+                true
+            }
+            None => {
+                self.work = 0;
+                self.stopped = true;
+                false
+            }
+        }
+    }
+
+    /// Charges `n` octets to be scanned, to both budgets.
+    fn scan(&mut self, n: usize) -> bool {
+        let n = n as u64;
+        if self.scan < n {
+            self.scan = 0;
+            self.stopped = true;
+            return false;
+        }
+        self.scan -= n;
+        self.spend(n)
+    }
+
+    /// Whether the scan budget is used up.
+    pub(crate) fn scanned_out(&self) -> bool {
+        self.scan == 0
+    }
+
+    /// The tree of `raw`, parsed once for all copies of it which are still remembered.
+    fn tree(&mut self, raw: &[u8], limits: &SearchLimits) -> Option<Arc<Part>> {
+        let at = (raw.as_ptr() as usize, raw.len());
+        if let Some((_, part)) = self.parsed.iter().find(|(k, _)| *k == at) {
+            return Some(Arc::clone(part));
+        }
+        let mime = mime::MimeLimits {
+            depth: limits.mime_depth,
+            parts: limits.mime_parts,
             keep_close_break: false,
             global_is_basic: false,
             header_ends_at_blank_line: false,
         };
-        self.parsed.get_or_insert_with(|| mime::parse(raw, limits))
+        let part = Arc::new(mime::parse(raw, mime));
+        if !self.spend(part.scanned()) {
+            return None;
+        }
+        if self.parsed.len() >= PARSED_KEPT {
+            self.parsed.remove(0);
+        }
+        self.parsed.push((at, Arc::clone(&part)));
+        Some(part)
+    }
+}
+
+/// A text part as `BODY` and `TEXT` read it.
+struct Leaf {
+    body: std::ops::Range<usize>,
+    encoding: String,
+    charset: Vec<u8>,
+}
+
+struct Eval<'a> {
+    meta: &'a MessageMeta,
+    raw: &'a [u8],
+    limits: &'a SearchLimits,
+    meter: &'a mut Meter,
+    /// The UID ranges of the key are ascending and apart.
+    ordered: bool,
+    tree: Option<Arc<Part>>,
+    header: Option<Vec<mime::Field>>,
+    leaves: Option<Arc<[Leaf]>>,
+    headers: Option<Arc<[std::ops::Range<usize>]>>,
+}
+
+impl Eval<'_> {
+    fn tree(&mut self) -> Option<Arc<Part>> {
+        if self.tree.is_none() {
+            self.tree = self.meter.tree(self.raw, self.limits);
+        }
+        self.tree.clone()
+    }
+
+    /// Reads the header of the message, which is all the header keys look at.
+    fn read_header(&mut self) -> bool {
+        if self.header.is_some() {
+            return true;
+        }
+        let (range, fields) = mime::header(self.raw);
+        if !self.meter.spend(range.len() as u64) {
+            return false;
+        }
+        self.header = Some(fields);
+        true
     }
 
     fn header_contains(&mut self, name: &str, needle: &[u8]) -> bool {
         let raw = self.raw;
-        let part = self.part();
+        if !self.read_header() {
+            return false;
+        }
         let mut found_field = false;
-        for f in &part.fields {
+        for f in self.header.as_deref().unwrap_or(&[]) {
+            if !self.meter.spend(4) {
+                return false;
+            }
             let Some(n) = raw.get(f.name.clone()) else {
                 continue;
             };
@@ -412,7 +587,11 @@ impl Eval<'_> {
                 continue;
             }
             found_field = true;
-            let v = mime::decode_words(&mime::unfold(raw.get(f.value.clone()).unwrap_or(&[])));
+            let value = raw.get(f.value.clone()).unwrap_or(&[]);
+            if !self.meter.scan(value.len()) {
+                return false;
+            }
+            let v = mime::decode_words(&mime::unfold(value));
             if mime::contains_text(&v, needle) {
                 return true;
             }
@@ -420,46 +599,44 @@ impl Eval<'_> {
         found_field && needle.is_empty()
     }
 
-    /// Charges `n` scanned bytes; false when the budget does not cover them.
-    fn charge(&mut self, n: usize) -> bool {
-        let n = n as u64;
-        if *self.budget < n {
-            *self.budget = 0;
-            return false;
+    fn leaves(&mut self) -> Option<Arc<[Leaf]>> {
+        if self.leaves.is_none() {
+            let raw = self.raw;
+            let tree = self.tree()?;
+            let mut leaves: Vec<&Part> = Vec::new();
+            collect_text_leaves(&tree, &mut leaves, 0);
+            let leaves: Vec<Leaf> = leaves
+                .iter()
+                .map(|leaf| Leaf {
+                    body: leaf.body.clone(),
+                    encoding: leaf
+                        .field(raw, "Content-Transfer-Encoding")
+                        .map(|v| String::from_utf8_lossy(&mime::unfold(v)).to_ascii_lowercase())
+                        .unwrap_or_default(),
+                    charset: leaf.ctype.param("charset").unwrap_or(b"").to_vec(),
+                })
+                .collect();
+            self.leaves = Some(leaves.into());
         }
-        *self.budget -= n;
-        true
+        self.leaves.clone()
     }
 
     fn body_contains(&mut self, needle: &[u8]) -> bool {
         let raw = self.raw;
-        let leaves: Vec<(std::ops::Range<usize>, String, Vec<u8>)> = {
-            let part = self.part();
-            let mut leaves: Vec<&Part> = Vec::new();
-            collect_text_leaves(part, &mut leaves, 0);
-            leaves
-                .iter()
-                .map(|leaf| {
-                    let enc = leaf
-                        .field(raw, "Content-Transfer-Encoding")
-                        .map(|v| String::from_utf8_lossy(&mime::unfold(v)).to_ascii_lowercase())
-                        .unwrap_or_default();
-                    let charset = leaf.ctype.param("charset").unwrap_or(b"").to_vec();
-                    (leaf.body.clone(), enc, charset)
-                })
-                .collect()
+        let Some(leaves) = self.leaves() else {
+            return false;
         };
-        for (range, enc, charset) in leaves {
-            let body = raw.get(range).unwrap_or(&[]);
-            if !self.charge(body.len()) {
+        for leaf in leaves.iter() {
+            let body = raw.get(leaf.body.clone()).unwrap_or(&[]);
+            if !self.meter.spend(KEY_COST) || !self.meter.scan(body.len()) {
                 return false;
             }
-            let decoded = match enc.trim() {
+            let decoded = match leaf.encoding.trim() {
                 "base64" => Cow::Owned(mime::decode_base64(body)),
                 "quoted-printable" => Cow::Owned(mime::decode_qp(body)),
                 _ => Cow::Borrowed(body),
             };
-            if mime::contains_text(&mime::utf8_lossy(&charset, &decoded), needle) {
+            if mime::contains_text(&mime::utf8_lossy(&leaf.charset, &decoded), needle) {
                 return true;
             }
         }
@@ -470,11 +647,20 @@ impl Eval<'_> {
     /// `needle`.
     fn headers_contain(&mut self, needle: &[u8]) -> bool {
         let raw = self.raw;
-        let mut headers = Vec::new();
-        collect_headers(self.part(), &mut headers, 0);
-        for range in headers {
-            let h = raw.get(range).unwrap_or(&[]);
-            if !self.charge(h.len()) {
+        if self.headers.is_none() {
+            let Some(tree) = self.tree() else {
+                return false;
+            };
+            let mut headers = Vec::new();
+            collect_headers(&tree, &mut headers, 0);
+            self.headers = Some(headers.into());
+        }
+        let Some(headers) = self.headers.clone() else {
+            return false;
+        };
+        for range in headers.iter() {
+            let h = raw.get(range.clone()).unwrap_or(&[]);
+            if !self.meter.spend(KEY_COST) || !self.meter.scan(h.len()) {
                 return false;
             }
             if mime::contains_text(&mime::decode_words(h), needle) {
@@ -484,21 +670,29 @@ impl Eval<'_> {
         false
     }
 
+    fn has_flag(&mut self, flag: &str) -> bool {
+        self.meter.spend(4 * self.meta.flags.len() as u64) && self.meta.has_flag(flag)
+    }
+
     fn eval(&mut self, key: &SearchKey) -> bool {
+        // Whatever is left to evaluate costs nothing once the search is over.
+        if self.meter.stopped || !self.meter.spend(KEY_COST) {
+            return false;
+        }
         let m = self.meta;
         let day = |unix: i64, off: i16| (unix + i64::from(off) * 60).div_euclid(86_400);
         match key {
             SearchKey::All => true,
-            SearchKey::Answered => m.has_flag("\\Answered"),
-            SearchKey::Deleted => m.has_flag("\\Deleted"),
-            SearchKey::Draft => m.has_flag("\\Draft"),
-            SearchKey::Flagged => m.has_flag("\\Flagged"),
-            SearchKey::Seen => m.has_flag("\\Seen"),
-            SearchKey::Unanswered => !m.has_flag("\\Answered"),
-            SearchKey::Undeleted => !m.has_flag("\\Deleted"),
-            SearchKey::Undraft => !m.has_flag("\\Draft"),
-            SearchKey::Unflagged => !m.has_flag("\\Flagged"),
-            SearchKey::Unseen => !m.has_flag("\\Seen"),
+            SearchKey::Answered => self.has_flag("\\Answered"),
+            SearchKey::Deleted => self.has_flag("\\Deleted"),
+            SearchKey::Draft => self.has_flag("\\Draft"),
+            SearchKey::Flagged => self.has_flag("\\Flagged"),
+            SearchKey::Seen => self.has_flag("\\Seen"),
+            SearchKey::Unanswered => !self.has_flag("\\Answered"),
+            SearchKey::Undeleted => !self.has_flag("\\Deleted"),
+            SearchKey::Undraft => !self.has_flag("\\Draft"),
+            SearchKey::Unflagged => !self.has_flag("\\Flagged"),
+            SearchKey::Unseen => !self.has_flag("\\Seen"),
             // Session-relative keys reach a store only unresolved: nothing is recent there.
             SearchKey::New
             | SearchKey::Recent
@@ -508,8 +702,8 @@ impl Eval<'_> {
             | SearchKey::SavedOn(_)
             | SearchKey::SavedSince(_) => false,
             SearchKey::Old => true,
-            SearchKey::Keyword(k) => m.has_flag(k),
-            SearchKey::Unkeyword(k) => !m.has_flag(k),
+            SearchKey::Keyword(k) => self.has_flag(k),
+            SearchKey::Unkeyword(k) => !self.has_flag(k),
             SearchKey::Bcc(v) => self.header_contains("Bcc", v),
             SearchKey::Cc(v) => self.header_contains("Cc", v),
             SearchKey::From(v) => self.header_contains("From", v),
@@ -528,8 +722,16 @@ impl Eval<'_> {
             SearchKey::Smaller(n) => m.size < *n,
             SearchKey::Modseq(n) => m.modseq >= *n,
             SearchKey::Seq(_) => false,
-            SearchKey::UidSet(set) => set.contains(m.uid, u32::MAX),
-            SearchKey::Uids(r) => r.iter().any(|&(a, b)| (a..=b).contains(&m.uid)),
+            SearchKey::UidSet(set) => {
+                self.meter.spend(set.0.len() as u64) && set.contains(m.uid, u32::MAX)
+            }
+            SearchKey::Uids(r) if self.ordered => {
+                let at = r.partition_point(|&(_, b)| b < m.uid);
+                r.get(at).is_some_and(|&(a, b)| (a..=b).contains(&m.uid))
+            }
+            SearchKey::Uids(r) => {
+                self.meter.spend(r.len() as u64) && r.iter().any(|&(a, b)| (a..=b).contains(&m.uid))
+            }
             SearchKey::Not(k) => !self.eval(k),
             SearchKey::Or(a, b) => self.eval(a) || self.eval(b),
             SearchKey::And(v) => v.iter().all(|k| self.eval(k)),
@@ -539,8 +741,23 @@ impl Eval<'_> {
     fn sent_day(&mut self) -> Option<i64> {
         let raw = self.raw;
         let undated = self.limits.dateless_sent_at_epoch.then_some(0);
-        let date = self.part().field(raw, "Date").map(<[u8]>::to_vec);
-        date.and_then(|v| mime::header_date_days(&v)).or(undated)
+        if !self.read_header() {
+            return None;
+        }
+        let date = self
+            .header
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .find(|f| {
+                raw.get(f.name.clone())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(b"Date"))
+            })
+            .and_then(|f| raw.get(f.value.clone()));
+        match date {
+            Some(v) if self.meter.spend(v.len() as u64) => mime::header_date_days(v).or(undated),
+            _ => undated,
+        }
     }
 }
 
@@ -572,8 +789,35 @@ fn collect_text_leaves<'p>(p: &'p Part, out: &mut Vec<&'p Part>, depth: usize) {
     }
 }
 
+/// Evaluates `key` on one message, spending from the meter of the search. `ordered` says
+/// that the UID ranges of the key are ascending and apart.
+pub(crate) fn evaluate(
+    key: &SearchKey,
+    meta: &MessageMeta,
+    raw: &[u8],
+    meter: &mut Meter,
+    limits: &SearchLimits,
+    ordered: bool,
+) -> bool {
+    let mut e = Eval {
+        meta,
+        raw,
+        limits,
+        meter,
+        ordered,
+        tree: None,
+        header: None,
+        leaves: None,
+        headers: None,
+    };
+    let matched = e.eval(key);
+    // What was not evaluated to the end does not match, under NOT either.
+    matched && !e.meter.stopped
+}
+
 /// Evaluates `key` on one message. `budget` is the remaining number of bytes text keys may
-/// scan; it is shared across the messages of one search.
+/// scan; it is shared across the messages of one search. `limits.work` bounds the work on
+/// this message.
 pub fn matches(
     key: &SearchKey,
     meta: &MessageMeta,
@@ -581,14 +825,11 @@ pub fn matches(
     budget: &mut u64,
     limits: &SearchLimits,
 ) -> bool {
-    let mut e = Eval {
-        meta,
-        raw,
-        limits,
-        parsed: None,
-        budget,
-    };
-    e.eval(key)
+    let mut meter = Meter::new(limits);
+    meter.scan = *budget;
+    let matched = evaluate(key, meta, raw, &mut meter, limits, false);
+    *budget = meter.scan;
+    matched
 }
 
 #[cfg(test)]
@@ -601,7 +842,11 @@ mod tests {
             saved: None,
             modseq: 1,
             uid: 7,
-            flags: flags.iter().map(|s| (*s).to_owned()).collect(),
+            flags: flags
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>()
+                .into(),
             internal_date: MailDate {
                 unix,
                 offset_minutes: 0,
@@ -613,6 +858,7 @@ mod tests {
 
     const LIM: SearchLimits = SearchLimits {
         scan_bytes: 1 << 20,
+        work: 1 << 30,
         mime_depth: 8,
         mime_parts: 64,
         dateless_sent_at_epoch: false,

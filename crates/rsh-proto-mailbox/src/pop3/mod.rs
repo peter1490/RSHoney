@@ -27,6 +27,7 @@ use crate::sasl::{self, SaslHost, SaslOutcome, SaslParams, Step};
 use crate::store::{MessageMeta, StoreError};
 use crate::stream::{EXCERPT, EarlyLine, Line, Stream, StreamError};
 use crate::template::{RenderContext, Values};
+use crate::work::{self, Work};
 use crate::{MailboxSummary, Pop3Error, Pop3Summary};
 
 /// Service name handed to the authentication policy.
@@ -122,6 +123,8 @@ struct Session {
     failures: u32,
     anomalies: u32,
     pipelining_seen: bool,
+    /// Turns given to other sessions while commands work through the maildrop.
+    work: Work,
     /// The penalty level the current login attempt started with.
     penalty_level: usize,
     profile: ClientProfile,
@@ -304,6 +307,7 @@ impl Session {
             failures: 0,
             anomalies: 0,
             pipelining_seen: false,
+            work: Work::default(),
             penalty_level: 0,
             profile: ClientProfile::default(),
             stats: Stats::default(),
@@ -368,6 +372,7 @@ impl Session {
             conn: &self.conn,
             hostname: &self.p.identity.hostname,
             date_format: self.p.date_format.as_ref(),
+            echo_max: crate::template::ECHO_CHARS,
             values,
         }
     }
@@ -738,6 +743,15 @@ impl Session {
                 self.emit_command(&line.content, false);
                 continue;
             }
+            // A command looks at most at every message of the maildrop once: pipelined
+            // commands over a large one give other sessions their turns.
+            let messages = match &self.state {
+                State::Transaction(m) => m.msgs.len() as u64,
+                State::Authorization { .. } => 0,
+            };
+            self.work
+                .turn(work::COMMAND + work::MESSAGE * messages)
+                .await;
             let credentials = self.stats.credentials;
             let typed = match line.content.iter().position(|&b| b == 0) {
                 Some(nul) if p.syntax.nul_ends_line => line.content.get(..nul).unwrap_or(&[]),
@@ -2191,6 +2205,7 @@ impl Session {
         let mut at_start = true;
         let mut out = Vec::with_capacity(RETR_CHUNK + RETR_CHUNK / 8);
         for chunk in data.chunks(RETR_CHUNK) {
+            self.work.turn(chunk.len() as u64).await;
             out.clear();
             dot_stuff(chunk, &mut at_start, &mut out);
             self.queue(&out).await?;

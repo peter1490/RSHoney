@@ -27,6 +27,8 @@ pub(crate) struct ParseLimits {
     pub case_insensitive: bool,
     /// Parse the BINARY fetch items (RFC 3516), only when the persona advertises BINARY.
     pub binary: bool,
+    /// `BINARY` items also take `HEADER`, `TEXT` and `MIME`, as `BODY` sections do.
+    pub binary_sections: bool,
     /// Parse the PREVIEW fetch item (RFC 8970), only when the persona advertises PREVIEW.
     pub preview: bool,
     /// Verbs whose surplus arguments are ignored.
@@ -166,6 +168,13 @@ pub(crate) enum FetchItem {
     },
     /// `BINARY.SIZE[part]`.
     BinarySize(Vec<u32>),
+    /// `BINARY[section]` naming `HEADER`, `TEXT` or `MIME`; `size`: `BINARY.SIZE`.
+    BinarySection {
+        peek: bool,
+        section: Section,
+        partial: Option<(u32, u32)>,
+        size: bool,
+    },
     /// `PREVIEW` (RFC 8970).
     Preview,
 }
@@ -1038,7 +1047,12 @@ impl<'a> P<'a> {
         if !self.eat(b'-') {
             return syn("bad date");
         }
+        let digits = self.pos;
         let year = self.number()?;
+        // `date-year` is four digits.
+        if self.pos.saturating_sub(digits) != 4 {
+            return syn("bad date");
+        }
         if q && !self.eat(b'"') {
             return syn("bad date");
         }
@@ -1068,7 +1082,8 @@ impl<'a> P<'a> {
         let mut out = Vec::new();
         let mut quoted = Vec::new();
         loop {
-            quoted.push(self.peek() == Some(b'"'));
+            // A name sent as a literal is answered as a quoted one is.
+            quoted.push(matches!(self.peek(), Some(b'"' | b'{')));
             out.push(self.astring()?);
             if self.at_end() {
                 return named("unclosed_header_list", "");
@@ -1182,6 +1197,9 @@ impl<'a> P<'a> {
                 "MIME" if !part.is_empty() => SectionText::Mime,
                 "HEADER.FIELDS" | "HEADER.FIELDS.NOT" => {
                     self.sp()?;
+                    if !self.at_end() && self.peek() != Some(b'(') {
+                        return named("unclosed_section", "");
+                    }
                     let (fields, quoted) = self.header_list()?;
                     SectionText::HeaderFields {
                         not: kw.ends_with(".NOT"),
@@ -1300,7 +1318,29 @@ impl<'a> P<'a> {
                 }]
             }
             "BINARY" | "BINARY.PEEK" | "BINARY.SIZE" if self.lim.binary => {
-                let part = self.section_binary()?;
+                let start = self.pos;
+                let part = match self.section_binary() {
+                    Ok(part) => part,
+                    Err(e) if self.lim.binary_sections => {
+                        self.pos = start;
+                        let section = self.section()?;
+                        if !matches!(
+                            section.text,
+                            Some(SectionText::Header | SectionText::Text | SectionText::Mime)
+                        ) {
+                            return Err(e);
+                        }
+                        let size = kw == "BINARY.SIZE";
+                        let partial = if size { None } else { self.partial()? };
+                        return Ok(vec![FetchItem::BinarySection {
+                            peek: kw == "BINARY.PEEK" || size,
+                            section,
+                            partial,
+                            size,
+                        }]);
+                    }
+                    Err(e) => return Err(e),
+                };
                 if kw == "BINARY.SIZE" {
                     return Ok(vec![FetchItem::BinarySize(part)]);
                 }
@@ -1328,6 +1368,9 @@ impl<'a> P<'a> {
                     as_reason(k, reason, "")
                 })?;
                 let partial = self.partial()?;
+                if partial.is_none() && !matches!(self.peek(), None | Some(b' ' | b')')) {
+                    return named("section_trailing", "");
+                }
                 vec![FetchItem::Section {
                     peek,
                     section,
@@ -2044,6 +2087,51 @@ fn status_items(p: &mut P<'_>) -> PResult<Vec<String>> {
     Ok(items)
 }
 
+/// The list after `QRESYNC`: `(uidvalidity modseq [known-uids] [(seqs uids)])`.
+fn qresync_params(p: &mut P<'_>) -> PResult<Qresync> {
+    p.sp()?;
+    if !p.eat(b'(') {
+        return syn("QRESYNC needs a list");
+    }
+    p.enter()?;
+    let uid_validity = p.number()?;
+    if uid_validity == 0 {
+        return syn("UIDVALIDITY must be non-zero");
+    }
+    p.sp()?;
+    let modseq = p.number64()?;
+    if modseq == 0 {
+        return syn("mod-sequence must be non-zero");
+    }
+    let mut known_uids = None;
+    let mut matching = p.eat(b' ');
+    if matching && p.peek() != Some(b'(') {
+        known_uids = Some(p.seq_set()?);
+        matching = p.eat(b' ');
+    }
+    if matching {
+        // Sequence match data: checked, not used.
+        if !p.eat(b'(') {
+            return syn("bad QRESYNC sequence match data");
+        }
+        p.seq_set()?;
+        p.sp()?;
+        p.seq_set()?;
+        if !p.eat(b')') {
+            return syn("bad QRESYNC sequence match data");
+        }
+    }
+    if !p.eat(b')') {
+        return syn("QRESYNC list not closed");
+    }
+    p.leave();
+    Ok(Qresync {
+        uid_validity,
+        modseq,
+        known_uids,
+    })
+}
+
 /// `(CONDSTORE)` or `(QRESYNC (uidvalidity modseq [known-uids [(seqs uids)]]))`.
 fn select_params(p: &mut P<'_>) -> PResult<SelectParams> {
     let mut out = SelectParams::default();
@@ -2065,61 +2153,12 @@ fn select_params(p: &mut P<'_>) -> PResult<SelectParams> {
         match p.keyword()?.to_ascii_uppercase().as_str() {
             "CONDSTORE" => out.condstore = true,
             "QRESYNC" => {
-                p.sp()?;
-                if !p.eat(b'(') {
-                    return syn("QRESYNC needs a list");
+                // Anything wrong inside is said of the parameters as a whole.
+                match qresync_params(p) {
+                    Ok(qresync) => out.qresync = Some(qresync),
+                    Err(FailKind::Limit(d)) => return Err(FailKind::Limit(d)),
+                    Err(_) => return named("invalid_qresync", ""),
                 }
-                p.enter()?;
-                let uid_validity = p.number()?;
-                if uid_validity == 0 {
-                    return syn("UIDVALIDITY must be non-zero");
-                }
-                p.sp()?;
-                let modseq = p.number64()?;
-                if modseq == 0 {
-                    return syn("mod-sequence must be non-zero");
-                }
-                let mut known_uids = None;
-                if p.eat(b' ') {
-                    if p.peek() != Some(b'(') {
-                        known_uids = Some(p.seq_set()?);
-                        if !p.eat(b' ') {
-                            if !p.eat(b')') {
-                                return syn("QRESYNC list not closed");
-                            }
-                            p.leave();
-                            out.qresync = Some(Qresync {
-                                uid_validity,
-                                modseq,
-                                known_uids,
-                            });
-                            if p.eat(b')') {
-                                break;
-                            }
-                            p.sp()?;
-                            continue;
-                        }
-                    }
-                    // Sequence match data: checked, not used.
-                    if !p.eat(b'(') {
-                        return syn("bad QRESYNC sequence match data");
-                    }
-                    p.seq_set()?;
-                    p.sp()?;
-                    p.seq_set()?;
-                    if !p.eat(b')') {
-                        return syn("bad QRESYNC sequence match data");
-                    }
-                }
-                if !p.eat(b')') {
-                    return syn("QRESYNC list not closed");
-                }
-                p.leave();
-                out.qresync = Some(Qresync {
-                    uid_validity,
-                    modseq,
-                    known_uids,
-                });
             }
             other => return named("unknown_select_option", other),
         }
@@ -2432,6 +2471,9 @@ fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
             let algorithm = String::from_utf8_lossy(p.atom()?).to_ascii_uppercase();
             p.sp()?;
             let charset = String::from_utf8_lossy(&p.astring()?).to_ascii_uppercase();
+            if p.at_end() {
+                return named("missing_search_parameters", "");
+            }
             p.sp()?;
             let (key, span) = search_criteria(p)?;
             Args::Thread {
@@ -2449,6 +2491,13 @@ fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
                 p.pos += 8;
                 charset = Some(String::from_utf8_lossy(&p.astring()?).to_ascii_uppercase());
                 p.sp()?;
+            } else if p
+                .b
+                .get(p.pos..)
+                .unwrap_or_default()
+                .eq_ignore_ascii_case(b"CHARSET")
+            {
+                return named("missing_charset", "");
             }
             let (key, span) = search_criteria(p)?;
             Args::Search {
@@ -2762,6 +2811,7 @@ mod tests {
         flags: 8,
         case_insensitive: true,
         binary: false,
+        binary_sections: false,
         preview: false,
         within: true,
         savedate: true,

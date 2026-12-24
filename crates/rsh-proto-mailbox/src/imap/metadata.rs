@@ -1,6 +1,7 @@
 //! Annotations of the server and of mailboxes: GETMETADATA and SETMETADATA (RFC 5464).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -75,9 +76,18 @@ fn select(
     let mut out: Vec<(String, Option<Bytes>)> = Vec::new();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut longest: Option<u64> = None;
+    // An entry asked for again adds nothing; each is looked up, with what begins like it,
+    // not sought among all the entries held.
+    let mut done: BTreeSet<&str> = BTreeSet::new();
     for a in asked {
+        if !done.insert(a) {
+            continue;
+        }
         let mut found = false;
-        for (name, value) in have.iter().filter(|(n, _)| covered(a, depth, n)) {
+        let beneath = have
+            .range::<str, _>((Bound::Included(a.as_str()), Bound::Unbounded))
+            .take_while(|(n, _)| n.starts_with(a.as_str()));
+        for (name, value) in beneath.filter(|(n, _)| covered(a, depth, n)) {
             found |= name == a;
             if !seen.insert(name) {
                 continue;
@@ -347,6 +357,34 @@ mod tests {
         assert!(!covered("/shared/a", Depth::One, "/shared/a/b/c"));
         assert!(covered("/shared/a", Depth::Infinity, "/shared/a/b/c"));
         assert!(!covered("/shared/a", Depth::Infinity, "/shared/ab"));
+    }
+
+    #[test]
+    fn many_entries_asked_for_are_each_looked_up() {
+        let meta: ImapMetadata = serde_yaml_ng::from_str(
+            "{ server_writable: false, private: true, absent_as_nil: true, max_value: 8, \
+             max_entries: 1024, get_ok: OK, get_longentries: OK, set_ok: OK, bad_entry: NO, \
+             denied: NO, too_big: NO, too_many: NO, no_private: NO, refused: NO }",
+        )
+        .expect("metadata parses");
+        let have: Annotations = (0..1024)
+            .map(|i| (format!("/shared/vendor/x/{i:04}"), Bytes::from_static(b"v")))
+            .collect();
+        // Entries which are and are not held, over and over, and what holds them all.
+        let asked: Vec<String> = (0..100_000)
+            .map(|i| format!("/shared/vendor/x/{:04}", i % 50_000))
+            .chain((0..1000).map(|_| "/shared".to_owned()))
+            .collect();
+        let start = std::time::Instant::now();
+        let (found, longest) = select(&meta, &have, &asked, Depth::Infinity, None);
+        assert!(start.elapsed().as_secs() < 3, "{:?}", start.elapsed());
+        // Every value held once, every name not held once, and `/shared` itself.
+        assert_eq!(longest, None);
+        assert_eq!(found.iter().filter(|(_, v)| v.is_some()).count(), 1024);
+        assert_eq!(
+            found.iter().filter(|(_, v)| v.is_none()).count(),
+            48_976 + 1
+        );
     }
 
     proptest! {

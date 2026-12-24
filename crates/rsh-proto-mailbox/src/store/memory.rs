@@ -8,7 +8,7 @@
 //! is dropped first (it is rebuilt identically from the seed), then the least recently used
 //! one with changes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
@@ -20,14 +20,14 @@ use tokio::sync::watch;
 
 use super::seed::{FolderState, MailboxState, Msg, derive_guid};
 use super::{
-    Acl, Annotations, AppendMessage, AppendResult, CopyResult, FlagUpdates, FolderInfo,
+    Acl, Annotations, AppendMessage, AppendResult, CopyResult, FlagUpdates, Flags, FolderInfo,
     FolderSnapshot, FolderStatus, MailDate, MailStore, MessageMeta, SearchLimits, SearchOutcome,
     StoreError, StoreResult, StoreSeed, canonical_flag, same_folder,
 };
 use crate::events::FlagOp;
 use crate::penalty::LoginPenalties;
 use crate::persona::{PersonaError, perr};
-use crate::search::{SearchKey, matches};
+use crate::search::{Meter, SearchKey, evaluate};
 
 /// Bounds of the memory store.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +47,16 @@ pub struct StoreLimits {
     pub flags_per_message: usize,
     /// Longest folder name in bytes.
     pub folder_name_max: usize,
+    /// Memory what sessions do may make one principal's view hold: every message added by
+    /// APPEND or COPY counts [`MESSAGE_COST`] octets, every flag of it or set on it 48 and
+    /// its length, every keyword new to a mailbox the same again. What EXPUNGE, DELETE and
+    /// STORE take away is given back. Beyond it the command is refused as over quota.
+    #[serde(default = "default_overlay_bytes")]
+    pub overlay_bytes_per_principal: u64,
+}
+
+fn default_overlay_bytes() -> u64 {
+    32 << 20
 }
 
 impl Default for StoreLimits {
@@ -59,6 +69,7 @@ impl Default for StoreLimits {
             keywords_per_folder: 256,
             flags_per_message: 128,
             folder_name_max: 255,
+            overlay_bytes_per_principal: default_overlay_bytes(),
         }
     }
 }
@@ -76,6 +87,8 @@ struct Principal {
     /// Counts the changes made to the view.
     version: u64,
     appended: u64,
+    /// What sessions have made the view hold, against `overlay_bytes_per_principal`.
+    held: u64,
     names: Names,
 }
 
@@ -161,11 +174,11 @@ impl MemoryStore {
         }
         if seed.keywords_in_folder_order {
             for f in accounts.values_mut().flat_map(|mb| &mut mb.folders) {
-                let FolderState {
-                    messages, keywords, ..
-                } = f;
-                for m in messages {
-                    order_keywords(&mut m.flags, keywords);
+                let places = keyword_places(&f.keywords);
+                for m in &mut f.messages {
+                    let mut flags = m.flags.to_vec();
+                    order_keywords(&mut flags, &places);
+                    m.flags = flags.into();
                 }
             }
         }
@@ -253,6 +266,7 @@ impl MemoryStore {
                     dirty: false,
                     version: 0,
                     appended: 0,
+                    held: 0,
                     names: Names::default(),
                 },
             );
@@ -278,6 +292,7 @@ impl MemoryStore {
                     dirty: false,
                     version: 0,
                     appended: 0,
+                    held: 0,
                     names: Names::default(),
                 };
                 f(&mut p, &self.limits)
@@ -425,6 +440,39 @@ fn selectable(f: &FolderState) -> bool {
 /// Expunged UIDs remembered per folder for QRESYNC.
 const VANISHED_LOG: usize = 4096;
 
+/// What a message costs of the overlay budget, flags aside.
+pub const MESSAGE_COST: u64 = 256;
+
+/// What a flag of a message, or a keyword of a mailbox, costs.
+fn flag_cost(flag: &str) -> u64 {
+    48 + flag.len() as u64
+}
+
+fn flags_cost(flags: &[String]) -> u64 {
+    flags.iter().map(|f| flag_cost(f)).sum()
+}
+
+fn message_cost(m: &Msg) -> u64 {
+    MESSAGE_COST + flags_cost(&m.flags)
+}
+
+/// What a mailbox and everything in it costs.
+fn folder_cost(f: &FolderState) -> u64 {
+    let messages: u64 = f.messages.iter().map(message_cost).sum();
+    messages + flags_cost(&f.keywords)
+}
+
+/// Takes `grows` from what the view may still hold, after giving back `freed`; refused when
+/// the change adds more than it takes away and does not fit.
+fn hold(held: &mut u64, grows: u64, freed: u64, limits: &StoreLimits) -> StoreResult<()> {
+    let next = held.saturating_add(grows).saturating_sub(freed);
+    if grows > freed && next > limits.overlay_bytes_per_principal {
+        return Err(StoreError::OverQuota);
+    }
+    *held = next;
+    Ok(())
+}
+
 fn meta(m: &Msg) -> MessageMeta {
     MessageMeta {
         uid: m.uid,
@@ -441,11 +489,23 @@ fn meta(m: &Msg) -> MessageMeta {
 /// been told of the removal.
 const GONE_FLAGS: usize = 256;
 
-/// Records the flags of messages about to be removed.
-fn log_flags<'a>(f: &mut Vec<(u32, Vec<String>, u64)>, gone: impl Iterator<Item = &'a Msg>) {
+/// Most cost of the flags remembered so, per folder.
+const GONE_FLAGS_COST: u64 = 64 << 10;
+
+/// Records the flags of messages about to be removed, newest first to be kept.
+fn log_flags<'a>(f: &mut Vec<(u32, Flags, u64)>, gone: impl Iterator<Item = &'a Msg>) {
     f.extend(gone.map(|m| (m.uid, m.flags.clone(), m.modseq)));
-    let drop = f.len().saturating_sub(GONE_FLAGS);
-    f.drain(..drop);
+    let mut cost = 0;
+    let kept = f
+        .iter()
+        .rev()
+        .take(GONE_FLAGS)
+        .take_while(|(_, flags, _)| {
+            cost += MESSAGE_COST / 4 + flags_cost(flags);
+            cost <= GONE_FLAGS_COST
+        })
+        .count();
+    f.drain(..f.len() - kept);
 }
 
 /// Records expunged UIDs at modification sequence `modseq`, forgetting the oldest beyond
@@ -483,17 +543,30 @@ fn status_of(f: &FolderState) -> FolderStatus {
     }
 }
 
-/// Adds keywords of `flags` to the folder's list when allowed; returns the flags to apply.
+/// Where each keyword of a mailbox stands in its list, by its lower-case spelling.
+fn keyword_places(keywords: &[String]) -> HashMap<String, usize> {
+    let mut places = HashMap::with_capacity(keywords.len());
+    for (at, k) in keywords.iter().enumerate() {
+        places.entry(k.to_ascii_lowercase()).or_insert(at);
+    }
+    places
+}
+
+/// The flags of `flags` which apply, in the spelling of the folder, and the keywords new to
+/// it which may be added to its list.
 fn admit_flags(
-    folder: &mut FolderState,
+    keywords: &[String],
     flags: &[String],
     allow_new: bool,
     limits: &StoreLimits,
-) -> Vec<String> {
-    let mut out = Vec::new();
+) -> (Vec<String>, Vec<String>) {
+    let places = keyword_places(keywords);
+    let mut taken = HashSet::new();
+    let (mut out, mut new) = (Vec::new(), Vec::new());
     for f in flags {
         let c = canonical_flag(f);
-        if c == "\\Recent" || out.iter().any(|x: &String| x.eq_ignore_ascii_case(&c)) {
+        let lower = c.to_ascii_lowercase();
+        if c == "\\Recent" || taken.contains(&lower) {
             continue;
         }
         if c.starts_with('\\') {
@@ -501,29 +574,33 @@ fn admit_flags(
                 c.as_str(),
                 "\\Seen" | "\\Answered" | "\\Flagged" | "\\Deleted" | "\\Draft"
             ) {
+                taken.insert(lower);
                 out.push(c);
             }
             continue;
         }
         // The folder's spelling of a keyword is the one it keeps.
-        if let Some(k) = folder.keywords.iter().find(|k| k.eq_ignore_ascii_case(&c)) {
+        if let Some(k) = places.get(&lower).and_then(|&at| keywords.get(at)) {
             out.push(k.clone());
-        } else if allow_new && folder.keywords.len() < limits.keywords_per_folder {
-            folder.keywords.push(c.clone());
+        } else if allow_new && keywords.len() + new.len() < limits.keywords_per_folder {
+            new.push(c.clone());
             out.push(c);
+        } else {
+            continue;
         }
+        taken.insert(lower);
     }
-    out
+    (out, new)
 }
 
 /// Puts the keywords of a message, after its system flags, in the order its folder saw
 /// them first.
-fn order_keywords(flags: &mut [String], folder: &[String]) {
+fn order_keywords(flags: &mut [String], places: &HashMap<String, usize>) {
     flags.sort_by_cached_key(|f| {
         if f.starts_with('\\') {
             0
         } else {
-            let at = folder.iter().position(|k| k.eq_ignore_ascii_case(f));
+            let at = places.get(&f.to_ascii_lowercase());
             at.map_or(usize::MAX, |i| i.saturating_add(1))
         }
     });
@@ -535,7 +612,7 @@ fn keywords_of(flags: &[String]) -> impl Iterator<Item = &String> {
 }
 
 /// The system flags of `flags`, in no particular order.
-fn system_flags(flags: &[String]) -> std::collections::BTreeSet<&str> {
+fn system_flags(flags: &[String]) -> BTreeSet<&str> {
     flags
         .iter()
         .filter(|f| f.starts_with('\\'))
@@ -551,7 +628,8 @@ fn next_uid(folder: &mut FolderState) -> StoreResult<u32> {
     Ok(uid)
 }
 
-/// Adds one message at the end of a folder whose limits the caller has checked.
+/// Adds one message at the end of a folder whose limits the caller has checked, the overlay
+/// budget among them; returns also what it costs of that budget.
 fn push_message(
     f: &mut FolderState,
     flags: &[String],
@@ -559,9 +637,11 @@ fn push_message(
     message: Bytes,
     limits: &StoreLimits,
     (per_keyword, in_folder_order): (bool, bool),
-) -> StoreResult<AppendResult> {
-    let mut admitted = admit_flags(f, flags, true, limits);
+) -> StoreResult<(AppendResult, u64)> {
+    let (mut admitted, new) = admit_flags(&f.keywords, flags, true, limits);
     admitted.truncate(limits.flags_per_message);
+    let cost = MESSAGE_COST + flags_cost(&admitted) + flags_cost(&new);
+    f.keywords.extend(new);
     let uid = next_uid(f)?;
     let guid = derive_guid(f.uid_validity, uid, &message);
     let uid_validity = f.uid_validity;
@@ -572,11 +652,11 @@ fn push_message(
         f.highest_modseq = modseq;
     }
     if in_folder_order {
-        order_keywords(&mut admitted, &f.keywords);
+        order_keywords(&mut admitted, &keyword_places(&f.keywords));
     }
     f.messages.push(Msg {
         uid,
-        flags: admitted,
+        flags: admitted.into(),
         internal_date,
         raw: message,
         guid,
@@ -584,7 +664,12 @@ fn push_message(
         modseq,
         saved: Some(internal_date),
     });
-    Ok(AppendResult { uid_validity, uid })
+    Ok((AppendResult { uid_validity, uid }, cost))
+}
+
+/// The most [`push_message`] can cost for `flags`.
+fn most_cost(flags: &[String]) -> u64 {
+    MESSAGE_COST + 2 * flags_cost(flags)
 }
 
 fn uid_validity_for_new(mb: &MailboxState, now: SystemTime) -> u32 {
@@ -615,6 +700,7 @@ impl MemoryStore {
             if !p.mailbox.folders.get(dst_i).is_some_and(selectable) {
                 return Err(StoreError::NotSelectable);
             }
+            let wanted: HashSet<u32> = uids.iter().copied().collect();
             let picked: Vec<Msg> = p
                 .mailbox
                 .folders
@@ -622,7 +708,7 @@ impl MemoryStore {
                 .map(|f| {
                     f.messages
                         .iter()
-                        .filter(|m| uids.contains(&m.uid))
+                        .filter(|m| wanted.contains(&m.uid))
                         .cloned()
                         .collect()
                 })
@@ -632,11 +718,30 @@ impl MemoryStore {
                 .folders
                 .get_mut(dst_i)
                 .ok_or(StoreError::NoSuchFolder)?;
+            // Only a MOVE into the same mailbox adds no message to it.
             let same = src_i == dst_i;
-            if !same && dst.messages.len().saturating_add(picked.len()) > limits.messages_per_folder
+            if !(remove && same)
+                && dst.messages.len().saturating_add(picked.len()) > limits.messages_per_folder
             {
                 return Err(StoreError::LimitReached("messages per folder".into()));
             }
+            // The most the copies and the keywords they bring can cost, taken before
+            // anything changes.
+            let mut places = keyword_places(&dst.keywords);
+            let mut brought = HashSet::new();
+            let mut new_keywords = 0;
+            let mut copies = 0;
+            for m in &picked {
+                copies += message_cost(m);
+                for k in keywords_of(&m.flags) {
+                    let lower = k.to_ascii_lowercase();
+                    if !places.contains_key(&lower) && brought.insert(lower) {
+                        new_keywords += flag_cost(k);
+                    }
+                }
+            }
+            let freed = if remove { copies } else { 0 };
+            hold(&mut p.held, copies + new_keywords, freed, limits)?;
             let mut mapping = Vec::with_capacity(picked.len());
             let mut added = Vec::with_capacity(picked.len());
             let modseq = if picked.is_empty() {
@@ -644,19 +749,34 @@ impl MemoryStore {
             } else {
                 dst.bump_modseq()
             };
+            // Messages with one list of flags stay with one.
+            let mut last: Option<(Flags, Flags)> = None;
             for mut m in picked {
                 let uid = next_uid(dst)?;
-                for k in m.flags.iter_mut().filter(|f| !f.starts_with('\\')) {
-                    match dst.keywords.iter().find(|x| x.eq_ignore_ascii_case(k)) {
-                        Some(known) => k.clone_from(known),
-                        None if dst.keywords.len() < limits.keywords_per_folder => {
-                            dst.keywords.push(k.clone());
+                match &last {
+                    Some((from, to)) if from.shares(&m.flags) => m.flags = to.clone(),
+                    _ => {
+                        let mut flags = m.flags.to_vec();
+                        for k in flags.iter_mut().filter(|f| !f.starts_with('\\')) {
+                            let lower = k.to_ascii_lowercase();
+                            match places.get(&lower).and_then(|&at| dst.keywords.get(at)) {
+                                Some(known) => k.clone_from(known),
+                                None if dst.keywords.len() < limits.keywords_per_folder => {
+                                    places.insert(lower, dst.keywords.len());
+                                    dst.keywords.push(k.clone());
+                                }
+                                None => {}
+                            }
                         }
-                        None => {}
+                        if in_folder_order {
+                            order_keywords(&mut flags, &places);
+                        }
+                        let from = m.flags.clone();
+                        if *m.flags != *flags {
+                            m.flags = flags.into();
+                        }
+                        last = Some((from, m.flags.clone()));
                     }
-                }
-                if in_folder_order {
-                    order_keywords(&mut m.flags, &dst.keywords);
                 }
                 mapping.push((m.uid, uid));
                 added.push(Msg {
@@ -672,11 +792,12 @@ impl MemoryStore {
                 // New UIDs are above every existing one, so this drops only the originals,
                 // also when moving into the same folder.
                 let moved: Vec<u32> = mapping.iter().map(|(s, _)| *s).collect();
+                let gone: HashSet<u32> = moved.iter().copied().collect();
                 log_flags(
                     &mut src.gone_flags,
-                    src.messages.iter().filter(|m| moved.contains(&m.uid)),
+                    src.messages.iter().filter(|m| gone.contains(&m.uid)),
                 );
-                src.messages.retain(|m| !moved.contains(&m.uid));
+                src.messages.retain(|m| !gone.contains(&m.uid));
                 if !moved.is_empty() {
                     let at = src.bump_modseq();
                     log_vanished(src, &moved, at);
@@ -786,10 +907,12 @@ impl MailStore for MemoryStore {
     ) -> BoxFuture<'a, StoreResult<Bytes>> {
         let r = self.with(principal, |p, _| {
             let f = find_mut(&mut p.mailbox, folder)?;
+            // Messages are in the order of their UIDs.
             let m = f
                 .messages
-                .iter()
-                .find(|m| m.uid == uid)
+                .binary_search_by_key(&uid, |m| m.uid)
+                .ok()
+                .and_then(|i| f.messages.get(i))
                 .ok_or(StoreError::NoSuchMessage)?;
             let len = m.raw.len();
             let start = usize::try_from(range.start).unwrap_or(usize::MAX).min(len);
@@ -819,17 +942,33 @@ impl MailStore for MemoryStore {
                     .collect::<Vec<_>>(),
             )
         });
+        let key = key.clone().ordered();
         Box::pin(async move {
             let snapshot = snapshot?;
-            let mut budget = limits.scan_bytes;
-            let mut out = SearchOutcome::default();
-            for (m, raw) in &snapshot {
-                if matches(key, m, raw, &mut budget, &limits) {
-                    out.uids.push(m.uid);
+            let evaluate_all = move || {
+                let mut meter = Meter::new(&limits);
+                let mut out = SearchOutcome::default();
+                for (m, raw) in &snapshot {
+                    if evaluate(&key, m, raw, &mut meter, &limits, true) {
+                        out.uids.push(m.uid);
+                    }
+                    if meter.stopped {
+                        break;
+                    }
                 }
+                out.budget_exhausted = meter.stopped
+                    || meter.scanned_out() && limits.scan_bytes > 0 && key.has_text_keys();
+                out
+            };
+            // The evaluation may take as long as the budgets allow: it runs where it keeps
+            // no other session waiting.
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => runtime
+                    .spawn_blocking(evaluate_all)
+                    .await
+                    .map_err(|e| StoreError::Backend(e.to_string())),
+                Err(_) => Ok(evaluate_all()),
             }
-            out.budget_exhausted = budget == 0 && limits.scan_bytes > 0 && key.has_text_keys();
-            Ok(out)
         })
     }
 
@@ -846,54 +985,108 @@ impl MailStore for MemoryStore {
             (self.modseq_per_keyword, self.keywords_in_folder_order);
         let r = self.with(principal, |p, limits| {
             let f = find_mut(&mut p.mailbox, folder)?;
-            let admitted = admit_flags(f, flags, allow_new_keywords, limits);
-            let mut out = Vec::new();
-            let mut changed = Vec::new();
+            let (mut admitted, new) = admit_flags(&f.keywords, flags, allow_new_keywords, limits);
+            admitted.truncate(limits.flags_per_message);
+            let mut keywords = f.keywords.clone();
+            keywords.extend(new.iter().cloned());
+            let places = keyword_places(&keywords);
+            let removed: HashSet<String> = flags
+                .iter()
+                .map(|x| canonical_flag(x).to_ascii_lowercase())
+                .collect();
+            let applied = |old: &[String]| -> Vec<String> {
+                let mut next = match op {
+                    FlagOp::Replace => admitted.clone(),
+                    FlagOp::Add => {
+                        let had: HashSet<&String> = old.iter().collect();
+                        let room = limits.flags_per_message.saturating_sub(old.len());
+                        let added = admitted.iter().filter(|a| !had.contains(a)).take(room);
+                        old.iter().chain(added).cloned().collect()
+                    }
+                    FlagOp::Remove => old
+                        .iter()
+                        .filter(|x| !removed.contains(&x.to_ascii_lowercase()))
+                        .cloned()
+                        .collect(),
+                };
+                next.truncate(limits.flags_per_message);
+                if in_folder_order {
+                    order_keywords(&mut next, &places);
+                }
+                next
+            };
+            let mut targets = uids.to_vec();
+            targets.sort_unstable();
+            targets.dedup();
+            // What the change does is worked out whole, and fits the budget, before
+            // anything is changed.
+            let mut plan: Vec<(usize, Flags, bool)> = Vec::new();
             let mut system_changed = false;
             // What a replacement takes away, for the count of changes.
-            let mut dropped: std::collections::BTreeSet<String> = Default::default();
-            let FolderState {
-                messages, keywords, ..
-            } = f;
-            for (i, m) in messages
-                .iter_mut()
-                .enumerate()
-                .filter(|(_, m)| uids.contains(&m.uid))
-            {
-                let before = m.flags.clone();
-                match op {
-                    FlagOp::Replace => {
-                        m.flags = admitted.clone();
-                    }
-                    FlagOp::Add => {
-                        for a in &admitted {
-                            if !m.flags.contains(a) && m.flags.len() < limits.flags_per_message {
-                                m.flags.push(a.clone());
+            let mut dropped: BTreeSet<String> = Default::default();
+            let (mut grows, mut freed) = (flags_cost(&new), 0u64);
+            // Messages with one list of flags are worked out once, and stay with one.
+            let mut last: Option<(Flags, Flags, bool)> = None;
+            for uid in targets {
+                let Ok(i) = f.messages.binary_search_by_key(&uid, |m| m.uid) else {
+                    continue;
+                };
+                let Some(m) = f.messages.get(i) else {
+                    continue;
+                };
+                let (next, changed) = match &last {
+                    Some((from, to, changed)) if from.shares(&m.flags) => (to.clone(), *changed),
+                    _ => {
+                        let next = applied(&m.flags);
+                        let before: HashSet<&String> = m.flags.iter().collect();
+                        let after: HashSet<&String> = next.iter().collect();
+                        // The same flags in another order are not a change
+                        // (RFC 7162 §3.1.11).
+                        let changed = m.flags.len() != next.len()
+                            || !before.iter().all(|x| after.contains(x));
+                        if changed {
+                            system_changed |= system_flags(&m.flags) != system_flags(&next);
+                            if op == FlagOp::Replace {
+                                dropped.extend(
+                                    keywords_of(&m.flags)
+                                        .filter(|k| !after.contains(k))
+                                        .cloned(),
+                                );
                             }
                         }
+                        let next = if *m.flags == *next {
+                            m.flags.clone()
+                        } else {
+                            Flags::from(next)
+                        };
+                        last = Some((m.flags.clone(), next.clone(), changed));
+                        (next, changed)
                     }
-                    FlagOp::Remove => {
-                        let removed: Vec<String> =
-                            flags.iter().map(|x| canonical_flag(x)).collect();
-                        m.flags
-                            .retain(|x| !removed.iter().any(|r| r.eq_ignore_ascii_case(x)));
+                };
+                if !next.shares(&m.flags) {
+                    grows += flags_cost(&next);
+                    freed += flags_cost(&m.flags);
+                    // Stop working out a change which cannot fit.
+                    if p.held.saturating_add(grows).saturating_sub(freed)
+                        > limits.overlay_bytes_per_principal
+                        && grows > freed
+                    {
+                        return Err(StoreError::OverQuota);
                     }
                 }
-                m.flags.truncate(limits.flags_per_message);
-                if in_folder_order {
-                    order_keywords(&mut m.flags, keywords);
-                }
-                // The same flags in another order are not a change (RFC 7162 §3.1.11).
-                if before.len() != m.flags.len() || !before.iter().all(|x| m.flags.contains(x)) {
+                plan.push((i, next, changed));
+            }
+            hold(&mut p.held, grows, freed, limits)?;
+            f.keywords = keywords;
+            let mut out = Vec::with_capacity(plan.len());
+            let mut changed = Vec::new();
+            for (i, next, moved) in plan {
+                let Some(m) = f.messages.get_mut(i) else {
+                    continue;
+                };
+                m.flags = next;
+                if moved {
                     changed.push(i);
-                    system_changed |= system_flags(&before) != system_flags(&m.flags);
-                    if op == FlagOp::Replace {
-                        dropped.extend(
-                            keywords_of(&before)
-                                .filter(|k| !m.flags.contains(k))
-                                .cloned(),
-                        );
-                    }
                 }
                 out.push((m.uid, m.flags.clone()));
             }
@@ -931,20 +1124,25 @@ impl MailStore for MemoryStore {
         folder: &'a str,
         only: Option<&'a [u32]>,
     ) -> BoxFuture<'a, StoreResult<Vec<u32>>> {
+        let only: Option<HashSet<u32>> = only.map(|o| o.iter().copied().collect());
         let r = self.with(principal, |p, _| {
             let f = find_mut(&mut p.mailbox, folder)?;
             let mut gone = Vec::new();
+            let mut freed = 0;
             let doomed = |m: &Msg| {
-                m.flags.iter().any(|x| x == "\\Deleted") && only.is_none_or(|o| o.contains(&m.uid))
+                m.flags.iter().any(|x| x == "\\Deleted")
+                    && only.as_ref().is_none_or(|o| o.contains(&m.uid))
             };
             log_flags(&mut f.gone_flags, f.messages.iter().filter(|m| doomed(m)));
             f.messages.retain(|m| {
                 let del = doomed(m);
                 if del {
                     gone.push(m.uid);
+                    freed += message_cost(m);
                 }
                 !del
             });
+            p.held = p.held.saturating_sub(freed);
             gone.sort_unstable();
             if !gone.is_empty() {
                 let at = f.bump_modseq();
@@ -1012,16 +1210,22 @@ impl MailStore for MemoryStore {
             if f.uid_next.checked_add(count).is_none() {
                 return Err(StoreError::LimitReached("UID space exhausted".into()));
             }
+            let most: u64 = messages.iter().map(|m| most_cost(&m.flags)).sum();
+            if p.held.saturating_add(most) > limits.overlay_bytes_per_principal {
+                return Err(StoreError::OverQuota);
+            }
             let mut done = Vec::with_capacity(messages.len());
             for m in messages {
-                done.push(push_message(
+                let (result, cost) = push_message(
                     f,
                     &m.flags,
                     m.internal_date,
                     kept_form(m.message, ends),
                     limits,
                     counting,
-                )?);
+                )?;
+                p.held = p.held.saturating_add(cost);
+                done.push(result);
             }
             p.appended = p.appended.saturating_add(total);
             if !done.is_empty() {
@@ -1054,8 +1258,12 @@ impl MailStore for MemoryStore {
             if f.messages.len() >= limits.messages_per_folder {
                 return Err(StoreError::LimitReached("messages per folder".into()));
             }
+            if p.held.saturating_add(most_cost(flags)) > limits.overlay_bytes_per_principal {
+                return Err(StoreError::OverQuota);
+            }
             let kept = kept_form(message, ends);
-            let done = push_message(f, flags, internal_date, kept, limits, counting)?;
+            let (done, cost) = push_message(f, flags, internal_date, kept, limits, counting)?;
+            p.held = p.held.saturating_add(cost);
             p.appended = p.appended.saturating_add(size);
             p.changed();
             Ok(done)
@@ -1151,6 +1359,7 @@ impl MailStore for MemoryStore {
                 return Err(StoreError::HasChildren);
             }
             let gone = p.mailbox.folders.remove(i);
+            p.held = p.held.saturating_sub(folder_cost(&gone));
             forget(p, &gone, by_name, limits);
             prune_emptied(p, d);
             p.changed();
@@ -1172,6 +1381,7 @@ impl MailStore for MemoryStore {
             }
             let i = find(&p.mailbox, name).ok_or(StoreError::NoSuchFolder)?;
             let gone = p.mailbox.folders.remove(i);
+            p.held = p.held.saturating_sub(folder_cost(&gone));
             forget(p, &gone, by_name, limits);
             if !p.names.emptied.contains(&gone.name) {
                 p.names.emptied.push(gone.name);
@@ -1341,7 +1551,7 @@ impl MailStore for MemoryStore {
         principal: &'a str,
         folder: &'a str,
         uid: u32,
-    ) -> BoxFuture<'a, Option<(Vec<String>, u64)>> {
+    ) -> BoxFuture<'a, Option<(Flags, u64)>> {
         let r: StoreResult<_> = self.with(principal, |p, _| {
             let f = find_mut(&mut p.mailbox, folder)?;
             Ok(f.gone_flags

@@ -91,6 +91,8 @@ pub const CAPTURE_TIME: u64 = 1_798_052_400;
 pub const SECOND_CAPTURE_TIME: u64 = 1_798_084_800;
 /// 2026-12-24T11:28:00Z, when the third round of captures began.
 pub const THIRD_CAPTURE_TIME: u64 = 1_798_111_680;
+/// 2026-12-24T17:00:00Z, the fourth round of captures.
+pub const FOURTH_CAPTURE_TIME: u64 = 1_798_131_600;
 
 impl LabEnv {
     pub fn shared() -> Arc<dyn Env> {

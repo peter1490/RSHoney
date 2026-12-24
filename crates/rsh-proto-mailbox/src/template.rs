@@ -48,8 +48,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::persona::DateFormat;
 
-/// Longest value substituted for a placeholder fed by attacker input.
-const MAX_ECHO_CHARS: usize = 256;
+/// Longest value substituted for a placeholder fed by attacker input, where the persona
+/// sets no other.
+pub(crate) const ECHO_CHARS: usize = 256;
 /// Longest random run a placeholder may ask for.
 const MAX_RANDOM_LEN: u8 = 64;
 
@@ -346,6 +347,8 @@ pub(crate) struct RenderContext<'a> {
     pub conn: &'a ConnInfo,
     pub hostname: &'a str,
     pub date_format: Option<&'a DateFormat>,
+    /// Characters of a value from the network a placeholder repeats.
+    pub echo_max: usize,
     pub values: Values<'a>,
 }
 
@@ -386,21 +389,21 @@ impl RenderContext<'_> {
                     .unwrap_or(0);
                 let _ = write!(out, "{secs}");
             }
-            Var::Tag => push_sanitised(x.tag, out),
-            Var::Command => push_sanitised(x.command, out),
-            Var::User => push_sanitised(x.user, out),
-            Var::Mechanism => push_sanitised(x.mechanism, out),
-            Var::Mailbox => push_sanitised(x.mailbox, out),
+            Var::Tag => push_sanitised(x.tag, self.echo_max, out),
+            Var::Command => push_sanitised(x.command, self.echo_max, out),
+            Var::User => push_sanitised(x.user, self.echo_max, out),
+            Var::Mechanism => push_sanitised(x.mechanism, self.echo_max, out),
+            Var::Mailbox => push_sanitised(x.mailbox, self.echo_max, out),
             Var::Arg if x.arg_keeps_cr => {
                 if let Some(v) = x.arg {
                     out.extend(
                         v.chars()
                             .filter(|&c| c == '\r' || !c.is_control())
-                            .take(MAX_ECHO_CHARS),
+                            .take(self.echo_max),
                     );
                 }
             }
-            Var::Arg => push_sanitised(x.arg, out),
+            Var::Arg => push_sanitised(x.arg, self.echo_max, out),
             Var::Capabilities => out.push_str(x.capabilities.unwrap_or("")),
             Var::Exists => num(out, x.exists),
             Var::Recent => num(out, x.recent),
@@ -455,16 +458,16 @@ fn push_hex8(v: Option<u32>, upper: bool, out: &mut String) {
 
 /// Appends a value that may come from the network: control characters are dropped (so a
 /// response line can never be split) and the length is capped.
-pub(crate) fn push_sanitised(v: Option<&str>, out: &mut String) {
+pub(crate) fn push_sanitised(v: Option<&str>, max: usize, out: &mut String) {
     if let Some(v) = v {
-        out.extend(v.chars().filter(|c| !c.is_control()).take(MAX_ECHO_CHARS));
+        out.extend(v.chars().filter(|c| !c.is_control()).take(max));
     }
 }
 
 /// A sanitised copy of a value that may come from the network.
 pub(crate) fn sanitised(v: &str) -> String {
     let mut s = String::new();
-    push_sanitised(Some(v), &mut s);
+    push_sanitised(Some(v), ECHO_CHARS, &mut s);
     s
 }
 
@@ -511,6 +514,7 @@ mod tests {
             conn,
             hostname: "imap.example.test",
             date_format: None,
+            echo_max: ECHO_CHARS,
             values,
         }
     }

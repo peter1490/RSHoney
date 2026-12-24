@@ -14,8 +14,8 @@ The server sees every lab client as the gateway address `10.231.21.2`.
 ## Captured on
 
 2026-12-23 (UTC): `scenarios.yaml` and `corpus-scenarios.yaml` between 19:00 and 20:10, `variants-scenarios.yaml` between 21:30 and 22:45.
-2026-12-24 (UTC): `fixes-scenarios.yaml`, `clients.txt`, `round2-scenarios.yaml` and
-`round3-scenarios.yaml`.
+2026-12-24 (UTC): `fixes-scenarios.yaml`, `clients.txt`, `round2-scenarios.yaml`,
+`round3-scenarios.yaml` and, between 17:00 and 18:30, `round4-scenarios.yaml`.
 
 ## Commands
 
@@ -49,6 +49,16 @@ argument lists and COMPRESS algorithms. The persona values, seed options and eng
 listed below came out of them, so their replay is a regression check. The save date of the
 seeded messages is the time of that run (`24-Dec-2026 11:28:00 +0000`; the test sets it for
 these two files).
+
+`round4-scenarios.yaml` (49 scenarios, `round4-transcripts.json`, ids `r4-*`) was recorded
+after a third review: PREVIEW of text in other charsets, the STATUS lines of NOTIFY, UID
+REPLACE into another mailbox, FETCH of messages another session expunged, flags another
+session changed, malformed arguments, `BINARY` with `HEADER`, `TEXT` and `MIME`, lines past
+the limit, many literals in one command, mailbox names of 8,000 characters and APPEND dates
+outside the range kept. Most were recorded before the code and the persona values which answer
+them; the PREVIEW conversion and the BINARY sections were written first and then corrected
+against them. Their replay is a regression check. `r4-args-literals` was recorded on its own and
+spliced into the transcripts.
 
 ## Where the persona values come from
 
@@ -84,6 +94,13 @@ these two files).
 | `limits` for long lists, `mailboxes.name_lengths`, `rename_under_self` | `r2-limits-*`, `r2-names`, `r3-rename-order` |
 | `fetch.expunged`, `copy.expunged`, `mailboxes.selected_gone`, `special_use_by_name` in the seed, POP3 `maildrop.expunged` | `r2-exp-*`, `r2-gone-*`, `r2-self-rename*`, `r2-pop-gone*` |
 | `compress.unsupported` | `r3-compress-*` |
+| The charsets PREVIEW converts (engine behaviour) | `r4-preview-*` |
+| `notify.status_flag_change_enables_condstore`, `full_first_status`, `inbox_first_change_twice` | `r4-notify-*` |
+| `fetch.binary_sections`; how encoded parts inside a section are given (engine behaviour) | `r4-args-fetch`, `r4-args-binary-*` |
+| `errors.argument_errors` `section_trailing`, `missing_charset`, `invalid_qresync` | `r4-args-fetch`, `r4-args-search`, `r4-args-qresync` |
+| `errors.over_long_line.many_words` | `r4-args-line-*` |
+| `limits.sequence_ranges_max`, `literals_per_command`, `echo_chars_max` | `r4-args-line-under`, `r4-args-literals`, `r4-long-names` |
+| `append.internaldate_kept` | `r4-append-dates` |
 
 `fetch.seeded_save_date` is the capture day: the reference gave its seeded messages the time its Maildirs were first read.
 
@@ -93,7 +110,7 @@ Login failure delay: measured separately over POP3S, one login per container res
 
 ## Replay
 
-`tests/dovecot_parity.rs` compares the reply bytes, the end of the connection and the delays of 800 ms and more (tolerance 1.6 s) after replacing Dovecot's command times `(n.nnn + n.nnn secs)`, the time of day in dates of the capture days and the UIDVALIDITY of mailboxes made during a conversation. 4096 exchanges of the six scenario files (472 conversations) are compared.
+`tests/dovecot_parity.rs` compares the reply bytes, the end of the connection and the delays of 800 ms and more (tolerance 1.6 s) after replacing Dovecot's command times `(n.nnn + n.nnn secs)`, the time of day in dates of the capture days and the UIDVALIDITY of mailboxes made during a conversation. 4642 exchanges of the seven scenario files (521 conversations) are compared.
 
 Differences chosen or left as quirks (`KNOWN_DIFFERENCES`; each must still differ):
 
@@ -103,9 +120,9 @@ Differences chosen or left as quirks (`KNOWN_DIFFERENCES`; each must still diffe
 
 - `variant-append-errors` #15 to #17 and `variant-append-errors2` #7: after an APPEND the reference cannot read (bad literal size, a literal inside the flag list) it reads the rest differently, and an APPEND before the first SELECT changes which message is recent and the keyword order.
 
-- `r2-names` #17 and `r3-rename-order` #4: for a name longer than it can handle the reference answers an internal error with its wall-clock time; the decoy says the mailbox does not exist.
+- `r2-names` #17, `r3-rename-order` #4 and `r4-long-names` #6 and #8: for a name longer than it can handle the reference answers an internal error with its wall-clock time; the decoy says the mailbox does not exist.
 
-Gaps (`GAPS`, 45 exchanges; each must still differ): `\UnMarked` on mailboxes the reference has opened; mod-sequences when CONDSTORE is first enabled on a selected mailbox; HIGHESTMODSEQ in the SELECT of a session which has not enabled CONDSTORE after another one has; SEARCH in a session which has not yet been told of a change (the reference searches what the session knows); REPLACE in a mailbox opened read-only; `SEARCH RETURN (CONTEXT|UPDATE|PARTIAL|RELEVANCY)`, `CANCELUPDATE`, `INTHREAD`; `APPEND CATENATE`; what the reference's cache still holds of an expunged message (`r2-exp-cached` #9); the position of a renamed mailbox in `LIST` (`r2-self-rename-list` #4); the STATUS lines after a refused `NOTIFY SET`; the order of mailboxes made during a session in `LIST` (the reference returns directory order, which depends on its file system).
+Gaps (`GAPS`, 57 exchanges; each must still differ): `\UnMarked` on mailboxes the reference has opened; mod-sequences when CONDSTORE is first enabled on a selected mailbox; HIGHESTMODSEQ in the SELECT of a session which has not enabled CONDSTORE after another one has; SEARCH in a session which has not yet been told of a change (the reference searches what the session knows); REPLACE in a mailbox opened read-only; `SEARCH RETURN (CONTEXT|UPDATE|PARTIAL|RELEVANCY)`, `CANCELUPDATE`, `INTHREAD`; `APPEND CATENATE`; what the reference's cache still holds of an expunged message (`r2-exp-cached` #9); the position of a renamed mailbox in `LIST` (`r2-self-rename-list` #4); the STATUS lines after a refused `NOTIFY SET`; the order of mailboxes made during a session in `LIST` (the reference returns directory order, which depends on its file system); PREVIEW of UTF-7, of blanks at the end of quoted-printable lines and of the byte 0x81 in EUC-KR; after `NOTIFY SET STATUS`, the report of every mailbox once more before the first change; HIGHESTMODSEQ after an APPEND into a mailbox nobody has selected; a change NOTIFY tells a second time; no FETCH line for STORE under NOTIFY without a SELECTED item; SAVEDATE of an appended message.
 
 One narrower allowance: the `NOTIFY` status lines sent unasked after the refusal in `imap-notify` #6, and the same directory order in `variant-create-names` #25.
 
@@ -118,6 +135,10 @@ One narrower allowance: the `NOTIFY` status lines sent unasked after the refusal
 Login replies are printed as they arrive: the sessions of imaplib ask for CAPABILITY before they log in (Python before 3.13 does so by itself), and the clients which do not are spoken over plain sockets.
 
 ## Assumed: not seen on the reference
+
+- INTERNALDATE: 19 January 2038 03:14:07 UTC and later are stored as the time of the APPEND, as captured; the second before it was not tried.
+- `BINARY` of a section with encoded parts was seen for multiparts with quoted-printable and base64 parts; an encoded part inside a `message/rfc822` part is treated alike without a capture.
+- `errors.over_long_line.many_words` is chosen when what was kept of the line still has a space in its second half; the reference's own rule was seen only for one line of each kind.
 
 - Texts that no captured conversation contains: `errors.read_only`, `errors.server_failure`, `errors.shutdown`; `argument_errors` `bare_cr`, `unexpected_paren`, `missing_lf_after_literal`, `select_options_non_atoms` and `partial_trailing`; `starttls.unavailable`, `mailboxes.has_children`, `mailboxes.limit_reached`, `append.too_big`, `append.over_quota`, `compress.already_active`, `notify.too_complex`; POP3 `errors.syntax_error`, `errors.server_failure`, `errors.shutdown`, `stls.unavailable`. Their wording follows the Dovecot 2.4.1 source where it has one. POP3 `Input line too long` was seen while finding the line limits and is in no transcript.
 - Timeouts while IDLE, inside a literal, during authentication and during the TLS handshake.

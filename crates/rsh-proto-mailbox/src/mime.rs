@@ -124,6 +124,30 @@ impl Part {
     }
 }
 
+impl Part {
+    /// Octets the parse of this tree read: every header, and every multipart body once for
+    /// each level above its delimiters.
+    pub fn scanned(&self) -> u64 {
+        let body = if self.children.is_empty() {
+            0
+        } else {
+            self.body.len()
+        };
+        let own = (self.header.len() + body) as u64;
+        let inner = self.message.as_deref().map_or(0, Part::scanned);
+        self.children
+            .iter()
+            .fold(own.saturating_add(inner), |n, c| {
+                n.saturating_add(c.scanned())
+            })
+    }
+}
+
+/// The header of the message `raw` alone: its range and fields.
+pub(crate) fn header(raw: &[u8]) -> (Range<usize>, Vec<Field>) {
+    parse_header(raw, 0..raw.len(), false)
+}
+
 struct Ctx {
     limits: MimeLimits,
     parts: usize,

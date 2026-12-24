@@ -146,6 +146,8 @@ pub enum AnomalyKind {
     MetadataChange,
     /// A POP3 login refused because another session holds the maildrop.
     MaildropLocked,
+    /// A command which spent `limits.command_work_max` and was given up.
+    WorkBudgetSpent,
     /// Commands that came behind the point where the server ended the session: counted, and
     /// not recorded one by one.
     UnrecordedCommands,
