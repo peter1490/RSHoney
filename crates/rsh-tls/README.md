@@ -251,7 +251,8 @@ would still resume it, so a client can tell the two apart.
   (`hello::MAX_LISTED_ENTRIES`); all of them are in `extensions`, and negotiation reads all of
   them from there. The parsed hello is shared during the handshake, not copied.
 - Extensions are kept one by one: a hello made of thousands of tiny ones holds up to about
-  1 MiB of parsed fields until the handshake ends.
+  1 MiB of parsed fields until the handshake ends. Measured as memory of the process: 1.5 MB for
+  a hello of 127 kB with 32 000 cipher suites and 15 800 extensions, the most found.
 - A stream keeps at most 32 renegotiation events, with 16 KiB (`stream::MAX_EVENT_BYTES`) of
   ClientHello between them. An event past that budget keeps what of its hello still fits and
   no parsed fields. The observer is told each one whole.

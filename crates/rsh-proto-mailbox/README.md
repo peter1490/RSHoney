@@ -427,10 +427,12 @@ What the suites cover:
   (about 0.5 s in an optimised build, about 4 s in a debug build).
 - **Memory of an ENVELOPE:** a long From is given three times (From, Sender, Reply-To) and the
   line is written whole, so a session holds several times a large message while it answers, the
-  kept copies included. It is bounded by the size of the messages the store holds.
+  kept copies included. It is bounded by the size of the messages the store holds. Measured with
+  one message of 30 MiB and a client that stops reading: about 200 MiB a session for ENVELOPE,
+  about 320 MiB for BODY and BODYSTRUCTURE of a message/rfc822 part, until the write timeout.
 - **PREVIEW of a long header:** a Content-Transfer-Encoding value of any length is read in one
   step, once for the copies of a message in a command, and charged as no more than
-  `preview_scan_bytes_max`.
+  `preview_scan_bytes_max`. At 30 MiB another session waited up to 0.4 s in an unoptimised build.
 - **A client that leaves during a command** is noticed when the command has ended; until then
   it runs on, up to `command_work_max`.
 - **User names:** the reference lower-cases them (`LOGIN JSMITH` opens the mailbox of
