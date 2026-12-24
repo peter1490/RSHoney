@@ -294,6 +294,11 @@ struct ChangeRules {
 /// grow with the number of changes times the number of values, and the sender chooses both.
 const MAX_VALUES_READ_AGAIN: usize = 1 << 19;
 
+/// The most filter steps of the assertion control of a write or compare: it is judged on one
+/// entry inside the operation, with nothing to give way at. Past it the assertion does not
+/// hold.
+const MAX_ASSERTION_STEPS: u64 = 65_536;
+
 /// Applies the changes of a modify request to `e`.
 fn apply_changes(
     schema: &Schema,
@@ -901,12 +906,13 @@ impl Conn {
         let entry_rule = self.entry_rule();
         let absent_rule = self.absent_rule();
         let view = self.overlay_view();
+        // This runs inside the operation, with nothing to give way at.
         let ev = Evaluator::new(
             h.directory(),
             &p.matching,
             &*hidden,
             self.env.now(),
-            p.limits.max_filter_steps,
+            p.limits.max_filter_steps.min(MAX_ASSERTION_STEPS),
         )
         .with_entry_hidden(&*entry_rule)
         .with_entry_absent(&*absent_rule)

@@ -248,6 +248,70 @@ fn wrapped(n: i64) -> Option<i64> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exhausted;
 
+/// Steps after which a long evaluation or scan lets other tasks run.
+pub(crate) const YIELD_STEPS: u64 = 16_384;
+
+/// Where the evaluation of one filter on one entry stands, so that it can stop between the
+/// items of its `and`s and `or`s and go on later.
+struct Walk<'f> {
+    /// The open `and`, `or` and `not`, outermost first.
+    open: Vec<Open<'f>>,
+    /// The item to evaluate next.
+    next: Option<&'f Filter>,
+}
+
+/// A composite item whose verdict is not known yet: its remaining items and the verdict
+/// of those evaluated.
+enum Open<'f> {
+    And(std::slice::Iter<'f, Filter>, Tri),
+    Or(std::slice::Iter<'f, Filter>, Tri),
+    Not,
+}
+
+impl<'f> Walk<'f> {
+    fn new(f: &'f Filter) -> Self {
+        Self {
+            open: Vec::new(),
+            next: Some(f),
+        }
+    }
+
+    /// Takes the verdict of the item just finished (`None`: a composite was opened and has
+    /// none yet) up to the first open item with another item to try, which becomes the next
+    /// one. Returns the verdict of the whole filter once nothing is open.
+    fn ascend(&mut self, mut done: Option<Tri>) -> Option<Tri> {
+        loop {
+            let Some(top) = self.open.last_mut() else {
+                return done;
+            };
+            let (rest, acc, decides) = match top {
+                Open::And(rest, acc) => (rest, acc, Tri::False),
+                Open::Or(rest, acc) => (rest, acc, Tri::True),
+                Open::Not => {
+                    done = done.map(Tri::not);
+                    self.open.pop();
+                    continue;
+                }
+            };
+            match done.take() {
+                Some(t) if t == decides => {
+                    done = Some(t);
+                    self.open.pop();
+                    continue;
+                }
+                Some(Tri::Undefined) => *acc = Tri::Undefined,
+                _ => {}
+            }
+            if let Some(item) = rest.next() {
+                self.next = Some(item);
+                return None;
+            }
+            done = Some(*acc);
+            self.open.pop();
+        }
+    }
+}
+
 /// The work done for one request, against its step budget. Once over it, it stays over.
 #[derive(Debug)]
 pub(crate) struct Meter {
@@ -485,39 +549,78 @@ impl<'a> Evaluator<'a> {
         out
     }
 
-    /// Evaluates `f` on `view`.
+    /// Evaluates `f` on `view` in one go. Where the filter is a client's and the caller can
+    /// wait, the server uses `eval_giving_way`.
     pub fn eval(&self, f: &Filter, view: EntryView<'_>) -> Result<Tri, Exhausted> {
-        let t = self.node(f, view)?;
-        self.within_budget()?;
-        Ok(t)
+        let mut walk = Walk::new(f);
+        loop {
+            if let Some(t) = self.resume(&mut walk, view, u64::MAX)? {
+                return Ok(t);
+            }
+        }
     }
 
-    fn node(&self, f: &Filter, view: EntryView<'_>) -> Result<Tri, Exhausted> {
-        self.step(1 + named_octets(f) / 256)?;
+    /// As [`Evaluator::eval`], letting other tasks run every [`YIELD_STEPS`] steps: a filter
+    /// of many items on an entry of many values is seconds of work. (`&mut`: the evaluator
+    /// is held across the wait, and can be moved between threads but not shared.)
+    pub(crate) async fn eval_giving_way(
+        &mut self,
+        f: &Filter,
+        view: EntryView<'_>,
+    ) -> Result<Tri, Exhausted> {
+        let mut walk = Walk::new(f);
+        loop {
+            let pause_at = self.meter.used().saturating_add(YIELD_STEPS);
+            if let Some(t) = self.resume(&mut walk, view, pause_at)? {
+                return Ok(t);
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Goes on with `walk` until the filter has its verdict, or until the steps used reach
+    /// `pause_at` between two items (`None`: call again).
+    fn resume(
+        &self,
+        walk: &mut Walk<'_>,
+        view: EntryView<'_>,
+        pause_at: u64,
+    ) -> Result<Option<Tri>, Exhausted> {
+        while let Some(f) = walk.next.take() {
+            self.step(1 + named_octets(f) / 256)?;
+            let done = match f {
+                Filter::And(items) => {
+                    walk.open.push(Open::And(items.iter(), Tri::True));
+                    None
+                }
+                Filter::Or(items) => {
+                    walk.open.push(Open::Or(items.iter(), Tri::False));
+                    None
+                }
+                Filter::Not(i) => {
+                    walk.open.push(Open::Not);
+                    walk.next = Some(i);
+                    continue;
+                }
+                _ => Some(self.item(f, view)?),
+            };
+            self.within_budget()?;
+            if let Some(t) = walk.ascend(done) {
+                return Ok(Some(t));
+            }
+            if self.meter.used() >= pause_at {
+                return Ok(None);
+            }
+        }
+        // Only a walk that has already given its verdict has nothing to go on with.
+        Ok(Some(Tri::Undefined))
+    }
+
+    /// The verdict of one item that holds no other.
+    fn item(&self, f: &Filter, view: EntryView<'_>) -> Result<Tri, Exhausted> {
         Ok(match f {
-            Filter::And(items) => {
-                let mut acc = Tri::True;
-                for i in items {
-                    match self.eval(i, view)? {
-                        Tri::False => return Ok(Tri::False),
-                        Tri::Undefined => acc = Tri::Undefined,
-                        Tri::True => {}
-                    }
-                }
-                acc
-            }
-            Filter::Or(items) => {
-                let mut acc = Tri::False;
-                for i in items {
-                    match self.eval(i, view)? {
-                        Tri::True => return Ok(Tri::True),
-                        Tri::Undefined => acc = Tri::Undefined,
-                        Tri::False => {}
-                    }
-                }
-                acc
-            }
-            Filter::Not(i) => self.eval(i, view)?.not(),
+            // Composites are walked by `resume`.
+            Filter::And(_) | Filter::Or(_) | Filter::Not(_) => Tri::Undefined,
             Filter::Equality(a) => self.equality(a, view)?,
             Filter::Approx(a) => match self.policy.approx {
                 // A syntax that is no text has no approximate rule: equality stands in.
@@ -674,12 +777,16 @@ impl<'a> Evaluator<'a> {
         if self.policy.hidden_is_undefined && self.is_hidden(&key, view) {
             return Tri::Undefined;
         }
-        if (self.present_anyway.contains(&key) && view.entry.get(&key).is_some())
-            || !self.values(view, &key).is_empty()
-        {
-            Tri::True
-        } else {
+        if self.present_anyway.contains(&key) && view.entry.get(&key).is_some() {
+            return Tri::True;
+        }
+        let values = self.values(view, &key);
+        // Listing them costs their number, though none is compared.
+        self.charge(values.len() as u64 / 16);
+        if values.is_empty() {
             Tri::False
+        } else {
+            Tri::True
         }
     }
 
@@ -702,10 +809,13 @@ impl<'a> Evaluator<'a> {
         let values = self.values(view, &key);
         let words = a.value.iter().filter(|b| **b == b' ').count() as u64 + 1;
         self.compared(&values, words)?;
+        // Once for all the values: reading the assertion costs its length.
+        self.step(a.value.len() as u64 / 256)?;
+        let wanted = phonetic::asserted(&a.value);
         for v in values {
             self.step(v.len() as u64 / 16)?;
             let codes: Vec<Vec<u8>> = phonetic::words(&v).collect();
-            if phonetic::matches(&codes, &a.value) {
+            if phonetic::matches(&codes, &wanted) {
                 return Ok(Tri::True);
             }
         }
@@ -952,7 +1062,10 @@ impl<'a> Evaluator<'a> {
             let mut ok = true;
             for a in &anys {
                 let hay = nv.get(pos..end).unwrap_or_default();
-                match memchr::memmem::find(hay, a) {
+                // A piece longer than what is left is not searched for: preparing the
+                // search costs the piece's length, once per value.
+                let at = (a.len() <= hay.len()).then(|| memchr::memmem::find(hay, a));
+                match at.flatten() {
                     Some(at) => pos += at + a.len(),
                     None => {
                         ok = false;
@@ -1031,6 +1144,8 @@ impl<'a> Evaluator<'a> {
                     rule,
                     Some(RuleKind::Equality(Syntax::CaseIgnore | Syntax::CaseExact))
                 );
+                // Each item sorts through the entry's attributes.
+                self.step(view.entry.attributes.len() as u64 / 4)?;
                 let keys: Vec<String> = view
                     .entry
                     .attributes
@@ -1215,11 +1330,10 @@ impl<'a> Evaluator<'a> {
             return Ok(Tri::Undefined);
         };
         let mut seen: HashSet<String> = HashSet::new();
-        let mut frontier: Vec<Vec<u8>> = self
-            .values(view, key)
-            .into_iter()
-            .map(Cow::into_owned)
-            .collect();
+        let own = self.values(view, key);
+        // The values are copied before the first is looked at.
+        self.compared(&own, 1)?;
+        let mut frontier: Vec<Vec<u8>> = own.into_iter().map(Cow::into_owned).collect();
         let mut depth = 0u32;
         while !frontier.is_empty() && depth < self.policy.max_chain_depth.max(1) {
             let mut next = Vec::new();

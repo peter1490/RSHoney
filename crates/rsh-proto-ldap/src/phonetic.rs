@@ -197,18 +197,24 @@ pub(crate) fn words(text: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
     text.split(|b| *b == b' ').map(code)
 }
 
-/// Whether the words of `asserted` (those that are not empty) are all found, in order, among
-/// the words of `value`, whose codes are `value_codes`. An assertion without words matches
-/// nothing.
-pub(crate) fn matches(value_codes: &[Vec<u8>], asserted: &[u8]) -> bool {
+/// The codes of the words of an assertion, the empty ones left out.
+pub(crate) fn asserted(text: &[u8]) -> Vec<Vec<u8>> {
+    text.split(|b| *b == b' ')
+        .filter(|w| !w.is_empty())
+        .map(code)
+        .collect()
+}
+
+/// Whether the codes of the asserted words are all found, in order, among the codes of a
+/// value's words. An assertion without words matches nothing.
+pub(crate) fn matches(value_codes: &[Vec<u8>], asserted: &[Vec<u8>]) -> bool {
     let mut next = 0usize;
-    for word in asserted.split(|b| *b == b' ').filter(|w| !w.is_empty()) {
-        let wanted = code(word);
+    for wanted in asserted {
         let found = value_codes
             .iter()
             .enumerate()
             .skip(next)
-            .find(|(_, v)| **v == wanted);
+            .find(|(_, v)| *v == wanted);
         match found {
             Some((i, _)) => next = i + 1,
             None => return false,
@@ -239,11 +245,11 @@ mod tests {
     #[test]
     fn words_match_in_order() {
         let v: Vec<Vec<u8>> = words(b"John Smith").collect();
-        assert!(matches(&v, b"Jon Smyth"));
-        assert!(matches(&v, b"smith"));
-        assert!(!matches(&v, b"Smith John"));
-        assert!(!matches(&v, b""));
-        assert!(!matches(&v, b"   "));
+        assert!(matches(&v, &asserted(b"Jon Smyth")));
+        assert!(matches(&v, &asserted(b"smith")));
+        assert!(!matches(&v, &asserted(b"Smith John")));
+        assert!(!matches(&v, &asserted(b"")));
+        assert!(!matches(&v, &asserted(b"   ")));
     }
 
     proptest! {

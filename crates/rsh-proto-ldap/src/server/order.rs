@@ -11,8 +11,9 @@ use std::future::Future;
 use std::pin::Pin;
 
 use super::lossy;
-use super::search::{Cand, YIELD_STEPS};
+use super::search::Cand;
 use crate::dn;
+use crate::eval::YIELD_STEPS;
 use crate::filter::Filter;
 use crate::overlay::{OverlayEntry, PrincipalView};
 use crate::persona::{EntryOrder, SiblingOrder, WalkWhen};

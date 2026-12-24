@@ -238,8 +238,8 @@ impl Conn {
     }
 
     /// Whether `change` concerns the open search `ps` (scope, access, filter).
-    fn change_matches(
-        &self,
+    async fn change_matches(
+        &mut self,
         store: &dyn DirectoryStore,
         ps: &Persistent,
         c: &ChangeRecord,
@@ -256,7 +256,7 @@ impl Conn {
         let entry_rule = self.entry_rule();
         let absent_rule = self.absent_rule();
         let view = self.overlay_view();
-        let ev = Evaluator::new(
+        let mut ev = Evaluator::new(
             store,
             &p.matching,
             &hidden,
@@ -266,16 +266,18 @@ impl Conn {
         .with_entry_hidden(&*entry_rule)
         .with_entry_absent(&*absent_rule)
         .with_overlay(view.as_ref());
-        matches!(
-            ev.eval(
+        let verdict = ev
+            .eval_giving_way(
                 &ps.filter,
                 EntryView {
                     entry: &c.entry,
-                    id: eid
-                }
-            ),
-            Ok(Tri::True)
-        )
+                    id: eid,
+                },
+            )
+            .await;
+        // Each change has a budget of its own: give way between them.
+        tokio::task::yield_now().await;
+        matches!(verdict, Ok(Tri::True))
     }
 
     /// Sends the changes recorded since each open search last looked.
@@ -297,7 +299,7 @@ impl Conn {
             let (changes, _) = overlay.changes_since(&key, ps.seen);
             for c in changes {
                 ps.seen = c.seq;
-                if !self.change_matches(store, ps, &c) {
+                if !self.change_matches(store, ps, &c).await {
                     continue;
                 }
                 if let Err(e) = self.send_change(store, ps, &c).await {
@@ -473,7 +475,7 @@ impl Conn {
         last.reverse();
         let mut sent = 0;
         for c in last {
-            if !self.change_matches(store, ps, c) {
+            if !self.change_matches(store, ps, c).await {
                 continue;
             }
             self.send_change(store, ps, c).await?;

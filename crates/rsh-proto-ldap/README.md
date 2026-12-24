@@ -169,10 +169,19 @@ handled per `sasl.on_wrapped_traffic`.
   values, substrings of `objectClass`) is examined entry by entry; a property test requires
   the same answer with and without indexes for generated filters.
 - The step budget (`limits`) also pays for normalising stored and written values, and the
-  values the principal wrote are resolved into one map per search. Long searches yield.
+  values the principal wrote are resolved into one map per search.
+- A long search lets other connections run: between entries, and every 16 384 steps between
+  the items of a filter on one entry. Persistent searches give way between changes. What is
+  judged in one go has a bound of the engine's own instead:
+  - matched values: (items, plus one for every 64 bytes of the control) times the values of
+    an entry is at most 65 536; past it the search is answered as work exhausted (on the
+    root entry, the values are left out);
+  - the assertion control of a write or compare: 65 536 steps, past which it does not hold;
+  - a CLDAP search of the directory: 262 144 steps a datagram, or the persona's budget if
+    that is smaller.
 - In-chain matching follows the directory as the principal sees it, overlay writes included.
-- The filter decoder is iterative. Evaluation and dropping recurse, so
-  `max_filter_depth` is capped at 256.
+- The filter decoder and the evaluation are iterative. Dropping a filter and other walks over
+  it recurse, so `max_filter_depth` is capped at 256.
 - RDN values are part of an added or renamed entry (RFC 4511 §4.7).
 - `search.entry_order` orders the entries of one-level and subtree searches: load order (the
   default), or a walk of the tree, always or only when the scope is smaller than the filter's
@@ -190,7 +199,7 @@ handled per `sasl.on_wrapped_traffic`.
   implies). On another operation a critical control is refused and a non-critical one ignored.
   `faults` answers a wrong control, `conflicts_with` names the controls that count as a repeat.
   No text is built in: a fault with no entry is not checked.
-- Matched values work is charged to the search's step budget.
+- Matched values work is charged to the search's step budget, within the bound above.
 - Proxied authorization changes the identity for one operation. Only a privileged identity may
   name another one than its own or the anonymous one.
 - Constructed values (member-of and the like, `hasSubordinates`) are computed over the
@@ -530,7 +539,7 @@ Known differences:
 
 ## Verified and assumed
 
-Verified by the crate's own tests (on 2026-12-24, Linux x86_64, `cargo test` passed 224
+Verified by the crate's own tests (on 2026-12-24, Linux x86_64, `cargo test` passed 235
 tests, `tests/scale.rs` among them, with the container images built and the OpenLDAP client
 tools installed; without those the container tests and `interop_openldap` skip, passing): codec known-answer vectors and
 round trips of every operation in every length form; each BER deviation rejected or tolerated and
@@ -549,7 +558,10 @@ of the connection (`tests/secret_table.rs`), clients that close early, over loop
 (`tests/early_close.rs`), the written password at the next bind; property tests on arbitrary and mutated input
 (no panic, bounded, every connection ends, whatever decodes re-encodes to bytes that decode
 to the same message). `tests/write_cost.rs` sends the AD persona single writes whose two
-counts are both large, and requires each answer within 10 s. `tests/samba_ad_hostile.rs` bends the recorded datagrams and requests and
+counts are both large, and requires each answer within 10 s. `tests/search_fairness.rs`
+sends long filters on entries of many values and requires, on one thread, that a second
+connection is answered before the long search is over; it also covers the three bounds and
+what long assertions and presence items cost. `tests/samba_ad_hostile.rs` bends the recorded datagrams and requests and
 serves them with the AD persona. `PROPTEST_CASES=<n>` sets the number of cases of the property tests in
 `tests/proptests.rs`. `tests/scale.rs` (100 000 entries) is timed.
 
@@ -606,5 +618,10 @@ in the `illustrative-*` fixtures is invented. Behaviour that is assumed rather t
   a `declared` one is as faithful as its template.
 - CLDAP sends one event per datagram, rate-limited datagrams included; callers should
   aggregate.
+- Filter work is still items times values: every item normalises the attribute's values
+  again. A search stays within the persona's step budget and gives way meanwhile, but the
+  budget is seconds of CPU in an unoptimised build, and a client can spend it with every
+  message. One item (a chain rule, or an assertion on a very large attribute) is not
+  interrupted. How either reference answers past the engine's own bounds was not observed.
 - Two product profiles exist (OpenLDAP 2.6.10, Samba AD DC 4.22.11). Windows Active Directory
   and other products are not captured.

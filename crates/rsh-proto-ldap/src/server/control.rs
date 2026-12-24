@@ -39,6 +39,9 @@ pub(crate) struct Operation {
 /// The matched values control of a search.
 pub(crate) struct ValuesFilter {
     pub items: Vec<Filter>,
+    /// What trying every item on one value costs: the items, and one for every 64 bytes
+    /// of the control's value.
+    pub weight: u64,
     /// Canonical keys of the attributes returned without values when none matches.
     pub computed: HashSet<String>,
 }

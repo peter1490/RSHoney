@@ -34,6 +34,9 @@ use crate::store::{Attribute, DirectoryStore, Entry, EntryId, Value};
 
 /// protocolError: what a request that gets no answer is recorded with.
 const PROTOCOL_ERROR: i64 = 2;
+/// The most filter steps of one datagram's search of the directory (the persona's budget, if
+/// smaller): it is answered in one go, and anyone can send one.
+const MAX_DATAGRAM_STEPS: u64 = 262_144;
 
 /// What the caller must do after a datagram.
 #[derive(Clone, Debug, PartialEq)]
@@ -731,12 +734,13 @@ impl CldapResponder {
             .map(|a| schema.canonical(a))
             .collect();
         let is_hidden = |k: &str| hidden.iter().any(|h| h == k);
+        // A datagram is answered on the spot: its search has a budget to match.
         let ev = Evaluator::new(
             store,
             &p.matching,
             &is_hidden,
             now,
-            p.limits.max_filter_steps,
+            p.limits.max_filter_steps.min(MAX_DATAGRAM_STEPS),
         );
         let hidden_entry = |e: &Entry, eid: EntryId| {
             self.hidden_entries.as_ref().is_some_and(|f| {

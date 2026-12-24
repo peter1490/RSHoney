@@ -3323,8 +3323,8 @@ impl LdapPersona {
         if d.max_depth == 0 || d.max_depth > 512 {
             return Err(perr("limits.decode.max_depth", "must be 1..512"));
         }
-        // Filters are decoded, evaluated and dropped recursively: the depth bounds the
-        // stack that takes.
+        // Filters are walked and dropped recursively: the depth bounds the stack that
+        // takes.
         if d.max_filter_depth > MAX_FILTER_DEPTH {
             return Err(perr("limits.decode.max_filter_depth", "at most 256"));
         }

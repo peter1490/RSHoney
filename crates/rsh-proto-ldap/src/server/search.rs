@@ -22,7 +22,7 @@ use super::plan::plan;
 use super::{Conn, Interrupt, PageState, Tpl, class_index, lossy};
 use crate::ber::{self, DecodeCtx, LengthForm, Reader, Tag};
 use crate::dn;
-use crate::eval::{AttributeOptions, EntryView, Evaluator, Tri};
+use crate::eval::{AttributeOptions, EntryView, Evaluator, Tri, YIELD_STEPS};
 use crate::events::{AnomalyKind, EndReason, IdentityClass, LdapEvent, SearchEvent};
 use crate::filter::{Filter, encode_filter};
 use crate::idforms::{self, BaseForm};
@@ -46,9 +46,11 @@ pub(crate) enum Cand {
 }
 
 /// A search gives way to other work after this many entries examined, or this many filter
-/// steps, whichever comes first.
+/// steps ([`YIELD_STEPS`]), whichever comes first.
 const YIELD_ENTRIES: u64 = 256;
-pub(super) const YIELD_STEPS: u64 = 16_384;
+/// The most work of a matched values filter on one entry, its `weight` times the values:
+/// they are picked while the entry is written out, which nothing interrupts.
+const MAX_VALUE_PAIRS: u64 = 65_536;
 
 /// One requested attribute description.
 #[derive(Clone, Debug)]
@@ -1124,6 +1126,7 @@ impl Conn {
         chosen.splice(0..0, computed.iter().filter(|p| leading(p)).map(|p| &p.1));
         chosen.extend(computed.iter().filter(|p| !leading(p)).map(|p| &p.1));
         let mut attrs = Vec::new();
+        let mut value_pairs = 0u64;
         for r in chosen {
             let values: Vec<(Vec<u8>, Option<String>)> = match &r.src {
                 Src::Stored(a) => a
@@ -1173,6 +1176,15 @@ impl Conn {
             if let Some(filter) = self.operation.values_filter.as_ref()
                 && !types_only
             {
+                let pairs = filter.weight.saturating_mul(values.len() as u64);
+                value_pairs = value_pairs.saturating_add(pairs);
+                if value_pairs > MAX_VALUE_PAIRS {
+                    // Too much to pick from in one go: the request is over its budget.
+                    if let Some(seen) = seen {
+                        seen.charge(u64::MAX);
+                    }
+                    values.clear();
+                }
                 values.retain(|(v, _)| self.value_matches(store, filter, r, v, seen));
                 if values.is_empty() {
                     if filter.computed.contains(&r.key) {
@@ -1901,7 +1913,9 @@ impl Conn {
                         {
                             self.operation.note = Some(note);
                         }
+                        let size = value.map_or(0, <[u8]>::len) as u64;
                         self.operation.values_filter = Some(ValuesFilter {
+                            weight: (read.items.len() as u64).saturating_add(size / 64),
                             items: read.items,
                             computed: computed.iter().map(|a| schema.canonical(a)).collect(),
                         });
@@ -2214,7 +2228,7 @@ impl Conn {
         let hidden_fn = self.hidden_keys();
         let entry_rule = self.entry_rule();
         let absent_rule = self.absent_rule();
-        let evaluator = Evaluator::new(
+        let mut evaluator = Evaluator::new(
             store,
             &p.matching,
             &*hidden_fn,
@@ -2236,13 +2250,15 @@ impl Conn {
         });
         if let Some(f) = &assertion
             && !matches!(
-                evaluator.eval(
-                    f,
-                    EntryView {
-                        entry: &base.0,
-                        id: base_id
-                    }
-                ),
+                evaluator
+                    .eval_giving_way(
+                        f,
+                        EntryView {
+                            entry: &base.0,
+                            id: base_id
+                        }
+                    )
+                    .await,
                 Ok(Tri::True)
             )
         {
@@ -2751,7 +2767,8 @@ impl Conn {
                 if self.entry_hidden(&e, eid) || subentry_skip(subentries.as_ref(), &e) {
                     continue;
                 }
-                match evaluator.eval(&req.filter, EntryView { entry: &e, id: eid }) {
+                let view_of = EntryView { entry: &e, id: eid };
+                match evaluator.eval_giving_way(&req.filter, view_of).await {
                     Ok(Tri::True) => matched.push(c.clone()),
                     Ok(_) => {}
                     Err(_) => {
@@ -3057,7 +3074,8 @@ impl Conn {
                     continue;
                 }
                 if !pre_evaluated {
-                    let verdict = evaluator.eval(&req.filter, EntryView { entry: &e, id: eid });
+                    let view_of = EntryView { entry: &e, id: eid };
+                    let verdict = evaluator.eval_giving_way(&req.filter, view_of).await;
                     if evaluator.faulted() {
                         tpl.situation = Some(Situation::BitRuleValue);
                         outcome = Outcome::UnwillingToPerform;
@@ -3287,9 +3305,10 @@ impl Conn {
                             view.as_ref(),
                             &cands,
                             &req.filter,
-                            &evaluator,
+                            &mut evaluator,
                             subentries.as_ref(),
                         )
+                        .await
                     };
                 }
                 i64::try_from(n).unwrap_or(i64::MAX)
@@ -3351,25 +3370,29 @@ impl Conn {
             .await
     }
 
-    fn count_matches(
-        &self,
+    async fn count_matches(
+        &mut self,
         store: &dyn DirectoryStore,
         view: Option<&PrincipalView>,
         cands: &[Cand],
         filter: &Filter,
-        ev: &Evaluator<'_>,
+        ev: &mut Evaluator<'_>,
         subentries: Option<&(String, bool)>,
     ) -> u64 {
         let mut n = 0;
-        for c in cands
-            .iter()
-            .take(self.p.limits.max_examined_entries as usize)
-        {
+        let mut next_yield = ev.steps().saturating_add(YIELD_STEPS);
+        let most = self.p.limits.max_examined_entries as usize;
+        for (examined, c) in (1u64..).zip(cands.iter().take(most)) {
+            if examined.is_multiple_of(YIELD_ENTRIES) || ev.steps() >= next_yield {
+                next_yield = ev.steps().saturating_add(YIELD_STEPS);
+                tokio::task::yield_now().await;
+            }
             if let Some((e, eid)) = self.resolve(store, view, c)
                 && !self.entry_hidden(&e, eid)
                 && !subentry_skip(subentries, &e)
                 && matches!(
-                    ev.eval(filter, EntryView { entry: &e, id: eid }),
+                    ev.eval_giving_way(filter, EntryView { entry: &e, id: eid })
+                        .await,
                     Ok(Tri::True)
                 )
             {
@@ -3454,7 +3477,8 @@ impl Conn {
             token: None,
         };
         let none = |_: &str| false;
-        let evaluator = Evaluator::new(store, &p.matching, &none, now, p.limits.max_filter_steps);
+        let mut evaluator =
+            Evaluator::new(store, &p.matching, &none, now, p.limits.max_filter_steps);
         // A domain controller's ping is answered over a stream as over a datagram (MS-ADTS
         // 6.3.3): a search naming the netlogon attribute gets the record, and no entry at all
         // when its filter is no ping the persona answers.
@@ -3469,13 +3493,15 @@ impl Conn {
             None => {
                 p.root_dse.ignore_filter
                     || matches!(
-                        evaluator.eval(
-                            &req.filter,
-                            EntryView {
-                                entry: &entry,
-                                id: None
-                            }
-                        ),
+                        evaluator
+                            .eval_giving_way(
+                                &req.filter,
+                                EntryView {
+                                    entry: &entry,
+                                    id: None
+                                }
+                            )
+                            .await,
                         Ok(Tri::True)
                     )
             }
