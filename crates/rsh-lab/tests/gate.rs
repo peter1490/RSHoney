@@ -14,6 +14,7 @@ use rsh_lab::detectors_checks::Endpoint;
 use rsh_lab::runner::gate::decoy::{self, Gateway};
 use rsh_lab::runner::gate::verdicts::{self, ToolSides, ToolState};
 use rsh_lab::runner::gate::wrappers::Wrappers;
+use rsh_lab::runner::gate::{EVIDENCE_FILE, EVIDENCE_SCHEMA, Evidence, conclude};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -336,4 +337,136 @@ fn requiring_a_check_of_a_measurement_that_records_nothing_is_refused() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{said}");
     assert!(said.contains("cannot be used with"), "{said}");
+}
+
+/// A gateway that will not come down loses nothing measured: the evidence is written first,
+/// and the failure is a warning that names what is left.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_gateway_that_will_not_come_down_loses_no_evidence() {
+    let dir = tempfile::tempdir().expect("dir");
+    let lab_dir = dir.path().join("lab");
+    std::fs::create_dir_all(&lab_dir).expect("lab");
+    let downs = dir.path().join("downs");
+    std::fs::write(
+        lab_dir.join("candidate.sh"),
+        format!(
+            "case $1 in\n\
+             up) out=\"$(dirname \"$0\")/out/candidates/$2\"; mkdir -p \"$out\"\n\
+             printf 'ref: cand-%s\\nvariant: a\\nservices:\\n  http: {{ host: \"127.0.0.1\", \
+             port: 1 }}\\n' \"$2\" > \"$out/target.yaml\" ;;\n\
+             down) echo \"$2\" >> {}; echo 'network is in use' >&2; exit 1 ;;\n\
+             esac\n",
+            downs.display()
+        ),
+    )
+    .expect("script");
+    let gateway = Gateway::up(&lab_dir, "gate-7", "illustrative/a", &[("http", 80, 1)])
+        .await
+        .expect("up");
+    let work = dir.path().join("work");
+    let evidence = Evidence {
+        schema: EVIDENCE_SCHEMA.into(),
+        content_sha256: "00".into(),
+        tools: None,
+        detectors: None,
+        timing: None,
+    };
+    let warning = conclude(Some(gateway), &work, &evidence)
+        .await
+        .expect("a gateway that stays is not an error")
+        .expect("a warning");
+    assert!(warning.contains("candidate gate-7"), "{warning}");
+    assert!(warning.contains("network is in use"), "{warning}");
+    assert!(
+        warning.contains("lab/candidate.sh down gate-7"),
+        "{warning}"
+    );
+    let written = std::fs::read(work.join(EVIDENCE_FILE)).expect("evidence");
+    let written: Evidence = serde_json::from_slice(&written).expect("json");
+    assert_eq!(written, evidence);
+    // Asked to come down once, not again when the handle is dropped.
+    let asked = std::fs::read_to_string(&downs).expect("downs");
+    assert_eq!(asked.lines().collect::<Vec<_>>(), ["gate-7"]);
+    assert_eq!(
+        conclude(None, &work, &evidence).await.expect("no gateway"),
+        None
+    );
+}
+
+/// `lab/tools/wpscan.sh` of this checkout, with a stand-in `docker`: the exit code by which
+/// WPScan 4.2.1 says that the target is vulnerable is a finished scan, the others are not.
+#[cfg(unix)]
+#[test]
+fn a_wpscan_run_that_found_the_target_vulnerable_is_a_result() {
+    let dir = tempfile::tempdir().expect("dir");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let lab_dir = dir.path().join("lab");
+    for file in [
+        "lib.sh",
+        "tools/lib.sh",
+        "tools/wpscan.sh",
+        "tools/tools.lock",
+    ] {
+        let to = lab_dir.join(file);
+        std::fs::create_dir_all(to.parent().expect("parent")).expect("dirs");
+        std::fs::copy(repo.join("lab").join(file), to).expect("copy");
+    }
+    let reference = lab_dir.join("refs").join("wordpress-illustrative");
+    std::fs::create_dir_all(reference.join("a")).expect("ref");
+    std::fs::write(reference.join("compose.yaml"), "services: {}\n").expect("compose");
+    std::fs::write(
+        reference.join("a").join("target.yaml"),
+        "host: www.illustrative.test\nproduct:\n  deployment:\n    service: wp\n    \
+         network: rshlab-illustrative_lab\n    internal_https: wp:443\n",
+    )
+    .expect("target");
+    let db = lab_dir.join("out/cache/tools/wpscan-db");
+    std::fs::create_dir_all(&db).expect("db");
+    std::fs::write(db.join("metadata.json"), "{}").expect("metadata");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    program(
+        &bin.join("docker"),
+        "case \"$1\" in\n\
+         network) echo true ;;\n\
+         ps) echo abc ;;\n\
+         inspect) echo 10.231.0.2 ;;\n\
+         run) for a in \"$@\"; do case \"$a\" in *:/out) out=\"${a%:/out}\" ;; esac; done\n\
+         [ -z \"${FAKE_JSON:-}\" ] || echo '{}' > \"$out/wpscan.json\"\n\
+         exit \"${FAKE_RC:-0}\" ;;\n\
+         esac",
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    for (rc, json, expected) in [
+        (0, true, 0),
+        (5, true, 0),
+        // Said to be vulnerable, but nothing written: nothing to compare.
+        (5, false, 5),
+        // The scan did not finish.
+        (4, true, 4),
+    ] {
+        let out = std::process::Command::new("bash")
+            .arg(lab_dir.join("tools/wpscan.sh"))
+            .args(["wordpress-illustrative", "a"])
+            .env("PATH", &path)
+            .env(
+                "RSHLAB_TOOL_OUT",
+                dir.path().join(format!("out-{rc}-{json}")),
+            )
+            .env("FAKE_RC", rc.to_string())
+            .env("FAKE_JSON", if json { "1" } else { "" })
+            .output()
+            .expect("bash");
+        assert_eq!(
+            out.status.code(),
+            Some(expected),
+            "wpscan exit {rc}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

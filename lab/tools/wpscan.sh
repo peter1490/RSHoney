@@ -20,6 +20,11 @@ db="$TOOLS_CACHE/wpscan-db"
 docker image inspect "$WPSCAN_IMAGE" >/dev/null 2>&1 || docker pull -q "$WPSCAN_IMAGE" >/dev/null
 out="$(tool_outdir wpscan)"
 cp "$db/SHA256SUMS" "$out/wpscan-db.SHA256SUMS" 2>/dev/null || true
+rc=0
 tool_run wpscan "$out" "$WPSCAN_IMAGE" -v "$db:/wpscan/.wpscan/db:ro" -- \
   --url "https://$T_HOST/" --disable-tls-checks --no-update --format json --output /out/wpscan.json \
-  --enumerate p,t,u1-20,tt,cb,dbe --plugins-detection mixed "$@"
+  --enumerate p,t,u1-20,tt,cb,dbe --plugins-detection mixed "$@" || rc=$?
+# WPScan 4.2.1 exits 5 when the scan finished and found the target vulnerable (ExitCode::VULNERABLE
+# of lib/wpscan/exit_code.rb): a result, not a failed run.
+[[ "$rc" -eq 5 && -s "$out/wpscan.json" ]] && rc=0
+exit "$rc"

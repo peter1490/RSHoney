@@ -426,8 +426,9 @@ struct MeasureArgs {
     /// Timing: samples per route class and arm.
     #[arg(long, default_value_t = 40)]
     samples: usize,
-    /// Timing: the shift the test must be able to see, in µs.
-    #[arg(long = "shift-us", default_value_t = 1000)]
+    /// Timing: the shift the test must be able to see, in µs. A pass that looked only for a
+    /// larger one than the default is recorded as incomplete.
+    #[arg(long = "shift-us", default_value_t = rsh_lab::runner::gate::timing::DEFAULT_SHIFT_US)]
     shift_us: u64,
     /// Detectors: leave out the checks that wait for server timeouts (they are then not run,
     /// and the record incomplete).
@@ -1020,6 +1021,9 @@ async fn measure(a: MeasureArgs) -> Result<u8> {
         docker: "docker".into(),
     };
     let out = unless_stopped(gate::measure(&options, Arc::new(SystemEnv::new()))).await??;
+    for w in &out.warnings {
+        eprintln!("measure: warning: {w}");
+    }
     for (check, record) in &out.records {
         println!(
             "{:<10} {} — {}",

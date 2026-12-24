@@ -429,8 +429,19 @@ pub fn evidence_lines(check: rsh_profile::GateCheck, e: &Evidence) -> Vec<String
             out.push(t.report.reason.clone());
             out.push(format!("test: {}", t.report.procedure));
             for c in &t.report.classes {
+                let lost = &c.unanswered;
+                let lost = match (lost.reference, lost.control, lost.decoy) {
+                    (0, 0, 0) => String::new(),
+                    (r, k, d) => format!(
+                        "; no first byte in {r} (reference), {k} (control), {d} (decoy) of {} \
+                         rounds, the decoy unlike the reference in {}, the reference unlike \
+                         itself in {}",
+                        c.rounds, c.decoy_differs, c.reference_unsteady
+                    ),
+                };
                 out.push(format!(
-                    "class {}: n={}, median µs reference {} (IQR {}), control {}, decoy {}{}; {}",
+                    "class {}: n={}, median µs reference {} (IQR {}), control {}, decoy {}{}; \
+                     {}{lost}",
                     c.class,
                     c.samples,
                     c.reference_median_us,

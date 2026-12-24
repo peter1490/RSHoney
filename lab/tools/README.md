@@ -107,6 +107,10 @@ is a dated snapshot (`.last_update` and `SHA256SUMS` in `lab/out/cache/tools/wps
 in git, so a fresh checkout fetches a newer one. Keep the run directory's `wpscan-db.SHA256SUMS` with
 any result you compare.
 
+`wpscan.sh` takes WPScan's exit code 5 (`ExitCode::VULNERABLE`: the scan finished and found a
+vulnerability) as a finished run when `wpscan.json` was written; every other code but 0 is a
+failed run.
+
 **Safety.** Every wrapper resolves its target through `tool_target` in `lib.sh`, which refuses to run
 unless all of the following hold:
 - the reference's `target.yaml` names an `rshlab-*` network;

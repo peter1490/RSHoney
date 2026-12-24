@@ -2,9 +2,23 @@
 //! whether this machine can judge them at all.
 //!
 //! Three arms are measured in interleaved rounds, in a random order within each round: the
-//! reference, the reference again (its own separate connections) and the decoy, each through an
-//! equivalent local path. One sample is the time from the end of a request to the first byte of
-//! its answer, on a fresh connection.
+//! reference, the reference again (its own separate connections) and the decoy. One sample is
+//! the time from the end of a request to the first byte of its answer, on a fresh connection.
+//! The reference is timed where its captures were taken; the replica takes the floor of its own
+//! path, measured with [`path_floor`], out of the captured times.
+//!
+//! Every exchange counts, also one without a first byte ([`Exchange`]), because those are the
+//! slowest ones. A round in which the decoy does not do what both sessions against the reference
+//! did (answer, end the connection without an answer, or send nothing) is never passed: it fails
+//! the run when the reference did the same both times in every round, or when the decoy differed
+//! in clearly more rounds than the reference did from itself (Fisher's exact test), and refuses
+//! it otherwise. A round in which the two sessions against the reference differ refuses the run
+//! too: its slowest exchanges are then missing from the samples. So does a round in which the
+//! reference sent nothing to either session and the decoy did something else, which says more of
+//! the reference than of the decoy. A request that neither server ever answers is not timed.
+//!
+//! The floor is measured again after the rounds ([`check_floor`]): the decoy's answers were
+//! padded by the first one, so a verdict on times is refused when the two differ.
 //!
 //! The test per route class is the two-sample Kolmogorov–Smirnov test with exact p-values,
 //! Holm–Bonferroni over the classes and the stratified van Elteren omnibus test
@@ -34,6 +48,7 @@ use rsh_base::Env;
 use rsh_profile::{CheckRecord, CheckState};
 use serde::{Deserialize, Serialize};
 
+use crate::capture::model::RecvEnd;
 use crate::capture::rig::{RigConfig, RunIds, run_probe};
 use crate::corpus::{Probe, RecvSpec, Step, TransportKind, Until};
 use crate::differ::{DiffOptions, TimingClass, timing_family};
@@ -44,9 +59,59 @@ use crate::target::TargetDef;
 pub const POWER_TRIALS: u32 = 200;
 /// Share of them in which a shift must be found for a run to judge at all.
 pub const MIN_POWER: f64 = 0.9;
+/// The shift the gate asks a pass to have looked for, in µs. A pass that looked only for a
+/// larger one says less, and is recorded as incomplete.
+pub const DEFAULT_SHIFT_US: u64 = 1000;
+/// Longest wait for a connection and for the first byte of an answer, in ms.
+const WAIT_MS: u64 = 5000;
 
-/// Samples of one arm, per class, in µs.
+/// Times of one arm, per class, in µs: of the exchanges that were answered.
 pub type Samples = BTreeMap<String, Vec<u64>>;
+
+/// What one exchange came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exchange {
+    /// Microseconds from the end of the request to the first byte of the answer.
+    Answered(u64),
+    /// The server ended the connection before any byte.
+    Closed,
+    /// No byte in time, or no connection.
+    Silent,
+}
+
+impl Exchange {
+    /// The time of an answered exchange.
+    pub fn time(self) -> Option<u64> {
+        match self {
+            Exchange::Answered(us) => Some(us),
+            Exchange::Closed | Exchange::Silent => None,
+        }
+    }
+
+    /// Whether both did the same, whatever time an answer took.
+    fn same_as(self, other: Exchange) -> bool {
+        std::mem::discriminant(&self) == std::mem::discriminant(&other)
+    }
+
+    fn words(self) -> &'static str {
+        match self {
+            Exchange::Answered(_) => "answered",
+            Exchange::Closed => "ended the connection without an answer",
+            Exchange::Silent => "sent nothing",
+        }
+    }
+}
+
+/// What the three arms did in one round, with one probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Round {
+    pub reference: Exchange,
+    pub control: Exchange,
+    pub decoy: Exchange,
+}
+
+/// Every round, by route class.
+pub type Rounds = BTreeMap<String, Vec<Round>>;
 
 /// Settings of a timing measurement.
 #[derive(Clone, Debug, PartialEq)]
@@ -72,7 +137,7 @@ impl Default for TimingOptions {
         Self {
             samples: 40,
             min_samples: 20,
-            shift_us: 1000,
+            shift_us: DEFAULT_SHIFT_US,
             alpha: 0.05,
             warmup: 2,
             max_classes: 10,
@@ -91,12 +156,33 @@ pub enum TimingVerdict {
     Refused,
 }
 
+/// Exchanges of a class without a first byte, by arm.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unanswered {
+    pub reference: u32,
+    pub control: u32,
+    pub decoy: u32,
+}
+
 /// One route class.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClassTiming {
     pub class: String,
-    /// Samples of the reference and of the decoy.
+    /// Answered samples of the reference and of the decoy, the fewer of the two.
     pub samples: usize,
+    /// Rounds run.
+    #[serde(default)]
+    pub rounds: usize,
+    /// Exchanges that had no first byte.
+    #[serde(default)]
+    pub unanswered: Unanswered,
+    /// Rounds in which the decoy did not do what both sessions against the reference did.
+    #[serde(default)]
+    pub decoy_differs: u32,
+    /// Rounds in which the two sessions against the reference did not do the same, or neither
+    /// got anything where the decoy did.
+    #[serde(default)]
+    pub reference_unsteady: u32,
     pub reference_median_us: u64,
     pub control_median_us: u64,
     pub decoy_median_us: u64,
@@ -139,10 +225,13 @@ impl TimingReport {
         }
     }
 
-    /// The `timing` record of a measurement. A refusal is not measured.
+    /// The `timing` record of a measurement. A refusal is not measured, and a pass that looked
+    /// only for a shift larger than [`DEFAULT_SHIFT_US`] is incomplete.
     pub fn record(&self) -> CheckRecord {
+        let coarse = self.shift_us > DEFAULT_SHIFT_US;
         CheckRecord {
             state: match self.verdict {
+                TimingVerdict::Passed if coarse => CheckState::Incomplete,
                 TimingVerdict::Passed => CheckState::Passed,
                 TimingVerdict::Failed => CheckState::Failed,
                 TimingVerdict::Refused => CheckState::NotMeasured,
@@ -150,6 +239,11 @@ impl TimingReport {
             value: None,
             detail: match self.verdict {
                 TimingVerdict::Refused => format!("refused: {}", self.reason),
+                TimingVerdict::Passed if coarse => format!(
+                    "only a shift of {} µs was looked for and the gate asks for \
+                     {DEFAULT_SHIFT_US} µs: {}",
+                    self.shift_us, self.reason
+                ),
                 _ => self.reason.clone(),
             },
         }
@@ -158,7 +252,13 @@ impl TimingReport {
 
 fn procedure(opts: &TimingOptions) -> String {
     format!(
-        "interleaved rounds of reference, reference again (control) and decoy in random order; \
+        "interleaved rounds of reference, reference again (control) and decoy in random order, \
+         with a wait of {wait} s for the first byte; a round in which the decoy does not do what \
+         both sessions against the reference do (answer, end without an answer, send nothing) is \
+         a failure when the reference never differs from itself or differs in clearly fewer \
+         rounds (Fisher's exact test, one-sided, level {alpha}), and is refused otherwise; a \
+         round in which the reference differs from itself, or sends nothing where the decoy \
+         does something, refuses; \
          two-sample Kolmogorov-Smirnov per route class (exact), Holm-Bonferroni over the classes \
          and the van Elteren omnibus, family-wise level {alpha}; at least {n} samples per class \
          and arm. Refused when the control differs from the reference; when a shift of {shift} \
@@ -167,8 +267,10 @@ fn procedure(opts: &TimingOptions) -> String {
          the two sets of the reference have medians \
          more than {shift} µs apart (for a pass: in any class; for a failure: in every class it \
          rests on); and no pass when a decoy median is more than {shift} µs from the \
-         reference's",
+         reference's; and refused when the floor of the decoy's path, by which its answers are \
+         padded, differs before and after the rounds by more than half that shift",
         alpha = opts.alpha,
+        wait = WAIT_MS / 1000,
         n = opts.min_samples,
         shift = opts.shift_us,
         power = MIN_POWER * 100.0,
@@ -273,17 +375,207 @@ fn unseen_shift(
     weakest
 }
 
-/// Judges the three arms. Pure: every condition of a verdict is here.
-pub fn judge(
-    reference: &Samples,
-    control: &Samples,
-    decoy: &Samples,
-    opts: &TimingOptions,
-) -> TimingReport {
-    if reference.is_empty() {
+/// The times of the answered exchanges of one arm.
+fn times_of(rounds: &Rounds, arm: fn(&Round) -> Exchange) -> Samples {
+    rounds
+        .iter()
+        .map(|(class, r)| {
+            (
+                class.clone(),
+                r.iter().filter_map(|x| arm(x).time()).collect(),
+            )
+        })
+        .collect()
+}
+
+/// The chance that `a` of `n1` or more come out, under one rate common to them and to `b` of
+/// `n2`: Fisher's exact test, one-sided (the first rate the higher one).
+fn fisher_higher(a: u64, n1: u64, b: u64, n2: u64) -> f64 {
+    let ln_choose = |n: u64, k: u64| -> f64 {
+        (1..=k)
+            .map(|i| ((n.saturating_sub(k).saturating_add(i)) as f64 / i as f64).ln())
+            .sum()
+    };
+    let total = n1.saturating_add(n2);
+    let successes = a.saturating_add(b);
+    let all = ln_choose(total, n1);
+    (a..=successes.min(n1))
+        .filter(|&x| n1.saturating_sub(x) <= total.saturating_sub(successes))
+        .map(|x| {
+            let rest = ln_choose(total.saturating_sub(successes), n1.saturating_sub(x));
+            (ln_choose(successes, x) + rest - all).exp()
+        })
+        .sum::<f64>()
+        .min(1.0)
+}
+
+/// What the arms did without answering: the counts of one class.
+fn count_losses(rounds: &[Round]) -> (Unanswered, u32, u32) {
+    let mut lost = Unanswered::default();
+    let (mut differs, mut unsteady) = (0u32, 0u32);
+    for r in rounds {
+        for (n, x) in [
+            (&mut lost.reference, r.reference),
+            (&mut lost.control, r.control),
+            (&mut lost.decoy, r.decoy),
+        ] {
+            if x.time().is_none() {
+                *n = n.saturating_add(1);
+            }
+        }
+        if reference_unsteady(r) {
+            unsteady = unsteady.saturating_add(1);
+        } else if !r.reference.same_as(r.decoy) {
+            differs = differs.saturating_add(1);
+        }
+    }
+    (lost, differs, unsteady)
+}
+
+/// Whether the reference's side of a round cannot be judged by: its two sessions did not do
+/// the same, or neither got anything where the decoy got something. A server that is silent to
+/// both may be down; a connection it ends is something it does.
+fn reference_unsteady(r: &Round) -> bool {
+    !r.reference.same_as(r.control)
+        || (r.reference == Exchange::Silent && r.decoy != Exchange::Silent)
+}
+
+/// What the decoy did in place of what both sessions against the reference did, the most
+/// frequent first.
+fn differences(rounds: &Rounds) -> String {
+    let mut found: BTreeMap<(&str, &str, &str), usize> = BTreeMap::new();
+    for (class, r) in rounds {
+        for x in r {
+            if !reference_unsteady(x) && !x.reference.same_as(x.decoy) {
+                let key = (class.as_str(), x.reference.words(), x.decoy.words());
+                *found.entry(key).or_default() += 1;
+            }
+        }
+    }
+    let mut found: Vec<_> = found.into_iter().collect();
+    found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let more = found.len().saturating_sub(3);
+    let mut shown: Vec<String> = found
+        .iter()
+        .take(3)
+        .map(|((class, reference, decoy), n)| {
+            format!("{class}: the reference {reference}, the decoy {decoy}, {n} round(s)")
+        })
+        .collect();
+    if more > 0 {
+        shown.push(format!("and {more} more kind(s)"));
+    }
+    shown.join("; ")
+}
+
+/// Judges the rounds. Pure: every condition of a verdict is here.
+pub fn judge(rounds: &Rounds, opts: &TimingOptions) -> TimingReport {
+    if rounds.values().all(Vec::is_empty) {
         return TimingReport::refused(opts, "no route class was measured");
     }
-    for (class, r) in reference {
+    let mut reference = times_of(rounds, |r| r.reference);
+    let mut control = times_of(rounds, |r| r.control);
+    let decoy = times_of(rounds, |r| r.decoy);
+    let none = Vec::new();
+    let mut classes: Vec<ClassTiming> = rounds
+        .iter()
+        .map(|(class, all)| {
+            let r = reference.get(class).unwrap_or(&none);
+            let c = control.get(class).unwrap_or(&none);
+            let d = decoy.get(class).unwrap_or(&none);
+            let (unanswered, decoy_differs, reference_unsteady) = count_losses(all);
+            ClassTiming {
+                class: class.clone(),
+                samples: r.len().min(d.len()),
+                rounds: all.len(),
+                unanswered,
+                decoy_differs,
+                reference_unsteady,
+                reference_median_us: median_u64(r),
+                control_median_us: median_u64(c),
+                decoy_median_us: median_u64(d),
+                profile_median_us: None,
+                reference_iqr_us: quantile_u64(r, 0.75).saturating_sub(quantile_u64(r, 0.25)),
+                p_adjusted: None,
+                passed: None,
+            }
+        })
+        .collect();
+    let report = |verdict, reason: String, classes: &[ClassTiming]| TimingReport {
+        verdict,
+        reason,
+        procedure: procedure(opts),
+        shift_us: opts.shift_us,
+        alpha: opts.alpha,
+        classes: classes.to_vec(),
+    };
+
+    // Exchanges without an answer first: they are what the samples below leave out.
+    let total: u64 = rounds.values().map(|r| r.len() as u64).sum();
+    let differs: u64 = classes.iter().map(|c| u64::from(c.decoy_differs)).sum();
+    let unsteady: u64 = classes
+        .iter()
+        .map(|c| u64::from(c.reference_unsteady))
+        .sum();
+    if differs > 0 {
+        let said = format!(
+            "in {differs} of {total} rounds the decoy did not do what both sessions against \
+             the reference did ({})",
+            differences(rounds)
+        );
+        if unsteady == 0 {
+            return report(TimingVerdict::Failed, said, &classes);
+        }
+        // Two reference sessions can each differ: twice the chances of the decoy.
+        if fisher_higher(differs, total, unsteady, total.saturating_mul(2)) <= opts.alpha {
+            return report(
+                TimingVerdict::Failed,
+                format!("{said}; the reference was not steady in {unsteady}, clearly fewer"),
+                &classes,
+            );
+        }
+        return report(
+            TimingVerdict::Refused,
+            format!("{said}, but the reference was not steady in {unsteady}: not judged"),
+            &classes,
+        );
+    }
+    if unsteady > 0 {
+        let at: Vec<String> = classes
+            .iter()
+            .filter(|c| c.reference_unsteady > 0)
+            .map(|c| c.class.clone())
+            .collect();
+        return report(
+            TimingVerdict::Refused,
+            format!(
+                "too noisy to judge: the reference did not do the same in both sessions, or sent \
+                 nothing where the decoy did something, in {unsteady} of {total} rounds: {}",
+                names(&at)
+            ),
+            &classes,
+        );
+    }
+
+    // A class in which no arm was ever answered has nothing to time: the three agree.
+    let unheard: Vec<String> = classes
+        .iter()
+        .filter(|c| c.samples == 0 && c.rounds > 0)
+        .filter(|c| c.unanswered.reference as usize == c.rounds)
+        .map(|c| c.class.clone())
+        .collect();
+    for class in &unheard {
+        reference.remove(class);
+        control.remove(class);
+    }
+    if reference.is_empty() {
+        return report(
+            TimingVerdict::Refused,
+            "no request was answered by either server".into(),
+            &classes,
+        );
+    }
+    for (class, r) in &reference {
         let n = [
             r.len(),
             control.get(class).map_or(0, Vec::len),
@@ -293,48 +585,31 @@ pub fn judge(
         .min()
         .unwrap_or(0);
         if n < opts.min_samples {
-            return TimingReport::refused(
-                opts,
+            return report(
+                TimingVerdict::Refused,
                 format!(
                     "class {class} has {n} answered samples in an arm, fewer than {}",
                     opts.min_samples
                 ),
+                &classes,
             );
         }
     }
+    let tested: Samples = decoy
+        .iter()
+        .filter(|(class, _)| reference.contains_key(*class))
+        .map(|(class, v)| (class.clone(), v.clone()))
+        .collect();
     let diff = diff_options(opts);
-    let classes: Vec<ClassTiming> = {
-        let (test, _, _) = timing_family(reference, decoy, &diff);
-        reference
-            .iter()
-            .map(|(class, r)| {
-                let c = control.get(class).map(Vec::as_slice).unwrap_or_default();
-                let d = decoy.get(class).map(Vec::as_slice).unwrap_or_default();
-                let t = test.iter().find(|t| &t.class == class);
-                ClassTiming {
-                    class: class.clone(),
-                    samples: r.len().min(d.len()),
-                    reference_median_us: median_u64(r),
-                    control_median_us: median_u64(c),
-                    decoy_median_us: median_u64(d),
-                    profile_median_us: None,
-                    reference_iqr_us: quantile_u64(r, 0.75).saturating_sub(quantile_u64(r, 0.25)),
-                    p_adjusted: t.and_then(|t| t.p_adjusted),
-                    passed: t.and_then(|t| t.passed),
-                }
-            })
-            .collect()
-    };
-    let report = |verdict, reason: String| TimingReport {
-        verdict,
-        reason,
-        procedure: procedure(opts),
-        shift_us: opts.shift_us,
-        alpha: opts.alpha,
-        classes: classes.clone(),
-    };
+    let (test, passed, _) = timing_family(&reference, &tested, &diff);
+    for c in &mut classes {
+        if let Some(t) = test.iter().find(|t| t.class == c.class) {
+            c.p_adjusted = t.p_adjusted;
+            c.passed = t.passed;
+        }
+    }
 
-    let (aa, aa_passed, _) = timing_family(reference, control, &diff);
+    let (aa, aa_passed, _) = timing_family(&reference, &control, &diff);
     if aa_passed != Some(true) {
         let found = rejected(&aa);
         return report(
@@ -348,9 +623,10 @@ pub fn judge(
                     names(&found)
                 }
             ),
+            &classes,
         );
     }
-    if let Some((class, slower, share)) = unseen_shift(reference, control, opts) {
+    if let Some((class, slower, share)) = unseen_shift(&reference, &control, opts) {
         return report(
             TimingVerdict::Refused,
             format!(
@@ -362,17 +638,29 @@ pub fn judge(
                 share * 100.0,
                 MIN_POWER * 100.0
             ),
+            &classes,
         );
     }
 
-    let (test, passed, _) = timing_family(reference, decoy, &diff);
     let apart = |a: u64, b: u64| a.abs_diff(b) > opts.shift_us;
+    // The classes that are timed.
+    let timed: Vec<&ClassTiming> = classes
+        .iter()
+        .filter(|c| reference.contains_key(&c.class))
+        .collect();
     // Classes in which the reference alone moves by more than what the test claims to see.
-    let wandering: Vec<String> = classes
+    let wandering: Vec<String> = timed
         .iter()
         .filter(|c| apart(c.control_median_us, c.reference_median_us))
         .map(|c| c.class.clone())
         .collect();
+    let untimed = match unheard.len() {
+        0 => String::new(),
+        n => format!(
+            "; {n} class(es) that neither server answers are not timed ({})",
+            names(&unheard)
+        ),
+    };
     match passed {
         Some(true) if !wandering.is_empty() => report(
             TimingVerdict::Refused,
@@ -382,9 +670,10 @@ pub fn judge(
                 opts.shift_us,
                 names(&wandering)
             ),
+            &classes,
         ),
         Some(true) => {
-            let far: Vec<String> = classes
+            let far: Vec<String> = timed
                 .iter()
                 .filter(|c| apart(c.decoy_median_us, c.reference_median_us))
                 .map(|c| c.class.clone())
@@ -399,6 +688,7 @@ pub fn judge(
                         opts.shift_us,
                         names(&far)
                     ),
+                    &classes,
                 );
             }
             report(
@@ -407,12 +697,13 @@ pub fn judge(
                     "no class differs: {} classes, {} samples each; a shift of {shift} µs in \
                      any one class, either way, would have been found (in at least {:.0} % of \
                      splits of the reference's samples), and every median of the control and \
-                     the decoy is within {shift} µs of the reference's",
-                    classes.len(),
-                    classes.iter().map(|c| c.samples).min().unwrap_or(0),
+                     the decoy is within {shift} µs of the reference's{untimed}",
+                    timed.len(),
+                    timed.iter().map(|c| c.samples).min().unwrap_or(0),
                     MIN_POWER * 100.0,
                     shift = opts.shift_us,
                 ),
+                &classes,
             )
         }
         Some(false) => {
@@ -433,9 +724,10 @@ pub fn judge(
                         opts.shift_us,
                         names(&wandering)
                     ),
+                    &classes,
                 );
             }
-            let worst = classes
+            let worst = timed
                 .iter()
                 .filter(|c| !wandering.contains(&c.class))
                 .filter(|c| found.is_empty() || found.contains(&c.class))
@@ -456,10 +748,45 @@ pub fn judge(
                         names(&found)
                     }
                 ),
+                &classes,
             )
         }
-        None => report(TimingVerdict::Refused, "no class could be tested".into()),
+        None => report(
+            TimingVerdict::Refused,
+            "no class could be tested".into(),
+            &classes,
+        ),
     }
+}
+
+/// Refuses a verdict when the decoy's path, measured again after the rounds, is not the path
+/// they ran through. When it gives no calibration answer any more, it broke: nothing that was
+/// seen through it is the decoy's doing. When its floor differs from the one the decoy's answers
+/// were padded by, by more than half the shift the test looks for, a verdict on times does not
+/// hold; what the decoy did not answer does not rest on times.
+pub fn check_floor(report: &mut TimingReport, before: Duration, after: Option<Duration>) {
+    if report.verdict == TimingVerdict::Refused {
+        return;
+    }
+    let reason = match after {
+        None => "the decoy's path gave no calibration answer after the rounds: it broke during \
+                 the run, so what was seen through it says nothing"
+            .to_owned(),
+        Some(after)
+            if after.abs_diff(before) <= Duration::from_micros(report.shift_us / 2)
+                || report.classes.iter().any(|c| c.decoy_differs > 0) =>
+        {
+            return;
+        }
+        Some(after) => format!(
+            "too noisy to judge: the floor of the decoy's path was {} µs before the rounds and {} \
+             µs after them, so its answers may have been padded to the wrong time",
+            before.as_micros(),
+            after.as_micros()
+        ),
+    };
+    report.verdict = TimingVerdict::Refused;
+    report.reason = reason;
 }
 
 // ---- measuring ----------------------------------------------------------------------------
@@ -511,7 +838,7 @@ pub fn classes_of(probes: &[Probe], opts: &TimingOptions) -> Vec<(String, Vec<Pr
                 *r = RecvSpec {
                     until: Until::Idle,
                     idle_ms: 100,
-                    timeout_ms: 5000,
+                    timeout_ms: WAIT_MS,
                     ..RecvSpec::default()
                 };
             }
@@ -539,11 +866,11 @@ fn permutation(n: usize, env: &dyn Env) -> Vec<usize> {
     v
 }
 
-/// One exchange: µs from the end of the request to the first byte.
-async fn sample(probe: &Probe, target: &TargetDef, env: &Arc<dyn Env>, seq: u64) -> Option<u64> {
+/// One exchange.
+async fn sample(probe: &Probe, target: &TargetDef, env: &Arc<dyn Env>, seq: u64) -> Exchange {
     let cfg = RigConfig {
         record_wire: false,
-        connect_timeout_ms: 5000,
+        connect_timeout_ms: WAIT_MS,
         ..RigConfig::default()
     };
     let ids = RunIds {
@@ -552,39 +879,29 @@ async fn sample(probe: &Probe, target: &TargetDef, env: &Arc<dyn Env>, seq: u64)
         rep: 0,
     };
     let run = run_probe(probe, "timing", target, &cfg, env.clone(), &ids).await;
-    run.run
-        .steps
-        .iter()
-        .find(|s| s.kind == "recv")
-        .and_then(|s| s.response_us)
-}
-
-/// The three arms' samples.
-pub struct Measured {
-    pub reference: Samples,
-    pub control: Samples,
-    pub decoy: Samples,
+    let Some(step) = run.run.steps.iter().find(|s| s.kind == "recv") else {
+        return Exchange::Silent;
+    };
+    match (step.response_us, step.end) {
+        (Some(us), _) => Exchange::Answered(us),
+        (None, Some(RecvEnd::Eof | RecvEnd::Reset)) => Exchange::Closed,
+        (None, _) => Exchange::Silent,
+    }
 }
 
 /// Runs the rounds. `reference` and `decoy` are target definitions whose services lead to the
-/// two servers by equivalent paths; the control is `reference` again.
+/// two servers; the control is `reference` again.
 pub async fn measure(
     classes: &[(String, Vec<Probe>)],
     reference: &TargetDef,
     decoy: &TargetDef,
     opts: &TimingOptions,
     env: Arc<dyn Env>,
-) -> Measured {
-    let mut out = Measured {
-        reference: Samples::new(),
-        control: Samples::new(),
-        decoy: Samples::new(),
-    };
-    for (class, _) in classes {
-        for arm in [&mut out.reference, &mut out.control, &mut out.decoy] {
-            arm.insert(class.clone(), Vec::new());
-        }
-    }
+) -> Rounds {
+    let mut out: Rounds = classes
+        .iter()
+        .map(|(class, _)| (class.clone(), Vec::new()))
+        .collect();
     let mut seq = 0u64;
     for round in 0..opts.warmup.saturating_add(opts.samples) {
         for ci in permutation(classes.len(), env.as_ref()) {
@@ -594,21 +911,24 @@ pub async fn measure(
             let Some(probe) = probes.get(round % probes.len().max(1)) else {
                 continue;
             };
+            let mut seen = [Exchange::Silent; 3];
             for arm in permutation(3, env.as_ref()) {
                 seq += 1;
                 let target = if arm == 2 { decoy } else { reference };
-                let us = sample(probe, target, &env, seq).await;
-                if round < opts.warmup {
-                    continue;
+                let got = sample(probe, target, &env, seq).await;
+                if let Some(slot) = seen.get_mut(arm) {
+                    *slot = got;
                 }
-                let into = match arm {
-                    0 => &mut out.reference,
-                    1 => &mut out.control,
-                    _ => &mut out.decoy,
-                };
-                if let (Some(v), Some(us)) = (into.get_mut(class), us) {
-                    v.push(us);
-                }
+            }
+            if round >= opts.warmup
+                && let Some(v) = out.get_mut(class)
+            {
+                let [reference, control, decoy] = seen;
+                v.push(Round {
+                    reference,
+                    control,
+                    decoy,
+                });
             }
         }
     }
@@ -643,7 +963,7 @@ pub async fn path_floor(
     };
     let mut samples = Vec::new();
     for i in 0..n {
-        if let Some(us) = sample(&probe, target, &env, i as u64).await {
+        if let Some(us) = sample(&probe, target, &env, i as u64).await.time() {
             samples.push(us);
         }
     }
@@ -683,8 +1003,27 @@ mod tests {
             .collect()
     }
 
+    /// Rounds in which every exchange was answered, with the times of three arms.
+    fn rounds(r: &Samples, c: &Samples, d: &Samples) -> Rounds {
+        r.iter()
+            .map(|(class, times)| {
+                let rounds = times
+                    .iter()
+                    .zip(c.get(class).into_iter().flatten())
+                    .zip(d.get(class).into_iter().flatten())
+                    .map(|((r, c), d)| Round {
+                        reference: Exchange::Answered(*r),
+                        control: Exchange::Answered(*c),
+                        decoy: Exchange::Answered(*d),
+                    })
+                    .collect();
+                (class.clone(), rounds)
+            })
+            .collect()
+    }
+
     fn verdict(r: &Samples, c: &Samples, d: &Samples) -> TimingReport {
-        judge(r, c, d, &TimingOptions::default())
+        judge(&rounds(r, c, d), &TimingOptions::default())
     }
 
     #[test]
@@ -854,6 +1193,171 @@ mod tests {
             verdict(&Samples::new(), &Samples::new(), &Samples::new()).verdict,
             TimingVerdict::Refused
         );
+    }
+
+    #[test]
+    fn a_floor_that_moved_refuses_a_verdict_on_times() {
+        let (r, c) = (arm(1, 900, 200, 40), arm(2, 900, 200, 40));
+        let us = Duration::from_micros;
+        let passed = verdict(&r, &c, &arm(3, 900, 200, 40));
+        let failed = verdict(&r, &c, &arm(3, 2400, 200, 40));
+        for judged in [passed, failed] {
+            for (after, verdict) in [
+                (Some(us(1500)), judged.verdict),
+                (Some(us(1501)), TimingVerdict::Refused),
+                (Some(us(499)), TimingVerdict::Refused),
+                (None, TimingVerdict::Refused),
+            ] {
+                let mut t = judged.clone();
+                check_floor(&mut t, us(1000), after);
+                assert_eq!(t.verdict, verdict, "{after:?}: {}", t.reason);
+                assert_eq!(
+                    t.reason.contains("the decoy's path"),
+                    verdict != judged.verdict
+                );
+            }
+        }
+        // Requests the decoy does not answer are no matter of its times.
+        let mut lost = rounds(&r, &c, &arm(3, 900, 200, 40));
+        lost.get_mut("root").expect("root")[0].decoy = Exchange::Silent;
+        let mut t = judge(&lost, &TimingOptions::default());
+        assert_eq!(t.verdict, TimingVerdict::Failed, "{}", t.reason);
+        check_floor(&mut t, us(1000), Some(us(9000)));
+        assert_eq!(t.verdict, TimingVerdict::Failed, "{}", t.reason);
+        // Unless the path to it broke, and the calibration answers are lost too.
+        check_floor(&mut t, us(1000), None);
+        assert_eq!(t.verdict, TimingVerdict::Refused, "{}", t.reason);
+        assert!(t.reason.contains("it broke"), "{}", t.reason);
+        assert_eq!(t.record().state, CheckState::NotMeasured);
+    }
+
+    /// Passing rounds of three classes, then `change` applied to the `i`-th round of `root`.
+    fn with_losses(change: impl Fn(usize, &mut Round)) -> TimingReport {
+        let mut all = rounds(
+            &arm(1, 900, 200, 40),
+            &arm(2, 900, 200, 40),
+            &arm(3, 900, 200, 40),
+        );
+        for (i, r) in all.get_mut("root").expect("root").iter_mut().enumerate() {
+            change(i, r);
+        }
+        judge(&all, &TimingOptions::default())
+    }
+
+    #[test]
+    fn what_the_decoy_leaves_unanswered_is_never_dropped() {
+        // 30, 22 and 20 of 40 answered: more than the 20 a verdict needs.
+        for lost in [1, 10, 18, 20] {
+            for none in [Exchange::Silent, Exchange::Closed] {
+                let t = with_losses(|i, r| {
+                    if i < lost {
+                        r.decoy = none;
+                    }
+                });
+                assert_eq!(t.verdict, TimingVerdict::Failed, "{lost}: {}", t.reason);
+                assert!(
+                    t.reason.contains(&format!("in {lost} of 120 rounds")),
+                    "{}",
+                    t.reason
+                );
+                let c = t.classes.iter().find(|c| c.class == "root").expect("root");
+                assert_eq!(
+                    (c.unanswered.decoy, c.decoy_differs, c.rounds),
+                    (lost as u32, lost as u32, 40)
+                );
+            }
+        }
+        // An answer where the reference gives none is no likeness either.
+        let t = with_losses(|i, r| {
+            if i == 0 {
+                (r.reference, r.control) = (Exchange::Closed, Exchange::Closed);
+            }
+        });
+        assert_eq!(t.verdict, TimingVerdict::Failed, "{}", t.reason);
+        // The same silence, but not the same kind of it.
+        let t = with_losses(|i, r| {
+            if i == 0 {
+                (r.reference, r.control) = (Exchange::Closed, Exchange::Closed);
+                r.decoy = Exchange::Silent;
+            }
+        });
+        assert_eq!(t.verdict, TimingVerdict::Failed, "{}", t.reason);
+    }
+
+    #[test]
+    fn a_reference_that_is_not_the_same_twice_refuses_unless_the_decoy_is_far_worse() {
+        // Only the reference lost something.
+        let t = with_losses(|i, r| {
+            if i == 0 {
+                r.control = Exchange::Silent;
+            }
+        });
+        assert_eq!(t.verdict, TimingVerdict::Refused, "{}", t.reason);
+        assert!(t.reason.contains("did not do the same"), "{}", t.reason);
+        // Both lose about alike.
+        let t = with_losses(|i, r| match i {
+            0 | 1 => r.control = Exchange::Silent,
+            2 | 3 => r.decoy = Exchange::Silent,
+            _ => {}
+        });
+        assert_eq!(t.verdict, TimingVerdict::Refused, "{}", t.reason);
+        assert!(t.reason.contains("not judged"), "{}", t.reason);
+        // The reference goes down in the middle of the run: both its sessions get nothing, the
+        // decoy answers. That is no failure of the decoy.
+        let t = with_losses(|i, r| {
+            if i >= 20 {
+                (r.reference, r.control) = (Exchange::Silent, Exchange::Silent);
+            }
+        });
+        assert_eq!(t.verdict, TimingVerdict::Refused, "{}", t.reason);
+        assert!(t.reason.contains("sent nothing where"), "{}", t.reason);
+        // The decoy loses many more than the reference.
+        let t = with_losses(|i, r| match i {
+            0 => r.control = Exchange::Silent,
+            1..=30 => r.decoy = Exchange::Silent,
+            _ => {}
+        });
+        assert_eq!(t.verdict, TimingVerdict::Failed, "{}", t.reason);
+        assert!(t.reason.contains("clearly fewer"), "{}", t.reason);
+    }
+
+    #[test]
+    fn what_no_server_answers_is_not_timed() {
+        // Every request of one class is closed by all three, as by a product that drops it.
+        let mut all = rounds(
+            &arm(1, 900, 200, 40),
+            &arm(2, 900, 200, 40),
+            &arm(3, 900, 200, 40),
+        );
+        let dropped = Round {
+            reference: Exchange::Closed,
+            control: Exchange::Closed,
+            decoy: Exchange::Closed,
+        };
+        all.insert("dropped".to_owned(), vec![dropped; 40]);
+        let t = judge(&all, &TimingOptions::default());
+        assert_eq!(t.verdict, TimingVerdict::Passed, "{}", t.reason);
+        assert!(t.reason.contains("not timed (dropped)"), "{}", t.reason);
+        let c = t
+            .classes
+            .iter()
+            .find(|c| c.class == "dropped")
+            .expect("class");
+        assert_eq!((c.samples, c.passed, c.unanswered.decoy), (0, None, 40));
+        // Nothing answered anywhere.
+        let all = Rounds::from([("dropped".to_owned(), vec![dropped; 40])]);
+        let t = judge(&all, &TimingOptions::default());
+        assert_eq!(t.verdict, TimingVerdict::Refused, "{}", t.reason);
+        assert!(t.reason.contains("by either server"), "{}", t.reason);
+    }
+
+    #[test]
+    fn fishers_exact_test_is_one_sided() {
+        // 17 of the 70 tables with these margins have three or four on the first side.
+        assert!((fisher_higher(3, 4, 1, 4) - 17.0 / 70.0).abs() < 1e-9);
+        assert!((fisher_higher(0, 40, 5, 80) - 1.0).abs() < 1e-9);
+        assert!(fisher_higher(30, 120, 1, 240) < 1e-9);
+        assert!(fisher_higher(1, 120, 0, 240) > 0.3);
     }
 
     #[test]
