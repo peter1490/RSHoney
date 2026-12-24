@@ -480,9 +480,15 @@ impl Conn {
         if at.directory || from > beyond || !range_is_valid(beyond, 0) {
             return Reply::err(st.invalid_parameter);
         }
+        // A lock anywhere in the range the client names refuses the request, past the end of
+        // the file too.
+        let length = usize::try_from(beyond - from).unwrap_or(usize::MAX);
         let status = match self.change_refused(at, access::FILE_WRITE_DATA) {
             Some(status) => status,
-            None => self.zero_range(at, from, beyond).await,
+            None => match self.lock_refuses(at.volatile, from, length, true) {
+                Some(status) => status,
+                None => self.zero_range(at, from, beyond).await,
+            },
         };
         // The range as the client gave it, not as far as the file goes.
         self.modified(at, "set_zero_data", Some((from, beyond - from)), status);
@@ -507,10 +513,6 @@ impl Conn {
         // that take no memory: the work of one request is bounded.
         if end - from > self.persona.limits.max_zero_bytes {
             return st.insufficient_resources;
-        }
-        let length = usize::try_from(end - from).unwrap_or(usize::MAX);
-        if let Some(status) = self.lock_refuses(at.volatile, from, length, true) {
-            return status;
         }
         let zeros = vec![0u8; usize::try_from((end - from).min(PIECE)).unwrap_or(0)];
         let now = self.now_filetime();

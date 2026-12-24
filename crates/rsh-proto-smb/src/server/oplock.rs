@@ -4,13 +4,16 @@
 //! share a [`crate::CachingScope`]. So are share modes (MS-FSA 2.1.5.1.2), and the `CREATE`s
 //! that wait for a break to be acknowledged.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use super::path::parse_create_name;
-use super::{Conn, FrameOutcome, Lease, Open, Reply, Request, file_key, nt};
-use crate::events::{AnomalyKind, SmbEvent};
+use super::{Conn, FrameOutcome, Lease, Open, Reply, Request, name_key, nt};
+use rsh_base::ConnInfo;
+
+use crate::events::{AnomalyKind, SmbEvent, SmbHandler};
 use crate::fs::{OpenId, SmbPath};
 use crate::scope::{Conflict, Delivery, Done, Holding, LeaseId, Others, Sharing};
 use crate::smb2::{self, FileId, Header, cmd, flags, msg};
@@ -88,6 +91,8 @@ const MAX_LOOKS: u8 = 8;
 
 /// A new open, before anything of it is done.
 pub(crate) struct Newcomer<'a> {
+    /// The name asked for (see [`super::name_key`]).
+    pub(crate) name: &'a str,
     /// [`Open::file_key`] of the file.
     pub(crate) file: &'a str,
     /// `RequestedOplockLevel` and the create contexts.
@@ -137,6 +142,19 @@ pub(crate) enum Broken {
     Lease([u8; 16]),
 }
 
+/// The `ParentLeaseKey` of the version 2 lease request of a `CREATE` that asks for a lease.
+pub(crate) fn parent_lease_key(
+    requested: u8,
+    contexts: &[(Vec<u8>, Vec<u8>)],
+    dialect: u16,
+) -> Option<[u8; 16]> {
+    if requested != LEVEL_LEASE || dialect < 0x0300 {
+        return None;
+    }
+    let (parent, _) = parse_lease(find_context(contexts, b"RqLs")?)?.v2?;
+    parent
+}
+
 /// `now` plus `ms` milliseconds; "about a century" when that is past the clock.
 fn later(now: Instant, ms: u64) -> Instant {
     now.checked_add(Duration::from_millis(ms))
@@ -163,6 +181,52 @@ pub(crate) struct Durable {
     info: DurableInfo,
     open: Open,
     lease: Option<([u8; 16], Lease)>,
+    /// Where its connection reported to, for the `FileClose` of an open nobody takes up.
+    handler: Arc<dyn SmbHandler>,
+    conn: ConnInfo,
+}
+
+impl Durable {
+    /// Closes an open that its client has not taken up again and no longer can.
+    pub(crate) fn abandon(self) {
+        let Durable {
+            open,
+            handler,
+            conn,
+            ..
+        } = self;
+        if let super::Target::File { path, handle, .. } = &open.target {
+            let event = SmbEvent::FileClose {
+                open: handle.id,
+                session_id: open.session_id,
+                share: open.share_name.clone(),
+                path: path.to_string(),
+                bytes_read: open.bytes_read,
+                bytes_written: open.bytes_written,
+            };
+            handler.event(&conn, event);
+        }
+        // The filesystem closes its handle after the event.
+        drop(open);
+    }
+
+    /// The file `file` that had the name `name` is at `to` now.
+    pub(crate) fn renamed(&mut self, file: &str, name: &str, to_file: &str, to: &SmbPath) {
+        if self.file != file || self.open.name_key().as_deref() != Some(name) {
+            return;
+        }
+        to_file.clone_into(&mut self.file);
+        if let super::Target::File { path, .. } = &mut self.open.target {
+            *path = to.clone();
+        }
+        if self.open.disposed {
+            self.open.disposed = false;
+            self.open.delete_on_close = self.open.delete_option;
+        }
+        if let Some((_, lease)) = &mut self.lease {
+            to_file.clone_into(&mut lease.file);
+        }
+    }
 }
 
 impl std::fmt::Debug for Durable {
@@ -298,6 +362,8 @@ impl Conn {
         let stat = is_stat_open(new.sharing.access) && !new.truncating;
         let holding = Holding {
             file: new.file.to_owned(),
+            name: new.name.to_owned(),
+            create_guid: None,
             lease: lease_id,
             stat: stat && lease_id.is_none(),
             exclusive: false,
@@ -658,9 +724,9 @@ impl Conn {
         if let Some(c) = msg::parse_create(&p.msg, 16) {
             let name = from_utf16le(&c.name);
             let path = parse_create_name(&name).map_or(name, |path| path.to_string());
-            self.counters.open = self.counters.open.wrapping_add(1);
+            let id = self.next_open_id();
             self.emit(SmbEvent::FileOpen {
-                open: OpenId(self.counters.open),
+                open: id,
                 session_id: p.session_id,
                 share: share.unwrap_or_default(),
                 path,
@@ -749,6 +815,8 @@ impl Conn {
         };
         Holding {
             file: file.to_owned(),
+            name: o.name_key().unwrap_or_default(),
+            create_guid: o.create_guid.and_then(|g| self.lease_id(g)),
             lease,
             stat: lease.is_none() && o.oplock == LEVEL_NONE && is_stat_open(o.granted),
             exclusive: self.caches_writes(o),
@@ -764,12 +832,13 @@ impl Conn {
     }
 
     /// The refusal of a deletion or rename of `file` (an [`Open::file_key`]) that names no
-    /// open, when an open does not share it (share modes).
-    pub(crate) fn pinned(&self, file: &str) -> Option<u32> {
+    /// open, when an open does not share it or `share` does not allow what an open does
+    /// (share modes).
+    pub(crate) fn pinned(&self, file: &str, share: u32) -> Option<u32> {
         let status = self.persona.status.sharing_violation?;
         let wanted = Sharing {
             access: super::file::access::DELETE,
-            share: 0x7,
+            share,
         };
         let here = self.opens.values().any(|o| {
             let held = Sharing {
@@ -778,7 +847,7 @@ impl Conn {
             };
             o.file_key().as_deref() == Some(file) && held.clashes(wanted)
         });
-        (here || self.scope.as_ref().is_some_and(|s| s.pins(file))).then_some(status)
+        (here || self.scope.as_ref().is_some_and(|s| s.pins(file, share))).then_some(status)
     }
 
     /// Whether a break of `file` outside lease `key` is still to be acknowledged.
@@ -904,16 +973,23 @@ impl Conn {
     }
 
     /// Something changed in the directory that holds `child` of `share`: its leases are over.
-    pub(crate) fn break_directory_of(&mut self, share: &str, child: &SmbPath) {
+    pub(crate) fn break_directory_of(
+        &mut self,
+        share: &str,
+        child: &SmbPath,
+        parent_key: Option<[u8; 16]>,
+    ) {
         if child.is_root() || !self.persona.files.oplocks.is_some_and(|o| o.send_breaks) {
             return;
         }
-        let file = file_key(share, &child.parent());
-        self.break_all(&file, None);
+        // A directory goes by its name.
+        let file = name_key(share, &child.parent());
+        self.break_all(&file, parent_key);
+        let lease = parent_key.and_then(|k| self.lease_id(k));
         if let Some(scope) = &self.scope {
             let told = scope.publish(&file, || Conflict::Opened {
                 file: file.clone(),
-                lease: None,
+                lease,
                 truncated: true,
                 asks: None,
                 waits: false,
@@ -1070,7 +1146,11 @@ impl Conn {
             scope.alive();
         }
         let mut awaited = None;
-        if let Some(op) = self.persona.files.oplocks
+        if let Conflict::Renamed { from, to } = &conflict {
+            // Not a matter of caching: the opens of the name follow it.
+            self.orphans.remove(from);
+            self.follow_rename(from, to);
+        } else if let Some(op) = self.persona.files.oplocks
             && op.send_breaks
         {
             let guid = self.neg.as_ref().map(|n| n.client_guid);
@@ -1094,6 +1174,7 @@ impl Conn {
                     }
                     awaited = waits.then_some(file);
                 }
+                Conflict::Renamed { .. } => {}
                 Conflict::Written { file, lease } => {
                     self.break_readers_of(&file, own(lease));
                 }
@@ -1430,12 +1511,14 @@ impl Conn {
 
     /// Takes up the durable open a `DHnC` or `DH2C` names (MS-SMB2 3.3.5.9.7, 3.3.5.9.12): the
     /// name, the requested access and oplock level of the request are not looked at.
+    /// `taken` is set to the number and the present path of the open that was taken up.
     pub(crate) async fn reconnect(
         &mut self,
         req: &Request<'_>,
         contexts: &[(Vec<u8>, Vec<u8>)],
         share_name: &str,
         share_index: usize,
+        taken: &mut Option<(OpenId, String)>,
     ) -> Reply {
         let p = self.persona.clone();
         let st = p.status;
@@ -1497,12 +1580,16 @@ impl Conn {
         open.session_id = req.session_id;
         open.tree_id = req.tree_id;
         open.share_index = share_index;
+        // The filesystem and the events go on knowing the open by the number it was made
+        // with, which no other open of the scope is given.
         if let super::Target::File {
-            handle, meta: held, ..
+            handle,
+            path,
+            meta: held,
+            ..
         } = &mut open.target
         {
-            // The filesystem knows the open by the number it was made with.
-            self.counters.open = self.counters.open.max(handle.id.0);
+            *taken = Some((handle.id, path.to_string()));
             *held = meta.clone();
         }
         let level = if open.lease_key.is_some() {
@@ -1585,6 +1672,8 @@ impl Conn {
                         info,
                         open,
                         lease,
+                        handler: self.handler.clone(),
+                        conn: self.conn.clone(),
                     },
                     limit,
                 );
@@ -1594,6 +1683,31 @@ impl Conn {
 
     /// The answer to a durable-handle request context `name` (`DHnQ` or `DH2Q`), if granted,
     /// and what the open remembers of it.
+    /// The `CreateGuid` of the `DH2Q` context of a `CREATE`, where it counts.
+    pub(crate) fn asked_create_guid(&self, contexts: &[(Vec<u8>, Vec<u8>)]) -> Option<[u8; 16]> {
+        let d = self.persona.files.durable?;
+        let dialect = self.neg.as_ref().map_or(0, |n| n.dialect);
+        if !d.v2 || dialect < 0x0300 {
+            return None;
+        }
+        let data = find_context(contexts, b"DH2Q")?;
+        data.get(16..32)?.try_into().ok()
+    }
+
+    /// The status of asking with a `CreateGuid` an open of this client already has.
+    pub(crate) fn create_guid_refused(&self, guid: [u8; 16]) -> Option<u32> {
+        let status = self.persona.files.durable?.duplicate_create_guid_status?;
+        let here = self.opens.values().any(|o| o.create_guid == Some(guid));
+        let elsewhere = || {
+            let id = self.lease_id(guid);
+            match (&self.scope, id) {
+                (Some(scope), Some(id)) => scope.create_guid_held(id),
+                _ => false,
+            }
+        };
+        (here || elsewhere()).then_some(status)
+    }
+
     pub(crate) fn durable_answer(
         &self,
         name: &[u8],

@@ -1,10 +1,12 @@
-//! Replays `behaviour/rpc.json`, the `lsarpc`, `samr`, `srvsvc`, `wkssvc` and `spoolss` calls recorded against the lab
-//! reference (`behaviour/rpc_probe.py`, see PROVENANCE.md), against the engine serving the
-//! captured persona, and compares every answer stub and fault byte for byte.
+//! Replays `behaviour/rpc.json` and `behaviour/rpc_admin.json`, the `lsarpc`, `samr`,
+//! `srvsvc`, `wkssvc`, `spoolss` and `winreg` calls recorded against the lab reference
+//! (`behaviour/rpc_probe.py`, see PROVENANCE.md), against the engine serving the captured
+//! persona, and compares every answer stub and fault byte for byte.
 //!
 //! The persona was captured from another installation of the same image, so the values a
 //! server draws when it is installed (domain SID, modification count, times a password was
-//! set) are taken from this capture first. Context handles are random on both sides.
+//! set) are taken from this capture first; the modification count, the server's clock in the
+//! persona, is fixed to the one of the capture. Context handles are random on both sides.
 
 mod common;
 
@@ -20,6 +22,8 @@ use rsh_base::{
 };
 use rsh_proto_smb::{SmbPersona, serve_connection};
 use serde::Deserialize;
+
+const FIXTURES: [&str; 2] = ["behaviour/rpc.json", "behaviour/rpc_admin.json"];
 
 /// Steps that do not replay byte for byte, with the reason.
 const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = &[];
@@ -105,6 +109,7 @@ fn persona() -> SmbPersona {
     d.account_domain.sid =
         serde_yaml_ng::from_str("\"S-1-5-21-2133102761-2049879460-2298885778\"").ok();
     d.domain_info.modified_count = 0x6B2C_6AC7;
+    d.domain_info.modified_count_is_time = false;
     for (name, set) in [
         ("jsmith", 0x01DD_9332_5D10_9A80_u64),
         ("mlopez", 0x01DD_9332_5DA9_3100),
@@ -114,6 +119,20 @@ fn persona() -> SmbPersona {
         a.times.password_can_change = set;
     }
     p
+}
+
+fn cases() -> Vec<Case> {
+    FIXTURES
+        .iter()
+        .flat_map(|name| {
+            let path = captured::fixture_dir().join(name);
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let fixture: Fixture =
+                serde_json::from_str(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            fixture.cases
+        })
+        .collect()
 }
 
 fn unhex(s: &str) -> Vec<u8> {
@@ -134,6 +153,24 @@ fn bind(pipe: &str) -> Vec<u8> {
         b.extend_from_slice(&[1, 0, 0, 0, 0, 0, 1, 0]);
         b.extend_from_slice(
             uuid::uuid!("6bffd098-a112-3610-9833-46c3f87e345a")
+                .to_bytes_le()
+                .as_slice(),
+        );
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&common::NDR);
+        b.extend_from_slice(&2u32.to_le_bytes());
+        return common::rpc_header(11, 1, &b);
+    }
+    if pipe == "winreg" {
+        // 338cd001-2244-31f1-aaaa-900038001003 v1.0 (MS-RRP).
+        let mut b = Vec::new();
+        b.extend_from_slice(&4280u16.to_le_bytes());
+        b.extend_from_slice(&4280u16.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&[1, 0, 0, 0, 0, 0, 1, 0]);
+        b.extend_from_slice(
+            uuid::uuid!("338cd001-2244-31f1-aaaa-900038001003")
                 .to_bytes_le()
                 .as_slice(),
         );
@@ -313,13 +350,11 @@ async fn run(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_engine_answers_rpc_calls_as_smbd_did() {
-    let path = captured::fixture_dir().join("behaviour/rpc.json");
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let fixture: Fixture = serde_json::from_str(&text).unwrap_or_else(|e| panic!("rpc.json: {e}"));
+    let recorded = cases();
     let persona = Arc::new(persona());
     let (mut failures, mut answers) = (Vec::new(), 0);
     let mut met = vec![false; KNOWN_DIFFERENCES.len()];
-    for case in &fixture.cases {
+    for case in &recorded {
         answers += case.steps.len();
         let differences = run(case, persona.clone(), &[]).await;
         for (label, expected, got) in differences {
@@ -342,7 +377,7 @@ async fn the_engine_answers_rpc_calls_as_smbd_did() {
             ));
         }
     }
-    eprintln!("replay: {} cases, {answers} answers", fixture.cases.len());
+    eprintln!("replay: {} cases, {answers} answers", recorded.len());
     assert!(
         failures.is_empty(),
         "{} difference(s):\n  {}",
@@ -362,16 +397,14 @@ proptest::proptest! {
     /// given, the server answers or faults.
     #[test]
     fn damaged_calls_never_panic(
-        which in 0usize..11,
+        which in 0usize..20,
         damage in proptest::collection::vec(
             (0usize..64, 0usize..512, proptest::prelude::any::<u8>()),
             1..24,
         ),
     ) {
-        let path = captured::fixture_dir().join("behaviour/rpc.json");
-        let text = std::fs::read_to_string(path).unwrap();
-        let fixture: Fixture = serde_json::from_str(&text).unwrap();
-        let case = &fixture.cases[which % fixture.cases.len()];
+        let recorded = cases();
+        let case = &recorded[which % recorded.len()];
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

@@ -162,7 +162,7 @@ configuration answers differently or adds.
 | persona values | file, cases |
 |---|---|
 | `files.oplocks`, `files.leases`, `files.durable`, share modes and pending deletes | `session2.json`: `share_*`, `oplock_*`, `lease_*`, `durable_*` |
-| `files.links`, `files.extended_attributes`, `files.security` | `session2.json`: `links_*`, `ea_*`, `sd_*`, `maxaccess_*` |
+| `files.hard_links`, `files.extended_attributes`, `files.security` | `session2.json`: `links_*`, `ea_*`, `sd_*`, `maxaccess_*` |
 | `files.notify.delayed_write_ms`, `files.notify.file_linked` | `session2.json`: `notify_write_time`, `links_notify` |
 | `files.notify.directory_created`, `files.directory_temporary_name` | `reference.json`: `notify_*mkdir`; `path_limits` |
 | `files.query.omit_unfitting_name` | `session2.json`: `query_name_lengths` |
@@ -178,11 +178,41 @@ FileIds, the server-process numbers of temporary directory names (`session2.json
 account SID, which the replay gives the engine). Temporary names were also sampled from 27 more
 server processes without keeping the files.
 
+## The third behaviour session (captured 2026-12-24)
+
+Same reference and client image as the second. The server under test is reached as `fs01`
+(`--add-host fs01:<its address>`), so that no file holds a container's name; the reference was
+started afresh for `rpc_admin.json`.
+
+| file | made with | cases | replayed by |
+|---|---|---|---|
+| `session3.json` | `PROBE_CASES=cases3 python3 probe.py fs01 445 OUT.json [prefixes]` | 43 | `captured_behaviour.rs` |
+| `smb1_2.json` | `python3 smb1_probe.py fs01 445 OUT.json` with the nine case names it holds (NT1 reference) | 9 | `captured_smb1.rs` |
+| `rpc_admin.json` | `python3 rpc_probe.py fs01 445 OUT.json lsa_privileges lsa_account lsa_access lsa_unix shares_sticky samr_guest samr_writes share_info winreg` | 11 | `captured_rpc.rs` |
+| `smb1_sec.json` | `python3 smb1_probe.py fs01 445 OUT.json security_of_objects` (NT1 reference, given the persona's account domain SID as for `homes.json`) | 1 | `captured_smb1.rs` |
+| `homes.json` | `PROBE_CASES=cases4 python3 probe.py fs01 445 OUT.json`, the reference first given the persona's account domain SID (`net setlocalsid`), so nothing is rewritten | 1 | `captured_behaviour.rs` |
+
+| persona values | file, cases |
+|---|---|
+| `files.extended_attributes.high_byte_sort_length`, `files.security.create_descriptor_invalid_status`, `files.create.directory_refused_attributes`, `files.create.trailing_separator_status`, `files.durable.duplicate_create_guid_status`, order of `CREATE` contexts, parent lease keys, deny entries, rename and deletion rules | `session3.json` |
+| `smb1.legacy.andx_offset_zero`, `smb1.legacy.chain_tree_connect_padded`, `smb1.files.pipe_time`, `smb1.files.delete_share_access`, `smb1.files.delete_wildcard_status`, `smb1.files.find_search_attributes` | `smb1_2.json` |
+| `rpc.share_enum`, `rpc.share_level_2`, `rpc.directory.privileges`, `policy_access`, `samr_write_refusal`, `numbered_sid_domains`, `domain_info.modified_count_is_time`, the `nobody` account and the `Unix User`/`Unix Group` well-known SIDs | `rpc_admin.json` |
+| `homes.root_descriptor_account` | `homes.json`: the root of `mlopez`'s home names her and her primary group where `jsmith`'s names him and his |
+| `ntlm.yaml`: `strictness` and the OEM flag rule | `rsh-proto-ntlm`, `tests/fixtures/captured-samba-4.22.11/refusals.json` (`acceptor_probe.py ... refusals`, same reference) |
+
+Values that are one instance's, which the replay gives the engine: the account domain SID and
+the times in `rpc.directory`; the modification count is the clock of the answer.
+
 ## What real tools printed (2026-12-24, not kept)
 
 The same commands were run against the reference and against the engine
 (`examples/lab_candidate.rs` with `persona.yaml`) and their output compared. Outputs are not in
-the repository.
+the repository. After `ntlm.yaml` gained its `strictness`, `smbclient`, the impacket
+`lookupsid.py`, `samrdump.py`, `secretsdump.py`, `psexec.py`, `rpcdump.py`, `getArch.py`,
+`DumpNTLMInfo.py` and `smbclient.py` runs, anonymous and guest logons over SMB 2 and `NT1`
+and the `smb-*` scripts of nmap 7.95 were run again: the same differences as below and no other,
+beside the symbolic link `smbclient` makes (`Ar` from `smbd`, `A` from the engine). enum4linux-ng and NetExec were not run again
+after the changes of the third session: their rows below are from before them.
 
 | tool | run | differences seen |
 |---|---|---|

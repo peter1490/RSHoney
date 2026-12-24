@@ -69,9 +69,18 @@ class Case:
         self.name = name
         self.steps = []
         self.handles = {}
-        self.n_handles = 0
+        self.counter = [0]
+        self.index = 0
         out.append({"case": name, "steps": self.steps})
         self.c = Conn()
+
+    def another(self, index=1):
+        """A second connection of the same case: its steps carry `conn`."""
+        o = Case.__new__(Case)
+        o.name, o.steps, o.handles, o.counter = self.name, self.steps, self.handles, self.counter
+        o.index = index
+        o.c = Conn()
+        return o
 
     def header(self, command, flags2=FLAGS2, tid=None, uid=None):
         self.c.mid += 1
@@ -87,6 +96,9 @@ class Case:
     def op(self, label, msg, subs=(), new=(), replies=1):
         """Sends `msg`; `subs` are (offset, handle) pairs, `new` are (offset, name) pairs of
         the response that give a handle a name."""
+        # A request on a handle that an earlier step did not get is not sent.
+        if any(name not in self.handles for _, name in subs):
+            return None
         msg = bytearray(msg)
         used = []
         for at, name in subs:
@@ -104,11 +116,14 @@ class Case:
         if resp and struct.unpack_from("<I", resp[0], 5)[0] == 0:
             for at, name in new:
                 value = struct.unpack_from("<H", resp[0], at)[0]
-                self.handles[name] = (self.n_handles, value)
-                made.append([at, self.n_handles])
-                self.n_handles += 1
-        self.steps.append({"label": label, "cmd": msg[4], "req": bytes(msg).hex(),
-                           "resp": [r.hex() for r in resp], "subs": used, "new": made})
+                self.handles[name] = (self.counter[0], value)
+                made.append([at, self.counter[0]])
+                self.counter[0] += 1
+        step = {"label": label, "cmd": msg[4], "req": bytes(msg).hex(),
+                "resp": [r.hex() for r in resp], "subs": used, "new": made}
+        if self.index:
+            step["conn"] = self.index
+        self.steps.append(step)
         return resp[0] if resp else None
 
     # -- session -----------------------------------------------------------------------------
@@ -204,9 +219,9 @@ class Case:
         if r is not None and struct.unpack_from("<I", r, 5)[0] == 0 and r[32] >= 10:
             at = struct.unpack_from("<H", r, 32 + 1 + 8)[0]
             name = handle or label
-            self.handles[name] = (self.n_handles, struct.unpack_from("<H", r, at)[0])
-            self.steps[-1]["new"] = [[at, self.n_handles]]
-            self.n_handles += 1
+            self.handles[name] = (self.counter[0], struct.unpack_from("<H", r, at)[0])
+            self.steps[-1]["new"] = [[at, self.counter[0]]]
+            self.counter[0] += 1
         return r
 
     def find_next(self, handle, level, label, count=512, flags=0x0006, name=""):
@@ -541,6 +556,290 @@ def locks_and_security(out):
     c.set_file("n", 0x0102, b"\x01", "delete_pending")
     c.close("n", "close")
     c.create("p3.txt", "gone")
+
+
+@case
+def security_of_objects(out):
+    """The descriptor NT_TRANSACT reads from the share root, a directory and a file."""
+    clean("sec_new.txt", "sec_dir/")
+    c = Case("security_of_objects", out)
+    c.start()
+
+    def query(handle):
+        params = struct.pack("<HHI", 0, 0, 0x0007)
+        head = 32 + 1 + 2 * 19 + 2
+        pad = (4 - head % 4) % 4
+        words = struct.pack("<BHIIIIIIIIBH", 0, 0, len(params), 0, 4, 4096, len(params),
+                            head + pad, 0, 0, 0, 6)
+        c.op("security_" + handle, c.message(NT_TRANSACT, words, b"\0" * pad + params),
+             subs=[(head + pad, handle)])
+
+    for handle, name, options, disposition in (
+            ("root", "", DIR_FILE, OPEN), ("dir", "sec_dir", DIR_FILE, CREATE_NEW),
+            ("file", "sec_new.txt", NON_DIR_FILE, CREATE_NEW)):
+        c.create(name, "open_" + handle, access=0x00120089, options=options,
+                 disposition=disposition, handle=handle)
+        query(handle)
+        c.close(handle, "close_" + handle)
+    clean("sec_new.txt", "sec_dir/")
+
+
+def block(words, data):
+    return bytes([len(words) // 2]) + words + struct.pack("<H", len(data)) + data
+
+
+def with_andx(words, command, offset):
+    """`words` of an AndX command that names the next one."""
+    return struct.pack("<BBH", command, 0, offset) + words[4:]
+
+
+def create_parts(name, at, access=RW, disposition=OPEN, options=NON_DIR_FILE, share=7):
+    """Words and data of an NT_CREATE_ANDX whose block starts at `at` of the message."""
+    raw = u16(name)
+    words = struct.pack("<BBHBHIIIQIIIIIB", 0xFF, 0, 0, 0, len(raw), 0, 0, access, 0, 0, share,
+                        disposition, options, 2, 0)
+    pad = (at + 1 + len(words) + 2) % 2
+    return words, b"\0" * pad + raw + b"\0\0"
+
+
+def read_words(count=1024):
+    return struct.pack("<BBHHIHHIHI", 0xFF, 0, 0, 0xFFFF, 0, count, count, 0, 0, 0)
+
+
+@case
+def chains(out):
+    """Two commands in one message."""
+    c = Case("chains", out)
+    c.start()
+    # NT_CREATE_ANDX, then READ_ANDX of what it opens.
+    words, data = create_parts("2026\\revenue.csv", 32, access=GENERIC_READ)
+    first = len(block(words, data))
+    at = 32 + first + first % 2
+    words = with_andx(words, READ, at)
+    msg = c.header(NT_CREATE) + block(words, data) + b"\0" * (first % 2) + block(read_words(), b"")
+    c.op("create_read", msg)
+    # The same with a file that is not there: the chain ends at the first command.
+    words, data = create_parts("2026\\none.csv", 32, access=GENERIC_READ)
+    first = len(block(words, data))
+    words = with_andx(words, READ, 32 + first + first % 2)
+    msg = c.header(NT_CREATE) + block(words, data) + b"\0" * (first % 2) + block(read_words(), b"")
+    c.op("create_missing_read", msg)
+    # TREE_CONNECT_ANDX, then NT_CREATE_ANDX on the tree it makes.
+    d = Case("chains_tree", out)
+    d.negotiate()
+    d.session_setup("jsmith")
+    words = struct.pack("<BBHHH", 0xFF, 0, 0, 0x0008, 1)
+    pos = 32 + 1 + len(words) + 2 + 1
+    data = b"\x00" + (b"\x00" if pos % 2 else b"")
+    data += u16("\\\\%s\\finance\x00" % HOST) + b"?????\x00"
+    first = len(block(words, data))
+    at = 32 + first + first % 2
+    words = with_andx(words, NT_CREATE, at)
+    cw, cd = create_parts("2026\\revenue.csv", at, access=GENERIC_READ)
+    msg = d.header(TREE_CONNECT, tid=0) + block(words, data) + b"\0" * (first % 2) + block(cw, cd)
+    d.op("tree_create", msg)
+    # The same on IPC$, whose answer has no file system name.
+    words = struct.pack("<BBHHH", 0xFF, 0, 0, 0x0008, 1)
+    data = b"\x00" + (b"\x00" if pos % 2 else b"")
+    data += u16("\\\\%s\\IPC$\x00" % HOST) + b"IPC\x00"
+    first = len(block(words, data))
+    at = 32 + first + first % 2
+    words = with_andx(words, NT_CREATE, at)
+    cw, cd = create_parts("\\srvsvc", at, access=RW, options=0)
+    msg = d.header(TREE_CONNECT, tid=0) + block(words, data) + b"\0" * (first % 2) + block(cw, cd)
+    d.op("tree_create_pipe", msg)
+
+
+def set_attributes(c, handle, attributes, label):
+    return c.set_file(handle, 0x0101, struct.pack("<QQQQII", 0, 0, 0, 0, attributes, 0), label)
+
+
+def listing(c, label, attrs=0x0016, pattern="\\pdel\\*"):
+    return c.find_first(pattern, 0x0104, label, attrs=attrs, flags=0x0005, handle="x")
+
+
+def fill(c, *names):
+    for n in names:
+        c.create(n, "make " + n, disposition=OVERWRITE_IF, handle="f")
+        c.close("f", "made " + n)
+
+
+CLEAN = ["pdel\\%s" % n for n in (
+    "a.tmp", "b.tmp", "c.keep", "h.tmp", "s.tmp", "r.tmp", "r.txt", "w1.txt", "w2.txt",
+    "d.txt", "sub\\in.txt", "doc", "sys.tmp", "h.txt", "g.txt", "e.tmp")]
+
+
+def wipe():
+    """Makes the files of the deletion cases writable, then removes them."""
+    c = Case("clean", [])
+    c.start()
+    for n in CLEAN:
+        r = c.create(n, "w", access=0x0100 | DELETE_ACCESS, handle="w")
+        if r is not None and struct.unpack_from("<I", r, 5)[0] == 0:
+            set_attributes(c, "w", 0x80, "x")
+            c.close("w", "x")
+        c.path_command(DELETE, "x", n)
+    for n in ("pdel\\sub", "pdel"):
+        c.path_command(DELETE_DIRECTORY, "x", n, words=False)
+    c.c.sock.close()
+
+
+@case
+def wildcard_delete(out):
+    wipe()
+    c = Case("wildcard_delete", out)
+    c.start()
+    c.path_command(CREATE_DIRECTORY, "mkdir", "pdel", words=False)
+    fill(c, "pdel\\a.tmp", "pdel\\b.tmp", "pdel\\c.keep")
+    listing(c, "three")
+    c.path_command(DELETE, "none_match", "pdel\\*.none")
+    c.path_command(DELETE, "question", "pdel\\?.zzz")
+    c.path_command(DELETE, "tmp", "pdel\\*.tmp")
+    listing(c, "after_tmp")
+    c.path_command(DELETE, "tmp_again", "pdel\\*.tmp")
+    fill(c, "pdel\\h.tmp", "pdel\\sys.tmp", "pdel\\e.tmp")
+    c.create("pdel\\h.tmp", "hide", access=0x0100, handle="h")
+    set_attributes(c, "h", 0x02, "hidden")
+    c.close("h", "hidden_closed")
+    c.create("pdel\\sys.tmp", "systemize", access=0x0100, handle="h")
+    set_attributes(c, "h", 0x04, "system")
+    c.close("h", "system_closed")
+    for attrs in (0, 2, 4, 6, 0x10, 0x16):
+        listing(c, "attrs_%02x" % attrs, attrs=attrs)
+    c.path_command(DELETE, "tmp_plain", "pdel\\*.tmp", attrs=0)
+    listing(c, "after_plain")
+    c.path_command(DELETE, "hidden_exact_plain", "pdel\\h.tmp", attrs=0)
+    c.path_command(DELETE, "tmp_hidden", "pdel\\*.tmp", attrs=0x0006)
+    listing(c, "after_hidden")
+    c.path_command(CREATE_DIRECTORY, "mksub", "pdel\\sub", words=False)
+    fill(c, "pdel\\sub\\in.txt")
+    c.path_command(DELETE, "delete_a_directory", "pdel\\sub")
+    c.path_command(DELETE, "star", "pdel\\*")
+    listing(c, "after_star")
+    c.path_command(DELETE, "star_again", "pdel\\*")
+    c.path_command(DELETE, "star_in_missing", "pdel\\nodir\\*")
+    c.path_command(DELETE, "clean_in", "pdel\\sub\\in.txt")
+    c.path_command(DELETE_DIRECTORY, "rmsub", "pdel\\sub", words=False)
+
+
+@case
+def find_attributes(out):
+    wipe()
+    c = Case("find_attributes", out)
+    c.start()
+    c.path_command(CREATE_DIRECTORY, "mkdir", "pdel", words=False)
+    c.path_command(CREATE_DIRECTORY, "mksub", "pdel\\sub", words=False)
+    fill(c, "pdel\\c.keep", "pdel\\h.txt")
+    c.create("pdel\\h.txt", "hide", access=0x0100, handle="h")
+    set_attributes(c, "h", 0x02, "hidden")
+    c.close("h", "hidden_closed")
+    for attrs in (0, 2, 0x10, 0x16):
+        listing(c, "attrs_%02x" % attrs, attrs=attrs)
+    listing(c, "one_dir_plain", attrs=0, pattern="\\pdel\\sub")
+    listing(c, "one_hidden_plain", attrs=0, pattern="\\pdel\\h.txt")
+    listing(c, "only_hidden_plain", attrs=0, pattern="\\pdel\\h*")
+
+
+@case
+def open_file_delete(out):
+    wipe()
+    c = Case("open_file_delete", out)
+    c.start()
+    c.path_command(CREATE_DIRECTORY, "mkdir", "pdel", words=False)
+    fill(c, "pdel\\w1.txt", "pdel\\w2.txt")
+    c.create("pdel\\w1.txt", "held", handle="a")
+    c.path_command(DELETE, "delete_held", "pdel\\w1.txt")
+    c.path_command(RENAME, "rename_held", "pdel\\w1.txt", "pdel\\g.txt")
+    listing(c, "after_held")
+    c.path_command(DELETE, "delete_star_held", "pdel\\*")
+    listing(c, "after_star_held")
+    c.close("a", "close_held")
+    c.path_command(DELETE, "delete_closed", "pdel\\g.txt")
+    c.path_command(DELETE, "delete_closed_w1", "pdel\\w1.txt")
+    fill(c, "pdel\\w2.txt")
+    c.create("pdel\\w2.txt", "held_alone", share=0, handle="b")
+    c.path_command(DELETE, "delete_unshared", "pdel\\w2.txt")
+    c.path_command(RENAME, "rename_unshared", "pdel\\w2.txt", "pdel\\g.txt")
+    c.close("b", "close_unshared")
+    c.create("pdel\\w2.txt", "read_attributes_only", access=READ_ATTR, handle="m")
+    c.path_command(DELETE, "delete_attribute_open", "pdel\\w2.txt")
+    c.close("m", "close_attribute_open")
+
+
+@case
+def read_only_delete(out):
+    wipe()
+    c = Case("read_only_delete", out)
+    c.start()
+    c.path_command(CREATE_DIRECTORY, "mkdir", "pdel", words=False)
+    fill(c, "pdel\\r.txt")
+    c.create("pdel\\r.txt", "open", access=0x0100 | DELETE_ACCESS, handle="r")
+    set_attributes(c, "r", 0x01, "read_only")
+    c.set_file("r", 0x0102, b"\x01", "disposition")
+    c.set_file("r", 0x03F5, b"\x01", "disposition_passthrough")
+    c.close("r", "close")
+    c.path_command(DELETE, "delete", "pdel\\r.txt")
+    c.create("pdel\\r.txt", "on_close", access=DELETE_ACCESS | 0x80,
+             options=NON_DIR_FILE | DELETE_ON_CLOSE, handle="d")
+    c.close("d", "close_on_close")
+    listing(c, "still")
+    c.create("pdel\\r.txt", "again", access=0x0100, handle="a")
+    set_attributes(c, "a", 0x80, "writable")
+    c.close("a", "close_again")
+    c.path_command(DELETE, "delete_writable", "pdel\\r.txt")
+
+
+@case
+def delete_pending(out):
+    wipe()
+    c = Case("delete_pending", out)
+    c.start()
+    c.path_command(CREATE_DIRECTORY, "mkdir", "pdel", words=False)
+    fill(c, "pdel\\d.txt")
+    d = c.another()
+    d.negotiate()
+    d.session_setup("jsmith")
+    d.tree("finance")
+    c.create("pdel\\d.txt", "mark", access=RW | DELETE_ACCESS, handle="m")
+    c.set_file("m", 0x0102, b"\x01", "pending")
+    c.query_file("m", 0x0102, "own_standard")
+    c.create("pdel\\d.txt", "same_connection", handle="s")
+    d.create("pdel\\d.txt", "other_connection", handle="o")
+    d.query_path("\\pdel\\d.txt", 0x0102, "other_query")
+    d.path_command(DELETE, "other_delete", "pdel\\d.txt")
+    d.path_command(RENAME, "other_rename", "pdel\\d.txt", "pdel\\g.txt")
+    listing(d, "other_listing")
+    c.set_file("m", 0x0102, b"\x00", "cleared")
+    d.create("pdel\\d.txt", "other_after_clear", handle="o")
+    d.close("o", "other_closed")
+    c.set_file("m", 0x0102, b"\x01", "pending_again")
+    c.close("m", "close_marker")
+    d.create("pdel\\d.txt", "gone", handle="o")
+
+
+@case
+def rename_into_itself(out):
+    wipe()
+    c = Case("rename_into_itself", out)
+    c.start()
+    c.path_command(CREATE_DIRECTORY, "mkdir", "pdel", words=False)
+    c.path_command(CREATE_DIRECTORY, "mksub", "pdel\\sub", words=False)
+    fill(c, "pdel\\sub\\in.txt")
+    c.path_command(RENAME, "child", "pdel\\sub", "pdel\\sub\\x")
+    c.path_command(RENAME, "deeper", "pdel", "pdel\\sub\\x")
+    c.path_command(RENAME, "onto_itself", "pdel\\sub", "pdel\\sub")
+    listing(c, "still", pattern="\\pdel\\sub\\*")
+
+
+@case
+def logoff_unknown(out):
+    c = Case("logoff_unknown", out)
+    c.start()
+    c.simple(LOGOFF, "logoff_unknown_uid", struct.pack("<BBH", 0xFF, 0, 0), uid=0x7777)
+    c.create("2026\\revenue.csv", "still_there", access=GENERIC_READ, handle="r")
+    c.close("r", "close")
+    c.simple(LOGOFF, "logoff", struct.pack("<BBH", 0xFF, 0, 0))
+    c.simple(LOGOFF, "logoff_again", struct.pack("<BBH", 0xFF, 0, 0))
 
 
 def main():

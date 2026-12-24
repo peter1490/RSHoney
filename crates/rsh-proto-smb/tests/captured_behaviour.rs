@@ -1,9 +1,9 @@
 //! Replays the behaviour probes of the lab reference `samba-4.22.11` against the engine.
 //!
-//! `tests/fixtures/captured-samba-4.22.11/behaviour/reference.json` and `session2.json` hold,
-//! for every case of `behaviour/cases.py` and `cases2.py`, the request bytes the probe sent and
-//! what `smbd` answered (see `PROVENANCE.md`). Each case runs here against the captured persona
-//! and share content, with
+//! `tests/fixtures/captured-samba-4.22.11/behaviour/reference.json`, `session2.json`,
+//! `session3.json` and `homes.json` hold, for every case of `behaviour/cases.py` to
+//! `cases4.py`, the request bytes the probe sent and what `smbd` answered (see
+//! `PROVENANCE.md`). Each case runs here against the captured persona and share content, with
 //! its own filesystem and caching scope: the same bytes go in, with this engine's FileIds put
 //! where the reference's were, and the status of every answer, and its body outside the times
 //! and identifiers, must be the reference's. Only the logon differs (a test mechanism instead
@@ -291,6 +291,10 @@ fn masked(command: u16, request: &[u8], status: u32, body: &[u8]) -> Vec<u8> {
         c if c == cmd::CREATE && ok => {
             zero(8, 48);
             zero(64, 80);
+            // QFid: the file's index and the device of the server's disk.
+            if let Some(at) = body.windows(4).position(|w| w == b"QFid") {
+                zero(at + 8, at + 24);
+            }
         }
         c if c == cmd::CLOSE && ok => zero(8, 48),
         // An oplock break and the answer to its acknowledgement name the FileId.
@@ -627,10 +631,15 @@ fn live(conns: &mut [Option<Connection>], index: usize) -> &mut Connection {
         .expect("a connection that was not dropped")
 }
 
-/// The cases of both probe sessions.
+/// The cases of all probe sessions.
 fn fixture() -> Fixture {
     let mut all = Fixture { cases: Vec::new() };
-    for name in ["behaviour/reference.json", "behaviour/session2.json"] {
+    for name in [
+        "behaviour/reference.json",
+        "behaviour/session2.json",
+        "behaviour/session3.json",
+        "behaviour/homes.json",
+    ] {
         let p = captured::fixture_dir().join(name);
         let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
         let one: Fixture =

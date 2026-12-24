@@ -18,7 +18,8 @@ const READ_EA: u32 = 0x0000_0008;
 const WRITE_EA: u32 = 0x0000_0010;
 /// `FILE_DELETE_CHILD`.
 const DELETE_CHILD: u32 = 0x0000_0040;
-/// `WRITE_DAC`, `WRITE_OWNER` and `SYNCHRONIZE`.
+/// `READ_CONTROL`, `WRITE_DAC`, `WRITE_OWNER` and `SYNCHRONIZE`.
+const READ_CONTROL: u32 = 0x0002_0000;
 const WRITE_DAC: u32 = 0x0004_0000;
 const WRITE_OWNER: u32 = 0x0008_0000;
 const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -38,6 +39,9 @@ pub(super) struct Rights {
     pub(super) maximal: u32,
     /// Whether the directory gives the right to delete the object.
     pub(super) parent_deletes: bool,
+    /// Whether the object's permissions let its data be written: an entry of the list may
+    /// allow what they do not (a directory's are not looked at).
+    pub(super) writable: bool,
 }
 
 impl Rights {
@@ -93,11 +97,20 @@ impl Conn {
     /// share's default.
     pub(super) fn default_descriptor(
         &self,
+        share: &str,
         share_index: usize,
         path: &SmbPath,
         meta: &FileMeta,
     ) -> Vec<u8> {
         meta.security_descriptor.clone().unwrap_or_else(|| {
+            // The root of a home says whose it is; the share is named after the account.
+            if path.is_root()
+                && share_index == self.persona.shares.len()
+                && let Some(h) = &self.persona.homes
+                && !h.root_security_descriptor.0.is_empty()
+            {
+                return self.home_root_descriptor(h, Some(share)).0;
+            }
             self.share_at(share_index)
                 .map(|s| s.descriptor_for(path.is_root(), meta.is_directory).to_vec())
                 .unwrap_or_default()
@@ -114,7 +127,7 @@ impl Conn {
     ) -> Vec<u8> {
         match self.kept.get(share, meta.file_id).and_then(|k| k.acl) {
             Some(acl) => acl.descriptor(meta.is_directory),
-            None => self.default_descriptor(share_index, path, meta),
+            None => self.default_descriptor(share, share_index, path, meta),
         }
     }
 
@@ -126,22 +139,27 @@ impl Conn {
         share_index: usize,
         path: &SmbPath,
         meta: &FileMeta,
-    ) -> Option<u32> {
-        let (mut rights, owner) = match self.kept.get(share, meta.file_id).and_then(|k| k.acl) {
-            Some(acl) => (
-                acl.allowed(token, meta.is_directory),
-                token.user.as_ref() == Some(&acl.owner),
-            ),
-            None => {
-                let d = secdesc::parse(&self.default_descriptor(share_index, path, meta)).ok()?;
-                d.dacl.as_ref()?;
-                (secdesc::allowed(&d, token), secdesc::owns(&d, token))
-            }
-        };
+    ) -> Option<(u32, bool)> {
+        let (mut rights, owner, write) =
+            match self.kept.get(share, meta.file_id).and_then(|k| k.acl) {
+                Some(acl) => (
+                    acl.rights(token, meta.is_directory),
+                    token.user.as_ref() == Some(&acl.owner),
+                    acl.may_write(token),
+                ),
+                None => {
+                    let d =
+                        secdesc::parse(&self.default_descriptor(share, share_index, path, meta))
+                            .ok()?;
+                    d.dacl.as_ref()?;
+                    let allowed = secdesc::allowed(&d, token);
+                    (allowed, secdesc::owns(&d, token), true)
+                }
+            };
         if owner {
-            rights |= WRITE_DAC;
+            rights |= WRITE_DAC | READ_CONTROL;
         }
-        Some(rights)
+        Some((rights, write))
     }
 
     /// What the session may do with the object `meta` at `path`.
@@ -153,7 +171,7 @@ impl Conn {
     ) -> Option<Rights> {
         let security = self.persona.files.security.clone()?;
         let token = self.token(session_id)?;
-        let entries =
+        let (entries, write) =
             self.entry_rights(&token, object.share, object.share_index, object.path, meta)?;
         let parent_deletes = if object.path.is_root() {
             false
@@ -162,7 +180,7 @@ impl Conn {
             match object.fs.stat(&parent).await {
                 Ok(m) => self
                     .entry_rights(&token, object.share, object.share_index, &parent, &m)
-                    .is_some_and(|r| r & DELETE_CHILD != 0),
+                    .is_some_and(|(r, _)| r & DELETE_CHILD != 0),
                 Err(_) => false,
             }
         };
@@ -180,6 +198,7 @@ impl Conn {
             entries,
             maximal,
             parent_deletes,
+            writable: write || meta.is_directory,
         })
     }
 
@@ -209,7 +228,17 @@ impl Conn {
             Ok(m) => m,
             Err(e) => return self.fs_status(&e),
         };
-        self.keep_eas(&rules, object.share, meta.file_id, &list)
+        let had = self.kept.get(object.share, meta.file_id).map(|k| k.eas);
+        // Removing what is not there changes nothing; everything else counts as a change,
+        // a value set again included.
+        let changes = list
+            .iter()
+            .any(|c| !c.value.is_empty() || had.as_ref().is_some_and(|h| h.has(&c.name)));
+        let status = self.keep_eas(&rules, object.share, meta.file_id, &list);
+        if status == super::nt::SUCCESS && changes {
+            self.report(object.share, object.path, None, |r| &r.ea_changed);
+        }
+        status
     }
 
     /// Applies a parsed list to what is kept for the file.
@@ -293,6 +322,65 @@ impl Conn {
         Ok(Some(list))
     }
 
+    /// The descriptor the `SecD` context of a `CREATE` asks a new file to have, read before
+    /// anything is made.
+    pub(super) fn new_descriptor(
+        &self,
+        contexts: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<Option<Descriptor>, u32> {
+        let Some(status) = self
+            .persona
+            .files
+            .security
+            .as_ref()
+            .and_then(|s| s.create_descriptor_invalid_status)
+        else {
+            return Ok(None);
+        };
+        let Some((_, data)) = contexts.iter().find(|(n, _)| n.as_slice() == b"SecD") else {
+            return Ok(None);
+        };
+        secdesc::parse(data).map(Some).map_err(|_| status)
+    }
+
+    /// Gives the new object the access list of `new`; without a list it keeps the default.
+    pub(super) fn apply_new_descriptor(
+        &mut self,
+        object: &Object<'_>,
+        meta: &FileMeta,
+        new: &Descriptor,
+    ) -> u32 {
+        let st = self.persona.status;
+        let Some(rules) = self.persona.files.security.clone() else {
+            return super::nt::SUCCESS;
+        };
+        if new.control & DACL_PRESENT == 0 || new.dacl.is_none() {
+            return super::nt::SUCCESS;
+        }
+        let default = self.default_descriptor(object.share, object.share_index, object.path, meta);
+        let Some(mut acl) = secdesc::parse(&default).ok().and_then(|d| PosixAcl::of(&d)) else {
+            return super::nt::SUCCESS;
+        };
+        if let Err(StoreError::TooMany) = acl.set(
+            &rules,
+            new.dacl.as_deref(),
+            meta.is_directory,
+            MAX_KEPT_ENTRIES,
+        ) {
+            return st.insufficient_resources;
+        }
+        let max = self.persona.limits.max_kept_files;
+        match self
+            .kept
+            .update::<()>(object.share, meta.file_id, max, |k| {
+                k.acl = Some(acl);
+                Ok(())
+            }) {
+            Ok(_) => super::nt::SUCCESS,
+            Err(_) => st.insufficient_resources,
+        }
+    }
+
     /// `SET_INFO` of a security descriptor (`addl`: the parts the client named).
     pub(super) async fn set_security(
         &mut self,
@@ -373,7 +461,12 @@ impl Conn {
         let Some(mut acl) = kept.or_else(|| PosixAcl::of(&current)) else {
             return st.access_denied;
         };
-        if let Err(StoreError::TooMany) = acl.set(&rules, new.dacl.as_deref(), MAX_KEPT_ENTRIES) {
+        if let Err(StoreError::TooMany) = acl.set(
+            &rules,
+            new.dacl.as_deref(),
+            meta.is_directory,
+            MAX_KEPT_ENTRIES,
+        ) {
             return st.insufficient_resources;
         }
         let max = self.persona.limits.max_kept_files;
@@ -383,7 +476,10 @@ impl Conn {
                 k.acl = Some(acl);
                 Ok(())
             }) {
-            Ok(_) => super::nt::SUCCESS,
+            Ok(_) => {
+                self.report(object.share, object.path, None, |r| &r.security_changed);
+                super::nt::SUCCESS
+            }
             Err(_) => st.insufficient_resources,
         }
     }

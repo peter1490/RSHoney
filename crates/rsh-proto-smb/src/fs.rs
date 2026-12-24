@@ -166,7 +166,8 @@ pub enum FsError {
 }
 
 /// Names one open of a connection, so that a filesystem can keep state for it (a handle of its
-/// own) instead of finding it again by path. Unique within the connection and never reused.
+/// own) instead of finding it again by path. Never reused, and unique among the opens of the
+/// connection's caching scope (of the connection, without one).
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -577,6 +578,16 @@ fn key(name: &str) -> String {
     name.to_uppercase()
 }
 
+/// Whether `path` names something inside `dir`, whatever the case of the names.
+pub(crate) fn is_below(path: &SmbPath, dir: &SmbPath) -> bool {
+    path.components().len() > dir.components().len()
+        && dir
+            .components()
+            .iter()
+            .zip(path.components())
+            .all(|(a, b)| key(a) == key(b))
+}
+
 fn round_up(size: u64, cluster: u64) -> u64 {
     if cluster == 0 {
         return size;
@@ -952,7 +963,16 @@ impl MemFs {
             return Err(FsError::AccessDenied);
         };
         let mut root = self.root.write();
-        if Self::find(&root, &to.parent()).is_err() {
+        // Everything that can refuse the move is looked at before anything is taken out of
+        // the tree: a node removed and not put back is lost, with all it holds.
+        if is_below(to, from) {
+            return Err(if Self::find(&root, from)?.is_directory() {
+                FsError::AccessDenied
+            } else {
+                FsError::PathNotFound
+            });
+        }
+        if !Self::find(&root, &to.parent()).is_ok_and(MemNode::is_directory) {
             return Err(FsError::PathNotFound);
         }
         // The target may be the file itself: its own name, or the same name in another case.
@@ -965,8 +985,14 @@ impl MemFs {
         if same && from == to {
             return Self::find(&root, from).map(|_| ());
         }
-        if !same && Self::find(&root, to).is_ok() && !replace {
-            return Err(FsError::AlreadyExists);
+        if !same && let Ok(there) = Self::find(&root, to) {
+            if !replace {
+                return Err(FsError::AlreadyExists);
+            }
+            // A directory is not replaced, nor is a file replaced by one.
+            if there.is_directory() || Self::find(&root, from)?.is_directory() {
+                return Err(FsError::AccessDenied);
+            }
         }
         let parent = Self::find_mut(&mut root, &from.parent())?;
         let mut node = parent
@@ -1311,6 +1337,38 @@ mod tests {
             .unwrap();
         // Far deeper than the stack of this thread would take, one frame a level.
         drop(fs);
+    }
+
+    #[test]
+    fn a_rename_that_cannot_be_done_leaves_the_tree_as_it_was() {
+        let fs = MemFs::new(FileTimes::all(1), 100).with_writes(1 << 20);
+        for dir in ["a", "a\\b", "c"] {
+            fs.add_dir(dir, FileTimes::all(1))
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        fs.add_file("a\\b\\f.txt", b"kept".to_vec(), FileTimes::all(1))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let path = SmbPath::parse;
+        for (from, to, replace) in [
+            // Into itself, at any depth and in another case.
+            ("a", "a\\inside", false),
+            ("a", "a\\b\\inside", true),
+            ("a", "A\\B\\inside", false),
+            // Under a file, under nothing, and onto a directory.
+            ("c", "a\\b\\f.txt\\c", true),
+            ("c", "missing\\c", false),
+            ("a", "c", true),
+            ("a\\b\\f.txt", "a\\b\\f.txt\\g", false),
+        ] {
+            let renamed = block(fs.rename(&path(from), &path(to), replace));
+            assert!(renamed.is_err(), "{from} -> {to}");
+            for kept in ["a", "a\\b", "a\\b\\f.txt", "c"] {
+                assert!(
+                    block(fs.stat(&path(kept))).is_ok(),
+                    "{from} -> {to}: {kept}"
+                );
+            }
+        }
     }
 
     #[test]

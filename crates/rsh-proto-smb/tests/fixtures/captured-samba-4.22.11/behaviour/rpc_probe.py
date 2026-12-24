@@ -10,8 +10,9 @@ otherwise), binds one pipe and calls it through impacket. A step holds the reque
 """
 import json
 import sys
+import time
 
-from impacket.dcerpc.v5 import lsad, lsat, rprn, samr, srvs, transport, wkst
+from impacket.dcerpc.v5 import lsad, lsat, rprn, rrp, samr, srvs, transport, wkst
 from impacket.dcerpc.v5.dtypes import NULL, RPC_SID
 from impacket.dcerpc.v5.rpcrt import DCERPCException
 
@@ -21,15 +22,18 @@ CASES = []
 MAX = 0x02000000
 PIPES = {"lsarpc": lsad.MSRPC_UUID_LSAD, "samr": samr.MSRPC_UUID_SAMR,
          "srvsvc": srvs.MSRPC_UUID_SRVS, "spoolss": rprn.MSRPC_UUID_RPRN,
-         "wkssvc": wkst.MSRPC_UUID_WKST}
+         "wkssvc": wkst.MSRPC_UUID_WKST, "winreg": rrp.MSRPC_UUID_RRP}
 # Operations whose answer ends with a context handle and a status.
-OPENS = {"lsarpc": {6, 44}, "samr": {0, 7, 19, 27, 34, 57, 62, 64}, "srvsvc": set(),
-         "spoolss": set(), "wkssvc": set()}
+OPENS = {"lsarpc": {6, 17, 44}, "samr": {0, 7, 19, 27, 34, 57, 62, 64}, "srvsvc": set(),
+         "spoolss": set(), "wkssvc": set(), "winreg": {2}}
 
 
 def case(fn):
     CASES.append(fn)
     return fn
+
+
+OPEN_PIPES = []
 
 
 class Pipe:
@@ -87,6 +91,7 @@ class Pipe:
 
         self.dce.call, self.dce.recv = record_call, record_recv
         out.append({"case": name, "pipe": pipe, "user": user, "steps": self.steps})
+        OPEN_PIPES.append(self)
 
     def do(self, label, fn, *args, **kwargs):
         self.label = label
@@ -428,6 +433,268 @@ def wksta_users_anonymous(out):
     workstation_users(Pipe(out, "wksta_users_anonymous", "wkssvc", user="", password=""))
 
 
+PRIVILEGE_NAMES = [
+    "SeMachineAccountPrivilege", "SeTakeOwnershipPrivilege", "SeBackupPrivilege",
+    "SeRestorePrivilege", "SeRemoteShutdownPrivilege", "SePrintOperatorPrivilege",
+    "SeAddUsersPrivilege", "SeDiskOperatorPrivilege", "SeSecurityPrivilege",
+    "SeSystemtimePrivilege", "SeShutdownPrivilege", "SeDebugPrivilege",
+    "SeSystemEnvironmentPrivilege", "SeSystemProfilePrivilege",
+    "SeProfileSingleProcessPrivilege", "SeIncreaseBasePriorityPrivilege",
+    "SeLoadDriverPrivilege", "SeCreatePagefilePrivilege", "SeIncreaseQuotaPrivilege",
+    "SeChangeNotifyPrivilege", "SeUndockPrivilege", "SeManageVolumePrivilege",
+    "SeImpersonatePrivilege", "SeCreateGlobalPrivilege", "SeEnableDelegationPrivilege",
+]
+
+
+def privilege_value(p, h, name, label):
+    r = lsad.LsarLookupPrivilegeValue()
+    r["PolicyHandle"], r["Name"] = h, name
+    p.send(label, r)
+
+
+def display_name(p, h, name, label, language=0):
+    r = lsad.LsarLookupPrivilegeDisplayName()
+    r["PolicyHandle"], r["Name"] = h, name
+    r["ClientLanguage"], r["ClientSystemDefaultLanguage"] = language, language
+    p.send(label, r)
+
+
+def account_rights(p, h, text, label):
+    r = lsad.LsarEnumerateAccountRights()
+    r["PolicyHandle"], r["AccountSid"] = h, sid(text)
+    p.send(label, r)
+
+
+def enum_privileges(p, h, context, length, label):
+    r = lsad.LsarEnumeratePrivileges()
+    r["PolicyHandle"], r["EnumerationContext"] = h, context
+    r["PreferedMaximumLength"] = length
+    p.send(label, r)
+
+
+@case
+def lsa_privileges(out):
+    p = Pipe(out, "lsa_privileges", "lsarpc")
+    h = policy(p)
+    machine = account_sid(p, h)
+    enum_privileges(p, h, 0, 0xFFFF, "enumerate")
+    for context, length in ((0, 0), (0, 40), (3, 0x1000), (8, 0x1000), (9, 0x1000),
+                            (100, 0x1000)):
+        enum_privileges(p, h, context, length, "enumerate_%d_%d" % (context, length))
+    for n, name in enumerate(PRIVILEGE_NAMES):
+        privilege_value(p, h, name, "value_%d" % n)
+        display_name(p, h, name, "display_%d" % n)
+    privilege_value(p, h, "sebackupprivilege", "value_lower")
+    privilege_value(p, h, "SeNoSuchPrivilege", "value_unknown")
+    display_name(p, h, "SeNoSuchPrivilege", "display_unknown")
+    display_name(p, h, "SeBackupPrivilege", "display_german", 0x407)
+    for text in ("S-1-5-32-550", "S-1-5-32-548", "S-1-5-32-551", "S-1-5-32-549",
+                 "S-1-5-32-544", "S-1-1-0", "S-1-5-32-545", "S-1-5-18", machine + "-1000",
+                 "S-1-5-21-1-2-3-4"):
+        account_rights(p, h, text, "rights_" + text.replace(machine, "machine"))
+    for info in (1, 4, 7, 0, 8):
+        r = lsad.LsarQuerySecurityObject()
+        r["PolicyHandle"], r["SecurityInformation"] = h, info
+        p.send("security_%d" % info, r)
+    r = lsad.LsarOpenAccount()
+    r["PolicyHandle"], r["AccountSid"], r["DesiredAccess"] = h, sid("S-1-5-32-544"), MAX
+    p.send("open_account", r)
+    p.do("close_policy", lsad.hLsarClose, h)
+    enum_privileges(p, h, 0, 0xFFFF, "enumerate_closed")
+
+
+@case
+def lsa_privileges_anonymous(out):
+    p = Pipe(out, "lsa_privileges_anonymous", "lsarpc", user="", password="")
+    h = policy(p)
+    if h is not None:
+        enum_privileges(p, h, 0, 0xFFFF, "enumerate")
+        privilege_value(p, h, "SeBackupPrivilege", "value")
+        display_name(p, h, "SeBackupPrivilege", "display")
+        account_rights(p, h, "S-1-5-32-544", "rights")
+        r = lsad.LsarQuerySecurityObject()
+        r["PolicyHandle"], r["SecurityInformation"] = h, 4
+        p.send("security", r)
+        r = lsad.LsarOpenAccount()
+        r["PolicyHandle"], r["AccountSid"], r["DesiredAccess"] = h, sid("S-1-5-32-544"), MAX
+        p.send("open_account", r)
+
+
+def sticky(p, label, level, server=NULL, length=0xFFFFFFFF, resume=0):
+    r = srvs.NetrShareEnumSticky()
+    r["ServerName"] = server
+    r["InfoStruct"]["Level"] = level
+    r["InfoStruct"]["ShareInfo"]["tag"] = level
+    r["InfoStruct"]["ShareInfo"]["Level%d" % level]["Buffer"] = NULL
+    r["PreferedMaximumLength"] = length
+    r["ResumeHandle"] = resume
+    p.send(label, r)
+
+
+def enum_all(p, label, level, resume=0, length=0xFFFFFFFF):
+    r = srvs.NetrShareEnum()
+    r["ServerName"] = NULL
+    r["InfoStruct"]["Level"] = level
+    r["InfoStruct"]["ShareInfo"]["tag"] = level
+    r["InfoStruct"]["ShareInfo"]["Level%d" % level]["Buffer"] = NULL
+    r["PreferedMaximumLength"] = length
+    r["ResumeHandle"] = resume
+    p.send(label, r)
+
+
+def shares(p):
+    for level in (0, 1, 2, 501, 502):
+        enum_all(p, "all_%d" % level, level)
+    for resume in (1, 3, 4, 9):
+        enum_all(p, "all_1_resume_%d" % resume, 1, resume=resume)
+    enum_all(p, "all_1_short", 1, length=1)
+    for level in (0, 1, 2, 502):
+        sticky(p, "sticky_%d" % level, level)
+    sticky(p, "sticky_1_short", 1, length=1)
+    sticky(p, "sticky_1_resume_9", 1, resume=9)
+    sticky(p, "sticky_1_named", 1, server="FS01\x00")
+    sticky(p, "sticky_1_resume", 1, resume=2)
+    for level in (501, 1005):
+        try:
+            sticky(p, "sticky_%d" % level, level)
+        except Exception as e:
+            print("  sticky %d: %s" % (level, e), file=sys.stderr)
+
+
+@case
+def shares_sticky(out):
+    shares(Pipe(out, "shares_sticky", "srvsvc"))
+
+
+@case
+def shares_sticky_anonymous(out):
+    shares(Pipe(out, "shares_sticky_anonymous", "srvsvc", user="", password=""))
+
+
+@case
+def lsa_account_handles(out):
+    p = Pipe(out, "lsa_account_handles", "lsarpc")
+    h = policy(p)
+    for label, text in (("open_admins", "S-1-5-32-544"), ("open_everyone", "S-1-1-0"),
+                        ("open_users", "S-1-5-32-545")):
+        r = lsad.LsarOpenAccount()
+        r["PolicyHandle"], r["AccountSid"], r["DesiredAccess"] = h, sid(text), MAX
+        answer = p.do(label, lambda dce, r=r: dce.request(r))
+        if answer is None:
+            continue
+        account = answer["AccountHandle"]
+        e = lsad.LsarEnumeratePrivilegesAccount()
+        e["AccountHandle"] = account
+        p.send(label + "_privileges", e)
+        g = lsad.LsarGetSystemAccessAccount()
+        g["AccountHandle"] = account
+        p.send(label + "_system_access", g)
+        p.do(label + "_close", lsad.hLsarClose, account)
+    r = lsad.LsarOpenAccount()
+    r["PolicyHandle"], r["AccountSid"], r["DesiredAccess"] = h, sid("S-1-5-32-544"), 1
+    p.send("open_view_only", r)
+
+
+UNIX_SIDS = ["S-1-5-18", "S-1-5-11", "S-1-3-0", "S-1-22-1-1000", "S-1-22-1-0",
+             "S-1-22-2-0", "S-1-22-2-1000", "S-1-22-1-99999", "S-1-22-2-99999",
+             "S-1-5-32-1", "S-1-5-80-0", "S-1-16-12288", "S-1-5-21-1-2-3-500", "S-1-3-1",
+             "S-1-22-1-1001"]
+
+
+@case
+def lsa_unix_sids(out):
+    p = Pipe(out, "lsa_unix_sids", "lsarpc")
+    h = policy(p)
+    for n in range(0, len(UNIX_SIDS), 4):
+        lookup_sids(p, h, "sids_%d" % n, UNIX_SIDS[n:n + 4])
+    lookup_sids(p, h, "sids_all", UNIX_SIDS)
+    for name in ("Creator Owner", "Unix Group\\root", "Unix User\\99999", "root", "finance"):
+        lookup_names(p, h, "name_" + name, [name])
+
+
+@case
+def samr_guest(out):
+    p = Pipe(out, "samr_guest", "samr")
+    s = sam(p)
+    found = p.do("lookup_domain", samr.hSamrLookupDomainInSamServer, s, "NWT-FS01")
+    d = p.do("open_domain", samr.hSamrOpenDomain, s, domainId=found["DomainId"])["DomainHandle"]
+    p.do("lookup_names", samr.hSamrLookupNamesInDomain, d, ["nobody"])
+    p.do("lookup_names_two", samr.hSamrLookupNamesInDomain, d, ["jsmith", "nobody"])
+    p.do("lookup_names_none", samr.hSamrLookupNamesInDomain, d, ["none"])
+    p.do("lookup_rids", samr.hSamrLookupIdsInDomain, d, [501, 513, 1000])
+    u = p.do("open_guest", samr.hSamrOpenUser, d, samr.MAXIMUM_ALLOWED, 501)
+    if u is None:
+        return
+    u = u["UserHandle"]
+    for level in (21, 16, 3, 7, 5, 1, 8):
+        p.do("query_guest_%d" % level, samr.hSamrQueryInformationUser2, u, level)
+    p.do("groups_guest", samr.hSamrGetGroupsForUser, u)
+
+
+@case
+def samr_writes(out):
+    p = Pipe(out, "samr_writes", "samr")
+    s = sam(p)
+    found = p.do("lookup_domain", samr.hSamrLookupDomainInSamServer, s, "NWT-FS01")
+    d = p.do("open_domain", samr.hSamrOpenDomain, s, domainId=found["DomainId"])["DomainHandle"]
+    for label, name, kind in (("create_user", "backup_adm", samr.USER_NORMAL_ACCOUNT),
+                              ("create_machine", "WKS01$", samr.USER_WORKSTATION_TRUST_ACCOUNT)):
+        r = samr.SamrCreateUser2InDomain()
+        r["DomainHandle"], r["Name"], r["AccountType"] = d, name, kind
+        r["DesiredAccess"] = samr.MAXIMUM_ALLOWED
+        p.send(label, r)
+    u = p.do("open_user", samr.hSamrOpenUser, d, samr.MAXIMUM_ALLOWED, 1000)["UserHandle"]
+    r = samr.SamrSetInformationUser2()
+    r["UserHandle"] = u
+    r["UserInformationClass"] = samr.USER_INFORMATION_CLASS.UserControlInformation
+    r["Buffer"]["tag"] = samr.USER_INFORMATION_CLASS.UserControlInformation
+    r["Buffer"]["Control"]["UserAccountControl"] = samr.USER_NORMAL_ACCOUNT
+    p.send("set_control", r)
+
+
+@case
+def share_info_501(out):
+    p = Pipe(out, "share_info_501", "srvsvc")
+    for name in ("public", "IPC$", "print$", "jsmith", "nosuch"):
+        p.do("get_501_" + name, srvs.hNetrShareGetInfo, name + "\x00", 501)
+    for level in (0, 1, 2, 502, 1005):
+        p.do("get_%d_nosuch" % level, srvs.hNetrShareGetInfo, "nosuch\x00", level)
+
+
+ACCESS_MASKS = [0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x400, 0x800,
+                0x1000, 0x00010000, 0x00020000, 0x00040000, 0x00080000, 0x01000000,
+                0x02000000, 0x02000001, 0x10000000, 0x20000000, 0x40000000, 0x80000000,
+                0x000F000F, 0x00020801, 0x000F0FFF]
+
+
+@case
+def lsa_access(out):
+    p = Pipe(out, "lsa_access", "lsarpc")
+    h = policy(p)
+    for mask in ACCESS_MASKS:
+        r = lsad.LsarOpenAccount()
+        r["PolicyHandle"], r["AccountSid"], r["DesiredAccess"] = h, sid("S-1-5-32-544"), mask
+        answer = p.do("account_%08x" % mask, lambda dce, r=r: dce.request(r))
+        if answer is not None:
+            p.do("account_%08x_close" % mask, lsad.hLsarClose, answer["AccountHandle"])
+    for mask in ACCESS_MASKS:
+        h2 = p.do("policy_%08x" % mask, lsad.hLsarOpenPolicy2, mask)
+        if h2 is not None:
+            p.do("policy_%08x_close" % mask, lsad.hLsarClose, h2["PolicyHandle"])
+
+
+@case
+def winreg_enum_without_class(out):
+    p = Pipe(out, "winreg_enum_without_class", "winreg")
+    h = p.do("open_local_machine", rrp.hOpenLocalMachine)["phKey"]
+    for label, name, index in (("enum_hklm", "HKLM\x00", 0), ("enum_empty", "", 0),
+                               ("enum_far", "HKLM\x00", 40)):
+        r = rrp.BaseRegEnumKey()
+        r["hKey"], r["dwIndex"], r["lpNameIn"] = h, index, name
+        r["lpClassIn"], r["lpftLastWriteTime"] = NULL, NULL
+        p.send(label, r)
+
+
 def main():
     out = []
     for fn in CASES:
@@ -438,6 +705,13 @@ def main():
             fn(out)
         except Exception as e:
             print("  case stopped: %r" % e, file=sys.stderr)
+        # A case's connections are closed before the next, so the server counts only its own.
+        while OPEN_PIPES:
+            try:
+                OPEN_PIPES.pop().dce.disconnect()
+            except Exception as e:
+                print("  disconnect: %r" % e, file=sys.stderr)
+        time.sleep(1)
     with open(OUT, "w") as f:
         json.dump({"cases": out}, f, indent=1)
     print("%d cases, %d steps -> %s" % (len(out), sum(len(c["steps"]) for c in out), OUT))

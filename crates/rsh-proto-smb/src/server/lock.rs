@@ -2,7 +2,7 @@
 //! requests that wait for one.
 
 use super::file::access;
-use super::{Conn, Reply, Request, Target, file_key, nt};
+use super::{Conn, Reply, Request, Target, nt};
 use crate::events::{LockRange, SmbEvent};
 use crate::locks::{Blocked, Range, Refused};
 use crate::persona::{ByteRangeLockPersona, StatusTable};
@@ -151,13 +151,15 @@ impl Conn {
         let Some(o) = self.opens.get(&v) else {
             return Reply::err(st.file_closed);
         };
-        let Target::File { path, meta, .. } = &o.target else {
+        let Target::File { meta, .. } = &o.target else {
             return Reply::err(persona.bad_access);
         };
         if meta.is_directory {
             return Reply::err(st.invalid_device_request);
         }
-        let file = file_key(&o.share_name, path);
+        let Some(file) = o.file_key() else {
+            return Reply::err(persona.bad_access);
+        };
         let granted = o.granted;
         let Some(first) = locks.first() else {
             return Reply::err(st.invalid_parameter);

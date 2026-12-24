@@ -913,33 +913,9 @@ fn srvsvc(opnum: u16, stub: &[u8], caller: &RpcCaller<'_>) -> Outcome {
         operation: Some(operation),
     };
     match opnum {
-        15 => {
-            let mut n = NdrIn::new(stub);
-            let parsed = (|| {
-                let server = n.unique_wstr()?;
-                let level = n.u32()?;
-                let _switch = n.u32()?;
-                let container = n.ptr()?;
-                if container != 0 {
-                    let _entries = n.u32()?;
-                    let _buf = n.ptr()?;
-                }
-                let _pref_max = n.u32()?;
-                let resume = n.ptr()?;
-                let resume_value = if resume != 0 { Some(n.u32()?) } else { None };
-                Some((server, level, resume_value))
-            })();
-            let Some((server, level, resume)) = parsed else {
-                return bad("NetrShareEnum");
-            };
-            let (stub, werror) = share_enum(caller, level, resume.is_some(), n.ptrs);
-            Outcome::Reply {
-                stub,
-                operation: "NetrShareEnum",
-                detail: format!("server={} level={level}", server.unwrap_or_default()),
-                werror,
-            }
-        }
+        15 => net_share_enum(caller, stub, false),
+        // NetrShareEnumSticky
+        36 if rp.share_enum.is_some_and(|e| e.sticky) => net_share_enum(caller, stub, true),
         16 => {
             let mut n = NdrIn::new(stub);
             let parsed = (|| {
@@ -1051,18 +1027,63 @@ fn srvsvc(opnum: u16, stub: &[u8], caller: &RpcCaller<'_>) -> Outcome {
     }
 }
 
+fn net_share_enum(caller: &RpcCaller<'_>, stub: &[u8], sticky: bool) -> Outcome {
+    let operation = if sticky {
+        "NetrShareEnumSticky"
+    } else {
+        "NetrShareEnum"
+    };
+    let mut n = NdrIn::new(stub);
+    let parsed = (|| {
+        let server = n.unique_wstr()?;
+        let level = n.u32()?;
+        let _switch = n.u32()?;
+        let container = n.ptr()?;
+        if container != 0 {
+            let _entries = n.u32()?;
+            let _buf = n.ptr()?;
+        }
+        let _pref_max = n.u32()?;
+        let resume = n.ptr()?;
+        let resume_value = if resume != 0 { Some(n.u32()?) } else { None };
+        Some((server, level, resume_value))
+    })();
+    let Some((server, level, resume)) = parsed else {
+        return Outcome::Fault {
+            status: caller.persona.rpc.fault_bad_stub,
+            operation: Some(operation),
+        };
+    };
+    let (stub, werror) = share_enum(caller, level, resume, sticky, n.ptrs);
+    Outcome::Reply {
+        stub,
+        operation,
+        detail: format!("server={} level={level}", server.unwrap_or_default()),
+        werror,
+    }
+}
+
 fn share_enum(
     caller: &RpcCaller<'_>,
     level: u32,
-    has_resume: bool,
+    resume: Option<u32>,
+    sticky: bool,
     request_ptrs: u32,
 ) -> (Vec<u8>, u32) {
     let p = caller.persona;
     let rp = &p.rpc;
+    let options = rp.share_enum;
     let mut o = caller.ndr_out(request_ptrs);
+    let served = match level {
+        0 | 1 => true,
+        2 => rp.share_level_2,
+        501 => options.is_some_and(|e| e.level_501),
+        502 => options.is_some_and(|e| e.level_502_uses.is_some()),
+        _ => false,
+    };
     let werror = if admin_denied(caller, level) {
         rp.werr_access_denied
-    } else if level == 0 || level == 1 || (level == 2 && rp.share_level_2) {
+    } else if served {
         0
     } else {
         rp.werr_invalid_level
@@ -1071,26 +1092,61 @@ fn share_enum(
     if let (Some(h), Some(hp)) = (&caller.home, &p.homes) {
         shares.insert(hp.list_position.min(shares.len()), h);
     }
+    if sticky {
+        shares.retain(|s| !s.name.ends_with('$'));
+    }
+    let count = u32::try_from(shares.len()).unwrap_or(u32::MAX);
+    // The resume handle returned: smbd gives the share count back from a sticky
+    // enumeration, 0 from a plain one, and one past the end as it came.
+    let mut resume_out = 0;
+    if options.is_some_and(|e| e.resume) {
+        let from = resume.unwrap_or(0);
+        if from < count {
+            shares.drain(..usize::try_from(from).unwrap_or(0).min(shares.len()));
+            if sticky {
+                resume_out = count;
+            }
+        } else {
+            shares.clear();
+            resume_out = from;
+        }
+    }
     o.u32(level);
     o.u32(level);
     let total = if werror == 0 {
         let count = u32::try_from(shares.len()).unwrap_or(0);
         o.ptr();
         o.u32(count);
-        o.ptr();
-        o.u32(count);
+        if count == 0 && options.is_some() {
+            o.u32(0);
+        } else {
+            o.ptr();
+            o.u32(count);
+        }
         for s in &shares {
             o.ptr();
             if level >= 1 {
                 o.u32(s.srvsvc_type);
                 o.ptr();
             }
-            if level == 2 {
-                o.u32(0);
-                o.u32(u32::MAX);
-                o.u32(caller.uses_of(&s.name));
-                o.ptr();
-                o.ptr();
+            match level {
+                2 => {
+                    o.u32(0);
+                    o.u32(u32::MAX);
+                    o.u32(caller.uses_of(&s.name));
+                    o.ptr();
+                    o.ptr();
+                }
+                501 => o.u32(s.shi1005_flags),
+                502 => {
+                    o.u32(0);
+                    o.u32(u32::MAX);
+                    o.u32(options.and_then(|e| e.level_502_uses).unwrap_or(0));
+                    o.ptr();
+                    o.ptr();
+                    share_sd_head(&mut o, &s.share_security_descriptor.0);
+                }
+                _ => {}
             }
         }
         for s in &shares {
@@ -1098,9 +1154,12 @@ fn share_enum(
             if level >= 1 {
                 o.wstr(&s.remark);
             }
-            if level == 2 {
+            if level == 2 || level == 502 {
                 o.wstr(&s.path);
                 o.wstr("");
+            }
+            if level == 502 {
+                share_sd_body(&mut o, &s.share_security_descriptor.0);
             }
         }
         count
@@ -1109,14 +1168,32 @@ fn share_enum(
         0
     };
     o.u32(total);
-    if has_resume {
+    if resume.is_some() {
         o.ptr();
-        o.u32(0);
+        o.u32(resume_out);
     } else {
         o.u32(0);
     }
     o.u32(werror);
     (o.b, werror)
+}
+
+/// `shi502_reserved` (the descriptor's length) and the pointer to the descriptor.
+fn share_sd_head(o: &mut NdrOut, sd: &[u8]) {
+    o.u32(u32::try_from(sd.len()).unwrap_or(0));
+    if sd.is_empty() {
+        o.u32(0);
+    } else {
+        o.ptr();
+    }
+}
+
+/// The descriptor itself, as a conformant byte array.
+fn share_sd_body(o: &mut NdrOut, sd: &[u8]) {
+    if !sd.is_empty() {
+        o.u32(u32::try_from(sd.len()).unwrap_or(0));
+        o.b.put_slice(sd);
+    }
 }
 
 fn share_get_info(
@@ -1133,10 +1210,15 @@ fn share_get_info(
         .as_ref()
         .filter(|h| h.name.eq_ignore_ascii_case(name));
     let share = p.share(name).map(|(_, s)| s).or(home);
+    let level_501 = rp.share_enum.filter(|e| e.level_501);
     let werror = match share {
-        None => rp.werr_net_name_not_found,
+        None => level_501
+            .filter(|_| level == 501)
+            .and_then(|e| e.level_501_missing_werror)
+            .unwrap_or(rp.werr_net_name_not_found),
         Some(_) if admin_denied(caller, level) => rp.werr_access_denied,
         Some(_) if matches!(level, 0 | 1 | 1005) => 0,
+        Some(_) if level == 501 && level_501.is_some() => 0,
         Some(_) if matches!(level, 2 | 502) && rp.share_level_2 => 0,
         Some(_) => rp.werr_invalid_level,
     };
@@ -1156,6 +1238,14 @@ fn share_get_info(
                     o.wstr(&s.name);
                     o.wstr(&s.remark);
                 }
+                501 => {
+                    o.ptr();
+                    o.u32(s.srvsvc_type);
+                    o.ptr();
+                    o.u32(s.shi1005_flags);
+                    o.wstr(&s.name);
+                    o.wstr(&s.remark);
+                }
                 2 | 502 => {
                     let uses = if rp.get_info_uses_all_trees {
                         caller.uses_total()
@@ -1172,21 +1262,14 @@ fn share_get_info(
                     o.ptr();
                     o.ptr();
                     if level == 502 {
-                        let sd_len = u32::try_from(sd.len()).unwrap_or(0);
-                        o.u32(sd_len);
-                        if sd.is_empty() {
-                            o.u32(0);
-                        } else {
-                            o.ptr();
-                        }
+                        share_sd_head(&mut o, sd);
                     }
                     o.wstr(&s.name);
                     o.wstr(&s.remark);
                     o.wstr(&s.path);
                     o.wstr("");
-                    if level == 502 && !sd.is_empty() {
-                        o.u32(u32::try_from(sd.len()).unwrap_or(0));
-                        o.b.put_slice(sd);
+                    if level == 502 {
+                        share_sd_body(&mut o, sd);
                     }
                 }
                 _ => o.u32(s.shi1005_flags),

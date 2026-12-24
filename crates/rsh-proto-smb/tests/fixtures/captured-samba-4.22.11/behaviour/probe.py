@@ -22,6 +22,7 @@ import sys
 from impacket import ntlm
 
 USER, PASSWORD = "jsmith", "Northwind2026!"
+PASSWORDS = {USER: PASSWORD, "mlopez": "Welcome123"}
 
 NEGOTIATE, SESSION_SETUP, LOGOFF, TREE_CONNECT, TREE_DISCONNECT, CREATE, CLOSE, FLUSH, READ, \
     WRITE, LOCK, IOCTL, CANCEL, ECHO, QUERY_DIRECTORY, CHANGE_NOTIFY, QUERY_INFO, SET_INFO, \
@@ -139,7 +140,7 @@ class Conn:
         self.sid = r["sid"]
         off, ln = struct.unpack_from("<HH", r["body"], 4)
         t2 = r["body"][off - 64:off - 64 + ln]
-        password = PASSWORD if user == USER else ""
+        password = PASSWORDS.get(user, "")
         t3, _ = ntlm.getNTLMSSPType3(t1, t2, user, password, "")
         r = self.call(SESSION_SETUP, self._setup_body(t3.getData()))
         assert r["status"] == 0, hex(r["status"])

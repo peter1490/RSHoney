@@ -105,8 +105,9 @@ impl Conn {
         let mut request = p.to_vec();
         let (mut command, mut at) = (first, FIRST_BLOCK);
         let mut answer: Vec<u8> = Vec::new();
-        // Where the block before this one starts in the answer.
+        // Where the block before this one starts in the answer, and whose it is.
         let mut previous = FIRST_BLOCK;
+        let mut before = first;
         let mut fid: Option<u16> = None;
         let mut run = 0u32;
         let mut close = None;
@@ -157,6 +158,12 @@ impl Conn {
                 answer = block;
                 FIRST_BLOCK
             } else {
+                if before == SMB1_TREE_CONNECT_ANDX && l.chain_tree_connect_padded {
+                    let words = usize::from(answer.get(previous).copied().unwrap_or(0));
+                    let at = previous.saturating_add(1).saturating_add(words * 2);
+                    let bytes = usize::from(le_u16(&answer, at).unwrap_or(0));
+                    answer.resize(answer.len().saturating_add(bytes + 1), 0);
+                }
                 // Keeping the shift even keeps the alignment of Unicode strings.
                 if answer.len() % 2 == 1 {
                     answer.push(0);
@@ -183,12 +190,17 @@ impl Conn {
                 answer.extend_from_slice(block.get(FIRST_BLOCK..).unwrap_or_default());
                 start
             };
-            // The last block's offset is the end of the message, as on its own.
+            // The last block's offset is what it would be on its own.
             if is_andx(command) && answer.get(start).is_some_and(|w| *w >= 2) {
-                let end = u16::try_from(answer.len()).unwrap_or(u16::MAX);
+                let end = if l.andx_offset_zero {
+                    0
+                } else {
+                    u16::try_from(answer.len()).unwrap_or(u16::MAX)
+                };
                 patch(&mut answer, start.saturating_add(3), &end.to_le_bytes());
             }
             previous = start;
+            before = command;
             if close.is_some() || ends_the_chain(status) {
                 break;
             }

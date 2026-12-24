@@ -2,6 +2,8 @@
 //! `rpc.directory`: the calls RID cycling, user, group and alias enumeration and membership,
 //! and password-policy queries use. Every other operation number faults as the persona says.
 
+mod accounts;
+
 use super::{HANDLE_LEN, NdrIn, NdrOut, Outcome, RpcCaller, RpcPipe};
 use crate::events::SessionKind;
 use crate::persona::{
@@ -14,10 +16,25 @@ use crate::wire::{Put, from_utf16le};
 pub(super) enum DirHandle {
     Policy,
     SamServer,
-    Domain { builtin: bool },
-    User { builtin: bool, rid: u32 },
-    Group { builtin: bool, rid: u32 },
-    Alias { builtin: bool, rid: u32 },
+    Domain {
+        builtin: bool,
+    },
+    User {
+        builtin: bool,
+        rid: u32,
+    },
+    Group {
+        builtin: bool,
+        rid: u32,
+    },
+    Alias {
+        builtin: bool,
+        rid: u32,
+    },
+    /// An LSA account: its position among `privileges.accounts`, if the server knows it.
+    Account {
+        known: Option<usize>,
+    },
 }
 
 /// `SID_NAME_USE` values (MS-LSAT 2.2.13).
@@ -409,11 +426,27 @@ fn translate_sid(d: &DirectoryPersona, sid: &Sid) -> Translation {
             sid: Some(w.sid.clone()),
             domain: Some((w.domain.clone(), w.domain_sid.clone())),
         },
-        None if d.unmapped_sid_references_domain => {
-            Translation::unknown(sid.split_rid().map(|(prefix, _)| (String::new(), prefix)))
-        }
-        None => Translation::unknown(None),
+        None => match numbered(d, sid) {
+            Some(t) => t,
+            None if d.unmapped_sid_references_domain => {
+                Translation::unknown(sid.split_rid().map(|(prefix, _)| (String::new(), prefix)))
+            }
+            None => Translation::unknown(None),
+        },
     }
+}
+
+/// A SID of a domain that names every member by its number.
+fn numbered(d: &DirectoryPersona, sid: &Sid) -> Option<Translation> {
+    let (prefix, rid) = sid.split_rid()?;
+    let domain = d.numbered_sid_domains.iter().find(|n| n.sid == prefix)?;
+    Some(Translation {
+        sid_type: domain.sid_type,
+        name: Some(rid.to_string()),
+        rid,
+        sid: Some(sid.clone()),
+        domain: Some((domain.name.clone(), prefix)),
+    })
 }
 
 fn translate_name(d: &DirectoryPersona, full: &str) -> Translation {
@@ -584,6 +617,20 @@ fn lookup_status(d: &DirectoryPersona, mapped: usize, total: usize) -> u32 {
         d.status.none_mapped
     } else {
         d.status.some_not_mapped
+    }
+}
+
+/// The status an open asking for `access` gets when only the rights in `grantable` may be
+/// asked for; `None` when it may open.
+fn refused_access(d: &DirectoryPersona, grantable: Option<u32>, access: u32) -> Option<u32> {
+    const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
+    let grantable = grantable?;
+    if access & ACCESS_SYSTEM_SECURITY != 0 {
+        Some(d.status.privilege_not_held)
+    } else if access & !grantable != 0 {
+        Some(d.status.access_denied)
+    } else {
+        None
     }
 }
 
@@ -833,13 +880,21 @@ impl RpcPipe {
                 let (Some(server), Some(access)) = (server, access) else {
                     return Some(Err(operation));
                 };
-                let status = if allowed(d, caller.kind) {
-                    let h = self.dir_new_handle(DirHandle::Policy, caller, d.max_handles);
-                    o.handle(&h);
-                    0
+                let refused = if allowed(d, caller.kind) {
+                    refused_access(d, d.policy_access, access)
                 } else {
-                    o.handle(&[0; HANDLE_LEN]);
-                    d.status.access_denied
+                    Some(d.status.access_denied)
+                };
+                let status = match refused {
+                    None => {
+                        let h = self.dir_new_handle(DirHandle::Policy, caller, d.max_handles);
+                        o.handle(&h);
+                        0
+                    }
+                    Some(status) => {
+                        o.handle(&[0; HANDLE_LEN]);
+                        status
+                    }
                 };
                 o.u32(status);
                 let detail = format!(
@@ -1184,6 +1239,9 @@ impl RpcPipe {
                 };
                 refuse(caller, how, operation, detail, &Z_LOOKUP)
             }
+            2 | 3 | 17 | 18 | 23 | 31 | 33 | 36 => {
+                return self.lsa_accounts_call(d, opnum, n, o, caller);
+            }
             _ => return None,
         }))
     }
@@ -1218,6 +1276,11 @@ impl RpcPipe {
             }
         };
         let di = &d.domain_info;
+        let modified = if di.modified_count_is_time {
+            caller.now
+        } else {
+            di.modified_count
+        };
         o.empty_buffers = d.empty_strings_have_buffers;
         Some(Ok(match opnum {
             // SamrConnect, SamrConnect2, SamrConnect4, SamrConnect5
@@ -1437,7 +1500,7 @@ impl RpcPipe {
                         o.ustr_head(&di.oem_information);
                         o.ustr_head(name);
                         o.ustr_head(&di.replica_source);
-                        o.dlong(di.modified_count);
+                        o.dlong(modified);
                         o.u32(di.server_state);
                         o.u32(di.server_role);
                         o.b.put_u8(u8::from(di.uas_compatibility_required));
@@ -1487,7 +1550,7 @@ impl RpcPipe {
                     8 | 13 => {
                         o.ptr();
                         o.u16(level);
-                        o.dlong(di.modified_count);
+                        o.dlong(modified);
                         o.dlong(0);
                         if level == 13 {
                             o.dlong(0);
@@ -1597,7 +1660,10 @@ impl RpcPipe {
                 let mut rids = Vec::with_capacity(names.len());
                 let mut uses = Vec::with_capacity(names.len());
                 for name in &names {
-                    match list.iter().find(|a| a.name.eq_ignore_ascii_case(name)) {
+                    match list
+                        .iter()
+                        .find(|a| !a.unnamed && a.name.eq_ignore_ascii_case(name))
+                    {
                         Some(a) => {
                             rids.push(a.rid);
                             uses.push(u32::from(kind_type(a.kind)));
@@ -2199,6 +2265,9 @@ impl RpcPipe {
                 o.u32(status);
                 reply(o, operation, String::new(), status)
             }
+            50 | 58 => {
+                return self.samr_write_call(d, opnum, n, o);
+            }
             _ => return None,
         }))
     }
@@ -2207,12 +2276,19 @@ impl RpcPipe {
 /// One member of a `SAMPR_USER_*_INFORMATION` structure.
 enum UserField<'a> {
     Text(&'a str),
+    /// A string that is no string at all (a null pointer).
+    Null,
     Long(u32),
     Short(u16),
     /// `OLD_LARGE_INTEGER`.
     Large(u64),
     /// `SAMPR_LOGON_HOURS`, every hour allowed.
     Hours,
+}
+
+/// The account's home drive, a null pointer when the persona says it has none at all.
+fn home_drive(a: &DirectoryAccount) -> Option<&str> {
+    (!a.null_home_drive).then_some(a.home_drive.as_str())
 }
 
 /// The members of the user information levels other than 1 and 21 (MS-SAMR 2.2.6).
@@ -2222,7 +2298,8 @@ fn user_fields<'a>(
     a: &'a DirectoryAccount,
     primary: u32,
 ) -> Option<Vec<UserField<'a>>> {
-    use UserField::{Hours, Large, Long, Short, Text};
+    use UserField::{Hours, Large, Long, Null, Short, Text};
+    let drive = || home_drive(a).map_or(Null, Text);
     let _ = d;
     let t = &a.times;
     let identity = || {
@@ -2232,7 +2309,7 @@ fn user_fields<'a>(
             Long(a.rid),
             Long(primary),
             Text(&a.home_directory),
-            Text(&a.home_drive),
+            drive(),
             Text(&a.script_path),
             Text(&a.profile_path),
         ]
@@ -2274,7 +2351,7 @@ fn user_fields<'a>(
         7 => vec![Text(&a.name)],
         8 => vec![Text(&a.full_name)],
         9 => vec![Long(primary)],
-        10 => vec![Text(&a.home_directory), Text(&a.home_drive)],
+        10 => vec![Text(&a.home_directory), drive()],
         11 => vec![Text(&a.script_path)],
         12 => vec![Text(&a.profile_path)],
         13 => vec![Text(&a.description)],
@@ -2292,6 +2369,7 @@ fn put_fields(o: &mut NdrOut, units_per_week: u16, fields: &[UserField<'_>]) {
     for f in fields {
         match f {
             UserField::Text(s) => o.ustr_head(s),
+            UserField::Null => o.ustr_null(),
             UserField::Long(v) => o.u32(*v),
             UserField::Short(v) => o.u16(*v),
             UserField::Large(v) => o.dlong(*v),
@@ -2373,20 +2451,23 @@ fn put_user_all(o: &mut NdrOut, d: &DirectoryPersona, a: &DirectoryAccount, prim
     ] {
         o.dlong(v);
     }
-    let strings: [&str; 10] = [
-        &a.name,
-        &a.full_name,
-        &a.home_directory,
-        &a.home_drive,
-        &a.script_path,
-        &a.profile_path,
-        &a.description,
-        "",
-        "",
-        "",
+    let strings: [Option<&str>; 10] = [
+        Some(&a.name),
+        Some(&a.full_name),
+        Some(&a.home_directory),
+        home_drive(a),
+        Some(&a.script_path),
+        Some(&a.profile_path),
+        Some(&a.description),
+        Some(""),
+        Some(""),
+        Some(""),
     ];
     for s in strings {
-        o.ustr_head(s);
+        match s {
+            Some(s) => o.ustr_head(s),
+            None => o.ustr_null(),
+        }
     }
     // LmOwfPassword and NtOwfPassword: never disclosed.
     for _ in 0..2 {
@@ -2417,9 +2498,10 @@ fn put_user_all(o: &mut NdrOut, d: &DirectoryPersona, a: &DirectoryAccount, prim
     o.u16(0);
     o.b.put_u8(0);
     o.b.put_u8(0);
+    // PasswordExpired: a password that must change at once (MS-SAMR: PasswordMustChange 0).
+    o.b.put_u8(u8::from(t.password_must_change == 0));
     o.b.put_u8(0);
-    o.b.put_u8(0);
-    for s in strings {
+    for s in strings.into_iter().flatten() {
         o.ustr_body(s);
     }
     put_hours(o, units);

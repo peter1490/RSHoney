@@ -9,7 +9,7 @@ use super::{RESPONSE_OVERHEAD, SMB1_TRANSACTION, SMB1_TRANSACTION2, TreeRef, tra
 use crate::events::{AnomalyKind, SmbEvent};
 use crate::persona::{Smb1FilesPersona, Smb1Legacy};
 use crate::server::file::security_reply;
-use crate::server::smb1::{error_reply, smb1_header};
+use crate::server::smb1::{error_reply, patch_andx_end, smb1_header};
 use crate::server::{Conn, Target, nt};
 use crate::smb2::msg::LockElement;
 use crate::wire::{Put, Reader, le_u16, le_u32, sub};
@@ -609,13 +609,14 @@ impl Conn {
                     return err(f.bad_fid_status);
                 };
                 let (granted, share_index) = (o.granted, o.share_index);
+                // The descriptor the object has: what a client set, else its default one.
                 let (path, open, own) = match &o.target {
                     Target::File {
                         path, meta, handle, ..
                     } => (
                         path.to_string(),
                         Some(handle.id),
-                        meta.security_descriptor.clone(),
+                        Some(self.descriptor_of(&t.share, share_index, path, meta)),
                     ),
                     Target::Pipe { name, .. } => (name.clone(), None, None),
                 };
@@ -772,8 +773,7 @@ impl Conn {
         m.put_u16(0);
         m.put_u16(0);
         if !f.lock_andx_offset_zero {
-            let total = u16::try_from(m.len()).unwrap_or(0);
-            crate::wire::patch(&mut m, andx_pos, &total.to_le_bytes());
+            patch_andx_end(&mut m, andx_pos, l);
         }
         m
     }

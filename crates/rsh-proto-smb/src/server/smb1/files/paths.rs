@@ -9,12 +9,13 @@ use super::{FLAGS2_UNICODE, SMB_INFO_PASSTHROUGH, T2, TreeRef, relative, smb_str
 use crate::events::{AnomalyKind, SmbEvent};
 use crate::fs::{
     ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_READONLY, ATTR_SYSTEM, OpenId, SmbFilesystem, SmbPath,
+    is_below,
 };
 use crate::persona::{Smb1FilesPersona, Smb1Legacy};
 use crate::server::file::{BasicError, access, holds_entries, parse_basic_info, range_is_valid};
 use crate::server::path::{Pattern, names_stream, parse_create_name, within};
 use crate::server::smb1::{error_reply, smb1_header};
-use crate::server::{Conn, Target, file_key, nt};
+use crate::server::{Conn, Target, file_key, name_key, nt};
 use crate::smb2::info::file_class;
 use crate::wire::{Put, Reader, filetime_from_unix, le_u16, le_u64};
 
@@ -32,12 +33,20 @@ const NAME_FORMAT: u8 = 0x04;
 /// `SMB_FILE_ATTRIBUTE_HIDDEN` and `SMB_FILE_ATTRIBUTE_SYSTEM` of `SearchAttributes`.
 const SEARCH_HIDDEN: u16 = 0x0002;
 const SEARCH_SYSTEM: u16 = 0x0004;
+const SEARCH_DIRECTORY: u16 = 0x0010;
 
 /// Set-information levels (MS-CIFS 2.2.8.4).
 const SET_BASIC: u16 = 0x0101;
 const SET_DISPOSITION: u16 = 0x0102;
 const SET_ALLOCATION: u16 = 0x0103;
 const SET_END_OF_FILE: u16 = 0x0104;
+
+/// Whether `SearchAttributes` ask for a name with these file attributes (MS-CIFS 2.2.1.2.4).
+pub(super) fn searched(attributes: u32, search: u16) -> bool {
+    (attributes & ATTR_HIDDEN == 0 || search & SEARCH_HIDDEN != 0)
+        && (attributes & ATTR_SYSTEM == 0 || search & SEARCH_SYSTEM != 0)
+        && (attributes & ATTR_DIRECTORY == 0 || search & SEARCH_DIRECTORY != 0)
+}
 
 fn has_wildcard(name: &str) -> bool {
     name.contains(['*', '?', '<', '>', '"'])
@@ -154,6 +163,12 @@ impl Conn {
                 return error_reply(p, command, self.name_status(e), l);
             }
         };
+        if command == SMB1_DELETE
+            && pattern.is_some()
+            && let Some(status) = f.delete_wildcard_status
+        {
+            return error_reply(p, command, status, l);
+        }
         let change = match command {
             SMB1_QUERY_INFORMATION => return self.legacy_query_information(p, l, &fs, &path).await,
             SMB1_CHECK_DIRECTORY => {
@@ -179,8 +194,9 @@ impl Conn {
                 status: self.legacy_rmdir(&fs, &path, t).await,
             },
             SMB1_DELETE => {
+                let share = f.delete_share_access.unwrap_or(0x7);
                 let status = self
-                    .legacy_delete(&fs, &path, pattern.as_deref(), search, t)
+                    .legacy_delete(&fs, &path, pattern.as_deref(), (search, share), t)
                     .await;
                 Change {
                     operation: "delete",
@@ -202,16 +218,7 @@ impl Conn {
                         self.legacy_refusal(&fs, t)
                     }
                     Ok(to) if path.is_root() || to.is_root() => st.access_denied,
-                    Ok(to) => match self.pinned(&file_key(&t.share, &path)) {
-                        Some(status) => status,
-                        None => {
-                            let now = self.now_filetime();
-                            match fs.rename_at(&path, &to, false, now).await {
-                                Ok(()) => nt::SUCCESS,
-                                Err(e) => self.fs_status(&e),
-                            }
-                        }
-                    },
+                    Ok(to) => self.legacy_rename(&fs, t, &path, &to).await,
                 };
                 Change {
                     operation: "rename",
@@ -287,7 +294,7 @@ impl Conn {
         match fs.stat(path).await {
             Ok(m) if !m.is_directory => st.not_a_directory,
             Ok(_) => {
-                if let Some(status) = self.pinned(&file_key(&t.share, path)) {
+                if let Some(status) = self.legacy_pinned(fs, &t.share, path, 0x7).await {
                     return status;
                 }
                 let now = self.now_filetime();
@@ -295,6 +302,57 @@ impl Conn {
                     Ok(()) => nt::SUCCESS,
                     Err(e) => self.fs_status(&e),
                 }
+            }
+            Err(e) => self.fs_status(&e),
+        }
+    }
+
+    /// The refusal of a deletion or rename of the name `path` while an open does not share it.
+    async fn legacy_pinned(
+        &mut self,
+        fs: &Arc<dyn SmbFilesystem>,
+        share: &str,
+        path: &SmbPath,
+        sharing: u32,
+    ) -> Option<u32> {
+        if let Some(status) = self.persona.status.delete_pending
+            && self.delete_pending(&name_key(share, path))
+        {
+            return Some(status);
+        }
+        let meta = fs.stat(path).await.ok()?;
+        let file = file_key(share, path, Some(&meta), fs.has_hard_links());
+        self.pinned(&file, sharing)
+    }
+
+    /// `RENAME` of a name that exists to one that does not.
+    async fn legacy_rename(
+        &mut self,
+        fs: &Arc<dyn SmbFilesystem>,
+        t: &TreeRef,
+        path: &SmbPath,
+        to: &SmbPath,
+    ) -> u32 {
+        // Renaming shares everything with the other opens: they must have shared deletion.
+        if let Some(status) = self.legacy_pinned(fs, &t.share, path, 0x7).await {
+            return status;
+        }
+        let meta = match fs.stat(path).await {
+            Ok(m) => m,
+            Err(e) => return self.fs_status(&e),
+        };
+        if meta.is_directory && is_below(to, path) {
+            // SMB1 says access denied at any depth (smb1_2.json rename_into_itself).
+            return match fs.stat(to).await {
+                Ok(_) => self.persona.status.object_name_collision,
+                Err(_) => self.persona.status.access_denied,
+            };
+        }
+        let now = self.now_filetime();
+        match fs.rename_at(path, to, false, now).await {
+            Ok(()) => {
+                self.renamed(&t.share, &meta, fs.has_hard_links(), path, to);
+                nt::SUCCESS
             }
             Err(e) => self.fs_status(&e),
         }
@@ -308,22 +366,25 @@ impl Conn {
         fs: &Arc<dyn SmbFilesystem>,
         path: &SmbPath,
         pattern: Option<&str>,
-        search: u16,
+        (search, sharing): (u16, u32),
         t: &TreeRef,
     ) -> u32 {
         let st = self.persona.status;
+        let read_only = self
+            .persona
+            .files
+            .create
+            .map_or(st.access_denied, |r| r.cannot_delete);
         if !self.legacy_may_change(fs, t, access::DELETE) {
             return self.legacy_refusal(fs, t);
         }
-        let selected = |attributes: u32| {
-            (attributes & ATTR_HIDDEN == 0 || search & SEARCH_HIDDEN != 0)
-                && (attributes & ATTR_SYSTEM == 0 || search & SEARCH_SYSTEM != 0)
-        };
+        // Directories are never deleted here, whatever `SearchAttributes` say.
+        let selected = |attributes: u32| searched(attributes, search | SEARCH_DIRECTORY);
         let targets = match pattern {
             None => match fs.stat(path).await {
                 Ok(m) if m.is_directory => return st.file_is_a_directory,
                 Ok(m) if !selected(m.attributes) => return st.no_such_file,
-                Ok(m) if m.attributes & ATTR_READONLY != 0 => return st.access_denied,
+                Ok(m) if m.attributes & ATTR_READONLY != 0 => return read_only,
                 Ok(_) => vec![path.clone()],
                 Err(e) => return self.fs_status(&e),
             },
@@ -350,7 +411,7 @@ impl Conn {
             return st.no_such_file;
         }
         for target in targets {
-            if let Some(status) = self.pinned(&file_key(&t.share, &target)) {
+            if let Some(status) = self.legacy_pinned(fs, &t.share, &target, sharing).await {
                 return status;
             }
             let now = self.now_filetime();
@@ -428,6 +489,7 @@ impl Conn {
             return Err(st.not_supported);
         };
         let (path, fs, is_dir, open) = (path.clone(), fs.clone(), meta.is_directory, handle.id);
+        let meta = meta.clone();
         let class = self.set_class(c, level)?;
         let writable = self.share_writable(c.t.share_index, &fs);
         let mut target = None;
@@ -438,11 +500,25 @@ impl Conn {
                     st.access_denied
                 } else if !writable {
                     st.write_refused
+                } else if let Some(r) = self.persona.files.create
+                    && delete
+                    && fs
+                        .stat_open(open, &path)
+                        .await
+                        .is_ok_and(|m| !m.is_directory && m.attributes & ATTR_READONLY != 0)
+                {
+                    r.cannot_delete
                 } else if delete && is_dir && holds_entries(&fs, open, &path).await {
                     st.directory_not_empty
                 } else {
                     if let Some(o) = self.opens.get_mut(&v) {
+                        // Pending for every open and name, as after SMB2's SET_INFO.
                         o.delete_on_close = delete;
+                        o.disposed = delete;
+                        self.scope_dirty = true;
+                    }
+                    if delete && is_dir {
+                        self.report_gone(&share, &path);
                     }
                     nt::SUCCESS
                 };
@@ -472,7 +548,8 @@ impl Conn {
                                 let now = self.now_filetime();
                                 match fs.rename_open(open, &path, &to, replace, now).await {
                                     Ok(()) => {
-                                        self.moved(v, to);
+                                        let hard_links = fs.has_hard_links();
+                                        self.renamed(&share, &meta, hard_links, &path, &to);
                                         nt::SUCCESS
                                     }
                                     Err(e) => self.fs_status(&e),

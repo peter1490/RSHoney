@@ -494,7 +494,6 @@ mod tests {
         hex::decode(s).unwrap_or_default()
     }
 
-    /// The example of MS-LSAD 5.1.2: "Password123".
     #[test]
     fn rc4_matches_rfc_6229() {
         // RFC 6229, key 0x0102030405060708090a0b0c0d0e0f10, keystream offset 0.
@@ -503,6 +502,7 @@ mod tests {
         assert_eq!(hex::encode(stream), "9ac7cc9a609d1ef7b2932899cde41b97");
     }
 
+    /// The example of MS-LSAD 5.1.2: "Password123".
     #[test]
     fn ms_lsad_secret_example() {
         let key: [u8; 16] = unhex("4e98c910b2a988d792fb5aa33e8ef786")

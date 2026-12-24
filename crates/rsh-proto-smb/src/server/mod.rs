@@ -552,7 +552,10 @@ pub(crate) struct Open {
     pub(crate) bytes_written: u64,
     /// Written since the write time was last told to watchers.
     pub(crate) unreported_write: bool,
+    /// Closing deletes the file: by the `CREATE` option, or by a mark.
     pub(crate) delete_on_close: bool,
+    /// The `CREATE` asked for deletion on close; a rename does not take that back.
+    pub(crate) delete_option: bool,
     /// The file was marked for deletion through this open (`FileDispositionInformation`),
     /// which other opens see at once.
     pub(crate) disposed: bool,
@@ -565,27 +568,70 @@ pub(crate) struct Open {
     pub(crate) read_break_due: bool,
     /// Key of the lease this open belongs to.
     pub(crate) lease_key: Option<[u8; 16]>,
+    /// The `ParentLeaseKey` the open's lease request named: what this open changes does not
+    /// break that lease on its directory.
+    pub(crate) parent_lease_key: Option<[u8; 16]>,
+    /// The `CreateGuid` of the `DH2Q` the open was asked with.
+    pub(crate) create_guid: Option<[u8; 16]>,
+    /// The file position queries report.
+    pub(crate) position: u64,
     /// The open was made durable.
     pub(crate) durable: Option<oplock::DurableInfo>,
 }
 
 impl Open {
-    /// Identity of the file for oplock and lease conflicts: share and path, case-insensitive.
+    /// Identity of the file for share modes, oplocks, leases and byte-range locks (see
+    /// [`file_key`]).
     pub(crate) fn file_key(&self) -> Option<String> {
         match &self.target {
-            Target::File { path, .. } => Some(file_key(&self.share_name, path)),
+            Target::File { path, meta, fs, .. } => Some(file_key(
+                &self.share_name,
+                path,
+                Some(meta),
+                fs.has_hard_links(),
+            )),
+            Target::Pipe { .. } => None,
+        }
+    }
+
+    /// The name the open has its file under (see [`name_key`]): what a deletion is asked of.
+    pub(crate) fn name_key(&self) -> Option<String> {
+        match &self.target {
+            Target::File { path, .. } => Some(name_key(&self.share_name, path)),
             Target::Pipe { .. } => None,
         }
     }
 }
 
-/// Identity of a file for conflicts between opens: share and path, case-insensitive.
-pub(crate) fn file_key(share: &str, path: &SmbPath) -> String {
+/// A name in a share, case-insensitive: what a mark for deletion is set on, and the identity
+/// of a directory or of a file on a filesystem without hard links.
+pub(crate) fn name_key(share: &str, path: &SmbPath) -> String {
     format!(
         "{}{}",
         share.to_uppercase(),
         path.to_string().to_uppercase()
     )
+}
+
+/// Identity of a file for conflicts between opens. Where the filesystem gives files further
+/// names, a file is what its `file_id` says, whichever name opened it; a named stream is told
+/// apart from the unnamed one. Directories, and files that do not exist yet, go by name.
+pub(crate) fn file_key(
+    share: &str,
+    path: &SmbPath,
+    meta: Option<&FileMeta>,
+    hard_links: bool,
+) -> String {
+    match meta {
+        Some(m) if hard_links && !m.is_directory && m.file_id != 0 => {
+            let stream = path
+                .name()
+                .split_once(':')
+                .map_or(String::new(), |(_, s)| format!(":{}", s.to_uppercase()));
+            format!("{}\u{1}{}{stream}", share.to_uppercase(), m.file_id)
+        }
+        _ => name_key(share, path),
+    }
 }
 
 /// A lease (MS-SMB2 3.3.1.4), shared by the opens that carry its key.
@@ -829,8 +875,8 @@ pub(crate) struct Conn {
     /// Session whose keys encrypt the responses of the frame being handled (the request came
     /// in a transform message). Responses are then not signed.
     pub(crate) encrypt_for: Option<u64>,
-    /// Files marked for deletion that this connection, outside any scope, has to delete when
-    /// their last open closes.
+    /// Names marked for deletion whose marking open closed while others stayed (only
+    /// without a caching scope, which otherwise holds them).
     pub(crate) orphans: std::collections::HashSet<String>,
     /// Keys of a session logged off by the frame being handled, so that its `LOGOFF` response
     /// can still be encrypted.
@@ -929,6 +975,15 @@ fn closing_wakes(persona: &SmbPersona) -> bool {
 }
 
 impl Conn {
+    /// A number for a new open: never reused, and nobody's in the caching scope.
+    pub(crate) fn next_open_id(&mut self) -> OpenId {
+        self.counters.open = match &self.scope {
+            Some(scope) => scope.next_open(),
+            None => self.counters.open.wrapping_add(1),
+        };
+        OpenId(self.counters.open)
+    }
+
     /// Joins the caching scope the handler names for this connection, if any.
     fn join_scope(&mut self) -> Option<mpsc::Receiver<Notice>> {
         let scope = self.handler.caching_scope(&self.conn)?;

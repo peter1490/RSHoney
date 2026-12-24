@@ -18,13 +18,13 @@ pub(in crate::server) use trans::Pending;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{FLAGS2_UNICODE, error_reply, smb1_header};
+use super::{FLAGS2_UNICODE, error_reply, patch_andx_end, smb1_header};
 use crate::events::{AnomalyKind, SessionPrincipal, SmbEvent};
 use crate::fs::{FileMeta, SmbFilesystem, SmbPath, StreamInfo};
 use crate::persona::{ShareKind, Smb1FilesPersona, Smb1Legacy};
 use crate::server::file::{access, range_is_valid, stream_list};
 use crate::server::path::{NameError, Pattern, parse_create_name, within};
-use crate::server::{Conn, Request, Session, Target, nt};
+use crate::server::{Conn, Request, Session, Target, name_key, nt};
 use crate::smb2::info::{self, FileInfoCtx, file_class, fs_class};
 use crate::smb2::{Header, cmd, msg};
 use crate::wire::{Put, Reader, le_u16, le_u32, sub, utf16le};
@@ -829,7 +829,7 @@ impl Conn {
                         false,
                     ),
                     Target::Pipe { .. } => (
-                        [po.time; 4],
+                        [f.pipe_time.unwrap_or(po.time); 4],
                         po.attributes,
                         po.allocation_size,
                         po.end_of_file,
@@ -869,8 +869,7 @@ impl Conn {
         }
         m.put_u8(u8::from(dir));
         m.put_u16(0);
-        let total = u16::try_from(m.len()).unwrap_or(0);
-        crate::wire::patch(&mut m, andx_pos, &total.to_le_bytes());
+        patch_andx_end(&mut m, andx_pos, l);
         m
     }
 
@@ -996,8 +995,7 @@ impl Conn {
         crate::wire::patch(&mut m, do_pos, &dof.to_le_bytes());
         let bc = u16::try_from(m.len().saturating_sub(start)).unwrap_or(0);
         crate::wire::patch(&mut m, bc_pos, &bc.to_le_bytes());
-        let total = u16::try_from(m.len()).unwrap_or(0);
-        crate::wire::patch(&mut m, andx_pos, &total.to_le_bytes());
+        patch_andx_end(&mut m, andx_pos, l);
         m
     }
 
@@ -1105,8 +1103,7 @@ impl Conn {
         m.put_u16(available);
         m.put_u32(0);
         m.put_u16(0);
-        let total = u16::try_from(m.len()).unwrap_or(0);
-        crate::wire::patch(&mut m, andx_pos, &total.to_le_bytes());
+        patch_andx_end(&mut m, andx_pos, l);
         m
     }
 
@@ -1227,14 +1224,15 @@ impl Conn {
         let st = p.status;
         let mut r = Reader::new(c.params);
         let parsed = (|| {
-            let _attributes = r.u16()?;
+            let attributes = r.u16()?;
             let count = r.u16()?;
             let flags = r.u16()?;
             let level = r.u16()?;
             let _storage = r.u32()?;
-            Some((count, flags, level, smb_string(r.rest(), c.unicode)))
+            let name = smb_string(r.rest(), c.unicode);
+            Some((attributes, count, flags, level, name))
         })();
-        let Some((count, flags, level, name)) = parsed else {
+        let Some((search, count, flags, level, name)) = parsed else {
             self.anomaly(
                 AnomalyKind::MalformedRequest,
                 None,
@@ -1306,7 +1304,10 @@ impl Conn {
         }
         entries.extend(listed.into_iter().map(|m| (m.name.clone(), m)));
         let wanted = Pattern::new(&pattern);
-        entries.retain(|(n, _)| wanted.matches(n));
+        entries.retain(|(n, m)| {
+            wanted.matches(n)
+                && (!c.f.find_search_attributes || paths::searched(m.attributes, search))
+        });
         let max_entries = usize::from(count.min(c.f.max_search_entries));
         let (data, n, last_name) = pack_entries(format, &entries, 0, max_entries, c.budget, c.f);
         let end = n >= entries.len() && (!c.f.find_late_end || n < max_entries);
@@ -1525,6 +1526,7 @@ impl Conn {
         path: &SmbPath,
         granted: u32,
         streams: &[StreamInfo],
+        (delete_pending, links): (bool, u32),
     ) -> Result<(u32, Vec<u8>, Vec<u8>), u32> {
         let p = self.persona.clone();
         let st = p.status;
@@ -1537,10 +1539,11 @@ impl Conn {
             alignment: p.files.alignment_requirement,
             stream_name: &p.files.default_stream_name,
             streams,
-            delete_pending: false,
-            links: 1,
+            delete_pending,
+            links,
             alternate_name: p.files.alternate_name.as_ref(),
             is_root: path.is_root(),
+            position: 0,
         };
         let name_info = || {
             let n = utf16le(&full);
@@ -1641,6 +1644,11 @@ impl Conn {
                 return Err(self.name_status(e));
             }
         };
+        if let Some(status) = st.delete_pending
+            && self.delete_pending(&name_key(&c.t.share, &path))
+        {
+            return Err(status);
+        }
         let meta = fs.stat(&path).await.map_err(|e| self.fs_status(&e))?;
         let mut streams = Vec::new();
         if level.class() == file_class::STREAM && fs.has_streams() {
@@ -1648,7 +1656,16 @@ impl Conn {
             let listed = stream_list(&fs, &path, limit).await;
             streams = listed.map_err(|e| self.fs_status(&e))?.1;
         }
-        self.t2_file_info(c, level, &meta, &path, c.t.maximal, &streams)
+        let links = self.link_count(&fs, &path, meta.is_directory, false).await;
+        self.t2_file_info(
+            c,
+            level,
+            &meta,
+            &path,
+            c.t.maximal,
+            &streams,
+            (false, links),
+        )
     }
 
     /// `TRANS2_QUERY_FILE_INFORMATION` (MS-CIFS 2.2.6.8) on an open `FID`.
@@ -1709,6 +1726,7 @@ impl Conn {
                 )
             }
         };
+        let open_on = filesystem.clone();
         let mut unnamed = None;
         let mut streams = Vec::new();
         if level.class() == file_class::STREAM
@@ -1719,6 +1737,14 @@ impl Conn {
             (unnamed, streams) = listed.map_err(|e| self.fs_status(&e))?;
         }
         let meta = unnamed.unwrap_or(meta);
-        self.t2_file_info(c, level, &meta, &path, granted, &streams)
+        let mut pending = (false, 1);
+        if let Some(fs) = &open_on {
+            pending.0 = self.opens.get(&v).is_some_and(|o| o.disposed)
+                || self.delete_pending(&name_key(&c.t.share, &path));
+            pending.1 = self
+                .link_count(fs, &path, meta.is_directory, pending.0)
+                .await;
+        }
+        self.t2_file_info(c, level, &meta, &path, granted, &streams, pending)
     }
 }

@@ -447,6 +447,22 @@ impl Conn {
             SMB1_ECHO if l.echo_max_count > 0 => self.legacy_echo(p, &l),
             SMB1_TREE_CONNECT_ANDX if l.tree.is_some() => self.legacy_tree_connect(p, at, &l),
             SMB1_TREE_DISCONNECT if l.tree.is_some() => self.legacy_tree_disconnect(p, &l),
+            // Only the session the connection has can be logged off.
+            SMB1_LOGOFF_ANDX
+                if l.tree.as_ref().is_some_and(|_| {
+                    le_u16(p, 28) != Some(l.uid)
+                        || self
+                            .smb1_legacy
+                            .as_ref()
+                            .is_none_or(|s| s.session.is_none())
+                }) =>
+            {
+                let status = l.tree.as_ref().map_or(0, |tree| tree.bad_uid_status);
+                FrameOutcome {
+                    frames: vec![(0, error_reply(p, SMB1_LOGOFF_ANDX, status, &l))],
+                    close: None,
+                }
+            }
             SMB1_LOGOFF_ANDX => {
                 self.legacy_close_all(None);
                 self.sessions.remove(&u64::from(l.uid));
@@ -731,8 +747,7 @@ impl Conn {
                 }
                 let bc = u16::try_from(m.len().saturating_sub(start)).unwrap_or(0);
                 crate::wire::patch(&mut m, bc_pos, &bc.to_le_bytes());
-                let total = u16::try_from(m.len()).unwrap_or(0);
-                crate::wire::patch(&mut m, andx_pos, &total.to_le_bytes());
+                patch_andx_end(&mut m, andx_pos, l);
                 (0, m)
             }
         };
@@ -1010,8 +1025,7 @@ impl Conn {
         }
         let bc = u16::try_from(m.len() - bytes_start).unwrap_or(0);
         crate::wire::patch(&mut m, bc_pos, &bc.to_le_bytes());
-        let total = u16::try_from(m.len()).unwrap_or(0);
-        crate::wire::patch(&mut m, andx_pos, &total.to_le_bytes());
+        patch_andx_end(&mut m, andx_pos, l);
         FrameOutcome {
             frames: vec![(0, m)],
             close: None,
@@ -1020,6 +1034,16 @@ impl Conn {
 }
 
 /// A response to `req` with `status` and no words or bytes.
+/// Writes the `AndXOffset` of the last `AndX` block of `m`, which names no command after it.
+fn patch_andx_end(m: &mut [u8], at: usize, l: &Smb1Legacy) {
+    let end = if l.andx_offset_zero {
+        0
+    } else {
+        u16::try_from(m.len()).unwrap_or(0)
+    };
+    crate::wire::patch(m, at, &end.to_le_bytes());
+}
+
 fn error_reply(req: &[u8], command: u8, status: u32, l: &Smb1Legacy) -> Vec<u8> {
     let uid = le_u16(req, 28).unwrap_or(0);
     let mut m = smb1_header(req, command, status, l.flags, l.flags2, uid);

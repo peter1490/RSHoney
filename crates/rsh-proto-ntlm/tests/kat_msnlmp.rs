@@ -88,6 +88,7 @@ fn spec_persona(flags: u32, target_info: Vec<AvTemplate>) -> NtlmPersona {
         limits: Limits::default(),
         oem_code_page: Default::default(),
         checks: Default::default(),
+        strictness: Default::default(),
         connectionless: None,
     }
 }

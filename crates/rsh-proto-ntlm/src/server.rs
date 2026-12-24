@@ -20,9 +20,10 @@ use crate::messages::{
     AUTHENTICATE_TYPE, Anomaly, AnomalyKind, AuthenticateMessage, NEGOTIATE_TYPE, message_type,
     parse_authenticate_with, parse_negotiate_with,
 };
-use crate::persona::NtlmPersona;
+use crate::persona::{CheckAction, NtlmPersona};
+use crate::strict;
 use crate::verify::{
-    ResponseScheme, SessionKeys, Transcript, classify, lm_looks_ess, verify_response,
+    ResponseScheme, SessionKeys, Transcript, VerifyFailure, classify, lm_looks_ess, verify_response,
 };
 
 /// Upper bound on buffered events between two drains.
@@ -201,6 +202,21 @@ impl NtlmServer {
         }
     }
 
+    /// Ends the exchange on an AUTHENTICATE the persona turns away; the message itself is
+    /// still reported.
+    fn refuse(
+        &mut self,
+        msg: AuthenticateMessage,
+        scheme: ResponseScheme,
+        why: &'static str,
+    ) -> ServerStep {
+        self.push_event(NtlmEvent::Authenticate {
+            message: Box::new(msg),
+            scheme,
+        });
+        self.fail(NtlmError::Refused(why))
+    }
+
     fn on_connectionless_start(&mut self) -> ServerStep {
         let server_challenge: [u8; 8] = random_array(&*self.env);
         let built =
@@ -228,6 +244,9 @@ impl NtlmServer {
         match self.state {
             State::AwaitAuthenticate(_) => {
                 self.anomaly(AnomalyKind::Renegotiate, "second NEGOTIATE in one exchange");
+                if self.persona.strictness.second_negotiate == CheckAction::Reject {
+                    return self.fail(NtlmError::Refused("second NEGOTIATE"));
+                }
             }
             State::ConnectionlessStart => {
                 self.anomaly(
@@ -292,6 +311,10 @@ impl NtlmServer {
             self.push_event(NtlmEvent::Anomaly { anomaly: a.clone() });
         }
         let scheme = classify(&msg);
+        let strictness = self.persona.strictness;
+        if let Some(why) = strict::refusal(&strictness, &msg, &pending.challenge.target_info) {
+            return self.refuse(msg, scheme, why);
+        }
         if matches!(scheme, ResponseScheme::NtlmV1 | ResponseScheme::NtlmV1Ess)
             && msg.lm_response.len() == 24
             && (scheme == ResponseScheme::NtlmV1Ess) != lm_looks_ess(&msg.lm_response)
@@ -335,6 +358,17 @@ impl NtlmServer {
             let domain = (!msg.domain.is_empty()).then_some(msg.domain.text.as_str());
             match policy.known_password(service, &msg.user.text, domain) {
                 None => Verification::UnknownAccount,
+                Some(_)
+                    if strictness.ntlmv1_known_account == CheckAction::Reject
+                        && matches!(
+                            scheme,
+                            ResponseScheme::NtlmV1 | ResponseScheme::NtlmV1Ess | ResponseScheme::Lm
+                        ) =>
+                {
+                    Verification::Failed {
+                        reason: VerifyFailure::SchemeRefused,
+                    }
+                }
                 Some(password) => {
                     let transcript = Transcript {
                         negotiate: &pending.negotiate_raw,
@@ -351,6 +385,17 @@ impl NtlmServer {
                 }
             }
         };
+        // The key is looked at once the logon is otherwise decided: a wrong password is
+        // answered as such.
+        if strictness.session_key_length == CheckAction::Reject
+            && strict::wrong_session_key_length(&msg, pending.challenge.flags)
+            && !matches!(
+                verification,
+                Verification::Failed { reason } if reason != VerifyFailure::BadEncryptedSessionKey
+            )
+        {
+            return self.refuse(msg, scheme, "encrypted session key length");
+        }
         self.push_event(NtlmEvent::Authenticate {
             message: Box::new(msg.clone()),
             scheme,

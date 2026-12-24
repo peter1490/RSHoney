@@ -12,8 +12,8 @@ use crate::events::{
     SessionSummary, SmbEvent,
 };
 use crate::persona::{
-    ContextRule, DialectPersona, DialectSelection, NoCommon, ShareKind, SharePersona,
-    StartTimeSource,
+    ContextRule, DialectPersona, DialectSelection, HexBytes, HomesPersona, NoCommon, ShareKind,
+    SharePersona, StartTimeSource,
 };
 use crate::smb2::{self, compress, msg};
 use crate::wire::{Put, Reader, filetime_from_unix, from_utf16le};
@@ -1062,12 +1062,23 @@ impl Conn {
             volume: Some(h.volume.clone()),
             security_descriptor: h.security_descriptor.clone(),
             directory_security_descriptor: h.directory_security_descriptor.clone(),
-            root_security_descriptor: h.root_security_descriptor.clone(),
+            root_security_descriptor: self.home_root_descriptor(h, user),
             shi1005_flags: 0,
             share_security_descriptor: h.share_security_descriptor.clone(),
             path,
             valid_users: None,
         })
+    }
+
+    /// The descriptor of the root of `user`'s home (of the guest's when `None`).
+    pub(super) fn home_root_descriptor(&self, h: &HomesPersona, user: Option<&str>) -> HexBytes {
+        let owned = || {
+            let security = self.persona.files.security.as_ref()?;
+            let from = h.root_descriptor_account.as_deref()?;
+            let to = user.filter(|u| !u.eq_ignore_ascii_case(from))?;
+            crate::secdesc::reowned(&h.root_security_descriptor.0, security, from, to).map(HexBytes)
+        };
+        owned().unwrap_or_else(|| h.root_security_descriptor.clone())
     }
 
     /// The share persona of a tree's `share_index` (one past the list is the home share).

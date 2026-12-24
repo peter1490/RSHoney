@@ -7,19 +7,19 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::meta::Object;
-use super::oplock::{Arbitration, Newcomer};
+use super::oplock::{Arbitration, Newcomer, parent_lease_key};
 use super::path::{
     NameError, Pattern, names_stream, names_unnamed_stream, parse_create_name,
     parse_create_name_with, renamed_stream, resolve_create_name, within, without_stream,
 };
 use super::{
     Conn, Enumeration, FsOpen, Open, PendingNotify, PendingRead, Reply, Request, Target, file_key,
-    nt,
+    name_key, nt,
 };
 use crate::events::{AnomalyKind, SessionKind, SessionPrincipal, SmbEvent};
 use crate::fs::{
     ATTR_DIRECTORY, ATTR_READONLY, BasicInfo, FileMeta, FsError, OpenId, OpenIntent, SmbFilesystem,
-    SmbPath, StreamInfo,
+    SmbPath, StreamInfo, is_below,
 };
 use crate::host::{Role, ServiceStart};
 use crate::persona::{
@@ -287,7 +287,7 @@ fn name_status(e: NameError, st: &StatusTable) -> u32 {
 }
 
 /// Whether a `SET_INFO` buffer of file class `class` cannot hold what the class needs.
-fn short_set_buffer(class: u8, data: &[u8]) -> bool {
+fn short_set_buffer(class: u8, data: &[u8], mode_bits: Option<u32>) -> bool {
     let needs = match class {
         info::file_class::DISPOSITION => 1,
         info::file_class::POSITION | info::file_class::END_OF_FILE => 8,
@@ -297,9 +297,10 @@ fn short_set_buffer(class: u8, data: &[u8]) -> bool {
     };
     // FILE_WRITE_THROUGH, SEQUENTIAL_ONLY, NO_INTERMEDIATE_BUFFERING, both synchronous I/O
     // forms and DELETE_ON_CLOSE are the modes there are (MS-FSA 2.1.5.15.6).
+    let modes = mode_bits.unwrap_or(0x103E);
     data.len() < needs
         || (class == info::file_class::MODE
-            && crate::wire::le_u32(data, 0).is_some_and(|m| m & !0x103E != 0))
+            && crate::wire::le_u32(data, 0).is_some_and(|m| m & !modes != 0))
 }
 
 fn is_utf16(b: &[u8]) -> bool {
@@ -309,6 +310,24 @@ fn is_utf16(b: &[u8]) -> bool {
 
 fn is_read_only_file(m: &FileMeta) -> bool {
     !m.is_directory && m.attributes & ATTR_READONLY != 0
+}
+
+/// Puts the response contexts in the persona's order, each name once. Without an order they
+/// stay as the request had them.
+fn order_contexts(contexts: &mut Vec<(&[u8], Vec<u8>)>, order: &[String]) {
+    if order.is_empty() {
+        return;
+    }
+    contexts.sort_by_key(|(name, _)| {
+        let place = order.iter().position(|n| n.as_bytes() == *name);
+        place.unwrap_or(order.len())
+    });
+    let mut seen: Vec<&[u8]> = Vec::new();
+    contexts.retain(|(name, _)| {
+        let new = !seen.contains(name);
+        seen.push(name);
+        new
+    });
 }
 
 /// The status of a `CREATE` that is wrong whatever it names.
@@ -337,6 +356,7 @@ fn refused_request(r: &CreatePersona, c: &msg::CreateReq, invalid: u32) -> Optio
         || (r.refuse_directory_replace
             && directory
             && (c.options & OPT_NON_DIRECTORY_FILE != 0 || replaces))
+        || (directory && c.file_attributes & r.directory_refused_attributes != 0)
     {
         Some(invalid)
     } else {
@@ -511,7 +531,7 @@ impl Conn {
                     if last_name {
                         self.kept.forget(&o.share_name, meta.file_id);
                     }
-                    self.break_directory_of(&o.share_name, path);
+                    self.break_directory_of(&o.share_name, path, o.parent_lease_key);
                     if meta.is_directory {
                         self.report_gone(&o.share_name, path);
                         self.report(&o.share_name, path, None, |r| &r.directory_deleted);
@@ -522,7 +542,7 @@ impl Conn {
             }
             if !deleted && o.unreported_write {
                 self.report(&o.share_name, path, None, |r| &r.file_write_closed);
-                self.break_directory_of(&o.share_name, path);
+                self.break_directory_of(&o.share_name, path, o.parent_lease_key);
             }
             self.emit(SmbEvent::FileClose {
                 open: handle.id,
@@ -536,46 +556,84 @@ impl Conn {
         Some(o)
     }
 
-    /// The file of open `volatile` has a new name: so has the lease that caches it, which
-    /// would otherwise be looked for, and broken, under the old one.
-    pub(crate) fn moved(&mut self, volatile: u64, to: SmbPath) {
-        let Some(o) = self.opens.get_mut(&volatile) else {
-            return;
-        };
-        let from = o.file_key();
-        let Target::File { path, .. } = &mut o.target else {
-            return;
-        };
-        *path = to;
-        let (file, key) = (o.file_key(), o.lease_key);
-        if let (Some(from), Some(file)) = (&from, &file) {
-            self.locks.rename(volatile, from, file);
+    /// The file `meta` of `share` that was at `from` is at `to` now, renamed through this
+    /// connection: its opens here and on the other connections of the scope follow, and a
+    /// mark for deletion set on the old name is gone.
+    pub(crate) fn renamed(
+        &mut self,
+        share: &str,
+        meta: &FileMeta,
+        hard_links: bool,
+        from: &SmbPath,
+        to: &SmbPath,
+    ) {
+        let (old_name, new_name) = (name_key(share, from), name_key(share, to));
+        let old_file = file_key(share, from, Some(meta), hard_links);
+        let new_file = file_key(share, to, Some(meta), hard_links);
+        self.follow_rename(&old_name, to);
+        self.orphans.remove(&old_name);
+        if let Some(scope) = &self.scope {
+            let told = scope.renamed(&old_file, &old_name, &new_file, &new_name, to);
+            self.delivering.extend(told);
         }
-        if let (Some(file), Some(lease)) = (file, key.and_then(|k| self.leases.get_mut(&k))) {
-            lease.file = file;
+    }
+
+    /// The opens of the name `name` are of the file at `to` now: so are their byte-range
+    /// locks and the lease that caches them, which would otherwise be looked for, and
+    /// broken, under the old one.
+    pub(crate) fn follow_rename(&mut self, name: &str, to: &SmbPath) {
+        let moved: Vec<u64> = self
+            .opens
+            .iter()
+            .filter(|(_, o)| o.name_key().as_deref() == Some(name))
+            .map(|(v, _)| *v)
+            .collect();
+        for volatile in moved {
+            let Some(o) = self.opens.get_mut(&volatile) else {
+                continue;
+            };
+            let from = o.file_key();
+            if o.disposed {
+                o.disposed = false;
+                o.delete_on_close = o.delete_option;
+            }
+            let Target::File { path, .. } = &mut o.target else {
+                continue;
+            };
+            *path = to.clone();
+            let (file, key) = (o.file_key(), o.lease_key);
+            if let (Some(from), Some(file)) = (&from, &file) {
+                self.locks.rename(volatile, from, file);
+            }
+            if let (Some(file), Some(lease)) = (file, key.and_then(|k| self.leases.get_mut(&k))) {
+                lease.file = file;
+            }
+            self.scope_dirty = true;
         }
-        self.scope_dirty = true;
     }
 
     /// Whether closing `o`, which is no longer among the opens, deletes its file: it was
     /// asked for through it, or the open that asked has closed before. Where a file marked for
     /// deletion stays until its last open closes, one of the others does it.
     fn delete_at_close(&mut self, o: &Open) -> bool {
-        let file = o.file_key();
-        let (Some(file), Some(_)) = (file, self.persona.status.delete_pending) else {
+        let name = o.name_key();
+        let (Some(name), Some(_)) = (name, self.persona.status.delete_pending) else {
             return o.delete_on_close;
         };
         let others = self
             .opens
             .values()
-            .any(|other| other.file_key().as_deref() == Some(&file))
-            || self.scope.as_ref().is_some_and(|s| s.open_elsewhere(&file));
+            .any(|other| other.name_key().as_deref() == Some(&name))
+            || self
+                .scope
+                .as_ref()
+                .is_some_and(|s| s.name_open_elsewhere(&name));
         if others {
             if o.delete_on_close {
                 match &self.scope {
-                    Some(scope) => scope.orphan(&file),
+                    Some(scope) => scope.orphan(&name),
                     None => {
-                        self.orphans.insert(file);
+                        self.orphans.insert(name);
                     }
                 }
                 // Watches of a directory on its way out end now, not when it goes.
@@ -589,19 +647,19 @@ impl Conn {
             return false;
         }
         let left = match &self.scope {
-            Some(scope) => scope.take_orphan(&file),
-            None => self.orphans.remove(&file),
+            Some(scope) => scope.take_orphan(&name),
+            None => self.orphans.remove(&name),
         };
         o.delete_on_close || left
     }
 
-    /// Whether `file` (an [`Open::file_key`]) is marked for deletion.
-    pub(crate) fn delete_pending(&self, file: &str) -> bool {
+    /// Whether the name `name` (an [`Open::name_key`]) is marked for deletion.
+    pub(crate) fn delete_pending(&self, name: &str) -> bool {
         self.opens
             .values()
-            .any(|o| o.disposed && o.file_key().as_deref() == Some(file))
-            || self.orphans.contains(file)
-            || self.scope.as_ref().is_some_and(|s| s.delete_pending(file))
+            .any(|o| o.disposed && o.name_key().as_deref() == Some(name))
+            || self.orphans.contains(name)
+            || self.scope.as_ref().is_some_and(|s| s.delete_pending(name))
     }
 
     /// Closes the opens that asked for their file to be deleted when closed, and those of
@@ -612,7 +670,7 @@ impl Conn {
             .iter()
             .filter(|(_, o)| {
                 o.delete_on_close
-                    || o.file_key().is_some_and(|f| {
+                    || o.name_key().is_some_and(|f| {
                         self.orphans.contains(&f)
                             || self.scope.as_ref().is_some_and(|s| s.orphaned(&f))
                     })
@@ -757,12 +815,16 @@ impl Conn {
                 bytes_written: 0,
                 unreported_write: false,
                 delete_on_close: false,
+                delete_option: false,
+                create_guid: None,
                 disposed: false,
                 oplock: 0,
                 oplock_breaking_to: None,
                 read_break_due: false,
                 lease_key: None,
+                parent_lease_key: None,
                 durable: None,
+                position: 0,
             },
         );
         let po = p.files.pipe_open;
@@ -818,8 +880,7 @@ impl Conn {
     ) -> Option<Reply> {
         let p = self.persona.clone();
         let st = p.status;
-        self.counters.open = self.counters.open.wrapping_add(1);
-        let id = OpenId(self.counters.open);
+        let id = self.next_open_id();
         let event =
             |status: u32, action: Option<u32>, path: String, directory: bool| SmbEvent::FileOpen {
                 open: id,
@@ -834,7 +895,14 @@ impl Conn {
                 status,
             };
         let rules = p.files.create;
-        if let Some(status) = rules.and_then(|r| refused_request(&r, c, st.invalid_parameter)) {
+        let refused = rules.and_then(|r| {
+            // A name that ends in a separator is a directory's.
+            let trailing = r
+                .trailing_separator_status
+                .filter(|_| name.ends_with('\\') && c.options & OPT_NON_DIRECTORY_FILE != 0);
+            trailing.or_else(|| refused_request(&r, c, st.invalid_parameter))
+        });
+        if let Some(status) = refused {
             self.emit(event(status, None, name.to_owned(), false));
             return Some(Reply::err(status));
         }
@@ -869,11 +937,21 @@ impl Conn {
             return Some(Reply::err(status));
         }
         if self.reconnects(&c.contexts) {
+            let mut taken = None;
             let reply = self
-                .reconnect(req, &c.contexts, share_name, share_index)
+                .reconnect(req, &c.contexts, share_name, share_index, &mut taken)
                 .await;
             let action = (reply.status == nt::SUCCESS).then_some(ACTION_OPENED);
-            self.emit(event(reply.status, action, display, false));
+            // An open taken up again keeps the number it was made with; the name in the
+            // request is not looked at.
+            let mut opened = event(reply.status, action, display, false);
+            if let Some((number, at)) = taken
+                && let SmbEvent::FileOpen { open, path, .. } = &mut opened
+            {
+                *open = number;
+                *path = at;
+            }
+            self.emit(opened);
             return Some(reply);
         }
         let explicit = map_generic(c.desired_access & !access::MAXIMUM_ALLOWED);
@@ -988,10 +1066,17 @@ impl Conn {
             // Only MAXIMUM_ALLOWED can still hold them here.
             granted &= !(r.read_only_denies & !explicit);
         }
-        let file_key = file_key(share_name, &path);
+        let create_guid = self.asked_create_guid(&c.contexts);
+        if let Some(status) = create_guid.and_then(|g| self.create_guid_refused(g)) {
+            self.emit(event(status, None, display, dir_required));
+            return Some(Reply::err(status));
+        }
+        let name_key = name_key(share_name, &path);
+        let hard_links = fs.has_hard_links();
+        let found_key = file_key(share_name, &path, found.as_ref(), hard_links);
         if let Some(status) = st.delete_pending
             && found.is_some()
-            && self.delete_pending(&file_key)
+            && self.delete_pending(&name_key)
         {
             self.emit(event(status, None, display, dir_required));
             return Some(Reply::err(status));
@@ -1018,19 +1103,27 @@ impl Conn {
             } else {
                 rights.allows(granted)
             };
-            if !allowed {
-                self.emit(event(st.access_denied, None, display, dir_required));
-                return Some(Reply::err(st.access_denied));
-            }
             if asks_maximum {
                 granted = rights.maximal;
             }
+            // Writing the data needs the permissions too, whatever the entries say.
+            let truncates = matches!(
+                c.disposition,
+                disposition::SUPERSEDE | disposition::OVERWRITE | disposition::OVERWRITE_IF
+            );
+            let writes =
+                truncates || granted & (access::FILE_WRITE_DATA | access::FILE_APPEND_DATA) != 0;
+            if !allowed || (writes && !rights.writable) {
+                self.emit(event(st.access_denied, None, display, dir_required));
+                return Some(Reply::err(st.access_denied));
+            }
             maximal_of_object = Some(rights.maximal);
         }
-        // The attributes of a new file are checked before it is made.
-        let new_eas = match self.new_eas(&c.contexts, found.is_none()) {
-            Ok(eas) => eas,
-            Err(status) => {
+        // The attributes and the descriptor of a new file are checked before it is made.
+        let new_eas = self.new_eas(&c.contexts, found.is_none());
+        let (new_eas, new_descriptor) = match (new_eas, self.new_descriptor(&c.contexts)) {
+            (Ok(eas), Ok(descriptor)) => (eas, descriptor),
+            (Err(status), _) | (_, Err(status)) => {
                 self.emit(event(status, None, display, dir_required));
                 return Some(Reply::err(status));
             }
@@ -1038,7 +1131,8 @@ impl Conn {
         let may_wait = self.may_wait;
         self.may_wait = self.may_park(req);
         let arbitration = self.arbitrate(&Newcomer {
-            file: &file_key,
+            name: &name_key,
+            file: &found_key,
             requested: c.oplock_level,
             contexts: &c.contexts,
             sharing: Sharing {
@@ -1114,7 +1208,7 @@ impl Conn {
                     meta = fs.stat_open(id, &path).await.unwrap_or(meta);
                 }
             }
-            if action == ACTION_CREATED && !meta.is_directory {
+            if action == ACTION_CREATED {
                 echoed = c.file_attributes & r.echoed_attributes;
             }
         }
@@ -1126,6 +1220,16 @@ impl Conn {
                 share: share_name,
                 share_index,
             };
+            if action == ACTION_CREATED
+                && let Some(descriptor) = &new_descriptor
+            {
+                // The file stays: only the descriptor and the handle are refused.
+                let status = self.apply_new_descriptor(&object, &meta, descriptor);
+                if status != nt::SUCCESS {
+                    self.emit(event(status, None, display, dir_required));
+                    return Some(Reply::err(status));
+                }
+            }
             if action == ACTION_CREATED
                 && let Some(rights) = self.rights(req.session_id, &object, &meta).await
             {
@@ -1162,8 +1266,10 @@ impl Conn {
             }
         }
         self.with_kept(share_name, &mut meta);
+        // A file that has just been made has its identity now.
+        let caching_key = file_key(share_name, &path, Some(&meta), hard_links);
         let grant = self.grant_caching(
-            &file_key,
+            &caching_key,
             meta.is_directory,
             c.oplock_level,
             &c.contexts,
@@ -1174,8 +1280,10 @@ impl Conn {
             others,
         );
         let named = on_disk(&path, &meta.name);
+        let dialect = self.neg.as_ref().map_or(0, |n| n.dialect);
+        let parent_key = parent_lease_key(c.oplock_level, &c.contexts, dialect);
         if action == ACTION_CREATED {
-            self.break_directory_of(share_name, &named);
+            self.break_directory_of(share_name, &named, parent_key);
         }
         match action {
             ACTION_CREATED if meta.is_directory => self.report_new_directory(share_name, &named),
@@ -1224,18 +1332,7 @@ impl Conn {
                 contexts.push((b"QFid", d));
             }
         }
-        if p.files.durable_contexts_first {
-            let lease_at = contexts.iter().position(|(n, _)| *n == b"RqLs");
-            let durable_at = contexts
-                .iter()
-                .position(|(n, _)| *n == b"DHnQ" || *n == b"DH2Q");
-            if let (Some(l), Some(d)) = (lease_at, durable_at)
-                && d > l
-            {
-                let entry = contexts.remove(d);
-                contexts.insert(l, entry);
-            }
-        }
+        order_contexts(&mut contexts, &p.files.create_context_order);
         let mut attrs = attrs_of(&meta);
         attrs.attributes |= echoed;
         let body = msg::create_response(
@@ -1268,11 +1365,15 @@ impl Conn {
                 bytes_written: 0,
                 unreported_write: false,
                 delete_on_close: c.options & OPT_DELETE_ON_CLOSE != 0,
+                delete_option: c.options & OPT_DELETE_ON_CLOSE != 0,
+                create_guid,
                 disposed: false,
                 oplock: grant.oplock,
                 oplock_breaking_to: None,
                 read_break_due: false,
                 lease_key: grant.lease_key,
+                parent_lease_key: parent_key,
+                position: 0,
                 durable,
             },
         );
@@ -1627,8 +1728,17 @@ impl Conn {
         if (n == 0 && r.length > 0) || (n as u64) < u64::from(r.minimum_count) {
             return Reply::err(st.end_of_file);
         }
+        let keeps_position = self
+            .persona
+            .files
+            .set_info
+            .as_ref()
+            .is_some_and(|r| r.keeps_position);
         if let Some(o) = self.opens.get_mut(&v) {
             o.bytes_read = o.bytes_read.saturating_add(n as u64);
+            if keeps_position {
+                o.position = r.offset.saturating_add(n as u64);
+            }
         }
         self.summary.bytes_read = self.summary.bytes_read.saturating_add(n as u64);
         Reply::ok(msg::read_response(data, self.pads_empty()))
@@ -1739,10 +1849,18 @@ impl Conn {
         let Some(v) = self.open_for(req, q.file_id) else {
             return Reply::err(st.file_closed);
         };
-        let Some(fixed) = info::dir_entry_fixed_len(q.info_class) else {
+        let answer_rules = p.files.query.as_ref();
+        let overhead = answer_rules.map_or(0, |r| r.directory_buffer_overhead);
+        if overhead > 0 && q.output_length <= overhead {
+            return Reply::err(st.invalid_parameter);
+        }
+        if let Some(status) = answer_rules.and_then(|r| r.directory_class_status.get(&q.info_class))
+        {
+            return Reply::err(*status);
+        }
+        if info::dir_entry_fixed_len(q.info_class).is_none() {
             return Reply::err(st.invalid_info_class);
-        };
-        let _ = fixed;
+        }
         let pattern = {
             let s = from_utf16le(&q.pattern);
             if !s.is_empty() {
@@ -1764,7 +1882,7 @@ impl Conn {
             .as_ref()
             .map(|n| n.entry.max_transact_size)
             .unwrap_or(0);
-        let out_len = q.output_length.min(max_transact) as usize;
+        let out_len = q.output_length.min(max_transact).saturating_sub(overhead) as usize;
         let limit = p.limits.max_directory_entries as usize;
         let Some(o) = self.opens.get(&v) else {
             return Reply::err(st.file_closed);
@@ -1987,7 +2105,8 @@ impl Conn {
         }
         let mut meta = meta;
         let mut links = 1;
-        let mut delete_pending = self.opens.get(&v).is_some_and(|o| o.delete_on_close);
+        // Asking for deletion with the `CREATE` marks nothing until the close.
+        let mut delete_pending = self.opens.get(&v).is_some_and(|o| o.disposed);
         if let Some(Open {
             target: Target::File { fs, .. },
             ..
@@ -1995,7 +2114,7 @@ impl Conn {
         {
             let fs = fs.clone();
             self.with_kept(&share, &mut meta);
-            delete_pending |= self.delete_pending(&file_key(&share, &path));
+            delete_pending |= self.delete_pending(&name_key(&share, &path));
             links = self
                 .link_count(&fs, &path, meta.is_directory, delete_pending)
                 .await;
@@ -2032,6 +2151,7 @@ impl Conn {
                     links,
                     alternate_name: p.files.alternate_name.as_ref(),
                     is_root: path.is_root(),
+                    position: self.opens.get(&v).map_or(0, |o| o.position),
                 };
                 let mode = if rules.is_some_and(|r| r.mode_is_attributes) {
                     ctx.meta.attributes
@@ -2164,20 +2284,26 @@ impl Conn {
         directory: bool,
     ) -> Option<u32> {
         let st = self.persona.status;
-        st.sharing_violation?;
-        let key = file_key(object.share, object.path);
-        let target = file_key(object.share, to);
-        if directory {
+        let key = name_key(object.share, object.path);
+        let target = name_key(object.share, to);
+        if directory && st.sharing_violation.is_some() {
             let below = format!("{key}\\");
             let open = self
                 .opens
                 .values()
-                .any(|o| o.file_key().is_some_and(|k| k.starts_with(&below)))
+                .any(|o| o.name_key().is_some_and(|k| k.starts_with(&below)))
                 || self.scope.as_ref().is_some_and(|s| s.open_below(&key));
             if open {
                 return Some(st.access_denied);
             }
         }
+        if directory && is_below(to, object.path) {
+            return Some(
+                self.rename_into_itself(object.fs, object.path, to, replace)
+                    .await,
+            );
+        }
+        st.sharing_violation?;
         if !replace || key == target {
             return None;
         }
@@ -2189,15 +2315,36 @@ impl Conn {
         {
             return Some(links.rename_onto_link_status);
         }
+        let there = file_key(object.share, to, Some(&there), object.fs.has_hard_links());
         let open = self
             .opens
             .values()
-            .any(|o| o.file_key().as_deref() == Some(&target))
+            .any(|o| o.file_key().as_deref() == Some(&there))
             || self
                 .scope
                 .as_ref()
-                .is_some_and(|s| s.open_elsewhere(&target));
+                .is_some_and(|s| s.open_elsewhere(&there));
         open.then_some(st.access_denied)
+    }
+
+    /// The status of renaming the directory `path` to the name `to` inside itself.
+    pub(crate) async fn rename_into_itself(
+        &mut self,
+        fs: &Arc<dyn SmbFilesystem>,
+        path: &SmbPath,
+        to: &SmbPath,
+        replace: bool,
+    ) -> u32 {
+        let st = self.persona.status;
+        if !replace && fs.stat(to).await.is_ok() {
+            return st.object_name_collision;
+        }
+        // A name directly in the directory is refused differently from one further down.
+        let child = to.components().len() == path.components().len().saturating_add(1);
+        match self.persona.files.rename_into_child_status {
+            Some(status) if child => status,
+            _ => st.access_denied,
+        }
     }
 
     /// `FileLinkInformation`: gives the file of `object` the further name `name`.
@@ -2207,6 +2354,7 @@ impl Conn {
         replace: bool,
         name: &str,
         writable: bool,
+        parent_key: Option<[u8; 16]>,
     ) -> u32 {
         let p = self.persona.clone();
         let st = p.status;
@@ -2255,10 +2403,9 @@ impl Conn {
                     o.share_name == object.share
                         && matches!(&o.target, Target::File { meta, .. }
                             if meta.file_id == there.file_id)
-                }) || self
-                    .scope
-                    .as_ref()
-                    .is_some_and(|s| s.open_elsewhere(&file_key(object.share, &to)));
+                }) || self.scope.as_ref().is_some_and(|s| {
+                    s.open_elsewhere(&file_key(object.share, &to, Some(&there), true))
+                });
                 if open {
                     return rules.open_target_status;
                 }
@@ -2276,7 +2423,7 @@ impl Conn {
                     self.kept.forget(object.share, gone);
                 }
                 self.report(object.share, &to, None, |r| &r.file_linked);
-                self.break_directory_of(object.share, &to);
+                self.break_directory_of(object.share, &to, parent_key);
                 nt::SUCCESS
             }
             Err(e) => self.link_status(&e),
@@ -2297,7 +2444,7 @@ impl Conn {
         };
         let (session_id, share, share_index, granted) =
             (o.session_id, o.share_name.clone(), o.share_index, o.granted);
-        let lease_key = o.lease_key;
+        let (lease_key, parent_key) = (o.lease_key, o.parent_lease_key);
         let Target::File {
             path,
             fs,
@@ -2309,15 +2456,28 @@ impl Conn {
             return Reply::err(st.not_supported);
         };
         let (path, fs, is_dir, open) = (path.clone(), fs.clone(), meta.is_directory, handle.id);
+        let (meta, hard_links) = (meta.clone(), fs.has_hard_links());
+        let open_key = file_key(&share, &path, Some(&meta), hard_links);
         let writable = self.share_writable(share_index, &fs);
         let now = self.now_filetime();
         let mut target = None;
         let rules = p.files.set_info.as_ref();
+        // A class the persona refuses is refused whatever it holds.
+        let listed = (s.info_type == INFO_FILE)
+            .then(|| rules.and_then(|r| r.file_class_status.get(&s.info_class).copied()))
+            .flatten();
         let (operation, status) = match (s.info_type, s.info_class) {
-            (INFO_FILE, class) if rules.is_some() && short_set_buffer(class, &s.data) => (
-                "set_info",
-                rules.map_or(st.invalid_parameter, |r| r.bad_buffer_status),
-            ),
+            (INFO_FILE, _) if listed.is_some() => {
+                ("set_info", listed.unwrap_or(st.invalid_info_class))
+            }
+            (INFO_FILE, class)
+                if rules.is_some_and(|r| short_set_buffer(class, &s.data, r.mode_bits)) =>
+            {
+                (
+                    "set_info",
+                    rules.map_or(st.invalid_parameter, |r| r.bad_buffer_status),
+                )
+            }
             (INFO_FILE, info::file_class::DISPOSITION | info::file_class::DISPOSITION_EX) => {
                 let delete = s.data.first().is_some_and(|b| b & 1 != 0);
                 let status = if granted & access::DELETE == 0 {
@@ -2335,9 +2495,7 @@ impl Conn {
                 } else if delete && is_dir && holds_entries(&fs, open, &path).await {
                     st.directory_not_empty
                 } else {
-                    if delete
-                        && self.wait_for_handle_leases(req, &file_key(&share, &path), lease_key)
-                    {
+                    if delete && self.wait_for_handle_leases(req, &open_key, lease_key) {
                         return Reply::later();
                     }
                     if let Some(o) = self.opens.get_mut(&v) {
@@ -2392,13 +2550,7 @@ impl Conn {
                                 ("rename", st.access_denied)
                             }
                             Ok(_) if !writable => ("rename", st.write_refused),
-                            Ok(_)
-                                if self.wait_for_handle_leases(
-                                    req,
-                                    &file_key(&share, &path),
-                                    lease_key,
-                                ) =>
-                            {
+                            Ok(_) if self.wait_for_handle_leases(req, &open_key, lease_key) => {
                                 return Reply::later();
                             }
                             Ok(to) => match self
@@ -2421,11 +2573,11 @@ impl Conn {
                                     match fs.rename_open(open, &path, &to, replace, now).await {
                                         Ok(()) => {
                                             self.report_rename(&share, &path, &to, is_dir);
-                                            self.break_directory_of(&share, &path);
+                                            self.break_directory_of(&share, &path, parent_key);
                                             if to.parent() != path.parent() {
-                                                self.break_directory_of(&share, &to);
+                                                self.break_directory_of(&share, &to, parent_key);
                                             }
-                                            self.moved(v, to);
+                                            self.renamed(&share, &meta, hard_links, &path, &to);
                                             ("rename", nt::SUCCESS)
                                         }
                                         Err(e) => ("rename", self.fs_status(&e)),
@@ -2474,7 +2626,7 @@ impl Conn {
                         Ok(b) => match fs.set_basic_open(open, &path, b, now).await {
                             Ok(()) => {
                                 self.report(&share, &path, None, |r| &r.attributes_set);
-                                self.break_directory_of(&share, &path);
+                                self.break_directory_of(&share, &path, parent_key);
                                 nt::SUCCESS
                             }
                             Err(e) => self.fs_status(&e),
@@ -2484,6 +2636,13 @@ impl Conn {
                 ("set_basic_info", status)
             }
             (INFO_FILE, info::file_class::POSITION | info::file_class::MODE) => {
+                if s.info_class == info::file_class::POSITION
+                    && rules.is_some_and(|r| r.keeps_position)
+                    && let Some(position) = crate::wire::le_u64(&s.data, 0)
+                    && let Some(o) = self.opens.get_mut(&v)
+                {
+                    o.position = position;
+                }
                 ("set_info", nt::SUCCESS)
             }
             (INFO_FILE, info::file_class::FULL_EA) if p.files.extended_attributes.is_some() => {
@@ -2513,7 +2672,10 @@ impl Conn {
                             share: &share,
                             share_index,
                         };
-                        ("link", self.link(&object, replace, &name, writable).await)
+                        let status = self
+                            .link(&object, replace, &name, writable, parent_key)
+                            .await;
+                        ("link", status)
                     }
                 }
             }

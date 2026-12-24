@@ -20,6 +20,9 @@ pub enum NtlmError {
     /// The token does not fit the current state of the exchange.
     #[error("out of sequence: {0}")]
     OutOfSequence(String),
+    /// The persona's [`crate::Strictness`] turns the message away.
+    #[error("message refused: {0}")]
+    Refused(&'static str),
     /// The exchange already finished.
     #[error("exchange already finished")]
     Finished,

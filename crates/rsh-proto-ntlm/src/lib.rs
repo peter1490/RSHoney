@@ -39,6 +39,7 @@ pub mod persona;
 pub mod server;
 pub mod session;
 pub mod spnego;
+mod strict;
 pub mod verify;
 pub mod wire;
 
@@ -67,8 +68,8 @@ pub use persona::{
     AuthenticateChecks, AvTemplate, ChallengeHeader, ChallengeLayout, ChannelBindingEnforcement,
     ChannelBindingPolicy, CheckAction, ConnectionlessPolicy, EmitWhen, EmptyOffset, FieldMaxLen,
     FlagPolicy, FlagRule, Limits, MaxLenPolicy, MaxLenRule, MechListMicPolicy, NtlmIdentity,
-    NtlmPersona, PayloadItem, SingleHostPolicy, SpnegoPersona, TargetNamePolicy, TargetNameSource,
-    TargetType, TimestampCheck, VersionField,
+    NtlmPersona, PayloadItem, SingleHostPolicy, SpnegoPersona, Strictness, TargetNamePolicy,
+    TargetNameSource, TargetType, TimestampCheck, VersionField,
 };
 pub use server::{AuthOutcome, NtlmServer, ServerStep};
 pub use session::{Protection, Role, SessionSecurity};

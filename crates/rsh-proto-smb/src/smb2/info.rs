@@ -129,6 +129,8 @@ pub(crate) struct FileInfoCtx<'a> {
     pub(crate) alternate_name: Option<&'a AlternateNamePersona>,
     /// The handle is the root directory of the share.
     pub(crate) is_root: bool,
+    /// The open's file position.
+    pub(crate) position: u64,
 }
 
 fn basic(b: &mut Vec<u8>, m: &FileMeta) {
@@ -199,7 +201,7 @@ pub(crate) fn file_info(class: u8, c: &FileInfoCtx<'_>) -> Option<(Vec<u8>, usiz
             8
         }
         file_class::POSITION => {
-            b.put_u64(0);
+            b.put_u64(c.position);
             8
         }
         file_class::MODE => {
@@ -216,7 +218,7 @@ pub(crate) fn file_info(class: u8, c: &FileInfoCtx<'_>) -> Option<(Vec<u8>, usiz
             b.put_u64(m.file_id);
             b.put_u32(m.ea_size);
             b.put_u32(c.granted_access);
-            b.put_u64(0);
+            b.put_u64(c.position);
             b.put_u32(c.mode);
             b.put_u32(c.alignment);
             let n = utf16le(c.full_name);
@@ -513,6 +515,7 @@ mod tests {
             delete_pending: false,
             alternate_name: None,
             is_root: false,
+            position: 0,
         };
         let (b, fixed) = file_info(file_class::ALL, &c).unwrap_or_default();
         // The smallest buffer accepted is sizeof(FILE_ALL_INFORMATION); the data itself has

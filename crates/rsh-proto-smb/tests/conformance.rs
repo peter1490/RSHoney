@@ -1180,6 +1180,109 @@ async fn one(c: &mut Client) -> Resp {
     c.recv().await.remove(0)
 }
 
+/// Opens `name` with a batch oplock and a version 2 durable handle of the `CreateGuid` `guid`.
+async fn open_durable(c: &mut Client, name: &str, guid: u8) -> [u8; 16] {
+    let mut context = vec![0u8; 16];
+    context.extend([guid; 16]);
+    let mut body = Client::create_body(name, ALL_ACCESS, OPEN_IF, 0, &[(b"DH2Q", context)]);
+    body[3] = BATCH;
+    let r = c.call(cmd::CREATE, &body).await;
+    assert_eq!((r.status(), r.body()[2]), (0, BATCH), "{name}");
+    r.file_id()
+}
+
+async fn open_if(c: &mut Client, name: &str) {
+    let body = Client::create_body(name, ALL_ACCESS, OPEN_IF, 0, &[]);
+    assert_eq!(c.call(cmd::CREATE, &body).await.status(), 0, "{name}");
+}
+
+/// The number and path of every successful `FileOpen`, and the number of every `FileClose`.
+fn opened_and_closed(events: &Events) -> (Vec<(OpenId, String)>, Vec<OpenId>) {
+    let mut opened = Vec::new();
+    let mut closed = Vec::new();
+    for e in events.lock().iter() {
+        match e {
+            SmbEvent::FileOpen {
+                open,
+                path,
+                status: 0,
+                ..
+            } => opened.push((*open, path.clone())),
+            SmbEvent::FileClose { open, .. } => closed.push(*open),
+            _ => {}
+        }
+    }
+    (opened, closed)
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+#[tokio::test]
+async fn kept_durable_opens_keep_their_number_and_are_closed_in_the_end() {
+    let mut p = not_waiting();
+    let durable = p.files.durable.as_mut().expect("durable handles");
+    durable.reconnect = true;
+    durable.default_timeout_ms = 1500;
+    durable.max_timeout_ms = 1500;
+    let scope = Arc::new(CachingScope::new());
+    let events = Events::default();
+    let mut c = clients_on(writable_public(), p, Some(scope.clone()), 4, events.clone()).await;
+    let mut last = c.pop().unwrap();
+    let mut back = c.pop().unwrap();
+    let mut other = c.pop().unwrap();
+    let mut first = c.pop().unwrap();
+
+    open_if(&mut other, "first.txt").await;
+    let fid = open_durable(&mut first, "kept.txt", 7).await;
+    let kept = opened_and_closed(&events).0[1].clone();
+    drop(first);
+    until("the open is kept", || scope.disconnected_opens() == 1).await;
+    open_if(&mut other, "second.txt").await;
+
+    let mut context = fid.to_vec();
+    context.extend([7u8; 16]);
+    context.extend([0u8; 4]);
+    let body = Client::create_body("anything", ALL_ACCESS, OPEN_IF, 0, &[(b"DH2C", context)]);
+    let r = back.call(cmd::CREATE, &body).await;
+    assert_eq!(r.status(), 0);
+    let (opened, closed) = opened_and_closed(&events);
+    assert_eq!(opened.len(), 4, "{opened:?}");
+    // The reconnect names the open it took up, not a new one.
+    assert_eq!(opened[3], kept);
+    let numbers: std::collections::HashSet<_> = opened[..3].iter().map(|o| o.0).collect();
+    assert_eq!(numbers.len(), 3, "{opened:?}");
+    assert!(closed.is_empty(), "{closed:?}");
+    back.close(r.file_id()).await;
+    assert_eq!(opened_and_closed(&events).1, [kept.0]);
+
+    // Nobody comes back for this one: it is closed when its time is up, by itself.
+    open_durable(&mut back, "lost.txt", 8).await;
+    let lost = opened_and_closed(&events).0[4].0;
+    drop(back);
+    until("the lost open is closed", || {
+        opened_and_closed(&events).1.contains(&lost)
+    })
+    .await;
+
+    // Another open of its file ends this one at once.
+    open_durable(&mut last, "disturbed.txt", 9).await;
+    let disturbed = opened_and_closed(&events).0[5].0;
+    drop(last);
+    until("the open is kept", || scope.disconnected_opens() == 1).await;
+    assert!(!opened_and_closed(&events).1.contains(&disturbed));
+    open_if(&mut other, "disturbed.txt").await;
+    assert!(opened_and_closed(&events).1.contains(&disturbed));
+    assert_eq!(scope.disconnected_opens(), 0);
+}
+
 #[tokio::test]
 async fn compressed_requests_are_read() {
     let mut r = start_with_share(compressing_persona(), writable_public());

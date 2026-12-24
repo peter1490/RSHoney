@@ -135,7 +135,9 @@ shares:
       device_characteristics: 0x00000022
       sector_size_information: [512, 512, 512, 512, 3, 0, 0]
       object_id: "428dd802bdbeda961441b6dbbf3b86a561426d53000b1604000000000000000000000000342e32322e31312d44656269616e2d342e32322e31312b6466736700"
-      volume_id: 0
+      # QFid: the server's device number after the file's index, the same device that begins
+      # an object id (ioctl.files.object_id_device; session3.json ctx_orders).
+      volume_id: 0x3F
   - name: public
     kind: disk
     srvsvc_type: 0x00000000
@@ -164,7 +166,7 @@ shares:
       device_characteristics: 0x00000022
       sector_size_information: [512, 512, 512, 512, 3, 0, 0]
       object_id: "db51013b2730e1f16df6db7c3a73ad6061426d53000b1604000000000000000000000000342e32322e31312d44656269616e2d342e32322e31312b6466736700"
-      volume_id: 0
+      volume_id: 0x3F
   - name: finance
     kind: disk
     srvsvc_type: 0x00000000
@@ -196,7 +198,7 @@ shares:
       device_characteristics: 0x00000020
       sector_size_information: [512, 512, 512, 512, 3, 0, 0]
       object_id: "64eccbbe31f6ae369a4389eafbbe95f761426d53000b1604000000000000000000000000342e32322e31312d44656269616e2d342e32322e31312b6466736700"
-      volume_id: 0
+      volume_id: 0x3F
   - name: IPC$
     kind: pipe
     srvsvc_type: 0x80000003
@@ -224,6 +226,9 @@ homes:
     status: 0xC0000022
     names: [root, daemon, bin, sys, sync, games, man, lp, mail, news, uucp, proxy, www-data,
             backup, list, irc, _apt, nobody, jsmith, mlopez]
+  # Taken from jsmith's home; mlopez's names mlopez and her primary group in the same places
+  # (homes2: owner -1001, group S-1-22-2-1002, mode 0700).
+  root_descriptor_account: jsmith
   root_security_descriptor: "0100049014000000300000000000000040000000010500000000000515000000e1c6ed8f93ca70342d942bf5e8030000010200000000001602000000e9030000020058000300000000002400ff011f00010500000000000515000000e1c6ed8f93ca70342d942bf5e80300000000180000000000010200000000001602000000e90300000000140000000000010100000000000100000000"
   volume:
     label: "{share}"
@@ -281,9 +286,12 @@ files:
     # session2.json create_contexts: a 52-byte lease context is ignored below SMB 3.
     lease_v2_needs_smb3: true
   # behaviour/session2.json, cases durable_*: DH2Q of 0 is answered 60 s, at most 300 s.
-  durable: { v1: true, v2: true, default_timeout_ms: 60000, max_timeout_ms: 300000, reconnect: true }
-  # session2.json durable_v1, durable_v2: the durable answer is listed before the lease.
-  durable_contexts_first: true
+  # session3.json durable_same_guid: a CreateGuid in use by an open of the same client is
+  # STATUS_DUPLICATE_OBJECTID.
+  durable: { v1: true, v2: true, default_timeout_ms: 60000, max_timeout_ms: 300000, reconnect: true, duplicate_create_guid_status: 0xC000022A }
+  # session3.json ctx_orders: the response lists the contexts in this order whatever order
+  # the request had them in, and answers a repeated one once.
+  create_context_order: [MxAc, DHnQ, DH2Q, QFid, RqLs]
   # session2.json ea_*: what is refused, what the list may hold (36 bytes of its own, 16 an
   # attribute, name and value each rounded to 4), and the order it is read back in.
   extended_attributes:
@@ -295,6 +303,8 @@ files:
     protected_names: [DOSATTRIB, SAMBA_PAI]
     protected_prefixes: ["DosStream."]
     sort_by_name_after_first: true
+    # session3.json ea_order: smbd sorts by the length of the UTF-8 form of a name.
+    high_byte_sort_length: 2
     bad_name_status: 0x80000013
     list_too_large_status: 0xC000007F
     none_status: 0xC0000052
@@ -307,6 +317,9 @@ files:
     directory_status: 0xC00000BA
     dot_dot_status: 0xC000003B
     rename_onto_link_status: 0xC0000022
+  # session3.json rename_into_self: a directory renamed to a name directly inside itself; one
+  # further down is refused STATUS_ACCESS_DENIED.
+  rename_into_child_status: 0xC0000043
   # session2.json sd_*, maxaccess_*. The accounts are `pdbedit -L -v` and `id` in the lab
   # reference (PROVENANCE.md): the group of the files is `finance`, gid 1000. The domain SID
   # is that of the instance the descriptors above were captured from.
@@ -319,6 +332,9 @@ files:
         sid: S-1-5-21-2414724833-879807123-4113273901-1001
         groups: [S-1-22-2-1002]
     malformed_descriptor_status: 0xC0000023
+    # session3.json secd_create: the SecD context sets the list of a new file; three bytes or
+    # none are refused, on an existing file too.
+    create_descriptor_invalid_status: 0xC000000D
     invalid_owner_status: 0xC000005A
     directory_read_attributes: true
     read_only_share_strips: 0x00130156
@@ -335,6 +351,10 @@ files:
     file_class_access: { 4: 0x80, 15: 0x8, 18: 0x80, 34: 0x80, 35: 0x80 }
     # STATUS_NO_EAS_ON_FILE, NOT_SUPPORTED, INVALID_LEVEL.
     file_class_status: { 15: 0xC0000052, 48: 0xC00000BB, 100: 0xC0000148 }
+    # session3.json qdir_lengths, qdir_thresholds: 8 bytes of the output buffer of a directory
+    # query are not for entries, and FilePosixInformation is INVALID_LEVEL.
+    directory_buffer_overhead: 8
+    directory_class_status: { 100: 0xC0000148 }
     # Quota: ACCESS_DENIED.
     fs_class_status: { 6: 0xC0000022 }
     # smbd puts the DOS attributes where the mode belongs.
@@ -372,6 +392,10 @@ files:
     new_file_attributes: 0x20
     # HIDDEN | SYSTEM
     replace_must_repeat: 0x6
+    # session3.json dir_attributes, create_trailing: FILE_ATTRIBUTE_TEMPORARY on a directory,
+    # and a name ending in a backslash asked for as a file.
+    directory_refused_attributes: 0x100
+    trailing_separator_status: 0xC0000033
     echoed_attributes: 0x1000
   # behaviour/ cases lock_*: statuses, the access a lock needs (shared: read or execute data;
   # exclusive: read, write, append or execute) and that CLOSE does not wake a waiting lock.
@@ -394,7 +418,11 @@ files:
   # behaviour/ cases setinfo_*: bad buffers, classes smbd does not set, other types.
   set_info:
     bad_buffer_status: 0xC000000D
-    file_class_status: { 5: 0xC0000003, 18: 0xC0000003, 39: 0xC00000BB, 40: 0xC00000BB, 200: 0xC0000003 }
+    # session3.json setinfo_*: DISPOSITION_EX (64) and RENAME_EX (65) are not set either.
+    file_class_status: { 5: 0xC0000003, 18: 0xC0000003, 39: 0xC00000BB, 40: 0xC00000BB, 64: 0xC0000003, 65: 0xC0000003, 200: 0xC0000003 }
+    # session3.json setinfo_position_mode.
+    mode_bits: 0x6
+    keeps_position: true
     file_system_status: 0xC0000003
     other_type_status: 0xC000000D
   # behaviour/ cases notify_*: [action, filter] records by step, to watches of the directory
@@ -418,6 +446,9 @@ files:
     file_overwritten: { here: [[[3, 0x4]], [[3, 0x1BC]]], below: [[[3, 0x1BC]]] }
     file_truncated: { here: [[[3, 0x4]], [[3, 0x1BC]]], below: [[[3, 0x1BC]]] }
     attributes_set: { here: [[[3, 0x1B4]]], below: [[[3, 0x1B4]]] }
+    # session3.json notify_eas, notify_descriptors: told to the watch of the directory only.
+    ea_changed: { here: [[[3, 0x1B4]]] }
+    security_changed: { here: [[[3, 0x1B4]]] }
     file_renamed:
       here: [[[4, 0x5], [5, 0x5]], [[3, 0x1F4]]]
       below: [[[4, 0x5], [5, 0x5]], [[3, 0x1F4]]]
@@ -468,8 +499,22 @@ rpc:
       - { name: "None", rid: 513, kind: group, account_control: 7, description: Ordinary Users,
           unlisted: true }
       # The guest account: opened and translated from its SID, not found by name.
-      - { name: nobody, rid: 501, kind: user, account_control: 0x11, primary_group: 513,
-          unlisted: true, unnamed: true }
+      - name: nobody
+        rid: 501
+        kind: user
+        full_name: nobody
+        account_control: 0x10
+        primary_group: 513
+        null_home_drive: true
+        times:
+          last_logon: 0
+          last_logoff: 9223372036854775807
+          password_last_set: 0
+          account_expires: 9223372036854775807
+          password_can_change: 0
+          password_must_change: 0
+        unlisted: true
+        unnamed: true
     builtin_aliases:
       - { name: Administrators, rid: 544, kind: alias, unlisted: true, unopenable: true }
       - { name: Users, rid: 545, kind: alias, unlisted: true, unopenable: true }
@@ -486,6 +531,15 @@ rpc:
           name_lookup_domain: UNIX USER }
       - { sid: S-1-22-2-1000, name: finance, sid_type: 2, domain: Unix Group, domain_sid: S-1-22-2,
           name_lookup_domain: UNIX GROUP }
+      - { sid: S-1-22-1-1001, name: mlopez, sid_type: 1, domain: Unix User, domain_sid: S-1-22-1,
+          name_lookup_domain: UNIX USER }
+      - { sid: S-1-22-2-0, name: root, sid_type: 2, domain: Unix Group, domain_sid: S-1-22-2,
+          name_lookup_domain: UNIX GROUP }
+      - { sid: S-1-3-0, name: Creator Owner, sid_type: 5, domain: '', domain_sid: S-1-3 }
+      - { sid: S-1-3-1, name: Creator Group, sid_type: 5, domain: '', domain_sid: S-1-3 }
+    numbered_sid_domains:
+      - { sid: S-1-22-1, name: Unix User, sid_type: 1 }
+      - { sid: S-1-22-2, name: Unix Group, sid_type: 2 }
     domain_info:
       min_password_length: 5
       password_history_length: 0
@@ -496,6 +550,7 @@ rpc:
       oem_information: Samba 4.22.11-Debian-4.22.11+dfsg-0+deb13u1
       replica_source: NWT-FS01
       modified_count: 1797419638
+      modified_count_is_time: true
       server_state: 1
       server_role: 3
       uas_compatibility_required: true
@@ -544,6 +599,80 @@ rpc:
       "7/10": "000000000d0000c0"
       "7/12": "000002000c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000030000c0"
       "13": "ffffffff00000000000000001a000080"
+    # Privileges and LSA accounts, from behaviour/rpc_admin.json (PROVENANCE.md).
+    privileges:
+      enumerated: 9
+      list:
+        - { name: SeMachineAccountPrivilege, luid: 0x6, display_name: Add machines to domain }
+        - { name: SeTakeOwnershipPrivilege, luid: 0x9, display_name: Take ownership of files or other objects }
+        - { name: SeBackupPrivilege, luid: 0x11, display_name: Back up files and directories }
+        - { name: SeRestorePrivilege, luid: 0x12, display_name: Restore files and directories }
+        - { name: SeRemoteShutdownPrivilege, luid: 0x18, display_name: Force shutdown from a remote system }
+        - { name: SePrintOperatorPrivilege, luid: 0x1001, display_name: Manage printers }
+        - { name: SeAddUsersPrivilege, luid: 0x1002, display_name: Add users and groups to the domain }
+        - { name: SeDiskOperatorPrivilege, luid: 0x1003, display_name: Manage disk shares }
+        - { name: SeSecurityPrivilege, luid: 0x8, display_name: System security }
+        - { name: SeSystemtimePrivilege, luid: 0xC, display_name: Set the system clock }
+        - { name: SeShutdownPrivilege, luid: 0x13, display_name: Shutdown the system }
+        - { name: SeDebugPrivilege, luid: 0x14, display_name: Debug processes }
+        - { name: SeSystemEnvironmentPrivilege, luid: 0x16, display_name: Modify system environment }
+        - { name: SeSystemProfilePrivilege, luid: 0xB, display_name: Profile the system }
+        - { name: SeProfileSingleProcessPrivilege, luid: 0xD, display_name: Profile one process }
+        - { name: SeIncreaseBasePriorityPrivilege, luid: 0xE, display_name: Increase base priority }
+        - { name: SeLoadDriverPrivilege, luid: 0xA, display_name: Load drivers }
+        - { name: SeCreatePagefilePrivilege, luid: 0xF, display_name: Create page files }
+        - { name: SeIncreaseQuotaPrivilege, luid: 0x5, display_name: Increase quota }
+        - { name: SeChangeNotifyPrivilege, luid: 0x17, display_name: Register for change notify }
+        - { name: SeUndockPrivilege, luid: 0x19, display_name: Undock devices }
+        - { name: SeManageVolumePrivilege, luid: 0x1C, display_name: Manage system volumes }
+        - { name: SeImpersonatePrivilege, luid: 0x1D, display_name: Impersonate users }
+        - { name: SeCreateGlobalPrivilege, luid: 0x1E, display_name: Create global }
+        - { name: SeEnableDelegationPrivilege, luid: 0x1B, display_name: Enable Delegation }
+      accounts:
+        - sid: S-1-5-32-544
+          privileges:
+            - SeMachineAccountPrivilege
+            - SeTakeOwnershipPrivilege
+            - SeBackupPrivilege
+            - SeRestorePrivilege
+            - SeRemoteShutdownPrivilege
+            - SePrintOperatorPrivilege
+            - SeAddUsersPrivilege
+            - SeDiskOperatorPrivilege
+            - SeSecurityPrivilege
+            - SeSystemtimePrivilege
+            - SeShutdownPrivilege
+            - SeDebugPrivilege
+            - SeSystemEnvironmentPrivilege
+            - SeSystemProfilePrivilege
+            - SeProfileSingleProcessPrivilege
+            - SeIncreaseBasePriorityPrivilege
+            - SeLoadDriverPrivilege
+            - SeCreatePagefilePrivilege
+            - SeIncreaseQuotaPrivilege
+            - SeChangeNotifyPrivilege
+            - SeUndockPrivilege
+            - SeManageVolumePrivilege
+            - SeImpersonatePrivilege
+            - SeCreateGlobalPrivilege
+            - SeEnableDelegationPrivilege
+        - { sid: S-1-5-32-548 }
+        - { sid: S-1-5-32-549 }
+        - { sid: S-1-5-32-550 }
+        - { sid: S-1-5-32-551 }
+        - { sid: S-1-1-0 }
+      system_access: 3
+      account_access: 0xA2020001
+      policy_security:
+        owner: '{domain}-512'
+        aces:
+          - { sid: S-1-1-0, mask: 0x00020807 }
+          - { sid: S-1-5-32-544, mask: 0x000F1FFF }
+          - { sid: S-1-5-32-548, mask: 0x000F1FFF }
+          - { sid: '{domain}-512', mask: 0x000F1FFF }
+    samr_write_refusal: 0xC0000022
+    # Read, execute, MAXIMUM_ALLOWED and what the descriptor above grants Everyone.
+    policy_access: 0xA2020807
     # What `rpcclient lsaenumsid` listed.
     lsa_accounts:
       [S-1-5-32-550, S-1-5-32-548, S-1-5-32-551, S-1-5-32-549, S-1-5-32-544, S-1-1-0]
@@ -588,6 +717,12 @@ rpc:
   transceive_interim: bind
   interim_pad: 0x21
   share_level_2: true
+  share_enum:
+    sticky: true
+    resume: true
+    level_501: true
+    level_502_uses: 1
+    level_501_missing_werror: 123
   # Response referent ids continue the request's non-NULL pointer count: NetrShareEnum with 3
   # request pointers answers from 0x2000c, with 2 from 0x20008; NetrShareGetInfo and
   # NetrServerGetInfo (1 pointer) from 0x20004 (relay logs ref-tools 0014-0022).

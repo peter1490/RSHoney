@@ -1,6 +1,8 @@
-# Overlay on `persona.yaml`, merged key by key, for the reference started with
-# `server min protocol = NT1` (stock configuration refuses SMB1, which `persona.yaml` alone
-# does). Values from behaviour/smb1.json (PROVENANCE.md, "SMB1 session").
+# Overlay on `persona.yaml` for the reference started with `server min protocol = NT1`
+# (stock configuration refuses SMB1, which `persona.yaml` alone does). Mappings are merged
+# key by key, except one that has an `action` key (`smb1.fallback`), which replaces the base's
+# whole. Values from behaviour/smb1.json and behaviour/smb1_2.json (PROVENANCE.md, "SMB1
+# session").
 
 rpc:
   # The body of the bind_nak that answers a second bind on a bound pipe.
@@ -37,6 +39,10 @@ smb1:
     unsupported_status: 0x00160002
     echo_max_count: 100
     andx_chains: true
+    # smb1.json, smb1_2.json: an AndX answer that names no further command has offset 0.
+    andx_offset_zero: true
+    # smb1_2.json chains_tree: zeros after a tree connect block that a command follows.
+    chain_tree_connect_padded: true
     tree:
       tid: { start: 0, step: 0, random_mask: 0xFFFF }
       optional_support: 0x0001
@@ -84,6 +90,14 @@ smb1:
       file_write_available: 0
       check_directory_file_status: 0xC0000103
       lock_andx_offset_zero: true
+      # smb1.json: the four times of a pipe open are zero (SMB2 sends 1970).
+      pipe_time: 0
+      # smb1_2.json: DELETE shares nothing with other opens of the file and takes no
+      # wildcards (even "*" is an invalid name); listings leave out what SearchAttributes
+      # do not ask for.
+      delete_share_access: 0
+      delete_wildcard_status: 0xC0000033
+      find_search_attributes: true
       pipe_query_status: 0xC0000148
       fs_overflow_status: 0x80000005
       volume_label_level: true

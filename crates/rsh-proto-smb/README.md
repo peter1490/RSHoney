@@ -88,7 +88,7 @@ pub trait SmbFilesystem: Send + Sync + 'static {   // all methods return BoxFutu
     fn streams(&self, path: &SmbPath) -> Result<Vec<StreamInfo>, FsError>;   // named ones
 }
 
-pub struct OpenId(pub u64);                   // unique within a connection, never reused
+pub struct OpenId(pub u64);                   // unique within the caching scope, never reused
 pub struct StreamInfo { pub name: String, pub size: u64, pub allocation_size: u64 }
 
 pub struct BasicInfo {            // FileBasicInformation as set by a client, rules applied
@@ -103,11 +103,16 @@ fs.add_dir("Plans", times)?;
 fs.add_file("Procedures\\Ouverture caisse.docx", bytes, times)?;
 ```
 
-**Open identity.** Every `CREATE` of a file or directory gets an `OpenId`. The engine passes
-it to the `*_open` methods for all later work on that open (SMB1 `FID`s included) and puts it
-in `FileOpen`, `FileRead`, `FileWrite`, `FileClose` and (when the change came through an open)
-`FileModify`, so a filesystem keeps one handle per open without matching paths. `close` runs
-for failed creates too, and when the connection ends or its task is dropped.
+**Open identity.** Every `CREATE` of a file or directory gets an `OpenId`, unique among the
+opens of the connections that share a `CachingScope` (of the connection, without one). The
+engine passes it to the `*_open` methods for all later work on that open (SMB1 `FID`s
+included) and puts it in `FileOpen`, `FileRead`, `FileWrite`, `FileClose` and (when the change
+came through an open) `FileModify`, so a filesystem keeps one handle per open without matching
+paths. `close` runs for failed creates too, and when the connection ends or its task is
+dropped. A durable open that the scope keeps stays open: a reconnect takes the same `OpenId`
+and path (its `FileOpen` event reports them), and one that expires, is broken by another open,
+is pushed out or dies with the scope is closed then, with its `FileClose` sent to the handler
+of the connection that left it (so a handler can receive events after its connection ended).
 
 **Alternate data streams.** With `has_streams()` true, a `CREATE` of `file:stream[:$DATA]`
 reaches the filesystem as a path whose last component is `file:stream`; the filesystem decides
@@ -229,7 +234,9 @@ with dialect, client GUID, sessions, shares, counters and an `EndReason`.
   Compound requests, related operations and chained file ids. Signature verification on signed
   sessions.
 * Named pipes and DCE/RPC (NDR32): bind, alter context, fragmented requests and responses,
-  faults. srvsvc `NetrShareEnum` (levels 0, 1), `NetrShareGetInfo` (0, 1, 1005),
+  faults. srvsvc `NetrShareEnum` (levels 0, 1, 2) and, with `rpc.share_enum`, levels 501 and
+  502, the resume handle and `NetrShareEnumSticky`; `NetrShareGetInfo` (0, 1, 2, 502, 1005,
+  and 501 with `share_enum`),
   `NetrServerGetInfo` (100, 101, 102), `NetrSessionEnum`, `NetrServerDiskEnum`,
   `NetrRemoteTOD`, and `NetrConnectionEnum` / `NetrFileEnum` with their persona statuses; wkssvc
   `NetrWkstaGetInfo` (100) and `NetrWkstaUserEnum` with its persona status. Admin levels refused
@@ -243,6 +250,12 @@ with dialect, client GUID, sessions, shares, counters and an `EndReason`.
   SamrLookupNamesInDomain, SamrLookupIdsInDomain, SamrOpenUser, SamrQueryInformationUser/2
   (1, 21), SamrQueryDisplayInformation/2/3 (1, 2, 3), SamrGet(User)DomainPasswordInformation,
   SamrClose. LsarLookupSids3 and LsarLookupNames4 are decoded, reported and refused.
+  With `rpc.directory.privileges`: LsarEnumeratePrivileges, LsarLookupPrivilegeValue and
+  DisplayName, LsarEnumerateAccountRights, LsarOpenAccount,
+  LsarEnumeratePrivilegesAccount, LsarGetSystemAccessAccount and LsarQuerySecurityObject;
+  with `samr_write_refusal`: SamrCreateUser2InDomain and SamrSetInformationUser2, refused
+  with the name asked for in the event. `policy_access` and `privileges.account_access`
+  refuse opens that ask for more than they grant.
   Membership, LsarGetUserName, LsarLookupNames3 and the netlogon-only refusal are each off
   unless `rpc.directory` has them (`membership`, `get_user_name`, `lookup_names3`,
   `netlogon_lookups`).
@@ -355,14 +368,15 @@ the first release default to the earlier behaviour (an absent section turns a fe
 |---|---|
 | `identity` | NetBIOS/DNS names, domain, server GUID, boot time, clock offset, NativeOS/LanMan, srvsvc platform, version, server type, comment |
 | `transport` | NetBIOS session request policy: `accept` (called names, reject code), `reject`, `close` |
-| `smb1` | `upgrade_wildcard`, `upgrade_2002`, `fallback`: `close`, `error` (status), `no_dialect` or `legacy` (dialect, flags, sizes, capabilities, time zone, uid, guest action, `echo_max_count`, `tree` (tid scheme, optional support, extended response, service strings, native file system, bad uid/tid statuses), `command_statuses`, `files` (fid and sid schemes, bad-handle, invalid-level and unsupported-transaction statuses, pipe `ResourceType` and `NMPipeStatus`, search limits, entry / read-data / transaction alignments, empty pipe read status, `SMB_INFO_ALLOCATION` file-system id, `max_transaction_bytes`, `nt_transact`, `locking`), `andx_chains`) |
+| `smb1` | `upgrade_wildcard`, `upgrade_2002`, `fallback`: `close`, `error` (status), `no_dialect` or `legacy` (dialect, flags, sizes, capabilities, time zone, uid, guest action, `echo_max_count`, `tree` (tid scheme, optional support, extended response, service strings, native file system, bad uid/tid statuses), `command_statuses`, `files` (fid and sid schemes, bad-handle, invalid-level and unsupported-transaction statuses, pipe `ResourceType` and `NMPipeStatus`, search limits, entry / read-data / transaction alignments, empty pipe read status, `SMB_INFO_ALLOCATION` file-system id, `max_transaction_bytes`, `nt_transact`, `locking`, `pipe_time`, `delete_share_access`, `delete_wildcard_status`, `find_search_attributes`), `andx_chains`, `andx_offset_zero`, `chain_tree_connect_padded`) |
 | `negotiate` | dialects (capabilities and max sizes per dialect), `selection` (highest_common, persona_order, client_order), security mode, security blob, server start time (`zero` or `boot`), `contexts` (ordered rules) |
 | `session` | `allow_anonymous`, `guest_fallback`, final SPNEGO accept token, session id scheme, lowest dialect that signs the final SESSION_SETUP response, what anonymous, guest and unknown sessions answer (`unauthenticated_zero_key`, `sign_signature_errors`, `echo_checks_signing`, `tree_connect_signed_min_dialect`, `unknown_session_echoes_signature` and the statuses of odd requests), `encryption_nonce`, `encrypt_data`, `reject_unencrypted` |
 | `tree` | tree id scheme, strict server-name checking, accepted server names, `bare_share_names` |
 | `shares` | name, kind, srvsvc type, remark, listed, share flags and capabilities, maximal access for anonymous/guest/authenticated (null refuses), writable, volume (label, serial, file system, sizes, sector info, object id), security descriptor (`security_descriptor`, `directory_security_descriptor`, `root_security_descriptor`), SHI1005 flags |
-| `files` | file id schemes, dot entries, oplock level (fixed, when `oplocks` is absent), `oplocks` (`max_level`, `file_lease_states`, `directory_lease_states`, `send_breaks`, `ack_timeout_ms` and the grant rules), `hard_links`, `extended_attributes`, `security` (accounts with SIDs and groups, statuses, what read-only strips), `directory_temporary_name` (template, pid range), `durable_contexts_first`, `durable` (`v1`, `v2`, default and max timeout, `reconnect_status`), which create contexts are answered, default stream name, alignment, mode, named-pipe open attributes, `trim_empty_buffers`, and the sections `byte_range_locks`, `path_limits`, `create`, `query`, `alternate_name`, `notify`, `search`, `set_info` (see above) |
+| `homes` | the fields of a share with `path_template`, the guest's name and path, `list_position`, `other_accounts` (what another account's home answers) and `root_descriptor_account` (whose home the root descriptor was taken from: other accounts of `files.security` get their own SID and primary group in its place) |
+| `files` | file id schemes, dot entries, oplock level (fixed, when `oplocks` is absent), `oplocks` (`max_level`, `file_lease_states`, `directory_lease_states`, `send_breaks`, `ack_timeout_ms` and the grant rules), `hard_links`, `extended_attributes` (with `high_byte_sort_length`, how names with bytes above 0x7F sort), `security` (accounts with SIDs and groups, statuses, `create_descriptor_invalid_status`, what read-only strips), `directory_temporary_name` (template, pid range), `create_context_order`, `durable` (`v1`, `v2`, default and max timeout, `reconnect_status`, `duplicate_create_guid_status`), which create contexts are answered, default stream name, alignment, mode, named-pipe open attributes, `trim_empty_buffers`, and the sections `byte_range_locks`, `path_limits`, `create` (with `directory_refused_attributes`, `trailing_separator_status`), `query`, `alternate_name`, `notify`, `search`, `set_info` (see above) |
 | `pipes` | pipe names, service (srvsvc, wkssvc, generic, transcript, lsarpc, samr, svcctl, winreg) and RPC interfaces accepted at bind |
-| `rpc` | fragment sizes, association group, secondary address, bind rejection reasons, `rebind_nak`, fault codes, referent ids, WERROR codes, admin levels, `server_info_102`, `session_enum_status`, `server_disks`, `connection_enum`, `file_enum`, `wksta_user_enum`, `remote_tod`, `empty_read_wait_ms`, `directory` (account, primary, DNS and builtin domains with SIDs, accounts with RIDs, kinds, names, times and flags, well-known SIDs, domain password and lockout policy, anonymous and guest access, unmapped-name style, SAMR revision, highest opnums, page size, lookup and handle limits, bad-handle fault, statuses, `membership` (group attributes; the members themselves are each account's `members` RIDs or `member_sids`), `get_user_name`, `lookup_names3`, `netlogon_lookups` (a status or a fault)) |
+| `rpc` | fragment sizes, association group, secondary address, bind rejection reasons, `rebind_nak`, fault codes, referent ids, WERROR codes, admin levels, `share_level_2`, `share_enum` (`sticky`, `resume`, `level_501`, `level_502_uses`, `level_501_missing_werror`), `server_info_102`, `session_enum_status`, `server_disks`, `connection_enum`, `file_enum`, `wksta_user_enum`, `remote_tod`, `empty_read_wait_ms`, `directory` (account, primary, DNS and builtin domains with SIDs, accounts with RIDs, kinds, names, times and flags, well-known SIDs, domain password and lockout policy, anonymous and guest access, unmapped-name style, SAMR revision, highest opnums, page size, lookup and handle limits, bad-handle fault, statuses, `numbered_sid_domains` (domains whose SIDs are named by their number), `domain_info.modified_count_is_time`, `membership` (group attributes; the members themselves are each account's `members` RIDs or `member_sids`), accounts' `unnamed`, `null_home_drive`, `get_user_name`, `lookup_names3`, `netlogon_lookups` (a status or a fault), `policy_access`, `samr_write_refusal`, `privileges` (the list with LUIDs and display names, how many are enumerated, the accounts and their privileges, `system_access`, `account_access`, `policy_security`)) |
 | `rpc.administrators` | principals with administrator rights in `svcctl` and `winreg` |
 | `rpc.services` | highest opnum and faulted ones, handle attributes, bad-handle fault, handles per pipe, `codes` (`stop_inactive: 0` answers success), `manager_access` and `service_access` per role, database names, default account, whether `pcbBytesNeeded` echoes the buffer size, whether enumeration ignores its filters, `path_variables`, `start` (foreign status, running controls, handler wait), `services` (name, display name, types, start type, error control, command line, account, state, exit code, controls, pid, group, dependencies, description, start status) |
 | `rpc.registry` | highest opnum and faulted ones, handles, bad-handle fault, version, how name lengths count (`max_subkey_length`, `max_value_name_length`), security descriptor length, `codes`, predefined keys that open, `access` per role, `save_status`, `sorted_subkeys`, `keys` (path, class, values, `user_access`) |
@@ -402,21 +416,39 @@ run is in `tests/fixtures/captured-samba-4.22.11/PROVENANCE.md`). The replay tes
 captured bytes to the engine with the captured persona and compare status and body; what varies
 per run (times, ids, free space, the numbers of temporary names) is masked.
 
-* `tests/captured_behaviour.rs`: `behaviour/reference.json` and `session2.json`, 218 cases:
+* `tests/captured_behaviour.rs`: `behaviour/reference.json`, `session2.json`, `session3.json`
+  and `homes.json`, 262 cases, 10715 answers:
   byte-range locks, `CREATE`, `QUERY_INFO`, security descriptors, short names, `CHANGE_NOTIFY`,
   search patterns, path lengths, IOCTLs, copies, `SET_INFO`, tree paths, malformed requests,
   share modes, oplocks, leases, breaks, durable handles and reconnects, hard links, extended
-  attributes, `MAXIMUM_ALLOWED`, NDR64 binds. What differs is listed in `KNOWN_DIFFERENCES`.
+  attributes, `MAXIMUM_ALLOWED`, NDR64 binds, renames into oneself and across pending
+  deletion, conflicts through a second hard link, `CREATE` context order, deny entries. Six
+  answers differ (`KNOWN_DIFFERENCES`: default ACL inheritance).
 * `tests/captured_logon.rs`: 21 NTLM and SPNEGO logons (with `rsh-proto-ntlm`'s captured
-  acceptor answers) and 55 sessions of signed and unsigned requests.
-* `tests/captured_rpc.rs`: `lsarpc`, `samr`, `srvsvc`, `wkssvc` and `spoolss` calls, 15 cases.
-* `tests/captured_smb1.rs`: 11 SMB1 conversations with a reference that has
-  `server min protocol = NT1`, against `persona.yaml` under the `persona-smb1.yaml` overlay.
+  acceptor answers) and 55 sessions of signed and unsigned requests (520 requests). What
+  `smbd` turns away at logon is checked in `rsh-proto-ntlm` (`refusals.json`); this engine
+  answers those 67 cases with the same statuses when driven over the network (by hand).
+* `tests/captured_rpc.rs`: `lsarpc`, `samr`, `srvsvc`, `wkssvc`, `spoolss` and `winreg` calls,
+  `behaviour/rpc.json` and `rpc_admin.json`, 26 cases, 494 answers.
+* `tests/captured_smb1.rs`: `smb1.json`, `smb1_2.json` and `smb1_sec.json`, 21 SMB1
+  conversations, 416 answers, with a reference that has `server min protocol = NT1`, against
+  `persona.yaml` under the `persona-smb1.yaml` overlay. Four answers differ (operations not
+  served, below).
 * `tests/captured_samba.rs`: the lab's 115 SMB probes, byte for byte.
-* By hand, against reference and candidate (`examples/lab_candidate.rs`): `smbclient` and
-  `rpcclient`, impacket 0.12.0's example scripts, nmap's `smb-*` scripts, enum4linux-ng 1.3.4
-  and NetExec 1.4.0 print the same, except times, random names, volume sizes, transfer rates,
-  MAC addresses, the order of some lines and the home share's files (below).
+* By hand, against reference and candidate (`examples/lab_candidate.rs`): `smbclient`,
+  impacket 0.12.0's example scripts, nmap's `smb-*` scripts, enum4linux-ng 1.3.4 and NetExec
+  1.4.0 print the same, except times, random names, volume sizes, transfer rates, MAC
+  addresses, the order of some lines, the home share's files and the attribute of a symbolic
+  link (below). enum4linux-ng and NetExec were last run before the third behaviour session.
+* `rpcclient` 4.22.11, 113 commands as a user and anonymously: `srvinfo`, share
+  enumeration (`netshareenum`, `netshareenumall`, `netshareenum 2`/`502`), `netsharegetinfo`,
+  the other `net*` queries, the `enum*`, `query*`, `samlookup*` and `lookupdomain` SAMR
+  commands, `createdomuser`, `setuserinfo2`, `deletedomuser`, `getusrdompwinfo`, `lsaquery`,
+  `lsaenumsid`, `enumprivs`, `getdispname`, the `lsaenum*`, `lsalookupprivvalue`,
+  `lsaquerysecobj`, `lsagetusername`, `lookupsids`, `lookupnames`, `enumtrust`,
+  `enumdrivers`, the `wkssvc_*` commands, `winreg_enumkey HKLM` and others print the same
+  apart from instance values (times, the SID, the modification count). Nine differ, all for
+  operations or pipes that are not served (below). The run is by hand, not a test.
 
 NDR64: smbd 4.22.11 refuses a presentation context that offers only NDR64, and so does the
 engine.
@@ -539,12 +571,24 @@ Against the Samba reference (`KNOWN_DIFFERENCES` in the replay tests, and the co
   `TRANS2_CREATE_DIRECTORY` are not served.
 * `srvsvc` and `wkssvc` operations that are not served answer `op_rng_error`; smbd answers a
   malformed call of most of them with `rpc_x_bad_stub_data`.
-* Printers: only the empty enumeration of the captured `spoolss` transcript.
+* Printers: only the empty enumeration of the captured `spoolss` transcript (`enumports` and
+  `getprinter` differ).
+* RPC the reference answers and the engine does not: `epmapper` answers only its recorded
+  calls (`epmmap` and `epmlookup` fault); `dssetup` on the `lsarpc` pipe (`dsroledominfo`) is
+  not bound; the `eventlog`, `FssagentRpc`, `ntsvcs`, `mdssvc` and `initshutdown` pipes do not
+  open; `srvsvc` `NetprNameValidate` and `NetrpGetFileSecurity` are faulted.
+* The home shares `NetrShareEnum` lists on the reference depend on which of its long-lived
+  RPC workers answers: after another user connected, an anonymous session can see that user's
+  home share instead of `nobody`'s. The engine lists the caller's own.
+* A symbolic link `smbclient` creates in a share root is listed with attributes `Ar` by smbd
+  and `A` by the engine; not examined.
+* The order of the entries of a stored descriptor follows a POSIX ACL, sorted by uid and gid;
+  the engine takes the last sub-authority of a SID for the number, which is right only where a
+  SID ends in the account's uid or gid (not for domain accounts, whose SIDs end in a RID).
 * Not captured, so assumed or left out: access checks of `FSCTL_SET_COMPRESSION` and reparse
   points; `SET_COMPRESSION` with input; notify records seen from above a renamed or moved
-  directory; changes to named streams (nothing is notified); `FSCTL_SET_ZERO_DATA` over a range
-  another open has locked (answered as a write is, `FILE_LOCK_CONFLICT`); named streams with
-  the Samba persona; encryption the reference does not require by itself; pending pipe reads.
+  directory; changes to named streams (nothing is notified); named streams with the Samba
+  persona; encryption the reference does not require by itself; pending pipe reads.
 
 In the engine:
 
@@ -584,8 +628,8 @@ In the engine:
   `SmbHost`.
 * RPC: only NDR32. Native `lsarpc` / `samr` cover the operations listed above and fault every
   other opnum with `fault_unimplemented` (among them `SamrQueryInformationGroup`/`Alias`,
-  account and policy changes, and the netlogon secure channel). Context handles are not tied to
-  the access they were opened with.
+  account and policy changes other than the two refused ones, and the netlogon secure
+  channel). Context handles are not tied to the access they were opened with.
 
 ## Tests
 

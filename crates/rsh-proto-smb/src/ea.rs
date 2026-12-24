@@ -159,6 +159,13 @@ impl EaList {
         Ok(())
     }
 
+    /// Whether an attribute of this name is in the list.
+    pub(crate) fn has(&self, name: &[u8]) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.name.eq_ignore_ascii_case(name))
+    }
+
     /// What the list costs against the persona's limit.
     fn stored_bytes(&self, p: &EaPersona) -> u64 {
         let pad = |n: usize| n.div_ceil(4) as u64 * 4;
@@ -177,11 +184,17 @@ impl EaList {
             return;
         }
         let first = self.first.clone();
+        let high = usize::from(p.high_byte_sort_length.max(1));
+        let length = |name: &[u8]| {
+            name.iter().fold(0usize, |n, b| {
+                n.saturating_add(if *b < 0x80 { 1 } else { high })
+            })
+        };
         self.entries.sort_by(|a, b| {
             let head = |e: &Ea| first.as_ref() != Some(&e.name);
             head(a)
                 .cmp(&head(b))
-                .then(a.name.len().cmp(&b.name.len()))
+                .then(length(&a.name).cmp(&length(&b.name)))
                 .then(a.name.cmp(&b.name))
         });
     }
@@ -231,6 +244,7 @@ mod tests {
             protected_names: vec!["DOSATTRIB".into()],
             protected_prefixes: vec!["DosStream.".into()],
             sort_by_name_after_first: true,
+            high_byte_sort_length: 2,
             bad_name_status: 0x8000_0013,
             list_too_large_status: 0xC000_007F,
             none_status: 0xC000_0052,

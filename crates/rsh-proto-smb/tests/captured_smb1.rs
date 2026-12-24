@@ -1,6 +1,7 @@
 //! Replays the SMB1 conversations recorded against the lab reference started with
-//! `server min protocol = NT1` (`behaviour/smb1.json`, PROVENANCE.md) and compares the
-//! engine's answers, serving the captured persona with the `persona-smb1.yaml` overlay.
+//! `server min protocol = NT1` (`behaviour/smb1.json`, `smb1_2.json` and `smb1_sec.json`,
+//! PROVENANCE.md) and compares the engine's answers, serving the captured persona with the
+//! `persona-smb1.yaml` overlay.
 //!
 //! What a server draws for itself (times, ids, free space, the NTLM exchange) is masked;
 //! steps that are known to differ are listed, and the test fails when one of them starts to
@@ -11,7 +12,7 @@ mod common;
 #[path = "../examples/support/captured.rs"]
 mod captured;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,8 +21,9 @@ use rsh_base::{
     AuthDecision, CapturedCredential, CapturedSecret, ConnInfo, Env, Mechanism, TestEnv,
     TokenExchange, TokenExchangeFactory, TokenStep,
 };
-use rsh_proto_smb::{SmbPersona, serve_connection};
+use rsh_proto_smb::{SmbError, SmbPersona, SmbSummary, serve_connection};
 use serde::Deserialize;
+use tokio::task::JoinHandle;
 
 /// How long "nothing arrives" is waited for.
 const SILENCE: Duration = Duration::from_millis(150);
@@ -65,6 +67,9 @@ struct Case {
 #[derive(Deserialize)]
 struct Step {
     label: String,
+    /// The connection of the case the step was made on.
+    #[serde(default)]
+    conn: usize,
     cmd: u8,
     req: String,
     resp: Vec<String>,
@@ -178,9 +183,8 @@ fn without_blob(r: &[u8]) -> Vec<u8> {
     let len = usize::from(le16(r, 33 + 6));
     let at = 33 + 8 + 2;
     let mut out = r.get(..33).unwrap_or_default().to_vec();
-    // The AndX offset and the blob length follow from the blob.
-    out.extend([r[33], r[34], 0, 0]);
-    out.extend(r.get(37..39).unwrap_or_default());
+    // The AndX words and the action; the blob length follows from the blob.
+    out.extend(r.get(33..39).unwrap_or_default());
     // The strings after the blob; their padding follows the blob's length.
     let rest = r.get(at + len..).unwrap_or_default();
     let skip = usize::from((at + len) % 2 == 1);
@@ -250,6 +254,58 @@ fn mask_find(b: &mut [u8], (from, to): (usize, usize), level: u16) {
     }
 }
 
+/// The blocks of an answer: the command of each and where its `WordCount` is.
+fn blocks(command: u8, r: &[u8]) -> Vec<(u8, usize)> {
+    let mut out = vec![(command, 32)];
+    let (mut command, mut at) = (command, 32);
+    while matches!(command, 0x24 | 0x2E | 0x2F | 0x73 | 0x74 | 0x75 | 0xA2)
+        && r.get(at).is_some_and(|words| *words >= 2)
+    {
+        let next = r.get(at + 1).copied().unwrap_or(0xFF);
+        let offset = usize::from(le16(r, at + 3));
+        if next == 0xFF || offset <= at {
+            break;
+        }
+        (command, at) = (next, offset);
+        out.push((command, at));
+    }
+    out
+}
+
+/// A listing with its entries in name order: the reference lists what the case itself made in
+/// the order of its disk.
+fn sorted_entries(mut b: Vec<u8>) -> Vec<u8> {
+    if b.get(4) != Some(&0x32) || le32(&b, 5) != 0 || b.get(32) != Some(&10) {
+        return b;
+    }
+    let ((params, _), (from, to)) = trans_blocks(&b);
+    let mut entries = Vec::new();
+    let mut at = from;
+    while at + 94 <= to.min(b.len()) {
+        let next = le32(&b, at) as usize;
+        let end = if next == 0 { to } else { at + next };
+        entries.push(b.get(at..end.min(b.len())).unwrap_or_default().to_vec());
+        if next == 0 {
+            break;
+        }
+        at = end;
+    }
+    entries.sort_by_key(|e| e.get(94..).unwrap_or_default().to_vec());
+    let count = entries.len();
+    let mut data = Vec::new();
+    for (i, mut e) in entries.into_iter().enumerate() {
+        let next = if i + 1 == count { 0 } else { e.len() as u32 };
+        e[..4].copy_from_slice(&next.to_le_bytes());
+        data.extend(e);
+    }
+    if let Some(part) = b.get_mut(from..from + data.len()) {
+        part.copy_from_slice(&data);
+    }
+    // LastNameOffset follows from the order.
+    zero(&mut b, params + 8, params + 10);
+    b
+}
+
 /// The answer to `request` with what a server draws for itself zeroed.
 fn masked(request: &[u8], resp: &[u8]) -> Vec<u8> {
     let command = request.get(4).copied().unwrap_or(0);
@@ -268,22 +324,24 @@ fn masked(request: &[u8], resp: &[u8]) -> Vec<u8> {
         return b;
     }
     let w = 33;
+    // The open of a file in each block of the answer: FID, and for a disk file its times and
+    // size on disk. Those of a pipe are the persona's.
+    for (of, words) in blocks(command, &b) {
+        if of == 0xA2 && b.get(words) == Some(&34) {
+            let w = words + 1;
+            zero(&mut b, w + 5, w + 7);
+            if le16(&b, w + 63) == 0 {
+                zero(&mut b, w + 11, w + 43);
+                zero(&mut b, w + 47, w + 55);
+            }
+        }
+    }
     match command {
         // Session key and server time.
         0x72 => {
             zero(&mut b, w + 15, w + 19);
             zero(&mut b, w + 23, w + 31);
         }
-        // Volume free space: andx offset only.
-        0x75 => zero(&mut b, w + 2, w + 4),
-        // FID, times and size on disk.
-        0xA2 => {
-            zero(&mut b, w + 2, w + 4);
-            zero(&mut b, w + 5, w + 7);
-            zero(&mut b, w + 11, w + 43);
-            zero(&mut b, w + 47, w + 55);
-        }
-        0x2E | 0x2F | 0x74 => zero(&mut b, w + 2, w + 4),
         0x32 => {
             let ((pf, _), (df, dt)) = trans_blocks(&b);
             let sub = le16(request, 33 + 28);
@@ -319,20 +377,19 @@ fn masked(request: &[u8], resp: &[u8]) -> Vec<u8> {
             let ((_, _), (df, _)) = trans_blocks(&b);
             zero(&mut b, df + 20, df + 24);
         }
-        0x08 => {}
         _ => {}
     }
     b
 }
 
 /// The recorded request with the server's ids written where it held the reference's.
+#[derive(Default)]
 struct Ids {
     uid: HashMap<u16, u16>,
     tid: HashMap<u16, u16>,
-    handles: HashMap<usize, u16>,
 }
 
-fn request(ids: &Ids, step: &Step, user: &str) -> Vec<u8> {
+fn request(ids: &Ids, handles: &HashMap<usize, u16>, step: &Step, user: &str) -> Vec<u8> {
     let mut b = same_domain(unhex(&step.req));
     if step.cmd == 0x73 && step.label.ends_with("_1") {
         b = session_setup(&b, b"hello");
@@ -348,7 +405,7 @@ fn request(ids: &Ids, step: &Step, user: &str) -> Vec<u8> {
         b[24..26].copy_from_slice(&mine.to_le_bytes());
     }
     for (at, handle) in &step.subs {
-        if let Some(mine) = ids.handles.get(handle)
+        if let Some(mine) = handles.get(handle)
             && let Some(part) = b.get_mut(*at..at + 2)
         {
             part.copy_from_slice(&mine.to_le_bytes());
@@ -373,32 +430,54 @@ fn session_setup(old: &[u8], token: &[u8]) -> Vec<u8> {
     b
 }
 
+/// Cases whose directory holds what they made themselves, listed in the reference's disk
+/// order.
+const OWN_LISTINGS: &[&str] = &[
+    "wildcard_delete",
+    "find_attributes",
+    "open_file_delete",
+    "read_only_delete",
+    "delete_pending",
+    "rename_into_itself",
+];
+
+struct Peer {
+    client: Client,
+    task: JoinHandle<Result<SmbSummary, SmbError>>,
+    ids: Ids,
+}
+
 async fn run(case: &Case, persona: Arc<SmbPersona>, met: &mut Vec<usize>) -> Vec<String> {
     let env: Arc<dyn Env> = Arc::new(TestEnv::default());
     let handler = captured::handler_with(Arc::new(Factory), None).unwrap_or_else(|e| panic!("{e}"));
-    let (near, far) = tokio::io::duplex(1 << 21);
-    let task = tokio::spawn(serve_connection(
-        far,
-        ConnInfo::for_test(),
-        persona,
-        handler,
-        env,
-    ));
-    let mut client = Client::new(near);
     let user = match case.case.as_str() {
         "session_denied" => "reject:jsmith",
         "session_guest" => "reject:nobody-here",
         "session_mlopez" => "user:mlopez",
         _ => "user:jsmith",
     };
-    let mut ids = Ids {
-        uid: HashMap::new(),
-        tid: HashMap::new(),
-        handles: HashMap::new(),
-    };
+    let mut peers: BTreeMap<usize, Peer> = BTreeMap::new();
+    let mut handles = HashMap::new();
+    let own_listing = OWN_LISTINGS.contains(&case.case.as_str());
     let mut failures = Vec::new();
     for step in &case.steps {
-        let sent = request(&ids, step, user);
+        let peer = peers.entry(step.conn).or_insert_with(|| {
+            let (near, far) = tokio::io::duplex(1 << 21);
+            let task = tokio::spawn(serve_connection(
+                far,
+                ConnInfo::for_test(),
+                persona.clone(),
+                handler.clone(),
+                env.clone(),
+            ));
+            Peer {
+                client: Client::new(near),
+                task,
+                ids: Ids::default(),
+            }
+        });
+        let Peer { client, ids, .. } = peer;
+        let sent = request(ids, &handles, step, user);
         client.send_frame(&sent).await;
         let mut got = Vec::new();
         for _ in 0..step.resp.len() {
@@ -422,16 +501,24 @@ async fn run(case: &Case, persona: Arc<SmbPersona>, met: &mut Vec<usize>) -> Vec
             }
             for (at, handle) in &step.new {
                 if le32(mine, 5) == 0 {
-                    ids.handles.insert(*handle, le16(mine, *at));
+                    handles.insert(*handle, le16(mine, *at));
                 }
             }
         }
+        let normal = |answer: &[u8]| {
+            let answer = masked(&sent, answer);
+            if own_listing {
+                sorted_entries(answer)
+            } else {
+                answer
+            }
+        };
         let want: Vec<Vec<u8>> = step
             .resp
             .iter()
-            .map(|h| masked(&sent, &same_domain(unhex(h))))
+            .map(|h| normal(&same_domain(unhex(h))))
             .collect();
-        let have: Vec<Vec<u8>> = got.iter().map(|r| masked(&sent, r)).collect();
+        let have: Vec<Vec<u8>> = got.iter().map(|r| normal(r)).collect();
         let known = KNOWN_DIFFERENCES
             .iter()
             .position(|(c, l, _)| *c == case.case && *l == step.label);
@@ -454,16 +541,26 @@ async fn run(case: &Case, persona: Arc<SmbPersona>, met: &mut Vec<usize>) -> Vec
             _ => {}
         }
     }
-    drop(client);
-    let _ = tokio::time::timeout(PATIENCE, task).await;
+    for (_, peer) in peers {
+        drop(peer.client);
+        let _ = tokio::time::timeout(PATIENCE, peer.task).await;
+    }
     failures
 }
 
 #[tokio::test]
 async fn the_engine_answers_smb1_as_smbd_did() {
-    let path = captured::fixture_dir().join("behaviour/smb1.json");
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}"));
-    let fixture: Fixture = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}"));
+    let mut fixture = Fixture { cases: Vec::new() };
+    for name in [
+        "behaviour/smb1.json",
+        "behaviour/smb1_2.json",
+        "behaviour/smb1_sec.json",
+    ] {
+        let path = captured::fixture_dir().join(name);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}"));
+        let one: Fixture = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}"));
+        fixture.cases.extend(one.cases);
+    }
     let persona = Arc::new(persona());
     let mut failures = Vec::new();
     let mut met = Vec::new();
