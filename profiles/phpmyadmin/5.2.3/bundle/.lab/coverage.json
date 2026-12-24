@@ -1,0 +1,276 @@
+{
+  "probes": 754,
+  "requests": 903,
+  "methods": {
+    "DELETE": 1,
+    "FOO": 1,
+    "GET": 805,
+    "HEAD": 42,
+    "NONSENSE": 1,
+    "OPTIONS": 5,
+    "POST": 40,
+    "PROPFIND": 1,
+    "PUT": 2,
+    "TRACE": 3,
+    "\\x16\\x03\\x01\\x00\\x05\\x01\\x00\\x00\\x01\\x00": 1,
+    "get": 1
+  },
+  "distinct_paths": 200,
+  "status_classes": {
+    "2xx": 684,
+    "3xx": 48,
+    "4xx": 167
+  },
+  "request_anomalies": {
+    "asterisk-form-target": 1,
+    "missing-host": 1,
+    "missing-target": 1,
+    "non-http": 1,
+    "pipelined-data": 105,
+    "unparseable": 1,
+    "unusual-version": 1
+  },
+  "response_framing": {
+    "chunked": 183,
+    "closedelimited": 4,
+    "contentlength": 662,
+    "incomplete": 29,
+    "nobody": 21
+  },
+  "connection_outcomes": {
+    "fin by server": 285,
+    "open by none": 468,
+    "timeout by none": 1
+  },
+  "stateful_flows": 20,
+  "families": [
+    {
+      "family": "absolute-uri",
+      "probes": [],
+      "compiled": 0
+    },
+    {
+      "family": "bad-framing",
+      "probes": [],
+      "compiled": 0
+    },
+    {
+      "family": "duplicate-header",
+      "probes": [],
+      "compiled": 0
+    },
+    {
+      "family": "invalid-method",
+      "probes": [
+        "phpmyadmin/foo-root",
+        "phpmyadmin/garbage-line",
+        "phpmyadmin/lowercase-method",
+        "phpmyadmin/propfind-root",
+        "phpmyadmin/tls-on-http"
+      ],
+      "compiled": 5
+    },
+    {
+      "family": "invalid-version",
+      "probes": [
+        "phpmyadmin/bad-version"
+      ],
+      "compiled": 1
+    },
+    {
+      "family": "missing-host",
+      "probes": [
+        "phpmyadmin/no-host"
+      ],
+      "compiled": 1
+    },
+    {
+      "family": "oversized-header",
+      "probes": [
+        "phpmyadmin/field-8100",
+        "phpmyadmin/field-8200",
+        "phpmyadmin/line-8100",
+        "phpmyadmin/line-8200",
+        "phpmyadmin/long-header",
+        "phpmyadmin/long-target"
+      ],
+      "compiled": 6
+    },
+    {
+      "family": "pipelining",
+      "probes": [
+        "phpmyadmin/fail-admin",
+        "phpmyadmin/fail-bad-token",
+        "phpmyadmin/fail-bare",
+        "phpmyadmin/fail-cookie-alone",
+        "phpmyadmin/fail-cookie-order",
+        "phpmyadmin/fail-eight",
+        "phpmyadmin/fail-empty-password",
+        "phpmyadmin/fail-empty-user",
+        "phpmyadmin/fail-index-php",
+        "phpmyadmin/fail-no-cookie",
+        "phpmyadmin/fail-no-token",
+        "phpmyadmin/fail-quote",
+        "phpmyadmin/fail-root",
+        "phpmyadmin/fail-server-only",
+        "phpmyadmin/fail-server-two",
+        "phpmyadmin/fail-session-no-token",
+        "phpmyadmin/fail-short",
+        "phpmyadmin/fail-stale-cookie",
+        "phpmyadmin/fail-twelve",
+        "phpmyadmin/fail-twice",
+        "phpmyadmin/favicon-if-modified-since",
+        "phpmyadmin/favicon-if-none-match",
+        "phpmyadmin/jquery-if-modified-since",
+        "phpmyadmin/jquery-if-none-match",
+        "phpmyadmin/pipelined",
+        "phpmyadmin/readme-if-modified-since",
+        "phpmyadmin/readme-if-none-match",
+        "phpmyadmin/requests-on-one-connection",
+        "phpmyadmin/root-revisit",
+        "phpmyadmin/theme-css-if-modified-since",
+        "phpmyadmin/theme-css-if-none-match",
+        "phpmyadmin/tls-fail-admin",
+        "phpmyadmin/tls-fail-bare",
+        "phpmyadmin/tls-fail-cookie-alone",
+        "phpmyadmin/tls-fail-cookie-order",
+        "phpmyadmin/tls-fail-eight",
+        "phpmyadmin/tls-fail-empty-password",
+        "phpmyadmin/tls-fail-empty-user",
+        "phpmyadmin/tls-fail-index-php",
+        "phpmyadmin/tls-fail-no-cookie",
+        "phpmyadmin/tls-fail-no-token",
+        "phpmyadmin/tls-fail-root",
+        "phpmyadmin/tls-fail-server-only",
+        "phpmyadmin/tls-fail-short",
+        "phpmyadmin/tls-fail-stale-cookie",
+        "phpmyadmin/tls-fail-twelve",
+        "phpmyadmin/tls-root-revisit"
+      ],
+      "compiled": 38
+    },
+    {
+      "family": "slow-or-partial",
+      "probes": [
+        "phpmyadmin/idle-partial"
+      ],
+      "compiled": 1
+    },
+    {
+      "family": "unknown-header-family",
+      "probes": [],
+      "compiled": 0
+    },
+    {
+      "family": "unknown-method-family",
+      "probes": [
+        "phpmyadmin/delete-root",
+        "phpmyadmin/foo-root",
+        "phpmyadmin/options-missing",
+        "phpmyadmin/options-root",
+        "phpmyadmin/options-star",
+        "phpmyadmin/post-root-empty",
+        "phpmyadmin/post-root-junk",
+        "phpmyadmin/propfind-root",
+        "phpmyadmin/put-missing",
+        "phpmyadmin/put-root",
+        "phpmyadmin/trace-missing",
+        "phpmyadmin/trace-root"
+      ],
+      "compiled": 12
+    },
+    {
+      "family": "unknown-path-family",
+      "probes": [
+        "phpmyadmin/absent-actuator-health",
+        "phpmyadmin/absent-admin",
+        "phpmyadmin/absent-api-index-php",
+        "phpmyadmin/absent-backup-sql",
+        "phpmyadmin/absent-boaform-admin-formlogin",
+        "phpmyadmin/absent-cgi-bin",
+        "phpmyadmin/absent-config-inc-php",
+        "phpmyadmin/absent-config-inc-php-bak",
+        "phpmyadmin/absent-config-inc-php-c",
+        "phpmyadmin/absent-dbadmin",
+        "phpmyadmin/absent-dump-sql",
+        "phpmyadmin/absent-env",
+        "phpmyadmin/absent-git-config",
+        "phpmyadmin/absent-hnap1",
+        "phpmyadmin/absent-manager-html",
+        "phpmyadmin/absent-mysql",
+        "phpmyadmin/absent-phpinfo-php",
+        "phpmyadmin/absent-phpmyadmin",
+        "phpmyadmin/absent-phpmyadmin-b",
+        "phpmyadmin/absent-phpmyadmin-c",
+        "phpmyadmin/absent-phpmyadmin-index-php",
+        "phpmyadmin/absent-phpmyadmin-scripts-setup-php",
+        "phpmyadmin/absent-pma",
+        "phpmyadmin/absent-scripts-setup-php",
+        "phpmyadmin/absent-server-info",
+        "phpmyadmin/absent-setup",
+        "phpmyadmin/absent-setup-b",
+        "phpmyadmin/absent-setup-index-php",
+        "phpmyadmin/absent-vendor-phpunit-phpunit-src-util-php-eval-stdin-php",
+        "phpmyadmin/absent-wp-login-php",
+        "phpmyadmin/absent-xmlrpc-php",
+        "phpmyadmin/iphost-0-missing",
+        "phpmyadmin/iphost-1-missing",
+        "phpmyadmin/localhost-missing",
+        "phpmyadmin/missing-absent-conn",
+        "phpmyadmin/missing-deep",
+        "phpmyadmin/missing-dir-10-ka",
+        "phpmyadmin/missing-dir-10-no-conn",
+        "phpmyadmin/missing-dir-8",
+        "phpmyadmin/missing-gzip",
+        "phpmyadmin/missing-head",
+        "phpmyadmin/missing-head-ka",
+        "phpmyadmin/missing-html-8",
+        "phpmyadmin/missing-html-8-ka",
+        "phpmyadmin/missing-html-8-no-conn",
+        "phpmyadmin/missing-ka",
+        "phpmyadmin/missing-php-10",
+        "phpmyadmin/missing-php-10-ka",
+        "phpmyadmin/missing-php-10-no-conn",
+        "phpmyadmin/missing-php-12-ka",
+        "phpmyadmin/missing-php-12-no-conn",
+        "phpmyadmin/missing-php-8",
+        "phpmyadmin/missing-plain-10",
+        "phpmyadmin/missing-plain-12",
+        "phpmyadmin/missing-plain-12-ka",
+        "phpmyadmin/missing-plain-12-no-conn",
+        "phpmyadmin/missing-plain-8",
+        "phpmyadmin/missing-plain-8-ka",
+        "phpmyadmin/missing-plain-8-no-conn",
+        "phpmyadmin/missing-png-6",
+        "phpmyadmin/missing-post",
+        "phpmyadmin/missing-query",
+        "phpmyadmin/missing-query-10-ka",
+        "phpmyadmin/missing-query-10-no-conn",
+        "phpmyadmin/missing-query-12-ka",
+        "phpmyadmin/missing-query-12-no-conn",
+        "phpmyadmin/missing-query-8-ka",
+        "phpmyadmin/missing-query-8-no-conn",
+        "phpmyadmin/missing-ten",
+        "phpmyadmin/missing-txt-8",
+        "phpmyadmin/missing-txt-8-ka",
+        "phpmyadmin/missing-txt-8-no-conn"
+      ],
+      "compiled": 72
+    }
+  ],
+  "tiers": {
+    "class": 25,
+    "exact": 688,
+    "failed": 9,
+    "parametric": 30,
+    "policy": 2
+  },
+  "exact_share": 0.9234899328859061,
+  "generalised_share": 0.0738255033557047,
+  "missing": [
+    "absolute-uri",
+    "bad-framing",
+    "duplicate-header",
+    "unknown-header-family"
+  ]
+}

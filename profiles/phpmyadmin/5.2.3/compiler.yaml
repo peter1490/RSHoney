@@ -1,0 +1,22 @@
+# Compiler configuration for phpMyAdmin 5.2.3 (lab reference phpmyadmin-5.2.3, variant A).
+# Identity fields the target definition does not carry. They are metadata of the bundle,
+# never served: vendor is the publisher of the pinned image, build is the image reference
+# the captures were taken from (lab/refs/phpmyadmin-5.2.3/a/target.yaml, product.image).
+profile:
+  id: phpmyadmin-5.2.3
+  vendor: phpMyAdmin (official Docker image)
+  name: phpMyAdmin
+  version: 5.2.3
+  build: phpmyadmin:5.2.3-apache@sha256:71ef851deb993e6afa458affe78990e7326cd5fdd5fae2d283121a0d5d26fc65
+  platform: linux
+# The TLS persona captured for this product (profiles/tls/), named in the https surface.
+tls_persona: phpmyadmin/5.2.3
+# A request whose form no capture holds is answered like this captured one, and counted as a miss.
+# It is a missing path asked without a Connection header, so a miss keeps the connection as Apache
+# does (a `close` form here ended every pipeline and keep-alive client at its first unknown path).
+# It was captured in clear: over TLS its footer still says `Port 80`.
+miss:
+  answer: phpmyadmin/missing-plain-8-no-conn
+# Failed logins write the user name back; the words a probe writes as they are (root, admin)
+# compile as the same echo a drawn name shows.
+echo_written_values: true

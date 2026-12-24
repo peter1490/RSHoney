@@ -1,0 +1,586 @@
+{
+  "schema": "rsh-lab/capture@1",
+  "capture_id": "phpmyadmin-5.2.3-A-immediate-20261224T014125Z-ab50",
+  "created_at": "2026-12-24T01:41:25Z",
+  "tool": "rsh-lab 0.1.0",
+  "condition": {
+    "kind": "immediate",
+    "label": "immediate"
+  },
+  "target": {
+    "ref": "phpmyadmin-5.2.3",
+    "variant": "A",
+    "description": "phpMyAdmin 5.2.3 with MariaDB 11.8.10, persona northwind (https://db.northwind-trading.example)",
+    "product": {
+      "config": "image defaults (cookie authentication, one server); TLS virtual host and ServerName added by conf/tls.conf",
+      "database": "mariadb:11.8.10-noble@sha256:2b25eed044d8a905fc485627cd479a424b44561ae5f5a39b63cc3e89edbb20d8",
+      "deployment": {
+        "certificate_file": "lab/out/certs/northwind/db/cert.pem",
+        "compose": "lab/refs/phpmyadmin-5.2.3/compose.yaml",
+        "init_sql": "lab/refs/phpmyadmin-5.2.3/initdb/northwind/10-seed.sql",
+        "internal_http": "web-a:80",
+        "internal_https": "web-a:443",
+        "network": "rshlab-phpmyadmin-5-2-3_lab",
+        "published_via": "socat gateway; the server sees every client as the gateway address",
+        "restart": [
+          "docker",
+          "restart",
+          "rshlab-phpmyadmin-5-2-3-web-a-1"
+        ],
+        "restart_settle_ms": 3000,
+        "service": "web-a"
+      },
+      "image": "phpmyadmin:5.2.3-apache@sha256:71ef851deb993e6afa458affe78990e7326cd5fdd5fae2d283121a0d5d26fc65",
+      "name": "phpmyadmin",
+      "server_header": "Apache/2.4.72 (Debian)",
+      "version": "5.2.3",
+      "version_env": "VERSION",
+      "x_powered_by": "PHP/8.3.38"
+    },
+    "host": "db.northwind-trading.example",
+    "services": {
+      "http": {
+        "host": "127.0.0.1",
+        "port": 18310
+      },
+      "https": {
+        "host": "127.0.0.1",
+        "port": 18311,
+        "sni": "db.northwind-trading.example"
+      }
+    },
+    "facts": {
+      "addresses.client_seen_by_server": [
+        "10.231.31.2"
+      ],
+      "addresses.database": [
+        "10.231.31.20"
+      ],
+      "addresses.server": [
+        "10.231.31.10"
+      ],
+      "database_host": [
+        "db01.northwind-trading.example"
+      ],
+      "domain": [
+        "northwind-trading.example"
+      ],
+      "fqdn": [
+        "nwt-pma01.northwind-trading.example"
+      ],
+      "hostname": [
+        "nwt-pma01"
+      ],
+      "organisation": [
+        "Northwind Trading Ltd"
+      ],
+      "server_name": [
+        "db.northwind-trading.example"
+      ],
+      "tls.c": [
+        "GB"
+      ],
+      "tls.cn": [
+        "db.northwind-trading.example"
+      ],
+      "tls.l": [
+        "London"
+      ],
+      "tls.o": [
+        "Northwind Trading Ltd"
+      ],
+      "tls.san": [
+        "db.northwind-trading.example"
+      ]
+    }
+  },
+  "running": {
+    "name": "phpmyadmin:5.2.3-apache@sha256:71ef851deb993e6afa458affe78990e7326cd5fdd5fae2d283121a0d5d26fc65",
+    "id": "sha256:71ef851deb993e6afa458affe78990e7326cd5fdd5fae2d283121a0d5d26fc65",
+    "repo_digests": [
+      "phpmyadmin@sha256:71ef851deb993e6afa458affe78990e7326cd5fdd5fae2d283121a0d5d26fc65"
+    ],
+    "version": "5.2.3"
+  },
+  "corpus": {
+    "set": "phpmyadmin-holdout",
+    "version": 1,
+    "sha256": "ab6593e054fcccc8245797427f9bca55a50d839b13171a147dcdda33c18d2916",
+    "held_out": true
+  },
+  "reps": 5,
+  "interval_ms": 0,
+  "client": {
+    "tls": {
+      "versions": [],
+      "cipher_suites": [],
+      "alpn": [],
+      "sni": null,
+      "no_sni": false
+    }
+  },
+  "probes": [
+    {
+      "id": "pma-index",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "pma-index",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "mysqladmin-head",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "mysqladmin-head",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "phpmyadmin2",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "phpmyadmin2",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "route-variables",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "route-variables",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "route-structure-is",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "route-structure-is",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "lang-es-query",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "lang-es-query",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "root-no-cache",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "root-no-cache",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "root-dnt",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "root-dnt",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "css-plain",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "css-plain",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "readme-query-ka",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "readme-query-ka",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "changelog-head-ka",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "changelog-head-ka",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "favicon-ten-ka",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "favicon-ten-ka",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "robots-iphost",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "robots-iphost",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "package-ims",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "package-ims",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "readme-encoded",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "readme-encoded",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "changelog-dot",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "changelog-dot",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "index-double-slash",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "index-double-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-bak",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-bak",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-nested-php",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-nested-php",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-ten-ka",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-ten-ka",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "patch-root",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "patch-root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "search-root",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "search-root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "js-noslash-ten",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "js-noslash-ten",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "forbidden-img",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "forbidden-img",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "forbidden-composer",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "forbidden-composer",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "autoload-real",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "autoload-real",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "doc-glossary",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "doc-glossary",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "logo-left",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "logo-left",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "url-php-other",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "url-php-other",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "setup-servers",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "setup-servers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "fail-six",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "fail-six",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1,
+        3
+      ]
+    },
+    {
+      "id": "fail-sixteen",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "fail-sixteen",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1,
+        3
+      ]
+    },
+    {
+      "id": "fail-written-user",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "fail-written-user",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1,
+        3
+      ]
+    },
+    {
+      "id": "post-without-get",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "post-without-get",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "tls-changelog-ten",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "tls-changelog-ten",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "tls-doc-head",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "tls-doc-head",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "tls-missing-asp",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "tls-missing-asp",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "tls-fail-ten",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "tls-fail-ten",
+      "transport": "tls",
+      "service": "https",
+      "recv_steps": [
+        1,
+        3
+      ]
+    }
+  ],
+  "skipped": [],
+  "runs": 190
+}
