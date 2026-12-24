@@ -396,8 +396,10 @@ impl Conn {
             return;
         }
         let schema = store.schema();
+        // Each attribute once, however many changes name it: all its values are read.
+        let mut resolved: HashSet<String> = HashSet::new();
         for name in attributes {
-            if schema.syntax(name) != Syntax::Dn {
+            if schema.syntax(name) != Syntax::Dn || !resolved.insert(schema.canonical(name)) {
                 continue;
             }
             let values: Vec<Vec<u8>> = values_of(e, schema, name)
@@ -495,6 +497,9 @@ impl Conn {
         let schema = store.schema();
         let own = before.or(after).map(|e| e.ndn.clone());
         let mut changed: Vec<Entry> = Vec::new();
+        // The updates made: a value that names the same entry again (spelled otherwise)
+        // does not read that entry's values again.
+        let mut made: HashSet<(String, String, bool, bool)> = HashSet::new();
         // Changes the entry named by `dn`: `attribute` loses `old` and gains `new`.
         let mut update = |dn_text: &[u8], attribute: &str, old: Option<&str>, new: Option<&str>| {
             let Ok(ndn) = schema.normalize_dn(dn_text) else {
@@ -519,6 +524,9 @@ impl Conn {
             let Some(e) = changed.get_mut(at) else {
                 return;
             };
+            if !made.insert((ndn, attribute.to_owned(), old.is_some(), new.is_some())) {
+                return;
+            }
             let normal = |v: &[u8]| schema.normalize_dn(v).ok();
             let gone = old.and_then(|d| normal(d.as_bytes()));
             let mut values = values_of(e, schema, attribute);

@@ -445,6 +445,8 @@ pub struct Schema {
     attrs: Vec<AttributeTypeDef>,
     /// Lower-cased name, alias or OID → index into `attrs`.
     by_name: HashMap<String, usize>,
+    /// The length of the longest key of `by_name`.
+    longest_name: usize,
     /// Lower-cased rule OID or name → kind.
     rules: HashMap<String, RuleKind>,
     rules_by_ia5: HashMap<String, bool>,
@@ -595,7 +597,9 @@ impl Schema {
                 next = s.sup.as_deref();
             }
         }
+        let longest_name = by_name.keys().map(String::len).max().unwrap_or_default();
         Ok(Schema {
+            longest_name,
             default_syntax: d.default_syntax,
             attrs: d.attributes.clone(),
             by_name,
@@ -849,6 +853,15 @@ impl Schema {
 
     /// Definition of attribute `desc` (options ignored, case-insensitive).
     pub fn attr(&self, desc: &str) -> Option<&AttributeTypeDef> {
+        // A type longer than every listed one is not listed. Saying so must not cost its
+        // length: a write asks once per value, and the sender chooses both.
+        let head = desc
+            .as_bytes()
+            .get(..=self.longest_name)
+            .unwrap_or(desc.as_bytes());
+        if head.len() > self.longest_name && !head.contains(&b';') {
+            return None;
+        }
         self.by_name
             .get(&base_name(desc))
             .and_then(|&i| self.attrs.get(i))
@@ -1012,8 +1025,23 @@ impl Schema {
     /// value of that syntax. Used for equality and index keys. An objectClass value naming
     /// a class of the schema (by name, alias or OID) takes that class's one form.
     pub fn normalize(&self, desc: &str, v: &[u8]) -> Option<Vec<u8>> {
-        let key = self.canonical(desc);
-        self.normalize_value_of(&key, self.syntax(desc), v)
+        if self.attr(desc).is_some() {
+            let key = self.canonical(desc);
+            return self.normalize_value_of(&key, self.syntax(desc), v);
+        }
+        // An unlisted type: of its name only whether it is objectClass matters, so the
+        // name is not copied for every value of it.
+        let object_class = desc
+            .as_bytes()
+            .split_at_checked(OBJECT_CLASS_KEY.len())
+            .is_some_and(|(type_name, rest)| {
+                type_name.eq_ignore_ascii_case(OBJECT_CLASS_KEY.as_bytes())
+                    && rest.first().is_none_or(|b| *b == b';')
+            });
+        if object_class && let Some(class) = self.class_key(v) {
+            return Some(class);
+        }
+        self.normalize_syntax(self.default_syntax, v)
     }
 
     /// As [`Schema::normalize`] for the canonical key `key`, comparing under `syntax`.

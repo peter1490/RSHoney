@@ -11,6 +11,7 @@ use crate::persona::{ControlOp, ValueTest, WriteCheck};
 use crate::schema::{Schema, Syntax, parse_int};
 use crate::store::{DirectoryStore, Entry, IndexQuery};
 
+use super::computed::AttributeValues;
 use super::{Conn, lossy};
 
 /// A change of a request: the modify operation (0 add, 1 delete, 2 replace; an add request
@@ -37,10 +38,25 @@ pub(super) struct Checked<'a> {
     pub operation: ControlOp,
 }
 
-/// What one request has worked out about the values it is compared with, so that each scan
-/// and each normalisation is done once however many values the request writes.
+/// What one request has worked out about itself and the values it is compared with, so that
+/// each scan, replay and normalisation is done once however many changes and values the
+/// request holds.
 #[derive(Default)]
 struct Seen {
+    /// Per attribute of the request: whether a change deletes, and whether one does not.
+    operations: Option<HashMap<String, (bool, bool)>>,
+    /// The change of structural class the request's changes make, if any.
+    structural: Option<Option<(String, String)>>,
+    /// The attributes the request gives a value or names the entry by.
+    supplied: Option<HashSet<String>>,
+    /// The attributes the classes of the entry written allow, lower-cased.
+    allowed: Option<HashSet<String>>,
+    /// The classes of the entry written, lower-cased.
+    classes: Option<HashSet<Vec<u8>>>,
+    /// Per attribute: the number the first value of the entry written reads as.
+    numbers: HashMap<String, Option<Option<i64>>>,
+    /// Per membership and SID attribute: the last numbers of the SIDs of the entries named.
+    rids: HashMap<(String, String), HashSet<u32>>,
     /// Per attribute: the normalised values the entry written holds.
     own: HashMap<String, HashSet<Option<Vec<u8>>>>,
     /// Per attribute: the normalised values of the other entries the writer added or
@@ -51,6 +67,23 @@ struct Seen {
 /// The values of one attribute other entries hold: those of the writer's own added and
 /// changed entries, and of the stored ones (`None`: the store's index answers).
 type Held = (HashSet<Vec<u8>>, Option<HashSet<Vec<u8>>>);
+
+fn first_value<'e>(entry: &'e Entry, key: &str) -> Option<&'e [u8]> {
+    let value = entry.get(key)?.values.first()?;
+    Some(&*value.bytes)
+}
+
+impl Seen {
+    /// `None` when `entry` holds no value of `key`, else the number the first one reads as.
+    fn number(&mut self, entry: &Entry, key: &str) -> Option<Option<i64>> {
+        if let Some(known) = self.numbers.get(key) {
+            return *known;
+        }
+        let read = first_value(entry, key).map(database_int);
+        self.numbers.insert(key.to_owned(), read);
+        read
+    }
+}
 
 /// Where the DN starts in a `B:<count>:<hex>:<DN>` value.
 fn dn_binary(v: &[u8]) -> Option<&[u8]> {
@@ -101,7 +134,11 @@ fn is_time(v: &[u8]) -> bool {
 
 /// Whether a value and one of a rule's are the same number, or the same text but for case.
 fn same_listed(value: &[u8], listed: &[String]) -> bool {
-    let number = database_int(value);
+    same_as_listed(database_int(value), value, listed)
+}
+
+/// [`same_listed`] for a value already read as a `number`.
+fn same_as_listed(number: Option<i64>, value: &[u8], listed: &[String]) -> bool {
     listed.iter().any(|x| {
         number.is_some_and(|n| database_int(x.as_bytes()) == Some(n))
             || value.eq_ignore_ascii_case(x.as_bytes())
@@ -169,6 +206,10 @@ impl Conn {
         for (op, attribute) in changes {
             let name = lossy(&attribute.name);
             let key = schema.canonical(&name);
+            // What the schema partition says of the attribute, looked up once per change.
+            let definition = self
+                .class_table()
+                .values(key.split(';').next().unwrap_or_default());
             for check in &p.writes.checks {
                 if check.before_access != before_access
                     || !(check.operations.is_empty() || check.operations.contains(&on.operation))
@@ -204,12 +245,6 @@ impl Conn {
                     value: lossy(value),
                     other,
                 };
-                // Whether the request has a change of this attribute with such an operation.
-                let also = |wanted: &dyn Fn(i64) -> bool| {
-                    changes
-                        .iter()
-                        .any(|(o, a)| wanted(*o) && schema.canonical(&lossy(&a.name)) == key)
-                };
                 match &check.test {
                     ValueTest::Always => return Some(found(b"", String::new())),
                     ValueTest::Undefined => {
@@ -218,7 +253,9 @@ impl Conn {
                         }
                     }
                     ValueTest::NotInClass => {
-                        if *op != 1 && schema.is_known(&name) && !self.class_allows(on.entry, &name)
+                        if *op != 1
+                            && schema.is_known(&name)
+                            && !self.class_allows(on.entry, &mut seen, &name)
                         {
                             return Some(found(b"", String::new()));
                         }
@@ -229,12 +266,12 @@ impl Conn {
                         }
                     }
                     ValueTest::AddWithoutDelete => {
-                        if *op == 0 && !also(&|o| o == 1) {
+                        if *op == 0 && !Self::operations(schema, &mut seen, changes, &key).0 {
                             return Some(found(b"", String::new()));
                         }
                     }
                     ValueTest::DeleteWithoutAdd => {
-                        if *op == 1 && !also(&|o| o != 1) {
+                        if *op == 1 && !Self::operations(schema, &mut seen, changes, &key).1 {
                             return Some(found(b"", String::new()));
                         }
                     }
@@ -246,15 +283,18 @@ impl Conn {
                         }
                     }
                     ValueTest::StructuralChange => {
-                        if let Some((value, other)) = self.structural_change(on, changes) {
-                            return Some(found(value.as_bytes(), other));
+                        let changed = seen
+                            .structural
+                            .get_or_insert_with(|| self.structural_change(on, changes));
+                        if let Some((value, other)) = changed {
+                            return Some(found(value.as_bytes(), other.clone()));
                         }
                     }
                     ValueTest::NoStructuralClass
                     | ValueTest::UnrelatedClasses
                     | ValueTest::MissingMandatory { .. } => {
                         if let Some((value, other)) =
-                            self.classes_fail(on, &check.test, attribute, changes)
+                            self.classes_fail(on, &mut seen, &check.test, attribute, changes)
                         {
                             let mut failed = found(value.as_bytes(), other);
                             if matches!(check.test, ValueTest::MissingMandatory { .. }) {
@@ -290,7 +330,7 @@ impl Conn {
                         }
                         for v in &attribute.values {
                             if let Some((value, other)) =
-                                self.value_fails(on, &mut seen, &key, test, &v.0)
+                                self.value_fails(on, &mut seen, &key, definition, test, &v.0)
                             {
                                 return Some(found(&value, other));
                             }
@@ -361,6 +401,28 @@ impl Conn {
         winner.map(|(c, _)| c)
     }
 
+    /// Whether the request deletes values of `key`, and whether it also does anything else
+    /// with it.
+    fn operations(
+        schema: &Schema,
+        seen: &mut Seen,
+        changes: &[RequestChange<'_>],
+        key: &str,
+    ) -> (bool, bool) {
+        let all = seen.operations.get_or_insert_with(|| {
+            let mut all: HashMap<String, (bool, bool)> = HashMap::new();
+            for (op, attribute) in changes {
+                let of = all
+                    .entry(schema.canonical(&lossy(&attribute.name)))
+                    .or_default();
+                of.0 |= *op == 1;
+                of.1 |= *op != 1;
+            }
+            all
+        });
+        all.get(key).copied().unwrap_or_default()
+    }
+
     /// The classes before and after a modify, when the structural one differs: the new one
     /// and the old one.
     fn structural_change(
@@ -374,21 +436,45 @@ impl Conn {
             .get(crate::schema::OBJECT_CLASS_KEY)
             .map(|a| a.values.iter().map(|v| lossy(&v.bytes)).collect())
             .unwrap_or_default();
-        let mut after = before.clone();
+        // The classes in the order they were gathered, a deleted one left empty, and where
+        // each name stands: a delete costs what it names, not what was gathered.
+        let mut after: Vec<Option<String>> = Vec::new();
+        let mut places: HashMap<String, Vec<usize>> = HashMap::new();
+        let gather =
+            |after: &mut Vec<Option<String>>, places: &mut HashMap<_, Vec<_>>, c: String| {
+                places
+                    .entry(c.to_ascii_lowercase())
+                    .or_default()
+                    .push(after.len());
+                after.push(Some(c));
+            };
+        for c in &before {
+            gather(&mut after, &mut places, c.clone());
+        }
         for (op, attribute) in changes {
             if schema.canonical(&lossy(&attribute.name)) != crate::schema::OBJECT_CLASS_KEY {
                 continue;
             }
-            let values: Vec<String> = attribute.values.iter().map(|v| lossy(&v.0)).collect();
-            let listed = |c: &String| values.iter().any(|v| v.eq_ignore_ascii_case(c));
+            let values = attribute.values.iter().map(|v| lossy(&v.0));
+            if *op == 2 || (*op == 1 && attribute.values.is_empty()) {
+                after.clear();
+                places.clear();
+            }
             match op {
-                0 => after.extend(values),
-                1 if values.is_empty() => after.clear(),
-                1 => after.retain(|c| !listed(c)),
-                2 => after = values,
+                0 | 2 => values.for_each(|c| gather(&mut after, &mut places, c)),
+                1 => {
+                    for c in values {
+                        for at in places.remove(&c.to_ascii_lowercase()).unwrap_or_default() {
+                            if let Some(place) = after.get_mut(at) {
+                                *place = None;
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
+        let after: Vec<String> = after.into_iter().flatten().collect();
         let (old, new) = (self.deepest(&before)?, self.deepest(&after)?);
         (!old.eq_ignore_ascii_case(new)).then(|| (new.to_owned(), old.to_owned()))
     }
@@ -398,6 +484,7 @@ impl Conn {
     fn classes_fail(
         &self,
         on: &Checked<'_>,
+        seen: &mut Seen,
         test: &ValueTest,
         attribute: &PartialAttribute,
         changes: &[RequestChange<'_>],
@@ -422,23 +509,28 @@ impl Conn {
                     .map(|c| ((*c).to_owned(), winner.to_owned()))
             }
             ValueTest::MissingMandatory { supplied } => {
-                let mut present: HashSet<String> =
-                    supplied.iter().map(|a| schema.canonical(a)).collect();
-                present.extend(
-                    changes
+                let present = seen.supplied.get_or_insert_with(|| {
+                    let mut present: HashSet<String> = changes
                         .iter()
                         .filter(|(_, a)| !a.values.is_empty())
-                        .map(|(_, a)| schema.canonical(&lossy(&a.name))),
-                );
-                if let Ok(parsed) = schema.parse_dn(on.entry.dn.as_bytes())
-                    && let Some(first) = parsed.rdns.first()
-                {
-                    present.extend(first.iter().map(|a| schema.canonical(&a.attr)));
-                }
+                        .map(|(_, a)| schema.canonical(&lossy(&a.name)))
+                        .collect();
+                    if let Ok(parsed) = schema.parse_dn(on.entry.dn.as_bytes())
+                        && let Some(first) = parsed.rdns.first()
+                    {
+                        present.extend(first.iter().map(|a| schema.canonical(&a.attr)));
+                    }
+                    present
+                });
+                let supplied: HashSet<String> =
+                    supplied.iter().map(|a| schema.canonical(a)).collect();
                 table
                     .required(&named)
                     .into_iter()
-                    .find(|a| !present.contains(&schema.canonical(a)))
+                    .find(|a| {
+                        let key = schema.canonical(a);
+                        !present.contains(&key) && !supplied.contains(&key)
+                    })
                     .map(|a| (a.to_owned(), String::new()))
             }
             _ => None,
@@ -451,20 +543,11 @@ impl Conn {
         on: &Checked<'_>,
         seen: &mut Seen,
         key: &str,
+        definition: Option<AttributeValues>,
         test: &ValueTest,
         v: &[u8],
     ) -> Option<(Vec<u8>, String)> {
         let schema = on.store.schema();
-        let held = || {
-            on.entry
-                .get(key)
-                .and_then(|a| a.values.first())
-                .map(|x| x.bytes.to_vec())
-        };
-        let definition = || {
-            self.class_table()
-                .values(key.split(';').next().unwrap_or_default())
-        };
         let mut shown = v.to_vec();
         let mut other = String::new();
         let fails = match test {
@@ -488,7 +571,7 @@ impl Conn {
             ValueTest::Empty => v.is_empty(),
             ValueTest::BadSyntax { except } => {
                 !except.iter().any(|a| schema.canonical(a) == key)
-                    && definition().is_some_and(|d| match d.syntax {
+                    && definition.is_some_and(|d| match d.syntax {
                         1 => !matches!(v, b"TRUE" | b"FALSE"),
                         2 | 10 | 65 => database_int(v).is_none(),
                         23 | 24 => !is_time(v),
@@ -500,14 +583,14 @@ impl Conn {
                 unless_set,
             } => {
                 flags(v).is_none()
-                    && held().is_none_or(|h| database_int(&h) != Some(*unless_held))
-                    && on
-                        .entry
-                        .get(&schema.canonical(unless_set))
-                        .and_then(|a| a.values.first())
-                        .is_none_or(|x| database_int(&x.bytes) == Some(0))
+                    && seen
+                        .number(on.entry, key)
+                        .is_none_or(|n| n != Some(*unless_held))
+                    && seen
+                        .number(on.entry, &schema.canonical(unless_set))
+                        .is_none_or(|n| n == Some(0))
             }
-            ValueTest::OutsideSchemaRange => definition().is_some_and(|d| {
+            ValueTest::OutsideSchemaRange => definition.is_some_and(|d| {
                 let size = match d.syntax {
                     // A number of the 32-bit syntaxes is cut to 32 bits as it is stored.
                     2 | 10 => database_int(v).map(|n| i128::from(n as i32)),
@@ -526,21 +609,30 @@ impl Conn {
             ValueTest::OneOf { values } => same_listed(v, values),
             ValueTest::NotOneOf { values } => !same_listed(v, values),
             ValueTest::Transition { from, to } => {
-                same_listed(v, to) && held().is_some_and(|h| same_listed(&h, from))
+                same_listed(v, to)
+                    && seen.number(on.entry, key).is_some_and(|n| {
+                        first_value(on.entry, key).is_some_and(|h| same_as_listed(n, h, from))
+                    })
             }
             ValueTest::FlagsSet { bits, without } => {
                 flags(v).is_some_and(|n| n & bits != 0 && n & without == 0)
             }
             ValueTest::FlagsWithoutClass { bits, class } => {
                 flags(v).is_some_and(|n| n & bits != 0)
-                    && !on
-                        .entry
-                        .get(crate::schema::OBJECT_CLASS_KEY)
-                        .is_some_and(|a| {
-                            a.values
-                                .iter()
-                                .any(|c| c.bytes.eq_ignore_ascii_case(class.as_bytes()))
+                    && !seen
+                        .classes
+                        .get_or_insert_with(|| {
+                            on.entry.get(crate::schema::OBJECT_CLASS_KEY).map_or_else(
+                                HashSet::new,
+                                |a| {
+                                    a.values
+                                        .iter()
+                                        .map(|c| c.bytes.to_ascii_lowercase())
+                                        .collect()
+                                },
+                            )
                         })
+                        .contains(&class.as_bytes().to_ascii_lowercase())
             }
             ValueTest::ForbiddenCharacters { characters } => {
                 let text = String::from_utf8_lossy(v);
@@ -567,8 +659,16 @@ impl Conn {
                 n < *min || n > *max
             }
             ValueTest::NotGroupRid { membership, sid } => {
-                held().is_none_or(|h| database_int(&h) != database_int(v))
-                    && !self.in_group_of_rid(on, membership, sid, v)
+                let number = database_int(v);
+                seen.number(on.entry, key).is_none_or(|n| n != number)
+                    && !number
+                        .and_then(|n| u32::try_from(n).ok())
+                        .is_some_and(|rid| {
+                            seen.rids
+                                .entry((membership.clone(), sid.clone()))
+                                .or_insert_with(|| self.group_rids(on, membership, sid))
+                                .contains(&rid)
+                        })
             }
             // Judged with the change, or with the names of the request.
             ValueTest::Always
@@ -589,32 +689,21 @@ impl Conn {
         fails.then_some((shown, other))
     }
 
-    /// Whether an entry that `membership` of the entry written names has `rid` as the last
-    /// number of its `sid`.
-    fn in_group_of_rid(&self, on: &Checked<'_>, membership: &str, sid: &str, rid: &[u8]) -> bool {
+    /// The last numbers of the `sid`s of the entries that `membership` of the entry written
+    /// names.
+    fn group_rids(&self, on: &Checked<'_>, membership: &str, sid: &str) -> HashSet<u32> {
         let schema = on.store.schema();
-        let Some(rid) = database_int(rid).and_then(|n| u32::try_from(n).ok()) else {
-            return false;
-        };
         let sid = schema.canonical(sid);
-        on.entry
-            .get(&schema.canonical(membership))
-            .is_some_and(|groups| {
-                groups.values.iter().any(|g| {
-                    schema
-                        .normalize_dn(&g.bytes)
-                        .ok()
-                        .and_then(|ndn| {
-                            Self::lookup_view(on.store, on.view, &ndn).map(|(e, _)| {
-                                e.get(&sid)
-                                    .and_then(|a| a.values.first())
-                                    .and_then(|v| last_rid(&v.bytes))
-                            })
-                        })
-                        .flatten()
-                        == Some(rid)
-                })
+        let groups = on.entry.get(&schema.canonical(membership));
+        groups
+            .into_iter()
+            .flat_map(|g| &g.values)
+            .filter_map(|g| {
+                let ndn = schema.normalize_dn(&g.bytes).ok()?;
+                let (e, _) = Self::lookup_view(on.store, on.view, &ndn)?;
+                last_rid(&e.get(&sid)?.values.first()?.bytes)
             })
+            .collect()
     }
 
     /// Whether another entry holds `v` in `key`.
@@ -635,7 +724,7 @@ impl Conn {
                 );
             }
         };
-        let (written, stored) = seen.others.entry(key.to_owned()).or_insert_with(|| {
+        let gather = || {
             let mut written = HashSet::new();
             for state in on.view.iter().flat_map(|w| w.entries.values()) {
                 if let OverlayEntry::Present(e) = state
@@ -662,7 +751,14 @@ impl Conn {
                 stored
             });
             (written, stored)
-        });
+        };
+        if !seen.others.contains_key(key) {
+            let held = gather();
+            seen.others.insert(key.to_owned(), held);
+        }
+        let Some((written, stored)) = seen.others.get(key) else {
+            return false;
+        };
         if written.contains(&wanted) {
             return true;
         }
@@ -680,13 +776,19 @@ impl Conn {
     }
 
     /// Whether a class of the entry allows the attribute (anything, without a class table).
-    fn class_allows(&self, entry: &Entry, name: &str) -> bool {
-        let classes: Vec<String> = entry
-            .get(crate::schema::OBJECT_CLASS_KEY)
-            .map(|a| a.values.iter().map(|v| lossy(&v.bytes)).collect())
-            .unwrap_or_default();
-        let allowed = self.class_table().attributes(&classes);
-        allowed.is_empty() || allowed.iter().any(|a| a.eq_ignore_ascii_case(name))
+    fn class_allows(&self, entry: &Entry, seen: &mut Seen, name: &str) -> bool {
+        let allowed = seen.allowed.get_or_insert_with(|| {
+            let classes: Vec<String> = entry
+                .get(crate::schema::OBJECT_CLASS_KEY)
+                .map(|a| a.values.iter().map(|v| lossy(&v.bytes)).collect())
+                .unwrap_or_default();
+            let attributes = self.class_table().attributes(&classes);
+            attributes
+                .into_iter()
+                .map(str::to_ascii_lowercase)
+                .collect()
+        });
+        allowed.is_empty() || allowed.contains(&name.to_ascii_lowercase())
     }
 
     /// The GUID of the entry `dn` names, as text.

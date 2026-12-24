@@ -288,6 +288,12 @@ struct ChangeRules {
     distinct: bool,
 }
 
+/// Most values of the entry the changes of one write may read again (a delete or an
+/// increment reads the values of its attribute, and a security descriptor written over one
+/// held counts one for each 32 bytes of it). A request past it is refused: its work would
+/// grow with the number of changes times the number of values, and the sender chooses both.
+const MAX_VALUES_READ_AGAIN: usize = 1 << 19;
+
 /// Applies the changes of a modify request to `e`.
 fn apply_changes(
     schema: &Schema,
@@ -303,6 +309,11 @@ fn apply_changes(
         max_bytes,
         distinct,
     } = rules;
+    // What the values of an attribute compare by, kept from one add to the next.
+    let mut held: HashMap<String, HashSet<(bool, Vec<u8>)>> = HashMap::new();
+    // `e.approx_bytes()`, kept up to date by what each change takes and gives.
+    let mut size = e.approx_bytes();
+    let mut read_again = 0usize;
     for ch in changes {
         let name = lossy(&ch.modification.name);
         let key = write_key(schema, &name, distinct);
@@ -329,13 +340,16 @@ fn apply_changes(
                 }
                 match e.get_mut(&key) {
                     Some(a) => {
-                        let mut present: HashSet<(bool, Vec<u8>)> = a
-                            .values
-                            .iter()
-                            .map(|x| value_key(schema, &key, &x.bytes))
-                            .collect();
+                        if !held.contains_key(&key) {
+                            read_again = read_again.saturating_add(a.values.len());
+                            let keys = a.values.iter();
+                            let keys = keys.map(|x| value_key(schema, &key, &x.bytes));
+                            held.insert(key.clone(), keys.collect());
+                        }
+                        let present = held.entry(key.clone()).or_default();
                         for (i, v) in vals.into_iter().enumerate() {
                             if present.insert(value_key(schema, &key, v)) {
+                                size = size.saturating_add(v.len() + 32);
                                 a.values.push(Value::new(v.to_vec()));
                             } else if strict && !permissive {
                                 return Err(Refusal {
@@ -350,10 +364,15 @@ fn apply_changes(
                             }
                         }
                     }
-                    None => e.attributes.push(fresh(vals)),
+                    None => {
+                        let a = fresh(vals);
+                        size = size.saturating_add(a.approx_bytes());
+                        e.attributes.push(a);
+                    }
                 }
             }
             1 => {
+                held.remove(&key);
                 let missing = |s: Situation| Refusal {
                     change: "delete",
                     ..Refusal::new(Outcome::NoSuchAttribute, s)
@@ -366,11 +385,14 @@ fn apply_changes(
                     return Err(missing(Situation::AttributeMissing));
                 };
                 if vals.is_empty() {
-                    e.attributes.remove(pos);
+                    let gone = e.attributes.remove(pos);
+                    size = size.saturating_sub(gone.approx_bytes());
                 } else {
                     let Some(a) = e.attributes.get_mut(pos) else {
                         return Err(missing(Situation::AttributeMissing));
                     };
+                    read_again = read_again.saturating_add(a.values.len());
+                    size = size.saturating_sub(a.approx_bytes());
                     // Each value named must be one the attribute has; each removes one.
                     let mut named: HashMap<(bool, Vec<u8>), usize> = HashMap::new();
                     for v in &vals {
@@ -395,26 +417,39 @@ fn apply_changes(
                     }
                     if a.values.is_empty() {
                         e.attributes.remove(pos);
+                    } else {
+                        size = size.saturating_add(a.approx_bytes());
                     }
                 }
             }
             2 => {
+                held.remove(&key);
                 let pos = e.attributes.iter().position(|a| *a.key == *key);
                 match (pos, vals.is_empty()) {
                     (Some(p), true) => {
-                        e.attributes.remove(p);
+                        let gone = e.attributes.remove(p);
+                        size = size.saturating_sub(gone.approx_bytes());
                     }
                     (None, true) => {}
                     (Some(p), false) if replaced_last => {
-                        e.attributes.remove(p);
-                        e.attributes.push(fresh(vals));
+                        let gone = e.attributes.remove(p);
+                        let a = fresh(vals);
+                        size = size.saturating_sub(gone.approx_bytes());
+                        size = size.saturating_add(a.approx_bytes());
+                        e.attributes.push(a);
                     }
                     (Some(p), false) => {
                         if let Some(a) = e.attributes.get_mut(p) {
+                            size = size.saturating_sub(a.approx_bytes());
                             a.values = vals.into_iter().map(|v| Value::new(v.to_vec())).collect();
+                            size = size.saturating_add(a.approx_bytes());
                         }
                     }
-                    (None, false) => e.attributes.push(fresh(vals)),
+                    (None, false) => {
+                        let a = fresh(vals);
+                        size = size.saturating_add(a.approx_bytes());
+                        e.attributes.push(a);
+                    }
                 }
             }
             3 => {
@@ -429,11 +464,15 @@ fn apply_changes(
                             .attribute(label(schema, &name, distinct))
                     });
                 };
+                held.remove(&key);
+                read_again = read_again.saturating_add(a.values.len());
+                size = size.saturating_sub(a.approx_bytes());
                 for v in &mut a.values {
                     let cur = crate::schema::parse_int(&v.bytes).ok_or(Outcome::ProtocolError)?;
                     let next = cur.checked_add(delta).ok_or(Outcome::ProtocolError)?;
                     *v = Value::new(next.to_string().into_bytes());
                 }
+                size = size.saturating_add(a.approx_bytes());
             }
             _ => {
                 return Err(Refusal::new(
@@ -443,10 +482,11 @@ fn apply_changes(
             }
         }
         // Checked per change: the work of the next one depends on the size so far.
-        if e.approx_bytes() > max_bytes {
+        if size > max_bytes || read_again > MAX_VALUES_READ_AGAIN {
             return Err(Outcome::OverlayFull.into());
         }
     }
+    debug_assert_eq!(size, e.approx_bytes());
     Ok(())
 }
 
@@ -1546,6 +1586,7 @@ impl Conn {
         let mut held = value_of(e);
         let given = given.and_then(value_of);
         let mut after = None;
+        let mut read_again = 0usize;
         for c in changes
             .iter()
             .filter(|c| schema.canonical(&lossy(&c.modification.name)) == key)
@@ -1578,6 +1619,11 @@ impl Conn {
                 } else {
                     &d.denied
                 });
+            }
+            // The one held is taken apart again for every change.
+            read_again = read_again.saturating_add(held.as_ref().map_or(0, |h| h.len() / 32));
+            if read_again > MAX_VALUES_READ_AGAIN {
+                return Err(Outcome::OverlayFull.into());
             }
             held = crate::sd::written(held.as_deref(), given.as_deref(), value, parts);
             let Some(now) = held.clone() else {

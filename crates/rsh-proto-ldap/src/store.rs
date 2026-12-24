@@ -53,6 +53,14 @@ pub struct Attribute {
     pub values: Vec<Value>,
 }
 
+impl Attribute {
+    /// Its part of [`Entry::approx_bytes`].
+    pub(crate) fn approx_bytes(&self) -> usize {
+        let values: usize = self.values.iter().map(|v| v.bytes.len() + 32).sum();
+        self.name.len() + 48 + values
+    }
+}
+
 /// A directory entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -78,14 +86,8 @@ impl Entry {
 
     /// Approximate heap footprint, for overlay accounting.
     pub fn approx_bytes(&self) -> usize {
-        let mut n = self.dn.len() + self.ndn.len() + 64;
-        for a in &self.attributes {
-            n += a.name.len() + 48;
-            for v in &a.values {
-                n += v.bytes.len() + 32;
-            }
-        }
-        n
+        let attributes: usize = self.attributes.iter().map(Attribute::approx_bytes).sum();
+        self.dn.len() + self.ndn.len() + 64 + attributes
     }
 }
 

@@ -238,6 +238,11 @@ All of this is persona data; a persona that says nothing keeps the plain behavio
   `dn_subordinate`, `dn_superior`), and with `ia5` which values an assertion naming no
   attribute tries it on. A type with `subclasses_match` answers for superclasses; one with
   `presence_only` is present and equal to nothing.
+- What the write checks need to know about a request is worked out once per request, not
+  once per change or value. The changes of one modify may read at most 524 288 values of
+  the entry again (a delete or an increment reads the values of its attribute; a security
+  descriptor written over a held one counts 1 for each 32 bytes of it). A request past that
+  is answered with the `overlay_full` result. This bound is the engine's own.
 
 ## What is recorded
 
@@ -316,8 +321,10 @@ names. `writes.visibility` says who meets a write, and a written password with i
   persistent searches and content synchronisation follow those changes. Nobody else does.
 - `shared`: everybody, as on a real server. Attackers meet each other's leftovers.
 
-The policy sees every attempt, so its records are unchanged, and the persona's account-state
-rules still apply. At most 1024 accounts are kept per overlay, the oldest dropped. Only a
+The policy sees every attempt, and the bind event keeps the name as sent. Where the author's
+own writes made a stored account answer to another name (a rename, say), and no written
+password settles the attempt, the policy is asked about that entry's stored DN, without a
+domain, in place of the name sent. The persona's account-state rules still apply. At most 1024 accounts are kept per overlay, the oldest dropped. Only a
 SHA-256 digest of each password is kept, so its length does not matter.
 
 Account state written over LDAP (disabled, expired, renamed, deleted) holds for every bind,
@@ -508,6 +515,10 @@ Known differences:
 - Objects made over LDAP come back from a search in the order they were made; the reference
   orders them by identifiers it draws at random.
 - The number after `value #` in the text of a refused modify may differ.
+- A computer account that signs in cannot write its own `servicePrincipalName` (the
+  reference accepts it), a write of its own `dNSHostName` is refused with another code and
+  text, and a repeated add of a `servicePrincipalName` it holds, which the reference
+  accepted, is refused.
 - After a write, values of `member` and `tokenGroups` can come in another order (the
   reference orders them by the identifiers of the linked objects, which are drawn at
   random), and a drawn `sAMAccountName` is another.
@@ -519,7 +530,7 @@ Known differences:
 
 ## Verified and assumed
 
-Verified by the crate's own tests (on 2026-12-24, Linux x86_64, `cargo test` passed 219
+Verified by the crate's own tests (on 2026-12-24, Linux x86_64, `cargo test` passed 224
 tests, `tests/scale.rs` among them, with the container images built and the OpenLDAP client
 tools installed; without those the container tests and `interop_openldap` skip, passing): codec known-answer vectors and
 round trips of every operation in every length form; each BER deviation rejected or tolerated and
@@ -537,7 +548,8 @@ pipelined requests (`tests/recording.rs`), where passwords go whatever the state
 of the connection (`tests/secret_table.rs`), clients that close early, over loopback sockets
 (`tests/early_close.rs`), the written password at the next bind; property tests on arbitrary and mutated input
 (no panic, bounded, every connection ends, whatever decodes re-encodes to bytes that decode
-to the same message). `tests/samba_ad_hostile.rs` bends the recorded datagrams and requests and
+to the same message). `tests/write_cost.rs` sends the AD persona single writes whose two
+counts are both large, and requires each answer within 10 s. `tests/samba_ad_hostile.rs` bends the recorded datagrams and requests and
 serves them with the AD persona. `PROPTEST_CASES=<n>` sets the number of cases of the property tests in
 `tests/proptests.rs`. `tests/scale.rs` (100 000 entries) is timed.
 
@@ -587,6 +599,9 @@ in the `illustrative-*` fixtures is invented. Behaviour that is assumed rather t
 - Written passwords are not judged in token exchanges or when stored as hashes, and are lost
   with the overlay at restart.
 - The differences listed under the two captured profiles.
+- A later replay by a reviewer showed further differences in single requests (a write of
+  `userAccountControl` that is no number, a rename, two security descriptor cases); their
+  causes were not analysed.
 - Vendor change-tracking controls keep no change state: DirSync answers the ordinary search,
   a `declared` one is as faithful as its template.
 - CLDAP sends one event per datagram, rate-limited datagrams included; callers should
