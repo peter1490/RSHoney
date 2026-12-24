@@ -85,6 +85,7 @@ rsh artifacts archive SHA256 --reason R [--password-file PATH | --ask-password] 
 rsh novelty ls [--include-closed] | get ID | triage ID --label L [--of X] [--tool T] [--note N] [--if-match]
 rsh novelty example ID --out PATH [--force]
 rsh disclosures ls|get ID | create --body @FILE|-
+rsh actors ls [-q …] [--include-retired] | get ID
 rsh actors operations ACTOR [--all] | operation AOP_ID | undo AOP_ID --reason R
 rsh actors merge ID --with ID… --reason R | split ID --source SOURCE… --reason R [--name N]
 rsh actors pin ID --a SOURCE --b SOURCE --mode together|apart --reason R | annotate ID [--name N] [--note N] --reason R
@@ -133,9 +134,13 @@ Evidence and investigation commands:
   history; `novelty example` writes the example's raw bytes to a named file.
 - `exploits get` shows the affected products with their version ranges; `exploits ls` shows the
   products; `artifacts ls` shows names, arrival channels and media type.
-- A `SOURCE` of an actor is what `actors get` lists among its members, not a session id:
-  `ip:203.0.113.5`, `ssh:…`. For example `rsh actors pin act_… --a ip:203.0.113.5 --b
-  ip:203.0.113.9 --mode together --reason "same key"`; `--a` is a source of that actor.
+- A `SOURCE` (`actors split --source`, `actors pin --a|--b`) is what the clustering engine groups
+  by, which the workers set (`source_unit`): with `session`, the default, a session id (`ses_…`
+  or `session:ses_…`); with `address`, an address (`203.0.113.5` or `source:203.0.113.5`).
+  `actors get` lists an actor's recent sessions (at most 20) and addresses, and `sessions search
+  -q actor:act_…` every session. For example `rsh actors pin act_… --a ses_… --b ses_… --mode
+  together --reason "same key"`; `--a` is a source of that actor. The request is queued for the
+  engine: `actors operation` shows whether it was applied or refused.
 - `actors operation` shows a clustering request with its `engine_operation`; `actors undo`
   takes the request id (`aop_…`) only, refuses anything else before sending, and on `202`
   says how to follow the queued undo.
@@ -349,15 +354,19 @@ Two-person changes are never worked around:
 
 ## What is verified and what is not
 
-`cargo test` runs 50 unit tests and 102 integration tests, the latter in one binary
+`cargo test` runs 50 unit tests and 106 integration tests, the latter in one binary
 (`tests/it/`).
 
-Against the real API (`tests/it/realapi.rs`, 9 tests): the `rsh-api` router (the server's own
+Against the real API (`tests/it/realapi.rs`, 10 tests): the `rsh-api` router (the server's own
 `serve`) on its in-memory store backend, on 127.0.0.1:0, with API keys minted as for
 development and people signed by a test identity provider. Run are:
 
 - `whoami`; API keys (create, use, revoke, refused afterwards) and grants; integrations with a
-  secret from a file (never returned); retention preview and set;
+  secret from a file (never returned); retention preview, a change that takes a second person
+  (exit 4, nothing changed) and one that applies and reads back;
+- an actor and two of its sessions put into the stores: `actors ls|get`, `sessions search -q
+  actor:…`, and each form of a source followed into the request the API queues and from there
+  into the clustering engine, which takes the documented forms and refuses `ip:…`;
 - a fleet of every kind (sensors, farm nodes, twin pools, a profile version, a world, personas,
   a decoy and a honeytoken) applied and re-planned to "no changes", then changed passwords,
   sensor state and token description converged again, a viewer's plan with hidden passwords, and
@@ -366,10 +375,10 @@ development and people signed by a test identity provider. Run are:
 - cases (create, note, status), honeytokens and the profile list and scorecard; the reads of
   the other groups, most of them empty lists, and a credential export;
 - saved searches, report schedules, a disabled notification route and a maintenance window
-  through their lifecycle; rule drafts through create, render, replace and delete; filter
-  checks; refusals for objects that do not exist and for a viewer; and that the bodies of actor
-  merge, split, pin and the artifact archive pass the API's validation (the objects do not
-  exist).
+  through their lifecycle (the window's times are taken from the clock); rule drafts through
+  create, render, replace and delete; filter checks; refusals for objects that do not exist and
+  for a viewer; and that the bodies of actor merge, split, pin and the artifact archive pass the
+  API's validation (the objects do not exist).
 
 Against an in-process contract server (`tests/it/server.rs`; `fake.rs` adds a stateful fleet of
 sensors, farm nodes, twin pools, personas and decoys): every request is matched to a contract
@@ -378,7 +387,9 @@ operation and departures are recorded (unknown route, undeclared or invalid para
 answering with instances generated from the contract's response schemas: the operations each one
 sends, which of them ask for confirmation, that every column of a list's table reads a member of
 the row, and the bodies, queries and `If-Match` of the commands that have no behaviour test of
-their own. A command added without a case there fails the test. The other tests cover the canary
+their own. A command added without a case there fails the test. It also runs every command
+against answers whose strings, numbers and booleans are replaced by terminal control sequences
+and bidi characters, and finds none of them on stdout or stderr. The other tests cover the canary
 key never appearing in output or logs; refused key and secret files and URLs; redirects; each
 change sent exactly once on 429, 5xx, drops and timeouts; read retries; oversized bodies;
 hostile strings; exit codes; confirmation; secrets (`--reveal`, `--out`); downloads; paging;
@@ -392,9 +403,9 @@ credentials. The password prompt (`tty.rs`, Linux, needs `setsid`) is typed into
 pseudo-terminal.
 
 Not verified: the API's running behaviour that needs workers, a sensor or stored traffic (rule
-draft test and export jobs, actor changes on real actors, building and downloading an archive,
-custody, lab evidence and hunt answers with data, misses with data, disclosures, decoy
-rotation, roll-up rebuilds), an identity provider other than the test one, and HTTPS to a
+draft test and export jobs, running workers applying an actor change, building and downloading
+an archive, custody, lab evidence and hunt answers with data, misses with data, disclosures,
+decoy rotation, roll-up rebuilds), an identity provider other than the test one, and HTTPS to a
 deployed API. The answers of `every.rs` are generated from the schemas, not captured from a
 server: a column that reads the wrong one of two members the contract has would not show. The
 fixtures `tests/fixtures/illustrative-*` are invented (`UNVERIFIED`), using documentation
@@ -406,6 +417,8 @@ addresses only.
 - A stream whose idle time exceeds `--timeout` ends with exit 6. Raise `--timeout` for quiet
   live streams.
 - The client filters the open-approval rows itself.
+- `routes ls` and `maintenance ls` have no column for whether the running engines act on a record
+  (`enforced`, which a newer contract adds); `get` and `-o json` show it.
 - Honeytokens are keyed by name, which the API does not promise to keep unique: a plan that
   finds two of one name stops.
 - `rsh misses close` without `--if-match` reads the entity tag from `listMisses` with an

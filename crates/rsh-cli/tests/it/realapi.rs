@@ -19,6 +19,13 @@ use rsh_api::backend::StoreBackend;
 use rsh_api::dev::{DevKey, mint_dev_key};
 use rsh_api::{ApiBuilder, ApiConfig};
 use rsh_base::{BoxFuture, Env, SystemEnv};
+use rsh_cluster::{
+    AnalystAction, AnalystOp, ClusterConfig, Clusterer, EvidenceKind, Observation, OpError,
+    SourceId, Timestamp,
+};
+use rsh_store::actor_state::MemoryCasActorStateStore;
+use rsh_store::state::model::Actor as ActorRow;
+use rsh_store::state::{SessionRow, StateStoreExt};
 use serde_json::{Value, json};
 
 use crate::harness::{Outcome, Rsh, rsh};
@@ -70,9 +77,17 @@ impl Drop for Api {
     }
 }
 
+/// Rows put into the stores before the API serves.
+type Seed = Box<dyn FnOnce(Arc<StoreBackend>) -> BoxFuture<'static, ()> + Send>;
+
 impl Api {
     /// Starts the API with one development key per `(name, roles)` of `keys`.
     pub fn start(keys: &[(&str, &[&str])]) -> Api {
+        Api::start_seeded(keys, Box::new(|_| Box::pin(async {})))
+    }
+
+    /// [`Api::start`], with `seed` run on the stores first.
+    pub fn start_seeded(keys: &[(&str, &[&str])], seed: Seed) -> Api {
         let rng = SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("key");
         let signer = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("key");
@@ -93,7 +108,13 @@ impl Api {
             rt.block_on(async move {
                 let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
                 let config = ApiConfig::default();
-                let backend = Arc::new(StoreBackend::memory(env.clone()));
+                // As a deployment does: actor merge, split and pins are queued for the
+                // clustering engine in the workers' keyed documents.
+                let backend = Arc::new(
+                    StoreBackend::memory(env.clone())
+                        .with_actor_state(Arc::new(MemoryCasActorStateStore::new(env.clone()))),
+                );
+                seed(backend.clone()).await;
                 let verifier = OidcVerifier::new(
                     OidcConfig::new(ISSUER, AUDIENCE),
                     Arc::new(Documents { jwks }),
@@ -187,6 +208,25 @@ impl Api {
         o.assert_terminal_safe();
         o
     }
+}
+
+/// `at` in RFC 3339, to the second.
+fn rfc3339(at: time::OffsetDateTime) -> String {
+    at.replace_nanosecond(0)
+        .unwrap_or(at)
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("a time the format holds")
+}
+
+/// The time `after` from now: the API refuses a maintenance window that has ended, so the times
+/// of a test cannot be written down.
+fn from_now(after: Duration) -> String {
+    rfc3339(time::OffsetDateTime::now_utc() + after)
+}
+
+/// The time `before` now.
+fn ago(before: Duration) -> String {
+    rfc3339(time::OffsetDateTime::now_utc() - before)
 }
 
 const ALL: &[&str] = &[
@@ -494,20 +534,38 @@ fn integrations_keep_their_secrets_and_retention_is_previewed() {
     assert!(got.out.contains("/v2"), "{}", got.out);
     api.ok(&ana, &["-y", "admin", "integrations", "delete", &id]);
 
-    let shown = api
-        .ok(&ana, &["-o", "json", "admin", "retention", "show"])
-        .json();
-    assert!(shown.is_object(), "{shown}");
+    let settings = || {
+        api.ok(&ana, &["-o", "json", "admin", "retention", "show"])
+            .json()["settings"]
+            .clone()
+    };
+    let before = settings();
     api.ok(
         &ana,
         &["admin", "retention", "preview", "--credentials-days", "1"],
     );
+    // Keeping credentials for one day deletes data: one person cannot, and nothing changes.
     let o = api
         .rsh(&ana)
         .args(["-y", "admin", "retention", "set", "--credentials-days", "1"])
         .run();
-    // A change that deletes data takes a second person, or applies at once: never an error.
-    assert!(o.code == 0 || o.code == 4, "{}", o.all());
+    o.expect(4);
+    assert!(o.err.contains("approval_required"), "{}", o.all());
+    assert_eq!(settings(), before);
+    // Keeping captures longer deletes nothing: it applies at once, and reads back.
+    assert_ne!(before["captures_days"], json!(60), "{before}");
+    api.ok(
+        &ana,
+        &["-y", "admin", "retention", "set", "--captures-days", "60"],
+    );
+    let after = settings();
+    assert_eq!(after["captures_days"], json!(60), "{after}");
+    assert_eq!(after["credentials_days"], before["credentials_days"]);
+    let o = api.ok(
+        &ana,
+        &["-y", "admin", "retention", "set", "--captures-days", "60"],
+    );
+    assert!(o.err.contains("no change"), "{}", o.all());
 }
 
 #[test]
@@ -610,9 +668,9 @@ fn saved_searches_schedules_routes_and_windows_against_the_real_api() {
             "--reason",
             "patching",
             "--start",
-            "2027-01-05T22:00:00Z",
+            &from_now(Duration::from_secs(86_400)),
             "--end",
-            "2027-01-05T23:00:00Z",
+            &from_now(Duration::from_secs(90_000)),
             "--sensor-group",
             "eu-west",
         ],
@@ -747,7 +805,7 @@ fn rule_drafts_actors_and_archives_against_the_real_api() {
             "split",
             actor,
             "--source",
-            "ip:198.51.100.7",
+            "ses_01majdv4fmfhrbsxzm940qv62y",
             "--reason",
             "two people",
             "--if-match",
@@ -758,9 +816,9 @@ fn rule_drafts_actors_and_archives_against_the_real_api() {
             "pin",
             actor,
             "--a",
-            "ip:198.51.100.7",
+            "session:ses_01majdv4fmfhrbsxzm940qv62y",
             "--b",
-            "ip:198.51.100.8",
+            "198.51.100.8",
             "--mode",
             "together",
             "--reason",
@@ -1012,4 +1070,189 @@ fn cases_honeytokens_profiles_and_empty_lists_against_the_real_api() {
         .run()
         .expect(0);
     assert!(csv.exists());
+}
+
+/// An actor and two of its sessions, as the workers would have written them.
+const SEEDED_ACTOR: &str = "act_01majdv4fmfhrbsxzm940qv62c";
+const SEEDED_SESSIONS: [&str; 2] = [
+    "ses_01majdv4fmfhrbsxzm940qv62a",
+    "ses_01majdv4fmfhrbsxzm940qv62b",
+];
+
+fn seed_actor() -> Seed {
+    Box::new(|backend| {
+        Box::pin(async move {
+            let state = backend.shared().state().clone();
+            let seen = ago(Duration::from_secs(3600));
+            let actor: ActorRow = serde_json::from_value(json!({"id": SEEDED_ACTOR,
+                "label": "act_000001", "confidence": 0.9, "first_seen": seen, "last_seen": seen,
+                "tags": []}))
+            .expect("an actor row");
+            state.create("test", &actor).await.expect("actor row");
+            for id in SEEDED_SESSIONS {
+                let session: SessionRow = serde_json::from_value(json!({"id": id, "version": 1,
+                    "closed": true, "started_at": seen, "last_seen": seen, "duration_ms": 1,
+                    "source_ip": "198.51.100.7", "protocols": ["http"], "protocol": "http",
+                    "event_count": 1, "transaction_count": 1, "credential_count": 0,
+                    "credentials_accepted": 0, "file_count": 0, "command_count": 0,
+                    "token_trip_count": 0, "response_sources": [], "outcome": "closed",
+                    "vulns": [], "techniques": [], "actor_id": SEEDED_ACTOR, "usernames": [],
+                    "paths": [], "file_digests": [], "honey_credential_used": false,
+                    "detail": {}}))
+                .expect("a session row");
+                state.create("test", &session).await.expect("session row");
+            }
+        })
+    })
+}
+
+/// The actor the engine puts the source `s` in.
+fn engine_actor(engine: &Clusterer, s: &str) -> String {
+    let source = SourceId::new(s).expect("a source id");
+    let actor = engine.actor_of(&source).expect("the source has an actor");
+    serde_json::to_value(actor)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .expect("an actor id is a string")
+}
+
+/// The engine holding `sources`, as the workers name them.
+fn engine_with(sources: &[String]) -> Clusterer {
+    let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let at = Timestamp::from_system_time(env.now());
+    let mut engine = Clusterer::new(ClusterConfig::default(), env).expect("an engine");
+    for s in sources {
+        let source = SourceId::new(s).expect("a source id");
+        engine.ingest(Observation::new(source, at)).expect("ingest");
+    }
+    engine
+}
+
+/// The queued request, applied by the engine as the workers apply it.
+fn apply(engine: &mut Clusterer, queued: &Value) -> Result<(), OpError> {
+    let action: AnalystAction =
+        serde_json::from_value(queued.clone()).expect("the queued action is the engine's");
+    engine
+        .apply(AnalystOp::new("ana", "test", action))
+        .map(|_| ())
+}
+
+/// What `actors split` and `pin` take on a deployment: the sources as the workers name them,
+/// `session:<id>` (the default unit) or `source:<address>`. `rsh` sends what it was given, the
+/// API queues it, and the clustering engine takes what is queued for a documented form and not
+/// what is queued for `ip:…`.
+#[test]
+fn actor_sources_reach_the_clustering_engine_as_it_names_them() {
+    let api = Api::start_seeded(&[], seed_actor());
+    let ana = api.person("ana", ALL);
+    let [one, two] = SEEDED_SESSIONS;
+
+    // Where the help says to find the sources.
+    let listed = api.ok(&ana, &["actors", "ls"]);
+    assert!(listed.out.contains(SEEDED_ACTOR), "{}", listed.out);
+    let shown = api.ok(&ana, &["actors", "get", SEEDED_ACTOR]);
+    for wanted in [one, two, "198.51.100.7"] {
+        assert!(shown.out.contains(wanted), "{wanted}: {}", shown.out);
+    }
+    let found = api
+        .ok(
+            &ana,
+            &[
+                "-o",
+                "json",
+                "sessions",
+                "search",
+                "-q",
+                &format!("actor:{SEEDED_ACTOR}"),
+            ],
+        )
+        .json();
+    for wanted in [one, two] {
+        assert!(found.to_string().contains(wanted), "{wanted}: {found}");
+    }
+
+    // Each form of a source, as the API queues it for the engine.
+    let queued = |args: &[&str]| -> Value {
+        let mut all = vec!["-o", "json", "-y", "actors"];
+        all.extend_from_slice(args);
+        all.extend_from_slice(&["--reason", "same key"]);
+        let id = api.ok(&ana, &all).json()["id"]
+            .as_str()
+            .expect("a request id")
+            .to_owned();
+        api.ok(&ana, &["-o", "json", "actors", "operation", &id])
+            .json()["action"]
+            .clone()
+    };
+    let pin = |a: &str, b: &str| {
+        queued(&[
+            "pin",
+            SEEDED_ACTOR,
+            "--a",
+            a,
+            "--b",
+            b,
+            "--mode",
+            "together",
+        ])
+    };
+    let session = |id: &str| format!("session:{id}");
+    let address = |a: &str| format!("source:{a}");
+    for (given, taken) in [
+        (one.to_owned(), session(one)),
+        (session(one), session(one)),
+        ("198.51.100.7".to_owned(), address("198.51.100.7")),
+        (address("198.51.100.7"), address("198.51.100.7")),
+        ("ip:198.51.100.7".to_owned(), address("ip:198.51.100.7")),
+    ] {
+        let action = pin(&given, two);
+        assert_eq!(action["a"], json!(taken), "{given}: {action}");
+        assert_eq!(action["b"], json!(session(two)), "{given}: {action}");
+    }
+
+    // With the session unit the engine knows session ids, and refuses the `ip:` form.
+    let mut engine = engine_with(&[session(one), session(two)]);
+    let refused = apply(&mut engine, &pin("ip:198.51.100.7", two));
+    assert!(
+        matches!(refused, Err(OpError::UnknownSource(_))),
+        "{refused:?}"
+    );
+    apply(&mut engine, &pin(one, two)).expect("session ids are the engine's sources");
+    assert_eq!(
+        engine_actor(&engine, &session(one)),
+        engine_actor(&engine, &session(two))
+    );
+    // A split, of two sources the engine joined by itself (a honeytoken handed to one and used
+    // by the other; it does not split what was pinned together).
+    let mut engine = engine_with(&[]);
+    let at = Timestamp::from_system_time(SystemEnv::new().now());
+    for (source, kind) in [
+        (session(one), EvidenceKind::HoneytokenIssued),
+        (session(two), EvidenceKind::HoneytokenUsed),
+    ] {
+        let source = SourceId::new(source).expect("a source id");
+        engine
+            .ingest(Observation::new(source, at).with(kind, "a-token"))
+            .expect("ingest");
+    }
+    let joined = engine_actor(&engine, &session(one));
+    assert_eq!(engine_actor(&engine, &session(two)), joined);
+    let mut split = queued(&["split", SEEDED_ACTOR, "--source", two]);
+    assert_eq!(split["sources"], json!([session(two)]), "{split}");
+    // The engine's actor, in place of the seeded row's made-up label.
+    split["actor"] = json!(joined);
+    apply(&mut engine, &split).expect("the split is applied");
+    assert_ne!(
+        engine_actor(&engine, &session(one)),
+        engine_actor(&engine, &session(two))
+    );
+
+    // With the address unit it is the address.
+    let mut engine = engine_with(&[address("198.51.100.7"), address("198.51.100.8")]);
+    apply(&mut engine, &pin("198.51.100.7", "198.51.100.8"))
+        .expect("addresses are the engine's sources");
+    assert_eq!(
+        engine_actor(&engine, &address("198.51.100.7")),
+        engine_actor(&engine, &address("198.51.100.8"))
+    );
 }

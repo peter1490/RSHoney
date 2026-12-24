@@ -893,6 +893,20 @@ pub struct HuntArgs {
 /// `rsh actors`.
 #[derive(Debug, Subcommand)]
 pub enum ActorsCmd {
+    /// List actors (clusters of attacker sources).
+    Ls {
+        /// Filter, range and paging.
+        #[command(flatten)]
+        list: ListArgs,
+        /// Also list merged and retired actors.
+        #[arg(long)]
+        include_retired: bool,
+    },
+    /// One actor: its sources and its recent sessions.
+    Get {
+        /// Actor id.
+        id: String,
+    },
     /// Operations recorded on an actor (merge, split, pins, undo), with their ids.
     Operations {
         /// Actor id.
@@ -922,11 +936,11 @@ pub enum ActorsCmd {
         if_match: Option<String>,
     },
     /// Move sources out of an actor into a new one, and keep them apart.
+    #[command(after_help = SOURCES)]
     Split {
         /// Actor id.
         actor: String,
-        /// Source to split out, as `rsh actors get` lists the members: `ip:203.0.113.5`,
-        /// `ssh:…` (repeatable).
+        /// Source of this actor to split out (repeatable). See below.
         #[arg(long = "source", value_name = "SOURCE", required = true)]
         sources: Vec<String>,
         /// Why.
@@ -940,14 +954,14 @@ pub enum ActorsCmd {
         if_match: Option<String>,
     },
     /// Pin two sources together (the second joins this actor) or apart.
+    #[command(after_help = SOURCES)]
     Pin {
         /// Actor id.
         actor: String,
-        /// A source of this actor, as `rsh actors get` lists the members: `ip:203.0.113.5`,
-        /// `ssh:…`.
+        /// A source of this actor. See below.
         #[arg(long, value_name = "SOURCE")]
         a: String,
-        /// The other source (not a session id).
+        /// The other source. See below.
         #[arg(long, value_name = "SOURCE")]
         b: String,
         /// `together` or `apart`.
@@ -987,6 +1001,15 @@ pub enum ActorsCmd {
         reason: String,
     },
 }
+
+/// What `actors split` and `actors pin` take as a source (the engine's own naming).
+const SOURCES: &str = "\
+A SOURCE is what the clustering engine groups by, which is set by the workers (`source_unit`):
+  session (the default): a session id, `ses_…` or `session:ses_…`
+  address:               an address, `203.0.113.5` or `source:203.0.113.5`
+`rsh actors get ACTOR` lists the recent sessions and the addresses of an actor, and
+`rsh sessions search -q actor:ACTOR` every session. The request is queued: whether the engine
+applied it or refused it is shown by `rsh actors operation aop_…`.";
 
 /// A JSON specification read from a file or stdin, with the entity tag of the revision.
 #[derive(Debug, Clone, Args)]

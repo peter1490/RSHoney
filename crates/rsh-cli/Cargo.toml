@@ -60,6 +60,10 @@ bytes = { workspace = true }
 ring = "0.17.14"
 rsh-api = { path = "../rsh-api" }
 rsh-base = { workspace = true }
+# The stores and the clustering engine the API runs on: the actor test seeds rows, and applies
+# the request the API queued to the engine.
+rsh-cluster = { workspace = true }
+rsh-store = { workspace = true }
 tempfile = { workspace = true }
 
 # A pseudo-terminal for the password prompt's test (tests/it/tty.rs).

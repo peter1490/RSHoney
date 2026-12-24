@@ -12,7 +12,7 @@ pub const SESSION: &str = "ses_0aaaaaaaaaaaaaaaaaaaaaaaaa";
 pub const ACTOR: &str = "act_0aaaaaaaaaaaaaaaaaaaaaaaaa";
 pub const ACTOR2: &str = "act_0bbbbbbbbbbbbbbbbbbbbbbbbb";
 pub const OPERATION: &str = "aop_0aaaaaaaaaaaaaaaaaaaaaaaaa";
-const SOURCE: &str = "ip:203.0.113.5";
+const SOURCE: &str = "session:ses_0aaaaaaaaaaaaaaaaaaaaaaaaa";
 const ROUTE: &str = "rte_0aaaaaaaaaaaaaaaaaaaaaaaaa";
 const WINDOW: &str = "mnt_0aaaaaaaaaaaaaaaaaaaaaaaaa";
 const REPORT: &str = "rpt_0aaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -261,6 +261,76 @@ fn actor_operations_list_show_and_undo() {
 }
 
 #[test]
+fn actors_are_listed_and_shown_with_what_split_and_pin_take() {
+    let s = server(|op| match op {
+        "listActors" => Some(ok(
+            200,
+            json!({"items": [{"id": ACTOR, "name": "crew", "status": "live", "source_count": 2,
+                "sessions": 3, "addresses": ["203.0.113.5"], "review_required": false,
+                "last_seen": "2026-05-01T00:00:00Z"}], "next_cursor": null}),
+        )),
+        "getActor" => Some(tagged(
+            200,
+            json!({"id": ACTOR, "status": "live", "source_count": 2, "sessions": 1,
+                "addresses": ["203.0.113.5"], "revision": 4,
+                "sources": [{"source": "203.0.113.5", "sessions": 1, "class": "commodity_bot",
+                    "first_seen": "2026-05-01T00:00:00Z", "last_seen": "2026-05-01T00:00:00Z"}],
+                "sources_truncated": true,
+                "recent_sessions": [{"id": SESSION, "started_at": "2026-05-01T00:00:00Z",
+                    "source_ip": "203.0.113.5", "protocol": "http", "vulns": []}],
+                "notes": [{"at": "2026-05-02T00:00:00Z", "author": "usr_ana", "text": "a note",
+                    "op": OPERATION}]}),
+            "act-4",
+        )),
+        _ => None,
+    });
+    let o = good(&s, &["actors", "ls"]);
+    assert!(o.out.contains("crew"), "{}", o.out);
+    let o = good(&s, &["actors", "ls", "--include-retired"]);
+    assert!(o.out.contains("crew"), "{}", o.out);
+    let queries: Vec<String> = s
+        .requests()
+        .iter()
+        .filter(|r| r.op() == "listActors")
+        .map(|r| {
+            r.query_value("include_retired")
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(queries, ["", "true"]);
+
+    let o = good(&s, &["actors", "get", ACTOR]);
+    for wanted in [SESSION, "commodity_bot", "a note", "203.0.113.5", "usr_ana"] {
+        assert!(o.out.contains(wanted), "{wanted}: {}", o.out);
+    }
+    assert!(o.err.contains("truncated"), "{}", o.err);
+    assert!(o.err.contains("actors split --help"), "{}", o.err);
+    // The answer as received in JSON.
+    let o = good(&s, &["-o", "json", "actors", "get", ACTOR]);
+    assert_eq!(o.json()["recent_sessions"][0]["id"], SESSION);
+}
+
+/// What `actors split` and `pin` take is what the clustering engine groups by: a session id or
+/// an address, never the `ip:` or `ssh:` forms the deployed API would turn into unknown sources
+/// (`realapi.rs` checks the mapping).
+#[test]
+fn the_help_of_split_and_pin_names_the_forms_the_engine_knows() {
+    for command in ["split", "pin"] {
+        let o = rsh("http://127.0.0.1:1")
+            .args(["actors", command, "--help"])
+            .run();
+        o.expect(0);
+        assert!(o.out.contains("ses_"), "{command}: {}", o.out);
+        assert!(o.out.contains("session:ses_"), "{command}: {}", o.out);
+        assert!(o.out.contains("source:203.0.113.5"), "{command}: {}", o.out);
+        assert!(!o.out.contains("ip:203"), "{command}: {}", o.out);
+        assert!(!o.out.contains("ssh:"), "{command}: {}", o.out);
+        assert!(o.out.contains("actors get"), "{command}: {}", o.out);
+    }
+}
+
+#[test]
 fn actor_merge_split_pin_and_annotate_send_the_actor_tag() {
     let s = server(|op| match op {
         "getActor" => Some(tagged(200, json!({"id": ACTOR}), "act-7")),
@@ -325,7 +395,7 @@ fn actor_merge_split_pin_and_annotate_send_the_actor_tag() {
             "--a",
             SOURCE,
             "--b",
-            "ip:203.0.113.6",
+            "203.0.113.6",
             "--mode",
             "apart",
             "--reason",
@@ -335,7 +405,7 @@ fn actor_merge_split_pin_and_annotate_send_the_actor_tag() {
     );
     assert_eq!(
         body_of(&s, "pinActorSources"),
-        json!({"a": SOURCE, "b": "ip:203.0.113.6", "mode": "apart", "reason": "r"})
+        json!({"a": SOURCE, "b": "203.0.113.6", "mode": "apart", "reason": "r"})
     );
 
     good(
@@ -364,7 +434,7 @@ fn actor_merge_split_pin_and_annotate_send_the_actor_tag() {
 
 fn route_view(tag: &str) -> Value {
     json!({"id": ROUTE, "spec": {"id": ROUTE, "name": "soc", "channel": "chat", "min_severity": "high"},
-        "meta": {"etag": format!("\"{tag}\""), "revision": 1}})
+        "meta": {"etag": format!("\"{tag}\""), "revision": 1}, "enforced": false})
 }
 
 #[test]
@@ -391,7 +461,8 @@ fn routes_are_listed_created_replaced_rate_limited_and_deleted() {
     );
     let spec = format!("@{}", spec.display());
     good(&s, &["routes", "ls"]);
-    good(&s, &["routes", "get", ROUTE]);
+    let o = good(&s, &["routes", "get", ROUTE]);
+    assert!(says_not_enforced(&o), "{}", o.out);
     good(&s, &["routes", "create", "--spec", &spec, "--yes"]);
     good(&s, &["routes", "replace", ROUTE, "--spec", &spec, "--yes"]);
     good(
@@ -442,7 +513,15 @@ fn routes_are_listed_created_replaced_rate_limited_and_deleted() {
 
 fn window_view() -> Value {
     json!({"id": WINDOW, "spec": {"id": WINDOW, "reason": "patching", "start": "2026-05-01T00:00:00Z",
-        "end": "2026-05-01T04:00:00Z"}, "meta": {"etag": "\"w1\""}})
+        "end": "2026-05-01T04:00:00Z"}, "meta": {"etag": "\"w1\""}, "enforced": false})
+}
+
+/// A member of a view that the embedded contract does not know yet: a record the running engines
+/// do not act on must not look like one they do.
+fn says_not_enforced(o: &Outcome) -> bool {
+    o.out
+        .lines()
+        .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["enforced", "false"])
 }
 
 #[test]
@@ -461,7 +540,8 @@ fn maintenance_windows_take_options_or_a_specification() {
         _ => None,
     });
     good(&s, &["maintenance", "ls"]);
-    good(&s, &["maintenance", "get", WINDOW]);
+    let o = good(&s, &["maintenance", "get", WINDOW]);
+    assert!(says_not_enforced(&o), "{}", o.out);
     good(
         &s,
         &[

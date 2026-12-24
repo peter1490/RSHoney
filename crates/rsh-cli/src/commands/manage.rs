@@ -147,6 +147,14 @@ fn view_table(v: &Value, extra: &[(&str, String)]) -> Table {
     for (k, x) in extra {
         t.row(vec![(*k).to_owned(), x.clone()]);
     }
+    // Whatever else the API says of the record itself (a newer contract adds `enforced`).
+    if let Value::Object(m) = v {
+        for (k, x) in m {
+            if !matches!(k.as_str(), "id" | "spec" | "meta") {
+                t.row(vec![k.clone(), table::cell(Some(x))]);
+            }
+        }
+    }
     t.row(vec!["revision".into(), table::at(v, "/meta/revision")]);
     t.row(vec!["etag".into(), table::at(v, "/meta/etag")]);
     t

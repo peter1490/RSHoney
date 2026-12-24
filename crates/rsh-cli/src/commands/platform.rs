@@ -430,8 +430,11 @@ pub async fn retention(ctx: &mut Ctx<'_>, c: RetentionCmd) -> Result<Exit, CliEr
             .collect();
             let v = preview(ctx, &periods).await?;
             if ctx.out.format == OutputFormat::Table {
-                ctx.out
-                    .line(&format!("Would delete now: {}.", would_delete(&v)))?;
+                // `line` writes its text as it is, and the counts are the API's values.
+                ctx.out.line(&sanitize(&format!(
+                    "Would delete now: {}.",
+                    would_delete(&v)
+                )))?;
                 if let Some(Value::Array(list)) = v.get("not_covered") {
                     for x in list {
                         ctx.out.note(&format!(

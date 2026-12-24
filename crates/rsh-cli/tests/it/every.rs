@@ -602,6 +602,8 @@ fn cases(dir: &tempfile::TempDir) -> Vec<Case> {
         .yes(),
         // Hunt and actors.
         run(&["hunt", "--session", SESSION], &["buildHuntQuery"]),
+        run(&["actors", "ls"], &["listActors"]).table(),
+        run(&["actors", "get", ACTOR], &["getActor"]).table(),
         run(&["actors", "operations", ACTOR], &["listActorOperations"]).table(),
         run(
             &["actors", "operation", OPERATION],
@@ -614,13 +616,7 @@ fn cases(dir: &tempfile::TempDir) -> Vec<Case> {
         .yes(),
         run(
             &[
-                "actors",
-                "split",
-                ACTOR,
-                "--source",
-                "ip:203.0.113.5",
-                "--reason",
-                "r",
+                "actors", "split", ACTOR, "--source", SESSION, "--reason", "r",
             ],
             &["getActor", "splitActor"],
         )
@@ -631,9 +627,9 @@ fn cases(dir: &tempfile::TempDir) -> Vec<Case> {
                 "pin",
                 ACTOR,
                 "--a",
-                "ip:203.0.113.5",
+                SESSION,
                 "--b",
-                "ip:203.0.113.6",
+                "203.0.113.6",
                 "--mode",
                 "together",
                 "--reason",
@@ -1024,6 +1020,107 @@ fn every_command_sends_what_the_contract_says_and_confirms_what_it_should() {
         }
     }
     s.assert_valid();
+}
+
+// ---------------------------------------------------------------------------------------------
+// The same commands, answered with hostile values.
+// ---------------------------------------------------------------------------------------------
+
+/// Terminal control sequences, a bidi override, zero-width and line-separator characters.
+const HOSTILE: &str = "\u{1b}]0;owned\u{7}\u{9b}2J\u{202e}a\u{200b}b\u{2028}c\r\td";
+
+/// What of an answer is replaced by [`HOSTILE`].
+#[derive(Clone, Copy, Debug)]
+enum Poison {
+    /// Every string, object keys included (an extra member).
+    Strings,
+    /// Strings, numbers and booleans: a broken API or an intermediary may answer any of them.
+    Scalars,
+    /// Strings and numbers, except the members a command needs to reach its output (tags,
+    /// digests, encoded bytes and states).
+    Printed,
+}
+
+const NEEDED: &[&str] = &[
+    "etag",
+    "sha256",
+    "data_b64",
+    "raw_base64",
+    "archive_sha256",
+    "state",
+    "encoding",
+    "revision",
+];
+
+fn poison(v: &mut Value, how: Poison) {
+    match v {
+        Value::String(s) => *s = HOSTILE.to_owned(),
+        Value::Number(_) | Value::Bool(_) if !matches!(how, Poison::Strings) => {
+            *v = json!(HOSTILE);
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| poison(x, how)),
+        Value::Object(m) => {
+            for (k, x) in m.iter_mut() {
+                if !(matches!(how, Poison::Printed) && NEEDED.contains(&k.as_str())) {
+                    poison(x, how);
+                }
+            }
+            m.insert(HOSTILE.to_owned(), json!(HOSTILE));
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn hostile_values_in_any_answer_never_reach_the_terminal() {
+    let dir = tempfile::tempdir().expect("dir");
+    let all = cases(&dir);
+    let mut preview_printed = false;
+    for how in [Poison::Strings, Poison::Scalars, Poison::Printed] {
+        let doc = document();
+        let s = Server::start(move |r| match answer(&doc, r) {
+            Reply::Json(status, mut v, headers) => {
+                poison(&mut v, how);
+                Reply::Json(status, v, headers)
+            }
+            other => other,
+        });
+        let mut succeeded = 0usize;
+        for case in &all {
+            for format in ["table", "json"] {
+                // Downloads of an earlier run must not be in the way.
+                for f in std::fs::read_dir(dir.path()).expect("dir").flatten() {
+                    let name = f.file_name().to_string_lossy().into_owned();
+                    if !case.args.iter().any(|a| a.contains(&name)) {
+                        continue;
+                    }
+                    if !name.ends_with(".json") && !name.ends_with(".yaml") {
+                        let _ = std::fs::remove_file(f.path());
+                    }
+                }
+                let o = rsh(&s.url())
+                    .args(&case.args)
+                    .args(["--yes", "--wide", "-o", format])
+                    .run();
+                o.assert_no_key();
+                o.assert_terminal_safe();
+                if o.code == 0 && format == "table" {
+                    succeeded += 1;
+                    if case.name().starts_with("admin retention preview") {
+                        preview_printed |= o.out.contains("Would delete now");
+                    }
+                }
+            }
+        }
+        // Most commands still get to print something, so the check is not vacuous.
+        assert!(
+            succeeded * 3 >= all.len(),
+            "{how:?}: only {succeeded} of {} commands printed",
+            all.len()
+        );
+        eprintln!("{how:?}: {succeeded} of {} commands succeeded", all.len());
+    }
+    assert!(preview_printed, "the retention preview printed no sentence");
 }
 
 // ---------------------------------------------------------------------------------------------

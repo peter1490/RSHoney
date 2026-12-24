@@ -66,6 +66,36 @@ const REPLAY_COLS: &[(&str, &str)] = &[
     ("misbehaved", "/reference_misbehaved"),
     ("detail", "/detail"),
 ];
+/// Columns of `rsh actors ls`.
+const ACTOR_COLS: &[(&str, &str)] = &[
+    ("id", "/id"),
+    ("name", "/name"),
+    ("status", "/status"),
+    ("sources", "/source_count"),
+    ("sessions", "/sessions"),
+    ("addresses", "/addresses"),
+    ("review", "/review_required"),
+    ("last seen", "/last_seen"),
+];
+/// Columns of the sources of `rsh actors get`.
+const ACTOR_SOURCE_COLS: &[(&str, &str)] = &[
+    ("source", "/source"),
+    ("sessions", "/sessions"),
+    ("class", "/class"),
+    ("first seen", "/first_seen"),
+    ("last seen", "/last_seen"),
+];
+/// Columns of the recent sessions of `rsh actors get`.
+const ACTOR_SESSION_COLS: &[(&str, &str)] = &[
+    ("session", "/id"),
+    ("started", "/started_at"),
+    ("address", "/source_ip"),
+    ("decoy", "/decoy_id"),
+    ("protocol", "/protocol"),
+    ("severity", "/severity"),
+];
+/// Columns of the notes of `rsh actors get`.
+const ACTOR_NOTE_COLS: &[(&str, &str)] = &[("at", "/at"), ("author", "/author"), ("note", "/text")];
 /// Columns of `rsh actors operations`.
 const ACTOR_OP_COLS: &[(&str, &str)] = &[
     ("id", "/id"),
@@ -651,6 +681,29 @@ pub fn novelty_tables(ctx: &mut Ctx<'_>, v: &Value) -> Result<(), CliError> {
 /// `rsh actors`.
 pub async fn actors(ctx: &mut Ctx<'_>, c: ActorsCmd) -> Result<Exit, CliError> {
     match c {
+        ActorsCmd::Ls {
+            list,
+            include_retired,
+        } => {
+            let op = ctx.op("listActors")?;
+            let mut call = Call::new(op).list_args(&list);
+            if include_retired {
+                call = call.query("include_retired", "true");
+            }
+            let r = fetch_list(ctx, call, list.all, list.max_items).await?;
+            print_list(ctx, &r, Some(ACTOR_COLS), list.all)?;
+            Ok(Exit::Success)
+        }
+        ActorsCmd::Get { id } => {
+            let op = ctx.op("getActor")?;
+            let resp = send(ctx, &Call::new(op).path("id", &id)).await?;
+            if ctx.out.is_json() {
+                ctx.out.json_body(&resp.body)?;
+                return Ok(Exit::Success);
+            }
+            actor_tables(ctx, &resp.json()?)?;
+            Ok(Exit::Success)
+        }
         ActorsCmd::Operations { actor, list } => operations(ctx, &actor, &list).await,
         ActorsCmd::Operation { id } => {
             let op = ctx.op("getClusterOperation")?;
@@ -694,6 +747,51 @@ pub async fn actors(ctx: &mut Ctx<'_>, c: ActorsCmd) -> Result<Exit, CliError> {
         }
         other => super::content::actor_changes(ctx, other).await,
     }
+}
+
+/// `rsh actors get` in table form: the actor, its sources, its recent sessions and its notes.
+fn actor_tables(ctx: &mut Ctx<'_>, v: &Value) -> Result<(), CliError> {
+    let mut t = Table::new(["field", "value"]);
+    for (label, ptr) in [
+        ("id", "/id"),
+        ("name", "/name"),
+        ("status", "/status"),
+        ("merged into", "/merged_into"),
+        ("revision", "/revision"),
+        ("review required", "/review_required"),
+        ("cohesion", "/cohesion"),
+        ("first seen", "/first_seen"),
+        ("last seen", "/last_seen"),
+        ("sources", "/source_count"),
+        ("sessions", "/sessions"),
+        ("addresses", "/addresses"),
+        ("decoys", "/decoys"),
+        ("vulns", "/vulns"),
+        ("tools", "/tools"),
+        ("techniques", "/techniques"),
+    ] {
+        t.row(vec![label.to_owned(), table::at(v, ptr)]);
+    }
+    ctx.out.table(&t)?;
+    for (rows, columns) in [
+        ("/sources", ACTOR_SOURCE_COLS),
+        ("/recent_sessions", ACTOR_SESSION_COLS),
+        ("/notes", ACTOR_NOTE_COLS),
+    ] {
+        let rows = rows_of(v, rows);
+        if !rows.is_empty() {
+            ctx.out.line("")?;
+            ctx.out.table(&table::columns(rows, columns))?;
+        }
+    }
+    if v.get("sources_truncated").and_then(Value::as_bool) == Some(true) {
+        ctx.out.note("the list of sources is truncated by the API");
+    }
+    ctx.out.note(
+        "`actors split` and `actors pin` take a session id above, or an address, as the \
+         workers group sources: see `rsh actors split --help`; `-o json` shows everything",
+    );
+    Ok(())
 }
 
 async fn operations(ctx: &mut Ctx<'_>, actor: &str, l: &ListArgs) -> Result<Exit, CliError> {
