@@ -11,6 +11,7 @@ use crate::classify::StatementClass;
 use crate::codec::{BinParam, ColumnDef, types};
 use crate::matcher::{MatchIndex, MatchRule, StatementForms};
 use crate::sqltok::{Dialect, Token, TokenKind};
+use crate::tables::{self, Expressions, ShowSpec, TableSpec, Tables};
 use crate::template::{Template, render_time};
 
 /// A prepared statement as tracked in the session.
@@ -52,6 +53,16 @@ pub struct SessionState {
     pub statements: u64,
     /// Classes of earlier statements.
     pub history: BTreeSet<StatementClass>,
+    /// Code and message of the error the last statement left in the diagnostics area
+    /// (`SHOW WARNINGS`, `SHOW ERRORS`).
+    #[serde(default)]
+    pub last_error: Option<(u16, String)>,
+    /// Databases this session created and did not drop.
+    #[serde(default)]
+    pub created_databases: Vec<String>,
+    /// Tables this session created and did not drop.
+    #[serde(default)]
+    pub created_tables: Vec<String>,
 }
 
 impl SessionState {
@@ -175,6 +186,16 @@ pub enum Effect {
     Rollback,
     /// Empty the handler's `caching_sha2_password` authentication cache.
     FlushAuthCache,
+    /// The session's view gets a database (`CREATE DATABASE`): `USE` accepts it.
+    CreateDatabase(String),
+    /// The session's view loses a database (`DROP DATABASE`).
+    DropDatabase(String),
+    /// The session created a table (`CREATE TABLE`).
+    CreateTable(String),
+    /// The session dropped a table it had created.
+    DropTable(String),
+    /// Wait this long before answering (`SLEEP`), in milliseconds.
+    Delay(u64),
 }
 
 /// Kind of a user variable's value, as the literal that set it shows.
@@ -253,13 +274,13 @@ pub struct StatementResult {
 impl StatementResult {
     /// A result set the engine builds itself.
     pub(crate) fn with_rows(source: &str, columns: Vec<ColumnDef>, rows: Vec<Vec<Cell>>) -> Self {
-        let mut r = Self::new(source);
+        let mut r = Self::named(source);
         r.columns = Some(columns);
         r.rows = rows;
         r
     }
 
-    fn new(source: &str) -> Self {
+    pub(crate) fn named(source: &str) -> Self {
         Self {
             source: source.to_owned(),
             columns: None,
@@ -354,6 +375,15 @@ pub struct Exchanges {
     /// Recorded exchanges.
     #[serde(default)]
     pub exchanges: Vec<Exchange>,
+    /// Recorded tables, queried by `SELECT` and listed by `shows`.
+    #[serde(default)]
+    pub tables: Vec<TableSpec>,
+    /// `SHOW` statements answered from `tables`.
+    #[serde(default)]
+    pub shows: Vec<ShowSpec>,
+    /// Select lists of functions and literals, and the layouts of computed columns.
+    #[serde(default)]
+    pub expressions: Option<Expressions>,
 }
 
 fn default_max_rows() -> usize {
@@ -506,6 +536,10 @@ pub struct ShowVariables {
     /// Extra status bits of the result (for example `no_index_used`, 32).
     #[serde(default)]
     pub status_add: u16,
+    /// Table named in the column metadata of `SHOW GLOBAL VARIABLES`; absent: `GLOBAL` is
+    /// not answered by this rule.
+    #[serde(default)]
+    pub global_table: Option<String>,
 }
 
 /// One recorded exchange.
@@ -528,6 +562,10 @@ pub struct Exchange {
     /// answers "table doesn't exist"). `results` must then be empty.
     #[serde(default)]
     pub miss: bool,
+    /// The answer stands for a state change the recording cannot keep: reported by
+    /// [`RecordedResponder::escalates`] so that the caller can hand the actor to a twin.
+    #[serde(default)]
+    pub escalate: bool,
 }
 
 /// Conditions on the session.
@@ -546,6 +584,17 @@ pub struct When {
     /// Variables with these values.
     #[serde(default)]
     pub variables: BTreeMap<String, String>,
+    /// The last statement left an error, or not.
+    #[serde(default)]
+    pub after_error: Option<bool>,
+    /// The database the statement names (after `DATABASE` or `SCHEMA`) was created by this
+    /// session, or not.
+    #[serde(default)]
+    pub database_created: Option<bool>,
+    /// The table the statement names (after `TABLE`, else after `FROM`) was created by this
+    /// session, or not.
+    #[serde(default)]
+    pub table_created: Option<bool>,
     /// Statement parameters (text of each, `null` for NULL). Applies at execute time.
     #[serde(default)]
     pub params: Option<Vec<Option<String>>>,
@@ -654,6 +703,13 @@ pub struct OkSpec {
     /// Info text.
     #[serde(default)]
     pub info: Template,
+    /// `affected_rows` is the number of rows of the statement's `VALUES` lists.
+    #[serde(default)]
+    pub count_values: bool,
+    /// Info text in place of `info` when `count_values` finds more than one row; `{rows}` is
+    /// the count.
+    #[serde(default)]
+    pub info_many: Option<Template>,
 }
 
 /// Effect in a descriptor.
@@ -677,6 +733,17 @@ pub enum EffectSpec {
     Rollback,
     /// Empty the authentication cache.
     FlushAuthCache,
+    /// The database the statement creates (the name after `DATABASE` or `SCHEMA`) exists
+    /// for this session.
+    CreateDatabase,
+    /// The database the statement drops no longer exists for this session.
+    DropDatabase,
+    /// The table the statement creates (the name after `TABLE`) is one this session made.
+    CreateTable,
+    /// The table the statement drops is no longer one this session made.
+    DropTable,
+    /// Wait before answering, in milliseconds.
+    Delay(u64),
 }
 
 /// One recorded result.
@@ -715,8 +782,14 @@ const SUBSTITUTIONS: &[&str] = &[
     "now",
     "now_unix",
     "rows",
+    "uptime",
+    "statement",
+    "error.code",
+    "error.message",
 ];
-const SUBSTITUTION_PREFIXES: &[&str] = &["var.", "uservar.", "fact.", "match.", "param."];
+const SUBSTITUTION_PREFIXES: &[&str] = &[
+    "var.", "uservar.", "fact.", "match.", "param.", "word.", "tail.",
+];
 
 fn known_substitution(n: &str) -> bool {
     SUBSTITUTIONS.contains(&n) || SUBSTITUTION_PREFIXES.iter().any(|p| n.starts_with(p))
@@ -840,11 +913,60 @@ impl Exchanges {
                 }
             }
         }
+        for (i, t) in self.tables.iter().enumerate() {
+            for (k, c) in t.columns.iter().enumerate() {
+                check_column(c, &format!("tables[{i}].columns[{k}]"))?;
+            }
+            for row in &t.rows {
+                for v in row.iter().flatten() {
+                    match v {
+                        ValueSpec::Form(ValueForm::Hex(h)) => {
+                            hex::decode(h).map_err(|_| derr(format!("tables[{i}]"), "not hex"))?;
+                        }
+                        ValueSpec::Form(ValueForm::Template(t)) => {
+                            check_tpl(t, &format!("tables[{i}]"))?;
+                        }
+                        ValueSpec::Text(_) => {}
+                    }
+                }
+            }
+        }
+        if let Some(ex) = &self.expressions {
+            for (n, c) in [
+                ("integer", &ex.integer),
+                ("decimal", &ex.decimal),
+                ("string", &ex.string),
+                ("null", &ex.null),
+                ("boolean", &ex.boolean),
+                ("hex", &ex.hex),
+                ("count", &ex.count),
+                ("group_concat", &ex.group_concat),
+                ("concat", &ex.concat),
+            ] {
+                check_column(c, &format!("expressions.{n}"))?;
+            }
+            for (i, f) in ex.functions.iter().enumerate() {
+                check_column(&f.column, &format!("expressions.functions[{i}]"))?;
+                if let Some(ValueSpec::Form(ValueForm::Template(t))) = &f.value {
+                    check_tpl(t, &format!("expressions.functions[{i}].value"))?;
+                }
+            }
+        }
+        let compiled = Tables::compile(&self.tables, &self.shows)
+            .map_err(|(path, reason)| derr(path, reason))?;
+        let escalate: BTreeSet<String> = self
+            .exchanges
+            .iter()
+            .filter(|x| x.escalate)
+            .map(|x| x.id.clone())
+            .collect();
         let index = MatchIndex::build(self.exchanges.iter().map(|x| &x.rule), &Dialect::MYSQL)
             .map_err(|(i, e)| derr(format!("exchanges[{i}].match"), e))?;
         Ok(RecordedResponder {
             descriptor: self,
             index,
+            compiled,
+            escalate,
         })
     }
 }
@@ -853,6 +975,8 @@ impl Exchanges {
 pub struct RecordedResponder {
     descriptor: Exchanges,
     index: MatchIndex,
+    compiled: Tables,
+    escalate: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for RecordedResponder {
@@ -863,14 +987,14 @@ impl std::fmt::Debug for RecordedResponder {
     }
 }
 
-struct Subst<'a> {
-    req: &'a QueryRequest<'a>,
-    captures: &'a [String],
-    rows: usize,
+pub(crate) struct Subst<'a> {
+    pub(crate) req: &'a QueryRequest<'a>,
+    pub(crate) captures: &'a [String],
+    pub(crate) rows: usize,
 }
 
 impl Subst<'_> {
-    fn resolve(&self, name: &str, arg: Option<&str>) -> Option<String> {
+    pub(crate) fn resolve(&self, name: &str, arg: Option<&str>) -> Option<String> {
         let r = self.req;
         match name {
             "conn.id" => Some(r.conn_id.to_string()),
@@ -879,6 +1003,19 @@ impl Subst<'_> {
             "session.user" => Some(r.session.user.clone()),
             "session.database" => Some(r.session.database.clone().unwrap_or_default()),
             "rows" => Some(self.rows.to_string()),
+            "statement" => Some(r.statement.raw.clone()),
+            "error.code" => r.session.last_error.as_ref().map(|(c, _)| c.to_string()),
+            "error.message" => r.session.last_error.as_ref().map(|(_, m)| m.clone()),
+            // Seconds since the persona's `boot_unix` fact.
+            "uptime" => {
+                let boot: u64 = r.facts.get("boot_unix")?.trim().parse().ok()?;
+                let now = r
+                    .now
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                Some(now.saturating_sub(boot).to_string())
+            }
             "now" => {
                 let nanos = r
                     .now
@@ -908,6 +1045,26 @@ impl Subst<'_> {
                 if let Some(f) = name.strip_prefix("fact.") {
                     return r.facts.get(f).cloned();
                 }
+                if let Some(n) = name.strip_prefix("word.") {
+                    let i: usize = n.parse().ok()?;
+                    let t = r.statement.tokens.get(i.checked_sub(1)?)?;
+                    return Some(match t.kind {
+                        TokenKind::Word => r.statement.text_of(t).to_owned(),
+                        _ => t.value.clone(),
+                    });
+                }
+                // The statement as written from its N-th token on, as a syntax error quotes
+                // it (cut at 80 bytes, on a character boundary).
+                if let Some(n) = name.strip_prefix("tail.") {
+                    let i: usize = n.parse().ok()?;
+                    let t = r.statement.tokens.get(i.checked_sub(1)?)?;
+                    let tail = r.statement.raw.get(t.span.start..)?;
+                    let mut end = tail.len().min(80);
+                    while !tail.is_char_boundary(end) {
+                        end = end.saturating_sub(1);
+                    }
+                    return tail.get(..end).map(str::to_owned);
+                }
                 if let Some(n) = name.strip_prefix("match.") {
                     let i: usize = n.parse().ok()?;
                     return self.captures.get(i.checked_sub(1)?).cloned();
@@ -922,12 +1079,12 @@ impl Subst<'_> {
         }
     }
 
-    fn render(&self, t: &Template) -> String {
+    pub(crate) fn render(&self, t: &Template) -> String {
         t.render(&|n, a| self.resolve(n, a))
     }
 }
 
-fn column_def(c: &ColumnSpec, s: &Subst<'_>, name_override: Option<&str>) -> ColumnDef {
+pub(crate) fn column_def(c: &ColumnSpec, s: &Subst<'_>, name_override: Option<&str>) -> ColumnDef {
     let name = name_override.map_or_else(|| s.render(&c.name), str::to_owned);
     ColumnDef {
         catalog: c.catalog.clone(),
@@ -948,7 +1105,7 @@ fn column_def(c: &ColumnSpec, s: &Subst<'_>, name_override: Option<&str>) -> Col
     }
 }
 
-fn when_holds(w: &When, req: &QueryRequest<'_>) -> bool {
+pub(crate) fn when_holds(w: &When, req: &QueryRequest<'_>) -> bool {
     let s = req.session;
     if let Some(dbs) = &w.database {
         let cur = s.database.as_deref().unwrap_or("");
@@ -971,6 +1128,26 @@ fn when_holds(w: &When, req: &QueryRequest<'_>) -> bool {
             return false;
         }
     }
+    if let Some(want) = w.after_error
+        && want != s.last_error.is_some()
+    {
+        return false;
+    }
+    if let Some(want) = w.database_created {
+        let created =
+            database_name(req.statement).is_some_and(|d| s.created_databases.contains(&d));
+        if want != created {
+            return false;
+        }
+    }
+    if let Some(want) = w.table_created {
+        let created = table_name(req.statement)
+            .or_else(|| name_after(req.statement, &["from"]))
+            .is_some_and(|t| s.created_tables.contains(&t));
+        if want != created {
+            return false;
+        }
+    }
     if let Some(ps) = &w.params {
         let Some(vals) = req.params.filter(|_| req.path == QueryPath::Execute) else {
             // Prepare time: parameters are unknown; the description still applies.
@@ -990,42 +1167,115 @@ fn when_holds(w: &When, req: &QueryRequest<'_>) -> bool {
     true
 }
 
-/// SQL `LIKE` with `%` and `_`, case-insensitive, `\` escapes.
-fn like(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let t: Vec<char> = text.to_lowercase().chars().collect();
-    // Iterative matcher with backtracking on the last `%`.
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star: Option<(usize, usize)> = None;
-    while ti < t.len() {
-        match p.get(pi) {
-            Some('%') => {
-                star = Some((pi, ti));
-                pi += 1;
-            }
-            Some('\\') if p.get(pi + 1) == t.get(ti) => {
-                pi += 2;
-                ti += 1;
-            }
-            Some('_') => {
-                pi += 1;
-                ti += 1;
-            }
-            Some(c) if Some(c) == t.get(ti) => {
-                pi += 1;
-                ti += 1;
-            }
-            _ => match star {
-                Some((sp, st)) => {
-                    pi = sp + 1;
-                    ti = st + 1;
-                    star = Some((sp, st + 1));
-                }
-                None => return false,
+/// Column layout and value of one `@@name`.
+pub(crate) struct VariableLayout<'a> {
+    pub(crate) column: &'a ColumnSpec,
+    pub(crate) cell: Cell,
+    pub(crate) deprecated: bool,
+}
+
+/// The layout of the variable written as `lower` (`@@x`, `@@global.x`): `Err` holds the name
+/// of a variable the session does not have.
+pub(crate) fn variable_layout<'a>(
+    spec: &'a SelectVariables,
+    req: &QueryRequest<'_>,
+    lower: &str,
+) -> Option<Result<VariableLayout<'a>, String>> {
+    let raw = lower.trim_start_matches('@');
+    let name = raw
+        .strip_prefix("session.")
+        .or_else(|| raw.strip_prefix("global."))
+        .or_else(|| raw.strip_prefix("local."))
+        .unwrap_or(raw);
+    let Some(v) = req.session.variable(name) else {
+        return Some(Err(name.to_owned()));
+    };
+    let lname = name.to_ascii_lowercase();
+    let deprecated = spec
+        .deprecated
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(&lname));
+    let typed = spec
+        .typed
+        .iter()
+        .find(|t| t.variables.iter().any(|x| x.eq_ignore_ascii_case(&lname)));
+    let (column, cell) = match typed {
+        Some(t) => (
+            &t.column,
+            match t.values.get(v) {
+                Some(None) => Cell::Null,
+                Some(Some(x)) => Cell::Value(x.as_bytes().to_vec()),
+                None => Cell::Value(v.as_bytes().to_vec()),
             },
+        ),
+        None => (&spec.column, Cell::Value(v.as_bytes().to_vec())),
+    };
+    Some(Ok(VariableLayout {
+        column,
+        cell,
+        deprecated,
+    }))
+}
+
+/// The number of parenthesised rows after `VALUES` (at least one).
+fn values_rows(toks: &[Token]) -> u64 {
+    let Some(at) = toks
+        .iter()
+        .position(|t| t.is_word("values") || t.is_word("value"))
+    else {
+        return 1;
+    };
+    let mut depth = 0usize;
+    let mut rows = 0u64;
+    for t in toks.get(at + 1..).unwrap_or_default() {
+        if t.is_punct("(") {
+            if depth == 0 {
+                rows = rows.saturating_add(1);
+            }
+            depth += 1;
+        } else if t.is_punct(")") {
+            depth = depth.saturating_sub(1);
         }
     }
-    p.get(pi..).unwrap_or_default().iter().all(|&c| c == '%')
+    rows.max(1)
+}
+
+/// The name after `DATABASE` or `SCHEMA` (past `IF [NOT] EXISTS`), as written.
+fn database_name(st: &Statement) -> Option<String> {
+    name_after(st, &["database", "schema"])
+}
+
+/// The name after `TABLE` (past `IF [NOT] EXISTS`), without its database, as written.
+fn table_name(st: &Statement) -> Option<String> {
+    name_after(st, &["table"])
+}
+
+fn name_after(st: &Statement, words: &[&str]) -> Option<String> {
+    let at = st
+        .tokens
+        .iter()
+        .position(|t| words.iter().any(|w| t.is_word(w)))?;
+    let mut rest = st
+        .tokens
+        .get(at + 1..)?
+        .iter()
+        .skip_while(|t| t.is_word("if") || t.is_word("not") || t.is_word("exists"));
+    let mut t = rest.next()?;
+    // `db.table`: the last part.
+    if rest.next().is_some_and(|d| d.is_punct(".")) {
+        t = rest.next()?;
+    }
+    let name = match t.kind {
+        TokenKind::Word => st.text_of(t).to_owned(),
+        TokenKind::QuotedIdent => t.value.clone(),
+        _ => return None,
+    };
+    (name.chars().count() <= 64).then_some(name)
+}
+
+/// SQL `LIKE` with `%` and `_`, case-insensitive, `\` escapes.
+fn like(pattern: &str, text: &str) -> bool {
+    tables::like_match(&pattern.to_lowercase(), &text.to_lowercase())
 }
 
 /// Value text of a `SET` right-hand side.
@@ -1160,6 +1410,26 @@ impl RecordedResponder {
         &self.descriptor
     }
 
+    /// Whether the answer named `source` stands for something only a stateful server can keep
+    /// answering (a write, or a read of data that changes): a caller with a twin of the
+    /// decoy hands the actor over on the next connection.
+    pub fn escalates(&self, source: &str) -> bool {
+        self.escalate.contains(source) || self.compiled.escalates(source)
+    }
+
+    /// A recorded table, `SHOW` rule or expression list.
+    fn recorded_statement(&self, req: &QueryRequest<'_>) -> Option<StatementResult> {
+        tables::Recorded {
+            tables: &self.descriptor.tables,
+            shows: &self.descriptor.shows,
+            expressions: self.descriptor.expressions.as_ref(),
+            variables: self.descriptor.session.select_variables.as_ref(),
+            compiled: &self.compiled,
+            max_rows: self.descriptor.max_rows,
+        }
+        .answer(req)
+    }
+
     fn results_for(
         &self,
         x: &Exchange,
@@ -1173,7 +1443,7 @@ impl RecordedResponder {
                 captures,
                 rows: r.rows.len(),
             };
-            let mut res = StatementResult::new(&x.id);
+            let mut res = StatementResult::named(&x.id);
             res.warnings = r.warnings;
             res.status_add = r.status_add;
             if let Some(cols) = &r.columns {
@@ -1203,6 +1473,18 @@ impl RecordedResponder {
                     last_insert_id: o.last_insert_id,
                     info: s.render(&o.info),
                 };
+                if o.count_values {
+                    let n = values_rows(&req.statement.tokens);
+                    res.ok.affected_rows = n;
+                    if let Some(many) = o.info_many.as_ref().filter(|_| n > 1) {
+                        let counted = Subst {
+                            req,
+                            captures,
+                            rows: usize::try_from(n).unwrap_or(usize::MAX),
+                        };
+                        res.ok.info = counted.render(many);
+                    }
+                }
             }
             res.error = r.error.as_ref().map(|e| match e {
                 ErrorRef::Key { key, vars } => ErrorOut::Persona {
@@ -1220,6 +1502,8 @@ impl RecordedResponder {
                 },
             });
             for e in &r.effects {
+                let database = || database_name(req.statement);
+                let table = || table_name(req.statement);
                 res.effects.push(match e {
                     EffectSpec::Use(d) => Effect::Use(d.clone()),
                     EffectSpec::Set { name, value } => Effect::SetVariable {
@@ -1231,6 +1515,23 @@ impl RecordedResponder {
                     EffectSpec::Commit => Effect::Commit,
                     EffectSpec::Rollback => Effect::Rollback,
                     EffectSpec::FlushAuthCache => Effect::FlushAuthCache,
+                    EffectSpec::CreateDatabase => match database() {
+                        Some(d) => Effect::CreateDatabase(d),
+                        None => continue,
+                    },
+                    EffectSpec::DropDatabase => match database() {
+                        Some(d) => Effect::DropDatabase(d),
+                        None => continue,
+                    },
+                    EffectSpec::CreateTable => match table() {
+                        Some(t) => Effect::CreateTable(t),
+                        None => continue,
+                    },
+                    EffectSpec::DropTable => match table() {
+                        Some(t) => Effect::DropTable(t),
+                        None => continue,
+                    },
+                    EffectSpec::Delay(ms) => Effect::Delay(*ms),
                 });
             }
             out.push(res);
@@ -1251,7 +1552,7 @@ impl RecordedResponder {
             let matches = toks.len() >= n && tr.words.iter().zip(toks).all(|(w, t)| t.ident_eq(w));
             // Allow trailing WORK / modifiers only for single-word verbs.
             if matches && (toks.len() == n || toks.get(n).is_some_and(|t| t.ident_eq("work"))) {
-                let mut r = StatementResult::new("session:transaction");
+                let mut r = StatementResult::named("session:transaction");
                 r.effects.push(match tr.kind {
                     TxKind::Begin => Effect::Begin,
                     TxKind::Commit => Effect::Commit,
@@ -1263,7 +1564,7 @@ impl RecordedResponder {
         let first = toks.first()?;
         if rules.use_database && first.ident_eq("use") && toks.len() == 2 {
             let db = toks.get(1)?;
-            let mut r = StatementResult::new("session:use");
+            let mut r = StatementResult::named("session:use");
             r.effects.push(Effect::Use(match db.kind {
                 TokenKind::QuotedIdent | TokenKind::String => db.value.clone(),
                 _ => st.text_of(db).to_owned(),
@@ -1293,8 +1594,8 @@ impl RecordedResponder {
     }
 
     fn set_statement(&self, st: &Statement, toks: &[Token]) -> Option<StatementResult> {
-        let mut r = StatementResult::new("session:set");
-        let mut names_result = StatementResult::new("session:set_names");
+        let mut r = StatementResult::named("session:set");
+        let mut names_result = StatementResult::named("session:set_names");
         // SET NAMES x [COLLATE y] / SET CHARACTER SET x / SET CHARSET x
         if let Some(t) = toks.first() {
             let charset_form = if t.ident_eq("names") || t.ident_eq("charset") {
@@ -1446,48 +1747,24 @@ impl RecordedResponder {
             captures: &[],
             rows: 1,
         };
-        let mut r = StatementResult::new("session:select_variables");
+        let mut r = StatementResult::named("session:select_variables");
         let mut cols = Vec::new();
         let mut row = Vec::new();
         for (written, lower) in names {
-            let raw = lower.trim_start_matches('@');
-            let name = raw
-                .strip_prefix("session.")
-                .or_else(|| raw.strip_prefix("global."))
-                .or_else(|| raw.strip_prefix("local."))
-                .unwrap_or(raw);
-            let Some(v) = req.session.variable(name) else {
-                r.error = Some(ErrorOut::Persona {
-                    key: "unknown_variable".into(),
-                    vars: vec![("name".into(), name.to_owned())],
-                });
-                return Some(r);
-            };
-            let lname = name.to_ascii_lowercase();
-            if spec
-                .deprecated
-                .iter()
-                .any(|d| d.eq_ignore_ascii_case(&lname))
-            {
-                r.warnings = r.warnings.saturating_add(1);
-            }
-            match spec
-                .typed
-                .iter()
-                .find(|t| t.variables.iter().any(|x| x.eq_ignore_ascii_case(&lname)))
-            {
-                Some(t) => {
-                    cols.push(column_def(&t.column, &s, Some(&written)));
-                    row.push(match t.values.get(v) {
-                        Some(None) => Cell::Null,
-                        Some(Some(x)) => Cell::Value(x.as_bytes().to_vec()),
-                        None => Cell::Value(v.as_bytes().to_vec()),
+            match variable_layout(spec, req, &lower) {
+                Some(Ok(v)) => {
+                    r.warnings = r.warnings.saturating_add(u16::from(v.deprecated));
+                    cols.push(column_def(v.column, &s, Some(&written)));
+                    row.push(v.cell);
+                }
+                Some(Err(name)) => {
+                    r.error = Some(ErrorOut::Persona {
+                        key: "unknown_variable".into(),
+                        vars: vec![("name".into(), name)],
                     });
+                    return Some(r);
                 }
-                None => {
-                    cols.push(column_def(&spec.column, &s, Some(&written)));
-                    row.push(Cell::Value(v.as_bytes().to_vec()));
-                }
+                None => return None,
             }
         }
         r.columns = Some(cols);
@@ -1529,7 +1806,7 @@ impl RecordedResponder {
             captures: &[],
             rows: 1,
         };
-        let mut r = StatementResult::new("session:select_user_variables");
+        let mut r = StatementResult::named("session:select_user_variables");
         let mut cols = Vec::new();
         let mut row = Vec::new();
         for (written, lower) in names {
@@ -1569,10 +1846,14 @@ impl RecordedResponder {
         toks: &[Token],
     ) -> Option<StatementResult> {
         let mut i = 1;
+        let mut global = None;
         if toks
             .get(i)
             .is_some_and(|t| t.ident_eq("session") || t.ident_eq("local"))
         {
+            i += 1;
+        } else if toks.get(i).is_some_and(|t| t.ident_eq("global")) {
+            global = Some(spec.global_table.as_deref()?);
             i += 1;
         }
         if !toks.get(i)?.ident_eq("variables") {
@@ -1589,12 +1870,19 @@ impl RecordedResponder {
             captures: &[],
             rows: 0,
         };
-        let mut r = StatementResult::new("session:show_variables");
+        let mut r = StatementResult::named("session:show_variables");
         r.status_add = spec.status_add;
-        r.columns = Some(vec![
+        let mut columns = vec![
             column_def(&spec.name_column, &s, None),
             column_def(&spec.value_column, &s, None),
-        ]);
+        ];
+        if let Some(table) = global {
+            for c in &mut columns {
+                table.clone_into(&mut c.table);
+                table.clone_into(&mut c.org_table);
+            }
+        }
+        r.columns = Some(columns);
         for (canonical, value) in req.session.variables.values() {
             if pattern.as_deref().is_none_or(|p| like(p, canonical)) {
                 r.rows.push(vec![
@@ -1616,12 +1904,28 @@ impl QueryResponder for RecordedResponder {
             normalized_literals: &st.normalized_literals,
         };
         let mut answer = None;
+        // Recorded tables and expression lists are tried after the exact rules and before the
+        // patterns: a table's query is more specific than a pattern over statements.
+        let mut tables_tried = req.whole_query;
+        let tables = |tried: &mut bool| {
+            if std::mem::replace(tried, true) {
+                return None;
+            }
+            self.recorded_statement(req)
+                .map(|r| Answer::Results(vec![r]))
+        };
         for c in self.index.candidates(&forms) {
             let Some(x) = self.descriptor.exchanges.get(c.index) else {
                 continue;
             };
             if req.whole_query && !matches!(x.rule, MatchRule::Exact(_)) {
                 continue;
+            }
+            if matches!(x.rule, MatchRule::Pattern(_))
+                && let Some(a) = tables(&mut tables_tried)
+            {
+                answer = Some(a);
+                break;
             }
             if when_holds(&x.when, req) {
                 answer = Some(if x.miss {
@@ -1635,6 +1939,9 @@ impl QueryResponder for RecordedResponder {
         let answer = answer.unwrap_or_else(|| {
             if req.whole_query {
                 return Answer::Miss;
+            }
+            if let Some(a) = tables(&mut tables_tried) {
+                return a;
             }
             match self.session_statement(req) {
                 Some(r) => Answer::Results(vec![r]),

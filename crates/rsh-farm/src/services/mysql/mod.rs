@@ -405,11 +405,18 @@ impl MyHandler for MySession {
         // that writes it: what the responder reports of that statement is cut by it. One the
         // queue cannot take is in no event, so it is cut nowhere.
         let kept = self.queue.push_credential(event.clone());
-        if kept && let MyEventKind::Credential { credential, .. } = &event.kind {
-            self.queue
-                .emitter()
-                .reported()
-                .note_queued(&credential.secret);
+        if kept
+            && let MyEventKind::Credential {
+                credential,
+                initial,
+                ..
+            } = &event.kind
+        {
+            let reported = self.queue.emitter().reported();
+            reported.note_queued(&credential.secret);
+            if let Some(first) = initial {
+                reported.note_queued(&first.credential.secret);
+            }
         }
         kept
     }

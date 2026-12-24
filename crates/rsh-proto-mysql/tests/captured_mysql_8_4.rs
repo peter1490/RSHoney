@@ -247,6 +247,114 @@ async fn attacker_statements_the_scenarios_do_not_hold() {
     }
 }
 
+/// What `mysqldump --all-databases` reads of the system schema, the statements 8.4 removed
+/// and the status variable that names the server's public key.
+/// The answers are those of MySQL 8.4.13 (`mysql@sha256:32e5836c…`), read on 2026-12-24.
+#[tokio::test]
+async fn statements_of_dumps_and_of_older_versions() {
+    use common::{Raw, Reply, cap};
+    let persona = persona();
+    let pem = persona
+        .auth
+        .key_pair
+        .as_ref()
+        .expect("key pair")
+        .public_key_pem
+        .clone();
+    let responder = RecordedResponder::from_yaml(&read("exchanges.yaml")).expect("exchanges load");
+    let mut opts = common::Opts::new(persona);
+    opts.services = Some(MyServices::new(Arc::new(responder)));
+    opts.honey = common::Honey::with(&[("root", "LabRoot-2026")]);
+    let mut h = common::start(opts);
+    let mut c = Raw::new(&mut h.client);
+    let caps = cap::BASE;
+    let (_, last) = common::login(&mut c, caps, "root", "LabRoot-2026", None).await;
+    assert_eq!(last.first(), Some(&0), "logged in: {last:02x?}");
+
+    for (sql, near) in [
+        ("show master status", "master status"),
+        ("SHOW  MASTER   STATUS", "MASTER   STATUS"),
+        ("show slave status", "slave status"),
+        ("flush hosts", "hosts"),
+        (
+            "change master to master_host='x'",
+            "master to master_host='x'",
+        ),
+    ] {
+        match c.query1(caps, sql).await {
+            Reply::Err { code, message, .. } => {
+                assert_eq!(code, 1064, "{sql}");
+                assert!(
+                    message.ends_with(&format!("near '{near}' at line 1")),
+                    "{sql}: {message}"
+                );
+            }
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    match c.query1(caps, "set global sql_log_bin=0").await {
+        Reply::Err { code, .. } => assert_eq!(code, 1228),
+        other => panic!("{other:?}"),
+    }
+    let text = |row: &[Option<Vec<u8>>], i: usize| {
+        String::from_utf8_lossy(row.get(i).and_then(Option::as_deref).unwrap_or_default())
+            .into_owned()
+    };
+    for (name, value) in [
+        ("Caching_sha2_password_rsa_public_key", &pem),
+        ("Rsa_public_key", &pem),
+    ] {
+        let sql = format!("show global status like '{name}'");
+        match c.query1(caps, &sql).await {
+            Reply::Rows { rows, .. } => {
+                assert_eq!(rows.len(), 1, "{sql}");
+                assert_eq!(&text(&rows[0], 1), value, "{sql}");
+            }
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+
+    match c.query1(caps, "use mysql").await {
+        Reply::Ok { .. } => {}
+        other => panic!("{other:?}"),
+    }
+    match c
+        .query1(caps, "show table status like 'columns\\_priv'")
+        .await
+    {
+        Reply::Rows { rows, .. } => {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(text(&rows[0], 0), "columns_priv");
+        }
+        other => panic!("{other:?}"),
+    }
+    // More than a thousand rows: a dump gets all of them.
+    let sql = "SELECT /*!40001 SQL_NO_CACHE */ * FROM `time_zone_name`";
+    match c.query1(caps, sql).await {
+        Reply::Rows { rows, .. } => assert_eq!(rows.len(), 1795),
+        other => panic!("{other:?}"),
+    }
+    // A table that exists and has no recorded view is no unknown table, and a keyword or a
+    // literal is no unknown column: what is not covered gets the persona's miss answer (1064).
+    for (sql, code) in [
+        ("show create table sys.host_summary", 1064),
+        ("describe information_schema.VIEWS", 1064),
+        ("show create table sys.nosuch", 1146),
+        ("desc information_schema.nosuch", 1109),
+        (
+            "select null as a, case when 1 then 2 end from information_schema.tables",
+            1064,
+        ),
+        ("select current_user, host from mysql.user", 1064),
+        ("select nosuch from mysql.user", 1054),
+    ] {
+        match c.query1(caps, sql).await {
+            Reply::Err { code: got, .. } => assert_eq!(got, code, "{sql}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+}
+
 /// The bounds of cursors, and what ends them and the prepared statements.
 #[tokio::test]
 async fn cursors_are_bounded_and_end_with_their_statement() {

@@ -43,6 +43,7 @@ pub mod responder;
 pub mod secrets;
 mod session;
 pub mod sqltok;
+pub mod tables;
 pub mod template;
 mod upload;
 
@@ -55,8 +56,8 @@ pub use auth::RsaPadding;
 pub use budget::{DEFAULT_PRE_AUTH_BUDGET, PRE_AUTH_ALLOWANCE, PreAuthBudget};
 pub use classify::{Classification, Classifier, Heuristics, HeuristicsError, StatementClass};
 pub use events::{
-    AnomalyKind, Attribute, EndReason, FileRequestKind, MyEvent, MyEventKind, PasswordPath,
-    StatementOutcome, TlsOutcome,
+    AnomalyKind, Attribute, EndReason, FileRequestKind, InitialResponse, MyEvent, MyEventKind,
+    PasswordPath, StatementOutcome, TlsOutcome,
 };
 pub use handler::{
     Admission, DEFAULT_HEURISTICS, EventLog, MyHandler, MyObserver, MyServices, NullObserver,

@@ -77,7 +77,8 @@ Events (`MyEvent { seq, elapsed_ms, kind }`, serde, tagged `type`): `session_sta
 charset, user, database, plugin, connection attributes in order, driver, non-zero filler,
 zstd level, trailing bytes, **raw packet**), `auth_plugin` (rule, client plugin, switched),
 `public_key_request`, `credential` (`rsh_base::CapturedCredential` + decision + verified +
-password path `tls`/`plain`/`rsa{padding}`), `login_complete`, `command` (name + raw body),
+password path `tls`/`plain`/`rsa{padding}`, and `initial`: the response sent before a plugin
+switch, `InitialResponse`), `login_complete`, `command` (name + raw body),
 `change_user`, `statement` (path, raw, normalised, classification, parameters, outcome),
 `miss` (raw, normalised, literal-normalised, parameters, full session state), `file_request`
 (LOCAL INFILE path, recorded and refused), `prepared`, `variable_changed`,
@@ -111,12 +112,13 @@ Modules shared verbatim with `rsh-proto-postgres`: `sqltok`, `template`, `upload
 
 | Section | What it controls |
 |---|---|
-| `facts` | Free values for templates (`{fact.x}`) |
+| `facts` | Free values for templates (`{fact.x}`). Exchanges also see `{fact.auth_public_key}`, the PEM of `auth.key_pair`, unless a fact of that name is set |
 | `greeting` | **Byte layout** of the initial handshake as a list of items (`u8`/`u16`/`u32`/`hex`/`zeros`/`cstr`/`str` templated, `scramble: [from, to]`, computed fields `conn_id`, `caps_low`, `caps_high`, `caps_ext`, `charset`, `status`, `scramble_len_plus_one`, `default_plugin`); capability names; `advertised_only` (advertised, never negotiated); extended capabilities; charset; status; scramble length and byte range with exclusions; connection-id range; admission check before the greeting or after the response; whether pre-handshake errors carry `#SQLSTATE` |
 | `tls` | Non-TLS bytes pipelined after the SSL request: `reject` (optional clear-text error) / `discard` / `carry`. TLS is offered only when the handler has an upgrader |
 | `auth` | Plugin named in the greeting; rules (first match on connection type, users and `account: any/known/unknown` → `mysql_native_password`, `caching_sha2_password`, `sha256_password`, `mysql_clear_password`, `client_ed25519` (alias `ed25519`; never the greeting's plugin), `parsec` (needs `auth.parsec`: `iteration_factor` ≤ 6, `salt_seed_hex`), `reject`, with an error key and an optional per-rule switch scramble); switch scramble `same`/`new`; caching_sha2 fast path `never`/`when_verified`/`cached` (the handler's cache); error for a client without `PLUGIN_AUTH`; a caching_sha2 token of the wrong length: full authentication or failure; `COM_CHANGE_USER` always switches with a new scramble or only when needed; the decoy's RSA key pair (public PEM sent verbatim); `factors` (multi-factor authentication, at most two, asked at login and on `COM_CHANGE_USER`: `users`, `plugin`, `data_hex` sent in the `AuthNextFactor` packet, `answer` `password` (checked by the policy) / `token` (accepted) / `refuse`, `error`) |
 | `compression` | zlib on/off, zstd on/off (zlib wins when a client asks for both), minimum length to compress, zlib level |
-| `session` | Databases and per-user `database_access`; variables (templated value, read-only, tracked, stored value per written value, `invalid_error` for a literal outside `values`, `global_error` for `SET GLOBAL` of a session-only variable, per-variable error for SET and for `= DEFAULT` with exempt users, warnings per SET); autocommit; `implicit_transaction_words`; session-tracking switches (schema, state change, system variables, schema in the login OK); `COM_SET_OPTION` reply (EOF, OK or end packet); `COM_STATISTICS` text (`{uptime}`); parameter column definition sent after a prepare; behaviour of a prepare that misses (`error` / `accept`); `diagnostics.carry` (warning count of non-statement commands); `cursors` (server-side cursors: `max_open`, `max_bytes`, beyond which the rows are sent at once; `clear_column_flags`, `original_name_from_alias`: how columns change once materialised); `optional_metadata` (`variable`, the `none` values that leave column definitions out, `eof_without_metadata`, `unsupported_error` for a client without the capability) |
+| `session` | Databases and per-user `database_access`; variables (templated value, read-only, tracked, stored value per written value, `invalid_error` for a literal outside `values`, `global_error` for `SET GLOBAL` of a session-only variable, per-variable error for SET and for `= DEFAULT` with exempt users, warnings per SET); autocommit; `implicit_transaction_words`; session-tracking switches (schema, state change, system variables, schema in the login OK); `COM_SET_OPTION` reply (EOF, OK or end packet); `COM_STATISTICS` text (`{uptime}`); `comment_only_ok` (a query of comments alone is OK, preparing
+one is `unsupported_prepared`) and `comment_version` (`/*!NNNNN … */` above it is a comment); parameter column definition sent after a prepare; behaviour of a prepare that misses (`error` / `accept`); `diagnostics.carry` (warning count of non-statement commands); `cursors` (server-side cursors: `max_open`, `max_bytes`, beyond which the rows are sent at once; `clear_column_flags`, `original_name_from_alias`: how columns change once materialised); `optional_metadata` (`variable`, the `none` values that leave column definitions out, `eof_without_metadata`, `unsupported_error` for a client without the capability) |
 | `limits` | Payload size and oversized action, attributes kept, statements per query, tokens, prepared statements, parameters, upload cap, total input, event text size, auth rounds, `close_grace_ms` and `close_grace_bytes` (what is still read from a client that left) |
 | `timeouts` | Connect, wait, interactive (each with optional error and an optional session variable that overrides it), session |
 | `protocol` | Sequence number of the out-of-order error; refusal of pre-4.1 responses; command byte → error key; error for an empty packet and for a command byte without a body; `COM_INIT_DB` name cut at NUL; capability flags used for the response after TLS (`response` / `ssl_request`); `replication` (`register`, `dump`: `unknown` / `ok` / `eof` / `{error: key}`, for replication commands not in `command_errors`) |
@@ -124,7 +126,7 @@ Modules shared verbatim with `rsh-proto-postgres`: `sqltok`, `template`, `upload
 | `pacing` | Delay before the login OK, after a failure, per query (range) |
 | `clock` | UTC offset for `{now:…}` |
 | `mariadb` | MariaDB extensions, each acted upon only when its extended capability is advertised in `greeting.extended_capabilities`, the greeting clears `long_password`, the client asks for it and the section is set (otherwise the bit stays advertised only, the earlier behaviour): `bulk` (`COM_STMT_BULK_EXECUTE` for `stmt_bulk_operations`: `max_rows`, `error`, `result_set_error`, `insert_id` `first`/`last` for the combined OK, `info` (text of the combined OK by statement and row count), `not_negotiated_error`, `unit_results` columns with `value` `affected_rows`/`insert_id` for `SEND_UNIT_RESULTS`); `extended_metadata` (column definitions carry the responder's `extended_type`/`extended_format`); `cache_metadata` (`metadata follows` byte; `skip_unchanged` leaves out the columns of an execution equal to those the client last received for the statement; `eof_without_metadata`); `last_statement_id` (statement id `0xFFFFFFFF` names the last statement prepared); `server_statement_ids` (ids from one counter for the whole server) |
-| `errors` | Every error: code, SQLSTATE, templated message, or `raw_hex` (an ERR packet only), `fatal`. Required keys are `REQUIRED_ERRORS`; optional keys used when present: `malformed_packet`, `packets_out_of_order`, `public_key_unavailable`, `shutdown`, `cursor_without_result`, timeout keys. Placeholders: `user`, `host`, `database`, `using_password`, `name`, `command`, `statement`, `count`, `expected`, `max`, `plugin`, `value`, `query`, `now`, `now_unix`, `conn_id`, `uptime` |
+| `errors` | Every error: code, SQLSTATE, templated message, or `raw_hex` (an ERR packet only), `fatal`. Required keys are `REQUIRED_ERRORS`; optional keys used when present: `unsupported_prepared`, `malformed_packet`, `packets_out_of_order`, `public_key_unavailable`, `shutdown`, `cursor_without_result`, timeout keys. Placeholders: `user`, `host`, `database`, `using_password`, `name`, `command`, `statement`, `count`, `expected`, `max`, `plugin`, `value`, `query`, `now`, `now_unix`, `conn_id`, `uptime` |
 
 Validation refuses `zstd_compression_algorithm` without `compression.zstd`,
 `optional_resultset_metadata` without `session.optional_metadata`,
@@ -146,7 +148,13 @@ templated name, org_name, charset, length, type name, flags, decimals, MariaDB
 `effects` (`use`, `set`, `begin`, `commit`, `rollback`, `flush_auth_cache`; the engine also
 emits `user_variable_kind` after a `SET @x`); or `miss: true`
 without results: the statement is handed over (a miss, for a twin) even when a broader rule
-below would answer it (tables that exist on the reference). `max_rows` (default 10 000).
+below would answer it. `escalate: true` marks an answer that only a server with state gets
+right: `RecordedResponder::escalates(source)` tells the caller to move the actor to a twin.
+`when` also takes `after_error`, `database_created` and `table_created`. `effects` also takes
+`create_database`, `drop_database`, `create_table`, `drop_table` (the names are read from the
+statement and kept for the session, within `MAX_SESSION_DATABASES` 32 and `MAX_SESSION_TABLES`
+64) and `delay` (milliseconds, at most 30 s). An OK may count the rows of `VALUES`
+(`count_values`, `info_many`). `max_rows` (default 10 000).
 `session` (optional): transaction verbs, `set` and `use_database` handled by the engine
 (default on), `select_variables` (`SELECT @@x [AS alias], … [LIMIT n]`, with `typed` column
 groups and value maps per variable, and `deprecated` variables that add a warning) and
@@ -155,10 +163,30 @@ groups and value maps per variable, and `deprecated` variables that add a warnin
 optional `integer`, `unsigned`, `decimal`, `real`, `null`, `binary`, `unset` columns chosen by
 the literal that set the variable) column definitions. Substitutions: `conn.id`, `conn.peer_ip`,
 `conn.peer_port`, `session.user`, `session.database`, `var.*`, `uservar.*`, `fact.*`,
-`now:<format>`, `now_unix`, `match.N`, `param.N`, `rows`. Precedence: exact → normalised →
-literals → prefix → pattern; a multi-statement query is first offered whole (exact rules
-only), then statement by statement. Binary rows (prepared statements) are derived from the
-text cells and the column type; a cell that does not fit its type is an anomaly and a miss.
+`now:<format>`, `now_unix`, `uptime` (since the fact `boot_unix`), `statement`, `word.N` (the
+N-th token), `tail.N` (the statement as written from the N-th token, at most 80 bytes, as a
+syntax error quotes it), `error.code`/`error.message` (the session's last error), `match.N`,
+`param.N`, `rows`. Precedence: exact → normalised → literals → prefix → pattern; a
+multi-statement query is first offered whole (exact rules only), then statement by statement.
+Recorded tables, `shows` and `expressions` are tried after the non-pattern exchanges and before
+the first pattern. Binary rows (prepared statements) are derived from the text cells and the
+column type; a cell that does not fit its type is an anomaly and a miss.
+
+`tables[]` (rows a server of the captured version holds): `id` (reported as `table:<id>`),
+`schema`, `name`, `names` (`defined`: the columns are read under the names of the definition),
+`columns`, `rows`, `rows_from: session_variables`, `when` (one variant per user or database),
+`status_add`, `warnings`, `partial` (only these values of a column are recorded: another is a
+miss), `indexed`/`covering`/`index_order` (the status flag `no_index_used` and the row order of
+an indexed read), `escalate`. A `SELECT` over one table is evaluated: a column list or `*`,
+`COUNT`, `GROUP_CONCAT`, `CONCAT`, `WHERE` of comparisons, `LIKE`, `IN` and `IS NULL` joined by
+`AND`/`OR`, `ORDER BY`, `LIMIT`. Joins, `UNION`, subqueries, `GROUP BY` and other functions are
+not: the statement is left to the other rules. `shows[]`: a regular expression over the statement
+with named groups `db`, `table`, `like`, the table it lists, `LIKE` behaviour and the errors for
+an unknown database or table (`listed_in`: a table that exists and has no recorded rows is
+left unanswered instead; `ignore_case_databases`). `expressions`: column definitions of literals, `arithmetic`
+(integer `+` `-` `*`; absent: not computed), `COUNT`, `CONCAT`
+and `GROUP_CONCAT`, and the functions a select list may name (`VERSION()`, `USER()`, `NOW()`,
+`SLEEP(n)`, …) with their values.
 
 ## Credentials
 
@@ -172,7 +200,7 @@ text cells and the column type; a cell that does not fit its type is an anomaly 
 | a further factor | mechanism `mysql_factor:<plugin>`: `Plaintext` (`answer: password`) or the bytes as sent | `password`: the policy; `token`/`refuse`: as configured |
 | `COM_REGISTER_SLAVE` password | `Plaintext`, mechanism `mysql_register_replica`, user = the report user | recorded only |
 | `client_ed25519` (MariaDB) | `ChallengeResponse{scheme:"client_ed25519"}`, challenge = the 32-byte nonce of the switch, response = the 64-byte signature, `crackable: None`; another length is `PlaintextBytes`, refused | Ed25519 verification with the key derived from SHA-512 of `known_password`; never accepted otherwise |
-| any, switched away | the initial response for the client's plugin is captured too (decision `reject`) | — |
+| any, switched away | one login is one `credential` event: what the client sent for its own plugin is carried on it (`initial`: credential, verification, password path) and judged by the method switched to. A client that leaves before it answers the switch: that response is the event (decision `reject`) | — |
 
 An empty response is the empty password. A client is never offered a weaker plugin than the
 matching rule names; a client without `PLUGIN_AUTH` cannot be switched and is refused.
@@ -202,17 +230,22 @@ commands and, field by field, the capture each value comes from; the values that
 are listed there and marked in the YAML.
 
 **Offline regression** (`tests/captured_mysql_8_4.rs`, plain `cargo test`, no Docker, no lab):
-76 scenarios of real client actions (`scenarios.yaml`: logins over TLS and RSA, wrong
+92 scenarios of real client actions (`scenarios.yaml`: logins over TLS and RSA, wrong
 passwords, unknown users, every plugin, repeated failures, client-status, recon and connector
 statements, scanner and attacker statements as root and as an ordinary account, every
 command byte 0x00–0x21, prepared statements, `COM_CHANGE_USER`, out-of-sequence, empty and
 oversized packets, idle timeout, the 648 variables read and set, client collations and
 `SET NAMES`) are replayed against the engine and compared **byte for byte** with what the
-reference sent (`expected.yaml`, 280 KB), after masking only what varies on the reference
+reference sent (`expected.yaml`, 540 KB), after masking only what varies on the reference
 itself: scramble, connection id, RSA key, `COM_STATISTICS` counters, `server_uuid`,
-`pseudo_thread_id`, `statement_id`, `timestamp`. Result: **75 identical, 1 known difference**
-(below; 62 scenarios captured 2026-12-16, 14 added 2026-12-21: server-side cursors, optional
-result-set metadata, `SELECT @x` of every kind, invalid boolean values); the scramble class (20 bytes in 1..=127, never `$`) and consecutive connection ids
+`pseudo_thread_id`, `statement_id`, `timestamp` (and wall-clock dates where a scenario says so).
+Result: **91 identical, 1 known difference** (`atk-insert-id`; 62 scenarios captured 2026-12-16,
+14 added 2026-12-21: server-side cursors, optional result-set metadata, `SELECT @x` of every
+kind, invalid boolean values; 10 added 2026-12-23: reconnaissance, table reads, expressions,
+administration statements; 2 added 2026-12-24: what clients send by themselves (`select $$`),
+comment-only and empty queries, `SHOW WARNINGS LIMIT`, integer arithmetic, refusals of an
+account limited to one database; 4 more that day: literals beside table columns, `ORDER BY` a
+selected name, a lower-case placeholder, Connector/J's metadata statements); the scramble class (20 bytes in 1..=127, never `$`) and consecutive connection ids
 are asserted too. `reset-cache` runs first to empty the reference's authentication cache and
 is not compared (its answer depends on earlier connections).
 
@@ -266,18 +299,63 @@ Reproduce: `python3 tests/fixtures/captured-mysql-8.4.13/real_client.py <ref hos
 but for the TLS certificate (the deployment's) and the order of the capability list, which
 varies from run to run on the reference too.
 
+Every `mysql` 8.4 client sends `select $$` on connecting (to learn whether `$$` quotes a
+routine body); the reference's general log does not show it (a statement that does not parse is
+not logged), a packet capture does. It is answered with the reference's syntax error.
+
+**Tools on the recorded answers** (2026-12-24, the reference and `examples/lab_candidate` run
+side by side on the same day): `mysqldump --all-databases`, `mysqldump northwind_erp` as root
+and as erp_app (Oracle 8.4.13): no errors but the one the reference gives erp_app; the dumps
+of `northwind_erp` are identical, the full dump differs in installation timestamps, password
+hashes and the rows of `help_topic`, `time_zone_transition` and `time_zone_transition_type`
+(not recorded, given empty). `sqlmap -d` (banner, user, databases, tables, columns, count, dump,
+users, password hashes, file read) differs only in the hashes and, at times, in the order of
+columns (below);
+`hydra mysql` finds the same two passwords (with four tasks it gives up early in about half
+the runs, against the reference exactly as often as against the engine: 16 of 30 each); the
+nmap `mysql-*` scripts differ in thread id, the order of found accounts and which scripts fail,
+which also varies between two runs on the reference. `lab_candidate --log-misses` lists what a
+tool sends that no recording covers. After these runs, the `mysql` sessions, `sqlmap --search`,
+`--schema`, `--os-shell`, `mariadb`, `mariadb-dump northwind_erp` (identical to the reference's)
+and PyMySQL, what was left: `SELECT * FROM performance_schema.threads` as root, and
+`mariadb-dump --all-databases`, which stops at the first view of `sys` (not recorded).
+
+**Connectors** (same day, a small program of each run against both sides and its output
+compared): MySQL Connector/J 26.10.0 (connect, queries, `DatabaseMetaData` catalogs, tables,
+columns and primary keys, client and server prepared statements, transaction calls) prints the
+same 46 lines. mysql-connector-python 26.10.0 (pure) differs in two: `version_compile_machine`
+(the persona's `aarch64`) and a prepared `SELECT … WHERE id = ?` on a recorded table, which is
+a miss.
+
 **Statements, by how they are answered** (captured persona):
 
 | How | Statements |
 |---|---|
 | Exactly (bytes of the named scenario) | `SELECT @x` (every kind of literal, `cursor-*`, `uservar-*`), `SELECT @@x [, @@y …] [AS a] [LIMIT n]` for all 648 variables (column type per variable, `variables-select-sweep`); `SHOW [SESSION] VARIABLES [LIKE]` (`show-variables-erp`); `SET [SESSION] x = …` and `= DEFAULT` for every variable, with the per-variable error, warning and tracking (`variables-set-sweep`); `SET NAMES … COLLATE …`, `SET autocommit`, `SET character_set_results = NULL`, `USE` (`session-state-erp`); `SELECT VERSION()`, `DATABASE()`, `USER()`, `CURRENT_USER()`, `select DATABASE(), USER() limit 1` (the client's `status`), `SELECT DATABASE(), USER(), CURRENT_USER()` (`recon-combined-*`), `SELECT 1`, `SELECT 2`, `SELECT @@version_comment, 1`, `SHOW WARNINGS`, `SHOW DATABASES`, `SHOW GRANTS` (root, erp_app), `SELECT user, host FROM mysql.user` and `FLUSH PRIVILEGES` (root), `SELECT LOAD_FILE('/etc/passwd')`, `SET GLOBAL general_log = 'ON'/'OFF'` (root), `BEGIN`/`COMMIT`/`ROLLBACK`, `COM_FIELD_LIST customers`, prepared `SELECT ?` and `SELECT @@version`, every `COM_*` byte; the client collation of the handshake and of `COM_CHANGE_USER` (all 256 handshake bytes swept; ucs2/utf16/utf16le/utf32 refused with 1231) and `SET NAMES`/`SET character_set_*`, with result metadata in the session's character set (`charset-*`) |
-| By heuristic (a captured answer generalised by a pattern to other literals) | `… INTO OUTFILE/DUMPFILE` (root 1290 `--secure-file-priv`; erp_app 1227 FILE), `LOAD_FILE` of other paths (NULL), `LOAD DATA INFILE` (root 1290; erp_app 1045), `LOAD DATA LOCAL INFILE` (3948, never a file request), `CREATE FUNCTION … SONAME` (root 1126 with `@@plugin_dir`, 1124 for a name with a path; erp_app 1044), `INSTALL PLUGIN` (root 1126, 1124 for a path; erp_app 1142), `SET GLOBAL general_log_file` (root 1231), `SET GLOBAL` by erp_app (1227), `SELECT … FROM mysql.x` by erp_app (1142), `SELECT … FROM <unknown table>` (1146), `COM_FIELD_LIST` of tables that do not exist (1146), a variable set to a value other than `DEFAULT` (the error found for `DEFAULT`) |
-| Not covered (a miss: a twin answers; without one the persona's 1064 syntax error, which a real server would not send for a valid statement) | anything on table contents (`customers`, `orders`: rule `existing-tables`), `information_schema`/`performance_schema`/`sys` queries, `SHOW TABLES`/`SHOW CREATE …`/`SHOW STATUS`/`SHOW PROCESSLIST`, other combinations of functions in one select list, other functions (`NOW()`, …), DML, DDL, user and privilege management, stored programs |
+| From recorded rows (`tables`, `shows`, `expressions`; `gen_statements.py`) | `SHOW` `DATABASES`, `[FULL] TABLES`, `[FULL] COLUMNS`/`DESCRIBE`, `CREATE TABLE`, `CREATE DATABASE [IF NOT EXISTS]`, `INDEX`, `TABLE STATUS`, `[GLOBAL|SESSION] STATUS`, `GLOBAL VARIABLES`, `ENGINES`, `PLUGINS`, `PRIVILEGES`, `CHARACTER SET`, `COLLATION`, `OPEN TABLES`, `TRIGGERS`, `EVENTS`, `PROCEDURE/FUNCTION STATUS`, `REPLICA STATUS`, `REPLICAS`, `BINARY LOG STATUS`, `BINARY LOGS`, `[FULL] PROCESSLIST`, `PROFILE(S)`; `SELECT` over `information_schema` (schemata, tables, columns of `northwind_erp` and `mysql`, privileges, plugins, engines, processlist, routines, triggers, events, views), the `mysql` system tables, `northwind_erp.customers`/`orders`, `performance_schema` (variables, status, processlist, accounts, hosts, users) and `sys.version`; select lists of literals and known functions |
+| Computed (`expressions`) | literals (also beside the columns of a recorded table), `+` `-` `*` over integers, `COUNT`, `CONCAT`, `GROUP_CONCAT`, `ORDER BY` a selected name or position, the recorded functions |
+| By pattern (a captured answer for one statement, given to others of its shape) | `… INTO OUTFILE/DUMPFILE` (root 1290 `--secure-file-priv`; erp_app 1227 FILE), `LOAD_FILE` of other paths (NULL), `LOAD DATA INFILE` (root 1290; erp_app 1045), `LOAD DATA LOCAL INFILE` (3948, never a file request), `CREATE FUNCTION … SONAME` (root 1126 with `@@plugin_dir`, 1124 for a name with a path; erp_app 1044), `INSTALL PLUGIN` (root 1126, 1124 for a path; erp_app 1142), `SET GLOBAL general_log_file` (root 1231), `SET GLOBAL` by erp_app (1227), `SELECT … FROM mysql.x` by erp_app (1142), `SELECT … FROM <unknown table>` (1146), `COM_FIELD_LIST` of tables that do not exist (1146), a variable set to a value other than `DEFAULT` (the error found for `DEFAULT`) |
+| State kept for the session only (`escalate`, the farm moves the actor to a twin) | `CREATE`/`DROP DATABASE` and `TABLE`, `INSERT`, `UPDATE`, `DELETE`, `ALTER`, `TRUNCATE`, `CREATE`/`ALTER`/`DROP USER`, `GRANT`, `REVOKE`, `SET GLOBAL`/`PERSIST` of the recorded variables, table maintenance, replication statements; the recorded tables do not change |
+| Not covered (a miss: a twin answers; without one the persona's 1064 syntax error, which a real server would not send for a valid statement) | joins, `UNION`, subqueries, `GROUP BY` and aggregates other than `COUNT`/`GROUP_CONCAT`, `SHOW … WHERE` other than routine status by database, `EXPLAIN`, `SHOW ENGINE … STATUS`, `SHOW CREATE VIEW/PROCEDURE/FUNCTION/USER` of others, `HELP`, user variables assigned in `SELECT`, `SELECT … INTO @v`, stored programs, statements on databases and tables not recorded, `SHOW COLUMNS`/`CREATE TABLE`/`INDEX` of a system table that exists but is not recorded, a prepared statement with placeholders over recorded rows |
 
 **Known and assumed differences** (captured persona):
-- `existing-table-erp`: `SELECT COUNT(*) FROM customers` is a miss by design (the twin's).
+- `atk-insert-id`: `LAST_INSERT_ID()` after an `INSERT` into an `AUTO_INCREMENT` table is 0.
+- `information_schema.COLUMNS` without `ORDER BY` lists a table's columns by name. The lab
+  reference does so once it has run a while and by position just after it starts.
+- Not computed: an arithmetic result outside `BIGINT` (the reference answers error 1690),
+  division, parentheses. A trailing comment after the last `;` of a multi-statement query gets
+  no OK of its own; a statement that ends in an open comment is read without it.
+- Writes change nothing the recorded tables show; `DROP DATABASE` of a database this session
+  made reports 0 rows affected; releasing a savepoint twice answers OK (the reference: 1305);
+  `BEGIN`/`COMMIT`/`ROLLBACK` send no transaction-state tracking entry.
+- Values of one installation are replayed as they were: `SHOW TABLE STATUS` times and sizes,
+  `SHOW BINARY LOGS`, `SHOW OPEN TABLES`, password hashes in `mysql.user` and `SHOW CREATE USER`
+  (of the lab passwords), the status counters, `Ssl_server_not_before`/`not_after` (set them to
+  the deployment's certificate).
+- Under `sql_mode = ''` the reference marks a few `SHOW COLUMNS`/`SHOW INDEX` columns
+  `NOT NULL`, and a `SELECT` with `SQL_NO_CACHE` carries one warning; neither is modelled.
 - The near-text of a 1064 error is the whole statement; the reference quotes from the token it
-  stopped at. A statement of comments only is refused as empty (1065); the reference answers OK.
+  stopped at.
 - Column names of functions are those of the captured spelling (`VERSION()` for `version()`).
 - `SET NAMES x`, `COLLATE y` and `sql_mode` take unknown names (the reference: 1115, 1273,
   1231), and the variables have no warnings for values that are adjusted.
@@ -373,6 +451,17 @@ definitions by the same rule as results (captured for results, not for a prepare
 Input that the network had not delivered when a connection was reset is lost. Statements past
 `limits.max_statements` in one query are only counted.
 
+Of the captured persona: the recorded tables do not reflect writes and hold one installation's
+values; the statement forms listed as not covered above are misses; the rows of the largest
+system tables (help texts, time-zone rules) and the views of `sys` but `version` are not
+recorded (`mariadb-dump --all-databases` stops there); Connector/NET, the Go and Node drivers
+and Connector/ODBC were not compared with the reference (of the connectors: Connector/J,
+mysql-connector-python, PyMySQL, `mysql_async` and MariaDB Connector/C through its client).
+Connector/J's metadata statements are answered for `northwind_erp`'s `customers` and `orders`
+in the exact text of version 26.10.0; another version or database is a miss. The reference
+answered on x86_64 here; the persona keeps the `aarch64` values of its first capture, and
+`CREATE FUNCTION`/`INSTALL PLUGIN` keep the errno of that capture (0; this x86_64 run: 11).
+
 ## Tests
 
 `cargo test`: unit, handshake, auth, query, tls, limits, descriptors, classify_paths,
@@ -386,6 +475,9 @@ docker build -t rsh-proto-mysql-cli:1 crates/rsh-proto-mysql/tests/docker       
 docker build -t rsh-proto-mysql-capi:1 crates/rsh-proto-mysql/tests/docker/capi  # interop_mariadb_capi
 # factors_and_replication uses mysql@sha256:32e5836c… (client and a replica server)
 ```
+
+The generated blocks of the captured `exchanges.yaml` are rewritten from a fresh reference by
+`tests/fixtures/captured-mysql-8.4.13/gen_statements.py`.
 
 The CLI test uses the MariaDB client's flags. Containers are prefixed `rsh-proto-mysql-` and
 removed afterwards. They reach the engine on the host's loopback (`--network host` on Linux).

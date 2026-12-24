@@ -171,6 +171,18 @@ fn is_ident_char(b: u8) -> bool {
 
 /// Splits `input` into tokens. At most `max_tokens` tokens are produced.
 pub fn tokenize(input: &[u8], dialect: &Dialect, max_tokens: usize) -> Tokens {
+    tokenize_for_server(input, dialect, max_tokens, None)
+}
+
+/// [`tokenize`] as a server of version `server` (`80413` for 8.4.13) reads the statement:
+/// the content of `/*!NNNNN … */` with a number above its own is a comment. With `None`
+/// every executable comment is code.
+pub fn tokenize_for_server(
+    input: &[u8],
+    dialect: &Dialect,
+    max_tokens: usize,
+    server: Option<u32>,
+) -> Tokens {
     let mut out = Tokens::default();
     let mut lx = Lexer {
         input,
@@ -178,6 +190,7 @@ pub fn tokenize(input: &[u8], dialect: &Dialect, max_tokens: usize) -> Tokens {
         dialect,
         out: &mut out,
         max_tokens,
+        server,
     };
     lx.run(input.len());
     out
@@ -189,6 +202,7 @@ struct Lexer<'a, 'o> {
     dialect: &'a Dialect,
     out: &'o mut Tokens,
     max_tokens: usize,
+    server: Option<u32>,
 }
 
 impl Lexer<'_, '_> {
@@ -369,6 +383,16 @@ impl Lexer<'_, '_> {
         }
         if self.pos - digits_start > 6 {
             self.pos = digits_start;
+        }
+        let version = (self.pos - digits_start >= 5)
+            .then(|| self.lossy(digits_start..self.pos).parse::<u32>().ok())
+            .flatten();
+        if let (Some(server), Some(version)) = (self.server, version)
+            && version > server
+        {
+            self.pos = digits_start;
+            self.skip_block_comment(end);
+            return true;
         }
         let mut close = self.pos;
         let mut found = false;

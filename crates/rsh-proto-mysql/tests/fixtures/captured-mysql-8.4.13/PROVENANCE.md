@@ -25,6 +25,8 @@ next to the value.
 | `scenarios.yaml` | the client actions (format `rsh-mysql-scenarios/1`, read by `tests/scenario/mod.rs`) | written for this persona |
 | `expected.yaml` | what the reference sent for each scenario, normalised (scramble, connection id, RSA key, counters masked) | `examples/lab_scenarios --expected` |
 | `derive.py` | the derivation of the variable and character-set tables (standard library only) | |
+| `gen_statements.py` | writes the generated blocks of `exchanges.yaml` (`generated:admin`, `generated:tables`, `generated:expressions`) from a fresh reference | run as below |
+| `connector-j-statements.sql` | what MySQL Connector/J 26.10.0 sends for `DatabaseMetaData.getTables`, `getColumns`, `getPrimaryKeys`, `getCatalogs`; read by `gen_statements.py` | the reference's general log (`log_output='TABLE'`) while a small JDBC program ran against it, 2026-12-24 |
 | `real_client.py` | Oracle's `mysql`/`mysqladmin` from the reference's image, the same 19 actions against the reference and the engine (standard library, Docker) | |
 
 ## Commands
@@ -103,6 +105,66 @@ left root in the authentication cache.
 `SHOW DATABASES; SHOW GRANTS; \s`). Run on the same day against this reference and the engine:
 20 of 21 actions identical (`erp-table` is the twin's), both algorithms reported by `status` on
 both sides.
+
+## Third capture (2026-12-23 and 2026-12-24): statement coverage
+
+Same image and digest, `lab/up.sh mysql-8.4.13 --no-build` on a Linux x86_64 host, reached on
+`127.0.0.1:18150`. The persona keeps what the first capture read where this run differs only
+by the host (`version_compile_machine`, paths, the errno of `CREATE FUNCTION … SONAME`: 11
+here, 0 there).
+
+**What to capture.** The statements were listed by the reference's general log while these ran
+against it on 2026-12-23: Oracle's `mysql` and `mysqldump` 8.4.13, `mariadb-dump` 11.8.9,
+sqlmap 1.9.6 with `-d` (PyMySQL 1.1.1), Hydra 9.5 and nmap 7.94 `mysql-*` scripts, and typed
+sessions of an intruder (reconnaissance, data, users and grants, files, UDFs, `SET GLOBAL`).
+On 2026-12-24 also MySQL Connector/J 26.10.0 (`mysql-connector-j-26.10.0.jar` from Maven Central,
+SHA-1 `6394cd2713b8bfb8c6692a1ca92bff5ddb939415`, on `tomcat:11.0.30-jre21-temurin-noble`) and
+mysql-connector-python 26.10.0 (PyPI wheel, `use_pure`), both run against the reference and the
+engine and their output compared.
+
+**Recording.** On a reference just brought up (the write statements change it):
+
+```sh
+cargo build --example lab_scenarios          # from crates/rsh-proto-mysql
+python3 gen_statements.py --scenarios-bin <lab_scenarios> --target 127.0.0.1:18150 \
+    --scratch <empty directory>
+# The atk-* scenarios of scenarios.yaml (2026-12-23), appended to expected.yaml:
+<lab_scenarios> --target 127.0.0.1:18150 --scenarios scenarios.yaml --reps 2 \
+    --only atk-setup-root,… --expected <new file>
+```
+
+The generated blocks of `exchanges.yaml` in this directory are from the run of 2026-12-24
+02:03 UTC. `expected.yaml`'s `atk-*` records are from 2026-12-23, except `atk-recon-erp` (its
+`SHOW WARNINGS` moved), `atk-probes-root` and `atk-probes-erp` (2026-12-24 01:23 UTC) and
+`atk-literals-root`, `atk-literals-erp`, `atk-jdbc-root`, `atk-jdbc-erp` (2026-12-24 02:02 UTC,
+recorded after a first pass had filled the authentication cache), same command. The script replaces
+what a server varies between runs by templates (connection id, client address and port,
+uptime, the current statement) and the reference's public key by the persona's
+(`{fact.auth_public_key}`).
+
+| Field | Observed in |
+|---|---|
+| `generated:tables` (recorded tables, `shows`) | `SELECT * FROM …` and each `SHOW` as root and as erp_app (the script's `tables_plan`); the status bits of `LIKE` forms from its `LIKE_PROBES` |
+| `generated:expressions` | a `SELECT` of each literal, function and aggregate form |
+| `generated:admin` | each statement sent once, as root or erp_app (`admin_plan`); `removed-statements` quotes from the second word as the reference did |
+| `persona.yaml` `global_error: session_variable` (14 variables) | `SET GLOBAL <v>=1` for 22 candidate variables: 1228 for these (2026-12-24) |
+| `session.show_variables.global_table` | `SHOW GLOBAL VARIABLES` |
+| literals beside table columns, `ORDER BY` a selected name, a lower-case `select ?`, Connector/J's statements | `atk-literals-root`, `atk-literals-erp`, `atk-jdbc-root`, `atk-jdbc-erp` |
+| `shows.listed_in` (a table that exists and is not recorded is a miss), `information_schema`'s 1109 | `SHOW COLUMNS`/`CREATE TABLE` of tables that exist and do not, as root and erp_app, reference and engine side by side |
+| `select $$` → 1064 near `'$$'` | what `mysql` 8.4.13 sends on connecting; seen with `tcpdump`, not in the general log |
+| `persona.yaml` `session.comment_only_ok`, `comment_version`, `errors.unsupported_prepared`; `expressions.arithmetic` | `atk-probes-root` |
+| `max_rows: 4096` | the largest recorded result (`mysql.help_relation`, 1985 rows) |
+
+Without `ORDER BY` the reference lists the columns of a table by position on a server just
+started, and by name (without regard to case) on one seen later in this work; the recorded
+`information_schema.COLUMNS` rows are sorted by name, the persona having been up since
+`boot_unix`. What changes the server's plan was not established.
+
+Not recorded: the rows of `mysql.help_topic`, `time_zone_transition` and
+`time_zone_transition_type` (megabytes), answered as empty tables with `escalate`. Recorded
+values of one installation: table times and sizes, InnoDB statistics, binary log sizes, the
+open-table list, status counters, `Ssl_server_not_before`/`not_after`, password hashes of the
+lab accounts.
 
 ## Where each value was observed
 

@@ -10,6 +10,19 @@ use crate::persona::Plugin;
 use crate::responder::{QueryPath, SessionState};
 use crate::upload::{UploadMeta, UploadOutcome};
 
+/// The response a client sent with its handshake (or `COM_CHANGE_USER`) for a plugin the
+/// server then switched away from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitialResponse {
+    /// What the client sent; the mechanism is the plugin it named.
+    pub credential: CapturedCredential,
+    /// For challenge-response captures: whether the response matched the honey password
+    /// (`None`: no honey password known for the user).
+    pub verified: Option<bool>,
+    /// For clear-text captures: how the password travelled.
+    pub path: Option<PasswordPath>,
+}
+
 /// One event, numbered within the connection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MyEvent {
@@ -357,6 +370,11 @@ pub enum MyEventKind {
         verified: Option<bool>,
         /// For clear-text captures: how the password travelled.
         path: Option<PasswordPath>,
+        /// What the client had sent for another plugin before the server asked it to switch
+        /// to the one that judged this attempt. One login is one `Credential` event: that
+        /// first response is carried here. Absent: no switch, or the client sent nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial: Option<Box<InitialResponse>>,
     },
     /// Login completed.
     LoginComplete {

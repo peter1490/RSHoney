@@ -438,3 +438,255 @@ fn rsa_decryption_of_arbitrary_ciphertexts() {
         )
         .unwrap();
 }
+
+/// Pieces the statements of `recorded_answers_survive_any_statement` are made of: the words
+/// of the recorded tables, `SHOW` statements and select lists, and whatever else.
+fn fragment() -> impl Strategy<Value = String> {
+    let words = prop::sample::select(vec![
+        "select",
+        "show",
+        "describe",
+        "explain",
+        "from",
+        "where",
+        "order",
+        "by",
+        "limit",
+        "and",
+        "or",
+        "not",
+        "in",
+        "like",
+        "is",
+        "null",
+        "as",
+        "distinct",
+        "union",
+        "insert",
+        "into",
+        "update",
+        "set",
+        "delete",
+        "create",
+        "drop",
+        "database",
+        "schema",
+        "table",
+        "if",
+        "exists",
+        "use",
+        "grant",
+        "user",
+        "full",
+        "columns",
+        "tables",
+        "status",
+        "variables",
+        "processlist",
+        "warnings",
+        "global",
+        "session",
+        "count",
+        "group_concat",
+        "concat",
+        "separator",
+        "sleep",
+        "version",
+        "load_file",
+        "outfile",
+        "customers",
+        "orders",
+        "mysql",
+        "information_schema",
+        "performance_schema",
+        "northwind_erp",
+        "schemata",
+        "columns",
+        "table_name",
+        "table_schema",
+        "column_name",
+        "name",
+        "id",
+        "host",
+        "(",
+        ")",
+        ",",
+        ".",
+        "*",
+        "=",
+        "<",
+        ">",
+        "!=",
+        "<=",
+        ">=",
+        "+",
+        "-",
+        "`",
+        "'",
+        "\"",
+        "\\",
+        ";",
+        "%",
+        "_",
+        "@@",
+        "@",
+        "?",
+        "0x41",
+        "1",
+        "-1",
+        "1.5",
+        "99999999999999999999",
+        "{conn.id}",
+        "'{fact.version}'",
+        "database()",
+        "user()",
+    ])
+    .prop_map(str::to_owned);
+    prop_oneof![
+        12 => words,
+        2 => "[a-z_]{1,12}",
+        1 => any::<String>(),
+        1 => "'[ -~]{0,40}'",
+    ]
+}
+
+/// The captured exchanges, loaded once.
+fn recorded() -> &'static rsh_proto_mysql::RecordedResponder {
+    static ONCE: std::sync::OnceLock<rsh_proto_mysql::RecordedResponder> =
+        std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/captured-mysql-8.4.13/exchanges.yaml"
+        ))
+        .unwrap();
+        rsh_proto_mysql::RecordedResponder::from_yaml(&text).unwrap()
+    })
+}
+
+async fn respond_to(sql: &[u8], user: &str, database: Option<&str>) -> rsh_proto_mysql::Answer {
+    use rsh_proto_mysql::{QueryPath, QueryRequest, QueryResponder, SessionState, Statement};
+    let toks = sqltok::tokenize(sql, &sqltok::Dialect::MYSQL, 4096);
+    let statement = Statement {
+        raw: String::from_utf8_lossy(sql).trim().to_owned(),
+        normalized: sqltok::normalize(&toks.tokens, &sqltok::Dialect::MYSQL, false),
+        normalized_literals: sqltok::normalize(&toks.tokens, &sqltok::Dialect::MYSQL, true),
+        tokens: toks.tokens,
+    };
+    let mut session = SessionState {
+        user: user.to_owned(),
+        database: database.map(str::to_owned),
+        principal: Some(user.to_owned()),
+        autocommit: true,
+        ..SessionState::default()
+    };
+    for (name, value) in [("version", "8.4.13"), ("version_comment", "x")] {
+        session
+            .variables
+            .insert(name.to_owned(), (name.to_owned(), value.to_owned()));
+    }
+    let conn = ConnInfo::for_test();
+    let facts = [("version", "8.4.13"), ("boot_unix", "1797403200")]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into();
+    recorded()
+        .respond(&QueryRequest {
+            conn: &conn,
+            path: QueryPath::Query,
+            statement: &statement,
+            whole_query: false,
+            params: None,
+            session: &session,
+            facts: &facts,
+            now: std::time::UNIX_EPOCH + Duration::from_secs(1_797_404_190),
+            utc_offset_minutes: 0,
+            conn_id: 7,
+        })
+        .await
+}
+
+/// A recorded result is consistent: one cell per column, no more rows than the limit.
+fn check_answer(answer: &rsh_proto_mysql::Answer) {
+    let rsh_proto_mysql::Answer::Results(results) = answer else {
+        return;
+    };
+    for r in results {
+        let Some(columns) = &r.columns else {
+            continue;
+        };
+        assert!(
+            r.rows.len() <= recorded().descriptor().max_rows,
+            "{}",
+            r.source
+        );
+        for row in &r.rows {
+            assert_eq!(row.len(), columns.len(), "{}", r.source);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    #[test]
+    fn recorded_answers_survive_any_statement(
+        head in prop::sample::select(vec![
+            "", "select", "show", "show full", "describe", "select * from",
+            "select count(*) from", "create", "drop database", "insert into", "update",
+            "change master", "show slave status", "show create event",
+        ]),
+        parts in prop::collection::vec(fragment(), 0..24),
+        bytes in prop::collection::vec(any::<u8>(), 0..64),
+        erp in any::<bool>(),
+        database in prop::option::of(prop::sample::select(vec![
+            "northwind_erp", "mysql", "information_schema", "nosuch",
+        ])),
+    ) {
+        let user = if erp { "erp_app" } else { "root" };
+        let text = format!("{head} {}", parts.join(" "));
+        let tight = text.replace(' ', "");
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(async {
+            for sql in [text.as_bytes(), tight.as_bytes(), &bytes] {
+                check_answer(&respond_to(sql, user, database).await);
+            }
+        });
+    }
+}
+
+/// Statements built to reach the limits of the select-list and condition parsers.
+#[tokio::test]
+async fn deep_and_wide_statements_are_bounded() {
+    let nested = format!(
+        "select * from customers where {}id=1{}",
+        "(".repeat(5_000),
+        ")".repeat(5_000)
+    );
+    let wide = format!("select {} from customers", ["id"; 5_000].join(","));
+    let many = format!(
+        "select * from customers where {}",
+        ["id=1"; 5_000].join(" or ")
+    );
+    let concat = format!(
+        "select {}name{} from customers",
+        "concat(".repeat(5_000),
+        ")".repeat(5_000)
+    );
+    let in_list = format!(
+        "select * from customers where id in ({})",
+        ["1"; 5_000].join(",")
+    );
+    let like = format!(
+        "select * from customers where name like '{}'",
+        "%a".repeat(5_000)
+    );
+    let show = format!("show tables like '{}'", "%".repeat(100_000));
+    let long = format!("select '{}'", "a".repeat(100_000));
+    // The error quotes at most 80 bytes of it, cut between characters.
+    let quoted = format!("change master to host='{}'", "\u{e9}".repeat(100));
+    for sql in [
+        nested, wide, many, concat, in_list, like, show, long, quoted,
+    ] {
+        check_answer(&respond_to(sql.as_bytes(), "root", Some("northwind_erp")).await);
+    }
+}

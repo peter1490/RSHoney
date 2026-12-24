@@ -117,6 +117,10 @@ session:
     - users: [erp_app]
       databases: [information_schema, northwind_erp, performance_schema]
   autocommit: true
+  # A query of comments alone is OK here (`--`, `#x`, `/* a */;`, `/*!40101 */`), captured.
+  comment_only_ok: true
+  # `/*!99999 select 1 */` is a comment, `/*!80000 … */` code (captured).
+  comment_version: 80413
   track:
     schema: true
     state_change: false
@@ -267,7 +271,7 @@ session:
     - { name: gtid_executed, value: "", read_only: true }
     - { name: gtid_executed_compression_period, value: "0", set_error: global_variable }
     - { name: gtid_mode, value: "OFF", set_error: global_variable }
-    - { name: gtid_next, value: "AUTOMATIC", set_error: variable_admin_required_applier, set_error_exempt: *admins }
+    - { name: gtid_next, value: "AUTOMATIC", set_error: variable_admin_required_applier, set_error_exempt: *admins, global_error: session_variable }
     - { name: gtid_owned, value: "", read_only: true }
     - { name: gtid_purged, value: "", set_error: global_variable }
     - { name: have_compress, value: "YES", read_only: true }
@@ -281,8 +285,8 @@ session:
     - { name: histogram_generation_max_mem_size, value: "20000000", set_error: variable_admin_required, set_error_exempt: *admins }
     - { name: host_cache_size, value: "0", set_error: global_variable }
     - { name: hostname, value: "{fact.hostname}", read_only: true }
-    - { name: identity, value: "0", default_error: no_default_value }
-    - { name: immediate_server_version, value: "999999", set_error: variable_admin_required_applier, set_error_exempt: *admins }
+    - { name: identity, value: "0", default_error: no_default_value, global_error: session_variable }
+    - { name: immediate_server_version, value: "999999", set_error: variable_admin_required_applier, set_error_exempt: *admins, global_error: session_variable }
     - { name: information_schema_stats_expiry, value: "86400" }
     - { name: init_connect, value: "", set_error: global_variable }
     - { name: init_file, value: "", read_only: true }
@@ -438,7 +442,7 @@ session:
     - { name: innodb_validate_tablespace_paths, value: "ON", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: innodb_version, value: "8.4.13", read_only: true }
     - { name: innodb_write_io_threads, value: "4", read_only: true }
-    - { name: insert_id, value: "0", default_error: no_default_value }
+    - { name: insert_id, value: "0", default_error: no_default_value, global_error: session_variable }
     - { name: interactive_timeout, value: "28800" }
     - { name: internal_tmp_mem_storage_engine, value: "TempTable", set_error: variable_admin_required_no_super, set_error_exempt: *admins }
     - { name: join_buffer_size, value: "262144" }
@@ -451,7 +455,7 @@ session:
     - { name: large_files_support, value: "ON", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: large_page_size, value: "0", read_only: true }
     - { name: large_pages, value: "OFF", read_only: true, values: *boolean, invalid_error: wrong_value }
-    - { name: last_insert_id, value: "0", default_error: no_default_value }
+    - { name: last_insert_id, value: "0", default_error: no_default_value, global_error: session_variable }
     - { name: lc_messages, value: "en_US" }
     - { name: lc_messages_dir, value: "/usr/share/mysql-8.4/", read_only: true }
     - { name: lc_time_names, value: "en_US" }
@@ -562,8 +566,8 @@ session:
     - { name: optimizer_trace_limit, value: "1" }
     - { name: optimizer_trace_max_mem_size, value: "1048576" }
     - { name: optimizer_trace_offset, value: "-1" }
-    - { name: original_commit_timestamp, value: "36028797018963968", set_error: variable_admin_required_applier, set_error_exempt: *admins }
-    - { name: original_server_version, value: "999999", set_error: variable_admin_required_applier, set_error_exempt: *admins }
+    - { name: original_commit_timestamp, value: "36028797018963968", set_error: variable_admin_required_applier, set_error_exempt: *admins, global_error: session_variable }
+    - { name: original_server_version, value: "999999", set_error: variable_admin_required_applier, set_error_exempt: *admins, global_error: session_variable }
     - { name: parser_max_mem_size, value: "18446744073709551615" }
     - { name: partial_revokes, value: "OFF", set_error: global_variable, values: *boolean, invalid_error: wrong_value }
     - { name: password_history, value: "0", set_error: global_variable }
@@ -630,13 +634,13 @@ session:
     - { name: protocol_compression_algorithms, value: "zlib,zstd,uncompressed", set_error: global_variable }
     - { name: protocol_version, value: "10", read_only: true }
     - { name: proxy_user, value: "", read_only: true }
-    - { name: pseudo_replica_mode, value: "OFF", set_error: variable_admin_required_applier, set_error_exempt: *admins, values: *boolean, invalid_error: wrong_value }
+    - { name: pseudo_replica_mode, value: "OFF", set_error: variable_admin_required_applier, set_error_exempt: *admins, values: *boolean, invalid_error: wrong_value, global_error: session_variable }
     - { name: pseudo_slave_mode, value: "OFF", set_error: variable_admin_required_applier, set_error_exempt: *admins, values: *boolean, invalid_error: wrong_value }
-    - { name: pseudo_thread_id, value: "{conn_id}", set_error: variable_admin_required, set_error_exempt: *admins }
+    - { name: pseudo_thread_id, value: "{conn_id}", set_error: variable_admin_required, set_error_exempt: *admins, global_error: session_variable }
     - { name: query_alloc_block_size, value: "8192" }
     - { name: query_prealloc_size, value: "8192", set_warnings: 1 }
-    - { name: rand_seed1, value: "0", default_error: no_default_value }
-    - { name: rand_seed2, value: "0", default_error: no_default_value }
+    - { name: rand_seed1, value: "0", default_error: no_default_value, global_error: session_variable }
+    - { name: rand_seed2, value: "0", default_error: no_default_value, global_error: session_variable }
     - { name: range_alloc_block_size, value: "4096" }
     - { name: range_optimizer_max_mem_size, value: "8388608" }
     - { name: rbr_exec_mode, value: "STRICT" }
@@ -734,7 +738,7 @@ session:
     - { name: sql_big_selects, value: "ON", values: *boolean, invalid_error: wrong_value }
     - { name: sql_buffer_result, value: "OFF", values: *boolean, invalid_error: wrong_value }
     - { name: sql_generate_invisible_primary_key, value: "OFF", set_error: variable_admin_required, set_error_exempt: *admins, values: *boolean, invalid_error: wrong_value }
-    - { name: sql_log_bin, value: "ON", set_error: variable_admin_required, set_error_exempt: *admins, values: *boolean, invalid_error: wrong_value }
+    - { name: sql_log_bin, value: "ON", set_error: variable_admin_required, set_error_exempt: *admins, values: *boolean, invalid_error: wrong_value, global_error: session_variable }
     - { name: sql_log_off, value: "OFF", set_error: variable_admin_required, set_error_exempt: *admins, values: *boolean, invalid_error: wrong_value }
     - { name: sql_mode, value: "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION" }
     - { name: sql_notes, value: "ON", values: *boolean, invalid_error: wrong_value }
@@ -778,7 +782,7 @@ session:
     - { name: thread_handling, value: "one-thread-per-connection", read_only: true }
     - { name: thread_stack, value: "1048576", read_only: true }
     - { name: time_zone, value: "SYSTEM", track: true }
-    - { name: timestamp, value: "{now_unix}.{now:[subsecond digits:6]}" }
+    - { name: timestamp, value: "{now_unix}.{now:[subsecond digits:6]}", global_error: session_variable }
     - { name: tls_certificates_enforced_validation, value: "OFF", read_only: true, values: *boolean, invalid_error: wrong_value }
     - { name: tls_ciphersuites, value: "", set_error: global_variable }
     - { name: tls_version, value: "TLSv1.2,TLSv1.3", set_error: global_variable }
@@ -791,7 +795,7 @@ session:
     - { name: transaction_read_only, value: "OFF", values: *boolean, invalid_error: wrong_value }
     - { name: unique_checks, value: "ON", values: *boolean, invalid_error: wrong_value }
     - { name: updatable_views_with_limit, value: "YES" }
-    - { name: use_secondary_engine, value: "ON" }
+    - { name: use_secondary_engine, value: "ON", global_error: session_variable }
     - { name: version, value: "{fact.version}", read_only: true }
     - { name: version_comment, value: "{fact.version_comment}", read_only: true }
     - { name: version_compile_machine, value: "aarch64", read_only: true }
@@ -1342,6 +1346,11 @@ errors:
     code: 1065
     state: "42000"
     message: "Query was empty"
+  # Preparing a comment (captured).
+  unsupported_prepared:
+    code: 1295
+    state: "HY000"
+    message: "This command is not supported in the prepared statement protocol yet"
   # max_prepared_stmt_count reached (global, 16382; the engine counts per connection).
   too_many_prepared:
     code: 1461

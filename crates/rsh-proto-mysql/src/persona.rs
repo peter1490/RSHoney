@@ -900,6 +900,14 @@ pub struct SessionConfig {
     /// Autocommit at login.
     #[serde(default = "yes")]
     pub autocommit: bool,
+    /// A query that holds only comments is answered with OK (and preparing one refused with
+    /// `unsupported_prepared`), not with `empty_query`.
+    #[serde(default)]
+    pub comment_only_ok: bool,
+    /// The server's own number in `/*!NNNNN … */` (`80413` for 8.4.13): the content of a
+    /// comment with a higher one is not read. Absent: every such comment is code.
+    #[serde(default)]
+    pub comment_version: Option<u32>,
     /// Session tracking.
     #[serde(default)]
     pub track: TrackConfig,

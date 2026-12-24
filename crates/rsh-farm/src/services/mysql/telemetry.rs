@@ -5,7 +5,7 @@
 //! |---|---|
 //! | `client_hello` | `rshoney.db` `HandshakeResponse`: user, database, plugin, capabilities (names, unadvertised bits), charset, max packet, connection attributes in order, driver, filler and trailing bytes; the raw packet stored (client fingerprint material) |
 //! | `ssl_request` | `rshoney.db` `SSLRequest` (capabilities, charset, accepted) |
-//! | `credential` | `rshoney.credential` (+ plugin, rule, client plugin, switch, public-key request, password path, verification) |
+//! | `credential` | `rshoney.credential` (+ plugin, rule, client plugin, switch, public-key request, password path, verification); one per login attempt: what the client sent for another plugin before a switch is `initial_response` on it (plugin, kind, verification, challenge; the secret a restricted object) |
 //! | `statement` | `rshoney.command` (interface `sql`, classes, parameters, outcome, answer basis) |
 //! | `command` | `rshoney.db` (`COM_INIT_DB`, `COM_PING`, `COM_STATISTICS`, …) |
 //! | `change_user` | `rshoney.db` `COM_CHANGE_USER` |
@@ -20,13 +20,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use rsh_base::{BoxFuture, ConnInfo};
+use rsh_base::{BoxFuture, CapturedSecret, ConnInfo};
 use rsh_core::event::{ArtifactOrigin, DatabaseDetail};
 use rsh_proto_mysql::codec::BinParam;
 use rsh_proto_mysql::sqltok::{self, Dialect, TokenKind};
 use rsh_proto_mysql::{
-    Attribute, MyEvent, MyEventKind, SinkError, StatementOutcome, UploadMeta, UploadOutcome,
-    UploadSink, UploadWriter,
+    Attribute, InitialResponse, MyEvent, MyEventKind, SinkError, StatementOutcome, UploadMeta,
+    UploadOutcome, UploadSink, UploadWriter,
 };
 use rsh_recorder::BodyRole;
 use serde_json::{Map, Value, json};
@@ -243,6 +243,35 @@ impl Translator {
         self.ctx.emitter.emit(e).await;
     }
 
+    /// What the client sent for another plugin before it was asked to switch: the plugin
+    /// and the verdict in the credential event, the secret a restricted object of the
+    /// recording (a password of the persona is not stored at all).
+    async fn initial_response(&self, first: &InitialResponse) -> Value {
+        let secret = &first.credential.secret;
+        // Reported by this event: cut wherever else it is written.
+        self.ctx.emitter.reported().note(secret);
+        let plugin = self.guard.text(&cap(&first.credential.mechanism, 128));
+        let redacted = self.guard.reveals_password(secret);
+        let (mut out, bytes) = initial_summary(first, plugin, redacted);
+        if let Some(bytes) = bytes
+            && let Some(s) = store_bytes(
+                &self.ctx,
+                BodyRole::Other,
+                &access::label("mysql-initial-response", true),
+                "application/octet-stream",
+                bytes,
+            )
+            .await
+        {
+            let mut object = serde_json::to_value(s.object_ref()).unwrap_or(Value::Null);
+            if let Some(o) = object.as_object_mut() {
+                o.insert("access".into(), "credential".into());
+            }
+            out.insert("response".into(), object);
+        }
+        Value::Object(out)
+    }
+
     fn mark_unanswered(&self, extra: &mut Map<String, Value>) {
         if self.unanswered {
             extra.insert("answered".into(), json!(false));
@@ -361,8 +390,15 @@ impl Translator {
                 decision,
                 verified,
                 path,
+                initial,
             } => {
                 let mut extra = self.auth.clone();
+                if let Some(first) = initial {
+                    extra.insert(
+                        "initial_response".into(),
+                        self.initial_response(&first).await,
+                    );
+                }
                 if let Some(v) = verified {
                     extra.insert("verified".into(), json!(v));
                 }
@@ -551,9 +587,47 @@ impl Translator {
     }
 }
 
+/// The `initial_response` of a credential event, and the bytes to keep as a restricted object
+/// (`None` when there are none, or when `redacted`: they are an account's password). The event
+/// text holds no secret: it is not sealed as the event's own secret is.
+fn initial_summary(
+    first: &InitialResponse,
+    plugin: String,
+    redacted: bool,
+) -> (Map<String, Value>, Option<&[u8]>) {
+    let mut out = Map::new();
+    out.insert("plugin".into(), json!(plugin));
+    if let Some(v) = first.verified {
+        out.insert("verified".into(), json!(v));
+    }
+    if let Some(p) = &first.path {
+        out.insert("password_path".into(), bounded_json(p, MAX_PATH_JSON));
+    }
+    let (kind, bytes): (&str, Option<&[u8]>) = match &first.credential.secret {
+        CapturedSecret::Plaintext { password } => ("plaintext", Some(password.as_bytes())),
+        CapturedSecret::PlaintextBytes { password } => ("plaintext_bytes", Some(password)),
+        CapturedSecret::ChallengeResponse {
+            challenge,
+            response,
+            ..
+        } => {
+            out.insert("challenge".into(), json!(hex::encode(challenge)));
+            ("challenge_response", Some(response))
+        }
+        _ => ("none", None),
+    };
+    out.insert("kind".into(), json!(kind));
+    if redacted {
+        out.insert("secret_redacted".into(), json!("account_password"));
+        return (out, None);
+    }
+    (out, bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rsh_base::CapturedCredential;
 
     #[test]
     fn answer_basis_by_source() {
@@ -579,6 +653,43 @@ mod tests {
         assert_eq!(command_name("ping"), "COM_PING");
         assert_eq!(command_name("init_db"), "COM_INIT_DB");
         assert_eq!(command_name("command_0x1f"), "command_0x1f");
+    }
+
+    #[test]
+    fn an_initial_response_puts_no_secret_in_the_event() {
+        let first = |secret: CapturedSecret| InitialResponse {
+            credential: CapturedCredential {
+                mechanism: "mysql_clear_password".into(),
+                username: Some("root".into()),
+                domain: None,
+                workstation: None,
+                secret,
+            },
+            verified: Some(false),
+            path: None,
+        };
+        let typed = first(CapturedSecret::Plaintext {
+            password: "Typed-Guess-7".into(),
+        });
+        let (out, bytes) = initial_summary(&typed, "mysql_clear_password".into(), false);
+        assert_eq!(bytes, Some(&b"Typed-Guess-7"[..]));
+        assert_eq!(out["kind"], json!("plaintext"));
+        assert_eq!(out["verified"], json!(false));
+        assert!(!Value::Object(out).to_string().contains("Typed-Guess-7"));
+        // An account's password is not stored either.
+        let (out, bytes) = initial_summary(&typed, "mysql_clear_password".into(), true);
+        assert_eq!(bytes, None);
+        assert_eq!(out["secret_redacted"], json!("account_password"));
+        let scramble = first(CapturedSecret::ChallengeResponse {
+            scheme: "caching_sha2_password".into(),
+            challenge: vec![0xab, 0xcd],
+            response: b"token".to_vec(),
+            crackable: None,
+        });
+        let (out, bytes) = initial_summary(&scramble, "caching_sha2_password".into(), false);
+        assert_eq!(bytes, Some(&b"token"[..]));
+        assert_eq!(out["challenge"], json!("abcd"));
+        assert!(!Value::Object(out).to_string().contains("token"));
     }
 
     #[test]

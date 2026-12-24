@@ -153,6 +153,8 @@ pub mod status {
     pub const AUTOCOMMIT: u16 = 1 << 1;
     /// More result sets follow.
     pub const MORE_RESULTS_EXISTS: u16 = 1 << 3;
+    /// The query was answered without an index.
+    pub const NO_INDEX_USED: u16 = 1 << 5;
     /// A server-side cursor is open for the statement.
     pub const CURSOR_EXISTS: u16 = 1 << 6;
     /// The fetch reached the end of the cursor.
@@ -163,6 +165,10 @@ pub mod status {
 
 /// Column flags used by the engine.
 pub mod column_flags {
+    /// Part of the primary key.
+    pub const PRI_KEY: u16 = 2;
+    /// Part of a key.
+    pub const PART_KEY: u16 = 1 << 14;
     /// Unsigned integer.
     pub const UNSIGNED: u16 = 32;
     /// Binary data.

@@ -25,8 +25,8 @@ use crate::codec::{
     text_to_binary,
 };
 use crate::events::{
-    AnomalyKind, Attribute, EndReason, FileRequestKind, MyEvent, MyEventKind, PasswordPath,
-    StatementOutcome, TlsOutcome,
+    AnomalyKind, Attribute, EndReason, FileRequestKind, InitialResponse, MyEvent, MyEventKind,
+    PasswordPath, StatementOutcome, TlsOutcome,
 };
 use crate::handler::{Admission, MyHandler};
 use crate::io::PrefixedIo;
@@ -41,11 +41,16 @@ use crate::responder::{
     StatementResult,
 };
 use crate::secrets::{self, Reports as _};
-use crate::sqltok::{Dialect, TokenKind, normalize, split_statements, tokenize};
+use crate::sqltok::{Dialect, TokenKind, Tokens, normalize, split_statements, tokenize_for_server};
 use crate::upload::{UploadMeta, UploadOrigin, UploadStream};
 use crate::{MySummary, SERVICE};
 
 const D: Dialect = Dialect::MYSQL;
+
+/// Nothing but white space, control characters and statement separators.
+fn is_blank(text: &[u8]) -> bool {
+    text.iter().all(|&b| b <= b' ' || b == b';')
+}
 
 type Flow<T = ()> = Result<T, EndReason>;
 
@@ -196,6 +201,12 @@ pub(crate) struct Session {
     last_prepared: Option<u32>,
     /// Prepared statement whose execution is being answered (metadata caching).
     current_stmt: Option<u32>,
+    /// Databases this session created and dropped (`CREATE` / `DROP DATABASE` answered OK).
+    dropped_databases: Vec<String>,
+    /// The response sent before an authentication switch, until the attempt's event takes it.
+    pending_initial: Option<Box<InitialResponse>>,
+    /// The persona's facts, and `auth_public_key` from its key pair.
+    facts: Arc<BTreeMap<String, String>>,
 }
 
 fn lossy(b: &[u8]) -> String {
@@ -259,6 +270,14 @@ fn default_of(e: &Effect) -> bool {
 
 /// Passwords reported from one statement; all of them are cut out of its events.
 const MAX_STATEMENT_SECRETS: usize = 256;
+
+/// Databases a session may create or drop in its own view.
+const MAX_SESSION_DATABASES: usize = 32;
+/// Tables a session is remembered to have created.
+const MAX_SESSION_TABLES: usize = 64;
+
+/// Longest wait before one result, whatever a descriptor asks for.
+const MAX_DELAY_MS: u64 = 30_000;
 
 /// A statement as events show it.
 struct Shown {
@@ -341,8 +360,15 @@ impl Session {
             .key_pair
             .as_ref()
             .and_then(|kp| crate::auth::load_key_pair(kp).ok());
+        let mut facts = persona.facts.clone();
+        if let Some(kp) = &persona.auth.key_pair {
+            facts
+                .entry("auth_public_key".to_owned())
+                .or_insert_with(|| kp.public_key_pem.clone());
+        }
         Self {
             io: Some(io),
+            facts: Arc::new(facts),
             rbuf: BytesMut::with_capacity(8192),
             plain: BytesMut::with_capacity(8192),
             out: Vec::new(),
@@ -377,6 +403,8 @@ impl Session {
             next_stmt: 1,
             upload_index: 0,
             auth_rounds: 0,
+            dropped_databases: Vec::new(),
+            pending_initial: None,
             rsa,
             logged_in: false,
             passwords: secrets::Reported::default(),
@@ -857,7 +885,7 @@ impl Session {
             }
             _ => {
                 if let Some(f) = name.strip_prefix("fact.") {
-                    return self.persona.facts.get(f).cloned();
+                    return self.facts.get(f).cloned();
                 }
                 if let Some(v) = name.strip_prefix("var.") {
                     return self.state.variable(v).map(str::to_owned);
@@ -900,16 +928,23 @@ impl Session {
         else {
             return false;
         };
+        let mut msg_text = String::new();
         if let Some(h) = &spec.raw_hex {
             let raw = hex::decode(h).unwrap_or_default();
             self.put(&raw);
         } else {
-            let msg = spec.message.render(&|n, a| self.var(n, a, vars));
-            let p = enc::err(spec.code, &spec.state, msg.as_bytes(), self.protocol41());
+            msg_text = spec.message.render(&|n, a| self.var(n, a, vars));
+            let p = enc::err(
+                spec.code,
+                &spec.state,
+                msg_text.as_bytes(),
+                self.protocol41(),
+            );
             self.put(&p);
         }
         if self.logged_in {
             self.diag = self.diag.saturating_add(1);
+            self.state.last_error = Some((spec.code, self.truncate_text(&msg_text)));
             if spec.fatal && self.pending_end.is_none() {
                 self.pending_end = Some(key.to_owned());
             }
@@ -942,6 +977,7 @@ impl Session {
                 self.put(&p);
                 if self.logged_in {
                     self.diag = self.diag.saturating_add(1);
+                    self.state.last_error = Some((*code, self.truncate_text(message)));
                 }
                 false
             }
@@ -1480,7 +1516,10 @@ impl Session {
         if denied {
             return Some("database_access_denied");
         }
-        (!s.databases.iter().any(|d| d == db)).then_some("unknown_database")
+        let exists = self.state.created_databases.iter().any(|d| d == db)
+            || (s.databases.iter().any(|d| d == db)
+                && !self.dropped_databases.iter().any(|d| d == db));
+        (!exists).then_some("unknown_database")
     }
 
     /// Error key and character set name refusing the client collation `id`, if any.
@@ -1626,25 +1665,42 @@ impl Session {
         verified: Option<bool>,
         path: Option<PasswordPath>,
     ) {
+        let mut initial = self.pending_initial.take();
+        let (mut credential, mut verified, mut path) = (credential, verified, path);
+        // An attempt that ends without a secret of its own is told by the first response.
+        if credential.secret == CapturedSecret::None
+            && let Some(first) = initial.take()
+        {
+            (credential, verified, path) = (first.credential, first.verified, first.path);
+        }
         self.stats.credentials += 1;
         let ev = self.event(MyEventKind::Credential {
             credential,
             decision,
             verified,
             path,
+            initial,
         });
         // A password whose event was not kept is in no event: it is cut nowhere.
         if !self.handler.on_credential(&self.conn, &ev) {
             return;
         }
-        let MyEventKind::Credential { credential, .. } = &ev.kind else {
+        let MyEventKind::Credential {
+            credential,
+            initial,
+            ..
+        } = &ev.kind
+        else {
             return;
         };
-        match &credential.secret {
-            CapturedSecret::Plaintext { password } => self.passwords.note(password.as_bytes()),
-            CapturedSecret::PlaintextBytes { password } => self.passwords.note(password),
-            CapturedSecret::Hash { value, .. } => self.passwords.note(value.as_bytes()),
-            _ => {}
+        let first = initial.as_ref().map(|i| &i.credential.secret);
+        for secret in std::iter::once(&credential.secret).chain(first) {
+            match secret {
+                CapturedSecret::Plaintext { password } => self.passwords.note(password.as_bytes()),
+                CapturedSecret::PlaintextBytes { password } => self.passwords.note(password),
+                CapturedSecret::Hash { value, .. } => self.passwords.note(value.as_bytes()),
+                _ => {}
+            }
         }
     }
 
@@ -1682,8 +1738,8 @@ impl Session {
         (cred, verified)
     }
 
-    /// Records what the client sent for a plugin other than the selected one.
-    fn capture_initial(&mut self, client_plugin: Option<&str>, data: &[u8]) {
+    /// What the client sent for a plugin other than the selected one.
+    fn initial_response(&self, client_plugin: Option<&str>, data: &[u8]) -> InitialResponse {
         let scramble = self.scramble.clone();
         let plugin = match client_plugin {
             Some("caching_sha2_password") => Plugin::CachingSha2,
@@ -1726,11 +1782,41 @@ impl Session {
                 None,
             ),
         };
-        self.record_credential(cred, AuthDecision::Reject, verified, path);
+        InitialResponse {
+            credential: cred,
+            verified,
+            path,
+        }
+    }
+
+    /// Records an initial response that no authentication event will carry.
+    fn record_initial(&mut self, first: InitialResponse) {
+        self.record_credential(
+            first.credential,
+            AuthDecision::Reject,
+            first.verified,
+            first.path,
+        );
     }
 
     /// Runs authentication. `Ok(None)`: failed, the error has been sent.
     async fn authenticate(
+        &mut self,
+        client_plugin: Option<String>,
+        data: Vec<u8>,
+        force_switch: bool,
+    ) -> Flow<Option<String>> {
+        let outcome = self
+            .authentication_exchange(client_plugin, data, force_switch)
+            .await;
+        // The client left, or nothing it sent after the switch was a credential.
+        if let Some(first) = self.pending_initial.take() {
+            self.record_initial(*first);
+        }
+        outcome
+    }
+
+    async fn authentication_exchange(
         &mut self,
         client_plugin: Option<String>,
         data: Vec<u8>,
@@ -1787,7 +1873,13 @@ impl Session {
         });
         if plugin == Plugin::Reject || mismatch {
             if !data.is_empty() || plugin == Plugin::Reject || !can_switch {
-                self.capture_initial(client_plugin.as_deref(), &data);
+                let first = self.initial_response(client_plugin.as_deref(), &data);
+                if plugin != Plugin::Reject && can_switch {
+                    // The attempt goes on: one event tells it, after the client's answer.
+                    self.pending_initial = Some(Box::new(first));
+                } else {
+                    self.record_initial(first);
+                }
             }
             if plugin == Plugin::Reject {
                 return self.auth_fail(&fail_key, !data.is_empty()).await;
@@ -2394,7 +2486,8 @@ impl Session {
                 if !c.auth.is_empty() {
                     let previous = std::mem::replace(&mut self.state.user, user);
                     let plugin = c.plugin.as_deref().map(lossy);
-                    self.capture_initial(plugin.as_deref(), &c.auth);
+                    let first = self.initial_response(plugin.as_deref(), &c.auth);
+                    self.record_initial(first);
                     self.state.user = previous;
                 }
             }
@@ -2645,6 +2738,7 @@ impl Session {
         self.last_prepared = None;
         self.init_session();
         self.diag = 0;
+        self.state.last_error = None;
         self.state.multi_statements = self.caps & caps::MULTI_STATEMENTS != 0;
     }
 
@@ -2757,9 +2851,19 @@ impl Session {
     // Statements
     // -----------------------------------------------------------------------------------------
 
+    /// `text` in tokens, as the server reads it.
+    fn read(&self, text: &[u8]) -> Tokens {
+        tokenize_for_server(
+            text,
+            &D,
+            self.persona.limits.max_tokens,
+            self.persona.session.comment_version,
+        )
+    }
+
     fn statement(&self, text: &[u8]) -> (Statement, bool) {
         let text = trim_ascii(text);
-        let toks = tokenize(text, &D, self.persona.limits.max_tokens);
+        let toks = self.read(text);
         let partial = toks.truncated || toks.unterminated;
         let normalized = normalize(&toks.tokens, &D, false);
         let normalized_literals = normalize(&toks.tokens, &D, true);
@@ -3025,6 +3129,13 @@ impl Session {
         whole: bool,
         params: Option<&[BinParam]>,
     ) -> Answer {
+        // Every statement but the two that read it starts an empty diagnostics area.
+        if !["show warnings", "show errors"]
+            .iter()
+            .any(|p| st.normalized.starts_with(p))
+        {
+            self.state.last_error = None;
+        }
         let words = &self.persona.session.implicit_transaction_words;
         self.touches_tables = words.is_empty()
             || st
@@ -3033,6 +3144,7 @@ impl Session {
                 .any(|t| t.kind == TokenKind::Word && words.iter().any(|w| t.ident_eq(w)));
         let h = self.handler.clone();
         let persona = self.persona.clone();
+        let facts = self.facts.clone();
         let req = QueryRequest {
             conn: &self.conn,
             path,
@@ -3040,7 +3152,7 @@ impl Session {
             whole_query: whole,
             params,
             session: &self.state,
-            facts: &persona.facts,
+            facts: &facts,
             now: self.env.now(),
             utc_offset_minutes: persona.clock.utc_offset_minutes,
             conn_id: self.conn_id,
@@ -3062,13 +3174,23 @@ impl Session {
         // Before anything is answered: statements after a failing one are never reached.
         self.report_secrets(text);
         let persona = self.persona.clone();
-        let toks = tokenize(text, &D, persona.limits.max_tokens);
+        let toks = self.read(text);
         let spans = split_statements(text, &toks, &D);
-        if spans.is_empty() {
-            self.put_error("empty_query", &[]);
+        let commented = spans.is_empty() && persona.session.comment_only_ok && !is_blank(text);
+        // A comment left open is a statement to the server's parser: a syntax error.
+        let open = commented && toks.unterminated;
+        if spans.is_empty() && !open {
+            if commented {
+                self.state.last_error = None;
+                self.diag = 0;
+                self.put_ok();
+            } else {
+                self.put_error("empty_query", &[]);
+            }
             return Ok(());
         }
-        let mut pieces: Vec<Range<usize>> = if self.state.multi_statements || spans.len() == 1 {
+        let split = !open && (self.state.multi_statements || spans.len() == 1);
+        let mut pieces: Vec<Range<usize>> = if split {
             spans.iter().map(|s| s.text.clone()).collect()
         } else {
             std::iter::once(0..text.len()).collect()
@@ -3158,6 +3280,17 @@ impl Session {
         Ok(())
     }
 
+    /// Waits as long as the result's `Delay` effects say.
+    async fn delay_for(r: &StatementResult) {
+        let ms = r.effects.iter().fold(0u64, |a, e| match e {
+            Effect::Delay(ms) => a.saturating_add(*ms),
+            _ => a,
+        });
+        if ms > 0 {
+            Self::sleep_ms(ms.min(MAX_DELAY_MS)).await;
+        }
+    }
+
     /// Sends results; returns whether one was an error (the rest are dropped).
     async fn send_results(
         &mut self,
@@ -3167,6 +3300,7 @@ impl Session {
     ) -> Flow<bool> {
         let n = rs.len();
         for (j, r) in rs.into_iter().enumerate() {
+            Self::delay_for(&r).await;
             let more = more_after || j + 1 < n;
             if self.send_result(r, more, binary) {
                 return Ok(true);
@@ -3533,6 +3667,40 @@ impl Session {
                 Effect::Begin => self.state.in_transaction = true,
                 Effect::Commit | Effect::Rollback => self.state.in_transaction = false,
                 Effect::FlushAuthCache => self.handler.auth_cache_flush(),
+                Effect::CreateDatabase(db) => {
+                    self.dropped_databases.retain(|d| d != db);
+                    if self.state.created_databases.len() < MAX_SESSION_DATABASES
+                        && !self.state.created_databases.contains(db)
+                    {
+                        self.state.created_databases.push(db.clone());
+                    }
+                }
+                Effect::DropDatabase(db) => {
+                    self.state.created_databases.retain(|d| d != db);
+                    if self.dropped_databases.len() < MAX_SESSION_DATABASES
+                        && !self.dropped_databases.contains(db)
+                    {
+                        self.dropped_databases.push(db.clone());
+                    }
+                    if self.state.database.as_deref() == Some(db.as_str()) {
+                        self.state.database = None;
+                        // The reference reports the empty schema through session tracking.
+                        if track.schema {
+                            self.track.schema = Some(String::new());
+                        }
+                        changed = true;
+                    }
+                }
+                Effect::CreateTable(t) => {
+                    if self.state.created_tables.len() < MAX_SESSION_TABLES
+                        && !self.state.created_tables.contains(t)
+                    {
+                        self.state.created_tables.push(t.clone());
+                    }
+                }
+                Effect::DropTable(t) => self.state.created_tables.retain(|c| c != t),
+                // Applied before the result is sent (`delay_for`).
+                Effect::Delay(_) => {}
             }
         }
         if changed && track.state_change {
@@ -3623,12 +3791,19 @@ impl Session {
             );
             return Ok(());
         }
-        let toks = tokenize(text, &D, persona.limits.max_tokens);
+        let toks = self.read(text);
         let spans = split_statements(text, &toks, &D);
         let body = match spans.as_slice() {
             [one] => text.get(one.text.clone()).unwrap_or_default(),
             [] => {
-                self.put_error("empty_query", &[]);
+                let commented =
+                    self.persona.session.comment_only_ok && !is_blank(text) && !toks.unterminated;
+                let key = if commented {
+                    self.pick(&["unsupported_prepared", "empty_query"])
+                } else {
+                    "empty_query"
+                };
+                self.put_error(key, &[]);
                 return Ok(());
             }
             _ => text,
@@ -4023,7 +4198,10 @@ impl Session {
                     Some(_) if cursor && has_rows && rs.len() == 1 => {
                         let mut rs = rs;
                         match rs.pop() {
-                            Some(r) => self.send_result_to(r, false, true, Some(stmt)),
+                            Some(r) => {
+                                Self::delay_for(&r).await;
+                                self.send_result_to(r, false, true, Some(stmt))
+                            }
                             None => false,
                         }
                     }
