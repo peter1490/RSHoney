@@ -21,6 +21,7 @@ use crate::persona::{
     ActivationPersona, ClientActivationPdu, ENCRYPTION_METHOD_FIPS, Framing, IdSource,
     LicenseEncryption, MAX_RSA_MODULUS_LEN, PatchValue, ServerActivationPdu,
 };
+use crate::reading::{self, Monitor};
 use crate::reconnect;
 use crate::stdsec::{
     self, FipsError, FipsSecurity, KeyStrength, RANDOM_LEN, RsaKey, StandardSecurity,
@@ -119,6 +120,11 @@ pub async fn serve_connection(
         client_user: None,
         fast_path_output: false,
         unkeyed: false,
+        monitors: Vec::new(),
+        early_capability_flags: 0,
+        sent_once: Vec::new(),
+        typed_reported: 0,
+        deaf: false,
         lost: None,
     };
     let total = Duration::from_millis(persona.timeouts.session_total_ms);
@@ -157,6 +163,8 @@ pub(crate) struct Channels {
     pub(crate) statics: Vec<u16>,
     pub(crate) message: Option<u16>,
     pub(crate) user: u16,
+    /// The declared names of `statics`, in the same order.
+    pub(crate) names: Vec<[u8; 8]>,
 }
 
 impl Channels {
@@ -202,6 +210,16 @@ pub(crate) struct Session {
     pub(crate) fast_path_output: bool,
     /// Standard security whose client skipped the Security Exchange: there are no keys.
     pub(crate) unkeyed: bool,
+    /// The monitors of a client whose `CS_MONITOR` was read by offset.
+    monitors: Vec<Monitor>,
+    /// `earlyCapabilityFlags`, when the client data was read by offset.
+    early_capability_flags: u16,
+    /// Finalisation steps marked `once` that have been sent.
+    sent_once: Vec<usize>,
+    /// Credentials reported from typed text.
+    typed_reported: u32,
+    /// Nothing more is processed (see `ActivationReading::deaf_after_bad_pdu_before_activation`).
+    deaf: bool,
     /// Set once the client cannot be answered.
     pub(crate) lost: Option<Lost>,
 }
@@ -602,18 +620,22 @@ impl Session {
     }
 
     async fn send_on_io_channel(&mut self, data: &[u8]) -> Flow<()> {
-        let mcs = &self.persona.mcs;
         let io_channel = self
             .channels
             .as_ref()
-            .map_or(mcs.network.io_channel_id, |c| c.io);
+            .map_or(self.persona.mcs.network.io_channel_id, |c| c.io);
+        self.send_on_channel(io_channel, data).await
+    }
+
+    async fn send_on_channel(&mut self, channel: u16, data: &[u8]) -> Flow<()> {
+        let mcs = &self.persona.mcs;
         let initiator = self
             .channels
             .as_ref()
             .filter(|_| mcs.indications_from_user_channel)
             .map_or(mcs.server_initiator, |c| c.user);
-        let pdu = mcs::encode_send_data_indication(initiator, io_channel, data)
-            .map_err(encode_failure)?;
+        let pdu =
+            mcs::encode_send_data_indication(initiator, channel, data).map_err(encode_failure)?;
         self.send_mcs(&pdu).await
     }
 
@@ -988,7 +1010,7 @@ impl Session {
 
     async fn read_mcs_payload(&mut self, bad: ViolationKind) -> Flow<Vec<u8>> {
         let payload = self.read_tpkt(self.persona.timeouts.mcs_message_ms).await?;
-        match x224::parse_data(&payload) {
+        match self.x224_data(&payload) {
             Ok(data) => Ok(data.to_vec()),
             Err(e) => {
                 let kind = if x224::tpdu_code(&payload) == Some(x224::TPDU_DATA) {
@@ -1001,6 +1023,15 @@ impl Session {
         }
     }
 
+    /// The user data of a client's X.224 Data TPDU.
+    fn x224_data<'a>(&self, tpdu: &'a [u8]) -> Result<&'a [u8], crate::codec::DecodeError> {
+        if self.persona.mcs.reading.ignore_x224_eot {
+            x224::parse_data_any_eot(tpdu).map(|(_, data)| data)
+        } else {
+            x224::parse_data(tpdu)
+        }
+    }
+
     async fn mcs_connect(&mut self) -> Flow<()> {
         self.stage = Stage::McsConnect;
         let persona = Arc::clone(&self.persona);
@@ -1009,15 +1040,33 @@ impl Session {
             .await?;
         let bad = ViolationKind::BadMcsConnectInitial;
         let rules = persona.mcs.client_data;
-        let parsed_initial = if rules.lenient_connect_initial {
-            mcs::parse_connect_initial_unbounded(&data)
+        let how = persona.mcs.reading;
+        let parsed_initial = if how.skip_domain_parameters {
+            mcs::parse_connect_initial_skipping(&data)
+        } else if rules.lenient_connect_initial {
+            mcs::parse_connect_initial_unbounded(&data).map(|ci| (ci, false))
         } else {
-            mcs::parse_connect_initial(&data)
+            mcs::parse_connect_initial(&data).map(|ci| (ci, false))
         };
-        let ci = match parsed_initial {
-            Ok(ci) => ci,
+        let (ci, undecoded) = match parsed_initial {
+            Ok(v) => v,
             Err(e) => return Err(self.violation(bad, e.to_string(), &data).await),
         };
+        if undecoded {
+            self.anomaly(
+                "connect_initial",
+                "domain parameters that do not decode".to_owned(),
+                &data,
+            );
+        }
+        let length = ci.user_data.len();
+        if how
+            .max_user_data_len
+            .is_some_and(|max| length == 0 || length > usize::from(max))
+        {
+            let detail = format!("userData of {length} bytes");
+            return Err(self.violation(bad, detail, &[]).await);
+        }
         let parsed = match rules.gcc_header_skip {
             None => gcc::parse_conference_create_request(&ci.user_data)
                 .and_then(|req| Ok((req.h221_key, gcc::parse_client_data(req.user_data)?)))
@@ -1042,6 +1091,26 @@ impl Session {
             Ok(v) => v,
             Err(e) => return Err(self.violation(bad, e, &ci.user_data).await),
         };
+        // What decides the server's answer, when the persona reads the blocks by offset: the
+        // blocks follow the skipped GCC header, or the parsed one.
+        let by_offset = rules.by_offset.map(|r| {
+            let start = rules
+                .gcc_header_skip
+                .map(|s| usize::from(s.bytes))
+                .or_else(|| {
+                    gcc::parse_conference_create_request(&ci.user_data)
+                        .ok()
+                        .map(|req| ci.user_data.len().saturating_sub(req.user_data.len()))
+                });
+            reading::read_client_data(
+                start
+                    .and_then(|n| ci.user_data.get(n..))
+                    .unwrap_or_default(),
+                &r,
+                persona.mcs.network.max_static_channels,
+                rules.require_terminated_channel_names,
+            )
+        });
         self.short_client_data = ci.user_data.len() < usize::from(rules.min_length_after_domain);
         let h221 = String::from_utf8_lossy(&h221_key).into_owned();
         if let Some(core) = &cd.core {
@@ -1065,11 +1134,12 @@ impl Session {
         let multitransport_requested = cd.multitransport_flags.is_some();
         let has_network = cd.network.is_some();
         let declared_channels = cd.network.as_ref().map_or(0, |n| n.channel_count);
-        let static_requested = cd.network.as_ref().map_or(0, |n| {
+        let names: Vec<[u8; 8]> = cd.network.as_ref().map_or_else(Vec::new, |n| {
             n.channels
                 .iter()
                 .filter(|c| !rules.require_terminated_channel_names || terminated_name(&c.name_raw))
-                .count()
+                .map(|c| c.name_raw)
+                .collect()
         });
         self.emit(RdpEvent::ClientData {
             connect_initial: Box::new(ci),
@@ -1082,13 +1152,37 @@ impl Session {
         if rules.require_core && core_selected.is_none() {
             return Err(self.violation(bad, "no client core data", &[]).await);
         }
-        if rules.refuse_excess_channels
+        if rules.by_offset.is_none()
+            && rules.refuse_excess_channels
             && declared_channels > u32::from(persona.mcs.network.max_static_channels)
         {
             let detail = format!("{declared_channels} static channels");
             return Err(self
                 .violation(ViolationKind::LimitExceeded, detail, &[])
                 .await);
+        }
+        let view = match by_offset {
+            None => None,
+            Some(Ok(view)) => Some(view),
+            Some(Err(detail)) => return Err(self.violation(bad, detail, &[]).await),
+        };
+        let (has_network, names, limit) = match &view {
+            // Every block counts, one by one.
+            Some(v) => (v.has_network, v.channels.clone(), usize::MAX),
+            None => (
+                has_network,
+                names,
+                usize::from(persona.mcs.network.max_static_channels),
+            ),
+        };
+        if let Some(v) = view {
+            self.client_desktop = ClientDesktop {
+                width: v.desktop.0,
+                height: v.desktop.1,
+                color_depth: v.color_depth,
+            };
+            self.early_capability_flags = v.early_capability_flags;
+            self.monitors = v.monitors;
         }
         let selected_bit = self.selected.map_or(0, SecurityProtocol::bit);
         if rules.check_selected_protocol
@@ -1108,7 +1202,7 @@ impl Session {
         // Channel numbering.
         let m = &persona.mcs;
         let io_channel = m.network.io_channel_id;
-        let count = static_requested.min(usize::from(m.network.max_static_channels));
+        let count = names.len().min(limit);
         let mut next = io_channel.saturating_add(1);
         let mut statics = Vec::with_capacity(count);
         for _ in 0..count {
@@ -1130,6 +1224,7 @@ impl Session {
             statics,
             message,
             user,
+            names,
         };
 
         let mut blocks = Vec::new();
@@ -1138,8 +1233,8 @@ impl Session {
                 ServerBlock::Core => gcc::put_server_core(
                     &mut blocks,
                     m.core.version,
-                    m.core
-                        .echo_requested_protocols
+                    (m.core.echo_requested_protocols
+                        && (self.negotiation_requested || !m.core.echo_only_if_negotiated))
                         .then_some(self.summary.requested_protocols.unwrap_or(0)),
                     m.core.early_capability_flags,
                 ),
@@ -1370,7 +1465,7 @@ impl Session {
         self.stage = Stage::McsDomain;
         let persona = Arc::clone(&self.persona);
         let m = &persona.mcs;
-        let Some(channels) = self.channels.clone() else {
+        let Some(mut channels) = self.channels.clone() else {
             return Err(Stop(DisconnectReason::PeerClosed));
         };
         let sequence = m.domain_sequence;
@@ -1390,7 +1485,8 @@ impl Session {
             let data = self
                 .read_mcs_payload(ViolationKind::BadMcsDomainPdu)
                 .await?;
-            let pdu = match mcs::parse_domain_pdu(&data) {
+            let reading = domain_reading(&m.reading);
+            let pdu = match mcs::parse_domain_pdu_with(&data, reading) {
                 Ok(p) => p,
                 Err(e) => {
                     return Err(self
@@ -1398,7 +1494,30 @@ impl Session {
                         .await);
                 }
             };
-            if let Some(detail) = sequence_error(&sequence, count, &pdu, &data) {
+            if reading.opaque_erect_domain
+                && matches!(pdu, DomainPdu::ErectDomainRequest { .. })
+                && mcs::parse_domain_pdu(&data).is_err()
+            {
+                self.anomaly(
+                    "erect_domain",
+                    "integers that do not decode".to_owned(),
+                    &data,
+                );
+            }
+            let option = data.first().is_some_and(|b| b & 0x02 != 0);
+            let chosen = (m.reading.option_octets_set_user_id
+                && option
+                && matches!(
+                    pdu,
+                    DomainPdu::ErectDomainRequest { .. } | DomainPdu::AttachUserRequest
+                ))
+            .then(|| data.last_chunk::<2>().map(|c| u16::from_be_bytes(*c)))
+            .flatten();
+            if let Some(id) = chosen {
+                channels.user = id.wrapping_add(1001);
+                self.channels = Some(channels.clone());
+            }
+            if let Some(detail) = sequence_error(&sequence, count, &pdu, &data, &m.reading) {
                 return Err(self
                     .violation(ViolationKind::UnexpectedMcsPdu, detail, &data)
                     .await);
@@ -1551,16 +1670,22 @@ impl Session {
             }
             body
         };
-        let info = match rdp::parse_client_info(body) {
-            Ok(i) => i,
-            Err(e) => return Err(self.violation(bad, e.to_string(), data).await),
+        // The five strings are evidence as soon as they are whole, whatever follows them.
+        let (info, after) = match rdp::parse_client_info(body) {
+            Ok(i) => (i, None),
+            Err(e) => match rdp::parse_client_info_strings(body) {
+                Ok(i) => (i, Some(e.to_string())),
+                Err(_) => return Err(self.violation(bad, e.to_string(), data).await),
+            },
         };
         self.client_info_flags = info.flags;
         self.client_user = non_empty(&info.user_name);
-        let refused = self
-            .persona
-            .client_info
-            .and_then(|rules| client_info_refusal(&rules, info.flags, body));
+        let rules = self.persona.client_info;
+        let refused = rules.and_then(|r| reading::client_info_refusal(&r, info.flags, body));
+        // A server that reads the extended packet only under a flag does not care about
+        // what it cannot read without it.
+        let gated = rules.and_then(|r| r.extended);
+        let refused = refused.or(after.filter(|_| gated.is_none()));
         if let Some(detail) = refused {
             // What was sent is evidence even though the server never answers it.
             let credential = self.client_info_credential(&info);
@@ -1859,7 +1984,12 @@ impl Session {
             self.read_exact(&mut payload, timeout_ms).await?;
             return Ok(Frame::Slow(payload));
         }
-        if b0 & 0x03 != 0 {
+        let any = self
+            .persona
+            .activation
+            .as_ref()
+            .is_some_and(|a| a.reading.any_first_octet_is_fast_path);
+        if b0 & 0x03 != 0 && !any {
             return Err(self
                 .violation(ViolationKind::NotTpkt, "neither TPKT nor fast-path", &first)
                 .await);
@@ -1875,11 +2005,28 @@ impl Session {
         } else {
             (usize::from(len1), 2usize)
         };
-        let Some(body_len) = length.checked_sub(header_len) else {
+        let least = self.persona.activation.as_ref().map_or(0, |a| {
+            usize::from(a.reading.fast_path_min_len_before_activation)
+        });
+        if !self.summary.activated && length < least {
             let detail = format!("fast-path length {length}");
             return Err(self
                 .violation(ViolationKind::BadTpktLength, detail, &[b0, len1])
                 .await);
+        }
+        let body_len = match length.checked_sub(header_len) {
+            Some(n) => n,
+            None if any => {
+                let detail = format!("fast-path length {length}");
+                self.anomaly("fast_path_length", detail, &[b0, len1]);
+                0
+            }
+            None => {
+                let detail = format!("fast-path length {length}");
+                return Err(self
+                    .violation(ViolationKind::BadTpktLength, detail, &[b0, len1])
+                    .await);
+            }
         };
         let mut body = vec![0u8; body_len];
         self.read_exact(&mut body, timeout_ms).await?;
@@ -1923,6 +2070,15 @@ impl Session {
             share_id: a.share_id,
             capability_sets: capability_sets.len(),
         });
+        if let Some(layout) = a.monitor_layout
+            && self.early_capability_flags & layout.client_early_capability_flag != 0
+            && !self.monitors.is_empty()
+        {
+            let payload = monitor_layout_payload(&self.monitors);
+            self.send_share_data_from(layout.pdu_type2, &payload, Some(layout.pdu_source))
+                .await?;
+        }
+        self.fast_path_output = a.reading.assume_fast_path_output;
         let bad = ViolationKind::BadActivationPdu;
         let mut count: u32 = 0;
         let mut held: u32 = 0;
@@ -1949,12 +2105,20 @@ impl Session {
             }
             let payload = match self.read_frame(t).await? {
                 Frame::Fast { header, body } => {
+                    if self.deaf {
+                        self.check_deaf()?;
+                        continue;
+                    }
                     self.fast_path(header, &body).await?;
                     continue;
                 }
                 Frame::Slow(payload) => payload,
             };
-            let data = match x224::parse_data(&payload) {
+            if self.deaf {
+                self.check_deaf()?;
+                continue;
+            }
+            let data = match self.x224_data(&payload) {
                 Ok(d) => d.to_vec(),
                 Err(e) => {
                     let kind = if x224::tpdu_code(&payload) == Some(x224::TPDU_DATA) {
@@ -1965,7 +2129,8 @@ impl Session {
                     return Err(self.violation(kind, e.to_string(), &payload).await);
                 }
             };
-            let pdu = match mcs::parse_domain_pdu(&data) {
+            let pdu = match mcs::parse_domain_pdu_with(&data, domain_reading(&persona.mcs.reading))
+            {
                 Ok(p) => p,
                 Err(e) => {
                     return Err(self
@@ -1983,7 +2148,15 @@ impl Session {
                     if channel_id != channels.io {
                         // Virtual channel traffic: decrypted only to keep the key stream in
                         // step.
-                        if channels.contains(channel_id) {
+                        let ignored = a.reading.ignore_unknown_channels && user_data.len() >= 4;
+                        if channels.contains(channel_id) || ignored {
+                            if !channels.contains(channel_id) {
+                                self.anomaly(
+                                    "unassigned_channel",
+                                    format!("send data on unassigned channel {channel_id}"),
+                                    &data,
+                                );
+                            }
                             self.unprotect(&user_data, bad).await?;
                             continue;
                         }
@@ -2005,94 +2178,162 @@ impl Session {
                 }
             };
             let plain = self.unprotect(&user_data, bad).await?;
-            let share = match activation::parse_client_share_pdu(&plain) {
-                Ok(p) => p,
-                Err(e) => return Err(self.violation(bad, e.to_string(), &plain).await),
-            };
-            let trigger = match share {
-                ClientSharePdu::ConfirmActive(confirm) => {
-                    if confirm.share_id != a.share_id {
-                        self.anomaly(
-                            "confirm_active_share_id",
-                            format!(
-                                "shareId 0x{:08x}, sent 0x{:08x}",
-                                confirm.share_id, a.share_id
-                            ),
-                            &[],
-                        );
+            let mut rest = plain.as_slice();
+            loop {
+                let (one, after) = if a.reading.several_share_pdus {
+                    match share_pdu_of(rest) {
+                        Some(split) => split,
+                        None => {
+                            return Err(self
+                                .violation(bad, "bad share control totalLength", rest)
+                                .await);
+                        }
                     }
-                    for o in &confirm.oddities {
-                        self.anomaly("confirm_active", o.clone(), &[]);
-                    }
-                    self.fast_path_output = confirm
-                        .general
-                        .as_ref()
-                        .and_then(|g| g.extra_flags)
-                        .is_some_and(|f| f & FASTPATH_OUTPUT_SUPPORTED != 0);
-                    self.emit_ext(RdpExtensionEvent::ConfirmActive { confirm });
-                    Some(ClientActivationPdu::ConfirmActive)
-                }
-                ClientSharePdu::Data(pdu) => {
-                    let trigger = match (&pdu.detail, pdu.pdu_type2) {
-                        (ClientDataDetail::Synchronize { .. }, _) => {
-                            Some(ClientActivationPdu::Synchronize)
-                        }
-                        (ClientDataDetail::Control { action, .. }, _)
-                            if *action == activation::CTRLACTION_COOPERATE =>
-                        {
-                            Some(ClientActivationPdu::ControlCooperate)
-                        }
-                        (ClientDataDetail::Control { action, .. }, _)
-                            if *action == activation::CTRLACTION_REQUEST_CONTROL =>
-                        {
-                            Some(ClientActivationPdu::ControlRequestControl)
-                        }
-                        (ClientDataDetail::FontList { list_flags, .. }, _)
-                            if list_flags & a.font_list_flags == a.font_list_flags =>
-                        {
-                            Some(ClientActivationPdu::FontList)
-                        }
-                        (_, activation::PDUTYPE2_PERSISTENT_KEY_LIST) => {
-                            Some(ClientActivationPdu::PersistentKeyList)
-                        }
-                        _ => None,
-                    };
-                    let shutdown = pdu.pdu_type2 == activation::PDUTYPE2_SHUTDOWN_REQUEST;
-                    self.typed_input(&pdu.detail);
-                    self.emit_ext(RdpExtensionEvent::ActivationPdu { pdu });
-                    if shutdown {
-                        if a.deny_shutdown_requests {
-                            self.send_share_data(activation::PDUTYPE2_SHUTDOWN_DENIED, &[])
-                                .await?;
-                            continue;
-                        }
-                        // The client is leaving: the persona's ending follows.
-                        return Ok(());
-                    }
-                    trigger
-                }
-                ClientSharePdu::Flow => None,
-                ClientSharePdu::Other { header } => {
-                    self.anomaly(
-                        "activation_pdu_type",
-                        format!("share control pduType 0x{:04x}", header.pdu_type),
-                        &plain,
-                    );
-                    None
-                }
-            };
-            let Some(trigger) = trigger else {
-                continue;
-            };
-            self.finalisation_steps(a, trigger, &channels).await?;
-            if trigger == a.complete_after && !self.summary.activated {
-                self.summary.activated = true;
-                self.emit_ext(RdpExtensionEvent::ActivationComplete { client_pdus: count });
-                if a.hold.is_none() {
-                    return Ok(());
+                } else {
+                    (rest, &[][..])
+                };
+                rest = after;
+                match self.share_pdu(a, &channels, one, count).await? {
+                    ShareOutcome::Next if !rest.is_empty() => {}
+                    ShareOutcome::Next | ShareOutcome::DropRest => break,
+                    ShareOutcome::Leave => return Ok(()),
                 }
             }
         }
+    }
+
+    /// A PDU arrived after the server stopped processing: over TLS that ends the connection.
+    fn check_deaf(&self) -> Flow<()> {
+        if self.stdsec.is_none() && !self.unkeyed {
+            return Err(Stop(DisconnectReason::Refused));
+        }
+        Ok(())
+    }
+
+    /// Something the server cannot use was met before the activation was complete.
+    fn met_bad_pdu(&mut self, a: &ActivationPersona) {
+        if a.reading.deaf_after_bad_pdu_before_activation && !self.summary.activated {
+            self.deaf = true;
+        }
+    }
+
+    /// One Share Control PDU of the activation phase, and what the server sends for it.
+    async fn share_pdu(
+        &mut self,
+        a: &ActivationPersona,
+        channels: &Channels,
+        plain: &[u8],
+        count: u32,
+    ) -> Flow<ShareOutcome> {
+        let bad = ViolationKind::BadActivationPdu;
+        let lenient = a.reading.ignore_bad_pdus;
+        if lenient && let Some(reason) = unusable_data_pdu(plain) {
+            self.anomaly("activation_pdu", reason.to_owned(), plain);
+            self.met_bad_pdu(a);
+            return Ok(ShareOutcome::DropRest);
+        }
+        let share = match activation::parse_client_share_pdu(plain) {
+            Ok(p) => p,
+            Err(e) if lenient => match short_font_list(plain) {
+                Some(p) => p,
+                None => {
+                    self.anomaly("activation_pdu", e.to_string(), plain);
+                    return Ok(ShareOutcome::Next);
+                }
+            },
+            Err(e) => return Err(self.violation(bad, e.to_string(), plain).await),
+        };
+        let trigger = match share {
+            ClientSharePdu::ConfirmActive(confirm) => {
+                if confirm.share_id != a.share_id {
+                    self.anomaly(
+                        "confirm_active_share_id",
+                        format!(
+                            "shareId 0x{:08x}, sent 0x{:08x}",
+                            confirm.share_id, a.share_id
+                        ),
+                        &[],
+                    );
+                }
+                for o in &confirm.oddities {
+                    self.anomaly("confirm_active", o.clone(), &[]);
+                }
+                self.fast_path_output = confirm
+                    .general
+                    .as_ref()
+                    .and_then(|g| g.extra_flags)
+                    .map_or(a.reading.assume_fast_path_output, |f| {
+                        f & FASTPATH_OUTPUT_SUPPORTED != 0
+                    });
+                self.emit_ext(RdpExtensionEvent::ConfirmActive { confirm });
+                Some(ClientActivationPdu::ConfirmActive)
+            }
+            ClientSharePdu::Data(pdu) => {
+                let values = &a.reading.font_list_values;
+                let trigger = match (&pdu.detail, pdu.pdu_type2) {
+                    (ClientDataDetail::Synchronize { .. }, _) => {
+                        Some(ClientActivationPdu::Synchronize)
+                    }
+                    (ClientDataDetail::Control { action, .. }, _)
+                        if *action == activation::CTRLACTION_COOPERATE =>
+                    {
+                        Some(ClientActivationPdu::ControlCooperate)
+                    }
+                    (ClientDataDetail::Control { action, .. }, _)
+                        if *action == activation::CTRLACTION_REQUEST_CONTROL =>
+                    {
+                        Some(ClientActivationPdu::ControlRequestControl)
+                    }
+                    (ClientDataDetail::FontList { list_flags, .. }, _)
+                        if if values.is_empty() {
+                            list_flags & a.font_list_flags == a.font_list_flags
+                        } else {
+                            values.contains(list_flags)
+                        } =>
+                    {
+                        Some(ClientActivationPdu::FontList)
+                    }
+                    (_, activation::PDUTYPE2_PERSISTENT_KEY_LIST) => {
+                        Some(ClientActivationPdu::PersistentKeyList)
+                    }
+                    _ => None,
+                };
+                let shutdown = pdu.pdu_type2 == activation::PDUTYPE2_SHUTDOWN_REQUEST;
+                self.typed_input(&pdu.detail);
+                self.emit_ext(RdpExtensionEvent::ActivationPdu { pdu });
+                if shutdown {
+                    if a.deny_shutdown_requests {
+                        self.send_share_data(activation::PDUTYPE2_SHUTDOWN_DENIED, &[])
+                            .await?;
+                        return Ok(ShareOutcome::Next);
+                    }
+                    // The client is leaving: the persona's ending follows.
+                    return Ok(ShareOutcome::Leave);
+                }
+                trigger
+            }
+            ClientSharePdu::Flow => None,
+            ClientSharePdu::Other { header } => {
+                self.anomaly(
+                    "activation_pdu_type",
+                    format!("share control pduType 0x{:04x}", header.pdu_type),
+                    plain,
+                );
+                None
+            }
+        };
+        let Some(trigger) = trigger else {
+            return Ok(ShareOutcome::Next);
+        };
+        self.finalisation_steps(a, trigger, channels).await?;
+        if trigger == a.complete_after && !self.summary.activated {
+            self.summary.activated = true;
+            self.emit_ext(RdpExtensionEvent::ActivationComplete { client_pdus: count });
+            if a.hold.is_none() {
+                return Ok(ShareOutcome::Leave);
+            }
+        }
+        Ok(ShareOutcome::Next)
     }
 
     /// Reassembles typed text and reports it when `ENTER` ends it.
@@ -2105,10 +2346,20 @@ impl Session {
         let ClientDataDetail::Input { events, .. } = detail else {
             return;
         };
+        let most = self.persona.limits.max_typed_credentials;
         for &event in events.iter().filter(|_| wanted) {
             let Some(mut fields) = self.typed.push(event) else {
                 continue;
             };
+            if self.typed_reported >= most {
+                if self.typed_reported == most {
+                    self.typed_reported = most.saturating_add(1);
+                    let detail = format!("{most} typed credentials reported; no more are");
+                    self.anomaly("typed_credentials_limit", detail, &[]);
+                }
+                continue;
+            }
+            self.typed_reported = self.typed_reported.saturating_add(1);
             let password = fields.pop().unwrap_or_default();
             // With one field only, the user name is the one the window started with.
             let username = fields
@@ -2151,15 +2402,22 @@ impl Session {
                             tile,
                             bytes_per_tile,
                             extra_bytes,
+                            tile_limit,
+                            beyond_value,
                         } => {
                             let tile = u32::from(tile.max(1));
-                            u32::from(desktop.width)
+                            let tiles = u32::from(desktop.width)
                                 .div_ceil(tile)
-                                .saturating_mul(u32::from(desktop.height).div_ceil(tile))
-                                .saturating_mul(bytes_per_tile)
-                                .saturating_add(extra_bytes)
-                                .to_le_bytes()
-                                .to_vec()
+                                .saturating_mul(u32::from(desktop.height).div_ceil(tile));
+                            if tile_limit.is_some_and(|limit| tiles >= limit) {
+                                beyond_value
+                            } else {
+                                tiles
+                                    .saturating_mul(bytes_per_tile)
+                                    .saturating_add(extra_bytes)
+                            }
+                            .to_le_bytes()
+                            .to_vec()
                         }
                     };
                     let start = usize::from(patch.offset);
@@ -2174,12 +2432,25 @@ impl Session {
 
     /// Sends a server Share Data PDU of type `pdu_type2`.
     async fn send_share_data(&mut self, pdu_type2: u8, payload: &[u8]) -> Flow<()> {
+        self.send_share_data_from(pdu_type2, payload, None).await
+    }
+
+    /// [`Self::send_share_data`] with another `pduSource` when `source` is given.
+    async fn send_share_data_from(
+        &mut self,
+        pdu_type2: u8,
+        payload: &[u8],
+        source: Option<u16>,
+    ) -> Flow<()> {
         let mut header = self.persona.mcs.share;
         let activation = self.persona.activation.as_ref();
         if activation.is_some_and(|a| a.source_is_user_channel)
             && let Some(c) = &self.channels
         {
             header.pdu_source = c.user;
+        }
+        if let Some(source) = source {
+            header.pdu_source = source;
         }
         let compressed = activation.is_some_and(|a| a.compressed_length_is_total);
         let mut pdu = rdp::encode_share_data(&header, pdu_type2, payload)
@@ -2198,7 +2469,18 @@ impl Session {
     async fn send_fast_path_update(&mut self, code: u8, data: &[u8]) -> Flow<()> {
         let size =
             u16::try_from(data.len()).map_err(|_| encode_failure(EncodeError("fast-path")))?;
-        let mut update = vec![code & 0x0F];
+        let compression = self
+            .persona
+            .activation
+            .as_ref()
+            .and_then(|a| a.fast_path_compression_flag)
+            .is_some_and(|f| self.client_info_flags & f != 0);
+        let mut update = if compression {
+            // FASTPATH_OUTPUT_COMPRESSION_USED, then compressionFlags 0: not compressed.
+            vec![(code & 0x0F) | 0x80, 0]
+        } else {
+            vec![code & 0x0F]
+        };
         update.extend_from_slice(&size.to_le_bytes());
         update.extend_from_slice(data);
         let persona = Arc::clone(&self.persona);
@@ -2266,6 +2548,16 @@ impl Session {
             header,
             length: body.len(),
         });
+        let least = persona_zero_events(&self.persona);
+        if (header >> 2) & 0x0F == 0 && plain.len() < usize::from(least) {
+            return Err(self
+                .violation(
+                    ViolationKind::BadActivationPdu,
+                    "fast-path input too short for its event count",
+                    &plain,
+                )
+                .await);
+        }
         // numEvents is in the header, or in a byte of its own when zero there.
         let (count, events) = match ((header >> 2) & 0x0F, plain.split_first()) {
             (0, Some((&n, rest))) => (n, rest),
@@ -2289,7 +2581,15 @@ impl Session {
                 });
             }
             Ok(_) => {}
-            Err(e) => self.anomaly("fast_path_input", e.to_string(), &plain),
+            Err(e) => {
+                self.anomaly("fast_path_input", e.to_string(), &plain);
+                let persona = Arc::clone(&self.persona);
+                if let Some(a) = persona.activation.as_ref()
+                    && input_runs_out(events, count)
+                {
+                    self.met_bad_pdu(a);
+                }
+            }
         }
         Ok(())
     }
@@ -2311,7 +2611,12 @@ impl Session {
             }
         };
         let low16 = |v: u32| u16::try_from(v & 0xFFFF).unwrap_or(u16::MAX);
-        for step in a.finalisation.iter().filter(|s| s.after == trigger) {
+        for (index, step) in a
+            .finalisation
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.after == trigger)
+        {
             let (pdu_type2, payload) = match &step.send {
                 ServerActivationPdu::Synchronize {
                     message_type,
@@ -2362,6 +2667,31 @@ impl Session {
                     };
                     (activation::PDUTYPE2_SAVE_SESSION_INFO, payload)
                 }
+                ServerActivationPdu::StaticChannel {
+                    channel,
+                    flags,
+                    data,
+                    once,
+                } => {
+                    if *once && self.sent_once.contains(&index) {
+                        continue;
+                    }
+                    let Some(id) = channel_named(channels, channel) else {
+                        continue;
+                    };
+                    if *once {
+                        self.sent_once.push(index);
+                    }
+                    let mut payload = u32::try_from(data.len())
+                        .map_err(|_| encode_failure(EncodeError("channel data")))?
+                        .to_le_bytes()
+                        .to_vec();
+                    payload.extend_from_slice(&flags.to_le_bytes());
+                    payload.extend_from_slice(data);
+                    let pdu = self.protect(&payload);
+                    self.send_on_channel(id, &pdu).await?;
+                    continue;
+                }
             };
             self.send_share_data(pdu_type2, &payload).await?;
         }
@@ -2399,36 +2729,129 @@ impl Session {
     }
 }
 
-/// Why the persona's rules refuse a Client Info PDU (`body` is the `TS_INFO_PACKET`).
-fn client_info_refusal(
-    rules: &crate::persona::ClientInfoRules,
-    flags: u32,
-    body: &[u8],
-) -> Option<String> {
-    if flags & rules.required_flags != rules.required_flags {
-        return Some(format!(
-            "flags 0x{flags:08x} lack some of 0x{:08x}",
-            rules.required_flags
-        ));
+/// How the persona's MCS reading applies to domain PDUs.
+fn domain_reading(reading: &crate::persona::McsReading) -> mcs::DomainReading {
+    mcs::DomainReading {
+        opaque_erect_domain: reading.opaque_erect_domain,
+        ignore_send_data_length: reading.ignore_send_data_length,
     }
-    // cbDomain, cbUserName, cbPassword, cbAlternateShell and cbWorkingDir follow the code
-    // page and the flags.
-    let counts = body.get(8..18)?;
-    counts
-        .chunks_exact(2)
-        .map(|c| {
-            u16::from_le_bytes([
-                c.first().copied().unwrap_or_default(),
-                c.get(1).copied().unwrap_or_default(),
-            ])
+}
+
+/// The id of the first assigned static channel called `name`.
+fn channel_named(channels: &Channels, name: &str) -> Option<u16> {
+    channels
+        .names
+        .iter()
+        .zip(&channels.statics)
+        .find(|(declared, _)| {
+            let end = declared
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(declared.len());
+            declared
+                .get(..end)
+                .is_some_and(|d| d.eq_ignore_ascii_case(name.as_bytes()))
         })
-        .find(|&n| n >= rules.max_field_bytes)
-        .map(|n| format!("a field of {n} bytes"))
+        .map(|(_, &id)| id)
 }
 
 /// A channel name NUL-terminated after one to seven characters.
 fn terminated_name(name: &[u8; 8]) -> bool {
     name.iter().position(|&b| b == 0).is_some_and(|end| end > 0)
+}
+
+/// What follows a Share Control PDU.
+enum ShareOutcome {
+    /// The next one of the request, if any.
+    Next,
+    /// Nothing more of this request is read.
+    DropRest,
+    /// The activation phase is over.
+    Leave,
+}
+
+fn persona_zero_events(persona: &RdpPersona) -> u16 {
+    persona
+        .activation
+        .as_ref()
+        .map_or(0, |a| a.reading.zero_events_min_len)
+}
+
+/// The first Share Control PDU of `data` by its `totalLength`, and what follows it; `None`
+/// when the length cannot be.
+fn share_pdu_of(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let length = usize::from(u16::from_le_bytes([*data.first()?, *data.get(1)?]));
+    if length < 6 {
+        return None;
+    }
+    Some((data.get(..length)?, data.get(length..)?))
+}
+
+/// Whether an event of fast-path input runs past the end of its PDU, reading an unknown
+/// `eventCode` as taking no bytes.
+fn input_runs_out(mut events: &[u8], count: u8) -> bool {
+    for _ in 0..count {
+        let Some((&header, rest)) = events.split_first() else {
+            return true;
+        };
+        let size = match header >> 5 {
+            0 => 1,
+            1 | 2 => 6,
+            4 => 2,
+            _ => 0,
+        };
+        let Some(after) = rest.get(size..) else {
+            return true;
+        };
+        events = after;
+    }
+    false
+}
+
+/// Why a Data PDU cannot be used at all: a cut Share Data Header, compression, or a
+/// `compressedLength` beyond `uncompressedLength`.
+fn unusable_data_pdu(pdu: &[u8]) -> Option<&'static str> {
+    let word = |at: usize| {
+        Some(u16::from_le_bytes([
+            *pdu.get(at)?,
+            *pdu.get(at.checked_add(1)?)?,
+        ]))
+    };
+    if word(2)? & 0x000F != activation::PDUTYPE_DATA {
+        return None;
+    }
+    let (Some(uncompressed), Some(&compressed_type), Some(compressed)) =
+        (word(12), pdu.get(15), word(16))
+    else {
+        return Some("a data PDU with a short header");
+    };
+    if compressed_type != 0 {
+        return Some("a compressed data PDU");
+    }
+    (compressed > uncompressed).then_some("compressedLength beyond uncompressedLength")
+}
+
+/// A Font List that stops after `listFlags`, without `entrySize`.
+fn short_font_list(pdu: &[u8]) -> Option<ClientSharePdu> {
+    if pdu.len() != 24 || *pdu.get(14)? != activation::PDUTYPE2_FONTLIST {
+        return None;
+    }
+    let mut full = pdu.to_vec();
+    full.extend_from_slice(&[0, 0]);
+    activation::parse_client_share_pdu(&full).ok()
+}
+
+/// `TS_MONITOR_LAYOUT_PDU` data.
+fn monitor_layout_payload(monitors: &[Monitor]) -> Vec<u8> {
+    let count = u32::try_from(monitors.len()).unwrap_or(u32::MAX);
+    let mut out = count.to_le_bytes().to_vec();
+    for m in monitors {
+        for v in [m.left, m.top, m.right, m.bottom] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&m.primary.to_le_bytes());
+    }
+    out
 }
 
 /// Why `pdu`, the `count`th of the domain sequence, breaks its rules.
@@ -2437,6 +2860,7 @@ fn sequence_error(
     count: u32,
     pdu: &DomainPdu<'_>,
     data: &[u8],
+    reading: &crate::persona::McsReading,
 ) -> Option<&'static str> {
     if sequence.ordered {
         let in_place = match count {
@@ -2455,7 +2879,18 @@ fn sequence_error(
         // The PDUs without optional fields: one byte of choice, and for Erect Domain two
         // integers of one length byte and one value byte.
         let length = match pdu {
+            DomainPdu::ErectDomainRequest { .. }
+                if reading.opaque_erect_domain && data.first().is_some_and(|b| b & 0x02 != 0) =>
+            {
+                7
+            }
             DomainPdu::ErectDomainRequest { .. } => 5,
+            DomainPdu::AttachUserRequest
+                if reading.option_octets_set_user_id
+                    && data.first().is_some_and(|b| b & 0x02 != 0) =>
+            {
+                3
+            }
             DomainPdu::AttachUserRequest => 1,
             _ => return None,
         };

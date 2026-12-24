@@ -80,6 +80,41 @@ pub struct ClientInfoRules {
     /// Byte counts of domain, user name, password, alternate shell and working directory
     /// must be below this.
     pub max_field_bytes: u16,
+    /// How the five strings are checked. `None`: not at all.
+    #[serde(default)]
+    pub strings: Option<StringRules>,
+    /// Read the extended info packet only under a flag, and refuse a short one. `None`: read
+    /// whenever bytes remain.
+    #[serde(default)]
+    pub extended: Option<ExtendedInfoRules>,
+}
+
+/// Checks of the five strings of the info packet, read one after another: each takes its
+/// count rounded down to whole UTF-16 units, then a terminator. The password is skipped by
+/// its count, unchecked, unless the client asks for automatic logon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StringRules {
+    /// Longest string in UTF-8 bytes.
+    pub max_utf8_bytes: u16,
+    /// A terminator that is not zero is refused.
+    pub check_terminators: bool,
+}
+
+/// When the extended info packet is read and what it must hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtendedInfoRules {
+    /// Bit of `flags` under which it is read; without it what follows the strings is not
+    /// looked at.
+    pub flag: u32,
+    /// Largest `cbClientAddress`.
+    pub max_client_address_len: u16,
+    /// Largest `cbClientDir`.
+    pub max_client_dir_len: u16,
+    /// Bytes required after the client directory (time zone, session id, performance
+    /// flags).
+    pub fixed_len: u16,
 }
 
 /// Byte strings written as hexadecimal text in persona documents.
@@ -434,6 +469,39 @@ pub struct McsPersona {
     /// User channel of a client that sent no `CS_NET`. `None`: [`Self::user_channel`].
     #[serde(default)]
     pub user_channel_without_client_network: Option<u16>,
+    /// Where the server does not read a client's MCS traffic as the specifications say.
+    #[serde(default)]
+    pub reading: McsReading,
+}
+
+/// Where a server reads a client's MCS traffic less strictly than T.125 and X.224 require
+/// (or, for `max_user_data_len`, more strictly). The default reads it as they say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McsReading {
+    /// The `EOT` octet of an X.224 Data TPDU is not looked at.
+    #[serde(default)]
+    pub ignore_x224_eot: bool,
+    /// The `userData` length of a Send Data Request is not used: the data is the rest of
+    /// the packet (a fragmented length is still refused).
+    #[serde(default)]
+    pub ignore_send_data_length: bool,
+    /// The two integers of an Erect Domain Request are not decoded: any four octets follow
+    /// the choice, and two more when bit 0x02 of the choice is set.
+    #[serde(default)]
+    pub opaque_erect_domain: bool,
+    /// In the Connect Initial, the domain selectors, `upwardFlag` and the three
+    /// `DomainParameters` are stepped over by their declared lengths, whatever is in them,
+    /// and a BER length may have any number of octets.
+    #[serde(default)]
+    pub skip_domain_parameters: bool,
+    /// Largest `userData` of a Connect Initial.
+    #[serde(default)]
+    pub max_user_data_len: Option<u16>,
+    /// The two octets of a `nonStandard` parameter (bit 0x02 of the choice) of Erect Domain
+    /// or Attach User become the user channel's id (less 1001).
+    #[serde(default)]
+    pub option_octets_set_user_id: bool,
 }
 
 fn yes() -> bool {
@@ -474,6 +542,45 @@ pub struct ClientDataRules {
     /// (`limit_exceeded`) instead of ignoring the rest.
     #[serde(default)]
     pub refuse_excess_channels: bool,
+    /// Take the fields of the client data blocks by offset, as some servers do, and let
+    /// what is found there decide the desktop, colour depth, channels and refusals. `None`:
+    /// each block is read within its own length, as [MS-RDPBCGR] 2.2.1.3 says.
+    #[serde(default)]
+    pub by_offset: Option<ByOffsetRules>,
+}
+
+/// Reading client data blocks by offset. A fixed field is read from the start of its block
+/// to the end of `userData`, so a block shorter than what is read takes the bytes of the
+/// next one; a block that repeats is processed again (channels are added again).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ByOffsetRules {
+    /// Bytes `CS_CORE` needs after its header, else the connection is refused. The optional
+    /// fields after it are read while `userData` lasts.
+    pub core_min_length: u16,
+    /// Bytes `CS_SECURITY` needs after its header.
+    pub security_min_length: u16,
+    /// The colour depth is the last of these that was given: `colorDepth` (4 or 8),
+    /// `postBeta2ColorDepth`, `highColorDepth` as it is, then 32 when a 32-bit session is
+    /// wanted and supported; zero when none was.
+    pub last_color_depth_wins: bool,
+    /// `CS_MONITOR` and `CS_MONITOR_EX`; `None`: they are not looked at.
+    #[serde(default)]
+    pub monitors: Option<MonitorRules>,
+}
+
+/// What a `CS_MONITOR` block must satisfy. Its bounding rectangle is the desktop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MonitorRules {
+    /// A `monitorCount` of this value or more is refused.
+    pub count_limit: u8,
+    /// Smallest desktop width and height, in pixels.
+    pub min_desktop: u16,
+    /// Largest desktop width and height, in pixels.
+    pub max_desktop: u16,
+    /// The `monitorAttributeSize` `CS_MONITOR_EX` must declare.
+    pub attribute_size: u32,
 }
 
 impl Default for ClientDataRules {
@@ -487,6 +594,7 @@ impl Default for ClientDataRules {
             min_length_after_domain: 0,
             require_terminated_channel_names: false,
             refuse_excess_channels: false,
+            by_offset: None,
         }
     }
 }
@@ -545,6 +653,9 @@ pub struct ServerCorePersona {
     pub version: u32,
     /// Echo the client's `requestedProtocols`.
     pub echo_requested_protocols: bool,
+    /// Echo them only to a client whose Connection Request carried an `RDP_NEG_REQ`.
+    #[serde(default)]
+    pub echo_only_if_negotiated: bool,
     /// `earlyCapabilityFlags` (written only when the protocols are echoed).
     pub early_capability_flags: Option<u32>,
 }
@@ -653,6 +764,13 @@ pub struct LimitsPersona {
     /// Bytes read then, at most.
     #[serde(default = "default_close_grace_bytes")]
     pub close_grace_bytes: u64,
+    /// Credentials reported from typed text per connection, at most.
+    #[serde(default = "default_max_typed_credentials")]
+    pub max_typed_credentials: u32,
+}
+
+fn default_max_typed_credentials() -> u32 {
+    32
 }
 
 fn default_close_grace_ms() -> u64 {
@@ -1136,6 +1254,70 @@ pub struct ActivationPersona {
     /// Stay connected once the activation is complete. `None`: the ending follows at once.
     #[serde(default)]
     pub hold: Option<HoldPersona>,
+    /// Where the server reads what follows the Demand Active PDU less strictly than the
+    /// default, which refuses anything it cannot read.
+    #[serde(default)]
+    pub reading: ActivationReading,
+    /// A Monitor Layout PDU sent after the Demand Active PDU to a client that sent
+    /// `CS_MONITOR` ([`ClientDataRules::by_offset`]) and set the flag.
+    #[serde(default)]
+    pub monitor_layout: Option<MonitorLayoutPersona>,
+    /// With one of these bits in the Client Info `flags`, fast-path updates carry the
+    /// compression octet (the data is sent uncompressed).
+    #[serde(default)]
+    pub fast_path_compression_flag: Option<u32>,
+}
+
+/// How a server reads the client PDUs after its Demand Active PDU.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivationReading {
+    /// Data on a channel that was not assigned is ignored instead of being refused.
+    #[serde(default)]
+    pub ignore_unknown_channels: bool,
+    /// Every Share Control PDU of a Send Data Request is read, one after the other by its
+    /// `totalLength`.
+    #[serde(default)]
+    pub several_share_pdus: bool,
+    /// A PDU that cannot be used is ignored: a Data PDU with a short header, compression or
+    /// an impossible `compressedLength` ends the reading of its request; a short Confirm
+    /// Active or body is passed over.
+    #[serde(default)]
+    pub ignore_bad_pdus: bool,
+    /// A Font List counts only with one of these `listFlags` (empty: `font_list_flags`).
+    #[serde(default)]
+    pub font_list_values: Vec<u16>,
+    /// A first octet other than the TPKT version begins a fast-path PDU, whatever its
+    /// action bits; a length shorter than its header leaves an empty PDU.
+    #[serde(default)]
+    pub any_first_octet_is_fast_path: bool,
+    /// Bytes a fast-path PDU whose header says zero events needs after the header (or the
+    /// signature), else it is refused.
+    #[serde(default)]
+    pub zero_events_min_len: u16,
+    /// Fast-path output is used until a Confirm Active PDU says the client cannot.
+    #[serde(default)]
+    pub assume_fast_path_output: bool,
+    /// Before the activation is complete, a fast-path PDU that declares fewer bytes than
+    /// this (header included) is refused.
+    #[serde(default)]
+    pub fast_path_min_len_before_activation: u16,
+    /// After a data PDU or fast-path input it cannot use before the activation is complete,
+    /// the server processes nothing more: over TLS it closes at the next PDU, else it keeps
+    /// reading without answering.
+    #[serde(default)]
+    pub deaf_after_bad_pdu_before_activation: bool,
+}
+
+/// `TS_MONITOR_LAYOUT_PDU` ([MS-RDPBCGR] 2.2.12.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MonitorLayoutPersona {
+    /// `earlyCapabilityFlags` bit of the client that asks for the PDU.
+    pub client_early_capability_flag: u16,
+    pub pdu_type2: u8,
+    /// `pduSource` of the PDU.
+    pub pdu_source: u16,
 }
 
 /// A connected session without graphics: the client's input is read and recorded.
@@ -1189,6 +1371,14 @@ impl ActivationPersona {
             {
                 return err("raw finalisation payload too large");
             }
+            if let ServerActivationPdu::StaticChannel { channel, data, .. } = &step.send
+                && (data.len() > 1600 || channel.is_empty() || channel.len() > 7)
+            {
+                return err("static channel step: name of 1 to 7 bytes, at most 1600 data bytes");
+            }
+        }
+        if self.reading.font_list_values.len() > 16 {
+            return err("too many font_list_values");
         }
         Ok(())
     }
@@ -1244,6 +1434,11 @@ pub enum PatchValue {
         tile: u16,
         bytes_per_tile: u32,
         extra_bytes: u32,
+        /// With this many tiles or more, `beyond_value` is written instead.
+        #[serde(default)]
+        tile_limit: Option<u32>,
+        #[serde(default)]
+        beyond_value: u32,
     },
 }
 
@@ -1327,6 +1522,19 @@ pub enum ServerActivationPdu {
     /// The update synchronize that tells the client graphics follow: a fast-path update
     /// when the client's Confirm Active allows fast-path output, else an Update PDU.
     UpdateSynchronize,
+    /// Data sent on a static virtual channel the client declared (nothing when it did not),
+    /// behind its `CHANNEL_PDU_HEADER` ([MS-RDPBCGR] 2.2.6.1.1).
+    StaticChannel {
+        /// Channel name, compared without regard to ASCII case.
+        channel: String,
+        /// `flags` of the channel header.
+        flags: u32,
+        #[serde(with = "hex_bytes")]
+        data: Vec<u8>,
+        /// Sent only the first time its trigger arrives.
+        #[serde(default)]
+        once: bool,
+    },
     /// Any other data PDU, verbatim (for example a Save Session Info PDU).
     Raw {
         pdu_type2: u8,

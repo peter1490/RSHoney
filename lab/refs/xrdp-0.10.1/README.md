@@ -41,14 +41,15 @@ lab/refs/xrdp-0.10.1/capture/run.sh [OUT_DIR] [--only group,group]
 ```
 
 `run.sh` starts the stack fresh, runs `capture/capture.py` from a client container
-(`client/Dockerfile`: FreeRDP 3 and nmap of the same snapshot, and a scripted client in Python,
-`capture/rdp.py`) on the lab network, keeps the server's logs, versions, settings and RDP key
-pair, and takes the stack down. A full run takes about a quarter of an hour, most of it in the
-`timeouts` and `activation` groups. After a full run (or with `GATEWAY_ONLY=1`) it also points
-nmap and FreeRDP at 127.0.0.1:18250 and writes `gateway.json`.
+(`client/Dockerfile`: FreeRDP 3, rdesktop and nmap of the same snapshot, and a scripted client
+in Python, `capture/rdp.py`) on the lab network, keeps the server's logs, versions, settings and
+RDP key pair, and takes the stack down. A full run takes about half an hour, most of it in the
+`activation` and `timeouts` groups. After a full run (or with `GATEWAY_ONLY=1`) it also points
+nmap, FreeRDP and rdesktop at 127.0.0.1:18250 and writes `gateway.json`. The client image is
+built once; after a change to `client/Dockerfile`, remove `rsh-proto-rdp-capture:1` first.
 
 Groups: `negotiation`, `malformed`, `tls`, `full`, `mcs`, `domain`, `short`, `security`,
-`logon`, `demand`, `activation`, `timeouts`, `freerdp`, `nmap`.
+`logon`, `demand`, `activation`, `timeouts`, `freerdp`, `rdesktop`, `nmap`.
 
 Probe sets: `lab/corpus/rdp/`. The persona compiled from these captures, with its conversations
 and provenance, is in `crates/rsh-proto-rdp/tests/fixtures/captured-xrdp-0.10.1/`.

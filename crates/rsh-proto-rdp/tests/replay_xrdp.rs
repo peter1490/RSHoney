@@ -21,10 +21,11 @@ use rsh_base::{
     AuthDecision, AuthPolicy, BoxFuture, CapturedCredential, CapturedSecret, ConnInfo, Env,
     TestEnv, TlsUpgrader, TokenExchangeFactory,
 };
+use rsh_proto_rdp::persona::ServerActivationPdu;
 use rsh_proto_rdp::{
     CredentialSource, RdpEvent, RdpExtensionEvent, RdpHandler, RdpPersona, serve_connection,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 const DIR: &str = "tests/fixtures/captured-xrdp-0.10.1";
@@ -297,8 +298,8 @@ async fn replays_every_captured_conversation() {
         failures.join("\n")
     );
     println!("replayed {replayed} conversations, {compared} server messages compared");
-    assert!(replayed >= 250, "replayed only {replayed}");
-    assert!(compared >= 900, "compared only {compared}");
+    assert!(replayed >= 460, "replayed only {replayed}");
+    assert!(compared >= 2700, "compared only {compared}");
 }
 
 fn scenario(all: &[Value], id: &str) -> Value {
@@ -358,6 +359,22 @@ async fn reports_the_credentials_the_captured_client_sent() {
         &credentials(&all, "logon-autologon-wrong").await,
         info("jsmith", "", "Summer2026!"),
     );
+    // rdesktop's Erect Domain Request, which is not two PER integers.
+    has(
+        &credentials(&all, "dom-tls-erect-rdesktop-logon").await,
+        info("jsmith", "", "Summer2026!"),
+    );
+    // The server refuses the packet after its five strings: they are reported all the same.
+    for id in [
+        "logon-tls-info-winkey-no-extended",
+        "logon-rdp-info-winkey-no-extended",
+        "logon-tls-info-bad-terminator",
+    ] {
+        has(
+            &credentials(&all, id).await,
+            info("jsmith", "", "Summer2026!"),
+        );
+    }
     has(
         &credentials(&all, "logon-autologon-domain").await,
         info("jsmith", "NWT", "Summer2026!"),
@@ -377,6 +394,41 @@ async fn reports_the_credentials_the_captured_client_sent() {
         &credentials(&all, "act-typing-fastpath").await,
         typed("js", "a"),
     );
+}
+
+/// A client that types a name and a password for ever does not grow the report for ever.
+#[tokio::test(start_paused = true)]
+async fn typed_credentials_are_bounded() {
+    let all = scenarios();
+    let mut s = scenario(&all, "act-typing-fastpath");
+    // Fast-path input of four events: "a" pressed and released, ENTER pressed and released.
+    let pdu = json!({ "c": "100a001e011e001c011c" });
+    let log = s["log"].as_array_mut().unwrap();
+    log.extend(std::iter::repeat_n(pdu, 200));
+    let persona = persona_for("xrdp");
+    let most = persona.limits.max_typed_credentials as usize;
+    let (_, events) = replay_as(&s, persona).await.unwrap();
+    let events = events.events.lock().unwrap();
+    let typed = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                RdpEvent::Credential {
+                    source: CredentialSource::LoginWindow,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(typed, most);
+    let notices = events
+        .iter()
+        .filter(
+            |e| matches!(e, RdpEvent::Anomaly { kind, .. } if kind == "typed_credentials_limit"),
+        )
+        .count();
+    assert_eq!(notices, 1);
 }
 
 /// A scenario, what the change breaks, and the change.
@@ -404,6 +456,109 @@ async fn a_wrong_persona_fails_the_replay() {
         }),
         ("short-tls-no-core", "the deferred length check", |p| {
             p.mcs.client_data.min_length_after_domain = 0;
+        }),
+        (
+            "dom-tls-erect-rdesktop-logon",
+            "erect domain decoding",
+            |p| {
+                p.mcs.reading.opaque_erect_domain = false;
+            },
+        ),
+        ("dom-tls-erect-option-bit", "client-chosen user id", |p| {
+            p.mcs.reading.option_octets_set_user_id = false;
+        }),
+        ("dom-tls-eot-zero", "EOT reading", |p| {
+            p.mcs.reading.ignore_x224_eot = false;
+        }),
+        (
+            "mcs-tls-read-params-empty",
+            "domain parameter reading",
+            |p| {
+                p.mcs.reading.skip_domain_parameters = false;
+            },
+        ),
+        ("mcs-tls-read-userdata-18k", "userData limit", |p| {
+            p.mcs.reading.max_user_data_len = None;
+        }),
+        ("mcs-tls-read-net-twice", "client data reading", |p| {
+            p.mcs.client_data.by_offset = None;
+        }),
+        ("caps-tls-monitor-layout", "monitor layout PDU", |p| {
+            p.activation.as_mut().unwrap().monitor_layout = None;
+        }),
+        ("caps-tls-monitors-above-left", "monitor rules", |p| {
+            let rules = p.mcs.client_data.by_offset.as_mut().unwrap();
+            rules.monitors = None;
+        }),
+        (
+            "logon-tls-info-winkey-no-extended",
+            "extended info flag",
+            |p| {
+                p.client_info.as_mut().unwrap().extended = None;
+            },
+        ),
+        ("logon-tls-info-utf8-overflow", "string checks", |p| {
+            p.client_info.as_mut().unwrap().strings = None;
+        }),
+        ("act-tls-drdynvc", "channel capability request", |p| {
+            let a = p.activation.as_mut().unwrap();
+            a.finalisation
+                .retain(|s| !matches!(s.send, ServerActivationPdu::StaticChannel { .. }));
+        }),
+        ("act-tls-compression", "compression octet", |p| {
+            p.activation.as_mut().unwrap().fast_path_compression_flag = None;
+        }),
+        (
+            "odd-tls-after-unassigned-channel",
+            "unknown channel rule",
+            |p| {
+                let a = p.activation.as_mut().unwrap();
+                a.reading.ignore_unknown_channels = false;
+            },
+        ),
+        ("odd-tls-after-two-share-pdus", "share PDU reading", |p| {
+            p.activation.as_mut().unwrap().reading.several_share_pdus = false;
+        }),
+        ("odd-tls-after-font-list-flags-6", "font list values", |p| {
+            let a = p.activation.as_mut().unwrap();
+            a.reading.font_list_values.clear();
+        }),
+        ("odd-tls-before-compressed-type", "deafness", |p| {
+            let a = p.activation.as_mut().unwrap();
+            a.reading.deaf_after_bad_pdu_before_activation = false;
+        }),
+        (
+            "odd-tls-before-tpkt-version-4",
+            "short fast-path rule",
+            |p| {
+                let a = p.activation.as_mut().unwrap();
+                a.reading.fast_path_min_len_before_activation = 0;
+            },
+        ),
+        (
+            "full-rdp-no-neg-request",
+            "server core without a negotiation",
+            |p| {
+                p.mcs.core.echo_only_if_negotiated = false;
+            },
+        ),
+        (
+            "logon-send-data-wrong-length",
+            "send data length rule",
+            |p| {
+                p.mcs.reading.ignore_send_data_length = false;
+            },
+        ),
+        (
+            "odd-tls-before-fast-path-no-events",
+            "empty fast-path rule",
+            |p| {
+                let a = p.activation.as_mut().unwrap();
+                a.reading.zero_events_min_len = 0;
+            },
+        ),
+        ("odd-tls-after-control-cut", "bad PDU rule", |p| {
+            p.activation.as_mut().unwrap().reading.ignore_bad_pdus = false;
         }),
     ];
     for (id, what, apply) in changes {

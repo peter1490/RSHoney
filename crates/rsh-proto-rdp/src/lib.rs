@@ -39,6 +39,7 @@ pub mod events;
 mod io;
 mod nla;
 pub mod persona;
+mod reading;
 pub mod reconnect;
 pub mod sealing;
 pub mod stdsec;

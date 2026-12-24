@@ -101,11 +101,11 @@ pub struct MemoryReconnectStore;  // ::new(capacity).with_per_source(n): one coo
 | `negotiation` | `response_flags`, `failure_flags` and `rules`, an ordered list where the first match wins. Each rule is `when: {all_of, any_of, none_of, only_standard_security, request_flags_all}` with `then: {action: select, protocol, flags?} \| {action: fail, code} \| {action: disconnect}`. Also `otherwise` and `without_negotiation_request`. The protocols are `rdp` (standard security), `ssl`, `hybrid`, `hybrid_ex`, `rdstls` and `rdsaad`; all but `rdsaad` can be selected. Selecting `rdp` for a client that sent no `RDP_NEG_REQ` sends a Connection Confirm without `RDP_NEG_RSP`. |
 | `credssp` | `server_version` (2–6), `reply_version` (`server` or `negotiated`), `min_client_version`, `accept_raw_ntlm`, `accept_spnego`, `error_code_client_versions`, and `encoding: {length_form: minimal\|long2, error_code: signed\|unsigned}`. Failure behaviour is `on_unsupported_version`, `on_unsupported_mechanism`, `on_rejected_account`, `on_token_failure`, `on_binding_failure` and `on_bad_credentials`, each `{error_code: u32 \| null}`. With `null`, the server disconnects without sending a code. |
 | `early_user_authorization` | `accepted_result`. |
-| `mcs` | `result` and `called_connect_id`. `domain_parameters` holds the 8 T.125 values. `ber_length_form`. `gcc` covers the response fields: `{node_id, tag, result, h221_key, connect_pdu_length?}`. `block_order` lists `core`, `security`, `network`, `message_channel` and `multitransport`. `core: {version, echo_requested_protocols, early_capability_flags?}`. `security: {encryption_method, encryption_level}`, which must be 0/0 (enhanced security; standard security has its own section). `network: {io_channel_id, pad_odd_channel_count, max_static_channels}`. Also `message_channel`, `multitransport_flags?` and `user_channel` (`{mode: after_channels}` or `{mode: fixed, value}`). Then `server_initiator`, `attach_user_result`, `join_unknown_channel_result`, and `share`, which holds the Share Data header fields including `uncompressed_length` (`total_length`, `payload` or `fixed`). |
+| `mcs` | `result` and `called_connect_id`. `domain_parameters` holds the 8 T.125 values. `ber_length_form`. `gcc` covers the response fields: `{node_id, tag, result, h221_key, connect_pdu_length?}`. `block_order` lists `core`, `security`, `network`, `message_channel` and `multitransport`. `core: {version, echo_requested_protocols, echo_only_if_negotiated?, early_capability_flags?}`. `security: {encryption_method, encryption_level}`, which must be 0/0 (enhanced security; standard security has its own section). `network: {io_channel_id, pad_odd_channel_count, max_static_channels}`. Also `message_channel`, `multitransport_flags?` and `user_channel` (`{mode: after_channels}` or `{mode: fixed, value}`). Then `server_initiator`, `attach_user_result`, `join_unknown_channel_result`, and `share`, which holds the Share Data header fields including `uncompressed_length` (`total_length`, `payload` or `fixed`). |
 | `licensing` | `{mode: error_alert, security_flags, security_flags_hi, preamble_flags, error_code, state_transition, blob_type}` or `{mode: skip}`. |
 | `endings` | `accepted` and `rejected`, each `{error_info?, disconnect_reason?}`. |
 | `timeouts` | In milliseconds: `connection_request_ms`, `tls_handshake_ms`, `credssp_message_ms`, `mcs_message_ms`, `session_total_ms`, `hang_ms`, `shutdown_ms`. |
-| `limits` | `max_credssp_message_len`, `max_credssp_rounds`, `max_mcs_pdus`, `max_rdstls_field_len` (default 4096), `close_grace_ms` (default 2000) and `close_grace_bytes` (default 262144), for [a client that leaves](#a-client-that-leaves). |
+| `limits` | `max_credssp_message_len`, `max_credssp_rounds`, `max_mcs_pdus`, `max_rdstls_field_len` (default 4096), `close_grace_ms` (default 2000) and `close_grace_bytes` (default 262144), for [a client that leaves](#a-client-that-leaves), and `max_typed_credentials` (default 32) per connection, after which one `typed_credentials_limit` anomaly is reported. |
 | `standard_security` | Optional, required when a rule selects `rdp`: `method_preference` (`[2, 8, 1]`-style list of `0x01`/`0x02`/`0x08`, or `[0x10]`), `encryption_level` (0–3; 4 is FIPS and goes with `0x10` only), `use_ext_encryption_methods`, `server_certificate` (hex, sent verbatim: proprietary or X.509 chain), `private_key: {modulus, private_exponent}` (big-endian hex; checked against a proprietary certificate), `secure_checksum`, `low_level_server_header` (flags or null), `license_encryption` (`never`, `always`, `when_client_requests`). |
 | `rdstls` | Optional, required when a rule selects `rdstls`: `version`, `supported_versions`, `accepted_result`, `rejected_result`, `close_after_rejection`. |
 | `activation` | Optional: `only_when_accepted`, `share_id`, `pdu_source`, `source_descriptor` (hex), `pad2_octets`, `capability_sets: [{capability_type, data (hex)}]`, `session_id`, `finalisation: [{after, send}]` where `after` is `confirm_active`, `synchronize`, `control_cooperate`, `control_request_control`, `persistent_key_list` or `font_list` and `send` is `{pdu: synchronize, message_type, target_user}`, `{pdu: control, action, grant_id, control_id}`, `{pdu: font_map, ...}`, `{pdu: auto_reconnect_cookie, first_logon_id}` (sent only to an accepted session, and only with a store) or `{pdu: raw, pdu_type2, payload}` (ids are `{mode: fixed, value}`, `user_channel`, `server_initiator` or `io_channel`); `complete_after`, `max_client_pdus`. |
@@ -125,14 +125,19 @@ pub struct MemoryReconnectStore;  // ::new(capacity).with_per_source(n): one coo
 | `mcs.client_data` | strict | What a Connect Initial must satisfy: `require_h221_key`, `require_core`, `check_selected_protocol` (all `true`), `lenient_connect_initial`, `gcc_header_skip: {bytes, min_length}`, `min_length_after_domain`, `require_terminated_channel_names`, `refuse_excess_channels`. |
 | `mcs.domain_sequence` | all `false` | `ordered`, `refuse_trailing_bytes`, `exact_joins`, `confirm_assigned_initiator`. |
 | `mcs.indications_from_user_channel`, `mcs.user_channel_without_client_network` | `false`, none | The sender of server data; the user channel when the client sent no network block. |
-| `client_info` | none | `{required_flags, max_field_bytes}`: refuse other Client Info PDUs (still reported). |
+| `mcs.client_data.by_offset` | none | `{core_min_length, security_min_length, last_color_depth_wins, monitors?}`: take the client data fields by offset, past the end of a short block, every repeated block processed again; the desktop, colour depth, channels and refusals follow from this. `monitors: {count_limit, min_desktop, max_desktop, attribute_size}` makes the bounding rectangle of `CS_MONITOR` the desktop and checks `CS_MONITOR_EX`. Telemetry still reports each block by its own length. |
+| `mcs.reading` | all `false`, none | Where the server reads MCS traffic unlike T.125 and X.224: `ignore_x224_eot`, `ignore_send_data_length`, `opaque_erect_domain` (the two integers are not decoded), `skip_domain_parameters` (Connect Initial fields stepped over by length), `option_octets_set_user_id` (with bit 2 of the first octet of Erect Domain or Attach User, two more octets are read and become the user id) and `max_user_data_len`. |
+| `client_info` | none | `{required_flags, max_field_bytes}`: refuse other Client Info PDUs. `strings: {max_utf8_bytes, check_terminators}` checks the five strings; `extended: {flag, max_client_address_len, max_client_dir_len, fixed_len}` reads the extended packet only under `flag` and refuses a short one. A refused PDU whose five strings are whole is reported all the same. |
 | `client_disconnect_reply` | none | Answer a client's Disconnect Provider Ultimatum with one. |
 | `standard_security.announce_without_common_method`, `.tolerate_unencrypted_client`, `.client_mac_unsalted` | `false` | Announce a method the client did not offer; accept unencrypted PDUs and a missing Security Exchange; verify MACs as unsalted even when the client salts them. |
 | `activation.source_is_user_channel`, `.compressed_length_is_total`, `.deny_shutdown_requests`, `.font_list_flags` | `false`, `false`, `false`, 0 | Share header details; answer a Shutdown Request with Shutdown Denied; `listFlags` bits a Font List needs to count. |
-| `activation.capability_sets[].patches`, `.client_info_flags` | none | `[{offset, value}]` writes a value of this client into the set (`{from: user_channel \| desktop_width \| desktop_height \| color_depth \| tiled_screen_bytes}`); send the set only when Client Info has one of these flags. |
+| `activation.capability_sets[].patches`, `.client_info_flags` | none | `[{offset, value}]` writes a value of this client into the set (`{from: user_channel \| desktop_width \| desktop_height \| color_depth \| tiled_screen_bytes}`; the last takes `tile_limit` and `beyond_value` for huge desktops); send the set only when Client Info has one of these flags. |
+| `activation.reading` | all off | How odd PDUs after the Demand Active are read: `ignore_unknown_channels`, `several_share_pdus`, `ignore_bad_pdus`, `font_list_values`, `any_first_octet_is_fast_path`, `zero_events_min_len`, `assume_fast_path_output`, `fast_path_min_len_before_activation`, `deaf_after_bad_pdu_before_activation`. |
+| `activation.monitor_layout` | none | `{client_early_capability_flag, pdu_type2, pdu_source}`: a Monitor Layout PDU after the Demand Active. |
+| `activation.fast_path_compression_flag` | none | With this Client Info flag, fast-path updates carry the (uncompressed) compression octet. |
 | `activation.hold` | none | `{idle_ms, max_client_pdus}`: stay connected after `complete_after`. |
 | `activation.capture_typed_credentials` | `false` | Report typed text as `login_window` credentials. |
-| `activation.finalisation[].send` | | New `{pdu: update_synchronize}`: fast-path when the client supports it, else a slow Update PDU. |
+| `activation.finalisation[].send` | | New `{pdu: update_synchronize}`: fast-path when the client supports it, else a slow Update PDU. New `{pdu: static_channel, channel, flags, data, once}`: data on a static channel the client declared (name compared without case). |
 
 ## A client that leaves
 
@@ -178,22 +183,27 @@ The following is verified against a real client or the specification:
   closes without a TLS alert. This engine closes without an alert too, and echoes nothing.
 - The derivations follow 5.3.5, 5.3.6 and 5.3.7; section 4 publishes no vector for them (`stdsec::tests::ms_rdpbcgr_section_4_known_answers` checks the RSA step and the certificate), so the FreeRDP runs are the evidence.
 
-- **xrdp 0.10.1** (`tests/replay_xrdp.rs`): 318 conversations captured from the lab reference
-  (negotiation and its failures, malformed framing, TLS refusals, MCS and GCC variations, the
-  domain sequence, standard security with and without a Security Exchange, Client Info
-  variants, capability sets for 19 kinds of client, the finalisation, shutdown, disconnects,
-  typing) are replayed and every server byte is compared, the ciphertext of standard security
-  included (the captured server random is replayed). Not compared: the TLS handshake and its
-  alerts (`tls-1.0-only`, `tls-1.1-only` are skipped), and the login window's graphics.
-- **FreeRDP 3.15.0 and nmap 7.95** (`tests/interop_xrdp.rs`): eight FreeRDP command lines and
-  nmap's `rdp-enum-encryption`, `rdp-ntlm-info` and `-sV` give the same verdict, exit status and
-  lines against this engine with rustls as against the reference.
+- **xrdp 0.10.1** (`tests/replay_xrdp.rs`): 466 conversations captured from the lab reference
+  (negotiation and its failures, malformed framing, TLS refusals, Connect Initial and GCC
+  variations with monitor layouts, the domain sequence and Erect Domain forms, standard
+  security with and without a Security Exchange, Client Info variants, capability sets,
+  the finalisation with dynamic channels and compression, odd PDUs before and after it,
+  shutdown, disconnects, typing) are replayed and every server byte is compared, the
+  ciphertext of standard security included (the captured server random is replayed). Not
+  compared: the TLS handshake and its alerts (`tls-1.0-only`, `tls-1.1-only` are skipped;
+  see below), and the login window's graphics.
+- **FreeRDP 3.15.0, rdesktop 1.9.0 and nmap 7.95** (`tests/interop_xrdp.rs`): eight FreeRDP
+  command lines, rdesktop and nmap's `rdp-enum-encryption`, `rdp-ntlm-info` and `-sV` give
+  the same verdict, exit status and lines against this engine with rustls as against the
+  reference, and for FreeRDP and rdesktop the server's records up to the update synchronize
+  and the channel data after it are the same (lengths only under standard security).
 - **`lab/corpus/rdp`** (79 probes, nmap's service probes among them), run by hand with
   `rsh-lab capture`, `analyze` and `diff` against the reference and `serve_persona`: 78 probes
-  answer the same bytes. The six probes that carry the server random need more than two
-  reference repetitions for the analysis to see all of it (6 of 6 with 12). The one difference
-  is `tls-finalisation`: the engine's answer is, byte for byte, the start of xrdp's, which then
-  draws its login window (43 more PDUs). Response times were not compared.
+  answer the same bytes. Four of those carry the server random (`std-channel-join`,
+  `std-info-without-exchange`, `join-before-attach`, `data-before-attach`), which two reference
+  repetitions do not always expose in full; against a reference of 12 repetitions they match.
+  The one difference is `tls-finalisation`: the engine's answer is, byte for byte, the start of
+  xrdp's, which then draws its login window (43 more PDUs). Response times were not compared.
 
 The following is not verified and is assumed:
 - Every value in the illustrative fixtures beyond the spec examples is a placeholder, not a capture: flags, failure codes, CredSSP version, server core version, error-info codes, licence choice, capability sets, certificates, timeouts and violation reactions. The fixtures are named `illustrative-*` and marked `UNVERIFIED`. Before exposure, build personas from captures of pinned Windows builds.
@@ -229,7 +239,7 @@ docker build -t rsh-proto-rdp-rdstls:1 tests/docker/rdstls
 | `interop_freerdp`, `interop_freerdp_stdsec`, `interop_freerdp_rdstls` | The real-client tests described above. |
 | `replay_xrdp` | The captured xrdp conversations, the credentials they reported, and a check that a wrong persona fails the replay. |
 | `proptest_xrdp` | Arbitrary and mutated captured input to the parsers and personas added for xrdp, the held session included. |
-| `interop_xrdp` | FreeRDP and nmap against the captured persona. Needs the lab client image (`lab/refs/xrdp-0.10.1/capture/run.sh` builds `rsh-proto-rdp-capture:1`) and Docker host networking; prints `SKIPPED` without them. |
+| `interop_xrdp` | FreeRDP, rdesktop and nmap against the captured persona. Needs the lab client image (`lab/refs/xrdp-0.10.1/capture/run.sh` builds `rsh-proto-rdp-capture:1`) and Docker host networking; prints `SKIPPED` without them. |
 
 `cargo run --example serve_persona -- PERSONA.yaml [ADDRESS]` serves a persona for comparisons by hand.
 
@@ -244,6 +254,14 @@ docker build -t rsh-proto-rdp-rdstls:1 tests/docker/rdstls
 - Keystrokes are read with the US layout whatever the client's keyboard layout.
 - xrdp: no TLS persona is compiled (version, ciphers, certificate, alerts belong to the TLS
   layer); what follows a successful login (session, channels) was not captured.
+- xrdp: after a TLS handshake that fails (TLS 1.0 or 1.1), the reference sends its alert and
+  then a Disconnect Provider Ultimatum in clear (`tls-1.0-only`, `tls-1.1-only`, raw bytes in
+  `transcripts.json`). This engine sends nothing after the upgrader fails: `TlsUpgrader`
+  consumes the stream and does not give it back.
+- The data on a virtual channel is not read: a client's answer to the `drdynvc` capability
+  request is ignored, and nothing else is ever sent on a channel.
+- A client data block read by offset (`by_offset`) decides the server's answer; the
+  `client_data` event still reports each block parsed within its own length.
 - Auto-reconnect cookies are not refreshed during a session and do not expire ([MS-RDPBCGR] 1.3.1.5 has them replaced hourly); how long a store keeps them is its own affair. The only fast-path server output is the update-synchronize PDU, whose FIPS form is untested.
 - The RDSTLS redirection password blob is recorded, not decrypted.
 - Kerberos session security for `pubKeyAuth`: a handler can supply one through `session_security`. The default covers NTLM only.

@@ -266,10 +266,14 @@ def capture_negotiation():
 # ------------------------------------------------------------------------------ malformed
 
 
-def client_hello():
+def client_hello(only=None):
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
+    if only is not None:
+        ctx.set_ciphers("ALL:@SECLEVEL=0")
+        ctx.minimum_version = only
+        ctx.maximum_version = only
     incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
     obj = ctx.wrap_bio(incoming, outgoing)
     try:
@@ -368,10 +372,16 @@ def capture_tls():
     run("tls-zeros", garbage)
     run("tls-default", lambda w: w.tls())
     run("tls-1.2-only", lambda w: w.tls(maximum=ssl.TLSVersion.TLSv1_2))
-    run("tls-1.1-only", lambda w: w.tls(minimum=ssl.TLSVersion.TLSv1_1, maximum=ssl.TLSVersion.TLSv1_1,
-                                        ciphers="ALL:@SECLEVEL=0"))
-    run("tls-1.0-only", lambda w: w.tls(minimum=ssl.TLSVersion.TLSv1, maximum=ssl.TLSVersion.TLSv1,
-                                        ciphers="ALL:@SECLEVEL=0"))
+    # Versions the server refuses: the ClientHello is sent as raw bytes, so that the alert
+    # and what follows it are recorded as they are.
+    def refused_hello(version):
+        def after(w):
+            w.send(client_hello(version))
+            w.drain(quiet=2, overall=4)
+        return after
+
+    run("tls-1.1-only", refused_hello(ssl.TLSVersion.TLSv1_1))
+    run("tls-1.0-only", refused_hello(ssl.TLSVersion.TLSv1))
     run("tls-hello-after-rdp", hello_after_rdp, value=0)
 
 
@@ -417,9 +427,9 @@ class Session:
             self.std = rdp.StandardSecurity(sec)
         return self
 
-    def domain(self, joins=None, exchange=True):
+    def domain(self, joins=None, exchange=True, erect=None):
         w = self.w
-        w.send(rdp.erect_domain())
+        w.send(erect or rdp.erect_domain())
         w.send(rdp.attach_user())
         confirm = w.recv(5)
         if confirm is None or confirm[7] != 0x2E:
@@ -539,6 +549,19 @@ def capture_full():
                     "method": s.std.method if s.std else 0}
         scenario(sid, "full", target, go)
 
+    # A Connection Request with no RDP_NEG_REQ at all: the server core block is shorter.
+    def no_request(w):
+        s = Session(w, rdp.Client(), 0, variable=b"").connect()
+        s.client_info()
+        s.licence()
+        s.demand_active()
+        s.activate()
+        w.send(rdp.disconnect_provider_ultimatum(3))
+        w.drain(quiet=1.5, overall=3)
+        return {"server_random": s.std.server_random.hex() if s.std else None,
+                "client_random": s.std.client_random.hex() if s.std else None}
+    scenario("full-rdp-no-neg-request", "full", MAIN, no_request)
+
 
 # ------------------------------------------------------------------------------ MCS
 
@@ -625,6 +648,82 @@ def capture_mcs():
                 w.send(data)
                 w.drain(quiet=2, overall=4)
             scenario(f"mcs-{label}-bad-{name}", "mcs", MAIN, go)
+    capture_connect_reading()
+
+
+def capture_connect_reading():
+    """Connect Initials that show which parts the server looks at, and how."""
+    C = rdp.Client
+
+    def with_blocks(make, **kw):
+        c = C(server_selected_protocol=1, **kw)
+        c.blocks = make(c)
+        return c
+
+    def extra(*blocks):
+        return C(server_selected_protocol=1, extra_blocks=list(blocks))
+
+    two = [(0, 0, 1023, 767, 1), (1024, 0, 2047, 767, 0)]
+    mon, monex, raw = rdp.monitor_block, rdp.monitor_extension_block, rdp.block
+
+    def padded(client, n):
+        return rdp.conference_create_request(client) + bytes(n)
+
+    plain = C(server_selected_protocol=1)
+    cases = [
+        ("params-empty", {"parameters": [b"\x30\x00"] * 3}),
+        ("params-garbage", {"parameters": [b"\x30\x04abcd"] * 3}),
+        ("params-short", {"parameters": [rdp.domain_parameters(34, 2)] * 3}),
+        ("selectors-empty", {"selectors": (b"", b"")}),
+        ("selectors-long", {"selectors": (b"a" * 200, b"b" * 130)}),
+        ("upward-two-bytes", {"upward": b"\xff\xff"}),
+        ("upward-empty", {"upward": b""}),
+        ("userdata-15k", {"gcc": padded(plain, 14000)}),
+        ("userdata-18k", {"gcc": padded(plain, 17000)}),
+        ("ber-length-5", {"outer": lambda b: b"\x7f\x65\x85\x00" + struct.pack(">I", len(b)) + b}),
+        ("ber-length-3", {"outer": lambda b: b"\x7f\x65\x83\x00" + struct.pack(">H", len(b)) + b}),
+        ("net-twice", {"client": with_blocks(lambda c: [c.core(), c.security(), c.network(), c.network()])}),
+        ("net-count-beyond", {"client": with_blocks(lambda c: [
+            c.core(), c.security(), raw(0xC003, struct.pack("<I", 4) + b"rdpdr\0\0\0" + bytes(4))])}),
+        ("net-short", {"client": with_blocks(lambda c: [c.core(), c.security(), raw(0xC003, b"\x01")])}),
+        ("security-short", {"client": with_blocks(lambda c: [c.core(), raw(0xC002, b"\x01\x00"), c.network()])}),
+        ("security-4-bytes", {"client": with_blocks(lambda c: [
+            c.core(), raw(0xC002, b"\x03\x00\x00\x00"), c.network()])}),
+        ("core-short", {"client": with_blocks(lambda c: [
+            raw(0xC001, c.core()[4:80]), c.security(), c.network()])}),
+        ("cluster-empty", {"client": with_blocks(lambda c: [
+            c.core(), raw(0xC004, b""), c.security(), c.network()])}),
+        ("message-channel-empty", {"client": extra(raw(0xC006, b""))}),
+        ("monitor-flags-1", {"client": extra(mon(two, flags=1))}),
+        ("monitor-count-20", {"client": extra(mon(two, count=20))}),
+        ("monitor-count-16", {"client": extra(mon(two * 8))}),
+        ("monitor-count-15", {"client": extra(mon(two * 7 + two[:1]))}),
+        ("monitor-count-3-of-2", {"client": extra(mon(two, count=3))}),
+        ("monitor-none", {"client": extra(mon([]))}),
+        ("monitor-empty-block", {"client": extra(raw(0xC005, b""))}),
+        ("monitor-too-small", {"client": extra(mon([(0, 0, 198, 599, 1)]))}),
+        ("monitor-200x200", {"client": extra(mon([(0, 0, 199, 199, 1)]))}),
+        ("monitor-ex-alone", {"client": extra(monex(1))}),
+        ("monitor-ex-size-24", {"client": extra(mon(two), monex(2, size=24))}),
+        ("monitor-ex-count-1", {"client": extra(mon(two), monex(1))}),
+        ("monitor-ex-flags-1", {"client": extra(mon(two), monex(2, flags=1))}),
+    ]
+    for name, kw in cases:
+        client = kw.pop("client", None) or plain
+
+        def go(w):
+            Session(w, client, 1).open()
+            w.send(rdp.connect_initial(client, **kw))
+            w.drain(quiet=1.5, overall=3)
+        scenario(f"mcs-tls-read-{name}", "mcs", MAIN, go)
+    # Under Standard RDP Security the blocks are read the same way.
+    for name, client in [("monitor-flags-1", C(extra_blocks=[mon(two, flags=1)])),
+                         ("net-twice", C(blocks=[C().core(), C().security(), C().network(), C().network()]))]:
+        def go(w):
+            Session(w, client, 0).open()
+            w.send(rdp.connect_initial(client))
+            w.drain(quiet=1.5, overall=3)
+        scenario(f"mcs-rdp-read-{name}", "mcs", MAIN, go)
 
 
 # ------------------------------------------------------------------------------ domain
@@ -702,6 +801,46 @@ def capture_domain():
         run(f"dom-{label}-info-one-join", join_then_info(lambda s: [s.io]), protocols)
         run(f"dom-{label}-info-extra-join", join_then_info(lambda s: [s.user, s.io] + s.channels + [1010]), protocols)
     run("dom-tls-no-channels", join_with(lambda s: [s.user, s.io]), 1, rdp.Client(channels=None))
+    capture_erect_forms()
+
+
+def capture_erect_forms():
+    """Erect Domain Requests that are not the two integers in PER, and a zero EOT."""
+    forms = [
+        ("rdesktop", b"\x04\x00\x01\x00\x01"),
+        ("odd-lengths", b"\x04\x05\x06\x07\x08"),
+        ("zeros", b"\x04\x00\x00\x00\x00"),
+        ("two-octet-values", b"\x04\x02\x00\x01\x02\x00\x01"),
+        ("option-bit", b"\x06\x01\x00\x01\x00\xaa\xbb"),
+        ("option-bit-short", b"\x06\x01\x00\x01\x00"),
+        ("three-octets", b"\x04\x01\x00\x01"),
+    ]
+    for protocols, label in [(1, "tls"), (0, "rdp")]:
+        for name, body in forms:
+            def go(w):
+                s = Session(w, rdp.Client(), protocols).open().connect_initial()
+                w.send(rdp.tpkt(rdp.data_tpdu(body)))
+                w.send(rdp.attach_user())
+                w.drain(quiet=1.2, overall=3)
+            scenario(f"dom-{label}-erect-{name}", "domain", MAIN, go)
+
+        def whole(w):
+            s = Session(w, rdp.Client(), protocols).open().connect_initial()
+            s.domain(erect=rdp.tpkt(rdp.data_tpdu(b"\x04\x00\x01\x00\x01")))
+            s.client_info(flags=rdp.INFO_NORMAL | rdp.INFO_AUTOLOGON, password=WRONG)
+            s.licence()
+            s.demand_active()
+            s.activate()
+            return {"server_random": s.std.server_random.hex() if s.std else None,
+                    "client_random": s.std.client_random.hex() if s.std else None}
+        scenario(f"dom-{label}-erect-rdesktop-logon", "domain", MAIN, whole)
+
+        def eot_zero(w):
+            Session(w, rdp.Client(), protocols).open().connect_initial()
+            w.send(rdp.erect_domain())
+            w.send(rdp.tpkt(b"\x02\xf0\x00\x28"))
+            w.drain(quiet=1.2, overall=3)
+        scenario(f"dom-{label}-eot-zero", "domain", MAIN, eot_zero)
 
 
 def capture_short_data():
@@ -838,6 +977,52 @@ def capture_logon():
             w.drain(quiet=1.5, overall=3)
         scenario(f"logon-{name}", "logon", MAIN, go)
 
+    def raw_info(flags, fields=("", USER, WRONG, "", ""), term=b"\0\0", ext=b"", lens=None):
+        raw = [f.encode("utf-16-le") for f in fields]
+        counts = lens or [len(r) for r in raw]
+        return struct.pack("<II5H", 0, flags, *counts) + b"".join(r + term for r in raw) + ext
+
+    full = rdp.client_info()[len(rdp.client_info(extended=False)):]
+    winkey = rdp.INFO_NORMAL | rdp.INFO_ENABLEWINDOWSKEY
+    long_address = struct.pack("<HH", 2, 200) + bytes(200) + full[4 + 26:]
+    shapes = [
+        ("winkey-no-extended", raw_info(winkey)),
+        ("winkey-extended", raw_info(winkey, ext=full)),
+        ("winkey-cut-time-zone", raw_info(winkey, ext=full[:120])),
+        ("winkey-long-address", raw_info(winkey, ext=long_address)),
+        ("garbage-extended", raw_info(rdp.INFO_NORMAL, ext=b"\xff" * 7)),
+        ("cut-extended", raw_info(rdp.INFO_NORMAL, ext=full[:60])),
+        ("bad-terminator", raw_info(rdp.INFO_NORMAL, term=b"AA")),
+        ("missing-terminator", raw_info(rdp.INFO_NORMAL)[:-2]),
+        ("odd-length", raw_info(rdp.INFO_NORMAL, fields=("", "", "", "", ""), lens=[0, 3, 0, 0, 0],
+                                ext=b"abcabcabcabc")),
+        ("user-255", raw_info(rdp.INFO_NORMAL, fields=("", "u" * 255, "", "", ""))),
+        ("user-256", raw_info(rdp.INFO_NORMAL, fields=("", "u" * 256, "", "", ""))),
+        ("long-directory", raw_info(rdp.INFO_NORMAL, fields=("", "u", "", "", "d" * 300))),
+        ("utf8-overflow", raw_info(rdp.INFO_NORMAL, fields=("", "\u20ac" * 200, "", "", ""))),
+        ("surrogates", raw_info(rdp.INFO_NORMAL, fields=("", "a\U0001f600b", "p", "", ""))),
+    ]
+    for name, payload in shapes:
+        for protocols, label in [(1, "tls"), (0, "rdp")]:
+            if label == "rdp" and name not in ("winkey-no-extended", "winkey-extended", "bad-terminator"):
+                continue
+
+            def go(w):
+                s = Session(w, rdp.Client(), protocols).connect()
+                s.send_secured(0x0040, payload)
+                w.drain(quiet=1.5, overall=3)
+                return {"server_random": s.std.server_random.hex() if s.std else None,
+                        "client_random": s.std.client_random.hex() if s.std else None}
+            scenario(f"logon-{label}-info-{name}", "logon", MAIN, go)
+
+    def wrong_length(w):
+        s = Session(w, rdp.Client(), 1).connect()
+        data = struct.pack("<HH", 0x40, 0) + rdp.client_info(user=USER, password=WRONG)
+        head = b"\x64" + struct.pack(">HHB", s.user - 1001, s.io, 0x70)
+        w.send(rdp.tpkt(rdp.data_tpdu(head + b"\x05" + data)))
+        w.drain(quiet=1.5, overall=3)
+    scenario("logon-send-data-wrong-length", "logon", MAIN, wrong_length)
+
     info_only("no-info-flag", lambda s: struct.pack("<HH", 0, 0) + rdp.client_info(user=USER))
     info_only("truncated", lambda s: struct.pack("<HH", 0x40, 0) + rdp.client_info(user=USER)[:20])
     info_only("header-only", lambda s: struct.pack("<HH", 0x40, 0))
@@ -850,6 +1035,7 @@ def capture_logon():
 def demand_variants():
     C = rdp.Client
     want32 = {"high_color_depth": 24, "supported_color_depths": 0x000F, "early_capability_flags": 0x0003}
+    two = [(0, 0, 1023, 767, 1), (1024, 0, 2047, 767, 0)]
     return [
         ("1024x768x16", C(), {}),
         ("800x600x16", C(width=800, height=600), {}),
@@ -860,8 +1046,29 @@ def demand_variants():
         ("1280x1024x24", C(width=1280, height=1024, high_color_depth=24), {}),
         ("1366x768x32", C(width=1366, height=768, **want32), {}),
         ("odd-1001x601", C(width=1001, height=601), {}),
-        ("monitor-layout", C(early_capability_flags=0x0041), {}),
-        ("dynvc-gfx", C(width=1920, height=1080, **dict(want32, early_capability_flags=0x012F)), {}),
+        ("monitor-layout", C(early_capability_flags=0x0041, extra_blocks=[rdp.monitor_block(two)]), {}),
+        ("dynvc-gfx", C(width=1920, height=1080, channels=["rdpdr", "drdynvc", "cliprdr"],
+                        **dict(want32, early_capability_flags=0x012F)), {}),
+        ("monitors-no-layout-pdu", C(extra_blocks=[rdp.monitor_block(two)]), {}),
+        ("monitors-ex", C(early_capability_flags=0x0041,
+                          extra_blocks=[rdp.monitor_block(two), rdp.monitor_extension_block(2)]), {}),
+        ("monitor-one", C(early_capability_flags=0x0041,
+                          extra_blocks=[rdp.monitor_block([(0, 0, 1919, 1079, 1)])]), {}),
+        ("monitors-above-left", C(early_capability_flags=0x0041, extra_blocks=[
+            rdp.monitor_block([(0, 0, 1279, 1023, 1), (-800, -600, -1, -1, 0)])]), {}),
+        ("monitors-no-primary", C(early_capability_flags=0x0041, extra_blocks=[
+            rdp.monitor_block([(0, 0, 1023, 767, 0), (1024, 0, 2047, 767, 0)])]), {}),
+        ("monitors-two-primaries", C(early_capability_flags=0x0041, extra_blocks=[
+            rdp.monitor_block([(1024, 0, 2047, 767, 1), (0, 0, 1023, 767, 1)])]), {}),
+        ("core-128-bytes", C(core_bytes=128), {}),
+        ("core-130-bytes", C(core_bytes=130), {}),
+        ("core-131-bytes", C(core_bytes=131), {}),
+        ("core-137-bytes", C(core_bytes=137, high_color_depth=24), {}),
+        ("core-138-bytes", C(core_bytes=138, high_color_depth=24), {}),
+        ("high-color-0", C(high_color_depth=0), {}),
+        ("size-0x0", C(width=0, height=0), {}),
+        ("size-65535x65535", C(width=65535, height=65535), {}),
+        ("size-8192x8192", C(width=8192, height=8192), {}),
         ("rail", C(), {"flags": rdp.INFO_NORMAL | rdp.INFO_RAIL}),
         ("compression", C(), {"flags": rdp.INFO_NORMAL | rdp.INFO_COMPRESSION | 0x0200}),
         ("no-channels", C(channels=None), {}),
@@ -873,7 +1080,7 @@ def demand_variants():
 def capture_demand():
     for name, client, info in demand_variants():
         for protocols, label in [(1, "tls"), (0, "rdp")]:
-            if label == "rdp" and name not in ("1024x768x16", "1920x1080x32", "no-channels"):
+            if label == "rdp" and name not in ("1024x768x16", "1920x1080x32", "no-channels", "monitor-layout"):
                 continue
 
             def go(w):
@@ -1008,6 +1215,123 @@ def capture_activation():
     run("act-unknown-pdu", unknown)
     run("act-idle-90s", idle)
     run("act-demand-idle-90s", demand_idle)
+    capture_finalisation_variants()
+    capture_odd_activation()
+
+
+def capture_finalisation_variants():
+    """The finalisation of clients with dynamic channels or bulk compression."""
+    dynvc = ["rdpdr", "drdynvc", "cliprdr"]
+    compression = rdp.INFO_NORMAL | rdp.INFO_COMPRESSION | 0x0200
+    cases = [
+        ("drdynvc", dynvc, rdp.INFO_NORMAL),
+        ("drdynvc-upper", ["DRDYNVC"], rdp.INFO_NORMAL),
+        ("drdynvc-twice", ["drdynvc", "drdynvc"], rdp.INFO_NORMAL),
+        ("compression", None, compression),
+        ("compression-drdynvc", dynvc, compression),
+    ]
+    for protocols, label in [(1, "tls"), (0, "rdp")]:
+        for name, channels, flags in cases:
+            def go(w):
+                client = rdp.Client(channels=channels) if channels else rdp.Client()
+                s = Session(w, client, protocols).connect()
+                s.client_info(flags=flags)
+                s.licence()
+                s.demand_active()
+                s.activate()
+                return {"server_random": s.std.server_random.hex() if s.std else None,
+                        "client_random": s.std.client_random.hex() if s.std else None}
+            scenario(f"act-{label}-{name}", "activation", MAIN, go)
+
+    def font_twice(w):
+        s = Session(w, rdp.Client(channels=dynvc), 1).connect()
+        s.client_info()
+        s.licence()
+        s.demand_active()
+        s.activate()
+        s.send_share(rdp.font_list(s.user, s.share_id))
+        s.collect(quiet=2.0, overall=8, keep=12)
+    scenario("act-tls-drdynvc-font-twice", "activation", MAIN, font_twice)
+
+
+def capture_odd_activation():
+    """PDUs after the Demand Active that a client would not send, before and after the
+    finalisation."""
+    def shutdown(s):
+        return rdp.shutdown_request(s.user, s.share_id)
+
+    def raw_share(s, body, kind=7):
+        return rdp.share_control(kind, s.user, body)
+
+    def data_header(s, uncompressed, pdu_type2, compressed_type, compressed_length, payload=b""):
+        return raw_share(s, struct.pack("<IBBHBBH", s.share_id, 0, 1, uncompressed, pdu_type2,
+                                        compressed_type, compressed_length) + payload)
+
+    def channel_data(w, s, channel):
+        w.send(rdp.send_data_request(s.user, channel, b"\x04\0\0\0\x03\0\0\0abcd"))
+
+    def then_shutdown(send):
+        def fn(w, s):
+            send(w, s)
+            s.collect(quiet=0.8, overall=3)
+            s.send_share(shutdown(s))
+        return fn
+
+    def send_data(s, length, data):
+        head = b"\x64" + struct.pack(">HHB", s.user - 1001, s.io, 0x70)
+        return rdp.tpkt(rdp.data_tpdu(head + length + data))
+
+    cases = [
+        ("unassigned-channel", then_shutdown(lambda w, s: channel_data(w, s, 1100))),
+        ("low-channel", then_shutdown(lambda w, s: channel_data(w, s, 1001))),
+        ("compressed-type", then_shutdown(lambda w, s: s.send_share(
+            data_header(s, 8, 31, 0x21, 8, b"\1\0\xea\3")))),
+        ("compressed-longer", then_shutdown(lambda w, s: s.send_share(data_header(s, 8, 36, 0, 99)))),
+        ("two-share-pdus", lambda w, s: s.send_share(shutdown(s) + shutdown(s))),
+        ("share-length-short", lambda w, s: s.send_share(struct.pack("<HHH", 5, 0x17, s.user) + b"abcdefgh")),
+        ("share-length-long", lambda w, s: s.send_share(struct.pack("<HHH", 500, 0x17, s.user) + b"abcdefgh")),
+        ("data-header-cut", then_shutdown(lambda w, s: s.send_share(raw_share(s, b"abcd")))),
+        ("control-cut", then_shutdown(lambda w, s: s.send_share(
+            rdp.share_data(s.user, s.share_id, 20, b"\1\0")))),
+        ("synchronize-empty", then_shutdown(lambda w, s: s.send_share(
+            rdp.share_data(s.user, s.share_id, 31, b"")))),
+        ("font-list-6-bytes", lambda w, s: s.send_share(
+            rdp.share_data(s.user, s.share_id, 39, b"\0\0\0\0\3\0"))),
+        ("font-list-flags-6", lambda w, s: s.send_share(rdp.font_list(s.user, s.share_id, 6))),
+        ("confirm-cut", then_shutdown(lambda w, s: s.send_share(raw_share(s, b"abcd", kind=3)))),
+        ("fast-path-unknown-code", then_shutdown(lambda w, s: w.send(b"\x04\x04\xe0\x00"))),
+        ("fast-path-no-events", then_shutdown(lambda w, s: w.send(b"\x00\x04\x00\x00"))),
+        ("fast-path-action-bits", then_shutdown(lambda w, s: w.send(b"\x05\x04\x00\x1e"))),
+        ("fast-path-cut-event", then_shutdown(lambda w, s: w.send(b"\x08\x04\x00\x1e"))),
+        ("eot-zero", lambda w, s: w.send(rdp.tpkt(
+            b"\x02\xf0\x00" + rdp.send_data_request(s.user, s.io, shutdown(s))[7:]))),
+        ("tpkt-version-4", lambda w, s: w.send(
+            b"\x04" + rdp.send_data_request(s.user, s.io, shutdown(s))[1:])),
+        ("send-data-wrong-length", lambda w, s: w.send(send_data(s, b"\x05", shutdown(s)))),
+        ("short-user-data", then_shutdown(lambda w, s: w.send(rdp.send_data_request(s.user, s.io, b"ab")))),
+    ]
+    # Under Standard RDP Security the share PDUs are encrypted, so the cases that build the
+    # record by hand are kept to TLS.
+    standard = ("compressed-type", "data-header-cut", "fast-path-cut-event", "control-cut")
+    for when, activated in (("before", False), ("after", True)):
+        for name, fn in cases:
+            for protocols, label in [(1, "tls"), (0, "rdp")]:
+                if label == "rdp" and name not in standard:
+                    continue
+
+                def go(w):
+                    s = Session(w, rdp.Client(), protocols).connect()
+                    s.client_info()
+                    s.licence()
+                    s.demand_active()
+                    if activated:
+                        s.activate(after_font=False)
+                        s.collect(quiet=1.0, overall=4)
+                    fn(w, s)
+                    s.collect(quiet=1.2, overall=4)
+                    return {"server_random": s.std.server_random.hex() if s.std else None,
+                            "client_random": s.std.client_random.hex() if s.std else None}
+                scenario(f"odd-{label}-{when}-{name}", "activation", MAIN, go)
 
 
 # ------------------------------------------------------------------------------ timeouts
@@ -1234,6 +1558,41 @@ def capture_freerdp(target, port=PORT, relay=True):
             add(f"freerdp-{name}", "freerdp", target, [], freerdp=result)
 
 
+def rdesktop(address, args, seconds=12):
+    """rdesktop under Xvfb, accepting the server's certificate. It stays at the login window
+    until the time is up."""
+    home = tempfile.mkdtemp()
+    status = os.path.join(home, "status")
+    command = ["xvfb-run", "-a", "-s", "-screen 0 1280x1024x24",
+               "sh", "-c", 'echo yes | timeout "$0" rdesktop "$@"; echo $? >"$STATUS"', str(seconds),
+               "-g", "1024x768"] + args + [address]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=seconds + 30,
+                          env=dict(os.environ, HOME=home, STATUS=status))
+    try:
+        with open(status) as f:
+            code = int(f.read())
+    except (OSError, ValueError):
+        code = done.returncode
+    lines = [line.rstrip() for line in (done.stdout + done.stderr).splitlines()]
+    return {"args": args, "exit": code, "output": lines[:80]}
+
+
+def capture_rdesktop(target, port=PORT, relay=True):
+    args = ["-u", USER, "-p", WRONG]
+    name = "tls-wrong"
+    if relay:
+        r = Relay(target, port)
+        try:
+            result = rdesktop(f"127.0.0.1:{r.port}", args)
+        finally:
+            time.sleep(0.5)
+            r.stop()
+        add(f"rdesktop-{name}", "rdesktop", target, r.log, rdesktop=result, connections=r.connections)
+    else:
+        result = rdesktop(f"{target}:{port}", args)
+        add(f"rdesktop-{name}", "rdesktop", target, [], rdesktop=result)
+
+
 def capture_nmap(targets, port=PORT):
     for target in targets:
         for name, args in [
@@ -1263,6 +1622,7 @@ GROUPS = {
     "activation": capture_activation,
     "timeouts": capture_timeouts,
     "freerdp": lambda: capture_freerdp(MAIN),
+    "rdesktop": lambda: capture_rdesktop(MAIN),
     "nmap": lambda: capture_nmap([MAIN] + VARIANTS),
 }
 
@@ -1277,6 +1637,7 @@ def main():
         host, port = args.target.rsplit(":", 1)
         capture_nmap([host], int(port))
         capture_freerdp(host, int(port))
+        capture_rdesktop(host, int(port))
     else:
         for name in (args.only.split(",") if args.only else GROUPS):
             started = time.monotonic()

@@ -113,6 +113,8 @@ class Client:
         self.core_length = "full"  # or "short": stops after imeFileName
         self.h221 = b"Duca"
         self.blocks = None  # explicit block list, in order
+        self.core_bytes = None  # CS_CORE body cut to this many bytes
+        self.extra_blocks = []  # after CS_NET
         self.__dict__.update(kw)
 
     def core(self):
@@ -145,6 +147,8 @@ class Client:
                 0,
                 self.server_selected_protocol,
             )
+        if self.core_bytes is not None:
+            body = body[: self.core_bytes]
         return block(0xC001, body)
 
     def security(self):
@@ -165,7 +169,20 @@ class Client:
         out = self.core() + self.cluster() + self.security()
         if self.channels is not None:
             out += self.network()
-        return out
+        return out + b"".join(self.extra_blocks)
+
+
+def monitor_block(monitors, flags=0, count=None):
+    """CS_MONITOR: (left, top, right, bottom, is_primary) each."""
+    count = len(monitors) if count is None else count
+    body = struct.pack("<II", flags, count)
+    return block(0xC005, body + b"".join(struct.pack("<iiiiI", *m) for m in monitors))
+
+
+def monitor_extension_block(count, flags=0, size=20):
+    """CS_MONITOR_EX: physical width, height, orientation and two scale factors each."""
+    body = struct.pack("<III", flags, size, count)
+    return block(0xC008, body + struct.pack("<IIIII", 500, 300, 0, 100, 100) * count)
 
 
 def conference_create_request(client, user_data=None):
@@ -176,18 +193,25 @@ def conference_create_request(client, user_data=None):
     return b"\x00\x05\x00\x14\x7c\x00\x01" + per_length(len(connect_pdu)) + connect_pdu
 
 
-def connect_initial(client, gcc=None, tag=b"\x7f\x65"):
+def connect_initial(client, gcc=None, tag=b"\x7f\x65", selectors=(b"\x01", b"\x01"), upward=b"\xff",
+                    parameters=None, outer=None):
+    """MCS Connect Initial. `parameters` are the three encoded DomainParameters; `outer`
+    encodes the whole body instead of the tag and a minimal length."""
     gcc = conference_create_request(client) if gcc is None else gcc
+    if parameters is None:
+        parameters = [
+            domain_parameters(34, 2, 0, 1, 0, 1, 65535, 2),
+            domain_parameters(1, 1, 1, 1, 0, 1, 1056, 2),
+            domain_parameters(65535, 64535, 65535, 1, 0, 1, 65535, 2),
+        ]
     body = (
-        ber(b"\x04", b"\x01")
-        + ber(b"\x04", b"\x01")
-        + ber(b"\x01", b"\xff")
-        + domain_parameters(34, 2, 0, 1, 0, 1, 65535, 2)
-        + domain_parameters(1, 1, 1, 1, 0, 1, 1056, 2)
-        + domain_parameters(65535, 64535, 65535, 1, 0, 1, 65535, 2)
+        ber(b"\x04", selectors[0])
+        + ber(b"\x04", selectors[1])
+        + ber(b"\x01", upward)
+        + b"".join(parameters)
         + ber(b"\x04", gcc)
     )
-    return tpkt(data_tpdu(ber(tag, body)))
+    return tpkt(data_tpdu(outer(body) if outer else ber(tag, body)))
 
 
 def parse_connect_response(pdu):

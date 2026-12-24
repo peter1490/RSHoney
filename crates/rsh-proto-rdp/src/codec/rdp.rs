@@ -258,8 +258,17 @@ impl<'a> InfoReader<'a, '_> {
     }
 }
 
+/// Parses `TS_INFO_PACKET` up to the end of its five strings, ignoring what follows.
+pub fn parse_client_info_strings(data: &[u8]) -> Result<ClientInfo, DecodeError> {
+    parse_info(data, false)
+}
+
 /// Parses `TS_INFO_PACKET` (the bytes after the security header).
 pub fn parse_client_info(data: &[u8]) -> Result<ClientInfo, DecodeError> {
+    parse_info(data, true)
+}
+
+fn parse_info(data: &[u8], with_extended: bool) -> Result<ClientInfo, DecodeError> {
     let mut r = Reader::new(data);
     let code_page = r.u32_le("info codePage")?;
     let flags = r.u32_le("info flags")?;
@@ -292,7 +301,7 @@ pub fn parse_client_info(data: &[u8]) -> Result<ClientInfo, DecodeError> {
     let alternate_shell = ir.text(shell_raw);
     let working_dir = ir.text(dir_raw);
 
-    let extended = if ir.r.remaining() >= 4 {
+    let extended = if with_extended && ir.r.remaining() >= 4 {
         Some(parse_extended(&mut ir)?)
     } else {
         None

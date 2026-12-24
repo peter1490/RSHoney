@@ -26,7 +26,7 @@ REPLAYED = ("negotiation", "malformed", "tls", "full", "mcs", "domain", "securit
 
 # A server PDU of this shape tells the client that graphics follow. What the server draws
 # after it (the login window) is not kept.
-FAST_PATH_SYNC = {"008006030000"}
+FAST_PATH_SYNC = {"008006030000", "00800783000000"}
 DPUM = "0300000902f0802180"
 
 
@@ -43,13 +43,25 @@ def load(directories):
 def is_update_sync(h, tls_seen):
     if h in FAST_PATH_SYNC:
         return True
-    # Standard security: an encrypted fast-path PDU of 14 bytes.
-    return h.startswith("80800e") and len(h) == 28
+    # Standard security: an encrypted fast-path PDU of 14 bytes, 15 with the compression
+    # octet.
+    return (h.startswith("80800e") and len(h) == 28) or (h.startswith("80800f") and len(h) == 30)
+
+
+def is_static_channel_data(h):
+    # TPKT, X.224 data, Send Data Indication on another channel than the I/O channel.
+    return h.startswith("03") and h[14:16] == "68" and h[20:24] != "03eb"
 
 
 def is_shutdown_denied(h):
     # TPKT, X.224 data, Send Data Indication, Share Data with pduType2 0x25 (inside TLS).
     return len(h) == 64 and h[56:58] == "25"
+
+
+def is_finalisation(h):
+    # The same shape with Synchronize (0x1f), Control (0x14) or Font Map (0x28): the server
+    # sends them again when the client asks again, after it has begun to draw.
+    return (len(h), h[56:58]) in ((72, "1f"), (80, "14"), (80, "28"))
 
 
 def is_encrypted_shutdown_denied(h):
@@ -67,7 +79,9 @@ def trim(log):
             if graphics and is_encrypted_shutdown_denied(h):
                 out.append({"s_head": h[:32], "length": len(h) // 2})
                 continue
-            if graphics and h != DPUM and not is_shutdown_denied(h):
+            drawing = not (h == DPUM or h in FAST_PATH_SYNC or is_shutdown_denied(h)
+                           or is_finalisation(h) or is_static_channel_data(h))
+            if graphics and drawing:
                 if out and "graphics" not in out[-1]:
                     out.append({"graphics": True})
                 continue
@@ -104,16 +118,60 @@ def verdict(facts):
                 if any(w in line for w in ("ERRINFO", "ERRCONNECT", "Authentication only",
                                            "disconnect", "Negotiation"))]
         return {"args": run.get("args"), "exit": run.get("exit"), "lines": sorted(set(keep))}
+    if "rdesktop" in facts:
+        run = facts["rdesktop"]
+        keep = [line for line in run.get("output", [])
+                if re.search(r"(?i)connection established|disconnect|\berror\b|failed|unable", line)]
+        return {"args": run.get("args"), "exit": run.get("exit"), "lines": sorted(set(keep))}
     report = [re.sub(r"^\d+/tcp ", "PORT/tcp ", line) for line in facts.get("output", [])
               if re.match(r"\d+/tcp|\||Service Info", line)]
+    if "-sV" not in facts.get("command", []):
+        # Without version detection the service column is nmap's name for the port number.
+        report = [re.sub(r"^(PORT/tcp \S+) .*", r"\1", line) for line in report]
     return {"lines": report}
+
+
+def split_records(stream):
+    """The TPKT and fast-path records of a server's byte stream."""
+    out = []
+    while len(stream) >= 4:
+        if stream[0] == 3:
+            n = struct.unpack(">H", stream[2:4])[0]
+        else:
+            n = stream[1] if stream[1] < 0x80 else (stream[1] & 0x7F) << 8 | stream[2]
+        if n < 2 or n > len(stream):
+            break
+        out.append(stream[:n])
+        stream = stream[n:]
+    return out
+
+
+def activation_shape(log):
+    """What the server sent to a real client up to the update synchronize and what it sends on
+    static channels right after, per connection: the records inside TLS, else their lengths
+    (Standard RDP Security ciphertext differs with every server random). The interoperability
+    test tests/interop_xrdp.rs computes the same from the engine's conversations."""
+    out = []
+    for number in sorted({e["conn"] for e in log if "conn" in e}):
+        mine = [e for e in log if e.get("conn") == number]
+        tls = any(e.get("tls") for e in mine)
+        synced = False
+        records = []
+        for r in split_records(bytes.fromhex("".join(e["s"] for e in mine if "s" in e))):
+            h = r.hex()
+            if synced and not is_static_channel_data(h):
+                break
+            records.append(h if tls else len(r))
+            synced = synced or is_update_sync(h, tls)
+        out.append(records)
+    return out
 
 
 def clients(scenarios, directories):
     """The real clients on port 3389 inside the lab, and through the gateway on another."""
     out = []
     for s in scenarios:
-        if s["group"] in ("freerdp", "nmap"):
+        if s["group"] in ("freerdp", "nmap", "rdesktop"):
             out.append({"id": s["id"], "target": s["target"], **verdict(s.get("facts") or {})})
         elif s["group"] == "timeouts":
             waited = [e for e in s["log"] if "waited_ms" in e]
@@ -123,7 +181,10 @@ def clients(scenarios, directories):
         if path.exists():
             for s in json.loads(path.read_text())["scenarios"]:
                 ident = s["id"].replace("-127.0.0.1", "")
-                out.append({"id": ident, "target": "gateway", **verdict(s.get("facts") or {})})
+                entry = {"id": ident, "target": "gateway", **verdict(s.get("facts") or {})}
+                if s["group"] in ("freerdp", "rdesktop"):
+                    entry["server"] = activation_shape(s["log"])
+                out.append(entry)
     return out
 
 
@@ -189,7 +250,7 @@ PATCHES = {
              (10, "{ from: desktop_height }")],
     # Multifragment update: MaxRequestSize.
     0x001A: [(0, "{ from: tiled_screen_bytes, tile: 64, bytes_per_tile: 16384, "
-                 "extra_bytes: 16384 }")],
+                 "extra_bytes: 16384, tile_limit: 262142, beyond_value: 1207975936 }")],
 }
 INFO_RAIL = 0x8000
 
@@ -312,6 +373,7 @@ mcs:
   core:
     version: 0x00080004
     echo_requested_protocols: true
+    echo_only_if_negotiated: true
     early_capability_flags: null
   security: {{ encryption_method: 0, encryption_level: 0 }}
   network:
@@ -326,6 +388,13 @@ mcs:
   indications_from_user_channel: true
   attach_user_result: 0
   join_unknown_channel_result: 0
+  reading:
+    ignore_x224_eot: true
+    ignore_send_data_length: true
+    opaque_erect_domain: true
+    option_octets_set_user_id: true
+    skip_domain_parameters: true
+    max_user_data_len: 16384
   share:
     share_id: 0x000103ea
     pdu_source: 1002
@@ -341,6 +410,11 @@ mcs:
     min_length_after_domain: 87
     require_terminated_channel_names: true
     refuse_excess_channels: true
+    by_offset:
+      core_min_length: 128
+      security_min_length: 4
+      last_color_depth_wins: true
+      monitors: {{ count_limit: 16, min_desktop: 200, max_desktop: 32766, attribute_size: 20 }}
   domain_sequence:
     ordered: true
     refuse_trailing_bytes: true
@@ -350,6 +424,12 @@ mcs:
 client_info:
   required_flags: 0x33
   max_field_bytes: 512
+  strings: {{ max_utf8_bytes: 512, check_terminators: true }}
+  extended:
+    flag: 0x0100
+    max_client_address_len: 80
+    max_client_dir_len: 512
+    fixed_len: 180
 
 client_disconnect_reply: 3
 
@@ -428,6 +508,18 @@ activation:
   font_list_flags: 0x0002
   capture_typed_credentials: true
   session_id: 0
+  monitor_layout: {{ client_early_capability_flag: 0x0040, pdu_type2: 0x37, pdu_source: 0 }}
+  fast_path_compression_flag: 0x0080
+  reading:
+    ignore_unknown_channels: true
+    several_share_pdus: true
+    ignore_bad_pdus: true
+    font_list_values: [2, 3]
+    any_first_octet_is_fast_path: true
+    zero_events_min_len: 8
+    assume_fast_path_output: true
+    fast_path_min_len_before_activation: 4
+    deaf_after_bad_pdu_before_activation: true
   capability_sets:
 {capabilities}
   finalisation:
@@ -441,6 +533,8 @@ activation:
       send: {{ pdu: font_map, number_entries: 0, total_num_entries: 0, map_flags: 3, entry_size: 4 }}
     - after: font_list
       send: {{ pdu: update_synchronize }}
+    - after: font_list
+      send: {{ pdu: static_channel, channel: drdynvc, flags: 3, data: "500002000000000000000000", once: true }}
   complete_after: font_list
   max_client_pdus: 64
   hold:

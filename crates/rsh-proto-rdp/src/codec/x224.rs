@@ -510,6 +510,15 @@ pub fn encode_disconnect_request(dst_ref: u16, src_ref: u16, reason: u8) -> Vec<
 
 /// Returns the user data of a class-0 Data TPDU carrying a complete TSDU.
 pub fn parse_data(tpdu: &[u8]) -> Result<&[u8], DecodeError> {
+    let (eot, data) = parse_data_any_eot(tpdu)?;
+    if eot & 0x80 == 0 {
+        return Err(Reader::new(tpdu).invalid("x224 data eot", "segmented TSDU not supported"));
+    }
+    Ok(data)
+}
+
+/// [`parse_data`] without looking at the `EOT` octet, which is returned.
+pub fn parse_data_any_eot(tpdu: &[u8]) -> Result<(u8, &[u8]), DecodeError> {
     let mut r = Reader::new(tpdu);
     let li = r.u8("x224 data length indicator")?;
     let code = r.u8("x224 data code")?;
@@ -520,10 +529,7 @@ pub fn parse_data(tpdu: &[u8]) -> Result<&[u8], DecodeError> {
         return Err(r.invalid("x224 data length indicator", format!("{li} != 2")));
     }
     let eot = r.u8("x224 data eot")?;
-    if eot & 0x80 == 0 {
-        return Err(r.invalid("x224 data eot", "segmented TSDU not supported"));
-    }
-    Ok(r.take_rest())
+    Ok((eot, r.take_rest()))
 }
 
 /// Encodes a Data TPDU around `payload` (without TPKT header).

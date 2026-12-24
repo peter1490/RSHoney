@@ -10,7 +10,7 @@ use std::time::Duration;
 use common::{Recorder, mutate, persona};
 use proptest::prelude::*;
 use rsh_base::{ConnInfo, TestEnv};
-use rsh_proto_rdp::codec::{activation, gcc, mcs, x224};
+use rsh_proto_rdp::codec::{activation, gcc, mcs, rdp, x224};
 use rsh_proto_rdp::{RdpEvent, RdpExtensionEvent, RdpPersona, serve_connection};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
@@ -134,6 +134,18 @@ proptest! {
     fn lenient_parsers_never_panic(input in bytes(700), count in any::<u8>()) {
         let _ = gcc::parse_client_data_lenient(&input);
         let _ = mcs::parse_connect_initial_unbounded(&input);
+        let _ = mcs::parse_connect_initial_skipping(&input);
+        // Behind the Connect-Initial tag, so that the fields are reached.
+        let mut wrapped = vec![0x7f, 0x65, 0x82, 0x01, 0x00, 0x04, 0x01, 0x01];
+        wrapped.extend(&input);
+        let _ = mcs::parse_connect_initial_skipping(&wrapped);
+        let reading = mcs::DomainReading {
+            opaque_erect_domain: true,
+            ignore_send_data_length: true,
+        };
+        let _ = mcs::parse_domain_pdu_with(&input, reading);
+        let _ = rdp::parse_client_info_strings(&input);
+        let _ = x224::parse_data_any_eot(&input);
         let _ = activation::parse_slow_input(&input);
         let _ = activation::parse_fast_path_input(&input, count);
     }

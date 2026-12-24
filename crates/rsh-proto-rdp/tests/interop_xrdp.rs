@@ -1,5 +1,8 @@
-//! FreeRDP 3 and nmap against the engine with the persona captured from xrdp 0.10.1, compared
-//! with what the same programs said about the reference (`clients.json`, target `gateway`).
+//! FreeRDP 3, rdesktop and nmap against the engine with the persona captured from xrdp 0.10.1,
+//! compared with what the same programs said about the reference (`clients.json`, target
+//! `gateway`). For FreeRDP and rdesktop the server's records up to the update synchronize and
+//! the static channel data after it are compared too: a client's own lines do not show
+//! whether the activation went as it did with the reference.
 //!
 //! Needs Docker and the client image of the lab reference (built by
 //! `lab/refs/xrdp-0.10.1/capture/run.sh`); prints `SKIPPED` without them. TLS is rustls with a
@@ -81,6 +84,30 @@ fn docker_image_present() -> bool {
 
 /// What one program said, in the form `make_fixtures.py` stores for the reference.
 fn verdict(facts: &Value) -> (Option<i64>, Vec<String>) {
+    if let Some(run) = facts.get("rdesktop") {
+        let mut lines: Vec<String> = run["output"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|l| {
+                let l = l.to_ascii_lowercase();
+                [
+                    "connection established",
+                    "disconnect",
+                    "error",
+                    "failed",
+                    "unable",
+                ]
+                .iter()
+                .any(|w| l.contains(w))
+            })
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        lines.dedup();
+        return (run["exit"].as_i64(), lines);
+    }
     if let Some(run) = facts.get("freerdp") {
         let mut lines: Vec<String> = run["output"]
             .as_array()
@@ -104,6 +131,10 @@ fn verdict(facts: &Value) -> (Option<i64>, Vec<String>) {
         lines.dedup();
         return (run["exit"].as_i64(), lines);
     }
+    // Without version detection the service column is nmap's name for the port number.
+    let probed = facts["command"]
+        .as_array()
+        .is_some_and(|c| c.iter().any(|a| a == "-sV"));
     let lines = facts["output"]
         .as_array()
         .into_iter()
@@ -114,12 +145,75 @@ fn verdict(facts: &Value) -> (Option<i64>, Vec<String>) {
                 return Some(l.to_owned());
             }
             let (port, rest) = l.split_once("/tcp ")?;
+            let rest = if probed {
+                rest
+            } else {
+                rest.split_whitespace().next()?
+            };
             port.chars()
                 .all(|c| c.is_ascii_digit())
                 .then(|| format!("PORT/tcp {rest}"))
         })
         .collect();
     (None, lines)
+}
+
+/// The TPKT and fast-path records of a server's byte stream.
+fn records(mut stream: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    while stream.len() >= 4 {
+        let n = match (stream[0], stream[1]) {
+            (3, _) => usize::from(u16::from_be_bytes([stream[2], stream[3]])),
+            (_, short) if short < 0x80 => usize::from(short),
+            (_, long) => (usize::from(long & 0x7F) << 8) | usize::from(stream[2]),
+        };
+        if n < 2 || n > stream.len() {
+            break;
+        }
+        out.push(&stream[..n]);
+        stream = &stream[n..];
+    }
+    out
+}
+
+/// `activation_shape` of `make_fixtures.py`: per connection, the server's records up to the
+/// update synchronize and the static channel data that follows; inside TLS in hex, else
+/// their lengths.
+fn activation_shape(log: &Value) -> Value {
+    let entries: Vec<&Value> = log.as_array().into_iter().flatten().collect();
+    let mut numbers: Vec<u64> = entries.iter().filter_map(|e| e["conn"].as_u64()).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    let mut out = Vec::new();
+    for number in numbers {
+        let mine = entries
+            .iter()
+            .filter(|e| e["conn"].as_u64() == Some(number));
+        let tls = mine.clone().any(|e| e["tls"].as_bool() == Some(true));
+        let stream: String = mine.filter_map(|e| e["s"].as_str()).collect();
+        let stream = hex::decode(stream).unwrap();
+        let mut synced = false;
+        let mut got = Vec::new();
+        for record in records(&stream) {
+            let h = hex::encode(record);
+            let channel_data =
+                h.starts_with("03") && h.get(14..16) == Some("68") && h.get(20..24) != Some("03eb");
+            if synced && !channel_data {
+                break;
+            }
+            got.push(if tls {
+                Value::from(h.clone())
+            } else {
+                Value::from(record.len())
+            });
+            synced |= h == "008006030000"
+                || h == "00800783000000"
+                || (h.starts_with("80800e") && h.len() == 28)
+                || (h.starts_with("80800f") && h.len() == 30);
+        }
+        out.push(Value::from(got));
+    }
+    Value::from(out)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -184,19 +278,29 @@ async fn freerdp_and_nmap_say_what_they_said_about_xrdp() {
     let reference = read(fixtures.join("clients.json"));
 
     let mut compared = 0;
+    let mut shapes = 0;
     let mut differences = Vec::new();
     for expected in reference.as_array().unwrap() {
         if expected["target"] != "gateway" {
             continue;
         }
         let id = expected["id"].as_str().unwrap();
-        let got = engine["scenarios"]
+        let run = engine["scenarios"]
             .as_array()
             .unwrap()
             .iter()
             .find(|s| s["id"].as_str().unwrap().replace("-127.0.0.1", "") == id)
             .unwrap_or_else(|| panic!("the client run has no {id}"));
-        let got = verdict(&got["facts"]);
+        if let Some(want) = expected.get("server") {
+            shapes += 1;
+            let got = activation_shape(&run["log"]);
+            if &got != want {
+                differences.push(format!(
+                    "{id} server records:\n  xrdp   {want}\n  engine {got}"
+                ));
+            }
+        }
+        let got = verdict(&run["facts"]);
         let want_lines: Vec<String> = expected["lines"]
             .as_array()
             .unwrap()
@@ -220,5 +324,9 @@ async fn freerdp_and_nmap_say_what_they_said_about_xrdp() {
         out.join("engine.json").display()
     );
     let _ = std::fs::remove_dir_all(&out);
-    assert_eq!(compared, 10, "two nmap runs and eight FreeRDP cases");
+    assert_eq!(
+        compared, 11,
+        "two nmap runs, eight FreeRDP cases and rdesktop"
+    );
+    assert_eq!(shapes, 9, "the server records of every real client");
 }

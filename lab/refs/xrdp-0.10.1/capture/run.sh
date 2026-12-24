@@ -28,7 +28,7 @@ project="$(lab_project "$REF")"
 
 {
   docker exec "$project-xrdp-1" dpkg-query -W -f '${Package} ${Version}\n' xrdp ssl-cert libssl3t64 openssl libc6
-  docker run --rm --name rsh-proto-rdp-versions "$IMAGE" dpkg-query -W -f '${Package} ${Version}\n' freerdp3-x11 libfreerdp3-3 nmap python3
+  docker run --rm --name rsh-proto-rdp-versions "$IMAGE" dpkg-query -W -f '${Package} ${Version}\n' freerdp3-x11 libfreerdp3-3 rdesktop nmap python3
   docker image inspect rshlab/xrdp:0.10.1-3.1-deb13u2 --format 'server image {{.Id}} {{.Architecture}} created {{.Created}}'
   docker image inspect "$IMAGE" --format 'client image {{.Id}} {{.Architecture}} created {{.Created}}'
   uname -r

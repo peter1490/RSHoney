@@ -68,6 +68,7 @@ mcs:
   core:
     version: 0x00080004
     echo_requested_protocols: true
+    echo_only_if_negotiated: true
     early_capability_flags: null
   security: { encryption_method: 0, encryption_level: 0 }
   network:
@@ -82,6 +83,13 @@ mcs:
   indications_from_user_channel: true
   attach_user_result: 0
   join_unknown_channel_result: 0
+  reading:
+    ignore_x224_eot: true
+    ignore_send_data_length: true
+    opaque_erect_domain: true
+    option_octets_set_user_id: true
+    skip_domain_parameters: true
+    max_user_data_len: 16384
   share:
     share_id: 0x000103ea
     pdu_source: 1002
@@ -97,6 +105,11 @@ mcs:
     min_length_after_domain: 87
     require_terminated_channel_names: true
     refuse_excess_channels: true
+    by_offset:
+      core_min_length: 128
+      security_min_length: 4
+      last_color_depth_wins: true
+      monitors: { count_limit: 16, min_desktop: 200, max_desktop: 32766, attribute_size: 20 }
   domain_sequence:
     ordered: true
     refuse_trailing_bytes: true
@@ -106,6 +119,12 @@ mcs:
 client_info:
   required_flags: 0x33
   max_field_bytes: 512
+  strings: { max_utf8_bytes: 512, check_terminators: true }
+  extended:
+    flag: 0x0100
+    max_client_address_len: 80
+    max_client_dir_len: 512
+    fixed_len: 180
 
 client_disconnect_reply: 3
 
@@ -184,6 +203,18 @@ activation:
   font_list_flags: 0x0002
   capture_typed_credentials: true
   session_id: 0
+  monitor_layout: { client_early_capability_flag: 0x0040, pdu_type2: 0x37, pdu_source: 0 }
+  fast_path_compression_flag: 0x0080
+  reading:
+    ignore_unknown_channels: true
+    several_share_pdus: true
+    ignore_bad_pdus: true
+    font_list_values: [2, 3]
+    any_first_octet_is_fast_path: true
+    zero_events_min_len: 8
+    assume_fast_path_output: true
+    fast_path_min_len_before_activation: 4
+    deaf_after_bad_pdu_before_activation: true
   capability_sets:
     - capability_type: 9
       data: "ee03b5e2"
@@ -220,7 +251,7 @@ activation:
     - capability_type: 26
       data: "00403000"
       patches:
-        - { offset: 0, value: { from: tiled_screen_bytes, tile: 64, bytes_per_tile: 16384, extra_bytes: 16384 } }
+        - { offset: 0, value: { from: tiled_screen_bytes, tile: 64, bytes_per_tile: 16384, extra_bytes: 16384, tile_limit: 262142, beyond_value: 1207975936 } }
     - capability_type: 27
       data: "0100"
     - capability_type: 30
@@ -238,6 +269,8 @@ activation:
       send: { pdu: font_map, number_entries: 0, total_num_entries: 0, map_flags: 3, entry_size: 4 }
     - after: font_list
       send: { pdu: update_synchronize }
+    - after: font_list
+      send: { pdu: static_channel, channel: drdynvc, flags: 3, data: "500002000000000000000000", once: true }
   complete_after: font_list
   max_client_pdus: 64
   hold:
