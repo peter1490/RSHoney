@@ -338,8 +338,10 @@ fn assert_only_loopback(container: &str) {
     // the header), and every IPv6 route and address on loopback.
     let main = exec_ok(container, &["cat", "/proc/net/route"]);
     assert_eq!(main.lines().count(), 1, "{container}: {main}");
+    // A kernel without IPv6 has neither file, and nothing to reach.
     for file in ["/proc/net/ipv6_route", "/proc/net/if_inet6"] {
-        for line in exec_ok(container, &["cat", file]).lines() {
+        let read = format!("[ ! -e {file} ] || cat {file}");
+        for line in exec_ok(container, &["sh", "-c", &read]).lines() {
             assert_eq!(line.split_whitespace().last(), Some("lo"), "{file}: {line}");
         }
     }
