@@ -230,7 +230,7 @@ fn integration_body(
                 .map_err(|_| CliError::usage("a secret must be text (UTF-8)"))?;
             zeroize::Zeroizing::new(chomp(text).to_owned())
         } else if let Some(path) = source.strip_prefix('@') {
-            read_secret_file(std::path::Path::new(path))
+            read_secret_file(std::path::Path::new(path), "secret file")
                 .map_err(|e| CliError::usage(e.to_string()))?
         } else {
             return Err(CliError::usage(

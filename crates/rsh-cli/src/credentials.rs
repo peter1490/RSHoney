@@ -81,20 +81,24 @@ pub enum CredentialError {
     /// The key has characters a header cannot carry.
     #[error("the API key contains characters other than visible ASCII")]
     BadCharacters,
-    /// The key file is open to group or others.
+    /// A file holding a secret is open to group or others.
     #[error(
-        "the key file {path} is accessible by group or others (mode {mode:o}); \
+        "the {what} {path} is accessible by group or others (mode {mode:o}); \
          restrict it with `chmod 600`"
     )]
     Permissions {
+        /// Which file: `key file`, `password file`...
+        what: &'static str,
         /// The file.
         path: String,
         /// Its permission bits.
         mode: u32,
     },
-    /// The key file belongs to another user.
-    #[error("the key file {path} belongs to user {owner}, not to the user running rsh ({euid})")]
+    /// A file holding a secret belongs to another user.
+    #[error("the {what} {path} belongs to user {owner}, not to the user running rsh ({euid})")]
     Owner {
+        /// Which file.
+        what: &'static str,
         /// The file.
         path: String,
         /// Owner of the file.
@@ -108,15 +112,20 @@ pub enum CredentialError {
     /// Both proxy credential sources are set.
     #[error("both {ENV_PROXY_CREDENTIALS} and {ENV_PROXY_CREDENTIALS_FILE} are set; use one")]
     ProxyAmbiguous,
-    /// The key file cannot be read.
-    #[error("cannot read the key file {path}: {reason}")]
+    /// A file holding a secret cannot be used.
+    #[error("cannot use the {what} {path}: {reason}")]
     Unreadable {
+        /// Which file.
+        what: &'static str,
         /// The file.
         path: String,
         /// Why.
         reason: String,
     },
 }
+
+/// What `rsh` calls the file of `--api-key-file` in a message.
+const KEY_FILE: &str = "key file";
 
 /// Loads the key: from the file named by `file_flag` (else by [`ENV_KEY_FILE`]) or from
 /// [`ENV_KEY`]. `var` reads an environment variable.
@@ -141,8 +150,19 @@ pub fn load(
 /// Reads a key file after checking (on the open file, so there is no race) that it is a
 /// regular file with no permission bits for group or others.
 pub fn read_key_file(path: &Path) -> Result<Zeroizing<String>, CredentialError> {
+    read_owner_only(path, KEY_FILE, MAX_KEY_BYTES + 64)
+}
+
+/// The text of a file of at most `limit` bytes that only the user running `rsh` can read or
+/// write. `what` names it in the errors.
+fn read_owner_only(
+    path: &Path,
+    what: &'static str,
+    limit: usize,
+) -> Result<Zeroizing<String>, CredentialError> {
     let shown = crate::output::sanitize::sanitize(&path.display().to_string());
     let unreadable = |reason: String| CredentialError::Unreadable {
+        what,
         path: shown.clone(),
         reason,
     };
@@ -151,16 +171,21 @@ pub fn read_key_file(path: &Path) -> Result<Zeroizing<String>, CredentialError> 
     if !meta.is_file() {
         return Err(unreadable("not a regular file".to_owned()));
     }
-    check_mode(&meta, &shown)?;
-    if meta.len() > MAX_KEY_BYTES as u64 + 64 {
-        return Err(CredentialError::TooLong);
+    check_mode(&meta, what, &shown)?;
+    let too_long = || unreadable(format!("it is longer than {limit} bytes"));
+    if meta.len() > limit as u64 {
+        return Err(too_long());
     }
-    let mut buf = Zeroizing::new(Vec::with_capacity(256));
+    // One byte more than the limit, so that a file that grew is seen; never reallocated.
+    let mut buf = Zeroizing::new(Vec::with_capacity(limit + 1));
     f.by_ref()
-        .take(MAX_KEY_BYTES as u64 + 65)
+        .take(limit as u64 + 1)
         .read_to_end(&mut buf)
         .map_err(|e| unreadable(e.kind().to_string()))?;
-    let s = std::str::from_utf8(&buf).map_err(|_| CredentialError::BadCharacters)?;
+    if buf.len() > limit {
+        return Err(too_long());
+    }
+    let s = std::str::from_utf8(&buf).map_err(|_| unreadable("it is not UTF-8 text".to_owned()))?;
     Ok(Zeroizing::new(s.to_owned()))
 }
 
@@ -174,28 +199,41 @@ pub(crate) fn chomp(s: &str) -> &str {
 }
 
 /// A secret value from a file checked like a key file (owner only). One trailing line end is
-/// removed; an empty value is refused.
-pub fn read_secret_file(path: &Path) -> Result<Zeroizing<String>, CredentialError> {
-    let raw = read_key_file(path)?;
+/// removed; an empty value is refused. `what` names the file in the errors (`password file`).
+pub fn read_secret_file(
+    path: &Path,
+    what: &'static str,
+) -> Result<Zeroizing<String>, CredentialError> {
+    // The value and one line end.
+    let raw = read_owner_only(path, what, MAX_SECRET_BYTES + 2)?;
     let value = Zeroizing::new(chomp(&raw).to_owned());
+    let unusable = |reason: String| CredentialError::Unreadable {
+        what,
+        path: crate::output::sanitize::sanitize(&path.display().to_string()),
+        reason,
+    };
     if value.is_empty() {
-        return Err(CredentialError::Unreadable {
-            path: crate::output::sanitize::sanitize(&path.display().to_string()),
-            reason: "it is empty".to_owned(),
-        });
+        return Err(unusable("it is empty".to_owned()));
     }
     if value.len() > MAX_SECRET_BYTES {
-        return Err(CredentialError::TooLong);
+        return Err(unusable(format!(
+            "it holds more than {MAX_SECRET_BYTES} bytes"
+        )));
     }
     Ok(value)
 }
 
 #[cfg(unix)]
-fn check_mode(meta: &std::fs::Metadata, shown: &str) -> Result<(), CredentialError> {
+fn check_mode(
+    meta: &std::fs::Metadata,
+    what: &'static str,
+    shown: &str,
+) -> Result<(), CredentialError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let mode = meta.permissions().mode() & 0o7777;
     if mode & 0o077 != 0 {
         return Err(CredentialError::Permissions {
+            what,
             path: shown.to_owned(),
             mode,
         });
@@ -204,6 +242,7 @@ fn check_mode(meta: &std::fs::Metadata, shown: &str) -> Result<(), CredentialErr
     let euid = rustix::process::geteuid().as_raw();
     if owner != euid {
         return Err(CredentialError::Owner {
+            what,
             path: shown.to_owned(),
             owner,
             euid,
@@ -213,9 +252,14 @@ fn check_mode(meta: &std::fs::Metadata, shown: &str) -> Result<(), CredentialErr
 }
 
 #[cfg(not(unix))]
-fn check_mode(_meta: &std::fs::Metadata, shown: &str) -> Result<(), CredentialError> {
+fn check_mode(
+    _meta: &std::fs::Metadata,
+    what: &'static str,
+    shown: &str,
+) -> Result<(), CredentialError> {
     // Permissions cannot be checked portably here: refuse key files, accept the variable.
     Err(CredentialError::Unreadable {
+        what,
         path: shown.to_owned(),
         reason: format!("key files are supported on Unix only; use {ENV_KEY}"),
     })
@@ -271,7 +315,10 @@ pub fn load_proxy_credentials(
         .map(Zeroizing::new);
     match (file, inline) {
         (Some(_), Some(_)) => Err(CredentialError::ProxyAmbiguous),
-        (Some(path), None) => ProxyCredentials::parse(&read_key_file(&path)?).map(Some),
+        (Some(path), None) => {
+            let text = read_owner_only(&path, "proxy credentials file", MAX_KEY_BYTES + 64)?;
+            ProxyCredentials::parse(&text).map(Some)
+        }
         (None, Some(v)) => ProxyCredentials::parse(&v).map(Some),
         (None, None) => Ok(None),
     }

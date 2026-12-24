@@ -554,3 +554,42 @@ fn schema_and_new_id_work_offline() {
     let re = regex::Regex::new("^dcy_[0-7][0-9a-hjkmnp-tv-z]{25}$").expect("regex");
     assert!(re.is_match(id), "{id}");
 }
+
+#[test]
+fn an_id_the_api_would_refuse_is_refused_before_anything_is_created() {
+    // The contract's pattern allows any 26-character suffix, the API only a UUIDv7: found at
+    // `apply`, it would be after the kinds before it were already created.
+    let f = Fake::start();
+    let dir = tempfile::tempdir().expect("dir");
+    let mut changed = 0;
+    for (good, bad) in [
+        (
+            "sns_0aaaaaaaaaeaa8aaaaaaaaaaaa",
+            "sns_0aaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        (
+            "prs_0aaaaaaaaaeaa8aaaaaaaaaaaa",
+            "prs_0aaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        (
+            "dcy_0aaaaaaaaaeaa8aaaaaaaaaaaa",
+            "dcy_0aaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+    ] {
+        let text = FIXTURE.replace(&format!("id: {good}"), &format!("id: {bad}"));
+        changed += usize::from(text != FIXTURE);
+        let def = definition(&dir, "bad.yaml", &text);
+        for command in ["plan", "apply"] {
+            let o = rsh(&f.url())
+                .args(["fleet", command, "-f", &p(&def), "--yes"])
+                .run();
+            o.expect(2);
+            assert!(o.err.contains("UUIDv7"), "{bad}: {}", o.err);
+        }
+    }
+    assert_eq!(changed, 3, "the fixture no longer declares these ids");
+    assert!(
+        f.server.requests().is_empty(),
+        "a definition with a refused id reached the API"
+    );
+}

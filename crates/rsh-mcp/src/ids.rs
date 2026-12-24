@@ -33,33 +33,6 @@ pub fn is_miss_id(s: &str) -> bool {
     platform_id(s, "mis_")
 }
 
-/// Contract `DecoyId`: `^dcy_[0-7][0-9a-hjkmnp-tv-z]{25}$`.
-pub fn is_decoy_id(s: &str) -> bool {
-    platform_id(s, "dcy_")
-}
-
-/// Contract `ProfileRef`, `name@version`
-/// (`^[a-z0-9][a-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._+-]*$`), at most 128 characters.
-pub fn is_profile_ref(s: &str) -> bool {
-    let Some((name, version)) = s.split_once('@') else {
-        return false;
-    };
-    let ok = |part: &str, first: fn(u8) -> bool, rest: fn(u8) -> bool| {
-        part.as_bytes().first().is_some_and(|b| first(*b)) && part.bytes().all(rest)
-    };
-    s.len() <= 128
-        && ok(
-            name,
-            |b| b.is_ascii_lowercase() || b.is_ascii_digit(),
-            |b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'),
-        )
-        && ok(
-            version,
-            |b| b.is_ascii_alphanumeric(),
-            |b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'),
-        )
-}
-
 /// Contract `ActorId`: `^act_[0-7][0-9a-hjkmnp-tv-z]{25}$`.
 pub fn is_actor_id(s: &str) -> bool {
     platform_id(s, "act_")

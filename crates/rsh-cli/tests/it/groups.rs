@@ -12,7 +12,7 @@ pub const SESSION: &str = "ses_0aaaaaaaaaaaaaaaaaaaaaaaaa";
 pub const ACTOR: &str = "act_0aaaaaaaaaaaaaaaaaaaaaaaaa";
 pub const ACTOR2: &str = "act_0bbbbbbbbbbbbbbbbbbbbbbbbb";
 pub const OPERATION: &str = "aop_0aaaaaaaaaaaaaaaaaaaaaaaaa";
-const SOURCE: &str = "src_aaaa";
+const SOURCE: &str = "ip:203.0.113.5";
 const ROUTE: &str = "rte_0aaaaaaaaaaaaaaaaaaaaaaaaa";
 const WINDOW: &str = "mnt_0aaaaaaaaaaaaaaaaaaaaaaaaa";
 const REPORT: &str = "rpt_0aaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -319,13 +319,23 @@ fn actor_merge_split_pin_and_annotate_send_the_actor_tag() {
     good(
         &s,
         &[
-            "actors", "pin", ACTOR, "--a", SOURCE, "--b", "src_bbbb", "--mode", "apart",
-            "--reason", "r", "--yes",
+            "actors",
+            "pin",
+            ACTOR,
+            "--a",
+            SOURCE,
+            "--b",
+            "ip:203.0.113.6",
+            "--mode",
+            "apart",
+            "--reason",
+            "r",
+            "--yes",
         ],
     );
     assert_eq!(
         body_of(&s, "pinActorSources"),
-        json!({"a": SOURCE, "b": "src_bbbb", "mode": "apart", "reason": "r"})
+        json!({"a": SOURCE, "b": "ip:203.0.113.6", "mode": "apart", "reason": "r"})
     );
 
     good(
@@ -1035,6 +1045,14 @@ fn rule_drafts_are_written_tested_and_exported() {
     let body = body_of(&s, "draftRule");
     assert_eq!(body["source"], json!({"session": SESSION}));
     assert_eq!(body["attack"], json!(["T1110"]));
+    // Without a session or a specification the API would have nothing to make conditions of.
+    let sent = s.requests().len();
+    let o = rsh(&s.url())
+        .args(["rule-drafts", "create", "--format", "sigma", "--name", "r"])
+        .run();
+    o.expect(2);
+    assert!(o.err.contains("--session"), "{}", o.err);
+    assert_eq!(s.requests().len(), sent, "an incomplete draft was sent");
     good(&s, &["rule-drafts", "test", DRAFT]);
     rsh(&s.url())
         .args(["rule-drafts", "export", DRAFT])
@@ -1097,6 +1115,7 @@ fn saved_searches_check_the_filter_and_run_only_lists() {
             "-q",
             "source.ip:198.51.100.9",
             "--shared",
+            "--yes",
         ],
     );
     assert_eq!(
@@ -1133,6 +1152,79 @@ fn saved_searches_check_the_filter_and_run_only_lists() {
     let o = rsh(&s.url()).args(["searches", "run", SEARCH]).run();
     o.expect(2);
     assert_eq!(ops(&s), ["getSavedSearch"]);
+}
+
+#[test]
+fn a_saved_search_that_other_people_see_is_confirmed() {
+    // What the server holds; `shared` decides whether others see it.
+    let server_of = |shared: bool| {
+        server(move |op| {
+            let mut view = search_view("source.ip:198.51.100.9", "searchSessions");
+            view["spec"]["shared"] = json!(shared);
+            match op {
+                "getSavedSearch" => Some(tagged(200, view, "v1")),
+                "createSavedSearch" => Some(tagged(201, view, "v1")),
+                "replaceSavedSearch" => Some(tagged(200, view, "v2")),
+                "getListFields" => Some(ok(
+                    200,
+                    json!({"operation_id": "searchSessions", "default_sort": "-start", "fields": [
+                        {"name": "source.ip", "type": "ip", "description": "",
+                         "sortable": true, "exported": true}]}),
+                )),
+                _ => None,
+            }
+        })
+    };
+    let save = [
+        "searches",
+        "save",
+        "--name",
+        "n",
+        "-q",
+        "source.ip:198.51.100.9",
+    ];
+    let update = |more: &[&str]| -> Vec<String> {
+        ["searches", "update", SEARCH]
+            .iter()
+            .chain(more)
+            .map(|a| (*a).to_owned())
+            .collect()
+    };
+    // (the stored search is shared, the command, needs --yes)
+    let cases: [(bool, Vec<String>, bool); 6] = [
+        (false, save.iter().map(|a| (*a).to_owned()).collect(), false),
+        (
+            false,
+            save.iter()
+                .chain(&["--shared"])
+                .map(|a| (*a).to_owned())
+                .collect(),
+            true,
+        ),
+        (false, update(&["--name", "other"]), false),
+        (false, update(&["--shared", "true"]), true),
+        (true, update(&["--name", "other"]), true),
+        (true, update(&["--shared", "false"]), true),
+    ];
+    for (shared, args, confirmed) in cases {
+        let what = format!("{} (stored shared: {shared})", args.join(" "));
+        let s = server_of(shared);
+        let o = rsh(&s.url()).args(&args).run();
+        if confirmed {
+            assert_eq!(o.code, 2, "{what}: {}", o.all());
+            assert!(o.err.contains("--yes"), "{what}: {}", o.err);
+            assert!(s.requests().iter().all(|r| !r.is_change()), "{what}");
+            rsh(&s.url()).args(&args).args(["--yes"]).run().expect(0);
+        } else {
+            assert_eq!(o.code, 0, "{what}: {}", o.all());
+        }
+        assert_eq!(
+            s.requests().iter().filter(|r| r.is_change()).count(),
+            1,
+            "{what}"
+        );
+        s.assert_valid();
+    }
 }
 
 #[test]

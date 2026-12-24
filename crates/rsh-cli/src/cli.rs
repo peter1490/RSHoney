@@ -925,7 +925,8 @@ pub enum ActorsCmd {
     Split {
         /// Actor id.
         actor: String,
-        /// Source to split out (repeatable).
+        /// Source to split out, as `rsh actors get` lists the members: `ip:203.0.113.5`,
+        /// `ssh:…` (repeatable).
         #[arg(long = "source", value_name = "SOURCE", required = true)]
         sources: Vec<String>,
         /// Why.
@@ -942,11 +943,12 @@ pub enum ActorsCmd {
     Pin {
         /// Actor id.
         actor: String,
-        /// First source.
-        #[arg(long)]
+        /// A source of this actor, as `rsh actors get` lists the members: `ip:203.0.113.5`,
+        /// `ssh:…`.
+        #[arg(long, value_name = "SOURCE")]
         a: String,
-        /// Second source.
-        #[arg(long)]
+        /// The other source (not a session id).
+        #[arg(long, value_name = "SOURCE")]
         b: String,
         /// `together` or `apart`.
         #[arg(long, value_enum)]
@@ -1515,7 +1517,8 @@ pub enum RuleDraftsCmd {
 /// `rsh rule-drafts create`.
 #[derive(Debug, Clone, Args)]
 pub struct RuleDraftSpec {
-    /// The whole draft (`DraftSpec` JSON): `@FILE` or `-`, instead of the options.
+    /// The whole draft (`DraftSpec` JSON): `@FILE` or `-`, instead of the options. Conditions
+    /// of your own are given this way.
     #[arg(long, value_name = "@FILE|-", conflicts_with_all = [
         "format", "name", "description", "severity", "session", "cluster", "attack",
     ])]
@@ -1532,8 +1535,9 @@ pub struct RuleDraftSpec {
     /// informational, low, medium, high or critical.
     #[arg(long)]
     pub severity: Option<String>,
-    /// Session the conditions are derived from and the test counts as true positive.
-    #[arg(long)]
+    /// Session the conditions are derived from and the test counts as true positive (needed
+    /// without --spec: the options cannot state conditions).
+    #[arg(long, required_unless_present = "spec")]
     pub session: Option<String>,
     /// Sessions of the payload cluster (repeatable).
     #[arg(long = "cluster", value_name = "SESSION")]

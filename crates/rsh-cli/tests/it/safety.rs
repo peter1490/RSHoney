@@ -434,3 +434,41 @@ fn the_cli_never_writes_files_it_was_not_asked_to() {
     o.expect(2);
     assert!(s.requests().is_empty());
 }
+
+#[test]
+fn a_refused_secret_file_is_named_for_what_it_holds() {
+    let s = Server::start(|_| json(200, whoami_body()));
+    let dir = tempfile::tempdir().expect("dir");
+    let open = file_with(&dir, "open", b"Sup3r-hidden\n", 0o644);
+    let empty = file_with(&dir, "empty", b"\n", 0o600);
+    let long = file_with(&dir, "long", &[b'x'; 9000], 0o600);
+    let binary = file_with(&dir, "binary", b"\xff\xfe", 0o600);
+    let spec = file_with(&dir, "spec.json", br#"{"name":"edr","kind":"edr"}"#, 0o600);
+    let sample = "a".repeat(64);
+    let secret = |file: &std::path::Path| format!("token=@{}", file.display());
+    for file in [&open, &empty, &long, &binary] {
+        let password = rsh(&s.url())
+            .args(["artifacts", "archive", &sample, "--reason", "r", "--yes"])
+            .args(["--password-file"])
+            .path_arg(file)
+            .run();
+        let integration = rsh(&s.url())
+            .args(["admin", "integrations", "create", "--yes", "--spec"])
+            .args([format!("@{}", spec.display())])
+            .args(["--secret".to_owned(), secret(file)])
+            .run();
+        for (o, what) in [(password, "password file"), (integration, "secret file")] {
+            let what_happened = format!("{}: {}", file.display(), o.err);
+            #[cfg(unix)]
+            assert_eq!(o.code, 2, "{what_happened}");
+            assert!(o.err.contains(what), "{what_happened}");
+            assert!(!o.err.contains("API key"), "{what_happened}");
+            assert!(!o.err.contains("key file"), "{what_happened}");
+            assert!(!o.all().contains("Sup3r"), "{what_happened}");
+        }
+    }
+    assert!(
+        s.requests().is_empty(),
+        "a refused file still sent a request"
+    );
+}

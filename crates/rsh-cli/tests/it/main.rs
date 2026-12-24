@@ -5,6 +5,7 @@
 mod api;
 mod contract_copy;
 mod curated;
+mod every;
 mod fake;
 mod fleet;
 mod groups;
@@ -14,3 +15,5 @@ mod proxy;
 mod realapi;
 mod safety;
 mod server;
+#[cfg(target_os = "linux")]
+mod tty;

@@ -728,7 +728,6 @@ fn rule_drafts_actors_and_archives_against_the_real_api() {
     // (a bad body answers `validation_failed` before anything is looked up).
     let actor = "act_01majdv4fmfhrbsxzm940qv62y";
     let other = "act_01majdv4fmfhrbsxzm940qv62z";
-    let session = "ses_01majdv4fmfhrbsxzm940qv62y";
     let sha = "0".repeat(64);
     let password = private_file(&dir, "password", "a-long-password\n");
     for args in [
@@ -748,7 +747,7 @@ fn rule_drafts_actors_and_archives_against_the_real_api() {
             "split",
             actor,
             "--source",
-            "198.51.100.7",
+            "ip:198.51.100.7",
             "--reason",
             "two people",
             "--if-match",
@@ -759,9 +758,9 @@ fn rule_drafts_actors_and_archives_against_the_real_api() {
             "pin",
             actor,
             "--a",
-            session,
+            "ip:198.51.100.7",
             "--b",
-            session,
+            "ip:198.51.100.8",
             "--mode",
             "together",
             "--reason",
@@ -787,4 +786,230 @@ fn rule_drafts_actors_and_archives_against_the_real_api() {
         assert!(o.err.contains("not_found"), "{args:?}: {}", o.err);
         assert!(!o.all().contains("a-long-password"), "{}", o.all());
     }
+}
+
+/// Personas the campaign tests use (UUIDv7, as `rsh fleet new-id persona` prints them).
+const SECOND_PERSONA: &str = "prs_01makj45t4ezz9vgmv3q248dnw";
+const THIRD_PERSONA: &str = "prs_01makj45vyewk8a5pz861fxd5c";
+
+/// The fleet of [`fleet`] with a third sensor address, two more personas and a campaign that
+/// puts one of them on a decoy.
+fn fleet_with_a_campaign() -> String {
+    let base = fleet("Summer-2026!", "active", "planted in the share")
+        .replace(
+            "addresses: [198.51.100.10, 198.51.100.11]",
+            "addresses: [198.51.100.10, 198.51.100.11, 198.51.100.12]",
+        )
+        .replace(
+            "decoys:\n",
+            &format!(
+                "  - id: {SECOND_PERSONA}\n    persona: web-2\n    \
+                 host: {{hostname: web-2, fqdn: web-2.corp.example}}\n    \
+                 os: {{family: linux, name: Illustrative Linux, version: \"1.0\"}}\n    \
+                 timezone: Europe/Paris\n    install_date: \"2025-01-01T00:00:00Z\"\n    \
+                 last_boot: \"2026-11-30T06:00:00Z\"\n  - id: {THIRD_PERSONA}\n    persona: web-3\n    \
+                 host: {{hostname: web-3, fqdn: web-3.corp.example}}\n    \
+                 os: {{family: linux, name: Illustrative Linux, version: \"1.0\"}}\n    \
+                 timezone: Europe/Paris\n    install_date: \"2025-01-01T00:00:00Z\"\n    \
+                 last_boot: \"2026-11-30T06:00:00Z\"\ndecoys:\n"
+            ),
+        );
+    format!(
+        "{base}campaigns:\n  - template: illustrative-edge\n    personas: [{SECOND_PERSONA}]\n    \
+         reason: a campaign of the test\n    name_prefix: edge\n"
+    )
+}
+
+#[test]
+fn a_campaign_applied_to_the_real_api_converges() {
+    let api = Api::start(&[]);
+    let ana = api.person("ana", ALL);
+    let dir = tempfile::tempdir().expect("dir");
+    let def = dir.path().join("fleet.yaml");
+    std::fs::write(&def, fleet_with_a_campaign()).expect("write");
+
+    let template = private_file(
+        &dir,
+        "template.json",
+        r#"{"name":"illustrative-edge","profile":"illustrative-web@1.0",
+            "surfaces":[{"port":443,"protocol":"https"}],"exposure":"internal",
+            "placements":[{"sensor_group":"eu-west","count":1}]}"#,
+    );
+    // The template names a profile version, which the definition registers.
+    let without = fleet_with_a_campaign();
+    let without = without.split("campaigns:").next().expect("fleet");
+    let first = dir.path().join("first.yaml");
+    std::fs::write(&first, without).expect("write");
+    api.rsh(&ana)
+        .args(["fleet", "apply", "--yes", "-f"])
+        .path_arg(&first)
+        .run()
+        .expect(0);
+    api.ok(
+        &ana,
+        &[
+            "-y",
+            "api",
+            "createCampaignTemplate",
+            "--body",
+            &at(&template),
+        ],
+    );
+    let templates = api.ok(&ana, &["campaigns", "templates"]);
+    assert!(
+        templates.out.contains("illustrative-edge"),
+        "{}",
+        templates.out
+    );
+
+    plan(&api, &ana, &def).expect(8);
+    let o = api
+        .rsh(&ana)
+        .args(["fleet", "apply", "--yes", "-f"])
+        .path_arg(&def)
+        .run();
+    o.expect(0);
+    // The campaign is recognised by the label its decoys carry: nothing is applied again.
+    plan(&api, &ana, &def).expect(0);
+    let decoys = api.ok(&ana, &["-o", "json", "decoys", "ls"]).json();
+    let campaign = decoys["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|d| d["spec"]["persona"] == SECOND_PERSONA)
+        .unwrap_or_else(|| panic!("no decoy of the campaign: {decoys}"));
+    assert!(
+        campaign["spec"]["labels"]["rsh.campaign"].is_string(),
+        "{campaign}"
+    );
+
+    // The curated command, on the third persona.
+    api.ok(
+        &ana,
+        &[
+            "-y",
+            "campaigns",
+            "apply",
+            "illustrative-edge",
+            "--persona",
+            THIRD_PERSONA,
+            "--reason",
+            "one more",
+        ],
+    );
+    let o = api
+        .rsh(&ana)
+        .args([
+            "-y",
+            "campaigns",
+            "apply",
+            "illustrative-edge",
+            "--persona",
+            THIRD_PERSONA,
+            "--reason",
+            "again",
+        ])
+        .run();
+    o.expect(3);
+}
+
+#[test]
+fn cases_honeytokens_profiles_and_empty_lists_against_the_real_api() {
+    let api = Api::start(&[]);
+    let ana = api.person("ana", ALL);
+    let dir = tempfile::tempdir().expect("dir");
+    let def = dir.path().join("fleet.yaml");
+    std::fs::write(
+        &def,
+        fleet("Summer-2026!", "active", "planted in the share"),
+    )
+    .expect("write");
+    api.rsh(&ana)
+        .args(["fleet", "apply", "--yes", "-f"])
+        .path_arg(&def)
+        .run()
+        .expect(0);
+
+    api.ok(
+        &ana,
+        &[
+            "cases",
+            "create",
+            "--title",
+            "credential reuse",
+            "--severity",
+            "high",
+        ],
+    );
+    let list = api.ok(&ana, &["-o", "json", "cases", "ls"]).json();
+    let case = id_named(&list, "title", "credential reuse");
+    api.ok(
+        &ana,
+        &[
+            "cases",
+            "add-item",
+            &case,
+            "--kind",
+            "note",
+            "--text",
+            "seen twice",
+        ],
+    );
+    api.ok(
+        &ana,
+        &["cases", "update", &case, "--status", "investigating"],
+    );
+    let got = api.ok(&ana, &["-o", "json", "cases", "get", &case]);
+    assert!(got.out.contains("investigating"), "{}", got.out);
+    assert!(got.out.contains("seen twice"), "{}", got.out);
+
+    let tokens = api.ok(&ana, &["-o", "json", "honeytokens", "ls"]).json();
+    let token = id_named(&tokens, "name", "backup share login");
+    let shown = api.ok(&ana, &["honeytokens", "get", &token]);
+    assert!(shown.out.contains("backup share login"), "{}", shown.out);
+    api.ok(&ana, &["honeytokens", "trips"]);
+
+    let profiles = api.ok(&ana, &["profiles", "ls"]);
+    assert!(
+        profiles.out.contains("illustrative-web"),
+        "{}",
+        profiles.out
+    );
+    api.rsh(&ana)
+        .args(["profiles", "scorecard", "illustrative-web"])
+        .run()
+        .expect(0);
+
+    for args in [
+        &["credentials", "attempts"][..],
+        &["credentials", "matches"],
+        &["novelty", "ls"],
+        &["disclosures", "ls"],
+        &["artifacts", "ls"],
+        &["artifacts", "destinations"],
+        &["misses", "ls"],
+        &["exploits", "ls"],
+        &["alerts", "ls"],
+        &["admin", "quarantines"],
+        &["kill-switch", "ls"],
+        &["approvals", "ls"],
+        &["feeds", "ls"],
+    ] {
+        api.ok(&ana, args);
+    }
+    let csv = dir.path().join("attempts.csv");
+    api.rsh(&ana)
+        .args([
+            "credentials",
+            "export",
+            "--list",
+            "attempts",
+            "--format",
+            "csv",
+            "--out",
+        ])
+        .path_arg(&csv)
+        .run()
+        .expect(0);
+    assert!(csv.exists());
 }

@@ -1,9 +1,11 @@
 //! Detection-rule drafts, saved searches, report schedule changes, analyst operations on actors
 //! and artifact archives.
 //!
-//! Changes that reach other people (exporting a rule, changing a schedule, merging actors,
-//! building an archive of sample bytes) ask for confirmation (or `--yes`). An archive password
-//! comes from a prompt or a file and is never an argument.
+//! Changes that reach other people (replacing, deleting or exporting a rule draft, changing a
+//! schedule, saving or changing a shared search, merging actors, building an archive of sample
+//! bytes) ask for confirmation (or `--yes`). Creating or testing a rule draft and saving a
+//! private search do not. An archive password comes from a prompt or a file and is never an
+//! argument.
 
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
@@ -240,7 +242,12 @@ pub async fn searches(ctx: &mut Ctx<'_>, c: SearchesCmd) -> Result<Exit, CliErro
                 ("shared", shared.then_some(Value::Bool(true))),
             ]);
             let op = ctx.op("createSavedSearch")?;
-            let resp = send(ctx, &Call::new(op).json(&body)).await?;
+            let call = Call::new(op).json(&body);
+            if shared {
+                call.check(ctx.contract)?;
+                ctx.confirm("save this search and share it with everyone who has read access")?;
+            }
+            let resp = send(ctx, &call).await?;
             print_object(ctx, &resp, None)?;
             Ok(Exit::Success)
         }
@@ -265,6 +272,9 @@ pub async fn searches(ctx: &mut Ctx<'_>, c: SearchesCmd) -> Result<Exit, CliErro
                 .ok_or_else(|| {
                     CliError::Network("getSavedSearch returned no specification".to_owned())
                 })?;
+            // Others see a shared search, so a change to one (or one that shares it) is theirs too.
+            let was_shared = spec.get("shared").and_then(Value::as_bool) == Some(true);
+            let reaches_others = was_shared || shared == Some(true);
             if let Some(n) = name {
                 spec.insert("name".into(), Value::from(n));
             }
@@ -294,6 +304,13 @@ pub async fn searches(ctx: &mut Ctx<'_>, c: SearchesCmd) -> Result<Exit, CliErro
                 .path("id", &id)
                 .if_match(Some(&tag))
                 .json(&Value::Object(spec));
+            if reaches_others {
+                call.check(ctx.contract)?;
+                ctx.confirm(&format!(
+                    "change saved search {}, which other people see",
+                    sanitize_clip(&id, 40)
+                ))?;
+            }
             let resp = send(ctx, &call).await?;
             print_object(ctx, &resp, None)?;
             Ok(Exit::Success)
@@ -577,7 +594,7 @@ fn archive_password(
     a: &ArchiveArgs,
 ) -> Result<Option<Zeroizing<String>>, CliError> {
     if let Some(path) = &a.password_file {
-        return read_secret_file(path)
+        return read_secret_file(path, "password file")
             .map(Some)
             .map_err(|e| CliError::usage(e.to_string()));
     }

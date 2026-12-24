@@ -5068,6 +5068,7 @@ dependencies = [
  "clap",
  "hex",
  "proptest",
+ "rcgen",
  "regex",
  "reqwest",
  "ring",
