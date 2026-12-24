@@ -4282,6 +4282,141 @@
         ],
         "type": "object"
       },
+      "AssetImportResult": {
+        "description": "What an upload made of the document under the mapping in force.",
+        "properties": {
+          "aged_out": {
+            "description": "Asset records left out: their source last saw them too long ago.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "import": {
+            "$ref": "#/components/schemas/AssetImportView",
+            "description": "The import."
+          },
+          "mapped": {
+            "description": "Software entries the mapping names.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "replaced": {
+            "description": "Whether an import of the name was replaced.",
+            "type": "boolean"
+          },
+          "unmapped": {
+            "description": "Software entries it does not name: never matched.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unmapped_names": {
+            "description": "Up to 100 distinct names (with vendor) the mapping does not name.",
+            "items": {
+              "$ref": "#/components/schemas/UnmappedSoftware"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "import",
+          "replaced",
+          "aged_out",
+          "mapped",
+          "unmapped",
+          "unmapped_names"
+        ],
+        "type": "object"
+      },
+      "AssetImportView": {
+        "description": "An import as listed.",
+        "properties": {
+          "assets": {
+            "description": "Asset records (one per asset and source).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "current": {
+            "description": "Whether it still counts: an import older than the server's age limit does not.",
+            "type": "boolean"
+          },
+          "findings": {
+            "description": "Scanner findings (absent: the import has no scanner section).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "generated_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the export was made."
+          },
+          "imported_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When it was imported."
+          },
+          "imported_by": {
+            "description": "By whom.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Name.",
+            "type": "string"
+          },
+          "software": {
+            "description": "Software entries.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "generated_at",
+          "imported_at",
+          "imported_by",
+          "assets",
+          "software",
+          "current"
+        ],
+        "type": "object"
+      },
+      "AssetImportViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/AssetImportView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "Assign": {
         "additionalProperties": false,
         "description": "Assignment.",
@@ -5529,6 +5664,17 @@
             "$ref": "#/components/schemas/Timestamp",
             "description": "Last activity."
           },
+          "merged_into": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CampaignId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The campaign that took this one in: its activity continues there. Set for an absorbed\nidentifier, naming the campaign at the end of the chain."
+          },
           "ongoing": {
             "description": "Still active (no `end`).",
             "type": "boolean"
@@ -5738,6 +5884,17 @@
           "last_seen": {
             "$ref": "#/components/schemas/Timestamp",
             "description": "Last activity."
+          },
+          "merged_into": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CampaignId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The campaign that took this one in: its activity continues there. Set for an absorbed\nidentifier, naming the campaign at the end of the chain."
           },
           "ongoing": {
             "description": "Still active (no `end`).",
@@ -7423,6 +7580,20 @@
           "class",
           "observations"
         ],
+        "type": "object"
+      },
+      "ClearHoneypotTag": {
+        "additionalProperties": false,
+        "description": "Why a finding is set aside.",
+        "properties": {
+          "note": {
+            "description": "Why (at most 2000 characters).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "ClientSynDetail": {
@@ -9625,6 +9796,13 @@
             "$ref": "#/components/schemas/ExposureClass",
             "description": "Exposure."
           },
+          "honeypot_tags": {
+            "description": "Public tags calling the decoy a honeypot: standing findings and what the telemetry\nbrought.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "id": {
             "$ref": "#/components/schemas/DecoyId",
             "description": "Decoy."
@@ -9646,6 +9824,17 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "rotation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RotationAdvice"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What to do about a decoy that was found out: a public honeypot tag or a burned mark\ntriggers rotation (absent otherwise, and while the decoy rotates)."
           },
           "sensor_group": {
             "description": "Sensor group.",
@@ -9825,6 +10014,15 @@
         "additionalProperties": false,
         "description": "What the telemetry knows of one decoy over the last 24 hours.",
         "properties": {
+          "active_sessions": {
+            "description": "Sessions in progress: connections opened in the last hour and not closed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "degraded_answers_24h": {
             "default": 0,
             "description": "Degraded answers (misses answered by a class rule).",
@@ -13107,6 +13305,17 @@
               "string",
               "null"
             ]
+          },
+          "version_unknown_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VersionDoubt"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `version_unknown`: why."
           }
         },
         "required": [
@@ -13187,7 +13396,7 @@
         "type": "string"
       },
       "ExposureMatch": {
-        "description": "How sure the correlation is that an asset is affected.\n\n* `scanner_confirmed`: The vulnerability scanner reports this flaw on the asset.\n* `affected`: Product matches and the version is in an affected range.\n* `version_unknown`: Product matches; the version is unknown.",
+        "description": "How sure the correlation is that an asset is affected.\n\n* `scanner_confirmed`: The vulnerability scanner reports this flaw on the asset.\n* `affected`: Product matches and the version is in an affected range.\n* `version_unknown`: Product matches; the version is unknown, or cannot be compared with the affected",
         "enum": [
           "scanner_confirmed",
           "affected",
@@ -16228,6 +16437,179 @@
         ],
         "type": "object"
       },
+      "HoneypotTagId": {
+        "description": "HoneypotTag identifier: `hpt_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
+        "pattern": "^hpt_[0-7][0-9a-hjkmnp-tv-z]{25}$",
+        "type": "string"
+      },
+      "HoneypotTagImport": {
+        "description": "What an import did.",
+        "properties": {
+          "recorded": {
+            "description": "Findings recorded.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refreshed": {
+            "description": "Standing findings seen again.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unmatched": {
+            "description": "Addresses no decoy has.",
+            "items": {
+              "format": "ip",
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "recorded",
+          "refreshed",
+          "unmatched"
+        ],
+        "type": "object"
+      },
+      "HoneypotTagView": {
+        "description": "A finding as served.",
+        "properties": {
+          "addresses": {
+            "description": "The tagged addresses.",
+            "items": {
+              "format": "ip",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cleared_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When it was judged wrong or over."
+          },
+          "cleared_by": {
+            "description": "By whom.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decoy": {
+            "$ref": "#/components/schemas/DecoyId",
+            "description": "Decoy."
+          },
+          "first_observed_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When it was first seen said."
+          },
+          "id": {
+            "$ref": "#/components/schemas/HoneypotTagId",
+            "description": "Identifier."
+          },
+          "note": {
+            "description": "A note.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observed_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When it was last seen said."
+          },
+          "origin": {
+            "$ref": "#/components/schemas/TagOrigin",
+            "description": "How it got here."
+          },
+          "recorded_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When it was first recorded."
+          },
+          "recorded_by": {
+            "description": "By whom.",
+            "type": "string"
+          },
+          "reference": {
+            "description": "Where it can be read. Kept as given; never fetched.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "description": "Who says so (a search engine, a report, a person).",
+            "type": "string"
+          },
+          "standing": {
+            "description": "Whether it counts against the decoy now.",
+            "type": "boolean"
+          },
+          "tag": {
+            "description": "What they call it (`honeypot`, a tag of theirs).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "decoy",
+          "addresses",
+          "source",
+          "tag",
+          "observed_at",
+          "origin",
+          "recorded_at",
+          "recorded_by",
+          "standing"
+        ],
+        "type": "object"
+      },
+      "HoneypotTagViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/HoneypotTagView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "HoneytokenAction": {
         "description": "Honeytoken event type.",
         "oneOf": [
@@ -17437,6 +17819,73 @@
         },
         "type": "object"
       },
+      "ImportHoneypotTags": {
+        "additionalProperties": false,
+        "description": "An import of findings.",
+        "properties": {
+          "items": {
+            "description": "The findings (1 to 1000).",
+            "items": {
+              "$ref": "#/components/schemas/ImportedHoneypotTag"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "ImportedHoneypotTag": {
+        "additionalProperties": false,
+        "description": "One finding of an import, by address.",
+        "properties": {
+          "address": {
+            "description": "The tagged address. A finding about an address no decoy has is left out and listed.",
+            "format": "ip",
+            "type": "string"
+          },
+          "note": {
+            "description": "A note (at most 2000 characters).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observed_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When it was seen; absent: now."
+          },
+          "reference": {
+            "description": "Where it can be read (at most 500 characters).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "description": "Who says so (1 to 100 characters).",
+            "type": "string"
+          },
+          "tag": {
+            "description": "What they call it (1 to 100 characters).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "address",
+          "source",
+          "tag"
+        ],
+        "type": "object"
+      },
       "Indicator": {
         "additionalProperties": false,
         "description": "An indicator value.",
@@ -17796,6 +18245,143 @@
         ],
         "type": "object"
       },
+      "InventoryAsset": {
+        "additionalProperties": false,
+        "description": "One asset as one source reports it.",
+        "properties": {
+          "addresses": {
+            "description": "Addresses (at most 64).",
+            "items": {
+              "format": "ip",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "business_unit": {
+            "description": "Business unit.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decoy": {
+            "description": "Declared as a decoy (never reported as exposure).",
+            "type": "boolean"
+          },
+          "hostname": {
+            "description": "Host name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Asset identifier shared by the sources.",
+            "type": "string"
+          },
+          "internet_facing": {
+            "description": "Reachable from the internet.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "last_seen": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Last seen by the source."
+          },
+          "owner": {
+            "description": "Owner.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "software": {
+            "description": "Software it runs (at most 1000).",
+            "items": {
+              "$ref": "#/components/schemas/InventorySoftware"
+            },
+            "type": "array"
+          },
+          "source": {
+            "$ref": "#/components/schemas/ExposureSource",
+            "description": "Source reporting it."
+          }
+        },
+        "required": [
+          "id",
+          "source"
+        ],
+        "type": "object"
+      },
+      "InventoryDocument": {
+        "additionalProperties": false,
+        "description": "The export document.",
+        "properties": {
+          "assets": {
+            "description": "Asset records (one per asset and source).",
+            "items": {
+              "$ref": "#/components/schemas/InventoryAsset"
+            },
+            "type": "array"
+          },
+          "findings": {
+            "description": "What the scanner reports (absent: there is no scanner).",
+            "items": {
+              "$ref": "#/components/schemas/ScannerFinding"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "generated_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the export was made."
+          }
+        },
+        "required": [
+          "generated_at",
+          "assets"
+        ],
+        "type": "object"
+      },
+      "InventorySoftware": {
+        "additionalProperties": false,
+        "description": "Software of an asset, as the export names it.",
+        "properties": {
+          "name": {
+            "description": "Name.",
+            "type": "string"
+          },
+          "vendor": {
+            "description": "Vendor.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "description": "Version.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
       "IssuedNodeCredential": {
         "description": "A node credential, shown once.",
         "properties": {
@@ -18030,6 +18616,45 @@
         ],
         "type": "string"
       },
+      "KillNotification": {
+        "description": "The notification of one change of a kill switch.",
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Since when."
+          },
+          "attempts": {
+            "description": "Attempts made, once it arrived or was given up.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "detail": {
+            "description": "Why it was given up.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "of": {
+            "$ref": "#/components/schemas/KillSwitchState",
+            "description": "The change it tells of: the switch was engaged, or released."
+          },
+          "state": {
+            "$ref": "#/components/schemas/NotificationState",
+            "description": "Where it is."
+          }
+        },
+        "required": [
+          "of",
+          "state",
+          "at"
+        ],
+        "type": "object"
+      },
       "KillSwitch": {
         "additionalProperties": false,
         "description": "A kill switch.",
@@ -18100,6 +18725,17 @@
               "string",
               "null"
             ]
+          },
+          "notification": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/KillNotification"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the notification of the last change is: queued, delivered or given up. Absent on\na switch changed before this was recorded."
           },
           "notification_failure": {
             "description": "Why operators were not notified of the last change (engaged or released); absent when\nthe notification was queued. The switch is in force either way.",
@@ -18304,6 +18940,10 @@
       "KnownScannerView": {
         "description": "A record of the console that the running engines load, as served.",
         "properties": {
+          "enforced": {
+            "description": "Whether the running engines act on this record as stored. `false` when nothing applies\nthe console's records to them, when they have not confirmed it since it was last\nwritten, and when it can have no effect (disabled, expired, or unreadable).",
+            "type": "boolean"
+          },
           "id": {
             "description": "Identifier.",
             "type": "string"
@@ -18327,7 +18967,8 @@
         "required": [
           "id",
           "spec",
-          "meta"
+          "meta",
+          "enforced"
         ],
         "type": "object"
       },
@@ -20363,6 +21004,10 @@
       "MaintenanceWindowView": {
         "description": "A record of the console that the running engines load, as served.",
         "properties": {
+          "enforced": {
+            "description": "Whether the running engines act on this record as stored. `false` when nothing applies\nthe console's records to them, when they have not confirmed it since it was last\nwritten, and when it can have no effect (disabled, expired, or unreadable).",
+            "type": "boolean"
+          },
           "id": {
             "description": "Identifier.",
             "type": "string"
@@ -20386,7 +21031,8 @@
         "required": [
           "id",
           "spec",
-          "meta"
+          "meta",
+          "enforced"
         ],
         "type": "object"
       },
@@ -20455,6 +21101,39 @@
           "size",
           "sha256",
           "redacted"
+        ],
+        "type": "object"
+      },
+      "MappingLine": {
+        "additionalProperties": false,
+        "description": "One line of the product mapping: software the export names, and the catalogue product it is.",
+        "properties": {
+          "as_vendor": {
+            "description": "Vendor in the catalogue.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Name in the export (compared without case).",
+            "type": "string"
+          },
+          "product": {
+            "description": "Name in the profile catalogue.",
+            "type": "string"
+          },
+          "vendor": {
+            "description": "Only software of this vendor in the export.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "product"
         ],
         "type": "object"
       },
@@ -20633,6 +21312,17 @@
             "description": "Printable excerpt (escaped).",
             "type": "string"
           },
+          "form": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RequestForm"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How the example's bytes were kept, when the record says."
+          },
           "method": {
             "description": "Method or verb.",
             "type": [
@@ -20659,6 +21349,13 @@
             "description": "Target, with the values of its parameters and any `user:password@` hidden.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "truncated": {
+            "description": "Whether the example was cut, when the record says.",
+            "type": [
+              "boolean",
               "null"
             ]
           }
@@ -20788,6 +21485,17 @@
               "string",
               "null"
             ]
+          },
+          "not_replayable": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NotReplayable"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why it cannot be replayed (absent: it can)."
           },
           "profile": {
             "$ref": "#/components/schemas/ProfileRef",
@@ -22419,6 +23127,50 @@
         ],
         "type": "object"
       },
+      "NotEnforced": {
+        "additionalProperties": false,
+        "description": "One reason retention is not enforced.",
+        "properties": {
+          "detail": {
+            "description": "What was found, in words.",
+            "type": "string"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/NotEnforcedReason",
+            "description": "Which kind of reason."
+          }
+        },
+        "required": [
+          "reason",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "NotEnforcedReason": {
+        "description": "What kind of reason keeps retention from being carried out.\n\n* `not_applied`: This server does not apply retention.\n* `not_started`: Retention has not started: the stores are not yet brought to the deletion rule.\n* `stores_unreadable`: The stores could not be read back.\n* `store_rules`: A rule of a store does not match these settings.\n* `no_pass`: No expiry pass has run yet.\n* `counted_only`: The last expiry pass only counted: deletion starts one interval later.\n* `settings_not_passed`: No expiry pass has run with these settings yet.\n* `pass_overdue`: The expiry passes have stopped: the last one is older than two intervals.\n* `work_left`: The last expiry pass left work for the next.\n* `pass_problem`: The last expiry pass reported a problem.",
+        "enum": [
+          "not_applied",
+          "not_started",
+          "stores_unreadable",
+          "store_rules",
+          "no_pass",
+          "counted_only",
+          "settings_not_passed",
+          "pass_overdue",
+          "work_left",
+          "pass_problem"
+        ],
+        "type": "string"
+      },
+      "NotReplayable": {
+        "description": "Why a miss has no request a replay can send again.\n\n* `rebuilt`: The kept request was rebuilt (HTTP/2): it is not the client's.\n* `cut`: The kept request was cut.\n* `not_kept`: No complete request was kept (the recording's limit, no room, a failed store, or a",
+        "enum": [
+          "rebuilt",
+          "cut",
+          "not_kept"
+        ],
+        "type": "string"
+      },
       "NoteId": {
         "description": "Note identifier: `not_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^not_[0-7][0-9a-hjkmnp-tv-z]{25}$",
@@ -22561,6 +23313,10 @@
       "NotificationRouteView": {
         "description": "A notification route as served.",
         "properties": {
+          "enforced": {
+            "description": "Whether the running engines act on this route as stored: they have confirmed it since\nit was last written and, when it is enabled, they have a destination of its name.",
+            "type": "boolean"
+          },
           "id": {
             "description": "Identifier.",
             "type": "string"
@@ -22591,7 +23347,8 @@
         "required": [
           "id",
           "spec",
-          "meta"
+          "meta",
+          "enforced"
         ],
         "type": "object"
       },
@@ -22626,6 +23383,16 @@
           "items"
         ],
         "type": "object"
+      },
+      "NotificationState": {
+        "description": "Where the notification of a switch's last change is.\n\n* `queued`: Queued for the receiver; nothing says it arrived.\n* `delivered`: The receiver accepted it.\n* `given_up`: Delivery was given up: the receiver never accepted it. It is a dead letter\n* `not_queued`: It could not be queued (see `notification_failure`): nobody was told.",
+        "enum": [
+          "queued",
+          "delivered",
+          "given_up",
+          "not_queued"
+        ],
+        "type": "string"
       },
       "NotifyReason": {
         "description": "Why an alert is notified (`notify_on` of `rsh-alert`).\n\n* `opened`: The alert opened.\n* `renotified`: A re-notification fell due.\n* `updated`: The alert changed.\n* `closed`: The alert closed.",
@@ -23028,11 +23795,13 @@
         "type": "object"
       },
       "OverrideStatus": {
-        "description": "State of a gate override request.\n\n* `pending`: Waiting for a second person.\n* `executed`: Approved and executed by the second person.\n* `failed`: Execution failed (the version changed).",
+        "description": "State of a gate override request.\n\n* `pending`: Waiting for a second person.\n* `executed`: Approved and executed by the second person.\n* `failed`: Execution failed (the version changed).\n* `rejected`: Rejected by a second person (through `/api/v1/approvals`).\n* `cancelled`: Withdrawn by the requester (through `/api/v1/approvals`).",
         "enum": [
           "pending",
           "executed",
-          "failed"
+          "failed",
+          "rejected",
+          "cancelled"
         ],
         "type": "string"
       },
@@ -24356,6 +25125,51 @@
         },
         "type": "object"
       },
+      "ProductMappingBody": {
+        "additionalProperties": false,
+        "description": "The product mapping.",
+        "properties": {
+          "products": {
+            "description": "The lines (at most 10000).",
+            "items": {
+              "$ref": "#/components/schemas/MappingLine"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "products"
+        ],
+        "type": "object"
+      },
+      "ProductMappingView": {
+        "description": "The product mapping in force.",
+        "properties": {
+          "etag": {
+            "description": "Entity tag to send in `If-Match`.",
+            "type": "string"
+          },
+          "products": {
+            "description": "The lines.",
+            "items": {
+              "$ref": "#/components/schemas/MappingLine"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "description": "Revision (0: never set).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "products",
+          "revision",
+          "etag"
+        ],
+        "type": "object"
+      },
       "ProductVersions": {
         "additionalProperties": false,
         "description": "Versions of one product a candidate touched.",
@@ -25460,6 +26274,63 @@
         ],
         "type": "string"
       },
+      "RecordHoneypotTag": {
+        "additionalProperties": false,
+        "description": "What an analyst records.",
+        "properties": {
+          "address": {
+            "description": "The tagged address; absent: every address the decoy has now.",
+            "format": "ip",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decoy": {
+            "$ref": "#/components/schemas/DecoyId",
+            "description": "Decoy."
+          },
+          "note": {
+            "description": "A note (at most 2000 characters).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observed_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When it was seen; absent: now."
+          },
+          "reference": {
+            "description": "Where it can be read (at most 500 characters).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "description": "Who says so (1 to 100 characters).",
+            "type": "string"
+          },
+          "tag": {
+            "description": "What they call it (1 to 100 characters).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "decoy",
+          "source",
+          "tag"
+        ],
+        "type": "object"
+      },
       "RecordingCustody": {
         "description": "The recording of a session and its integrity.",
         "properties": {
@@ -26219,6 +27090,15 @@
         ],
         "type": "string"
       },
+      "ReportOutcome": {
+        "description": "What became of one report.\n\n* `recorded`: A trip was recorded.\n* `duplicate`: It was recorded already.\n* `unrecognised`: Nothing in it is a token of this platform.",
+        "enum": [
+          "recorded",
+          "duplicate",
+          "unrecognised"
+        ],
+        "type": "string"
+      },
       "ReportOutput": {
         "description": "What a rendering job produced.",
         "properties": {
@@ -26263,10 +27143,80 @@
         ],
         "type": "object"
       },
+      "ReportResult": {
+        "description": "What became of one report.",
+        "properties": {
+          "alert_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AlertId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The alert it is part of."
+          },
+          "index": {
+            "description": "Index of the report in the request.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/ReportOutcome",
+            "description": "What became of it."
+          },
+          "token_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HoneytokenId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The token found (one result per token: a line may hold several)."
+          },
+          "trip_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TokenTripId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The trip."
+          }
+        },
+        "required": [
+          "index",
+          "outcome"
+        ],
+        "type": "object"
+      },
       "ReportScheduleId": {
         "description": "ReportSchedule identifier: `rsc_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^rsc_[0-7][0-9a-hjkmnp-tv-z]{25}$",
         "type": "string"
+      },
+      "ReportTrips": {
+        "additionalProperties": false,
+        "description": "Sightings reported together.",
+        "properties": {
+          "reports": {
+            "description": "1 to 100.",
+            "items": {
+              "$ref": "#/components/schemas/ReportedTrip"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "reports"
+        ],
+        "type": "object"
       },
       "ReportView": {
         "description": "A report with the state of its rendering job.",
@@ -26394,6 +27344,86 @@
           "items"
         ],
         "type": "object"
+      },
+      "ReportedTrip": {
+        "additionalProperties": false,
+        "description": "One sighting. Exactly one of `token_id`, `value` and `line`.",
+        "properties": {
+          "at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When it was seen; absent: now. Give it, or a `reference`, so that a report sent twice\nis counted once."
+          },
+          "field": {
+            "description": "The field it was in (at most 100 characters).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "line": {
+            "description": "The log line holding it (at most 16384 bytes), for deployments whose tokens carry their\nown check (a keyring minter). Used to find the token; never stored.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reference": {
+            "description": "The SIEM's own identifier of the event (at most 200 characters).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_ip": {
+            "description": "Who used it, when the log says.",
+            "format": "ip",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "system": {
+            "description": "The production system it was seen on (1 to 200 characters).",
+            "type": "string"
+          },
+          "token_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HoneytokenId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The token, when the SIEM matched an exported detection entry."
+          },
+          "value": {
+            "description": "The value as seen (at most 4096 bytes). Used to find the token; never stored.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "system"
+        ],
+        "type": "object"
+      },
+      "RequestForm": {
+        "description": "How the bytes of a miss's example request were kept.\n\n* `exact`: As the client sent them.\n* `rebuilt`: Rebuilt from the parsed request (HTTP/2 has no such bytes on the wire).",
+        "enum": [
+          "exact",
+          "rebuilt"
+        ],
+        "type": "string"
       },
       "RequestVariant": {
         "description": "The value of a field that selects the refused requests of an operation.",
@@ -26886,7 +27916,7 @@
             "description": "Approval of the last change, when it took two people."
           },
           "enforced": {
-            "description": "Whether these settings are being carried out: no store has a rule that deletes by\nitself, the rules that move data and clear leftovers read back as these settings, and\nthe last expiry pass deleted under them (it did not only count), recently, with nothing\nleft over and no problem. Also `false` on a server that does not apply retention, where\nchanges answer `not_configured`.",
+            "description": "Whether these settings are being carried out: no store has a rule that deletes by\nitself, the rules that move data and clear leftovers read back as these settings, and\nthe last expiry pass deleted under them (it did not only count), recently, with nothing\nleft over and no problem. Also `false` on a server that does not apply retention, where\nchanges answer `not_configured`. When `false`, `not_enforced` says why.",
             "type": "boolean"
           },
           "etag": {
@@ -26912,6 +27942,13 @@
             "description": "What the periods, legal holds and erasure do not reach. Absent when they reach all.",
             "items": {
               "$ref": "#/components/schemas/NotCovered"
+            },
+            "type": "array"
+          },
+          "not_enforced": {
+            "description": "Why retention is not enforced, one entry per reason found. Absent when it is.",
+            "items": {
+              "$ref": "#/components/schemas/NotEnforced"
             },
             "type": "array"
           },
@@ -27190,6 +28227,43 @@
           }
         },
         "type": "object"
+      },
+      "RotationAdvice": {
+        "description": "The advice of docs/03 §12: rotate a decoy that was found out.",
+        "properties": {
+          "advice": {
+            "description": "What to do.",
+            "type": "string"
+          },
+          "because": {
+            "$ref": "#/components/schemas/RotationCause",
+            "description": "Why."
+          },
+          "since": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The earliest observation of the standing findings, when they are the cause."
+          }
+        },
+        "required": [
+          "because",
+          "advice"
+        ],
+        "type": "object"
+      },
+      "RotationCause": {
+        "description": "Why a decoy should be rotated.\n\n* `honeypot_tag`: It is publicly tagged as a honeypot.\n* `marked_burned`: It is marked burned.",
+        "enum": [
+          "honeypot_tag",
+          "marked_burned"
+        ],
+        "type": "string"
       },
       "RouteCandidate": {
         "additionalProperties": false,
@@ -27992,6 +29066,25 @@
         },
         "required": [
           "items"
+        ],
+        "type": "object"
+      },
+      "ScannerFinding": {
+        "additionalProperties": false,
+        "description": "A vulnerability the scanner reports on an asset (seed).",
+        "properties": {
+          "asset_id": {
+            "description": "Asset identifier.",
+            "type": "string"
+          },
+          "vuln": {
+            "description": "Vulnerability.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "asset_id",
+          "vuln"
         ],
         "type": "object"
       },
@@ -31081,6 +32174,10 @@
       "SuppressionView": {
         "description": "A record of the console that the running engines load, as served.",
         "properties": {
+          "enforced": {
+            "description": "Whether the running engines act on this record as stored. `false` when nothing applies\nthe console's records to them, when they have not confirmed it since it was last\nwritten, and when it can have no effect (disabled, expired, or unreadable).",
+            "type": "boolean"
+          },
           "id": {
             "description": "Identifier.",
             "type": "string"
@@ -31104,7 +32201,8 @@
         "required": [
           "id",
           "spec",
-          "meta"
+          "meta",
+          "enforced"
         ],
         "type": "object"
       },
@@ -31348,6 +32446,14 @@
           "applied"
         ],
         "type": "object"
+      },
+      "TagOrigin": {
+        "description": "Who brought a finding.\n\n* `analyst`: A person recorded it for one decoy.\n* `import`: An import of findings by address.",
+        "enum": [
+          "analyst",
+          "import"
+        ],
+        "type": "string"
       },
       "TaxiiEnvelopeIn": {
         "description": "An envelope of objects to add (TAXII 2.1 §3.6, `POST …/objects/`).",
@@ -32301,6 +33407,43 @@
         ],
         "type": "string"
       },
+      "TripsReported": {
+        "description": "What became of the reports.",
+        "properties": {
+          "duplicates": {
+            "description": "Sightings recorded already.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "recorded": {
+            "description": "Trips recorded.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "results": {
+            "description": "Per report and token.",
+            "items": {
+              "$ref": "#/components/schemas/ReportResult"
+            },
+            "type": "array"
+          },
+          "unrecognised": {
+            "description": "Reports that named no token.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "recorded",
+          "duplicates",
+          "unrecognised",
+          "results"
+        ],
+        "type": "object"
+      },
       "TunnelAction": {
         "description": "What happened on a sensor tunnel or a decoy address (dataset `rshoney.tunnel`).",
         "oneOf": [
@@ -32960,6 +34103,26 @@
         ],
         "type": "object"
       },
+      "UnmappedSoftware": {
+        "description": "Software the mapping does not name.",
+        "properties": {
+          "name": {
+            "description": "Name in the export.",
+            "type": "string"
+          },
+          "vendor": {
+            "description": "Vendor in the export.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
       "UnnamedObjects": {
         "additionalProperties": false,
         "description": "A count of the objects that nothing names.",
@@ -33538,10 +34701,11 @@
         "type": "string"
       },
       "ValidityStatus": {
-        "description": "State of a validity-check request.\n\n* `pending`: Waiting for a second person.\n* `rejected`: Rejected by a second person.\n* `expired`: Not decided in time.\n* `executing`: Approved and being checked.\n* `executed`: Checked (once).\n* `refused`: The checker refused; nothing was checked.\n* `failed`: The checker failed.",
+        "description": "State of a validity-check request.\n\n* `pending`: Waiting for a second person.\n* `rejected`: Rejected by a second person.\n* `cancelled`: Withdrawn by the requester (through `/api/v1/approvals`).\n* `expired`: Not decided in time.\n* `executing`: Approved and being checked.\n* `executed`: Checked (once).\n* `refused`: The checker refused; nothing was checked.\n* `failed`: The checker failed.",
         "enum": [
           "pending",
           "rejected",
+          "cancelled",
           "expired",
           "executing",
           "executed",
@@ -33644,6 +34808,18 @@
           "previous_state"
         ],
         "type": "object"
+      },
+      "VersionDoubt": {
+        "description": "Why a version could not be compared with the affected ranges. Nothing is guessed: such an asset is neither counted as affected nor left out.\n\n* `not_reported`: No source reports a version.\n* `no_affected_range`: No affected range is known for the product.\n* `unreadable`: The version, or a bound of a range, is not written as a version (no digit, an\n* `less_precise`: The version has fewer parts than the bound it would be compared with\n* `unknown_suffix`: A suffix whose order is not known decides (a vendor's patch label), or the version\n* `different_scheme`: The two are numbered differently at the place that decides (a number against a",
+        "enum": [
+          "not_reported",
+          "no_affected_range",
+          "unreadable",
+          "less_precise",
+          "unknown_suffix",
+          "different_scheme"
+        ],
+        "type": "string"
       },
       "VersionRange": {
         "additionalProperties": false,
@@ -49861,6 +51037,1290 @@
           "internal",
           "audit_missing",
           "not_configured",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/asset-inventory/imports": {
+      "get": {
+        "description": "The named imports this server keeps for exposure correlation, with their age and size. The assets themselves are never listed.\n\nRequires `admin.manage` (admin).",
+        "operationId": "listAssetImports",
+        "parameters": [
+          {
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "maxLength": 2048,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "`json` (default), `csv` or `jsonl`. CSV and JSON lines stream every matching row.",
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ExportFormat"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "description": "Start of the time range (RFC 3339), on the catalog's time field.",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "description": "Page size, 1–500 (default 50). Ignored by exports.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint32",
+              "maximum": 500,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Filter expression (see the filter grammar in the API description). At most 4096 bytes.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Sort: comma-separated field names, `-` for descending (`-started_at,source.ip`).",
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "End of the time range (RFC 3339, exclusive).",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetImportViewPage"
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetImportView"
+                }
+              },
+              "text/csv": {}
+            },
+            "description": "A page of results (`format=json`), or every matching row streamed as CSV (`format=csv`) or JSON lines (`format=jsonl`).",
+            "headers": {
+              "x-export-row-limit": {
+                "description": "On exports: the most rows the export returns.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`, `invalid_filter`, `invalid_sort`, `invalid_cursor`, `invalid_time_range`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "List the imported asset exports",
+        "tags": [
+          "exploits"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "admin.manage"
+          ]
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "invalid_filter",
+          "invalid_sort",
+          "invalid_cursor",
+          "invalid_time_range",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-fields": "/api/v1/fields/listAssetImports",
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/asset-inventory/imports/{name}": {
+      "delete": {
+        "description": "Requires `admin.manage` (admin).",
+        "operationId": "deleteAssetImport",
+        "parameters": [
+          {
+            "description": "Import name: lower-case letters, digits, `.`, `_` and `-`, at most 64, starting with a letter or digit.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Delete an imported asset export",
+        "tags": [
+          "exploits"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "admin.manage"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "conflict",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      },
+      "put": {
+        "description": "Replaces the import of that name with the document. It is refused (`conflict`) when the server reads its inventory from `[inventory]`. The answer says what the product mapping in force made of it: software it does not name is never matched.\n\nRequires `admin.manage` (admin).",
+        "operationId": "importAssetInventory",
+        "parameters": [
+          {
+            "description": "Import name: lower-case letters, digits, `.`, `_` and `-`, at most 64, starting with a letter or digit.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InventoryDocument"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetImportResult"
+                }
+              }
+            },
+            "description": "What was imported."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`, `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Import an asset export (JSON)",
+        "tags": [
+          "exploits"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "admin.manage"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "invalid_parameter",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "conflict",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/asset-inventory/imports/{name}/csv": {
+      "put": {
+        "description": "As `importAssetInventory`, from a CSV file: a header row naming the columns (`asset_id` is required; `source`, `hostname`, `addresses`, `owner`, `business_unit`, `internet_facing`, `last_seen`, `decoy`, `software`, `vendor`, `version`, `vuln`), then one row per software of an asset. A `vuln` column is the scanner's findings.\n\nRequires `admin.manage` (admin).",
+        "operationId": "importAssetInventoryCsv",
+        "parameters": [
+          {
+            "description": "Import name: lower-case letters, digits, `.`, `_` and `-`, at most 64, starting with a letter or digit.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "When the export was made (default: now).",
+            "in": "query",
+            "name": "generated_at",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "text/csv": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetImportResult"
+                }
+              }
+            },
+            "description": "What was imported."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Import an asset export (CSV)",
+        "tags": [
+          "exploits"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "admin.manage"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "validation_failed",
+          "invalid_parameter",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "conflict",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/asset-inventory/product-mapping": {
+      "get": {
+        "description": "Requires `admin.manage` (admin).",
+        "operationId": "getProductMapping",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductMappingView"
+                }
+              }
+            },
+            "description": "The mapping.",
+            "headers": {
+              "ETag": {
+                "description": "Entity tag of the returned revision; send it in If-Match.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Which software of the exports is which catalogue product",
+        "tags": [
+          "exploits"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "admin.manage"
+          ]
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      },
+      "put": {
+        "description": "No product name is guessed: a software of an import counts for a vulnerability only when a line here says which product of the profile catalogue it is. The mapping applies to what is already imported.\n\nRequires `admin.manage` (admin).",
+        "operationId": "replaceProductMapping",
+        "parameters": [
+          {
+            "description": "The ETag of the revision being changed (`*` for any).",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProductMappingBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductMappingView"
+                }
+              }
+            },
+            "description": "The mapping.",
+            "headers": {
+              "ETag": {
+                "description": "Entity tag of the returned revision; send it in If-Match.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition failed: `precondition_failed`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "428": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition required: `precondition_required`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Replace the product mapping",
+        "tags": [
+          "exploits"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "admin.manage"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "conflict",
+          "precondition_failed",
+          "precondition_required",
+          "rate_limited",
+          "internal",
+          "audit_missing",
           "unavailable",
           "audit_unavailable",
           "overloaded",
@@ -67994,16 +70454,6 @@
             },
             "description": "Internal error: `internal`, `audit_missing`."
           },
-          "501": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Not implemented: `not_configured`."
-          },
           "503": {
             "content": {
               "application/problem+json": {
@@ -68051,7 +70501,6 @@
           "rate_limited",
           "internal",
           "audit_missing",
-          "not_configured",
           "unavailable",
           "audit_unavailable",
           "overloaded",
@@ -73185,6 +75634,889 @@
         "x-rsh-implemented": true
       }
     },
+    "/api/v1/fleet/honeypot-tags": {
+      "get": {
+        "description": "Requires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
+        "operationId": "listHoneypotTags",
+        "parameters": [
+          {
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "maxLength": 2048,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "`json` (default), `csv` or `jsonl`. CSV and JSON lines stream every matching row.",
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ExportFormat"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "description": "Start of the time range (RFC 3339), on the catalog's time field.",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "description": "Page size, 1–500 (default 50). Ignored by exports.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint32",
+              "maximum": 500,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Filter expression (see the filter grammar in the API description). At most 4096 bytes.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Sort: comma-separated field names, `-` for descending (`-started_at,source.ip`).",
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "End of the time range (RFC 3339, exclusive).",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HoneypotTagViewPage"
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/HoneypotTagView"
+                }
+              },
+              "text/csv": {}
+            },
+            "description": "A page of results (`format=json`), or every matching row streamed as CSV (`format=csv`) or JSON lines (`format=jsonl`).",
+            "headers": {
+              "x-export-row-limit": {
+                "description": "On exports: the most rows the export returns.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`, `invalid_filter`, `invalid_sort`, `invalid_cursor`, `invalid_time_range`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Findings that a decoy is publicly tagged as a honeypot",
+        "tags": [
+          "fleet"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "data.read"
+          ]
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "invalid_filter",
+          "invalid_sort",
+          "invalid_cursor",
+          "invalid_time_range",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-fields": "/api/v1/fields/listHoneypotTags",
+        "x-rsh-implemented": true
+      },
+      "post": {
+        "description": "What an analyst saw: who calls the decoy a honeypot and when. The fleet health marks the decoy `burned` and advises to rotate it while the finding stands, which is while the decoy still has the address and nobody cleared it. Nothing is looked up anywhere: the platform sends no address of a decoy to an outside service. A standing finding that says the same is refreshed, not doubled.\n\nRequires one of `cases.write` (analyst, intel, detection, admin), `decoys.deploy_internal` (deception, admin); refined by the request.",
+        "operationId": "recordHoneypotTag",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecordHoneypotTag"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HoneypotTagView"
+                }
+              }
+            },
+            "description": "The finding."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Record that a decoy is publicly tagged as a honeypot",
+        "tags": [
+          "fleet"
+        ],
+        "x-rsh-access": {
+          "kind": "any_of",
+          "permissions": [
+            "cases.write",
+            "decoys.deploy_internal"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/fleet/honeypot-tags/import": {
+      "post": {
+        "description": "What a tool saw elsewhere (a search of its own, a shared list): at most 1000 findings, each recorded for the decoys that have the address now. Addresses no decoy has are listed back.\n\nRequires one of `cases.write` (analyst, intel, detection, admin), `decoys.deploy_internal` (deception, admin); refined by the request.",
+        "operationId": "importHoneypotTags",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportHoneypotTags"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HoneypotTagImport"
+                }
+              }
+            },
+            "description": "What was recorded."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Import findings by address",
+        "tags": [
+          "fleet"
+        ],
+        "x-rsh-access": {
+          "kind": "any_of",
+          "permissions": [
+            "cases.write",
+            "decoys.deploy_internal"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/fleet/honeypot-tags/{id}/clear": {
+      "post": {
+        "description": "Requires one of `cases.write` (analyst, intel, detection, admin), `decoys.deploy_internal` (deception, admin); refined by the request.",
+        "operationId": "clearHoneypotTag",
+        "parameters": [
+          {
+            "description": "Finding identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HoneypotTagId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClearHoneypotTag"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HoneypotTagView"
+                }
+              }
+            },
+            "description": "The finding, cleared."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`, `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Set a finding aside",
+        "tags": [
+          "fleet"
+        ],
+        "x-rsh-access": {
+          "kind": "any_of",
+          "permissions": [
+            "cases.write",
+            "decoys.deploy_internal"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "invalid_parameter",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "conflict",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
     "/api/v1/fleet/internal-ranges": {
       "get": {
         "description": "A decoy on any other address outside the private, unique-local, loopback, link-local and documentation ranges is internet-facing whatever its exposure class says. The list is changed by a two-person `decoy.exposure` request on the object `internal_ranges` with the change `{\"ranges\": [...]}`.\n\nRequires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
@@ -75547,6 +78879,194 @@
           "timeout"
         ],
         "x-rsh-fields": "/api/v1/fields/listTokenTrips",
+        "x-rsh-implemented": true
+      },
+      "post": {
+        "description": "The SIEM's intake: the token it matched, the value it saw, or the log line that holds it (the latter needs a keyring minter). Values and lines only find the token; no part of them is stored. A new sighting records a trip observed on production, and raises one critical alert per token, system and day; both reach subscribed webhooks. At most 100 reports a request, and a budget of reports per second per caller: a batch is taken whole or not at all, and `rate_limited` says after how long there is room for all of it.\n\nRequires `detection.write` (detection, admin).",
+        "operationId": "reportTokenTrips",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReportTrips"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TripsReported"
+                }
+              }
+            },
+            "description": "What became of each report."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Report honeytokens seen in production logs",
+        "tags": [
+          "honeytokens"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "detection.write"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
         "x-rsh-implemented": true
       }
     },
@@ -81968,7 +85488,7 @@
     },
     "/api/v1/misses/{id}/replay": {
       "post": {
-        "description": "Queues a replay of the raw request against the reference in the lab (no egress, reverted afterwards) and returns the job. Refused with `conflict` for a closed miss or while a replay is queued, and with `policy_violation` when the raw request was not kept.\n\nRequires `deception.manage` (deception, admin).",
+        "description": "Queues a replay of the raw request against the reference in the lab (no egress, reverted afterwards) and returns the job. Refused with `conflict` for a closed miss or while a replay is queued, and with `policy_violation` when no request that can be replayed was kept (`not_replayable` of the miss says why). A kept request marked `credential` needs `credentials.cleartext` as well, and the replay is recorded as a reveal.\n\nRequires `deception.manage` (deception, admin).",
         "operationId": "replayMiss",
         "parameters": [
           {
@@ -82033,7 +85553,7 @@
                 }
               }
             },
-            "description": "Forbidden: `forbidden`."
+            "description": "Forbidden: `forbidden`, `grant_required`."
           },
           "404": {
             "content": {
@@ -82191,6 +85711,7 @@
           "invalid_token",
           "token_expired",
           "forbidden",
+          "grant_required",
           "not_found",
           "conflict",
           "rate_limited",
@@ -83087,7 +86608,7 @@
     },
     "/api/v1/nodes/desired-state": {
       "get": {
-        "description": "A farm node's document names it in `audience`. A deleted or retired farm node that has not stopped gets one with itself `down` and nothing to serve; a retired or deleted sensor, one that stops it. Supports `If-None-Match` with the returned `ETag` (304 when unchanged).\n\nNode credential (`rshn_…`) only.",
+        "description": "A farm node's document names it in `audience`. A deleted or retired farm node that has not stopped gets one with itself `down` and nothing to serve; a retired or deleted sensor, one that stops it. Supports `If-None-Match` with the returned `ETag` (304 when unchanged). A node may say what it runs in two request headers, also taken on `pullKillSwitches`, which `getFleetHealth` shows and judges: `Rsh-Desired-Generation` (generation of the desired state it applies, 0 for none) and `Rsh-Active-Sessions` (sessions in progress).\n\nNode credential (`rshn_…`) only.",
         "operationId": "pullDesiredState",
         "parameters": [
           {
@@ -83252,7 +86773,7 @@
     },
     "/api/v1/nodes/kill-switches": {
       "get": {
-        "description": "Every farm node that holds a credential gets it, removed or not. Signed again when the published list is older than 30 s. A node says what it applies in two request headers, which the kill switches report per node: `Rsh-Kill-Generation` (generation of the list it applies, 0 for none) and `Rsh-Kill-Status` (`applied`, `stale`, `refused`, `unreachable` or `missing`).\n\nNode credential (`rshn_…`) only.",
+        "description": "Every farm node that holds a credential gets it, removed or not. Signed again when the published list is older than 30 s. A node says what it applies in two request headers, which the kill switches report per node: `Rsh-Kill-Generation` (generation of the list it applies, 0 for none) and `Rsh-Kill-Status` (`applied`, `stale`, `refused`, `unreachable` or `missing`). The headers of `pullDesiredState` that say what the node runs are taken here too.\n\nNode credential (`rshn_…`) only.",
         "operationId": "pullKillSwitches",
         "parameters": [
           {
@@ -99645,7 +103166,7 @@
     },
     "/healthz": {
       "get": {
-        "description": "Public: no credentials.",
+        "description": "On a deployment with `api.neutral_public`, the body is empty (as is that of a ready `/readyz`), and `/api/v1/openapi.json` answers `404`.\n\nPublic: no credentials.",
         "operationId": "getHealth",
         "responses": {
           "200": {

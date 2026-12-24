@@ -8,11 +8,14 @@
 //! Error-level findings of the definition's own rules refuse `createWorld`, `replaceWorld`
 //! and `generateWorldContent`; any error-level finding refuses deploying a persona of the
 //! world ([`ensure_deployable`], called by the fleet module).
+//!
+//! The honeytoken slots of a generated world are filled before it is frozen ([`tokens`]).
 
 pub mod check;
 pub mod engine;
 pub mod model;
 pub mod ports;
+pub mod tokens;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -62,6 +65,7 @@ const SCAN: usize = 100_000;
 pub fn register(r: &mut Registrar) {
     r.resource_repository::<WorldDefinition>(10_000);
     r.repository::<WorldCheck>("world_check", 10_000);
+    r.repository::<tokens::WorldToken>("world_token", 200_000);
     r.port(|| Arc::new(WorldPolicy::default()));
     r.port(|| Arc::new(RecordedChecker) as Arc<dyn WorldChecker>);
     r.port(|| Arc::new(MemoryContentQueue::default()) as Arc<dyn ContentQueue>);
@@ -319,7 +323,8 @@ pub async fn deploy_blockers(ctx: &Ctx, persona: &Persona) -> Result<Vec<WorldFi
 }
 
 /// Refuses with `policy_violation` when the world of any of `personas` has an error-level
-/// finding (each world is evaluated once).
+/// finding (each world is evaluated once). Personas that pass get the honeytokens of their
+/// world tied to their decoys ([`tokens::link_personas`]).
 pub async fn ensure_deployable(ctx: &Ctx, personas: &[&Persona]) -> Result<(), ApiError> {
     let mut seen: BTreeMap<String, Vec<WorldFinding>> = BTreeMap::new();
     let mut problems = Vec::new();
@@ -342,6 +347,7 @@ pub async fn ensure_deployable(ctx: &Ctx, personas: &[&Persona]) -> Result<(), A
         }
     }
     if problems.is_empty() {
+        tokens::link_personas(ctx, personas).await;
         return Ok(());
     }
     Err(ApiError::new(ErrorCode::PolicyViolation)
@@ -585,7 +591,7 @@ async fn generate_content(
             .detail(json!({"world": key, "revision": v.revision})),
     )
     .await?;
-    let job = queue.enqueue(job).await?;
+    let job = queue.enqueue_for(ctx.clone(), job).await?;
     Ok((StatusCode::ACCEPTED, Json(job)).into_response())
 }
 

@@ -96,6 +96,21 @@ impl Cidr {
         self.prefix == if self.addr.is_ipv4() { 32 } else { 128 }
     }
 
+    /// The highest address inside.
+    pub(super) fn last(&self) -> IpAddr {
+        match self.addr {
+            IpAddr::V4(a) => {
+                let mask = u32::from(mask_v4(Ipv4Addr::BROADCAST, self.prefix));
+                IpAddr::V4(Ipv4Addr::from(u32::from(a) | !mask))
+            }
+            IpAddr::V6(a) => {
+                let ones = Ipv6Addr::from(u128::MAX);
+                let mask = u128::from(mask_v6(ones, self.prefix));
+                IpAddr::V6(Ipv6Addr::from(u128::from(a) | !mask))
+            }
+        }
+    }
+
     /// Whether `ip` lies inside.
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (self.addr, canonical_ip(ip)) {

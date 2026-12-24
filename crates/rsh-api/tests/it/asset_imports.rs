@@ -6,7 +6,7 @@
 use super::common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -526,6 +526,7 @@ async fn package_versions_of_an_affected_build_are_listed() {
         ("deb", Some("1.24.0-2")),
         ("ubuntu", Some("1.24.0-6ubuntu14.4")),
         ("word", Some("1.24.0-ubuntu1")),
+        ("bsd", Some("1.24.0,1")),
         ("later", Some("1.24.1-1.el9")),
     ]);
     let r = put(&h, &format!("{IMPORTS}/cmdb"), &admin, document).await;
@@ -538,6 +539,7 @@ async fn package_versions_of_an_affected_build_are_listed() {
     assert_eq!(
         found,
         vec![
+            unsure("bsd"),
             unsure("deb"),
             row("plain", "affected", ""),
             unsure("rpm"),
@@ -731,7 +733,23 @@ async fn a_connector_export_of_long_ago_does_not_count() {
 struct Slow {
     inner: MemoryRepository<ImportChunk>,
     inserts: AtomicU32,
+    /// How long a write of a part takes.
     wait: Duration,
+    reads: AtomicU32,
+    /// How long a read of a part takes.
+    read_wait: Duration,
+}
+
+impl Slow {
+    fn new(wait: Duration, read_wait: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            inner: MemoryRepository::new(100),
+            inserts: AtomicU32::new(0),
+            wait,
+            reads: AtomicU32::new(0),
+            read_wait,
+        })
+    }
 }
 
 impl Repository<ImportChunk> for Slow {
@@ -739,7 +757,11 @@ impl Repository<ImportChunk> for Slow {
         &'a self,
         id: &'a str,
     ) -> BoxFuture<'a, Result<Option<Versioned<ImportChunk>>, StoreError>> {
-        self.inner.get(id)
+        Box::pin(async move {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.read_wait).await;
+            self.inner.get(id).await
+        })
     }
     fn list<'a>(
         &'a self,
@@ -783,11 +805,7 @@ impl Repository<ImportChunk> for Slow {
 async fn an_upload_cut_off_by_a_timeout_leaves_no_parts() {
     let mut config = relaxed();
     config.request_timeout = Duration::from_secs(2);
-    let chunks = Arc::new(Slow {
-        inner: MemoryRepository::new(100),
-        inserts: AtomicU32::new(0),
-        wait: Duration::from_secs(3),
-    });
+    let chunks = Slow::new(Duration::from_secs(3), Duration::ZERO);
     let port = chunks.clone();
     let h = Harness::build(config, move |b| {
         b.with_port::<dyn Repository<ImportChunk>>(port)
@@ -861,4 +879,284 @@ async fn parts_left_by_a_stopped_server_are_removed_later() {
     assert!(inventory.delete("cmdb").await.unwrap().is_some());
     assert!(chunks.scan(100).await.unwrap().is_empty());
     assert!(inventory.read().await.unwrap().0.loose.is_empty());
+}
+
+/// One asset of `prefix` with `findings` scanner findings on it.
+fn scanned(prefix: &str, findings: usize) -> Value {
+    let id = format!("{prefix}1");
+    let findings: Vec<Value> = (0..findings)
+        .map(|i| json!({"asset_id": id, "vuln": format!("CVE-2099-{:04}", i + 1)}))
+        .collect();
+    json!({"generated_at": "2025-12-31T06:00:00Z",
+        "assets": [{"id": id, "source": "scanner"}], "findings": findings})
+}
+
+/// Scanner findings count towards the totals, in number and in bytes: two uploads that are
+/// each accepted cannot together make the report fail.
+#[tokio::test]
+async fn findings_of_all_imports_count_towards_the_bounds() {
+    let stats = stats();
+    let limits = Arc::new(ImportLimits {
+        total_findings: 3,
+        ..ImportLimits::default()
+    });
+    let h = Harness::build(relaxed(), move |b| {
+        b.with_port::<dyn ExploitStats>(stats)
+            .with_port::<ImportLimits>(limits)
+    })
+    .await;
+    let admin = h.token("ada", &["admin"]);
+    let ann = h.token("ann", &["analyst"]);
+    let url = |name: &str| format!("{IMPORTS}/{name}");
+
+    let r = put(&h, &url("one"), &admin, scanned("a", 2)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = put(&h, &url("two"), &admin, scanned("b", 2)).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+    h.contract().check("importAssetInventory", &r);
+    assert_eq!(r.json["errors"][0]["field"], "findings", "{}", r.text());
+    assert!(r.text().contains("3 scanner findings"), "{}", r.text());
+    let csv = "asset_id,source,vuln\nc1,scanner,CVE-2099-0001\nc1,scanner,CVE-2099-0002\n";
+    let path = format!("{IMPORTS}/two/csv?generated_at=2025-12-31T06:00:00Z");
+    let r = put_bytes(&h, &path, &admin, "text/csv", csv.into()).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+    assert!(r.text().contains("3 scanner findings"), "{}", r.text());
+    let r = put(&h, &url("two"), &admin, scanned("b", 1)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    // Replacing an import counts what replaces it, not both.
+    let r = put(&h, &url("one"), &admin, scanned("a", 2)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = h.get(EXPOSURE, &ann).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(assets(&r.json).len(), 2, "{}", r.text());
+
+    // Their bytes are part of the estimate, not only those of the assets.
+    let limits = Arc::new(ImportLimits {
+        total_bytes: 4096,
+        ..ImportLimits::default()
+    });
+    let h = Harness::build(relaxed(), move |b| b.with_port::<ImportLimits>(limits)).await;
+    let admin = h.token("ada", &["admin"]);
+    let r = put(&h, &url("one"), &admin, scanned("a", 2)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = put(&h, &url("two"), &admin, scanned("b", 40)).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+    assert!(r.text().contains("estimated bytes"), "{}", r.text());
+}
+
+/// Two uploads that both pass the check while they are written: the second to be put in force
+/// is refused then, with the bound it would pass.
+#[tokio::test]
+async fn uploads_at_the_same_time_cannot_pass_a_bound_together() {
+    let chunks = Slow::new(Duration::from_millis(300), Duration::ZERO);
+    let port = chunks.clone();
+    let limits = Arc::new(ImportLimits {
+        total_findings: 3,
+        ..ImportLimits::default()
+    });
+    let h = Harness::build(relaxed(), move |b| {
+        b.with_port::<dyn Repository<ImportChunk>>(port)
+            .with_port::<ImportLimits>(limits)
+    })
+    .await;
+    let admin = h.token("ada", &["admin"]);
+    // The identity provider's keys are fetched before the two requests, not by them.
+    let r = h.get(IMPORTS, &admin).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let (one, two) = (format!("{IMPORTS}/one"), format!("{IMPORTS}/two"));
+    let (a, b) = tokio::join!(
+        put(&h, &one, &admin, scanned("a", 2)),
+        put(&h, &two, &admin, scanned("b", 2)),
+    );
+    let mut statuses = [a.status.as_u16(), b.status.as_u16()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 422], "{} / {}", a.text(), b.text());
+    let refused = if a.status == StatusCode::OK { &b } else { &a };
+    assert!(
+        refused.text().contains("3 scanner findings"),
+        "{}",
+        refused.text()
+    );
+    let inventory = h.app.port::<StoredInventory>().unwrap();
+    let (state, _) = inventory.read().await.unwrap();
+    assert_eq!(state.imports.len(), 1, "{state:?}");
+    assert!(state.loose.is_empty(), "{state:?}");
+    assert_eq!(chunks.scan(100).await.unwrap().len(), 1);
+}
+
+/// Imports of one asset each, running an affected version, so that putting them together
+/// reads one part for each.
+async fn many_imports(h: &Harness, admin: &str, n: usize) {
+    assert_eq!(set_mapping(h, admin, mapping()).await.status, 200);
+    for i in 0..n {
+        let id = format!("a{i}");
+        let body = export(&[(&id, Some("9.1"))]);
+        let r = put(h, &format!("{IMPORTS}/n{i}"), admin, body).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+}
+
+/// Many first reports at once put the inventory together once, not once each.
+#[tokio::test]
+async fn first_reports_at_once_read_each_part_once() {
+    let chunks = Slow::new(Duration::ZERO, Duration::from_millis(100));
+    let port = chunks.clone();
+    let stats = stats();
+    let h = Harness::build(relaxed(), move |b| {
+        b.with_port::<dyn ExploitStats>(stats)
+            .with_port::<dyn Repository<ImportChunk>>(port)
+    })
+    .await;
+    let admin = h.token("ada", &["admin"]);
+    let ann = h.token("ann", &["analyst"]);
+    many_imports(&h, &admin, 4).await;
+    let parts = u32::try_from(chunks.scan(100).await.unwrap().len()).unwrap();
+    assert_eq!(parts, 4);
+    chunks.reads.store(0, Ordering::SeqCst);
+    let reports = futures::future::join_all((0..8).map(|_| h.get(EXPOSURE, &ann))).await;
+    for r in &reports {
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert_eq!(assets(&r.json).len(), 4, "{}", r.text());
+    }
+    assert_eq!(chunks.reads.load(Ordering::SeqCst), parts);
+    // And what was put together answers the next report without a read.
+    let r = h.get(EXPOSURE, &ann).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(chunks.reads.load(Ordering::SeqCst), parts);
+}
+
+/// Putting the inventory together takes longer than a request may: the request is told so,
+/// and the work goes on and answers the next ones.
+#[tokio::test]
+async fn a_build_outlasts_the_request_that_started_it() {
+    let mut config = relaxed();
+    config.request_timeout = Duration::from_secs(1);
+    let chunks = Slow::new(Duration::ZERO, Duration::from_millis(300));
+    let port = chunks.clone();
+    let stats = stats();
+    let h = Harness::build(config, move |b| {
+        b.with_port::<dyn ExploitStats>(stats)
+            .with_port::<dyn Repository<ImportChunk>>(port)
+    })
+    .await;
+    let admin = h.token("ada", &["admin"]);
+    let ann = h.token("ann", &["analyst"]);
+    many_imports(&h, &admin, 8).await;
+    chunks.reads.store(0, Ordering::SeqCst);
+    let r = h.get(EXPOSURE, &ann).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    assert_eq!(r.code(), "timeout", "{}", r.text());
+    let mut last = r;
+    for _ in 0..60 {
+        last = h.get(EXPOSURE, &ann).await;
+        if last.status == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(last.status, StatusCode::OK, "{}", last.text());
+    assert_eq!(assets(&last.json).len(), 8, "{}", last.text());
+    assert_eq!(chunks.reads.load(Ordering::SeqCst), 8, "one build only");
+}
+
+/// The record of what is imported, whose first read after the parts are named takes its
+/// time: the read with which the upload is put in force.
+struct SlowCommit {
+    inner: MemoryRepository<InventoryState>,
+    written: AtomicBool,
+    slowed: AtomicBool,
+    wait: Duration,
+}
+
+impl Repository<InventoryState> for SlowCommit {
+    fn get<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Versioned<InventoryState>>, StoreError>> {
+        Box::pin(async move {
+            if self.written.load(Ordering::SeqCst) && !self.slowed.swap(true, Ordering::SeqCst) {
+                tokio::time::sleep(self.wait).await;
+            }
+            self.inner.get(id).await
+        })
+    }
+    fn list<'a>(
+        &'a self,
+        q: &'a ListQuery,
+    ) -> BoxFuture<'a, Result<PageOut<Keyed<InventoryState>>, StoreError>> {
+        self.inner.list(q)
+    }
+    fn insert<'a>(
+        &'a self,
+        id: &'a str,
+        v: InventoryState,
+    ) -> BoxFuture<'a, Result<Versioned<InventoryState>, StoreError>> {
+        Box::pin(async move {
+            let out = self.inner.insert(id, v).await;
+            self.written.store(true, Ordering::SeqCst);
+            out
+        })
+    }
+    fn update<'a>(
+        &'a self,
+        id: &'a str,
+        expected: u64,
+        v: InventoryState,
+    ) -> BoxFuture<'a, Result<Versioned<InventoryState>, StoreError>> {
+        self.inner.update(id, expected, v)
+    }
+    fn delete<'a>(&'a self, id: &'a str, expected: u64) -> BoxFuture<'a, Result<(), StoreError>> {
+        self.inner.delete(id, expected)
+    }
+    fn scan<'a>(
+        &'a self,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<Keyed<InventoryState>>, StoreError>> {
+        self.inner.scan(limit)
+    }
+}
+
+/// A request that times out just before its upload is put in force: it is not.
+#[tokio::test]
+async fn an_upload_cut_off_before_the_last_write_is_not_put_in_force() {
+    let mut config = relaxed();
+    config.request_timeout = Duration::from_secs(1);
+    let state = Arc::new(SlowCommit {
+        inner: MemoryRepository::new(1),
+        written: AtomicBool::new(false),
+        slowed: AtomicBool::new(false),
+        wait: Duration::from_secs(3),
+    });
+    let chunks = Slow::new(Duration::ZERO, Duration::ZERO);
+    let (record, parts) = (state.clone(), chunks.clone());
+    let h = Harness::build(config, move |b| {
+        b.with_port::<dyn Repository<InventoryState>>(record)
+            .with_port::<dyn Repository<ImportChunk>>(parts)
+    })
+    .await;
+    let admin = h.token("ada", &["admin"]);
+    let r = put(
+        &h,
+        &format!("{IMPORTS}/cmdb"),
+        &admin,
+        export(&[("a1", Some("9.1"))]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    assert_eq!(r.code(), "timeout", "{}", r.text());
+    assert!(
+        state.slowed.load(Ordering::SeqCst),
+        "the commit was not reached"
+    );
+    let inventory = h.app.port::<StoredInventory>().unwrap();
+    for _ in 0..200 {
+        let (state, _) = inventory.read().await.unwrap();
+        if state.loose.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (now, _) = inventory.read().await.unwrap();
+    assert!(now.loose.is_empty() && now.imports.is_empty(), "{now:?}");
+    assert!(chunks.scan(100).await.unwrap().is_empty());
 }

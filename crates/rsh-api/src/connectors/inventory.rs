@@ -75,11 +75,13 @@ const MAX_MAPPINGS: usize = 10_000;
 /// Most inventory entries held (assets × mapped software).
 pub(crate) const MAX_ENTRIES: usize = 1_000_000;
 /// Most memory the entries held may take, estimated bytes ([`weigh`]).
-const MAX_HELD_BYTES: usize = 512 << 20;
+pub(crate) const MAX_HELD_BYTES: usize = 512 << 20;
 /// What one asset record takes besides its texts and addresses.
 const ASSET_BYTES: usize = 256;
 /// What one software entry takes besides its texts.
 const SOFTWARE_BYTES: usize = 128;
+/// What one scanner finding takes besides its texts.
+const FINDING_BYTES: usize = 128;
 /// How far ahead of the clock an export may be dated.
 const CLOCK_SKEW: Duration = Duration::from_secs(3600);
 
@@ -335,11 +337,12 @@ pub(crate) fn validate(doc: &InventoryDocument, now: Timestamp) -> Result<(), Im
     Ok(())
 }
 
-/// What assets would take the correlator: at most this many entries and estimated bytes, under
-/// any product mapping.
+/// What a document would take the correlator: at most this many entries, scanner findings and
+/// estimated bytes, under any product mapping.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Weight {
     pub(crate) entries: u64,
+    pub(crate) findings: u64,
     pub(crate) bytes: u64,
 }
 
@@ -365,10 +368,16 @@ fn software_bytes(s: Option<&InventorySoftware>) -> usize {
     }))
 }
 
-/// The [`Weight`] of `assets`.
-pub(crate) fn weigh(assets: &[InventoryAsset]) -> Weight {
+/// The [`Weight`] of `assets` and `findings`.
+pub(crate) fn weigh(assets: &[InventoryAsset], findings: &[ScannerFinding]) -> Weight {
     let mut entries = 0usize;
     let mut bytes = 0usize;
+    for f in findings {
+        bytes = bytes
+            .saturating_add(FINDING_BYTES)
+            .saturating_add(f.asset_id.len())
+            .saturating_add(f.vuln.len());
+    }
     for a in assets {
         // An asset with no software still has one entry.
         entries = entries.saturating_add(a.software.len().max(1));
@@ -382,6 +391,7 @@ pub(crate) fn weigh(assets: &[InventoryAsset]) -> Weight {
     }
     Weight {
         entries: entries as u64,
+        findings: findings.len() as u64,
         bytes: bytes as u64,
     }
 }
@@ -856,8 +866,17 @@ mod tests {
                 .all(|e| Arc::ptr_eq(&e.product, &c.entries[0].product))
         );
         // What an upload is refused on is never less than what is then held.
-        let weight = weigh(&assets);
+        let weight = weigh(&assets, &[]);
         assert_eq!(weight.entries, 200);
+        assert_eq!(weight.findings, 0);
+        // Findings are counted and take their part of the estimate.
+        let finding = ScannerFinding {
+            asset_id: "a1".into(),
+            vuln: "CVE-2099-0001".into(),
+        };
+        let with = weigh(&assets, &[finding.clone(), finding]);
+        assert_eq!((with.entries, with.findings), (200, 2));
+        assert_eq!(with.bytes - weight.bytes, 2 * (128 + 2 + 13));
         assert!(
             c.bytes as u64 <= weight.bytes,
             "{} {}",

@@ -1,8 +1,8 @@
 //! The intake of honeytoken trips seen in production logs (docs/05 §5, "SIEM In").
 //!
 //! A SIEM reports a token it matched (by identifier), the value it saw, or the log line that
-//! holds it. Values and lines are used to find the token and then dropped: neither is stored,
-//! logged or audited. Each new trip raises one critical alert per token, production system and
+//! holds it. Values and lines are used to find the token and then dropped: neither they nor any
+//! part of them is stored, logged or audited. Each new trip raises one critical alert per token, production system and
 //! day (docs/05 §6: a honeytoken used on a production system), which the event watcher
 //! announces to subscribed webhooks, as it announces the trip.
 
@@ -143,7 +143,6 @@ struct Found {
     method: TripMethod,
     key_standing: Option<KeyStanding>,
     transformations: Vec<String>,
-    context: Option<String>,
 }
 
 impl Found {
@@ -153,7 +152,6 @@ impl Found {
             method: TripMethod::SiemMatch,
             key_standing: None,
             transformations: Vec::new(),
-            context: None,
         }
     }
 }
@@ -197,7 +195,6 @@ impl Tokens {
                         method: TripMethod::Mac,
                         key_standing: r.key_standing,
                         transformations: r.transformations,
-                        context: r.context,
                     })
                 })
                 .take(MAX_PER_LINE)
@@ -420,6 +417,10 @@ pub(super) async fn report(
             });
             continue;
         }
+        // As they are stored and compared: a report that differs by blanks is the same.
+        let system = r.system.trim();
+        let field = r.field.as_deref().map(str::trim);
+        let reference = r.reference.as_deref().map(str::trim);
         for f in found {
             let at = r.at.unwrap_or(now);
             let token_id = f.token.id.to_string();
@@ -428,19 +429,19 @@ pub(super) async fn report(
             // The SIEM's identifier names the event whenever it is reported again (the trip
             // identifier is then dated by the token, which does not move); without one, the
             // sighting is what names it.
-            let uuid = match &r.reference {
+            let uuid = match reference {
                 Some(reference) => derived(
                     millis(f.token.created_at),
-                    &["reference", &token_id, &r.system, reference],
+                    &["reference", &token_id, system, reference],
                 ),
                 None => derived(
                     millis(at),
                     &[
                         "sighting",
                         &token_id,
-                        &r.system,
+                        system,
                         &source,
-                        r.field.as_deref().unwrap_or(""),
+                        field.unwrap_or(""),
                         &when,
                     ],
                 ),
@@ -464,14 +465,14 @@ pub(super) async fn report(
                 [one] if !more => Some(one.id),
                 _ => None,
             };
-            let alert_id = alert(&ctx, &f.token, &r.system, at, r.source_ip).await?;
+            let alert_id = alert(&ctx, &f.token, system, at, r.source_ip).await?;
             let trip = TokenTrip {
                 id,
                 token_id: f.token.id,
                 kind: f.token.kind,
                 at,
                 observed_on: ObservedOn::Production,
-                observed_system: r.system.trim().to_owned(),
+                observed_system: system.to_owned(),
                 trip_source: TripSource::Siem,
                 method: f.method,
                 key_standing: f.key_standing,
@@ -480,8 +481,10 @@ pub(super) async fn report(
                 decoy_id: None,
                 source_ip: r.source_ip,
                 transformations: f.transformations,
-                context: f.context,
-                field: r.field.clone(),
+                // Text around the token is what else the line said (other people's
+                // secrets included): none of it is kept.
+                context: None,
+                field: field.map(str::to_owned),
                 alert_id: Some(alert_id),
             };
             ctx.audit(

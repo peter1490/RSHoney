@@ -10,6 +10,7 @@ Honeytokens (credentials, API keys, URLs, DNS names, documents, configuration se
 | `createHoneytoken` | `POST /api/v1/honeytokens` | `deception.manage` | Mints a value through the minter and seals it, then records the placements. Answers 201 with the value (**shown once**) and an ETag. |
 | `listTokenDescriptors` | `GET /api/v1/honeytokens/descriptors` | `data.read` | *Added.* The minter's descriptors. |
 | `listTokenTrips` | `GET /api/v1/honeytokens/trips` | `data.read` | `ListSpec` over `trip_fields`, default sort `-at`. |
+| `reportTokenTrips` | `POST /api/v1/honeytokens/trips` | `detection.write` | *Added.* The SIEM's intake (`intake.rs`): at most 100 reports, each a token identifier, a value or a log line. No part of a value or line is kept (the trip has no `context`). One trip per sighting, one critical alert per token, system and day. A budget of reports per second per caller (`limit.rs`): a batch is taken whole or not at all. |
 | `getHoneytoken` | `GET /api/v1/honeytokens/{id}` | `data.read` | Token, up to 200 placements, trip count, last trip. ETag. |
 | `updateHoneytoken` | `PATCH /api/v1/honeytokens/{id}` | `deception.manage` | *Added.* Edits name, description, campaign, tags and state. Requires `If-Match`. |
 | `revealHoneytokenValue` | `POST /api/v1/honeytokens/{id}/reveal` | `deception.manage` | *Added.* Body `{reason}`. The reveal is audited with its reason **before** the value is opened. If the audit fails, the answer is 503 and nothing is revealed. |
@@ -41,4 +42,5 @@ The types mirror `rsh-honeytoken`: `KindClass` → `TokenClass`, `KeyStanding`, 
 ## Gaps
 
 - No operation to add a placement later or to delete a token. Retiring is done through `state`.
-- Trips are read-only here; they are written by the producer.
+- Trips are written by the producer and by the intake; none is edited or deleted here.
+- The intake was tried against this API only, with no SIEM.

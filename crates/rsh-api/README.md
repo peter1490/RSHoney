@@ -70,7 +70,9 @@ the captures bucket, indexed by reference) and `modules::reports::render::Stored
 attachment, by the audited `GET /api/v1/objects/{sha256}`). `backend.install_world_engine(builder,
 catalog, policy)` makes `rsh-world` the world builder's checker and content queue
 (`modules::world::engine::WorldEngine`: generation, refresh, freeze and check on a blocking
-thread, one job at a time, at most 64 waiting; jobs and outputs as documents).
+thread, one job at a time, at most 64 waiting; jobs and outputs as documents). Before a world is
+frozen its honeytoken slots get values from the honeytoken minter, kept in the honeytoken store
+with the decoys they are planted on (`modules::world` README, "Honeytokens of a world").
 
 ### What each module reads, and who writes it
 
@@ -466,18 +468,33 @@ an export under a source name (`PUT /api/v1/asset-inventory/imports/{name}`, JSO
 `…/{name}/csv`, RFC 4180 with one row per asset and software; `asset_id` is required, the other
 columns are `source`, `hostname`, `addresses`, `owner`, `business_unit`, `internet_facing`,
 `last_seen`, `decoy`, `software`, `vendor`, `version` and `vuln` for a scanner finding). At most
-32 MiB and 100 000 assets an upload, 200 000 in all, 16 imports; an import older than 14 days no
-longer counts. The product mapping is stored too (`GET`/`PUT
+32 MiB and 100 000 assets an upload, 16 imports, and in all the imports 200 000 assets,
+1 000 000 software entries, 1 000 000 scanner findings and an estimated 256 MiB of entries and
+findings in memory; one asset has at most 64 addresses and 1000 software entries. An upload over
+a bound is refused (`422`), so an accepted one never makes the report fail. CSV is read a row at
+a time and stops at the row that passes a bound, or when the request is gone. The write runs in a
+task of its own: a request cut off by the time limit before the final write puts nothing in force
+and leaves no parts; one cut off during that write may still take effect, and the import list
+says whether it did. Parts whose writer never came back (the server stopped) are removed by the
+first upload or deletion an hour later. The correlator over the imports is put together after a
+change and once a day, by one task however many requests ask; a request that runs out of time
+does not stop it. An import older than 14 days no longer counts. The product mapping is stored too (`GET`/`PUT
 /api/v1/asset-inventory/product-mapping`, `If-Match`); names it does not list never match and are
 returned by the upload. With nothing current, the exposure report names no asset and no source.
 A server with `[inventory]` answers `409` to uploads. Unlike `[inventory]`, uploads do not publish
 `estate_exposure` for the alert stage.
 
 **Why a version could not be compared** (`version_unknown_reason`): `not_reported`,
-`no_affected_range`, `unreadable`, `less_precise` (`9.4` against a bound `9.4.2`),
-`unknown_suffix` (a build or distribution suffix whose order is not known),
-`different_scheme` (a date against a release number, or an epoch on one side only). An asset
-whose version is certainly outside every range is left out.
+`no_affected_range`, `unreadable` (no digit, an epoch such as `2:1.1`, characters outside ASCII),
+`less_precise` (`9.4` against a bound `9.4.2`), `unknown_suffix` (a suffix whose order is not
+known, or an affected build followed by a package revision: `1.24.0-1.el9` against `1.24.0`),
+`different_scheme` (a number against a letter, a date or year against a release number, two
+dates whose first parts have another number of digits such as `2023-12-01` and `20231201`, or a
+package revision where the bound goes on with the release: `9.4-3` against `9.4.2`). What follows
+`-`, `_`, `+`, `,` or a space is a package revision or a build: a build of the fixed release is
+past the fix, and one of an earlier release is before it. A pre-release word is read the same
+after any number of zeros (`7.0.0-rc1` is `7.0-rc1`). An asset whose version is certainly
+outside every range is left out.
 
 **Exposure correlation** (`[inventory]`; `connectors::inventory`, `backend::estate`). The server
 imports an export of the organisation's assets from a file (`path`) or an HTTPS endpoint (`url`,
@@ -508,8 +525,8 @@ the whole export. Leave `findings` out when there is no scanner.
   `estate_exposure` holds per vulnerability `{product_run, exposed_assets,
   internet_facing_assets, as_of}`, expiring with the export. `exposed_assets` counts affected
   and scanner-confirmed assets, not unknown versions. A vulnerability whose products are neither
-  present nor all mapped has no document (unknown, not absent). The alert stage does not read it
-  yet.
+  present nor all mapped has no document (unknown, not absent). The alert stage reads it
+  (`rsh-workers`).
 
 Verified with invented exports, from a file and a local TLS server; not against a real EASM,
 asset database or scanner, whose export the operator has to map.
@@ -721,8 +738,8 @@ write to the store therefore need synchronised clocks (NTP). A row dated ahead d
 the mark past the rows of the present, and a row that cannot be read is logged and passed over.
 
 **Given up, and kill switches.** A delivery that becomes a dead letter raises an alert (rule
-`delivery.dead_letter`: high, critical when it was a kill switch), one per destination and UTC
-day. It is listed and announced to `alert.raised` subscribers like any alert; when that
+`delivery.dead_letter`), high, one per destination and UTC day; a kill-switch notification has
+a critical one of its own, one per destination and change, naming the switch. It is listed and announced to `alert.raised` subscribers like any alert; when that
 announcement is itself given up, nothing further is raised. A kill switch carries
 `notification`: `of` (`engaged` or `released`), `state` (`queued`; `delivered`, the receiver
 accepted it; `given_up`, with the last error; `not_queued`), and when.
@@ -739,21 +756,24 @@ accepted it; `given_up`, with the last error; `not_queued`), and when.
 - **Honeypot tags** (`/api/v1/fleet/honeypot-tags`): a finding that a decoy is publicly called a
   honeypot, with who says so and when, recorded by an analyst or imported by address (at most
   1000 at a time). The platform looks nothing up: no decoy address leaves it this way. A
-  finding stands while the decoy keeps the address and nobody cleared it; while it stands the
-  decoy is `burned` and fleet health carries the rotation advice of docs/03 §12.
+  finding stands while the decoy keeps the address and nobody cleared it. Fleet health lists
+  the standing ones on the decoy's row (`honeypot_tags`); while one stands an exposed decoy is
+  `burned` and carries the rotation advice of docs/03 §12, `since` the first time it was seen.
 - **Production sightings** (`POST /api/v1/honeytokens/trips`, permission `detection.write`, so a
   SIEM's API key has the `detection` role): a token by identifier, by value, or in a log line
   (only with a keyring minter, which recognises its own values). Values and lines are used to
-  find the token and are not stored, logged or audited. A sighting is recorded once (by the
-  SIEM's `reference`, else by token, system, source, field and time) and raises one critical
-  alert (`honeytoken.production`) per token, system and day. Its own rate limit:
-  `[api] intake_reports_per_second` (20) and `intake_burst` (500), counted in reports.
+  find the token and no part of them is stored, logged or audited. A sighting is recorded once
+  (by the SIEM's `reference`, else by token, system, source, field and time) and raises one
+  critical alert (`honeytoken.production`) per token, system and day. Its own rate limit:
+  `[api] intake_reports_per_second` (20) and `intake_burst` (500), counted in reports; a batch
+  is taken whole or not at all, and `Retry-After` is when there is room for all of it.
 
 ## What partners and strangers see
 
 - **STIX and TAXII.** Every indicator of a TAXII collection carries a TLP marking definition of
-  STIX 2.1; AMBER+STRICT, which the specification lacks, is `[taxii] amber_strict_marking` or
-  else RED. The pipeline's published STIX feeds are collections too.
+  STIX 2.1: the entry's, else the feed's, else `[taxii] default_tlp` (`amber`); AMBER+STRICT,
+  which the specification lacks, is `[taxii] amber_strict_marking` or else RED. The pipeline's
+  published STIX feeds are collections too.
 - **Names.** Client fingerprints use a custom object type: `x-client-fingerprint` for a new
   installation, `x-rshoney-client-fingerprint` for one that already had feeds (its partners
   match on it), or `[taxii] fingerprint_object_type`. The choice is recorded as the server
@@ -894,8 +914,12 @@ cluster descriptor (fixtures written from memory) in the proof.
   Example bytes are rebuilt from the highest-scoring report's event (bounded to 64 KiB).
 - Exposure correlation: versions are compared part by part; a vendor's own build notation
   that the parser does not know reads `unknown_suffix` rather than being guessed, and backported
-  fixes of a distribution are not detected. The alert stage does not read `estate_exposure` yet,
-  and uploaded inventories do not publish it.
+  fixes of a distribution are not detected (an affected upstream version stays `affected`, or
+  `version_unknown` for an exact build). A sample of the certain orderings agrees with
+  `dpkg --compare-versions` (1.22.6) except for a `-rc1` suffix, read here as a pre-release where
+  `dpkg` reads a revision, and for trailing zeros, which `dpkg` counts (`7.0.0` above `7.0`, and
+  `7.0.0~rc1` above `7.0~rc1`) and this does not; `rpm` was not compared. Uploaded
+  inventories do not publish `estate_exposure`, so the alert stage does not see them.
 - Still on in-memory ports, answering `not_configured` or "unknown": fleet telemetry without the
   stores, and every capability listed above without a setting.
 - Fleet health on the stores (`backend::fleet_telemetry`): the counts of a decoy are those of
@@ -924,7 +948,7 @@ cluster descriptor (fixtures written from memory) in the proof.
   deletes go with the second pass after the change.
 - Farm nodes get personas and uploaded profile releases (`canary` and `fleet` versions)
   through the signed node catalogue (`fleet` module), with the generated worlds those personas
-  take content from, which no farm service reads yet. TLS personas, certificates and service descriptors stay the nodes' own
+  take content from. TLS personas, certificates and service descriptors stay the nodes' own
   files. A release must be signed by a key the node
   pins unless the node is configured not to require it.
 - A deleted or retired farm node is told to stop before its credential is revoked, and the
@@ -940,15 +964,28 @@ cluster descriptor (fixtures written from memory) in the proof.
 - `include_internals` of a disclosure is authorised when it is asked for, and not again. A
   report schedule is checked at every run, against what its author's token last showed on a
   reports route (no directory of people exists; reports module README).
-- The opsec filter reads defanged, escaped (three levels), UTF-16LE, reverse-DNS and numeric
-  spellings; base64 (both alphabets, broken over lines) and hexadecimal, three deep; gzip
-  bodies, bounded (8 MiB decoded in all, 1 MiB per body, and what exceeds them is withheld);
-  and a declared string or decoy address split over two strings of one object or array. It does
-  not read deflate or chunked gzip bodies, a value split over three fields or over two objects,
-  or a password-protected archive. With a protected network wider than `/24`, an address of it
-  written as one number or with fewer than four stays (rsh-publish README, "Wide networks").
-- MISP events are titled `RSHoney feed` unless configured (the workers' `rsh-publish`
-  configuration, not this crate's). `getAuthConfig` shows the prefixes of the platform's
+- The opsec filter reads a text as `rsh_publish::spellings::Reading::read` does: defanged,
+  escaped (three levels), UTF-16LE, reverse-DNS and numeric spellings; base64 (both alphabets,
+  broken over lines), hexadecimal and gzip bodies (every member, and what follows one), three
+  deep. What the reader says it could not read is withheld (a body of more than 1 MiB once
+  expanded, more than 8 MiB of readings of one string, gzip members nested deeper), and so is
+  what one document would have to be read past 16 MiB of readings plus 16 bytes for each of
+  its own, what is expanded counting whether or not anything readable comes out. A declared
+  string or decoy address split over two strings of one object or array is found (encoded and
+  cut in the middle of the encoding only when the two stand side by side or the object has at
+  most eight strings), but not when the first half is base64 of its own. It does not read
+  deflate or chunked gzip bodies, base64 nested more than three deep, a value split over three
+  fields or over two objects, or a password-protected archive. With a protected network wider
+  than `/24`, an address of it written as one number or with fewer than four stays
+  (rsh-publish README, "Wide networks"). Protected names and single addresses (every decoy's)
+  are looked up by binary search, not one by one; a wider network declared by the operator is
+  compared with each address of a text. Comparing up
+  to 24 strings of one object or array with each other is not counted in the reading budget:
+  many small arrays of short strings can cost some seconds per 100 kB. Disclosure packages,
+  the values of a CTI share and reports (but not a report's title and subject) are scrubbed on a
+  blocking thread, each on one reading budget.
+- The library default title of MISP events is still `RSHoney feed` (`rsh-publish`); no program
+  shipped here renders MISP events. `getAuthConfig` shows the prefixes of the platform's
   credentials whatever `neutral_public` says.
 - Back-tests: see the detection module (the alert stage's derived view is not rebuilt).
 - Lab: the store adapters hold the job queue and results (`backend/lab.rs`, module
@@ -1005,3 +1042,7 @@ cluster descriptor (fixtures written from memory) in the proof.
   `redacted` (the API's manifest does, as the API scrubbed the texts before packaging).
 - The world engine regenerates the world to check it (deterministic, bounded by the
   specification's limits) rather than reading the frozen output back.
+- Honeytokens of a world (`modules::world` README): `checkWorld` regenerates without tokens and
+  still warns about unfilled slots; a decoy that comes to use a world by a change of its own
+  persona is tied to the tokens at the next publication or generation; tokens of slots a changed
+  definition no longer has stay active; content built by an outside builder is filled by it.

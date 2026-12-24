@@ -177,6 +177,9 @@ pub struct Rendering<'a> {
     /// Marking definition of TLP:AMBER+STRICT, which the specification's four do not have;
     /// without one such an entry is marked TLP:RED, never less strictly than asked.
     pub amber_strict_marking: Option<&'a str>,
+    /// The marking of an entry when neither it nor its feed says one: every indicator
+    /// leaves marked.
+    pub default_tlp: Tlp,
 }
 
 /// A TLP marking definition of the STIX 2.1 specification (§7.2.1.4).
@@ -277,12 +280,10 @@ fn indicator(
         format!("{}|{}|{}", feed.id, e.key, e.published_at.unix_millis()).as_bytes(),
     );
     let mut labels: Vec<String> = e.tags.iter().cloned().collect();
-    let marked = e.tlp.or(feed.tlp).map(|tlp| {
-        labels.push(format!("tlp:{}", tlp_name(tlp)));
-        let (id, standard) = marking_of(tlp, rendering);
-        used.extend(standard);
-        id
-    });
+    let tlp = e.tlp.or(feed.tlp).unwrap_or(rendering.default_tlp);
+    labels.push(format!("tlp:{}", tlp_name(tlp)));
+    let (marking, standard) = marking_of(tlp, rendering);
+    used.extend(standard);
     let modified = revoked_at.unwrap_or_else(|| e.updated_at.max(e.published_at));
     let mut o = json!({
         "type": "indicator",
@@ -301,12 +302,8 @@ fn indicator(
         "confidence": e.confidence.min(100),
     });
     if let Some(map) = o.as_object_mut() {
-        if let Some(marking) = marked {
-            map.insert("object_marking_refs".into(), json!([marking]));
-        }
-        if !labels.is_empty() {
-            map.insert("labels".into(), json!(labels));
-        }
+        map.insert("object_marking_refs".into(), json!([marking]));
+        map.insert("labels".into(), json!(labels));
         // Session identifiers are internal: they are not given to an external recipient.
         if feed.audience == Audience::Internal && !e.sessions.is_empty() {
             let refs: Vec<Value> = e

@@ -77,6 +77,9 @@ pub struct HoneypotTag {
     pub tag: String,
     /// When it was last seen said.
     pub observed_at: Timestamp,
+    /// When it was first seen said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_observed_at: Option<Timestamp>,
     /// Where it can be read. Kept as given; never fetched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
@@ -102,6 +105,12 @@ impl HoneypotTag {
     /// still has one of the addresses.
     pub fn stands(&self, addresses: &[IpAddr]) -> bool {
         self.cleared_at.is_none() && self.addresses.iter().any(|a| addresses.contains(a))
+    }
+
+    /// Since when it has been seen said.
+    pub fn since(&self) -> Timestamp {
+        self.first_observed_at
+            .map_or(self.observed_at, |first| first.min(self.observed_at))
     }
 
     /// How the health view names it.
@@ -217,16 +226,14 @@ pub struct RotationAdvice {
 }
 
 /// The rotation advice for a decoy in `lifecycle`, `tagged` saying whether it is publicly
-/// tagged and `since` since when.
+/// tagged and `since` since when. Only a decoy that is exposed, and not already rotating, is
+/// advised: nothing can have found out one that answers nowhere.
 pub fn rotation_advice(
     lifecycle: LifecycleState,
     tagged: bool,
     since: Option<Timestamp>,
 ) -> Option<RotationAdvice> {
-    if matches!(
-        lifecycle,
-        LifecycleState::Retired | LifecycleState::Rotating
-    ) {
+    if !lifecycle.is_exposed() || lifecycle == LifecycleState::Rotating {
         return None;
     }
     let (because, since) = if tagged {
@@ -400,6 +407,7 @@ async fn record_one(
     if let Some((key, current)) = same {
         let before = current.value.clone();
         let mut next = before.clone();
+        next.first_observed_at = Some(before.since().min(finding.observed_at));
         next.observed_at = next.observed_at.max(finding.observed_at);
         let mut all: BTreeSet<IpAddr> = next.addresses.iter().copied().collect();
         all.extend(addresses);
@@ -422,6 +430,7 @@ async fn record_one(
         source: finding.source,
         tag: finding.tag,
         observed_at: finding.observed_at,
+        first_observed_at: Some(finding.observed_at),
         reference: finding.reference,
         note: finding.note,
         origin,
@@ -635,6 +644,7 @@ mod tests {
             source: "engine".into(),
             tag: "honeypot".into(),
             observed_at: Timestamp::from_unix_seconds(1_767_225_600).unwrap(),
+            first_observed_at: None,
             reference: None,
             note: None,
             origin: TagOrigin::Analyst,
@@ -646,6 +656,8 @@ mod tests {
         assert!(tag.stands(&[b, a]));
         assert!(!tag.stands(&[b]));
         assert_eq!(tag.label(), "engine: honeypot (2026-01-01)");
+        // A record that predates the field has been seen since its one date.
+        assert_eq!(tag.since(), tag.observed_at);
         tag.cleared_at = Some(tag.observed_at);
         assert!(!tag.stands(&[a]));
     }
@@ -656,6 +668,7 @@ mod tests {
         assert_eq!(rotation_advice(L::Active, false, None), None);
         assert_eq!(rotation_advice(L::Rotating, true, None), None);
         assert_eq!(rotation_advice(L::Retired, true, None), None);
+        assert_eq!(rotation_advice(L::Draft, true, None), None);
         assert_eq!(
             rotation_advice(L::Active, true, None).map(|a| a.because),
             Some(RotationCause::HoneypotTag)

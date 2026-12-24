@@ -59,6 +59,7 @@ use crate::audit::AuditEvent;
 use crate::authz::{Access, Permission};
 use crate::contract::Op;
 use crate::error::{ApiError, ErrorCode};
+use crate::modules::artifacts::model::Tlp;
 use crate::store::{Repository, StoreError};
 
 /// Where the TAXII server is mounted.
@@ -129,7 +130,12 @@ pub struct TaxiiMount {
     fingerprint_type: Option<String>,
     /// The deployment's marking definition of TLP:AMBER+STRICT.
     amber_strict_marking: Option<String>,
+    /// The marking of what neither its entry nor its feed marks.
+    default_tlp: Tlp,
 }
+
+/// The marking of an indicator nobody marked, unless the deployment sets one.
+pub const DEFAULT_TLP: Tlp = Tlp::Amber;
 
 impl Default for TaxiiMount {
     fn default() -> Self {
@@ -151,7 +157,14 @@ impl TaxiiMount {
             permissions: Vec::new(),
             fingerprint_type: None,
             amber_strict_marking: None,
+            default_tlp: DEFAULT_TLP,
         }
+    }
+
+    /// Sets the marking of what neither its entry nor its feed marks ([`DEFAULT_TLP`]).
+    pub fn with_default_tlp(mut self, default_tlp: Option<Tlp>) -> Self {
+        self.default_tlp = default_tlp.unwrap_or(DEFAULT_TLP);
+        self
     }
 
     /// Sets the names and markings the deployment chooses: the STIX object type of client
@@ -270,6 +283,7 @@ impl TaxiiMount {
             permissions,
             fingerprint_type: None,
             amber_strict_marking: None,
+            default_tlp: DEFAULT_TLP,
         })
     }
 
@@ -845,6 +859,7 @@ async fn serve_taxii(
                     producer: &config.title,
                     fingerprint_type: &fingerprint_type,
                     amber_strict_marking: mount.amber_strict_marking.as_deref(),
+                    default_tlp: mount.default_tlp,
                 };
                 fill_from_feed(ctx, &mut recording.store, root, feed, &rendering).await?;
             }

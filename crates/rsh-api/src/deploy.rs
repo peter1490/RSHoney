@@ -856,7 +856,8 @@ impl RetentionSection {
 /// `fingerprint_object_type` names the custom STIX object type of client fingerprints (default:
 /// `x-client-fingerprint` on a new installation; an installation that had feeds keeps
 /// `x-rshoney-client-fingerprint`). `amber_strict_marking` is the identifier of the marking
-/// definition of TLP:AMBER+STRICT; without it such indicators are marked TLP:RED.
+/// definition of TLP:AMBER+STRICT; without it such indicators are marked TLP:RED. Every
+/// indicator leaves marked: `default_tlp` marks what neither its entry nor its feed does.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TaxiiSection {
@@ -870,6 +871,8 @@ pub struct TaxiiSection {
     pub fingerprint_object_type: Option<String>,
     /// Marking definition of TLP:AMBER+STRICT.
     pub amber_strict_marking: Option<String>,
+    /// TLP of an indicator that neither its entry nor its feed marks (default `amber`).
+    pub default_tlp: Option<crate::modules::artifacts::model::Tlp>,
 }
 
 impl Default for TaxiiSection {
@@ -886,6 +889,7 @@ impl Default for TaxiiSection {
             collections: Vec::new(),
             fingerprint_object_type: None,
             amber_strict_marking: None,
+            default_tlp: None,
         }
     }
 }
@@ -911,6 +915,7 @@ impl TaxiiSection {
                 self.amber_strict_marking.clone(),
             )
         })
+        .map(|m| m.with_default_tlp(self.default_tlp))
         .map(Some)
         .map_err(|e| invalid("taxii", e.0))
     }

@@ -9796,6 +9796,13 @@
             "$ref": "#/components/schemas/ExposureClass",
             "description": "Exposure."
           },
+          "honeypot_tags": {
+            "description": "Public tags calling the decoy a honeypot: standing findings and what the telemetry\nbrought.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "id": {
             "$ref": "#/components/schemas/DecoyId",
             "description": "Decoy."
@@ -16498,6 +16505,17 @@
           "decoy": {
             "$ref": "#/components/schemas/DecoyId",
             "description": "Decoy."
+          },
+          "first_observed_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When it was first seen said."
           },
           "id": {
             "$ref": "#/components/schemas/HoneypotTagId",
@@ -34792,7 +34810,7 @@
         "type": "object"
       },
       "VersionDoubt": {
-        "description": "Why a version could not be compared with the affected ranges. Nothing is guessed: such an asset is neither counted as affected nor left out.\n\n* `not_reported`: No source reports a version.\n* `no_affected_range`: No affected range is known for the product.\n* `unreadable`: The version, or a bound of a range, is not written as a version (no digit, an\n* `less_precise`: The version has fewer parts than the bound it would be compared with\n* `unknown_suffix`: A suffix whose order is not known decides (a distribution's build or a vendor's\n* `different_scheme`: The two are numbered differently at the place that decides (a number against a",
+        "description": "Why a version could not be compared with the affected ranges. Nothing is guessed: such an asset is neither counted as affected nor left out.\n\n* `not_reported`: No source reports a version.\n* `no_affected_range`: No affected range is known for the product.\n* `unreadable`: The version, or a bound of a range, is not written as a version (no digit, an\n* `less_precise`: The version has fewer parts than the bound it would be compared with\n* `unknown_suffix`: A suffix whose order is not known decides (a vendor's patch label), or the version\n* `different_scheme`: The two are numbered differently at the place that decides (a number against a",
         "enum": [
           "not_reported",
           "no_affected_range",
@@ -78864,7 +78882,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "The SIEM's intake: the token it matched, the value it saw, or the log line that holds it (the latter needs a keyring minter). Values and lines only find the token; they are not stored. A new sighting records a trip observed on production, and raises one critical alert per token, system and day; both reach subscribed webhooks. At most 100 reports a request, and a budget of reports per second per caller (`rate_limited` past it).\n\nRequires `detection.write` (detection, admin).",
+        "description": "The SIEM's intake: the token it matched, the value it saw, or the log line that holds it (the latter needs a keyring minter). Values and lines only find the token; no part of them is stored. A new sighting records a trip observed on production, and raises one critical alert per token, system and day; both reach subscribed webhooks. At most 100 reports a request, and a budget of reports per second per caller: a batch is taken whole or not at all, and `rate_limited` says after how long there is room for all of it.\n\nRequires `detection.write` (detection, admin).",
         "operationId": "reportTokenTrips",
         "requestBody": {
           "content": {

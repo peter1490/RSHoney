@@ -12,8 +12,9 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use rsh_api::ids::TokenTripId;
 use rsh_api::modules::credentials::honey::{HoneyCredentialStore, MemoryHoneyCredentials};
+use rsh_api::modules::honeytokens::keyring::KeyringMinter;
 use rsh_api::modules::honeytokens::{
-    MemoryTripStore, ObservedOn, TokenTrip, TripMethod, TripSource, TripStore,
+    MemoryTripStore, ObservedOn, TokenMinter, TokenTrip, TripMethod, TripSource, TripStore,
 };
 use rsh_base::Env;
 use rsh_core::event::HoneytokenKind;
@@ -800,6 +801,89 @@ async fn production_sightings_are_recorded_once_and_alerted() {
     }
 }
 
+/// What else a reported line says (other people's passwords, card numbers) is not kept: not
+/// in the answer, the trip, an alert or the audit log. Nor does a system name that differs by
+/// blanks make a second sighting of one.
+#[tokio::test]
+async fn nothing_else_of_a_reported_line_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = dir.path().join("keyring.yaml");
+    let kinds = dir.path().join("kinds.yaml");
+    let entry = format!(
+        "- {{ id: 1, secret: \"{}\", state: active }}\n",
+        "5a".repeat(32)
+    );
+    std::fs::write(&keyring, entry).unwrap();
+    std::fs::write(
+        &kinds,
+        "- type: template\n  id: illustrative-test-api-key\n  class: api_key\n  carriers:\n    \
+         - role: secret\n      format:\n        templates:\n          - - literal: \"tkn_\"\n  \
+         \x20         - { chars: base62, len: 30 }\n",
+    )
+    .unwrap();
+    let env: Arc<dyn Env> = Arc::new(rsh_base::TestEnv::new(START, 9));
+    let minter: Arc<dyn TokenMinter> =
+        Arc::new(KeyringMinter::from_files(&keyring, &kinds, env).unwrap());
+    let h = Harness::build(relaxed(), move |b| b.with_port::<dyn TokenMinter>(minter)).await;
+    let dee = h.token("dee", &["deception"]);
+    let sam = h.token("sam", &["detection"]);
+    let vic = h.token("vic", &["viewer"]);
+    let r = create(&h, &dee, json!({"name": "Key", "kind": "api_key"})).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let value = r.json["value"].as_str().unwrap().to_owned();
+    let id = r.json["id"].as_str().unwrap().to_owned();
+    let path = "/api/v1/honeytokens/trips";
+    let line = format!("password=Winter2026! key={value} card=4111111111111111");
+    let report = |system: &str| {
+        json!({"reports": [
+            {"line": line, "system": system, "reference": "e-1", "field": "message"},
+            {"value": format!("Winter2026! {value}"), "system": system, "reference": "e-2"},
+        ]})
+    };
+    let r = h.post(path, &sam, report("vpn")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json["recorded"], 2, "{}", r.text());
+    let answered = r.text();
+    let r = h.post(path, &sam, report(" vpn ")).await;
+    assert_eq!(r.json["duplicates"], 2, "{}", r.text());
+    assert_eq!(r.json["recorded"], 0, "{}", r.text());
+
+    let mut shown = vec![answered, r.text()];
+    for read in [
+        path.to_owned(),
+        "/api/v1/alerts".to_owned(),
+        format!("/api/v1/honeytokens/{id}"),
+        format!("/api/v1/honeytokens/{id}/graph"),
+    ] {
+        let r = h.get(&read, &vic).await;
+        assert_eq!(r.status, StatusCode::OK, "{read}: {}", r.text());
+        shown.push(r.text());
+    }
+    shown.extend(
+        h.audit
+            .records()
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap()),
+    );
+    for text in shown {
+        for canary in ["Winter2026", "4111111111111111", value.as_str()] {
+            assert!(!text.contains(canary), "{canary}: {text}");
+        }
+    }
+    let trips = h.get(path, &vic).await;
+    let trips = trips.json["items"].as_array().unwrap().clone();
+    assert_eq!(trips.len(), 2);
+    assert!(
+        trips
+            .iter()
+            .all(|t| t.get("context").is_none_or(Value::is_null))
+    );
+    assert!(trips.iter().all(|t| t["method"] == "mac"), "{trips:?}");
+    let alerts = h.get("/api/v1/alerts", &vic).await;
+    let alerts = alerts.json["items"].as_array().unwrap().clone();
+    assert_eq!(alerts.len(), 1, "one per token, system and day: {alerts:?}");
+}
+
 /// The intake has a rate of its own, per caller, counted in reports.
 #[tokio::test]
 async fn the_intake_is_rate_limited() {
@@ -834,4 +918,24 @@ async fn the_intake_is_rate_limited() {
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    // A sender of batches who waits as long as `Retry-After` says is accepted: a refused
+    // batch takes nothing from the budget.
+    let batch: Vec<Value> = (0..60)
+        .map(|i| json!({"value": format!("b{i}"), "system": "x"}))
+        .collect();
+    let batch = json!({"reports": batch});
+    let mut accepted = 0;
+    for _ in 0..4 {
+        let mut r = h.post(path, &sam, batch.clone()).await;
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            let wait: u64 = r.headers["retry-after"].to_str().unwrap().parse().unwrap();
+            assert!((1..=60).contains(&wait), "{wait}");
+            h.env.advance(Duration::from_secs(wait));
+            r = h.post(path, &sam, batch.clone()).await;
+        }
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        accepted += 1;
+    }
+    assert_eq!(accepted, 4);
 }

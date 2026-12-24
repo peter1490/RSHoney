@@ -81,7 +81,7 @@ serde_urlencoded = "0.7.1"
 toml = { version = "1.2.3", default-features = false, features = ["display", "parse", "serde", "std"] }
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["cors", "catch-panic"] }
-# PDF reports (pure Rust, MIT OR Apache-2.0; standard fonts only, nothing embedded).
+# PDF reports (pure Rust, MIT OR Apache-2.0).
 pdf-writer = "0.16.0"
 # The font of PDF characters outside WinAnsi (MIT OR Apache-2.0, pure Rust).
 subsetter = { version = "0.2.6", default-features = false }

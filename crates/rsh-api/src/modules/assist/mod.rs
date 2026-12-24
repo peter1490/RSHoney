@@ -325,7 +325,8 @@ fn bounded(
                 ApiError::new(ErrorCode::InvalidTimeRange).detail("`from` must be before `to`")
             );
         }
-        if end.duration_since(f).is_some_and(|d| d > MAX_RANGE) {
+        // No difference for an `end` after `f` means one too long for a `Duration`.
+        if f < end && end.duration_since(f).is_none_or(|d| d > MAX_RANGE) {
             return Err(ApiError::new(ErrorCode::InvalidTimeRange).detail(format!(
                 "the time range is longer than {MAX_RANGE_DAYS} days"
             )));

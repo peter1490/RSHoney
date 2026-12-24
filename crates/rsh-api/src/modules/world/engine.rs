@@ -10,6 +10,10 @@
 //! (`[world] catalog_file`), never from this crate (rule R1); names, words and calendars come
 //! from `rsh-world`'s built-in packs. Every collection is bounded by the specification's
 //! limits (`rsh_world::spec::Limits` defaults).
+//!
+//! Between generation and freeze a job fills the world's honeytoken slots with the honeytoken
+//! service of the request that queued it ([`super::tokens`]); frozen content that would still
+//! show a slot marker or a synthetic password hash fails the job.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -28,7 +32,9 @@ use tokio::sync::Semaphore;
 use super::model::{
     ContentJob, ContentJobState, GeneratedWorld, WorldDefinition, WorldFinding, WorldSeverity,
 };
-use super::ports::{ContentQueue, DenyLists, WorldChecker};
+use super::ports::{ContentQueue, DenyLists, WorldChecker, WorldPolicy};
+use super::tokens::{self, Planting};
+use crate::app::Ctx;
 use crate::error::ApiError;
 use crate::modules::fleet::model::PendingPublication;
 use crate::modules::fleet::state;
@@ -191,7 +197,62 @@ impl Inner {
         }
     }
 
-    async fn run(self: Arc<Self>, mut job: ContentJob) {
+    /// Generates the world of `def`, fills its honeytoken slots, freezes and checks it, and
+    /// stores the tokens: what a job keeps.
+    async fn content(
+        self: Arc<Self>,
+        def: &WorldDefinition,
+        refresh_to: Option<Timestamp>,
+        request: Option<&Ctx>,
+    ) -> Result<
+        (
+            BTreeMap<String, u64>,
+            rsh_world::FrozenWorld,
+            Vec<WorldFinding>,
+        ),
+        String,
+    > {
+        let me = self.clone();
+        let spec = def.clone();
+        let mut world = tokio::task::spawn_blocking(move || me.build(&spec, refresh_to))
+            .await
+            .unwrap_or_else(|_| Err("the builder stopped".into()))?;
+        let mut planting = Planting::default();
+        let mut options = self.options();
+        options.require_tokens_filled = true;
+        if let Some(ctx) = request {
+            planting = tokens::mint(ctx, def, &mut world).await?;
+            // Domains registered for deception are fictional here too (canary addresses).
+            let policy = ctx.port::<WorldPolicy>().map_err(|e| e.to_string())?;
+            options
+                .example_suffixes
+                .extend(policy.registered_fictional_domains.iter().cloned());
+        } else if !world.tokens.slots.is_empty() {
+            return Err(
+                "the world has honeytoken slots and this job has no honeytoken service to fill \
+                 them"
+                    .into(),
+            );
+        }
+        let out = tokio::task::spawn_blocking(move || {
+            let frozen = rsh_world::freeze(&world).map_err(|e| e.to_string())?;
+            tokens::check_frozen(&frozen.canonical)?;
+            let findings: Vec<WorldFinding> = rsh_world::check(&world, &options)
+                .iter()
+                .map(finding)
+                .collect();
+            Ok::<_, String>((counts(&world), frozen, findings))
+        })
+        .await
+        .unwrap_or_else(|_| Err("the builder stopped".into()))?;
+        // Before the world is kept: what can be delivered is recognised when it is used.
+        if let Some(ctx) = request {
+            tokens::record(ctx, def, planting).await?;
+        }
+        Ok(out)
+    }
+
+    async fn run(self: Arc<Self>, mut job: ContentJob, request: Option<Ctx>) {
         let _permit = self.builder.acquire().await;
         self.waiting
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -217,20 +278,10 @@ impl Inner {
         }
         self.finish(&key, |j| j.state = ContentJobState::Running)
             .await;
-        let me = self.clone();
-        let refresh_to = job.refresh_to;
-        let spec = def.value.spec.clone();
-        let out = tokio::task::spawn_blocking(move || {
-            let world = me.build(&spec, refresh_to)?;
-            let frozen = rsh_world::freeze(&world).map_err(|e| e.to_string())?;
-            let findings: Vec<WorldFinding> = rsh_world::check(&world, &me.options())
-                .iter()
-                .map(finding)
-                .collect();
-            Ok::<_, String>((counts(&world), frozen, findings))
-        })
-        .await
-        .unwrap_or_else(|_| Err("the builder stopped".into()));
+        let out = self
+            .clone()
+            .content(&def.value.spec, job.refresh_to, request.as_ref())
+            .await;
         let now = Timestamp::now(self.env.as_ref());
         let out = match out {
             Ok((counts, frozen, findings)) => match Sha256Digest::parse(&frozen.hash) {
@@ -442,8 +493,12 @@ impl WorldChecker for WorldEngine {
     }
 }
 
-impl ContentQueue for WorldEngine {
-    fn enqueue<'a>(&'a self, job: ContentJob) -> BoxFuture<'a, Result<ContentJob, ApiError>> {
+impl WorldEngine {
+    fn queue<'a>(
+        &'a self,
+        job: ContentJob,
+        request: Option<Ctx>,
+    ) -> BoxFuture<'a, Result<ContentJob, ApiError>> {
         Box::pin(async move {
             use std::sync::atomic::Ordering;
             let inner = &self.inner;
@@ -458,9 +513,23 @@ impl ContentQueue for WorldEngine {
                     return Err(port(e));
                 }
             };
-            tokio::spawn(inner.clone().run(stored.clone()));
+            tokio::spawn(inner.clone().run(stored.clone(), request));
             Ok(stored)
         })
+    }
+}
+
+impl ContentQueue for WorldEngine {
+    fn enqueue<'a>(&'a self, job: ContentJob) -> BoxFuture<'a, Result<ContentJob, ApiError>> {
+        self.queue(job, None)
+    }
+
+    fn enqueue_for<'a>(
+        &'a self,
+        ctx: Ctx,
+        job: ContentJob,
+    ) -> BoxFuture<'a, Result<ContentJob, ApiError>> {
+        self.queue(job, Some(ctx))
     }
 
     fn jobs<'a>(

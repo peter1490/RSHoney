@@ -34,6 +34,7 @@ use rsh_api::modules::honeytokens::model::{
 use rsh_api::modules::live::pins::notify_pins;
 use rsh_api::modules::live::{LiveEvent, LiveKind};
 use rsh_api::modules::profiles::model::Miss;
+use rsh_api::modules::reports::schedule::ReportNotifier;
 use rsh_api::modules::sessions::model::{MemorySessionStore, SessionStore, record_from_events};
 use rsh_api::outbound::{
     DeliveryConfig, EventWatcher, MAX_QUEUED, NotificationTarget, Outbound, WatchReport, watch,
@@ -1511,6 +1512,68 @@ async fn a_delivery_given_up_raises_an_alert() {
     let dead = deliveries(&h, &format!("?q=destination:{down}")).await;
     assert_eq!(dead.len(), 1, "{dead:?}");
     assert_eq!(give_ups(&h).await.len(), 1);
+}
+
+/// An alert raised earlier in the day for the same receiver stands for no kill switch: each
+/// one that could not be told raises its own critical alert, whichever was given up first.
+#[tokio::test]
+async fn every_kill_switch_that_could_not_be_told_raises_its_own_alert() {
+    for report_first in [true, false] {
+        let net = network().await;
+        let h = Harness::build(relaxed(), |b| b.with_delivery(net.delivery(true))).await;
+        let ann = h.token("ann", &["analyst"]);
+        let report = async || {
+            let payload = serde_json::from_value(json!({
+                "event": "report.ready", "at": now(&h),
+                "report_id": rsh_api::ids::ReportId::generate(h.env.as_ref()),
+                "schedule_id": rsh_api::ids::ReportScheduleId::generate(h.env.as_ref()),
+                "kind": "weekly_soc_digest", "format": "html", "recipients": [],
+                "period": {"from": now(&h), "to": now(&h)},
+            }))
+            .unwrap();
+            net.receiver.answers.lock().push_back(410);
+            h.app
+                .port::<dyn ReportNotifier>()
+                .unwrap()
+                .report_ready(payload)
+                .await
+                .unwrap();
+            assert_eq!(send(&h).await.dead, 1);
+        };
+        let engage = async |scope: &str| {
+            net.receiver.answers.lock().push_back(410);
+            let r = h
+                .post(
+                    "/api/v1/kill-switches",
+                    &ann,
+                    json!({"scope": scope, "reason": "INC-9"}),
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+            assert_eq!(send(&h).await.dead, 1);
+            r.json["id"].as_str().unwrap().to_owned()
+        };
+        if report_first {
+            report().await;
+        }
+        let switches = [engage("twin_farm").await, engage("global").await];
+        if !report_first {
+            report().await;
+        }
+        let raised = give_ups(&h).await;
+        assert_eq!(raised.len(), 3, "{raised:?}");
+        for id in &switches {
+            assert!(
+                raised.iter().any(|a| a["severity"] == "critical"
+                    && a["title"].as_str().unwrap().contains(id)
+                    && a["title"].as_str().unwrap().contains("engaged")),
+                "{id}: {raised:?}"
+            );
+        }
+        let other: Vec<&Value> = raised.iter().filter(|a| a["severity"] == "high").collect();
+        assert_eq!(other.len(), 1, "{raised:?}");
+        assert!(other[0]["title"].as_str().unwrap().contains("report.ready"));
+    }
 }
 
 /// A kill switch says whether its notification arrived, and one that did not is an alert.

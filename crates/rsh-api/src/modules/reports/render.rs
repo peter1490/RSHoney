@@ -1,6 +1,7 @@
 //! The report renderer port (rendering is a long job: queued, then polled) and its in-memory
 //! implementation, plus the calendar arithmetic of schedules.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use parking_lot::RwLock;
@@ -352,8 +353,10 @@ fn html(title: &str, header: &[(String, String)], c: &ReportContent) -> String {
 /// operational-security filter, laid out in the requested format.
 pub fn render(job: &RenderJob) -> Result<(String, Vec<u8>), String> {
     let filter = job.opsec.as_ref().map(OpsecFilter::new);
-    let clean = |s: &str| match &filter {
-        Some(f) => f.scrub(s).0,
+    // One document: what reading it may cost is counted over all its texts.
+    let session = filter.as_ref().map(|f| RefCell::new(f.session()));
+    let clean = |s: &str| match &session {
+        Some(f) => f.borrow_mut().scrub(s).0,
         None => s.to_owned(),
     };
     let title = clean(&job.title);

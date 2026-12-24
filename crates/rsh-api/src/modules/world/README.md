@@ -13,7 +13,7 @@ content generation through a job queue, and an exportable fact sheet per persona
 | `getWorld` | `GET /api/v1/worlds/{id}` | `data.read` | Definition, last check, generated content, last 10 jobs, personas claiming it. ETag. |
 | `replaceWorld` | `PUT /api/v1/worlds/{id}` | `deception.manage` | `If-Match`. Slug immutable. Refused while the definition or a persona claiming the world has an error-level finding. |
 | `checkWorld` | `POST /api/v1/worlds/{id}/check` | `data.read` | Rules over the definition and every claiming persona, plus the builder checker over generated content; recorded and audited (`world.check`). `blocking` = an error-level finding. |
-| `generateWorldContent` | `POST /api/v1/worlds/{id}/content` | `deception.manage` | Body `{kinds?, refresh_to?, reason?}`. 202 with the queued `ContentJob`. Refused while the definition's rules find an error. |
+| `generateWorldContent` | `POST /api/v1/worlds/{id}/content` | `deception.manage` | Body `{kinds?, refresh_to?, reason?}`. 202 with the queued `ContentJob`. Refused while the definition's rules find an error. With `rsh-world` installed the job also creates the world's honeytokens (below). |
 | `getPersonaFactSheet` | `GET /api/v1/personas/{id}/fact-sheet` | `data.read` | Everything the persona shows an attacker, decoys using it, persona-checker and world findings. Honey passwords only for `deception.manage`. Every read audited (`world.persona.fact_sheet`). |
 
 ## Safety rule: a world never contains a real person or a real domain (tests in `tests/mod_world.rs`)
@@ -41,6 +41,38 @@ Generated content that farm nodes use is kept in the profiles bucket, with its s
 record, and published at a node's next pull. A frozen world with an error-level finding is
 never listed in a node catalogue.
 
+## Honeytokens of a world (`tokens.rs`, tests in `tests/it/node_delivery.rs`)
+
+The builder leaves a slot wherever a secret belongs. A job of the `rsh-world` engine
+(`WorldEngine`) fills every slot between generation and freeze, so the frozen world the nodes get
+holds no `{{token:…}}`:
+
+- Values come from the honeytoken minter (`dyn TokenMinter`), one token per slot: `password` →
+  `credential` (user name: the slot's account; also registered with credential intelligence),
+  `password_hash`, `pre_shared_key`, `snmp_community`, `ssh_private_key` → `config_secret` of the
+  matching class, `api_key` → `api_key`, `url` → `url`, `canary_email` → `dns_name` (planted as
+  `contact@<name>`). A descriptor of the class is preferred; else the kind's default, except
+  for password hashes and private keys, where a job fails without one (a value of another form
+  would give the decoy away). The development minter (`dev-*`) has no such class and its
+  synthetic value is planted.
+- A token's identifier is derived from the world and the slot: generating the same definition
+  again takes the stored values (same frozen bytes, no second set). A `retired` token is replaced
+  by a new one at the next generation.
+- Each token has `tags` / `campaign` `world:<slug>` and a placement per decoy that serves it: the
+  persona stands for the slot's host (`facts.world_host`, else the host's names) or one of its
+  content roots names the tree, shell or mailbox. A token no decoy serves has a placement without
+  one. Decoys are tied when the job runs and, for decoys deployed later, when the deployment
+  gate passes them (`ensure_deployable`: activation, publication).
+- The job fails, and keeps nothing, when the frozen content would hold a `{{token:` marker or a
+  `$synthetic-hash$` value (the marker of `rsh-world`'s test minter), or when the minter is not
+  configured (`not_configured`), has no descriptor of a needed class, or the store refuses.
+- Audit: one `world.honeytokens` record per job (counts, new token identifiers), before any write.
+- Canary mail domains must be registered in `[world.policy] registered_fictional_domains` (or be
+  reserved names), else the check reports them and the world is not delivered.
+
+Not verified: no minted value was tried against a real service, and `contact@<name>` as a canary
+address is an assumption (the name resolving trips the DNS token).
+
 ## Ports (in-memory default → crate that should implement it)
 
 | Port | Default | Production |
@@ -49,7 +81,8 @@ never listed in a node catalogue.
 | `dyn Repository<WorldCheck>` | `MemoryRepository` | the API's store |
 | `WorldPolicy` (reserved suffixes, registered fictional domains, deny lists) | RFC 2606/6761 suffixes, empty deny lists | deployment configuration (deny lists maintained by the team) |
 | `dyn WorldChecker` | `RecordedChecker` (returns the builder's recorded findings) | `rsh-world` `check` over the frozen world |
-| `dyn ContentQueue` | `MemoryContentQueue` | `rsh-workers` job running `rsh-world` generate/refresh, freezing the result |
+| `dyn ContentQueue` | `MemoryContentQueue` | `WorldEngine` (`backend::StoreBackend::install_world_engine`); an outside builder must fill token slots itself |
+| `dyn Repository<tokens::WorldToken>` | `memory_repo` | the API's store |
 
 ## Assumptions
 
@@ -63,3 +96,9 @@ never listed in a node catalogue.
 - Deny lists are exact folded word sequences; no fuzzy or transliterated matching.
 - Kill-switch republication of the desired state deliberately skips the world gate (it only
   withdraws exposure).
+- `checkWorld` regenerates without tokens: its findings include a warning for every slot.
+- A decoy that comes to use a world through a change of its persona or of the decoy itself is tied
+  to the tokens at the next publication or generation, not by that change.
+- A persona that matches no host of the world but takes collections with `*` gets no token tied.
+- Tokens of slots a changed definition no longer has stay `active`.
+- Token placements are not removed when a decoy is retired or changes persona.

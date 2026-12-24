@@ -1243,6 +1243,7 @@ async fn a_public_honeypot_tag_shows_in_health_and_advises_rotation() {
     let vic = h.token("vic", &["viewer"]);
     let one = decoy(&fx, &fx.personas[0], &[EU[0]], true).await;
     let two = decoy(&fx, &fx.personas[1], &[EU[1]], true).await;
+    let draft = decoy(&fx, &fx.personas[2], &[EU[2]], false).await;
     let path = "/api/v1/fleet/honeypot-tags";
     let body = json!({"decoy": one, "source": "a search engine", "tag": "honeypot",
                       "reference": "https://search.example/host/198.51.100.10"});
@@ -1306,9 +1307,58 @@ async fn a_public_honeypot_tag_shows_in_health_and_advises_rotation() {
         assert_eq!(d["burn"], "burned", "{d}");
         assert_eq!(d["rotation"]["because"], "honeypot_tag", "{d}");
         assert!(d["rotation"]["since"].is_string(), "{d}");
-        let tags = d["telemetry"]["honeypot_tags"].as_array().unwrap();
+        let tags = d["honeypot_tags"].as_array().unwrap();
         assert!(tags[0].as_str().unwrap().contains("honeypot ("), "{d}");
+        // Nobody reported on these decoys: the findings are no telemetry of zeros.
+        assert!(d.get("telemetry").is_none(), "{d}");
     }
+    // Seen again later: the advice still says since when.
+    let since = entry(&r.json, &one)["rotation"]["since"].clone();
+    let later = rsh_core::Timestamp::from_unix_seconds(
+        rsh_core::Timestamp::now(h.env.as_ref()).unix_seconds() + 3600,
+    )
+    .unwrap();
+    let r = h
+        .post(
+            path,
+            &ann,
+            json!({"decoy": one, "source": "a search engine", "tag": "honeypot",
+                   "observed_at": later}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    assert_ne!(
+        r.json["observed_at"],
+        r.json["first_observed_at"],
+        "{}",
+        r.text()
+    );
+    let r = h.get("/api/v1/fleet/health", &vic).await;
+    assert_eq!(entry(&r.json, &one)["rotation"]["since"], since);
+
+    // A draft decoy answers nowhere: the finding is shown, and no rotation is advised.
+    let r = h
+        .post(
+            path,
+            &ann,
+            json!({"decoy": draft, "source": "a report", "tag": "honeypot"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let draft_finding = r.json["id"].as_str().unwrap().to_owned();
+    let r = h.get("/api/v1/fleet/health", &vic).await;
+    let d = entry(&r.json, &draft);
+    assert_eq!(d["burn"], "not_exposed", "{d}");
+    assert!(d.get("rotation").is_none(), "{d}");
+    assert!(d.get("telemetry").is_none(), "{d}");
+    assert!(
+        d["reasons"].to_string().contains("tagged as a honeypot"),
+        "{d}"
+    );
+    let r = h
+        .post(&format!("{path}/{draft_finding}/clear"), &ann, json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = h
         .get(&format!("{path}?q={}", enc("standing:true")), &vic)
         .await;
@@ -1346,5 +1396,5 @@ async fn a_public_honeypot_tag_shows_in_health_and_advises_rotation() {
     let r = h
         .get(&format!("{path}?q={}", enc("standing:false")), &vic)
         .await;
-    assert_eq!(r.json["items"].as_array().unwrap().len(), 2, "{}", r.text());
+    assert_eq!(r.json["items"].as_array().unwrap().len(), 3, "{}", r.text());
 }

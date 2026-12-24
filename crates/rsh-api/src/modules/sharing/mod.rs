@@ -16,16 +16,17 @@
 //!   holds `deception.manage`. Feeds have no such override: protection always wins.
 
 pub mod edit;
-mod encoded;
 pub mod guard;
 pub mod keys;
 pub mod model;
 pub mod names;
+mod needles;
 pub mod net;
 pub mod opsec;
 pub mod ports;
 pub mod publish;
 pub mod serve;
+mod split;
 pub mod taxii;
 
 use std::collections::BTreeMap;

@@ -2,8 +2,9 @@
 //! whether its notification arrived.
 //!
 //! One alert per destination and day, so that a receiver that is down does not bury the queue
-//! in alerts. The announcement of such an alert that is itself given up raises none: the chain
-//! ends there.
+//! in alerts; a kill-switch notification has its own, one per destination and change, so that
+//! no alert raised earlier that day stands for it. The announcement of such an alert that is
+//! itself given up raises none: the chain ends there.
 
 use std::sync::Arc;
 
@@ -67,9 +68,17 @@ impl Outcomes {
         }
         let now = Timestamp::now(self.env.as_ref());
         let day = now.unix_seconds().div_euclid(86_400);
+        // Nodes and people act on a kill switch: not being told of it cannot wait.
+        let kill_switch = entry.event == KILL_SWITCH_EVENT;
+        let told = kill_switch.then(|| told_of(&entry.body)).flatten();
+        let about = match &told {
+            Some((switch, of)) => format!("kill switch {switch} {of:?}"),
+            None if kill_switch => format!("entry {}", entry.id),
+            None => day.to_string(),
+        };
         let uuid: Uuid = crate::backend::projected::derived_uuid(
             day.saturating_mul(86_400_000),
-            &format!("{DEAD_LETTER_RULE} {} {day}", entry.destination),
+            &format!("{DEAD_LETTER_RULE} {} {about}", entry.destination),
         );
         let Ok(id) = AlertId::from_uuid(uuid) else {
             return Ok(());
@@ -87,17 +96,25 @@ impl Outcomes {
             .and_then(|d| serde_json::to_value(d).ok())
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_else(|| "given up".to_owned());
+        let what = match &told {
+            Some((switch, of)) => {
+                let of = match of {
+                    KillSwitchState::Engaged => "engaged",
+                    KillSwitchState::Released => "released",
+                };
+                format!("{} ({switch} {of})", entry.event)
+            }
+            None => entry.event.clone(),
+        };
         let alert = Alert {
             id,
             title: crate::error::clip(
                 &format!(
-                    "Delivery given up: {} to {destination} ({why}); see /api/v1/deliveries",
-                    entry.event
+                    "Delivery given up: {what} to {destination} ({why}); see /api/v1/deliveries"
                 ),
                 250,
             ),
-            // Nodes and people act on a kill switch: not being told of it cannot wait.
-            severity: if entry.event == KILL_SWITCH_EVENT {
+            severity: if kill_switch {
                 Severity::Critical
             } else {
                 Severity::High

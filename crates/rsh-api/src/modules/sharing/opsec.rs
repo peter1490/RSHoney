@@ -10,13 +10,19 @@
 //!   `sns_…`, `prs_…`), addresses inside decoy networks or internal ranges, and host names
 //!   under an internal suffix become `[redacted]`. It mirrors `rsh_publish::opsec`'s
 //!   `scrub` behaviour (sensor networks and sensitive strings anywhere, keys included), and
-//!   both read a text through [`rsh_publish::spellings`], so that defanging, percent
-//!   encoding, reverse names and numeric forms do not get a protected value out. Base64 in
-//!   the URL alphabet or broken into lines, encodings inside one another and gzip bodies are
-//!   read too; in a document, so is a name or decoy address cut in two between two strings of
-//!   one object or array.
+//!   both read a text with [`rsh_publish::spellings::Reading::read`]: escaping undone,
+//!   defanged and numeric forms of addresses, base64 (both alphabets, broken into lines or
+//!   not), hexadecimal text and gzip bodies, encodings inside one another. What that reader
+//!   says it could not read is withheld, and so is what a document would have to be read
+//!   past [`DOCUMENT_READING_BUDGET`].
+//! * In a document, a name or decoy address cut in two between two strings of one object or
+//!   array is found too, unless the first of them is base64 of its own
+//!   ([`split`](super::split)).
+//!
+//! Reading takes processor time: a caller on a request path runs the filter on a blocking
+//! thread.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::ops::Range;
 use std::sync::Arc;
@@ -25,13 +31,14 @@ use parking_lot::RwLock;
 use rsh_base::BoxFuture;
 use rsh_core::fleet::{Decoy, Sensor};
 use rsh_core::persona::Persona;
-use rsh_publish::spellings::{Reading, address_spans, needle_spans, redact};
+use rsh_publish::spellings::{Form, MAX_DERIVED_BYTES, Reading, Readings, address_spans, redact};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::encoded::{self, DECODE_BUDGET, DEPTH};
-use super::net::{Cidr, is_internal_ip};
+use super::needles::Needles;
+use super::net::{Cidr, canonical_ip, is_internal_ip};
+use super::split::{Edges, transformed_across};
 use crate::app::Ctx;
 use crate::authz::Permission;
 use crate::error::ApiError;
@@ -186,22 +193,84 @@ impl OpsecInventory for StaticOpsecInventory {
     }
 }
 
+/// The protected networks of a filter. Every decoy and sensor address is a network of one
+/// address, and a fleet has thousands: those are kept in a set, so that asking about one
+/// address of a text does not cost more with each decoy. Wider networks (declared by the
+/// operator) are compared one by one.
+#[derive(Clone, Debug, Default)]
+struct Protected {
+    hosts: BTreeSet<IpAddr>,
+    wider: Vec<Cidr>,
+}
+
+impl Protected {
+    fn new(networks: &[Cidr]) -> Self {
+        let mut out = Self::default();
+        for net in networks {
+            if net.is_host() {
+                out.hosts.insert(net.addr());
+            } else {
+                out.wider.push(*net);
+            }
+        }
+        out
+    }
+
+    fn is_empty(&self) -> bool {
+        self.hosts.is_empty() && self.wider.is_empty()
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        self.hosts.contains(&canonical_ip(ip)) || self.wider.iter().any(|n| n.contains(ip))
+    }
+
+    /// A protected single address inside `net`.
+    fn host_in(&self, net: &Cidr) -> Option<IpAddr> {
+        self.hosts.range(net.addr()..=net.last()).next().copied()
+    }
+
+    fn overlaps(&self, net: &Cidr) -> bool {
+        self.host_in(net).is_some() || self.wider.iter().any(|n| n.overlaps(net))
+    }
+
+    /// Whether `net`, which a text writes as `address` in `form`, holds something that counts.
+    fn written(&self, net: &Cidr, address: IpAddr, form: Form) -> bool {
+        let ipv4 = address.is_ipv4();
+        // Which single address it is changes nothing for `Form::counts`: one answers for all.
+        self.host_in(net)
+            .is_some_and(|h| form.counts(ipv4, Cidr::host(h).prefix(), h == address))
+            || self
+                .wider
+                .iter()
+                .any(|n| n.overlaps(net) && form.counts(ipv4, n.prefix(), n.addr() == address))
+    }
+}
+
 /// Scrubs text and documents.
 #[derive(Clone, Debug)]
 pub struct OpsecFilter {
-    networks: Vec<Cidr>,
-    /// Lower-cased (ASCII) needles, longest first.
-    strings: Vec<Vec<u8>>,
+    networks: Protected,
+    /// The protected names, lower-cased.
+    names: Arc<Needles>,
     suffixes: Vec<String>,
 }
 
 /// Most nesting scrubbed in a document; deeper content is replaced.
 pub const MAX_DEPTH: usize = 64;
-/// Bytes of two strings looked at where they meet (more when a protected name is longer).
-const SPLIT_WINDOW: usize = 64;
-/// Up to this many strings of one object or array are joined every way, more only side by
-/// side.
+/// Bytes of further readings (escaping undone, decoded and expanded text, whether or not
+/// anything readable comes out of it) reading one document may make, on top of
+/// [`READING_PER_BYTE`] for each byte of it. What is left once it is used up is withheld
+/// unread.
+pub const DOCUMENT_READING_BUDGET: usize = 16 << 20;
+/// Further bytes of readings a document may make for each byte of it.
+pub const READING_PER_BYTE: usize = 16;
+/// Up to this many strings of one object or array are compared every way for a value cut in
+/// two, more only side by side.
 const SPLIT_ALL_PAIRS: usize = 24;
+/// The same for an encoded value cut in two, which has to be read joined.
+const SPLIT_ALL_READS: usize = 8;
+/// Fewest and most bytes of each side of a cut read joined.
+const SPLIT_WINDOW: (usize, usize) = (96, 512);
 
 fn normalise_suffix(s: &str) -> Option<String> {
     let t = s.trim().trim_matches('.').to_ascii_lowercase();
@@ -211,14 +280,12 @@ fn normalise_suffix(s: &str) -> Option<String> {
 impl OpsecFilter {
     /// The filter of a snapshot.
     pub fn new(s: &OpsecSnapshot) -> Self {
-        let mut strings: Vec<Vec<u8>> = s
+        let strings: Vec<Vec<u8>> = s
             .strings
             .iter()
             .filter(|x| x.trim().chars().count() >= 3)
             .map(|x| x.trim().to_ascii_lowercase().into_bytes())
             .collect();
-        strings.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        strings.dedup();
         let mut suffixes: Vec<String> = BUILTIN_INTERNAL_SUFFIXES
             .iter()
             .map(|s| (*s).to_owned())
@@ -231,20 +298,20 @@ impl OpsecFilter {
         suffixes.sort();
         suffixes.dedup();
         Self {
-            networks: s.networks.clone(),
-            strings,
+            networks: Protected::new(&s.networks),
+            names: Arc::new(Needles::new(strings)),
             suffixes,
         }
     }
 
     /// Whether `ip` is a decoy or sensor address.
     pub fn is_decoy_ip(&self, ip: IpAddr) -> bool {
-        self.networks.iter().any(|n| n.contains(ip))
+        self.networks.contains(ip)
     }
 
     /// Whether `net` touches a decoy or sensor address.
     pub fn touches_decoy_net(&self, net: &Cidr) -> bool {
-        self.networks.iter().any(|n| n.overlaps(net))
+        self.networks.overlaps(net)
     }
 
     /// Whether a host name (canonical, lower case) is internal: under an internal suffix, or a
@@ -262,7 +329,7 @@ impl OpsecFilter {
                         .get(h.len().saturating_sub(s.len()).saturating_sub(1))
                         == Some(&b'.'))
         });
-        under || self.strings.iter().any(|n| n.as_slice() == h.as_bytes())
+        under || self.names.contains(h.as_bytes())
     }
 
     /// Whether a name is a parent of (or equal to) an internal suffix or sensitive name:
@@ -283,7 +350,7 @@ impl OpsecFilter {
         };
         self.suffixes.iter().any(|s| covers(s))
             || self
-                .strings
+                .names
                 .iter()
                 .filter_map(|n| std::str::from_utf8(n).ok())
                 .filter(|n| n.contains('.'))
@@ -295,180 +362,64 @@ impl OpsecFilter {
         self.scrub(text).1 > 0
     }
 
-    /// Scrubs `text`; returns the result and the number of redactions. The text is also read
-    /// with its escaping undone, protected addresses are recognised in their unusual forms
-    /// ([`rsh_publish::spellings`]) and what it carries encoded is decoded; what is found
-    /// any way is cut from the original.
-    pub fn scrub(&self, text: &str) -> (String, u32) {
-        redact(text, self.spans(text), REDACTED)
+    /// One document to scrub in several pieces: what reading it may cost is counted over all
+    /// of them.
+    pub fn session(&self) -> OpsecSession<'_> {
+        OpsecSession {
+            filter: self,
+            left: DOCUMENT_READING_BUDGET,
+            spent: false,
+            work: 0,
+            reads: 0,
+        }
     }
 
-    /// The bytes of `text` that must not leave.
-    fn spans(&self, text: &str) -> Vec<Range<usize>> {
-        let readings = Reading::all(text);
-        let mut spans = Vec::new();
-        for reading in &readings {
-            let found = self.plain_spans(reading.text());
-            spans.extend(found.into_iter().filter_map(|r| reading.origin(r)));
-        }
-        let mut budget = DECODE_BUDGET;
-        spans.extend(self.encoded_spans(text, &readings, DEPTH, &mut budget));
-        spans
+    /// Scrubs `text`; returns the result and the number of redactions. The text is also read
+    /// with its escaping undone, protected addresses are recognised in their unusual forms
+    /// and what it carries encoded is decoded ([`rsh_publish::spellings`]); what is found
+    /// any way is cut from the original, and so is what could not be read.
+    pub fn scrub(&self, text: &str) -> (String, u32) {
+        self.session().scrub(text)
+    }
+
+    /// Scrubs every string (and key) of a document; returns it and the number of redactions.
+    pub fn scrub_json(&self, v: &Value) -> (Value, u32) {
+        self.session().scrub_json(v)
     }
 
     /// What stands in `read` as it is.
     fn plain_spans(&self, read: &str) -> Vec<Range<usize>> {
-        let mut found = needle_spans(read, &self.strings);
+        let mut found = self.names.spans(read);
         found.extend(self.token_spans(read));
         if !self.networks.is_empty() {
             found.extend(address_spans(read, &|address, prefix, form| {
-                Cidr::new(address, prefix).is_some_and(|net| {
-                    self.networks.iter().any(|n| {
-                        n.overlaps(&net)
-                            && form.counts(address.is_ipv4(), n.prefix(), n.addr() == address)
-                    })
-                })
+                Cidr::new(address, prefix)
+                    .is_some_and(|net| self.networks.written(&net, address, form))
             }));
         }
         found
     }
 
-    /// The encoded stretches and gzip bodies of `text` that hold something protected, `depth`
-    /// encodings deep. What is past a bound counts as protected.
-    fn encoded_spans(
-        &self,
-        text: &str,
-        readings: &[Reading],
-        depth: usize,
-        budget: &mut usize,
-    ) -> Vec<Range<usize>> {
+    /// What `joined` writes of a name or a decoy address across `cut`, as ranges of it.
+    fn across(&self, joined: &[Reading], cut: usize) -> Vec<Range<usize>> {
         let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for reading in readings {
-            for stretch in encoded::stretches(reading.text()) {
-                let Some(origin) = reading.origin(stretch.range) else {
-                    continue;
-                };
-                if !seen.insert((origin.start, origin.end, stretch.bytes.clone())) {
-                    continue;
-                }
-                let held = match budget.checked_sub(stretch.bytes.len()) {
-                    Some(left) => {
-                        *budget = left;
-                        self.holds(&stretch.bytes, depth, budget)
-                    }
-                    None => true,
-                };
-                if held {
-                    out.push(origin);
-                }
+        for reading in joined {
+            let read = reading.text();
+            // Only what is declared: two ordinary numbers side by side are no address.
+            let mut found = self.names.spans(read);
+            if !self.networks.is_empty() {
+                found.extend(address_spans(read, &|address, prefix, _| {
+                    prefix == if address.is_ipv4() { 32 } else { 128 } && self.is_decoy_ip(address)
+                }));
             }
-        }
-        for (range, content) in encoded::gzip_bodies(text) {
-            if content.is_ok_and(|c| !self.holds(&c, depth, budget)) {
-                continue;
-            }
-            out.push(range);
+            out.extend(
+                found
+                    .into_iter()
+                    .filter_map(|r| reading.origin(r))
+                    .filter(|r| r.start < cut && r.end > cut),
+            );
         }
         out
-    }
-
-    /// Whether decoded `bytes` hold something protected.
-    fn holds(&self, bytes: &[u8], depth: usize, budget: &mut usize) -> bool {
-        let inflated;
-        let bytes = match encoded::inflate(bytes) {
-            None => bytes,
-            Some(Ok((content, _))) => {
-                inflated = content;
-                inflated.as_slice()
-            }
-            Some(Err(encoded::TooLarge)) => return true,
-        };
-        let text = String::from_utf8_lossy(bytes);
-        let readings = Reading::all(&text);
-        if readings
-            .iter()
-            .any(|r| !self.plain_spans(r.text()).is_empty())
-        {
-            return true;
-        }
-        match depth.checked_sub(1) {
-            Some(deeper) => !self
-                .encoded_spans(&text, &readings, deeper, budget)
-                .is_empty(),
-            None => false,
-        }
-    }
-
-    /// The bytes of `a` and of `b` that a configured name or a decoy address takes when it is
-    /// cut in two between them, as they stand or with a dot between.
-    fn split_spans(&self, a: &str, b: &str) -> Option<(Range<usize>, Range<usize>)> {
-        let width = self
-            .strings
-            .iter()
-            .map(Vec::len)
-            .max()
-            .unwrap_or(0)
-            .max(SPLIT_WINDOW);
-        let mut from = a.len().saturating_sub(width);
-        while !a.is_char_boundary(from) {
-            from = from.saturating_add(1);
-        }
-        let mut to = b.len().min(width);
-        while !b.is_char_boundary(to) {
-            to = to.saturating_sub(1);
-        }
-        let (tail, head) = (a.get(from..)?, b.get(..to)?);
-        if tail.is_empty() || head.is_empty() {
-            return None;
-        }
-        for separator in ["", "."] {
-            let joined = format!("{tail}{separator}{head}");
-            let second = tail.len().saturating_add(separator.len());
-            for reading in Reading::all(&joined) {
-                let read = reading.text();
-                // Only what is declared: two ordinary numbers side by side are no address.
-                let mut found = needle_spans(read, &self.strings);
-                if !self.networks.is_empty() {
-                    found.extend(address_spans(read, &|address, prefix, _| {
-                        prefix == if address.is_ipv4() { 32 } else { 128 }
-                            && self.is_decoy_ip(address)
-                    }));
-                }
-                for span in found.into_iter().filter_map(|r| reading.origin(r)) {
-                    if span.start < tail.len() && span.end > second {
-                        return Some((
-                            from.saturating_add(span.start)..a.len(),
-                            0..span.end.saturating_sub(second),
-                        ));
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// The spans of each string of `strings`, those of values cut in two between them
-    /// included.
-    fn sibling_spans(&self, strings: &[&str]) -> Vec<Vec<Range<usize>>> {
-        let mut spans: Vec<Vec<Range<usize>>> = strings.iter().map(|s| self.spans(s)).collect();
-        let every = strings.len() <= SPLIT_ALL_PAIRS;
-        for (i, a) in strings.iter().enumerate() {
-            for (j, b) in strings.iter().enumerate() {
-                if i == j || !(every || i.abs_diff(j) == 1) {
-                    continue;
-                }
-                if let Some((in_a, in_b)) = self.split_spans(a, b) {
-                    if let Some(s) = spans.get_mut(i) {
-                        s.push(in_a);
-                    }
-                    if let Some(s) = spans.get_mut(j) {
-                        s.push(in_b);
-                    }
-                }
-            }
-        }
-        spans
     }
 
     fn token_is_sensitive(&self, token: &str) -> bool {
@@ -570,15 +521,160 @@ impl OpsecFilter {
         }
         piece(from, bytes.len());
     }
+}
 
-    /// Scrubs every string (and key) of a document; returns it and the number of redactions.
-    pub fn scrub_json(&self, v: &Value) -> (Value, u32) {
+/// The scrubbing of one document ([`OpsecFilter::session`]).
+#[derive(Debug)]
+pub struct OpsecSession<'a> {
+    filter: &'a OpsecFilter,
+    /// Bytes of further readings the document may still make.
+    left: usize,
+    /// A text needed more than was left: nothing further is read.
+    spent: bool,
+    /// Bytes of further readings made, and texts read.
+    work: usize,
+    reads: usize,
+}
+
+impl OpsecSession<'_> {
+    /// Every reading of `text`, or `None` when the document has had its share of reading.
+    fn read(&mut self, text: &str) -> Option<Readings> {
+        if self.spent {
+            return None;
+        }
+        let allowance = text.len().saturating_mul(READING_PER_BYTE);
+        self.left = self.left.saturating_add(allowance);
+        // The reader is given what is left, at most its own bound for one text, and says how
+        // much of it it used: what it expands counts also when nothing readable comes out.
+        let share = self.left.min(MAX_DERIVED_BYTES);
+        let (read, took) = Reading::read_bounded(text, share);
+        self.spent = share < MAX_DERIVED_BYTES && took >= share && !read.unread.is_empty();
+        self.left = self.left.saturating_sub(took);
+        self.work = self.work.saturating_add(took);
+        self.reads = self.reads.saturating_add(1);
+        Some(read)
+    }
+
+    /// The bytes of `text` that must not leave, and its readings.
+    fn spans(&mut self, text: &str) -> (Vec<Range<usize>>, Vec<Reading>) {
+        if text.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let Some(Readings { readings, unread }) = self.read(text) else {
+            // Not looked at: it does not leave.
+            return (std::iter::once(0..text.len()).collect(), Vec::new());
+        };
+        let mut spans = unread;
+        for reading in &readings {
+            let found = self.filter.plain_spans(reading.text());
+            spans.extend(found.into_iter().filter_map(|r| reading.origin(r)));
+        }
+        (spans, readings)
+    }
+
+    /// Scrubs `text`, a part of the document ([`OpsecFilter::scrub`]).
+    pub fn scrub(&mut self, text: &str) -> (String, u32) {
+        let (spans, _) = self.spans(text);
+        redact(text, spans, REDACTED)
+    }
+
+    /// Scrubs every string (and key) of a part of the document.
+    pub fn scrub_json(&mut self, v: &Value) -> (Value, u32) {
         let mut n = 0u32;
-        let out = self.scrub_value(v, 0, &mut n);
+        let out = self.value(v, 0, &mut n);
         (out, n)
     }
 
-    fn scrub_value(&self, v: &Value, depth: usize, n: &mut u32) -> Value {
+    /// The spans of each string of `strings` (those of one object or array, `side_by_side`
+    /// naming the ones that stand next to each other), those of values cut in two between
+    /// them included.
+    fn group(
+        &mut self,
+        strings: &[&str],
+        side_by_side: &BTreeSet<(usize, usize)>,
+    ) -> Vec<Vec<Range<usize>>> {
+        let names = &self.filter.names;
+        let addresses = !self.filter.networks.is_empty();
+        let looked = !names.is_empty() || addresses;
+        let mut spans = Vec::with_capacity(strings.len());
+        let mut edges = Vec::with_capacity(strings.len());
+        for s in strings {
+            let (found, readings) = self.spans(s);
+            spans.push(found);
+            if looked && strings.len() > 1 {
+                edges.push(Edges::of(s, &readings, names, addresses));
+            }
+        }
+        if edges.is_empty() {
+            return spans;
+        }
+        let every = |most: usize| -> BTreeSet<(usize, usize)> {
+            let mut pairs = side_by_side.clone();
+            if strings.len() <= most {
+                for i in 0..strings.len() {
+                    pairs.extend((0..strings.len()).filter(|j| *j != i).map(|j| (i, j)));
+                }
+            }
+            pairs
+        };
+        let mut cuts: Vec<(usize, Range<usize>)> = Vec::new();
+        let filter = self.filter;
+        for (i, j) in every(SPLIT_ALL_PAIRS) {
+            let (Some(a), Some(b), Some(whole)) = (edges.get(i), edges.get(j), strings.get(i))
+            else {
+                continue;
+            };
+            for (from, to) in a.cut_with(b, names, &|ip| filter.is_decoy_ip(ip)) {
+                cuts.push((i, from..whole.len()));
+                cuts.push((j, 0..to));
+            }
+        }
+        let width = names
+            .longest()
+            .saturating_mul(2)
+            .clamp(SPLIT_WINDOW.0, SPLIT_WINDOW.1);
+        for (i, j) in every(SPLIT_ALL_READS) {
+            let (Some(a), Some(b)) = (strings.get(i), strings.get(j)) else {
+                continue;
+            };
+            let mut from = a.len().saturating_sub(width);
+            while !a.is_char_boundary(from) {
+                from = from.saturating_add(1);
+            }
+            let mut to = b.len().min(width);
+            while !b.is_char_boundary(to) {
+                to = to.saturating_sub(1);
+            }
+            let (Some(tail), Some(head)) = (a.get(from..), b.get(..to)) else {
+                continue;
+            };
+            if tail.is_empty() || head.is_empty() || !transformed_across(tail, head) {
+                continue;
+            }
+            let cut = tail.len();
+            match self.read(&format!("{tail}{head}")) {
+                Some(read) if read.unread.is_empty() => {
+                    for span in filter.across(&read.readings, cut) {
+                        cuts.push((i, from.saturating_add(span.start)..a.len()));
+                        cuts.push((j, 0..span.end.saturating_sub(cut)));
+                    }
+                }
+                // Not looked at: neither leaves.
+                _ => {
+                    cuts.push((i, 0..a.len()));
+                    cuts.push((j, 0..b.len()));
+                }
+            }
+        }
+        for (i, span) in cuts {
+            if let Some(s) = spans.get_mut(i) {
+                s.push(span);
+            }
+        }
+        spans
+    }
+
+    fn value(&mut self, v: &Value, depth: usize, n: &mut u32) -> Value {
         if depth >= MAX_DEPTH {
             *n = n.saturating_add(1);
             return Value::String(REDACTED.to_owned());
@@ -588,32 +684,55 @@ impl OpsecFilter {
             *n = n.saturating_add(k);
             out
         };
+        // The strings that stand side by side: each with the next, both ways.
+        let beside = |pairs: &mut BTreeSet<(usize, usize)>, places: &[usize]| {
+            for w in places.windows(2) {
+                if let [a, b] = *w {
+                    pairs.insert((a, b));
+                    pairs.insert((b, a));
+                }
+            }
+        };
         match v {
             Value::String(s) => {
-                let spans = self.spans(s);
+                let (spans, _) = self.spans(s);
                 Value::String(cut(s, spans, n))
             }
             Value::Array(a) => {
                 let strings: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
-                let mut spans = self.sibling_spans(&strings).into_iter();
+                let mut pairs = BTreeSet::new();
+                beside(&mut pairs, &(0..strings.len()).collect::<Vec<_>>());
+                let mut spans = self.group(&strings, &pairs).into_iter();
                 Value::Array(
                     a.iter()
                         .map(|x| match x {
                             Value::String(s) => {
                                 Value::String(cut(s, spans.next().unwrap_or_default(), n))
                             }
-                            x => self.scrub_value(x, depth.saturating_add(1), n),
+                            x => self.value(x, depth.saturating_add(1), n),
                         })
                         .collect(),
                 )
             }
             Value::Object(o) => {
-                // Keys and string values, a key before its value.
-                let strings: Vec<&str> = o
-                    .iter()
-                    .flat_map(|(k, x)| std::iter::once(k.as_str()).chain(x.as_str()))
-                    .collect();
-                let mut spans = self.sibling_spans(&strings).into_iter();
+                // Keys and string values, a key before its value. Side by side are what
+                // follows each other in this list, each key and the next, each value and the
+                // next.
+                let mut strings: Vec<&str> = Vec::new();
+                let (mut keys, mut values) = (Vec::new(), Vec::new());
+                for (k, x) in o {
+                    keys.push(strings.len());
+                    strings.push(k);
+                    if let Some(x) = x.as_str() {
+                        values.push(strings.len());
+                        strings.push(x);
+                    }
+                }
+                let mut pairs = BTreeSet::new();
+                beside(&mut pairs, &(0..strings.len()).collect::<Vec<_>>());
+                beside(&mut pairs, &keys);
+                beside(&mut pairs, &values);
+                let mut spans = self.group(&strings, &pairs).into_iter();
                 let mut m = Map::new();
                 for (k, x) in o {
                     let key = cut(k, spans.next().unwrap_or_default(), n);
@@ -621,7 +740,7 @@ impl OpsecFilter {
                         Value::String(s) => {
                             Value::String(cut(s, spans.next().unwrap_or_default(), n))
                         }
-                        x => self.scrub_value(x, depth.saturating_add(1), n),
+                        x => self.value(x, depth.saturating_add(1), n),
                     };
                     m.insert(key, value);
                 }
@@ -681,6 +800,7 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use proptest::prelude::*;
+    use rsh_publish::spellings::MAX_INFLATED;
 
     use super::*;
 
@@ -690,6 +810,21 @@ mod tests {
             strings: vec!["FS-PARIS-01".into(), "vpn.decoy-brand.example".into()],
             internal_suffixes: vec!["corp.example.com".into()],
         })
+    }
+
+    #[test]
+    fn decoy_addresses_are_not_walked_one_by_one() {
+        let address = |i: u32| IpAddr::V4(Ipv4Addr::from(0x0a09_0000 + i));
+        let f = OpsecFilter::new(&OpsecSnapshot {
+            networks: (0..3000).map(|i| Cidr::host(address(i))).collect(),
+            strings: Vec::new(),
+            internal_suffixes: Vec::new(),
+        });
+        assert_eq!(f.networks.hosts.len(), 3000);
+        assert!(f.networks.wider.is_empty());
+        assert!(f.is_decoy_ip(address(2999)) && !f.is_decoy_ip(address(3000)));
+        assert!(f.touches_decoy_net(&"10.9.11.0/24".parse().unwrap()));
+        assert!(!f.touches_decoy_net(&"10.9.12.0/24".parse().unwrap()));
     }
 
     #[test]
@@ -862,13 +997,162 @@ mod tests {
     #[test]
     fn a_body_past_the_bounds_is_cut_rather_than_let_through() {
         let f = filter();
-        let bomb = b64(&gzip(&vec![
-            b'a';
-            crate::modules::sharing::encoded::MAX_INFLATED
-                + 1
-        ]));
+        let bomb = b64(&gzip(&vec![b'a'; MAX_INFLATED + 1]));
         let (out, n) = f.scrub(&bomb);
         assert_eq!((out.as_str(), n), (REDACTED, 1));
+    }
+
+    /// A gzip member whose header names the file it came from.
+    fn gzip_named(content: &[u8], name: &str) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut e = flate2::GzBuilder::new()
+            .filename(name)
+            .write(Vec::new(), flate2::Compression::default());
+        e.write_all(content).unwrap();
+        e.finish().unwrap()
+    }
+
+    fn lossless(bytes: &[u8]) -> String {
+        super::super::ports::lossless_text(bytes)
+    }
+
+    fn times(n: usize, content: &[u8]) -> Vec<u8> {
+        (1..n).fold(gzip(content), |body, _| gzip(&body))
+    }
+
+    /// Every place a gzip body can keep a value out of sight of a reader that only looks at
+    /// what the first member holds, or at a few of them.
+    fn hidden_around_gzip(secret: &str) -> Vec<(String, String)> {
+        let spaced = format!(" {secret} ");
+        let after = |content: &[u8]| [content, spaced.as_bytes()].concat();
+        let ok = gzip(b"ok");
+        let inside = gzip(format!("host {secret} up").as_bytes());
+        let mut out = vec![
+            ("name after a member", b64(&after(&ok))),
+            (
+                "name in the header",
+                b64(&gzip_named(b"ok", &format!("{secret}.log"))),
+            ),
+            ("name after a member, in hex", hex::encode(after(&ok))),
+            (
+                "after two bytes of a start",
+                b64(&[b"\x1f\x8b".as_slice(), spaced.as_bytes()].concat()),
+            ),
+            (
+                "second of two members",
+                b64(&[ok.as_slice(), &inside].concat()),
+            ),
+            (
+                "a bare start before a body",
+                format!(r"\x1f\x8b {}", lossless(&inside)),
+            ),
+            ("gzip three times", b64(&times(3, secret.as_bytes()))),
+            ("gzip five times", b64(&times(5, secret.as_bytes()))),
+        ];
+        for harmless in [15usize, 16, 17, 40] {
+            let mut bodies: Vec<String> = (0..harmless)
+                .map(|_| lossless(&gzip(b"harmless")))
+                .collect();
+            bodies.push(lossless(&inside));
+            out.push(("after many harmless bodies", bodies.join(" ")));
+        }
+        out.into_iter()
+            .map(|(how, text)| (how.to_owned(), text))
+            .collect()
+    }
+
+    #[test]
+    fn no_gzip_body_hides_a_value() {
+        let f = filter();
+        for secret in ["FS-PARIS-01", "198.51.100.10"] {
+            for (how, text) in hidden_around_gzip(secret) {
+                let input = format!("data: {text} .");
+                let (out, n) = f.scrub(&input);
+                assert!(n > 0 && out != input, "{secret} {how}: {out}");
+                // What carried the value is gone, not only a part of it.
+                let carrier = text.rsplit(' ').next().unwrap_or(&text);
+                assert!(!out.contains(carrier), "{secret} {how}: {out}");
+                assert!(!out.contains(secret), "{secret} {how}: {out}");
+            }
+        }
+        for (how, text) in hidden_around_gzip("nothing-to-hide") {
+            // Members nested past the reader's bound are not looked at: they do not leave.
+            if how == "gzip five times" {
+                continue;
+            }
+            let input = format!("data: {text} .");
+            assert_eq!(f.scrub(&input), (input.clone(), 0), "{how}");
+        }
+    }
+
+    /// The bytes of readings the filter may make of a document of `len` bytes, at most: its
+    /// budget and what each byte adds.
+    fn most_read(len: usize) -> usize {
+        DOCUMENT_READING_BUDGET + len * READING_PER_BYTE
+    }
+
+    /// Work is counted in bytes read, not in time.
+    #[test]
+    fn what_reading_a_document_costs_is_bounded() {
+        let f = filter();
+        let bomb = b64(&gzip(&vec![b'a'; 256 * 1024]));
+        assert!(bomb.len() < 1024, "{}", bomb.len());
+
+        // One string: the reader's own bound.
+        let mut s = f.session();
+        let many = [bomb.as_str(); 40].join(" ");
+        let (out, n) = s.scrub(&many);
+        assert!(n > 0 && !out.contains(&bomb), "{n}");
+        assert!(s.work <= most_read(many.len()), "{}", s.work);
+
+        // Many strings: one budget for all of them, and what is past it is withheld.
+        let doc = Value::Array((0..200).map(|_| Value::String(bomb.clone())).collect());
+        let mut s = f.session();
+        let (v, n) = s.scrub_json(&doc);
+        let len = 200 * bomb.len();
+        assert!(s.work <= most_read(len), "{} bytes read", s.work);
+        assert!(s.reads <= 100, "{} texts read", s.reads);
+        assert!(n >= 100, "{n} of 200 withheld");
+        assert_eq!(v.as_array().unwrap().last().unwrap(), REDACTED);
+        // A harmless text is withheld too once the document has had its share.
+        let (after, k) = s.scrub("nothing here");
+        assert_eq!((after.as_str(), k), (REDACTED, 1));
+        // Another document starts over.
+        assert_eq!(f.scrub("nothing here").1, 0);
+
+        // Bodies that expand to nothing readable are work all the same.
+        let blank = b64(&gzip(&vec![0u8; 256 * 1024]));
+        let doc = Value::Array((0..200).map(|_| Value::String(blank.clone())).collect());
+        let mut s = f.session();
+        let (_, n) = s.scrub_json(&doc);
+        assert!(s.work <= most_read(200 * blank.len()), "{} bytes", s.work);
+        assert!(s.reads <= 100, "{} texts read", s.reads);
+        assert!(n >= 100, "{n} of 200 withheld");
+    }
+
+    /// A large document of ordinary values is read once a string, not once a pair, and none
+    /// of it is withheld.
+    #[test]
+    fn a_large_document_is_read_once_a_string() {
+        let f = filter();
+        let rows: Vec<Value> = (0..300)
+            .map(|i| {
+                serde_json::json!({
+                    "session": "ses", "state": "closed", "user": "root", "count": "12",
+                    "path": "/var/www", "note": "no (match)", "port": "443",
+                    "source": "203.0.113.7", "row": format!("{i}"), "kind": "login",
+                })
+            })
+            .collect();
+        let words: Vec<Value> = (0..3000)
+            .map(|i| Value::String(format!("word{i}")))
+            .collect();
+        let doc = serde_json::json!({"rows": rows, "words": words});
+        let mut s = f.session();
+        let (out, n) = s.scrub_json(&doc);
+        assert_eq!((n, &out), (0, &doc));
+        let strings = 300 * 20 + 3000 + 2;
+        assert!(s.reads <= strings + 2 * 300 * 20, "{} texts read", s.reads);
     }
 
     #[test]
@@ -891,8 +1175,35 @@ mod tests {
             serde_json::json!({"major": "10", "minor": "1.2.3"}),
             serde_json::json!(["198.51.100", "11"]),
             serde_json::json!({"a": "FS-PAR", "b": "IS-02"}),
+            serde_json::json!({"a": "ZnMtcGFyaX", "b": "MtMDI="}),
+            serde_json::json!(["cn (main)", "server"]),
         ] {
             assert_eq!(f.scrub_json(&doc), (doc.clone(), 0));
+        }
+    }
+
+    /// Cut in the middle of an encoding or an escape, and in a long list.
+    #[test]
+    fn encoded_values_split_over_two_fields_do_not_get_out() {
+        let f = filter();
+        let whole = b64(b"fs-paris-01");
+        let (first, second) = whole.split_at(10);
+        let hexed = hex::encode("fs-paris-01");
+        let mut long: Vec<Value> = (0..100)
+            .map(|i| Value::String(format!("row {i}")))
+            .collect();
+        long.insert(50, Value::String("on host FS-PAR".into()));
+        long.insert(51, Value::String("IS-01 now".into()));
+        for doc in [
+            serde_json::json!({"a": first, "b": second}),
+            serde_json::json!([first, second]),
+            serde_json::json!({"a": &hexed[..9], "b": &hexed[9..]}),
+            serde_json::json!(["see FS%2", "DPARIS-01"]),
+            serde_json::json!(["host fs-paris%2", "d01 ok"]),
+            Value::Array(long),
+        ] {
+            let (out, n) = f.scrub_json(&doc);
+            assert!(n >= 2, "{doc} -> {out}");
         }
     }
 
@@ -1049,7 +1360,7 @@ mod tests {
         Ok(())
     }
 
-    /// Words that hold nothing protected, however they are put together.
+    /// Words that hold nothing protected, one by one or put together.
     const HARMLESS: &[&str] = &[
         "GET ",
         "443",
@@ -1086,8 +1397,61 @@ mod tests {
         "example.net",
     ];
 
+    #[test]
+    fn the_neighbours_of_protected_values_are_left_alone() {
+        let filter = OpsecFilter::new(&OpsecSnapshot {
+            networks: vec![
+                Cidr::host("45.155.205.99".parse().unwrap()),
+                Cidr::host("203.0.113.6".parse().unwrap()),
+                Cidr::host("2a01:4f8::1234".parse().unwrap()),
+            ],
+            strings: vec!["edge-fw-01".into()],
+            internal_suffixes: vec!["corp.example.com".into()],
+        });
+        for word in HARMLESS {
+            assert_eq!(filter.scrub(word), ((*word).to_owned(), 0));
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn arranged_networks_answer_as_the_list_does(
+            list in proptest::collection::vec((any::<bool>(), 0u8..48, 0u8..6), 0..8),
+            asked in (any::<bool>(), 0u8..48, 0u8..6),
+        ) {
+            // A small space, so that networks often meet.
+            let make = |(six, last, short): (bool, u8, u8)| {
+                let address = if six {
+                    IpAddr::V6(Ipv6Addr::from((0x2a01_04f8u128 << 96) | u128::from(last)))
+                } else {
+                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, last))
+                };
+                let host = if six { 128 } else { 32 };
+                // Half of them single addresses.
+                (address, host - short.saturating_sub(2) * 3)
+            };
+            let list: Vec<Cidr> = list
+                .into_iter()
+                .filter_map(|x| {
+                    let (a, p) = make(x);
+                    Cidr::new(a, p)
+                })
+                .collect();
+            let arranged = Protected::new(&list);
+            let (address, prefix) = make(asked);
+            let net = Cidr::new(address, prefix).unwrap();
+            prop_assert_eq!(arranged.contains(address), list.iter().any(|n| n.contains(address)));
+            prop_assert_eq!(arranged.overlaps(&net), list.iter().any(|n| n.overlaps(&net)));
+            for form in [Form::Plain, Form::Loose] {
+                let walked = list.iter().any(|n| {
+                    n.overlaps(&net)
+                        && form.counts(address.is_ipv4(), n.prefix(), n.addr() == address)
+                });
+                prop_assert_eq!(arranged.written(&net, address, form), walked);
+            }
+        }
 
         #[test]
         fn no_spelling_of_a_protected_address_survives(
@@ -1156,17 +1520,16 @@ mod tests {
             words in proptest::collection::vec(proptest::sample::select(HARMLESS), 0..24),
         ) {
             let filter = OpsecFilter::new(&OpsecSnapshot {
+                // Glued, the words can write a range (`2a01:4f8::1235-203`): these addresses are
+                // above every one they can reach, or the text would not be harmless.
                 networks: vec![
-                    Cidr::host("45.155.205.99".parse().unwrap()),
-                    Cidr::host("2a01:4f8::1234".parse().unwrap()),
+                    Cidr::host("223.255.255.99".parse().unwrap()),
+                    Cidr::host("fdff:4f8::1234".parse().unwrap()),
                 ],
                 strings: vec!["edge-fw-01".into()],
                 internal_suffixes: vec!["corp.example.com".into()],
             });
             let text = words.concat();
-            // Glued after a `%`, the range reads as a URL escape and a range from `3.0.113.7`,
-            // which covers a protected address: not a harmless text.
-            prop_assume!(!text.contains("%203.0.113.7-"));
             prop_assert_eq!(filter.scrub(&text), (text.clone(), 0));
         }
 

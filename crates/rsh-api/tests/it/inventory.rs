@@ -705,6 +705,7 @@ const OWN: &[&str] = &[
     "webhook_record",
     "world",
     "world_check",
+    "world_token",
     "table:AlertRow",
     "table:CaseRow",
     "table:ItemRow",

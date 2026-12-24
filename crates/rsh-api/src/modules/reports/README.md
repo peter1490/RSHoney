@@ -68,7 +68,8 @@ not answer is named in `unavailable`; its sections say so. Tables hold at most 2
 `render::render` passes every text through the opsec filter and lays it out: HTML (escaped, a
 `Content-Security-Policy` meta that loads and runs nothing), Markdown (every character that
 opens markup, links or autolinks escaped), JSON, or PDF (`pdf.rs`, `pdf-writer`: A4, standard
-Helvetica in WinAnsi, text and rules only, at most 500 pages).
+Helvetica in WinAnsi and, for what it lacks, a subset of DejaVu Sans (`wide.rs`, `fonts/` with
+its licence); text and rules only, at most 500 pages).
 
 ## Ports
 
@@ -88,4 +89,6 @@ Helvetica in WinAnsi, text and rules only, at most 500 pages).
 
 - No update or delete for reports.
 - The content is gathered in the request (bounded reads), not by a worker.
-- PDF text outside WinAnsi prints as `?` (no embedded font).
+- PDF: what DejaVu Sans lacks (CJK, emoji) and invisible characters are written as their code
+  point (`<U+4E2D>`); right-to-left and shaped scripts are set left to right, unshaped. No PDF
+  was opened in a viewer.

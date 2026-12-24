@@ -11,6 +11,7 @@ use http::{Method, StatusCode};
 use rsh_api::backend::StoreBackend;
 use rsh_api::ids::FeedId;
 use rsh_api::list::{ListQuery, PageOut};
+use rsh_api::modules::artifacts::model::Tlp;
 use rsh_api::modules::reports::schedule::ReportScheduler;
 use rsh_api::modules::sharing::model::{Feed, PublishedEntry};
 use rsh_api::modules::sharing::ports::PipelineFeeds;
@@ -609,7 +610,26 @@ fn indicators_of(r: &Resp) -> Vec<Value> {
         .collect()
 }
 
+/// Every indicator leaves with a marking whose definition comes with it, and the rest reads
+/// as STIX 2.1. (rsh-publish's validator reads the objects its own feeds render, which carry
+/// markings by reference only, so the definitions are set aside for it.)
 fn valid_bundle(objects: &Value) {
+    let (definitions, objects): (Vec<Value>, Vec<Value>) = objects
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .partition(|o| o["type"] == "marking-definition");
+    for o in objects.iter().filter(|o| o["type"] == "indicator") {
+        let refs = o["object_marking_refs"].as_array().unwrap();
+        assert!(!refs.is_empty(), "{o}");
+        for m in refs {
+            assert!(
+                definitions.iter().any(|d| d["id"] == *m),
+                "{m}: {definitions:?}"
+            );
+        }
+    }
     let bundle = serde_json::to_vec(&json!({
         "type": "bundle",
         "id": "bundle--2f9b3a1e-7c44-4a57-9b0e-1b9f4c2d8a10",
@@ -999,15 +1019,14 @@ async fn partner_collections_are_marked_and_named_neutrally() {
 
         let r = taxii(&h, &vic, &format!("collections/{uuid}/objects/")).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-        // rsh-publish's validator reads the objects its own feeds render, which carry
-        // markings by reference only: the definitions are checked here.
-        let (definitions, rest): (Vec<Value>, Vec<Value>) = r.json["objects"]
+        valid_bundle(&r.json["objects"]);
+        let definitions: Vec<Value> = r.json["objects"]
             .as_array()
             .unwrap()
             .iter()
+            .filter(|o| o["type"] == "marking-definition")
             .cloned()
-            .partition(|o| o["type"] == "marking-definition");
-        valid_bundle(&json!(rest));
+            .collect();
         let served = indicators_of(&r);
         assert_eq!(served.len(), 3, "{}", r.text());
         let marked = |value: &str| {
@@ -1053,5 +1072,59 @@ async fn partner_collections_are_marked_and_named_neutrally() {
             );
             assert!(!r.text().to_lowercase().contains("rshoney"), "{}", r.text());
         }
+    }
+}
+
+/// A feed that says no marking, holding an entry that says none, still leaves marked: with
+/// AMBER, or what `[taxii] default_tlp` says.
+#[tokio::test]
+async fn what_nobody_marked_leaves_marked() {
+    const AMBER: &str = "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82";
+    const GREEN: &str = "marking-definition--34098fce-860f-48ae-8e50-ebd3cc5e41da";
+    for (set, marking, label) in [
+        (None, AMBER, "tlp:amber"),
+        (Some(Tlp::Green), GREEN, "tlp:green"),
+    ] {
+        let mut feed = Pipeline::feed("Unmarked", "amber");
+        feed.tlp = None;
+        let pipeline = Arc::new(Pipeline {
+            entries: vec![Pipeline::entry(&feed, "address", ONE, None)],
+            ..Pipeline::default()
+        });
+        pipeline.feeds.lock().push(feed.clone());
+        let mount = match Arc::try_unwrap(taxii_mount()) {
+            Ok(mount) => Arc::new(mount.with_default_tlp(set)),
+            Err(_) => unreachable!("a new mount has one owner"),
+        };
+        let h = Harness::build(relaxed(), move |b| {
+            b.with_port::<TaxiiMount>(mount)
+                .with_port::<dyn PipelineFeeds>(pipeline)
+        })
+        .await;
+        let vic = h.token("vic", &["viewer"]);
+        let r = taxii(
+            &h,
+            &vic,
+            &format!("collections/{}/objects/", feed.id.uuid()),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let served = indicators_of(&r);
+        assert_eq!(served.len(), 1, "{}", r.text());
+        assert_eq!(served[0]["object_marking_refs"], json!([marking]));
+        assert!(
+            served[0]["labels"]
+                .as_array()
+                .is_some_and(|l| l.contains(&json!(label))),
+            "{}",
+            r.text()
+        );
+        assert!(
+            r.json["objects"]
+                .as_array()
+                .is_some_and(|o| o.iter().any(|o| o["id"] == marking)),
+            "{}",
+            r.text()
+        );
     }
 }

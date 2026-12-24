@@ -129,54 +129,61 @@ impl DisclosurePackager for PublishDisclosurePackager {
         now: Timestamp,
     ) -> BoxFuture<'a, Result<BuiltPackage, String>> {
         Box::pin(async move {
-            let mut redactions = 0u32;
-            let mut t = |s: &str| match opsec {
-                Some(f) => {
-                    let (out, n) = f.scrub(s);
-                    redactions = redactions.saturating_add(n);
-                    out
-                }
-                None => s.to_owned(),
-            };
-            let title = t(&c.title);
-            let product = t(&c.product);
-            let request = if opsec.is_some() {
-                lossless_decode(&t(&lossless_text(&c.request)))
-            } else {
-                c.request.clone()
-            };
-            let input = DisclosureInput {
-                reference: c.reference.clone(),
-                title: title.clone(),
-                summary: t(&c.summary),
-                product: product.clone(),
-                affected_builds: c.affected_builds.iter().map(|b| t(b)).collect(),
-                unaffected_builds: c.unaffected_builds.iter().map(|b| t(b)).collect(),
-                protocol: c.protocol.clone(),
-                request,
-                lab_result: t(&c.lab_result),
-                first_seen: publish_time(c.first_seen),
-                sources: c.sources,
-                related: c.related.iter().map(|b| t(b)).collect(),
-                contact: t(&c.contact),
-            };
-            let opts = DisclosureOptions {
-                opsec: OpsecPolicy::none(),
-                include_raw_request: false,
-            };
+            let content = c.clone();
+            let filter = opsec.cloned();
             let actor_owned = actor.to_owned();
             let built_at = publish_time(now);
-            let (manifest, archive) = tokio::task::spawn_blocking(move || {
-                let mut w = Bounded {
-                    buf: Vec::new(),
-                    max: MAX_PACKAGE_BYTES,
-                };
-                build_disclosure(&input, &opts, &actor_owned, built_at, &mut w)
-                    .map(|m| (m, w.buf))
-                    .map_err(|e| format!("disclosure package: {e}"))
-            })
-            .await
-            .map_err(|_| "the packager stopped".to_owned())??;
+            // Reading every field for what must not leave, and archiving, take processor time.
+            let (manifest, archive, redactions, title, product) =
+                tokio::task::spawn_blocking(move || {
+                    let c = content;
+                    // One document: what reading it may cost is counted over all its fields.
+                    let mut session = filter.as_ref().map(OpsecFilter::session);
+                    let mut redactions = 0u32;
+                    let mut t = |s: &str| match &mut session {
+                        Some(f) => {
+                            let (out, n) = f.scrub(s);
+                            redactions = redactions.saturating_add(n);
+                            out
+                        }
+                        None => s.to_owned(),
+                    };
+                    let title = t(&c.title);
+                    let product = t(&c.product);
+                    let request = if filter.is_some() {
+                        lossless_decode(&t(&lossless_text(&c.request)))
+                    } else {
+                        c.request.clone()
+                    };
+                    let input = DisclosureInput {
+                        reference: c.reference.clone(),
+                        title: title.clone(),
+                        summary: t(&c.summary),
+                        product: product.clone(),
+                        affected_builds: c.affected_builds.iter().map(|b| t(b)).collect(),
+                        unaffected_builds: c.unaffected_builds.iter().map(|b| t(b)).collect(),
+                        protocol: c.protocol.clone(),
+                        request,
+                        lab_result: t(&c.lab_result),
+                        first_seen: publish_time(c.first_seen),
+                        sources: c.sources,
+                        related: c.related.iter().map(|b| t(b)).collect(),
+                        contact: t(&c.contact),
+                    };
+                    let opts = DisclosureOptions {
+                        opsec: OpsecPolicy::none(),
+                        include_raw_request: false,
+                    };
+                    let mut w = Bounded {
+                        buf: Vec::new(),
+                        max: MAX_PACKAGE_BYTES,
+                    };
+                    let manifest = build_disclosure(&input, &opts, &actor_owned, built_at, &mut w)
+                        .map_err(|e| format!("disclosure package: {e}"))?;
+                    Ok::<_, String>((manifest, w.buf, redactions, title, product))
+                })
+                .await
+                .map_err(|_| "the packager stopped".to_owned())??;
             let size = u64::try_from(archive.len()).unwrap_or(u64::MAX);
             let stored = self
                 .objects

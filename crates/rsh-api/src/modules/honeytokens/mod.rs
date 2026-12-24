@@ -9,6 +9,7 @@
 
 pub mod intake;
 pub mod keyring;
+pub(crate) mod limit;
 pub mod model;
 
 use std::collections::BTreeMap;
@@ -143,10 +144,11 @@ pub fn register(r: &mut Registrar) {
         .describe(
             "The SIEM's intake: the token it matched, the value it saw, or the log line that \
              holds it (the latter needs a keyring minter). Values and lines only find the \
-             token; they are not stored. A new sighting records a trip observed on production, \
-             and raises one critical alert per token, system and day; both reach subscribed \
-             webhooks. At most 100 reports a request, and a budget of reports per second per \
-             caller (`rate_limited` past it).",
+             token; no part of them is stored. A new sighting records a trip observed on \
+             production, and raises one critical alert per token, system and day; both reach \
+             subscribed webhooks. At most 100 reports a request, and a budget of reports per \
+             second per caller: a batch is taken whole or not at all, and `rate_limited` says \
+             after how long there is room for all of it.",
         )
         .body::<intake::ReportTrips>()
         .ok::<intake::TripsReported>(200, "What became of each report."),
