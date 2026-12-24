@@ -232,6 +232,71 @@ async fn nginx_request_line_separators_and_versions() {
     request_lines(NGINX, 505).await;
 }
 
+/// How long the partial captures waited for an answer.
+const PARTIAL_WAIT_MS: u64 = 3000;
+
+/// Request lines sent without a header block, some without their end: the engine answers
+/// when the reference did, with the same status, and keeps quiet when it kept quiet.
+async fn partial_lines(product: &str, higher: u16) {
+    let mut failed = Vec::new();
+    for case in cases(product, "partial.json") {
+        let handler = TestHandler::new(move |i| {
+            let status = match &i.exchange {
+                Exchange::Unparseable(_) => 400,
+                Exchange::Request(r) => match (&r.head.version, r.head.parsed_version) {
+                    (Some(_), None) => 400,
+                    (_, Some(v)) if v.major > 1 => higher,
+                    _ => 200,
+                },
+            };
+            ResponsePlan::raw(format!("{status}")).then(After::Close)
+        });
+        let (client, task) = start_with_buffer(policy(product), handler, 1 << 20);
+        let (mut rd, mut wr) = tokio::io::split(client);
+        let t0 = Instant::now();
+        for (at, bytes) in &case.send {
+            tokio::time::sleep_until(t0 + Duration::from_millis(*at)).await;
+            wr.write_all(bytes).await.unwrap();
+        }
+        let mut got = vec![0u8; 16];
+        let until = t0 + Duration::from_millis(PARTIAL_WAIT_MS);
+        let answer = match tokio::time::timeout_at(until, rd.read(&mut got)).await {
+            Ok(n) => {
+                let n = n.unwrap();
+                Some((
+                    String::from_utf8_lossy(&got[..n]).into_owned(),
+                    t0.elapsed().as_millis(),
+                ))
+            }
+            Err(_) => None,
+        };
+        task.abort();
+        let want = case
+            .rx
+            .starts_with(b"HTTP/")
+            .then(|| String::from_utf8_lossy(&case.rx[9..12]).into_owned());
+        match (&answer, &want) {
+            (None, None) => {}
+            (Some((a, at)), Some(w)) if a == w && *at <= 150 => {}
+            _ => failed.push(format!(
+                "{}: engine {answer:?}, reference {want:?}",
+                case.id
+            )),
+        }
+    }
+    assert!(failed.is_empty(), "{product}:\n{}", failed.join("\n"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn apache_judges_a_request_line_when_it_ends() {
+    partial_lines(APACHE, 200).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn nginx_judges_a_request_line_while_it_arrives() {
+    partial_lines(NGINX, 505).await;
+}
+
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
 /// Every byte, `100 Continue` included, of captured `Expect: 100-continue` exchanges.

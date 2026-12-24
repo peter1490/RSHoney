@@ -1650,7 +1650,9 @@ pub(crate) async fn generalise(
                 | KeyPlan::Param { method, .. }
                 | KeyPlan::AnyQuery { method, .. } => method.clone(),
                 // Groups are formed from exact keys only.
-                KeyPlan::Limit { .. } | KeyPlan::TargetPattern { .. } => continue,
+                KeyPlan::Limit { .. } | KeyPlan::Timeout { .. } | KeyPlan::TargetPattern { .. } => {
+                    continue;
+                }
             };
             let p0 = &probes[g[0].0];
             let rid = ident(&format!("param.{}.{}", p0.set, pattern.replace('/', "_")));

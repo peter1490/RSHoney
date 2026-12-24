@@ -1,5 +1,5 @@
 # Timed conversations with a lab reference, written as the fixtures of this directory.
-# usage: capture_timed.py httpd|nginx HOST:PORT OUTDIR WHAT...  (WHAT: timers requestline expect)
+# usage: capture_timed.py httpd|nginx HOST:PORT OUTDIR WHAT...  (WHAT: timers requestline partial expect)
 # Each case is one connection: its sends at their times (ms from the connect), what came back,
 # when the first byte came and how and when the connection ended.
 import json, socket, sys, time, threading
@@ -91,6 +91,31 @@ def line_cases(product):
         add(i, l)
     return c
 
+def partial_cases(product):
+    """One send each and no header block: what the server does with a request line, ended or
+    not, before the head ends. Those it keeps waiting on are left open for the whole wait."""
+    c = []
+    def add(i, text):
+        c.append({"id": i, "send": [[0, [text]]], "wait_ms": 3000})
+    for i, t in [("open-http-3", "GET / HTTP/3"), ("open-http-2", "GET / HTTP/2"), ("open-http-10", "GET / HTTP/10"),
+                 ("open-http-1", "GET / HTTP/1"), ("open-http-x", "GET / HTTP/x"), ("open-http-1-x", "GET / HTTP/1.x"),
+                 ("open-http-02", "GET / HTTP/02"), ("open-http-junk", "GET / HTTP/3 junk"), ("open-http-2-0-tab", "GET / HTTP/2.0\t"),
+                 ("open-http-2-sp-0", "GET / HTTP/2 0"), ("open-lower-name", "GET / hTTP/2"), ("open-double-space", "GET  /"),
+                 ("open-tab-after-method", "GET\t/"), ("open-tab-after-target", "GET /\t"), ("open-trailing-tab", "GET / HTTP/1.1\t"),
+                 ("open-lower-method", "get /"), ("open-paren-method", "G(T"), ("open-leading-space", " GET"),
+                 ("open-ctl-target", "GET /\x01"), ("open-digit-method", "G1T /"), ("open-bang-method", "G!T /"),
+                 ("open-ok", "GET / HTTP/1.1"), ("line-http-3", "GET / HTTP/3\r\n"), ("line-http-x", "GET / HTTP/x\r\n"),
+                 ("line-http-1", "GET / HTTP/1\r\n"), ("line-http-1-dot", "GET / HTTP/1.\r\n"), ("line-http-dot-1", "GET / HTTP/.1\r\n"),
+                 ("line-http-1-1", "GET / HTTP/1.1\r\n"), ("line-http-2-0", "GET / HTTP/2.0\r\n"), ("line-http-9-9", "GET / HTTP/9.9\r\n"),
+                 ("line-http-0-9", "GET / HTTP/0.9\r\n"), ("line-http-1-01", "GET / HTTP/1.01\r\n"), ("line-http-1-10", "GET / HTTP/1.10\r\n"),
+                 ("line-http-1-99", "GET / HTTP/1.99\r\n"), ("line-http-1-999", "GET / HTTP/1.999\r\n"), ("line-http-1-1000", "GET / HTTP/1.1000\r\n"),
+                 ("line-http-1-000001", "GET / HTTP/1.000001\r\n"), ("line-lower-method", "get / HTTP/1.1\r\n"), ("line-bang-method", "G!T / HTTP/1.1\r\n"),
+                 ("line-digit-method", "G1T / HTTP/1.1\r\n"), ("line-underscore-method", "G_T / HTTP/1.1\r\n"), ("line-dash-method", "G-T / HTTP/1.1\r\n"),
+                 ("line-double-space", "GET  / HTTP/1.1\r\n"), ("line-tab-after-method", "GET\t/ HTTP/1.1\r\n"), ("line-trailing-tab", "GET / HTTP/1.1\t\r\n"),
+                 ("line-lf-http-3", "GET / HTTP/3\n"), ("line-bare-lf", "GET / HTTP/1.1\n"), ("line-bare-lf-first", "\nGET / HTTP/1.1\r\n"), ("head-open-http-3-0", "GET / HTTP/3.0\r\n" + H), ("head-open-http-2", "GET / HTTP/2\r\n" + H)]:
+        add(i, t)
+    return c
+
 def expect_cases(product):
     c = []
     def add(i, sends):
@@ -159,7 +184,7 @@ def run(addr, case):
 if __name__ == "__main__":
     product, addr, outdir = sys.argv[1], sys.argv[2], sys.argv[3]
     for what in sys.argv[4:]:
-        cases = {"timers": timer_cases, "requestline": line_cases, "expect": expect_cases}[what](product)
+        cases = {"timers": timer_cases, "requestline": line_cases, "partial": partial_cases, "expect": expect_cases}[what](product)
         with ThreadPoolExecutor(max_workers=8) as ex:
             results = list(ex.map(lambda c: run(addr, c), cases))
         with open(f"{outdir}/{what}.json", "w") as f:

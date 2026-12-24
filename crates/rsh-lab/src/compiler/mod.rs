@@ -1061,6 +1061,26 @@ pub async fn compile(
                 });
             }
         }
+        // A request cut by a timer of the reference gets the timer's answer, whatever it asks
+        // for: no route of a whole request may take it.
+        if routes.iter().any(|r| r.key.starts_with("timeout ")) {
+            for r in &mut routes {
+                if r.key.starts_with("timeout ") {
+                    continue;
+                }
+                let not = ConditionSpec::Not(Box::new(ConditionSpec::Anomaly(
+                    plan::TIMEOUT_ANOMALY.into(),
+                )));
+                r.spec.when = Some(match r.spec.when.take() {
+                    Some(ConditionSpec::All(mut v)) => {
+                        v.push(not);
+                        ConditionSpec::All(v)
+                    }
+                    Some(c) => ConditionSpec::All(vec![c, not]),
+                    None => not,
+                });
+            }
+        }
         // Unique identifiers.
         let mut seen: HashSet<String> = HashSet::new();
         for r in &mut routes {
@@ -1072,10 +1092,10 @@ pub async fn compile(
             }
             r.spec.id = id;
         }
-        // The request forms each route was captured with. Routes of size limits answer what the
-        // engine refused, whatever its form.
+        // The request forms each route was captured with. Routes of size limits and timers answer
+        // what the engine refused or cut, whatever its form.
         for r in &mut routes {
-            if !r.key.starts_with("limit ") {
+            if !r.key.starts_with("limit ") && !r.key.starts_with("timeout ") {
                 r.spec.forms = forms::forms_of(&r.members, &probes, &cfg.forms);
             }
         }

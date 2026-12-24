@@ -320,14 +320,30 @@ pub struct VersionSyntax {
     /// Most digits in the major and in the minor number (1: `HTTP/` DIGIT `.` DIGIT only).
     /// Numbers above 255 never parse.
     pub max_digits: u8,
-    /// With `max_digits` above 1, accept leading zeros (`HTTP/01.1`, `HTTP/1.01`).
+    /// With `max_digits` above 1, accept leading zeros (`HTTP/01.1`, `HTTP/1.01`); in the
+    /// minor number `minor_leading_zeros` may say otherwise.
     pub leading_zeros: bool,
+    /// Leading zeros of the minor number alone. `None`: as `leading_zeros`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minor_leading_zeros: Option<bool>,
+    /// The largest minor number: with it the minor may be written with any number of digits
+    /// (leading zeros permitting), and a value above 255 reads as 255. `None`: at most
+    /// `max_digits` digits and 255.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minor_max: Option<u32>,
     /// A major number above this makes the token a version whatever follows it (`HTTP/2`,
-    /// `HTTP/3x`), with minor 0: some products judge such a request on the major number
-    /// alone. The digits may not start with `0`; numbers above 255 read as 255. `None`: every
-    /// token needs a minor number.
+    /// `HTTP/3x`, `HTTP/3 junk`), with minor 0: some products judge such a request on the
+    /// major number alone. The digits may not start with `0`; numbers above 255 read as 255.
+    /// `None`: every token needs a minor number.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub major_decides_above: Option<u8>,
+    /// With `major_decides_above`: the request is delivered to the handler as soon as the
+    /// digit that decides arrives, before the line or the head ends, and nothing after it is
+    /// judged (no later byte of the line, no header rule, no body is read; the connection's
+    /// framing is lost). A head already complete is delivered whole. Has no effect with
+    /// `request_line_rules.reject_at_line_end`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub answer_on_deciding_byte: bool,
 }
 
 impl Default for VersionSyntax {
@@ -336,7 +352,10 @@ impl Default for VersionSyntax {
             case_insensitive_name: false,
             max_digits: 1,
             leading_zeros: true,
+            minor_leading_zeros: None,
+            minor_max: None,
             major_decides_above: None,
+            answer_on_deciding_byte: false,
         }
     }
 }

@@ -1184,11 +1184,36 @@ async fn an_answer_on_a_server_timer_is_no_latency_sample() {
         &out,
         std::slice::from_ref(&src),
         &build_opts(&corpus, &root.join("replica")),
-        sys,
+        sys.clone(),
     )
     .await
     .unwrap();
     assert_bytes_gate(&b);
+    // The timer answers what it cuts, whatever was asked: a request nobody captured stalls to
+    // the same answer, not to the answer its method and target would get.
+    let replica = rsh_lab::compiler::build::serve(&out, &[], None, None, sys)
+        .await
+        .unwrap();
+    for request in [
+        "POST /never-captured HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\nab",
+        "PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 2000\r\n\r\n",
+    ] {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut c = tokio::net::TcpStream::connect(replica.addr())
+            .await
+            .unwrap();
+        c.write_all(request.as_bytes()).await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(common::BODY_TIMEOUT * 4, c.read_to_end(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            got.starts_with(b"HTTP/1.1 408 "),
+            "{request:?}: {:?}",
+            String::from_utf8_lossy(&got)
+        );
+    }
 }
 
 const TIMED: &str = r#"  - id: plain

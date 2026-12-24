@@ -124,8 +124,10 @@ strings when UTF-8 and as `{"base64": ...}` otherwise; `{"hex": ...}` is accepte
 | … `min_read_wait_ms`, `max_read_wait_ms` | A read waits at least / at most this long (0, absent: the deadline alone). With a minimum, a read may bring bytes after the deadline: a head completed then is too late, a body completed then is taken |
 | … `hold_back_unterminated_line` | Header rate only: the bytes of an unfinished line count once more has arrived |
 | `timeouts.header_before_request_line` | What the header timer does while the request line is incomplete, instead of `header.on_fire` (absent: the same) |
-| `parse.version` | `{ case_insensitive_name, max_digits, leading_zeros, major_decides_above? }`: which version tokens parse; with `major_decides_above`, a major number above it parses as `major.0` whatever follows it |
-| `non_http.request_line_rules` | Request-line grammar checked byte by byte; the first rejected byte ends the exchange (`invalid_method_byte` cause): byte sets per part (`method`, `target`, `target_first`, `version`, `after_version`, separators), version prefix, `version_pattern` (counted repetitions `[{ set, min, max? }]` after the prefix), `max_method`, `max_version`, `max_target`, `max_separators`, bare LF/CR, missing parts, leading empty lines |
+| `parse.version` | `{ case_insensitive_name, max_digits, leading_zeros, major_decides_above? }`: which version tokens parse; with `major_decides_above`, a major number above it parses as `major.0` whatever follows it on the line |
+| … `minor_leading_zeros`, `minor_max` | Leading zeros of the minor number (absent: as `leading_zeros`); a minor number of any length up to this value instead of up to `max_digits` |
+| … `answer_on_deciding_byte` | With `major_decides_above`: the request is delivered as soon as the byte that takes the major number above it arrives; nothing further is read or waited for (the grammar must judge at the byte) |
+| `non_http.request_line_rules` | Request-line grammar checked byte by byte; the first rejected byte ends the exchange (`invalid_method_byte` cause): byte sets per part (`method`, `target`, `target_first`, `version`, `after_version`, separators), version prefix, `version_pattern` (counted repetitions `[{ set, min, max?, max_value? }]` after the prefix; `max_value` bounds the number the element's digits make), `max_method`, `max_version`, `max_target`, `max_separators`, bare LF/CR, missing parts, leading empty lines; with `reject_at_line_end` the line is judged when its LF arrives (size limits still apply while it arrives) |
 | `non_http.header_line_rules` | The same for header lines (`header_line_rejected` first, cause `invalid_method_byte`): `name_first`, `name`, `value` byte sets, `max_name`, `empty_name`, `space_before_colon`, `missing_colon`, `obs_fold`, `fold_before_first_field`, `bare_lf`, `cr_requires_lf`. Every default accepts |
 | `interim.expect_continue`, `only_with_body`, `min_version` | Interim responses sent for `Expect: 100-continue` when the handler's `before_body` gives none |
 | `continue_when_body_arrived` | `100 Continue` when body bytes came with the head: `send` (default) \| `skip_if_any` \| `skip_if_complete`; other interim responses are sent either way |
@@ -195,7 +197,9 @@ under a policy written from them. The engine writes the same bytes at the same t
 included: `header_min_rate`, `body_min_rate` with their read waits and held-back line), the
 silent and the 408 closes, nginx's keep-alive idle close; accepts and refuses the same
 request lines (tab and space separators, version tokens up to `HTTP/300.0`, the versions
-nginx answers 505); and sends `100 Continue` to the same requests. Neither server leaves
+nginx answers 505, bare LF) at the same moment, the offending byte for nginx and the end of
+the line for Apache (`partial.json`: 50 sends each, ended lines and unfinished ones, captured
+directly from the reference containers); and sends `100 Continue` to the same requests. Neither server leaves
 `100 Continue` out when the body came with the head; the two `skip` values of
 `continue_when_body_arrived` are tested with made-up policies only and no captured server
 needs them.
@@ -206,6 +210,12 @@ signatures are protocol record layouts, not product behaviour.
 
 ## Known gaps
 
+* Request lines, where the grammar of a captured policy does not say what the server does:
+  nginx reads an absolute-form target with its own `scheme://` grammar (for `GET foo HTTP/3`
+  it answers 400, the engine 505); Apache refuses `GET *` and `GET foo` at the end of the line
+  and both refuse some non-`GET` methods without a version (`PUT /`), which the engine serves;
+  a line starting with `/` (no method) is sorted as non-HTTP by the engine before the Apache
+  grammar sees it.
 * A client that stays but never reads may see the connection close up to 2 s later, and the
   byte budget of a departed client's requests has no test. Not compared with a capture.
 * Input not yet delivered when a reset arrives is lost: the client never sends it. A request
@@ -222,6 +232,12 @@ signatures are protocol record layouts, not product behaviour.
   its body timer, were not captured: the lab's nginx serves static files.
 * Half close is only seen when `half_close.detect_ms` gives it time to arrive after a
   complete request (or when a read already returned end of stream).
+* The compiler (`rsh-lab`) derives the separator and method rules, the moment of refusal,
+  `minor_leading_zeros` and `answer_on_deciding_byte`; not the version grammar
+  (`version_prefix`, `version_pattern`), `bare_lf` or `minor_max`. Those of the captured
+  policies here were written by hand from the captures. No probe of the lab corpus is
+  answered before its request line has ended, so a bundle compiled from it judges every
+  refusal at the end of the line.
 * The grammars check bytes one at a time, without backtracking: in `version_pattern` each
   element takes as many bytes as its set and `max` allow. Chunk-size lines and trailers have
   no grammar.

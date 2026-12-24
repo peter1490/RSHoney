@@ -25,7 +25,7 @@ use crate::edit::edit_response_head;
 use crate::event::{EndReason, HttpEvent, HttpSummary, PlanSource};
 use crate::exchange::{
     Exchange, ExchangeInput, HeadState, HeadStep, Request, RequestTiming, UnparseableCause,
-    leftover_anomaly, parse_complete_head, unparseable,
+    leftover_anomaly, parse_complete_head, unparseable, unread_body,
 };
 use crate::handler::{BodyAction, BodyInfo, HttpHandler, TakenStream};
 use crate::pace::{Pace, head_counted, line_end_after};
@@ -617,6 +617,10 @@ impl<I: Io> Engine<'_, I> {
                 )
                 .await
             }
+            HeadEnd::Step(HeadStep::Decided { end }) => {
+                self.decided(index, last_allowed, end, early, first_byte_us, stats)
+                    .await
+            }
             HeadEnd::Step(HeadStep::NeedMore) => Flow::End(EndReason::ClientClosed),
             HeadEnd::Step(HeadStep::NonHttp) => {
                 let raw = self.buf.split().freeze();
@@ -685,6 +689,44 @@ impl<I: Io> Engine<'_, I> {
                     .await
             }
         }
+    }
+
+    /// A request answered on its version (`parse.version.answer_on_deciding_byte`): what
+    /// has arrived of its head goes to the handler, no body is read and the framing is lost.
+    async fn decided(
+        &mut self,
+        index: u64,
+        last_allowed: bool,
+        end: usize,
+        early: Vec<Anomaly>,
+        first_byte_us: u64,
+        stats: &mut Stats,
+    ) -> Flow {
+        stats.requests = stats.requests.saturating_add(1);
+        let raw = self.buf.split_to(end.min(self.buf.len())).freeze();
+        let timing = RequestTiming {
+            first_byte_us,
+            head_done_us: self.now_us(),
+            body_done_us: None,
+        };
+        let mut ph = parse_complete_head(raw, false, early, self.policy);
+        if let Some(a) = leftover_anomaly(&self.buf) {
+            ph.sink.push(a);
+        }
+        let request = Request {
+            head: ph.head,
+            body: unread_body(ph.framing),
+            anomalies: ph.sink.finish(),
+            timing,
+            expect_continue: ph.expect_continue,
+        };
+        let flags = PostFlags {
+            framing_lost: true,
+            ..PostFlags::default()
+        };
+        let ex = Exchange::Request(Box::new(request));
+        self.answer(index, last_allowed, ex, How::Handler, flags, stats)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -42,6 +42,15 @@ pub const POLICY_ONLY: &str = "reproduced by the connection policy: ";
 pub const LIMIT_VALIDATION: &str =
     "captured exactly: requests beyond a head size limit, answered alike in every run";
 
+/// `validation` of the class routes that answer a request the engine delivers because a timer on
+/// its head or body expired: every such request gets the reference's one answer, whatever it
+/// asks for.
+pub const TIMEOUT_VALIDATION: &str =
+    "captured exactly: requests cut by a timer of the reference, answered alike in every run";
+
+/// The anomaly (kebab case) of a request cut by a timeout.
+pub const TIMEOUT_ANOMALY: &str = "incomplete-at-timeout";
+
 /// Head size limit anomalies (kebab case, as in request views).
 pub const LIMIT_ANOMALIES: [&str; 5] = [
     "request-line-too-long",
@@ -135,6 +144,12 @@ pub enum KeyPlan {
         method: Option<Vec<u8>>,
         anomaly: String,
     },
+    /// The engine delivers the request because a timer on its head (unparseable) or its body
+    /// expired: a class route on that anomaly alone, one per phase. The reference answers such
+    /// a request on its timer, so no other route may take it.
+    Timeout {
+        body: bool,
+    },
     /// A request-target that is not origin-form (`rtsp://addr/`, `sip:user@addr`) held
     /// placeholders: a class route on the method and a pattern of the whole target (no route
     /// path pattern can start there).
@@ -156,6 +171,9 @@ impl KeyPlan {
             ),
             KeyPlan::Exact { method, target } => {
                 format!("exact {} {}", hex::encode(method), hex::encode(target))
+            }
+            KeyPlan::Timeout { body } => {
+                format!("timeout {}", if *body { "body" } else { "head" })
             }
             KeyPlan::AnyQuery { method, path } => {
                 format!("anyquery {} {path}", hex::encode(method))
@@ -192,7 +210,10 @@ impl KeyPlan {
     /// `exact` or `parametric`.
     pub fn tier(&self) -> &'static str {
         match self {
-            KeyPlan::Exact { .. } | KeyPlan::Rendered { .. } | KeyPlan::Limit { .. } => "exact",
+            KeyPlan::Exact { .. }
+            | KeyPlan::Rendered { .. }
+            | KeyPlan::Limit { .. }
+            | KeyPlan::Timeout { .. } => "exact",
             KeyPlan::Param { .. } | KeyPlan::AnyQuery { .. } | KeyPlan::TargetPattern { .. } => {
                 "parametric"
             }
@@ -214,6 +235,23 @@ impl KeyPlan {
     /// Match key and the conditions the parameters impose.
     pub fn matcher(&self) -> (MatchSpec, Vec<ConditionSpec>) {
         match self {
+            KeyPlan::Timeout { body } => {
+                let unparseable = ConditionSpec::Anomaly("unparseable".into());
+                (
+                    MatchSpec::Class(ClassMatchSpec {
+                        validated: true,
+                        validation: Some(TIMEOUT_VALIDATION.into()),
+                    }),
+                    vec![
+                        if *body {
+                            ConditionSpec::Not(Box::new(unparseable))
+                        } else {
+                            unparseable
+                        },
+                        ConditionSpec::Anomaly(TIMEOUT_ANOMALY.into()),
+                    ],
+                )
+            }
             KeyPlan::Limit { method, anomaly } => {
                 let mut conds = vec![
                     ConditionSpec::Anomaly("unparseable".into()),
@@ -622,6 +660,27 @@ fn limit_key(
     })
 }
 
+/// The key of a request cut by a timer of the reference, which every run must show.
+fn timeout_key(
+    runs: &[&RunView],
+    exchanges: &[Vec<ExchangeView>],
+    k: usize,
+    body: bool,
+) -> Result<KeyPlan, String> {
+    for (r, ex) in runs.iter().zip(exchanges) {
+        let cut = ex
+            .get(k)
+            .is_some_and(|e| e.view.anomalies.iter().any(|a| a == TIMEOUT_ANOMALY));
+        if !cut {
+            return Err(format!(
+                "request {k} is cut by a timer in some runs only (run {})",
+                r.run.run
+            ));
+        }
+    }
+    Ok(KeyPlan::Timeout { body })
+}
+
 /// The key of a non-origin-form target holding placeholders: the whole target as a pattern
 /// (literal bytes, and each placeholder's alphabet), checked against every run.
 fn target_pattern_key(
@@ -675,6 +734,9 @@ fn build_key(
     };
     if e0.is_limit() {
         return limit_key(runs, exchanges, k);
+    }
+    if e0.view.anomalies.iter().any(|a| a == TIMEOUT_ANOMALY) {
+        return timeout_key(runs, exchanges, k, e0.parsed);
     }
     let exps0 = target_expansions(r0, e0)?;
     let method = e0.view.method.to_vec();
@@ -1781,6 +1843,7 @@ pub(crate) async fn cands_of(
                 | KeyPlan::Rendered { .. }
                 | KeyPlan::AnyQuery { .. }
                 | KeyPlan::Limit { .. }
+                | KeyPlan::Timeout { .. }
                 | KeyPlan::TargetPattern { .. } => Vec::new(),
             })
             .collect();

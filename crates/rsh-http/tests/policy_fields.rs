@@ -286,11 +286,13 @@ fn counted_repetitions_in_the_request_line() {
         set,
         min: 1,
         max: Some(1),
+        max_value: None,
     };
     let digits = |max| Repeat {
         set: ByteSet::classes(&[ByteClass::Digit]),
         min: 1,
         max,
+        max_value: None,
     };
     let rules = RequestLineRules {
         version_prefix: "HTTP/".into(),
@@ -401,4 +403,98 @@ async fn requests_without_a_pause_do_not_outlive_the_connection_limit() {
         assert_eq!(summary.end, EndReason::MaxDuration);
         assert!(began.elapsed() < Duration::from_secs(4));
     }
+}
+
+/// nginx's way with a major version above 1: an answer at the digit, whatever the plan says
+/// about keeping the connection, and no body read for it.
+#[tokio::test(start_paused = true)]
+async fn a_request_answered_on_its_version_reads_nothing_more() {
+    let mut policy = ConnPolicy::default();
+    policy.parse.version.major_decides_above = Some(1);
+    policy.parse.version.answer_on_deciding_byte = true;
+    let h = TestHandler::new(|_| ResponsePlan::raw("505").then(After::KeepAlive));
+    let (mut c, task) = start(policy.clone(), h.clone());
+    // A whole head declaring a body, the body, and a second request behind it.
+    c.write_all(
+        b"POST /x HTTP/3 junk\r\nHost: a\r\nContent-Length: 3\r\n\r\nabcGET / HTTP/1.1\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    assert_eq!(text(&read_to_close(&mut c).await), "505");
+    assert_eq!(task.await.unwrap().end, EndReason::FramingError);
+    let inputs = h.inputs.lock().unwrap();
+    assert_eq!(inputs.len(), 1);
+    let r = inputs[0].request().unwrap();
+    assert_eq!(r.head.method.as_slice(), b"POST");
+    assert_eq!(r.head.target.as_slice(), b"/x");
+    assert_eq!(r.head.version.as_ref().unwrap().as_slice(), b"HTTP/3");
+    assert_eq!(r.head.parsed_version.unwrap().major, 3);
+    assert!(r.head.complete);
+    assert!(r.head.header("host").is_some());
+    assert!(!r.body.complete && r.body.raw.is_empty());
+}
+
+/// The minor number may be written and bounded apart from the major one.
+#[test]
+fn leading_zeros_and_the_bound_of_the_minor_number_are_their_own() {
+    let mut policy = ConnPolicy::default();
+    policy.parse.version.max_digits = 3;
+    policy.parse.version.leading_zeros = false;
+    let read = |policy: &ConnPolicy, token: &str| match parse_request(
+        format!("GET / {token}\r\n\r\n").as_bytes(),
+        policy,
+    ) {
+        Parsed::Request { request, .. } => request.head.parsed_version.map(|v| (v.major, v.minor)),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(read(&policy, "HTTP/1.01"), None);
+    policy.parse.version.minor_leading_zeros = Some(true);
+    assert_eq!(read(&policy, "HTTP/1.01"), Some((1, 1)));
+    assert_eq!(read(&policy, "HTTP/01.1"), None);
+    // Without a bound of its own the minor number is held to `max_digits` and 255.
+    assert_eq!(read(&policy, "HTTP/1.000001"), None);
+    assert_eq!(read(&policy, "HTTP/1.999"), None);
+    policy.parse.version.minor_max = Some(999);
+    assert_eq!(read(&policy, "HTTP/1.000001"), Some((1, 1)));
+    assert_eq!(read(&policy, "HTTP/1.999"), Some((1, 255)));
+    assert_eq!(read(&policy, "HTTP/1.1000"), None);
+    assert_eq!(read(&policy, "HTTP/1.1x"), None);
+}
+
+/// A grammar that judges at the end of the line reports the byte it refused, and leaves a
+/// line that never ends to the header timer.
+#[tokio::test(start_paused = true)]
+async fn a_grammar_may_wait_for_the_end_of_the_line() {
+    let rules = RequestLineRules {
+        separator: Some(ByteSet::of(" ")),
+        repeated_separators: false,
+        reject_at_line_end: true,
+        ..RequestLineRules::default()
+    };
+    assert_eq!(
+        rejected(&rules, "GET  / HTTP/1.1"),
+        Some((4, RequestLinePart::Separator))
+    );
+    let mut policy = ConnPolicy::default();
+    policy.non_http.request_line_rules = Some(rules);
+    assert_eq!(
+        parse_request(b"GET  / HTTP/1.1", &policy),
+        Parsed::Incomplete
+    );
+    // A line too long is refused for its length, not for what it holds.
+    policy.limits.max_request_line = 16;
+    assert!(matches!(
+        parse_request(b"GET  /aaaaaaaaaaaaaaaaaaaaaaa", &policy),
+        Parsed::Unparseable(u) if matches!(u.anomalies.first(), Some(Anomaly::RequestLineTooLong { .. }))
+    ));
+    policy.limits.max_request_line = 8192;
+    policy.timeouts.header = Some(TimeoutRule::close_after(1_000));
+    let h = TestHandler::new(|_| ok("fine"));
+    let (mut c, task) = start(policy, h.clone());
+    c.write_all(b"GET  /").await.unwrap();
+    assert!(read_to_close(&mut c).await.is_empty());
+    assert_eq!(
+        task.await.unwrap().end,
+        EndReason::Timeout { phase: Phase::Head }
+    );
 }

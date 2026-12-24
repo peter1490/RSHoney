@@ -593,13 +593,10 @@ fn refusals_rejected(
     refused: &[(usize, usize)],
     base: &ConnPolicy,
     rules: &[Rule],
+    at_line_end: bool,
 ) -> Vec<String> {
     let mut p = base.clone();
-    let mut r = RequestLineRules::default();
-    for x in rules {
-        x.apply(&mut r);
-    }
-    p.non_http.request_line_rules = Some(r);
+    p.non_http.request_line_rules = Some(grammar(rules, at_line_end));
     let mut out = Vec::new();
     for &(i, k) in refused {
         let Some(f) = runs.get(i) else { continue };
@@ -692,6 +689,24 @@ impl Rule {
     }
 }
 
+/// The grammar made of `rules`, refusing at the byte or when the line ends.
+fn grammar(rules: &[Rule], at_line_end: bool) -> RequestLineRules {
+    let mut r = RequestLineRules::default();
+    for x in rules {
+        x.apply(&mut r);
+    }
+    r.reject_at_line_end = at_line_end;
+    r
+}
+
+/// Whether the request line of these bytes had not ended (empty lines before it aside).
+fn line_unfinished(mut b: &[u8]) -> bool {
+    while let Some(rest) = b.strip_prefix(b"\r\n").or_else(|| b.strip_prefix(b"\n")) {
+        b = rest;
+    }
+    !b.is_empty() && !b.contains(&b'\n')
+}
+
 /// Evaluates a request-line grammar: early answers it explains, and requests the reference
 /// accepted that it would refuse.
 fn eval_rules(
@@ -699,13 +714,10 @@ fn eval_rules(
     early: &[(usize, usize)],
     base: &ConnPolicy,
     rules: &[Rule],
+    at_line_end: bool,
 ) -> (Vec<usize>, Vec<String>) {
     let mut p = base.clone();
-    let mut r = RequestLineRules::default();
-    for x in rules {
-        x.apply(&mut r);
-    }
-    p.non_http.request_line_rules = Some(r);
+    p.non_http.request_line_rules = Some(grammar(rules, at_line_end));
     let mut explained = Vec::new();
     for (n, &(i, k)) in early.iter().enumerate() {
         let Some(f) = runs.get(i) else { continue };
@@ -738,20 +750,22 @@ fn eval_rules(
     (explained, broken)
 }
 
-/// The request-line grammar: the smallest set of components that explains the early answers
-/// without refusing a request the reference accepted (greedy; broader method sets first).
-fn derive_rules(
+/// The components chosen for one moment of refusal, the early answers they explain and the
+/// refusals only they tell from accepted requests.
+struct Selection {
+    chosen: Vec<Rule>,
+    explained: Vec<usize>,
+    by_refusal: Vec<String>,
+}
+
+/// The smallest set of components that explains the early answers without refusing a request
+/// the reference accepted (greedy; broader method sets first).
+fn select_rules(
     runs: &[RunFacts<'_>],
+    early: &[(usize, usize)],
     base: &ConnPolicy,
-    out: &mut Vec<FlowReport>,
-) -> Option<RequestLineRules> {
-    let early = early_answers(runs);
-    if early.is_empty() {
-        out.push(report(
-            NOT_DERIVED,
-            "non_http.request_line_rules: no request answered before its head ended".into(),
-        ));
-    }
+    at_line_end: bool,
+) -> Selection {
     let all = [
         Rule::MethodNoCtl,
         Rule::MethodTchar,
@@ -771,7 +785,7 @@ fn derive_rules(
             }
             let mut trial = chosen.clone();
             trial.push(c);
-            let (ex, broken) = eval_rules(runs, &early, base, &trial);
+            let (ex, broken) = eval_rules(runs, early, base, &trial, at_line_end);
             if !broken.is_empty() || ex.len() <= explained.len() {
                 continue;
             }
@@ -823,20 +837,19 @@ fn derive_rules(
         }
         let mut trial = chosen.clone();
         trial.push(c);
-        let (ex, broken) = eval_rules(runs, &early, base, &trial);
+        let (ex, broken) = eval_rules(runs, early, base, &trial, at_line_end);
         if !broken.is_empty() || ex.len() < explained.len() {
             continue;
         }
-        let hit = refusals_rejected(runs, &refused, base, &trial);
+        let hit = refusals_rejected(runs, &refused, base, &trial, at_line_end);
         if hit.is_empty() {
             continue;
         }
-        // The grammar rejects at the byte, not at the end of the line: a rule that would cut
-        // a request the reference went on waiting for is not its grammar. (The separator byte
-        // is judged as before.)
+        // A rule that would cut a request the reference went on waiting for is not its
+        // grammar. (Refusing at the byte, the separator byte is judged as before.)
         if c != Rule::SeparatorSp
-            && refusals_rejected(runs, &waiting, base, &trial).len()
-                > refusals_rejected(runs, &waiting, base, &chosen).len()
+            && refusals_rejected(runs, &waiting, base, &trial, at_line_end).len()
+                > refusals_rejected(runs, &waiting, base, &chosen, at_line_end).len()
         {
             continue;
         }
@@ -846,6 +859,45 @@ fn derive_rules(
     }
     by_refusal.sort();
     by_refusal.dedup();
+    Selection {
+        chosen,
+        explained,
+        by_refusal,
+    }
+}
+
+/// The request-line grammar, and the moment at which it refuses: at the byte only if the
+/// reference is seen to have answered a line whose end it had not received, else when the line
+/// ends (the grammar then never cuts a line the reference might still be waiting on).
+fn derive_rules(
+    runs: &[RunFacts<'_>],
+    base: &ConnPolicy,
+    out: &mut Vec<FlowReport>,
+) -> Option<RequestLineRules> {
+    let early = early_answers(runs);
+    if early.is_empty() {
+        out.push(report(
+            NOT_DERIVED,
+            "non_http.request_line_rules: no request answered before its head ended".into(),
+        ));
+    }
+    let unfinished = |n: &usize| {
+        early.get(*n).is_some_and(|&(i, k)| {
+            runs.get(i)
+                .is_some_and(|f| !f.client_ended_first() && line_unfinished(f.request_bytes(k)))
+        })
+    };
+    let at_byte = select_rules(runs, &early, base, false);
+    let at_line_end = !at_byte.explained.iter().any(unfinished);
+    let Selection {
+        chosen,
+        explained,
+        by_refusal,
+    } = if at_line_end {
+        select_rules(runs, &early, base, true)
+    } else {
+        at_byte
+    };
     let label = |n: &usize| {
         early
             .get(*n)
@@ -882,19 +934,30 @@ fn derive_rules(
             names(&by_refusal)
         )
     };
+    let moment = if at_line_end {
+        "judged when the request line ends: no refusal was captured before that".to_owned()
+    } else {
+        let mut at: Vec<String> = explained
+            .iter()
+            .filter(|n| unfinished(n))
+            .map(label)
+            .collect();
+        at.sort();
+        at.dedup();
+        format!(
+            "judged at the refused byte: the reference answered an unfinished line in {}",
+            names(&at)
+        )
+    };
     out.push(report(
         DERIVED,
         format!(
-            "non_http.request_line_rules: {} (the reference answers before the head ends: {}{refusal_note}; no request it accepted breaks them)",
+            "non_http.request_line_rules: {} ({moment}; the reference answers before the head ends: {}{refusal_note}; no request it accepted breaks them)",
             chosen.iter().map(|r| r.text()).collect::<Vec<_>>().join("; "),
             names(&by)
         ),
     ));
-    let mut r = RequestLineRules::default();
-    for x in &chosen {
-        x.apply(&mut r);
-    }
-    Some(r)
+    Some(grammar(&chosen, at_line_end))
 }
 
 /// `HTTP/` DIGIT `.` DIGIT.
@@ -958,15 +1021,24 @@ fn derive_version(
                     if digits == 1 && !lz {
                         continue;
                     }
-                    let syn = VersionSyntax {
-                        case_insensitive_name: case,
-                        max_digits: digits,
-                        leading_zeros: lz,
-                        major_decides_above: above,
-                    };
-                    let d = disagree(syn);
-                    if d.len() < best.1.len() {
-                        best = (syn, d);
+                    // The minor number as the major one first; its own rule only when
+                    // that explains more.
+                    for minor in [None, Some(!lz)] {
+                        if digits == 1 && minor.is_some() {
+                            continue;
+                        }
+                        let syn = VersionSyntax {
+                            case_insensitive_name: case,
+                            max_digits: digits,
+                            leading_zeros: lz,
+                            minor_leading_zeros: minor,
+                            major_decides_above: above,
+                            ..VersionSyntax::default()
+                        };
+                        let d = disagree(syn);
+                        if d.len() < best.1.len() {
+                            best = (syn, d);
+                        }
                     }
                 }
             }
@@ -999,10 +1071,12 @@ fn derive_version(
         out.push(report(
             DERIVED,
             format!(
-                "parse.version = case-insensitive name {}, {} digit(s), leading zeros {}{} (from {})",
+                "parse.version = case-insensitive name {}, {} digit(s), leading zeros {}{}{} (from {})",
                 syn.case_insensitive_name,
                 syn.max_digits,
                 syn.leading_zeros,
+                syn.minor_leading_zeros
+                    .map_or_else(String::new, |z| format!(", in the minor number {z}")),
                 syn.major_decides_above.map_or_else(String::new, |n| format!(
                     ", a major number above {n} read whatever follows it"
                 )),
@@ -1020,6 +1094,69 @@ fn derive_version(
         ));
     }
     syn
+}
+
+/// Whether the reference answers as soon as the major number of a version has decided it,
+/// before the head ends (`parse.version.answer_on_deciding_byte`): from unfinished heads with
+/// such a version, answered or waited on. `runs` are read without that setting, so they end
+/// in an incomplete tail.
+fn derive_version_moment(
+    runs: &[RunFacts<'_>],
+    policy: &mut ConnPolicy,
+    out: &mut Vec<FlowReport>,
+) {
+    let Some(above) = policy.parse.version.major_decides_above else {
+        return;
+    };
+    let mut at_once = policy.clone();
+    at_once.parse.version.answer_on_deciding_byte = true;
+    let (mut answered, mut waited) = (Vec::new(), Vec::new());
+    for f in runs {
+        if f.client_ended_first() || !f.tail.as_ref().is_some_and(|t| t.incomplete) {
+            continue;
+        }
+        let decided = matches!(
+            parse_request(f.request_bytes(f.ex.len()), &at_once),
+            Parsed::Request { request, .. }
+                if request.head.parsed_version.is_some_and(|v| v.major > above)
+        );
+        if !decided {
+            continue;
+        }
+        match f.resp.get(f.ex.len()) {
+            Some(r) if r.status != Some(408) => answered.push(f.label.clone()),
+            _ => waited.push(f.label.clone()),
+        }
+    }
+    for v in [&mut answered, &mut waited] {
+        v.sort();
+        v.dedup();
+    }
+    let field = "parse.version.answer_on_deciding_byte";
+    match (answered.is_empty(), waited.is_empty()) {
+        (false, true) => {
+            policy.parse.version.answer_on_deciding_byte = true;
+            out.push(report(
+                DERIVED,
+                format!(
+                    "{field} = true (the reference answered on the version of a head that had not ended: {})",
+                    names(&answered)
+                ),
+            ));
+        }
+        (false, false) => out.push(report(
+            NOT_DERIVED,
+            format!(
+                "{field}: a head that had not ended was answered on its version in {} and waited on in {}",
+                names(&answered),
+                names(&waited)
+            ),
+        )),
+        (true, _) => out.push(report(
+            NOT_DERIVED,
+            format!("{field}: no unfinished head with a deciding version was answered"),
+        )),
+    }
 }
 
 /// Empty lines (CRLF or bare LF) at the start of a request.
@@ -1244,15 +1381,25 @@ fn push_new<T: PartialEq>(v: &mut Vec<T>, x: T) {
     }
 }
 
+/// The data rate rule found, and the other values of each bound that fit as well.
+struct Fit {
+    rule: MinRate,
+    also: Vec<String>,
+}
+
 /// The data rate rule under which every timed connection behaves as the reference did, when
-/// a flat timer of `after_ms` does not explain them: the values are those the connections
-/// given up later than that suggest, the simplest rule first.
-fn fit_rate(after_ms: u64, phase: Phase, timed: &[Timed]) -> Option<MinRate> {
+/// a flat timer of `after_ms` does not explain them. Of the rules that do, the one that claims
+/// least: no maximum per read before a long one, the smallest wait per read (none first), no
+/// limit of the whole phase before a late one, and the roundest rate. Rates and limits are
+/// those the connections given up later than the timer suggest.
+fn fit_rate(after_ms: u64, phase: Phase, timed: &[Timed]) -> Option<Fit> {
     let slack_ms = TIMER_SLACK_US / 1000;
     let mut rates: Vec<u64> = Vec::new();
-    let mut caps: Vec<Option<u64>> = vec![None];
-    let mut floors: Vec<u64> = vec![0];
-    let mut waits: Vec<Option<u64>> = vec![None];
+    let mut caps: Vec<u64> = Vec::new();
+    let mut waits: Vec<u64> = Vec::new();
+    // Every half second up to 10 s: a floor the captures only bound from one side is found at
+    // the bound, not at whichever give-up happened to suggest a value.
+    let floors: Vec<u64> = (0..=20).map(|n| n * 500).collect();
     // The latest give-ups first: they say most, and rule candidates out soonest.
     let mut order: Vec<&Timed> = timed.iter().collect();
     order.sort_by_key(|t| std::cmp::Reverse(t.cut));
@@ -1267,18 +1414,14 @@ fn fit_rate(after_ms: u64, phase: Phase, timed: &[Timed]) -> Option<MinRate> {
             .collect();
         for (at, _) in before.iter().rev().take(2) {
             let gap = cut.saturating_sub(millis(*at));
-            let floor = gap.saturating_add(250) / 500 * 500;
-            if (500..=10_000).contains(&floor) {
-                push_new(&mut floors, floor);
-            }
             if gap >= 5_000 {
-                push_new(&mut waits, Some(gap.saturating_add(500) / 1000 * 1000));
+                push_new(&mut waits, gap.saturating_add(500) / 1000 * 1000);
             }
         }
         if cut <= after_ms.saturating_add(slack_ms) {
             continue;
         }
-        push_new(&mut caps, Some(cut.saturating_add(500) / 1000 * 1000));
+        push_new(&mut caps, cut.saturating_add(500) / 1000 * 1000);
         let all: usize = before.iter().map(|(_, b)| b.len()).sum();
         let joined: Vec<u8> = before.iter().flat_map(|(_, b)| b.iter().copied()).collect();
         let lines = joined
@@ -1309,29 +1452,110 @@ fn fit_rate(after_ms: u64, phase: Phase, timed: &[Timed]) -> Option<MinRate> {
         }
         (v.checked_ilog10().unwrap_or(0), r)
     });
-    for &max_read_wait_ms in &waits {
-        for &min_read_wait_ms in &floors {
-            for &hold_back_unterminated_line in holds {
-                for &max_ms in &caps {
-                    for &bytes_per_sec in &rates {
+    // The least restrictive first: none, then the longest.
+    let weakest_first = |mut v: Vec<u64>| {
+        v.sort_by_key(|&x| std::cmp::Reverse(x));
+        std::iter::once(None)
+            .chain(v.into_iter().map(Some))
+            .collect::<Vec<Option<u64>>>()
+    };
+    let (waits, caps) = (weakest_first(waits), weakest_first(caps));
+    let explains = |rule: &MinRate| {
+        order
+            .iter()
+            .all(|t| t.explained(after_ms, Some(rule), phase))
+    };
+    let found = waits.iter().find_map(|&max_read_wait_ms| {
+        floors.iter().find_map(|&min_read_wait_ms| {
+            holds.iter().find_map(|&hold_back_unterminated_line| {
+                caps.iter().find_map(|&max_ms| {
+                    rates.iter().find_map(|&bytes_per_sec| {
                         let rule = MinRate {
                             min_read_wait_ms,
                             max_read_wait_ms,
                             hold_back_unterminated_line,
                             ..MinRate::new(bytes_per_sec, max_ms)
                         };
-                        if order
-                            .iter()
-                            .all(|t| t.explained(after_ms, Some(&rule), phase))
-                        {
-                            return Some(rule);
-                        }
-                    }
-                }
-            }
+                        explains(&rule).then_some(rule)
+                    })
+                })
+            })
+        })
+    })?;
+    // What else each bound could be, the others as found.
+    let mut also = Vec::new();
+    let mut note = |what: &str, values: Vec<String>| {
+        if let (Some(a), Some(b)) = (values.first(), values.last()) {
+            also.push(if values.len() == 1 {
+                format!("{what} {a}")
+            } else {
+                format!("{what} {a} to {b}")
+            });
         }
+    };
+    let shown = |v: Option<u64>| v.map_or_else(|| "none".to_owned(), |v| format!("{v} ms"));
+    note(
+        "a wait per read of at least",
+        floors
+            .iter()
+            .filter(|&&v| {
+                v != found.min_read_wait_ms
+                    && explains(&MinRate {
+                        min_read_wait_ms: v,
+                        ..found
+                    })
+            })
+            .map(|v| format!("{v} ms"))
+            .collect(),
+    );
+    note(
+        "a longest wait per read of",
+        waits
+            .iter()
+            .filter(|&&v| {
+                v != found.max_read_wait_ms
+                    && explains(&MinRate {
+                        max_read_wait_ms: v,
+                        ..found
+                    })
+            })
+            .map(|&v| shown(v))
+            .collect(),
+    );
+    note(
+        "a limit of the whole phase of",
+        caps.iter()
+            .filter(|&&v| v != found.max_ms && explains(&MinRate { max_ms: v, ..found }))
+            .map(|&v| shown(v))
+            .collect(),
+    );
+    note(
+        "a rate of",
+        rates
+            .iter()
+            .filter(|&&v| {
+                v != found.bytes_per_sec
+                    && explains(&MinRate {
+                        bytes_per_sec: v,
+                        ..found
+                    })
+            })
+            .map(|v| format!("{v} B/s"))
+            .collect(),
+    );
+    Some(Fit { rule: found, also })
+}
+
+/// [`rate_text`] with the values that fit as well.
+fn fit_text(fit: &Fit) -> String {
+    let mut s = rate_text(&fit.rule);
+    if !fit.also.is_empty() {
+        s.push_str(&format!(
+            " (the captures are also explained by {})",
+            fit.also.join(", ")
+        ));
     }
-    None
+    s
 }
 
 fn rate_text(r: &MinRate) -> String {
@@ -1619,13 +1843,13 @@ fn derive_timeouts(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut Vec
         policy.timeouts.header_before_request_line = Some(OnTimeout::Close);
     }
     policy.timeouts.header_start = start;
-    if let Some(r) = rate {
-        policy.timeouts.header_min_rate = Some(r);
+    if let Some(fit) = rate {
+        policy.timeouts.header_min_rate = Some(fit.rule);
         out.push(report(
             DERIVED,
             format!(
                 "timeouts.header_min_rate: {} (explains {} timed head(s))",
-                rate_text(&r),
+                fit_text(&fit),
                 timed.len()
             ),
         ));
@@ -1782,13 +2006,13 @@ fn derive_body_timeout(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut
         after_ms: ms,
         on_fire,
     });
-    if let Some(r) = rate {
-        policy.timeouts.body_min_rate = Some(r);
+    if let Some(fit) = rate {
+        policy.timeouts.body_min_rate = Some(fit.rule);
         out.push(report(
             DERIVED,
             format!(
                 "timeouts.body_min_rate: {} (explains {} timed bodies)",
-                rate_text(&r),
+                fit_text(&fit),
                 timed.len()
             ),
         ));
@@ -2407,6 +2631,8 @@ pub fn derive(sources: &[Source], idle_close_us: u64) -> Derived {
     }
     let ruled = facts(sources, &policy);
     policy.parse.version = derive_version(&ruled, &policy, &mut reports);
+    let versioned = facts(sources, &policy);
+    derive_version_moment(&versioned, &mut policy, &mut reports);
     let parsed = facts(sources, &policy);
     derive_timeouts(&parsed, &mut policy, &mut reports);
     derive_body_timeout(&parsed, &mut policy, &mut reports);
@@ -2879,14 +3105,151 @@ mod tests {
         );
         // Two spaces and no line end: the reference goes on waiting.
         let part = view(&[(1_000, Dir::Tx, b"GET  /")], None);
-        let single = |runs: &[RunView]| {
+        let derived = |runs: &[RunView]| {
             let policy = ConnPolicy::default();
             let mut out = Vec::new();
-            derive_rules(&facts_of(runs, &policy), &policy, &mut out)
-                .is_some_and(|r| !r.repeated_separators)
+            derive_rules(&facts_of(runs, &policy), &policy, &mut out).expect("rules")
         };
-        assert!(single(std::slice::from_ref(&spaces)));
-        assert!(!single(&[spaces, part]));
+        let reads = |rules: &RequestLineRules, bytes: &[u8]| {
+            let mut p = ConnPolicy::default();
+            p.non_http.request_line_rules = Some(rules.clone());
+            parse_request(bytes, &p)
+        };
+        // No refusal was seen before a line had ended: the grammar is one that judges there,
+        // so it cannot cut the line the reference waited for.
+        for runs in [vec![spaces.clone()], vec![spaces.clone(), part.clone()]] {
+            let rules = derived(&runs);
+            assert!(!rules.repeated_separators && rules.reject_at_line_end);
+            assert_eq!(reads(&rules, b"GET  /"), Parsed::Incomplete);
+            assert!(matches!(
+                reads(&rules, b"GET  / HTTP/1.1\r\n"),
+                Parsed::Unparseable(_)
+            ));
+        }
+        // A reference seen to answer an unfinished line judges at the byte, and then a rule
+        // that would cut the waiting line is not its grammar.
+        let early = view(
+            &[(1_000, Dir::Tx, b"G\x01"), (2_000, Dir::Rx, refused)],
+            Some(3_000),
+        );
+        let rules = derived(&[early, spaces, part]);
+        assert!(rules.method.is_some() && !rules.reject_at_line_end);
+        assert!(rules.repeated_separators);
+        assert_eq!(reads(&rules, b"GET  /"), Parsed::Incomplete);
+    }
+
+    #[test]
+    fn a_floor_the_captures_bound_from_below_is_taken_at_the_bound() {
+        let head = b"GET / HTTP/1.1\r\nHost: h\r\n".to_vec();
+        let truth = MinRate {
+            min_read_wait_ms: 1_000,
+            ..MinRate::new(500, None)
+        };
+        let long = format!("X-A: {}\r\n", "a".repeat(4_993)).into_bytes();
+        // What is sent, and whether that completes the head.
+        type Case = (Vec<(u64, Vec<u8>)>, bool);
+        let cases: [Case; 5] = [
+            (vec![(0, head.clone())], false),
+            (vec![(0, head.clone()), (1_000, long.clone())], false),
+            // Given up 2 s after a line: says the floor is not much above 2 s.
+            (
+                vec![(0, head.clone()), (18_000, b"X-B: 1\r\n".to_vec())],
+                false,
+            ),
+            // Read a second after the last byte before the deadline: says it is at least 1 s.
+            (
+                vec![
+                    (0, head.clone()),
+                    (19_900, b"X".to_vec()),
+                    (20_900, b"-C: 1\r\n\r\n".to_vec()),
+                ],
+                true,
+            ),
+            // The latest give-up of all comes 2 s after its last line.
+            (
+                vec![
+                    (0, head.clone()),
+                    (1_000, long),
+                    (28_000, b"X-D: 1\r\n".to_vec()),
+                ],
+                false,
+            ),
+        ];
+        let runs: Vec<RunView> = cases
+            .iter()
+            .map(|(sends, ends)| {
+                let len: usize = sends.iter().map(|(_, b)| b.len()).sum();
+                served(
+                    20_000,
+                    Some(&truth),
+                    Phase::Head,
+                    b"",
+                    sends,
+                    ends.then_some(len),
+                )
+            })
+            .collect();
+        let policy = ConnPolicy::default();
+        let (mut got, mut out) = (ConnPolicy::default(), Vec::new());
+        derive_timeouts(&facts_of(&runs, &policy), &mut got, &mut out);
+        let found = got.timeouts.header_min_rate.expect("a rate");
+        assert_eq!(found.min_read_wait_ms, 1_000, "{out:?}");
+        assert_eq!(found.max_read_wait_ms, None, "{out:?}");
+        let detail = out
+            .iter()
+            .find(|r| r.detail.starts_with("timeouts.header_min_rate"))
+            .map(|r| r.detail.clone())
+            .unwrap_or_default();
+        assert!(
+            detail.contains("a wait per read of at least 1500 ms to 2000 ms"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn a_version_answered_before_the_head_ends_is_derived_from_unfinished_heads() {
+        let refused: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+        let unsupported: &[u8] =
+            b"HTTP/1.1 505 HTTP Version Not Supported\r\nContent-Length: 0\r\n\r\n";
+        let case = |sent: &str, answer: Option<&'static [u8]>| match answer {
+            Some(answer) => view(
+                &[(1_000, Dir::Tx, sent.as_bytes()), (2_000, Dir::Rx, answer)],
+                Some(3_000),
+            ),
+            None => view(&[(1_000, Dir::Tx, sent.as_bytes())], None),
+        };
+        let whole = |version: &str| format!("GET / {version}\r\nHost: h\r\n\r\n");
+        let samples = || {
+            vec![
+                case(&whole("HTTP/3"), Some(unsupported)),
+                case(&whole("HTTP/1"), Some(refused)),
+                case(&whole("HTTP/01.1"), Some(refused)),
+                case(&whole("HTTP/1.01"), Some(OK)),
+            ]
+        };
+        let derived = |more: Vec<RunView>| {
+            let mut runs = samples();
+            runs.extend(more);
+            let (mut p, mut out) = (ConnPolicy::default(), Vec::new());
+            p.parse.version = derive_version(&facts_of(&runs, &p), &p, &mut out);
+            derive_version_moment(&facts_of(&runs, &p), &mut p, &mut out);
+            p.parse.version
+        };
+        let answered = derived(vec![case("GET / HTTP/3", Some(unsupported))]);
+        assert_eq!(answered.major_decides_above, Some(1));
+        assert!(answered.answer_on_deciding_byte);
+        // The minor number may be written as the major one may not.
+        assert!(!answered.leading_zeros);
+        assert_eq!(answered.minor_leading_zeros, Some(true));
+        assert!(!derived(Vec::new()).answer_on_deciding_byte);
+        // A reference that waited on such a head does not answer at the digit.
+        assert!(
+            !derived(vec![
+                case("GET / HTTP/3", Some(unsupported)),
+                case("GET / HTTP/2", None),
+            ])
+            .answer_on_deciding_byte
+        );
     }
 
     #[test]

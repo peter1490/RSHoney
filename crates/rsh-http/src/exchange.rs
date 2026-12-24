@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::anomaly::{Anomaly, AnomalySink, NonHttpKind, Phase};
 use crate::body::{BodyFraming, BodyProgress, BodyReader, RequestBody, decide_framing};
 use crate::grammar::{HeaderCheck, HeaderChecker, LineCheck, LineChecker};
-use crate::head::{HeadScanner, RequestHead, Scan, parse_head_with};
+use crate::head::{HeadScanner, RequestHead, Scan, VersionWatch, parse_head_with};
 use crate::policy::{ConnPolicy, SignatureAction};
 use crate::raw::RawBytes;
 use crate::sniff::{Sniff, invalid_method_byte, sniff};
@@ -127,7 +127,15 @@ impl ExchangeInput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HeadStep {
     NeedMore,
-    Complete { end: usize, http09: bool },
+    Complete {
+        end: usize,
+        http09: bool,
+    },
+    /// The version was decided at its byte (`parse.version.answer_on_deciding_byte`): the
+    /// request is `buf[..end]`, its head complete or not, and nothing after it is read.
+    Decided {
+        end: usize,
+    },
     Limit(Anomaly),
     NonHttp,
     Cutoff,
@@ -143,6 +151,9 @@ pub(crate) struct HeadState {
     line: LineChecker,
     line_done: bool,
     header: HeaderChecker,
+    /// The search for the byte that decides the version, and where it is.
+    version: VersionWatch,
+    decided: Option<usize>,
     /// Where the empty lines counted so far end, and how many there are.
     leading_end: usize,
     leading_lines: usize,
@@ -209,15 +220,31 @@ impl HeadState {
         // The cutoff and the grammars judge what arrives before a limit is noticed, and
         // nothing after the head, so that the outcome does not depend on how the bytes were
         // split.
-        let judged = match &scan {
+        let seen = match &scan {
             Scan::NeedMore => buf.len(),
             Scan::Complete { end, .. } => *end,
             Scan::Limit(_) => self.scanner.limit_at(),
         };
+        let waits_for_the_line = policy
+            .non_http
+            .request_line_rules
+            .as_ref()
+            .is_some_and(|r| r.reject_at_line_end);
+        if self.decided.is_none()
+            && policy.parse.version.answer_on_deciding_byte
+            && !waits_for_the_line
+        {
+            self.decided = self
+                .version
+                .step(buf.get(..seen).unwrap_or(buf), &policy.parse.version);
+        }
+        // Nothing after the deciding byte is judged.
+        let judged = self.decided.map_or(seen, |d| seen.min(d.saturating_add(1)));
         if self.rejected(buf.get(..judged).unwrap_or(buf), policy) {
             return HeadStep::Cutoff;
         }
         match scan {
+            _ if self.decided.is_some() => HeadStep::Decided { end: seen },
             Scan::NeedMore => HeadStep::NeedMore,
             Scan::Complete { end, http09 } => HeadStep::Complete { end, http09 },
             Scan::Limit(a) => HeadStep::Limit(a),
@@ -255,7 +282,9 @@ impl HeadState {
                 LineCheck::NeedMore => {}
                 LineCheck::Done => self.line_done = true,
                 LineCheck::Reject { offset, byte, part } => {
-                    if cutoff.is_none_or(|(at, _)| offset < at) {
+                    // Whichever is noticed first as the bytes arrive: a grammar that waits
+                    // for the end of the line says nothing before a cutoff.
+                    if cutoff.is_none_or(|(at, _)| self.line.reported_at(offset) < at) {
                         self.early
                             .push(Anomaly::RequestLineRejected { offset, byte, part });
                         return true;
@@ -267,7 +296,8 @@ impl HeadState {
             self.early.push(Anomaly::InvalidMethodByte { offset, byte });
             return true;
         }
-        if let Some(rules) = &policy.non_http.header_line_rules
+        if self.decided.is_none()
+            && let Some(rules) = &policy.non_http.header_line_rules
             && let Some(from) = self.scanner.headers_from()
             && let HeaderCheck::Reject {
                 line,
@@ -314,6 +344,14 @@ pub(crate) fn parse_complete_head(
         sink,
         framing,
         expect_continue,
+    }
+}
+
+/// The body of a request the engine does not read: complete only when none was declared.
+pub(crate) fn unread_body(framing: BodyFraming) -> RequestBody {
+    RequestBody {
+        complete: !framing.has_body(),
+        ..RequestBody::empty(framing)
     }
 }
 
@@ -411,6 +449,25 @@ pub fn parse_request(input: &[u8], policy: &ConnPolicy) -> Parsed {
                 Some(0),
                 policy,
             )))
+        }
+        HeadStep::Decided { end } => {
+            // The answer is given on the version: every byte counts as this request's.
+            let end = end.min(all.len());
+            let mut p = parse_complete_head(all.slice(..end), false, early, policy);
+            if let Some(a) = all.get(end..).and_then(leftover_anomaly) {
+                p.sink.push(a);
+            }
+            let expect_continue = p.expect_continue;
+            Parsed::Request {
+                request: Box::new(Request {
+                    head: p.head,
+                    body: unread_body(p.framing),
+                    anomalies: p.sink.finish(),
+                    timing: RequestTiming::default(),
+                    expect_continue,
+                }),
+                consumed: all.len(),
+            }
         }
         HeadStep::Complete { end, http09 } => {
             let end = end.min(all.len());
