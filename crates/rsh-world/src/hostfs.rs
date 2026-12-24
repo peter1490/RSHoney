@@ -204,6 +204,8 @@ pub(crate) struct Builder<'w> {
     pub(crate) image: &'w SystemImage,
     /// The layers of the host, in install order, with their install times.
     pub(crate) layers: Vec<(&'w str, &'w Layer, i64)>,
+    /// Lines the mail transport logged, for the files of the `mail` stream.
+    pub(crate) mail_log: Vec<(i64, String)>,
     entries: BTreeMap<String, FsEntry>,
 }
 
@@ -232,6 +234,7 @@ impl<'w> Builder<'w> {
             system,
             image,
             layers,
+            mail_log: Vec::new(),
             entries: BTreeMap::new(),
         }
     }
@@ -332,6 +335,10 @@ impl<'w> Builder<'w> {
             e.content = Some(content);
             e.mtime = ts(mtime.min(now));
         }
+    }
+
+    pub(crate) fn remove(&mut self, path: &str) {
+        self.entries.remove(path);
     }
 
     pub(crate) fn entry(&self, path: &str) -> Option<&FsEntry> {
@@ -437,6 +444,7 @@ impl<'w> Builder<'w> {
 
     fn build(mut self) -> Result<HostFs, WorldError> {
         self.image_files();
+        render::versioned_files(&mut self);
         let accounts = render::accounts(&mut self);
         render::identity(&mut self, &accounts);
         render::packages(&mut self);

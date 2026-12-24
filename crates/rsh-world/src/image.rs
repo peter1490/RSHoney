@@ -333,6 +333,21 @@ impl ImageDescriptor {
     }
 }
 
+/// The upstream part of a package version: without epoch and revision.
+fn upstream_of(version: &str) -> &str {
+    let v = version.split_once(':').map_or(version, |(_, rest)| rest);
+    v.rsplit_once('-').map_or(v, |(upstream, _)| upstream)
+}
+
+/// The name at `version` of a package that is named after the version it carries (a Debian
+/// kernel, `linux-image-6.12.118+deb13-amd64`, captured at `captured`); `None` for every
+/// other package. Its history is under the captured name.
+pub fn versioned_name(name: &str, captured: &str, version: &str) -> Option<String> {
+    let old = upstream_of(captured);
+    (old.matches('.').count() >= 2 && name.contains(old))
+        .then(|| name.replacen(old, upstream_of(version), 1))
+}
+
 /// Problems of a layer, as text. `where_` names it.
 pub(crate) fn check_layer(where_: &str, layer: &Layer, problems: &mut Vec<String>) {
     if layer.files.len() > MAX_LAYER_FILES {
@@ -491,6 +506,23 @@ mod tests {
                 "{yaml}"
             );
         }
+    }
+
+    #[test]
+    fn only_a_package_named_after_its_version_is_renamed() {
+        let kernel = "linux-image-6.12.118+deb13-amd64";
+        assert_eq!(
+            versioned_name(kernel, "6.12.118-1", "6.12.43-1").as_deref(),
+            Some("linux-image-6.12.43+deb13-amd64")
+        );
+        assert_eq!(
+            versioned_name("libpython3.13", "3.13.5-2", "3.13.6-1"),
+            None
+        );
+        assert_eq!(
+            versioned_name("gcc-14-base", "14.2.0-19", "14.2.0-20"),
+            None
+        );
     }
 
     #[test]

@@ -340,6 +340,25 @@ pub(super) fn shells(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
     Ok(())
 }
 
+/// The paths of the packages of the host's captured system that its applications removed.
+fn replaced_programs<'c>(ctx: &'c Ctx<'_>, h: &Host) -> BTreeSet<&'c str> {
+    let Some(image) = ctx
+        .catalog
+        .product(&h.os.product)
+        .and_then(|p| p.image.as_ref())
+    else {
+        return BTreeSet::new();
+    };
+    h.applications
+        .iter()
+        .filter_map(|a| ctx.catalog.product(&a.product)?.overlay.as_ref())
+        .flat_map(|l| &l.removed_packages)
+        .filter_map(|name| image.base.lists.get(name))
+        .flatten()
+        .map(String::as_str)
+        .collect()
+}
+
 /// The process list of `h` at `now`: boot-time daemons first, then later ones.
 fn processes_for(
     ctx: &Ctx<'_>,
@@ -352,7 +371,13 @@ fn processes_for(
     let boot = secs(h.last_boot);
     let mut processes = Vec::new();
     let mut pid: u32 = 1;
+    // A daemon of a package that an application's installation removed is not running.
+    let replaced = replaced_programs(ctx, h);
     for (k, t) in mat.processes.iter().enumerate() {
+        let program = t.command.split(' ').next().unwrap_or_default();
+        if replaced.contains(program) {
+            continue;
+        }
         pid = pid.saturating_add(rng.range_u32(1, if k == 0 { 1 } else { 400 }));
         let started = if t.at_boot {
             boot + rng.range_i64(1, 90)
@@ -791,12 +816,14 @@ fn entries_for(
                 event: ev.event.clone(),
                 fields,
             };
+            // The line comes before those that follow it, also when they share its instant.
+            let first = out.len();
             if let Some(extra) = extra.as_deref_mut() {
                 loglines::follow_ups(
                     ctx, w, host, extra, &ev.follow, &entry, &slots, to, &mut out,
                 )?;
             }
-            out.push(entry);
+            out.insert(first, entry);
         }
         hour += HOUR;
     }

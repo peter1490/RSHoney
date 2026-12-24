@@ -1016,3 +1016,353 @@ proptest! {
         prop_assert!(found.is_empty(), "{found:#?}");
     }
 }
+
+/// One host per application, with logs long enough to hold several days of each.
+fn every_application() -> &'static World {
+    static W: OnceLock<World> = OnceLock::new();
+    W.get_or_init(|| {
+        let mut s = spec(60);
+        s.content.log_tail_days = 30;
+        s.products = [
+            ("postfix", HostRole::MailServer),
+            ("samba", HostRole::FileServer),
+            ("apache2", HostRole::WebServer),
+            ("nginx", HostRole::Monitoring),
+            ("redis", HostRole::AppServer),
+        ]
+        .into_iter()
+        .map(|(product, role)| ProductSpec {
+            product: product.into(),
+            role,
+            count: 1,
+            exposed: false,
+            site: None,
+        })
+        .collect();
+        generate(21, &s)
+    })
+}
+
+fn host_running(application: &str) -> (&'static Host, &'static HostSystem, HostFs) {
+    hosts(every_application())
+        .into_iter()
+        .find(|(_, s, _)| s.layers.iter().any(|l| l == application))
+        .unwrap_or_else(|| panic!("no host runs {application}"))
+}
+
+/// The lines of a log and of the file rotated before it.
+fn log_lines(fs: &HostFs, path: &str) -> Vec<String> {
+    [format!("{path}.1"), path.to_owned()]
+        .iter()
+        .flat_map(|p| fs.read(p).unwrap_or_default().lines().map(str::to_owned))
+        .collect()
+}
+
+/// The text between `start` and `end` in `line`.
+fn between<'a>(line: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let rest = line.split_once(start)?.1;
+    Some(rest.split_once(end)?.0)
+}
+
+#[test]
+fn mail_logs_are_those_of_the_messages_in_the_mailboxes() {
+    let w = every_application();
+    let (mut postfix_hosts, mut exim_hosts) = (0, 0);
+    for (h, system, fs) in hosts(w) {
+        let mut headers = BTreeSet::new();
+        let mut modes = BTreeSet::new();
+        for e in fs.entries().filter(|e| e.path.starts_with("/var/mail/")) {
+            modes.insert(e.mode);
+            let text = e.content.as_deref().unwrap_or_default();
+            for line in text.lines() {
+                let Some(id) = line
+                    .strip_prefix("Message-ID: ")
+                    .or_else(|| line.strip_prefix("Message-Id: "))
+                else {
+                    continue;
+                };
+                assert!(
+                    id.starts_with('<') && id.ends_with('>') && id.matches('<').count() == 1,
+                    "{}: {line}",
+                    h.fqdn
+                );
+                headers.insert(id.to_owned());
+            }
+        }
+        let postfix = system.layers.iter().any(|l| l == "postfix");
+        let processes: Vec<&str> = w
+            .content
+            .shells
+            .iter()
+            .filter(|s| s.host == h.id)
+            .flat_map(|s| &s.processes)
+            .map(|p| p.command.as_str())
+            .collect();
+        assert_eq!(
+            processes.iter().any(|c| c.starts_with("/usr/sbin/exim4")),
+            !postfix && !processes.is_empty(),
+            "{}: {processes:?}",
+            h.fqdn
+        );
+        if postfix {
+            postfix_hosts += 1;
+            assert_eq!(modes, BTreeSet::from([0o600]), "{}", h.fqdn);
+            let lines = log_lines(&fs, "/var/log/mail.log");
+            let mut logged = 0;
+            let mut staying = BTreeSet::new();
+            let mut pickup = BTreeSet::new();
+            let mut local = BTreeSet::new();
+            for line in &lines {
+                if let Some(id) = line.split_once("message-id=").map(|x| x.1) {
+                    assert!(headers.contains(id), "no mailbox has {id}: {line}");
+                    logged += 1;
+                }
+                assert!(!line.contains("to=<root@"), "{line}");
+                if let Some(pid) = between(line, "postfix/qmgr[", "]") {
+                    staying.insert(pid.to_owned());
+                }
+                pickup.extend(between(line, "postfix/pickup[", "]").map(str::to_owned));
+                local.extend(between(line, "postfix/local[", "]").map(str::to_owned));
+            }
+            assert!(logged > 0, "{}: {lines:#?}", h.fqdn);
+            // One queue manager per start of the host.
+            assert!(staying.len() <= 3, "{staying:?}");
+            assert!(pickup.is_disjoint(&local), "{pickup:?} {local:?}");
+        } else {
+            exim_hosts += 1;
+            assert_eq!(modes, BTreeSet::from([0o660]), "{}", h.fqdn);
+            let lines = log_lines(&fs, "/var/log/exim4/mainlog");
+            let mut ids = BTreeSet::new();
+            for line in lines.iter().filter(|l| l.contains(" <= ")) {
+                let id = line.split(' ').nth(2).unwrap_or_default();
+                let parts: Vec<usize> = id.split('-').map(str::len).collect();
+                assert_eq!(parts, [6, 11, 4], "{line}");
+                assert!(
+                    headers.contains(&format!("<E{id}@{}>", h.fqdn)),
+                    "no mailbox has {line}"
+                );
+                ids.insert(id.to_owned());
+            }
+            assert!(!ids.is_empty(), "{}: nothing logged", h.fqdn);
+            for id in ids {
+                assert!(
+                    lines
+                        .iter()
+                        .any(|l| l.ends_with(&format!("{id} Completed")))
+                );
+            }
+        }
+    }
+    assert!(postfix_hosts > 0 && exim_hosts > 0);
+}
+
+#[test]
+fn no_version_is_installed_before_it_was_released() {
+    let image = debian()
+        .product("debian-13")
+        .and_then(|p| p.image.clone())
+        .unwrap_or_else(|| panic!("no image"));
+    let kernels: Vec<(String, String)> = image
+        .history
+        .iter()
+        .filter(|(n, _, _)| n.starts_with("linux-image-"))
+        .map(|(_, v, d)| (v.clone(), d.to_string()))
+        .collect();
+    assert!(kernels.len() > 1, "{kernels:?}");
+    let mut older = 0;
+    for seed in [7, 21] {
+        let w = generate(seed, &spec(40));
+        let found = errors(&w);
+        assert!(found.is_empty(), "{found:#?}");
+        for (h, _, fs) in hosts(&w) {
+            let dpkg_log = fs.read("/var/log/dpkg.log").unwrap_or_default();
+            let mut names = Vec::new();
+            for line in dpkg_log.lines().filter(|l| l.contains(" linux-image-")) {
+                let words: Vec<&str> = line.split(' ').collect();
+                if words.get(2) != Some(&"install") {
+                    continue;
+                }
+                let (day, version) = (words[0], words[5]);
+                let released = kernels
+                    .iter()
+                    .find(|(v, _)| v == version)
+                    .unwrap_or_else(|| panic!("{line}"));
+                assert!(day >= released.1.as_str(), "{}: {line}", h.fqdn);
+                names.push(words[3].trim_end_matches(":amd64").to_owned());
+                older += usize::from(version != "6.12.118-1");
+            }
+            assert!(!names.is_empty(), "{}: no kernel", h.fqdn);
+            let installed = dpkg(&fs);
+            for name in names {
+                let version = installed
+                    .get(&name)
+                    .unwrap_or_else(|| panic!("{}: {name} not in status", h.fqdn));
+                let release = name.trim_start_matches("linux-image-");
+                assert!(version.starts_with(release.split('+').next().unwrap_or_default()));
+                for file in [
+                    format!("/boot/vmlinuz-{release}"),
+                    format!("/usr/lib/modules/{release}"),
+                    format!("/var/lib/dpkg/info/{name}.list"),
+                ] {
+                    assert!(fs.get(&file).is_some(), "{}: no {file}", h.fqdn);
+                }
+            }
+        }
+    }
+    assert!(older > 0, "every host has the newest kernel");
+}
+
+#[test]
+fn the_redis_log_is_that_of_one_server_whose_file_it_can_open() {
+    let (h, _, fs) = host_running("redis");
+    let path = "/var/log/redis/redis-server.log";
+    let file = fs.get(path).unwrap_or_else(|| panic!("no {path}"));
+    let redis = fs
+        .read("/etc/passwd")
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("redis:x:")?.split(':').next())
+        .and_then(|u| u.parse::<u32>().ok());
+    assert_eq!((Some(file.uid), file.mode), (redis, 0o660), "{}", h.fqdn);
+    let lines = log_lines(&fs, path);
+    let server: BTreeSet<&str> = lines
+        .iter()
+        .filter_map(|l| l.split_once(":M ").map(|x| x.0))
+        .collect();
+    assert!((1..=3).contains(&server.len()), "{server:?}");
+    let mut saves = 0;
+    for (i, line) in lines.iter().enumerate() {
+        let Some(child) = line.split_once("Background saving started by pid ") else {
+            continue;
+        };
+        let saved = format!("{}:C ", child.1);
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with(&saved) && l.ends_with("DB saved on disk"));
+        // The last save of the file may be cut off by the end of the logs.
+        if let Some(at) = at {
+            assert!(at > i, "{line}");
+            saves += 1;
+        }
+    }
+    assert!(saves > 5, "{saves}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.ends_with("Background saving terminated with success"))
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains(":M ") && l.ends_with("Configuration loaded"))
+    );
+}
+
+#[test]
+fn sudo_lines_are_those_of_a_terminal_session() {
+    let mut commands = 0;
+    for (h, _, fs) in hosts(every_application()) {
+        for line in log_lines(&fs, "/var/log/auth.log") {
+            if let Some(rest) = line.split_once(" sudo: ").map(|x| x.1) {
+                if let Some((name, tail)) = rest.split_once(" : ") {
+                    assert_eq!(name, format!("{:>8}", name.trim_start()), "{line}");
+                    assert!(tail.starts_with("TTY=pts/"), "{}: {line}", h.fqdn);
+                    commands += 1;
+                } else if rest.contains("session opened") {
+                    assert!(!rest.contains("by (uid="), "{line}");
+                }
+            }
+        }
+    }
+    assert!(commands > 0);
+}
+
+#[test]
+fn access_logs_agree_with_the_web_root_of_the_host() {
+    for (application, path, root_size, missing_size) in [
+        ("apache2", "/var/log/apache2/access.log", "10958", "472"),
+        ("nginx", "/var/log/nginx/access.log", "615", "146"),
+    ] {
+        let (h, _, fs) = host_running(application);
+        if application == "nginx" {
+            let page = fs.get("/var/www/html/index.nginx-debian.html");
+            assert_eq!(page.map(|e| e.size), Some(615), "{}", h.fqdn);
+        }
+        let lines = log_lines(&fs, path);
+        assert!(!lines.is_empty(), "{application}: no requests");
+        for line in lines {
+            let url = between(&line, "\"GET ", " HTTP").unwrap_or_else(|| panic!("{line}"));
+            let answer = between(&line, "HTTP/1.1\" ", " \"").unwrap_or_default();
+            let served = url == "/" || (url == "/index.html" && application == "apache2");
+            let expected = if served {
+                format!("200 {root_size}")
+            } else {
+                format!("404 {missing_size}")
+            };
+            assert_eq!(answer, expected, "{line}");
+        }
+    }
+}
+
+#[test]
+fn no_file_of_a_host_names_the_snapshot_the_image_was_built_from() {
+    for (h, _, fs) in hosts(every_application()) {
+        for e in fs.entries() {
+            let text = e.content.as_deref().unwrap_or_default();
+            assert!(
+                !text.contains("snapshot.debian.org"),
+                "{}: {}",
+                h.fqdn,
+                e.path
+            );
+        }
+    }
+}
+
+#[test]
+fn a_world_from_a_file_cannot_multiply_the_work_of_a_host() {
+    use rsh_world::model::MailParty;
+    use rsh_world::system::{PackageRun, RunKind};
+    let mut w = world().clone();
+    let system = w
+        .content
+        .host_systems
+        .iter_mut()
+        .find(|s| s.layers.iter().any(|l| l == "postfix"))
+        .unwrap_or_else(|| panic!("no mail server"));
+    let host = system.host.clone();
+    let (owner, account) = system
+        .accounts
+        .iter()
+        .find_map(|a| Some((a.person.clone()?, a.name.clone())))
+        .unwrap_or_else(|| panic!("no person"));
+    // Upgrades that swing between two dates would install a kernel each time.
+    let at = system.runs.last().map_or(w.meta.reference_time, |r| r.at);
+    for i in 0..5_000 {
+        system.runs.push(PackageRun {
+            at,
+            as_of: Date::new(2026, if i % 2 == 0 { 1 } else { 10 }, 1)
+                .unwrap_or_else(|| panic!("date")),
+            kind: RunKind::Upgrade,
+        });
+    }
+    // One message that names one mailbox many times.
+    let message = w
+        .content
+        .messages
+        .first_mut()
+        .unwrap_or_else(|| panic!("no mail"));
+    message.to = vec![MailParty::Person(owner); 20_000];
+    let id = message.message_id.clone();
+    let started = std::time::Instant::now();
+    let fs = HostFs::of(&w, &host).unwrap_or_else(|e| panic!("{e}"));
+    // Without the bounds this is 20 000 copies of a header of 20 000 addresses.
+    assert!(started.elapsed().as_secs() < 120, "{:?}", started.elapsed());
+    let mbox = fs.read(&format!("/var/mail/{account}")).unwrap_or_default();
+    assert!(mbox.matches(&format!("Message-ID: {id}\n")).count() <= 1);
+    let kernels = dpkg(&fs)
+        .keys()
+        .filter(|n| n.starts_with("linux-image-"))
+        .count();
+    assert!(kernels <= 32, "{kernels}");
+}

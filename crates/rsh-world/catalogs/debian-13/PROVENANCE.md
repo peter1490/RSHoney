@@ -34,10 +34,12 @@ postgresql, redis, http, ldap); the logs those produced are the evidence for the
 | contents of `/etc` | the files of the captured system, packages' conffiles keep their own licence notes |
 | users, groups, shadow line shapes | `/etc/passwd`, `group`, `shadow` (hashes replaced) |
 | `/boot`, kernel modules (top levels) | the files of the package `linux-image-6.12.118+deb13-amd64` 6.12.118-1 (a container has no kernel; the initrd it would build is absent) |
-| history (versions by date) | the snapshot indexes, one after each point release; a version is dated with the point release of the first index that holds it, so security uploads between two point releases show from the later one |
+| history (versions by date) | the snapshot indexes, one after each point release; a version is dated with the point release of the first index that holds it, so security uploads between two point releases show from the later one. The kernel's versions are those of `linux-image-amd64` (read again on 2026-12-24 with `history.py`); the files of an older kernel are those of the captured one under its name, so their sizes are not its own |
 | banners | the first line each service sent |
-| log line layouts and events | `logs/var-log/*` of `capture.sh` and the output of `cron.sh` |
-| processes | `ps` in the booted system |
+| log line layouts and events | `logs/var-log/*` of `capture.sh` and the output of `cron.sh`. Adapted by the crate: the mail logs are written from the messages of each host (SMTP deliveries as from localhost); the `sudo` lines are those of a session with a terminal (`TTY=`, the user name padded to 8, checked on 2026-12-24 in the same image with sudo 1.9.16p2); the slapd line has the time format of syslog |
+| owner and mode of the redis log | the file of the booted system (`logs/var-log.ls`) |
+| access log sizes | Apache's captured answer for `/` and each server's for a missing page; nginx's for `/` is the size of its `index.nginx-debian.html` |
+| processes | `ps` in the booted system; the exim daemon, which postfix had replaced there, is the command of `EXIMSERVICE` in the captured `/etc/default/exim4` |
 
 ## Left out or changed
 
@@ -47,7 +49,8 @@ postgresql, redis, http, ldap); the logs those produced are the evidence for the
 - `/proc`, `/sys`, `/dev` and the contents of `/run`, `/tmp`, `/home` are not captured.
 - What a container adds to the image (`/.dockerenv`, `policy-rc.d`, the docker apt and dpkg
   settings) is left out, as is `/etc/fstab`, which the image leaves unconfigured.
-- `/var/lib/apt/lists` is left out: it names the snapshot the packages came from.
+- `/var/lib/apt/lists` is left out: it names the snapshot the packages came from. For the
+  same reason the comment lines of `debian.sources` that name it are removed.
 - The name of the capture host is written `@HOST@`.
 
 ## Not carried
@@ -84,7 +87,7 @@ the daemon's own configuration check. The README of the crate records the last r
 | samba | 70 | 556 | 17 |
 | mariadb | 47 | 584 | 27 |
 | postgresql | 24 | 726 | 22 |
-| redis | 4 | 72 | 4 |
+| redis | 4 | 73 | 4 |
 | apache2 | 10 | 456 | 158 |
 | nginx | 2 | 85 | 17 |
 | slapd | 6 | 148 | 12 |

@@ -1,9 +1,10 @@
 """What the crate adds to the Debian 13 capture: how often things happen, what administrators
 type and which role runs what.
 
-The line layouts, the message texts and the process lines are those of the capture (see
-`catalogs/debian-13/PROVENANCE.md`). The rates, weights, user names of failed logins, shell
-histories and role assignments are AUTHORED here: they are not measurements of a real network.
+The line layouts, message texts and process lines follow the capture (see
+`catalogs/debian-13/PROVENANCE.md`, which names what was adapted). The rates, weights, user
+names of failed logins, shell histories and role assignments are AUTHORED here: they are not
+measurements of a real network.
 
 Templates are `rsh-world` templates: `{slot}` is replaced, `[a|b]` varies, and a literal
 brace or bracket is written `\\{`, `\\}`, `\\[`, `\\]`.
@@ -63,6 +64,8 @@ PROCESSES = {
         proc("root", "/usr/sbin/rsyslogd -n -iNONE"),
         proc("root", "/usr/lib/systemd/systemd-logind"),
         proc("root", "sshd: /usr/sbin/sshd -D \\[listener\\] 0 of 10-100 startups"),
+        # Gone on hosts where another transport replaced exim.
+        proc("Debian-exim", "/usr/sbin/exim4 -bdf -q30m"),
     ],
     "postfix": [
         proc("root", "/usr/lib/postfix/sbin/master -w"),
@@ -324,8 +327,8 @@ AUTH = stream(
             "sshd_authfail": "sshd-session[{pid}]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost={src} ",
             "sshd_failed": "sshd-session[{pid}]: Failed password for invalid user {bad} from {src} port {port} ssh2",
             "sshd_closed_invalid": "sshd-session[{pid}]: Connection closed by invalid user {bad} {src} port {port} [preauth]",
-            "sudo_command": "sudo:    {user} : PWD=/home/{user} ; USER=root ; COMMAND={cmd}",
-            "sudo_opened": "sudo: pam_unix(sudo:session): session opened for user root(uid=0) by (uid={uid})",
+            "sudo_command": "sudo: {user8} : TTY=pts/{tty} ; PWD=/home/{user} ; USER=root ; COMMAND={cmd}",
+            "sudo_opened": "sudo: pam_unix(sudo:session): session opened for user root(uid=0) by {user}(uid={uid})",
             "sudo_closed": "sudo: pam_unix(sudo:session): session closed for user root",
             "cron_opened": "CRON[{tpid}]: pam_unix(cron:session): session opened for user root(uid=0) by root(uid=0)",
             "cron_closed": "CRON[{tpid}]: pam_unix(cron:session): session closed for user root",
@@ -351,7 +354,7 @@ AUTH = stream(
         event(
             "sudo_command",
             30,
-            {"user": "{user}", "uid": "{uid}",
+            {"user": "{user}", "user8": "{user8}", "tty": "[0|1]", "uid": "{uid}",
              "cmd": "[/usr/bin/id|/usr/bin/apt update|/usr/bin/systemctl status ssh|/usr/bin/journalctl -xe|/usr/bin/tail -n 100 /var/log/syslog]"},
             working_hours=True,
             account="login",
@@ -432,45 +435,30 @@ SYSLOG = stream(
     includes=["cron", "mail", "mariadb", "slapd"],
 )
 
+# The log of the deliveries is written by the crate from the messages of each host, so
+# that it agrees with the mailboxes; the stream has the start of the daemon.
 MAIL = stream(
     "mail",
     "/var/log/mail.log",
-    3,
+    0,
     rsyslog_layout(
         {
-            "pickup": "postfix/pickup[{pid}]: {queue_id}: uid=0 from=<root>",
-            "cleanup": "postfix/cleanup[{pid2}]: {queue_id}: message-id=<{stamp}.{queue_id}@{fqdn}>",
-            "qmgr_active": "postfix/qmgr[{pid3}]: {queue_id}: from=<root@{fqdn}>, size={size}, nrcpt=1 (queue active)",
-            "local_sent": "postfix/local[{pid}]: {queue_id}: to=<root@{fqdn}>, relay=local, delay=0, delays=0/0/0/0, dsn=2.0.0, status=sent (delivered to mailbox)",
-            "removed": "postfix/qmgr[{pid3}]: {queue_id}: removed",
-            "connect": "postfix/smtpd[{pid}]: connect from localhost[127.0.0.1]",
-            "disconnect": "postfix/smtpd[{pid}]: disconnect from localhost[127.0.0.1] ehlo=1 mail=1 rcpt=1 data=1 quit=1 commands=5",
             "daemon_started": "postfix/master[{pid}]: daemon started -- version {version}, configuration /etc/postfix",
         }
     ),
-    events=[
-        event(
-            "pickup",
-            60,
-            {"pid": "{pid}", "pid2": "{pid2}", "pid3": "{pid3}", "queue_id": "{queue_id}",
-             "stamp": "{stamp}", "fqdn": "{host.fqdn}", "size": "{size}"},
-            follow=[
-                follow("cleanup", 0, 1),
-                follow("qmgr_active", 0, 0),
-                follow("local_sent", 0, 1),
-                follow("removed", 0, 0),
-            ],
-        ),
-        event("connect", 25, {"pid": "{pid}"}, working_hours=True,
-              follow=[follow("disconnect", 1, 3)]),
-    ],
-    boots=[boot("daemon_started", pid="{pid}", version="{version}")],
+    boots=[boot("daemon_started", pid="{boot_pid}", version="{version}")],
 )
 
 COMBINED_TIME = "%d/%b/%Y:%H:%M:%S %z"
 
 
-def access_stream(name, path, rate, days, retention):
+def access_stream(name, path, rate, days, retention, pages, size, not_found_size):
+    """`pages` are the paths the web root of the product serves, each with the `size` its
+    access log writes for the default page; every other path is a 404 of `not_found_size`."""
+    missing = ["/favicon.ico", "/wp-login.php", "/login", "/.env", "/missing.php"]
+    if "/index.html" not in pages:
+        missing.append("/index.html")
+    agent = "[Mozilla/5.0 (X11; Linux x86_64)|curl/8.14.1]"
     return stream(
         name,
         path,
@@ -482,13 +470,11 @@ def access_stream(name, path, rate, days, retention):
         },
         events=[
             {"event": "request", "weight": 70, "working_hours": True, "fields": {
-                "ip": "{src_ip}", "path": "[/|/index.html|/favicon.ico]", "status": "200",
-                "size": "{size}",
-                "agent": "[Mozilla/5.0 (X11; Linux x86_64)|curl/8.14.1]"}},
+                "ip": "{src_ip}", "path": "[" + "|".join(pages) + "]" if len(pages) > 1 else pages[0],
+                "status": "200", "size": size, "agent": agent}},
             {"event": "not_found", "weight": 15, "fields": {
-                "ip": "{src_ip}", "path": "[/wp-login.php|/login|/.env|/missing.php]",
-                "status": "404", "size": "[146|472]",
-                "agent": "[Mozilla/5.0 (X11; Linux x86_64)|curl/8.14.1]"}},
+                "ip": "{src_ip}", "path": "[" + "|".join(missing) + "]",
+                "status": "404", "size": not_found_size, "agent": agent}},
         ],
         days=days,
         retention=retention,
@@ -544,9 +530,6 @@ POSTGRES = stream(
     {
         "time": "%H:%M",
         "line": "{utc} UTC [{pid}] LOG:  {msg}",
-        "events": {
-            "failed": '{utc} UTC [{pid}] postgres@postgres FATAL:  password authentication failed for user "postgres"',
-        },
         "rotated": "{path}.{n}",
     },
     events=[],
@@ -568,21 +551,33 @@ REDIS = stream(
         "events": {
             "starting": "{pid}:C {time}.{ms} * oO0OoO0OoO0Oo Redis is starting oO0OoO0OoO0Oo",
             "version": "{pid}:C {time}.{ms} * Redis version={version}, bits=64, commit=00000000, modified=0, pid={pid}, just started",
+            "loaded": "{pid}:C {time}.{ms} * Configuration loaded",
             "saved": "{pid2}:C {time}.{ms} * DB saved on disk",
+            "cow": "{pid2}:C {time}.{ms} * Fork CoW for RDB: current 0 MB, peak 0 MB, average 0 MB",
         },
         "rotated": "{path}.{n}",
     },
     events=[
         {"event": "bgsave", "weight": 1, "fields": {
-            "pid": "{tpid}", "ms": "{ms}", "pid2": "{pid2}",
+            "pid": "{boot_pid}", "ms": "{ms}", "pid2": "{pid2}",
             "msg": "Background saving started by pid {pid2}"},
-         "follow": [follow("saved", 0, 2, ms="{ms}")]},
+         "follow": [
+             follow("saved", 0, 2, ms="{ms}"),
+             follow("cow", 0, 0, ms="{ms}"),
+             follow("terminated", 0, 0, ms="{ms}", msg="Background saving terminated with success"),
+         ]},
     ],
     boots=[
-        {"event": "starting", "weight": 1, "fields": {"pid": "{tpid}", "ms": "{ms}"}},
-        {"event": "version", "weight": 1, "fields": {"pid": "{tpid}", "ms": "{ms}", "version": "{version}"}},
-        {"event": "loaded", "weight": 1, "fields": {"pid": "{tpid}", "ms": "{ms}", "msg": "Configuration loaded"}},
-        {"event": "ready", "weight": 1, "fields": {"pid": "{tpid}", "ms": "{ms}", "msg": "Ready to accept connections tcp"}},
+        {"event": name, "weight": 1, "fields": {"pid": "{boot_pid}", "ms": "{ms}", **extra}}
+        for name, extra in (
+            ("starting", {}),
+            ("version", {"version": "{version}"}),
+            ("loaded", {}),
+            ("clock", {"msg": "monotonic clock: POSIX clock_gettime"}),
+            ("mode", {"msg": "Running mode=standalone, port=6379."}),
+            ("initialized", {"msg": "Server initialized"}),
+            ("ready", {"msg": "Ready to accept connections tcp"}),
+        )
     ],
 )
 
@@ -662,8 +657,14 @@ LOGS = {
     "mariadb": [MARIADB],
     "slapd": [SLAPD],
     "postfix": [MAIL],
-    "apache2": [access_stream("apache-access", "/var/log/apache2/access.log", 3, 1, 14), APACHE_ERROR],
-    "nginx": [access_stream("nginx-access", "/var/log/nginx/access.log", 3, 1, 14)],
+    "apache2": [
+        access_stream("apache-access", "/var/log/apache2/access.log", 3, 1, 14,
+                      ["/", "/index.html"], "10958", "472"),
+        APACHE_ERROR,
+    ],
+    "nginx": [
+        access_stream("nginx-access", "/var/log/nginx/access.log", 3, 1, 14, ["/"], "615", "146"),
+    ],
     "vsftpd": [VSFTPD],
     "postgresql": [POSTGRES],
     "redis": [REDIS],

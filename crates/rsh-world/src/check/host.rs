@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Rule, Severity, Sink, path};
 use crate::hostfs::{FsKind, HostFs};
-use crate::image::{PackageManager, parse_group, parse_passwd};
+use crate::image::{PackageManager, parse_group, parse_passwd, versioned_name};
 use crate::model::{Host, World};
 use crate::system::{HostSystem, SystemImage};
 
@@ -178,6 +178,7 @@ impl Files<'_, '_> {
         self.homes_and_mail(&users);
         if self.image.image.package_manager == PackageManager::Dpkg {
             self.packages();
+            self.release_dates();
         }
     }
 
@@ -314,6 +315,56 @@ impl Files<'_, '_> {
         }
     }
 
+    /// Nothing is installed before the date the history gives its version.
+    fn release_dates(&mut self) {
+        let history = &self.image.image.history;
+        let mut released = BTreeMap::new();
+        for (name, version, date) in history {
+            released.insert((name.clone(), version.as_str()), date.to_string());
+        }
+        // The kernel's history is under its captured name.
+        let named = self
+            .image
+            .image
+            .base
+            .packages
+            .iter()
+            .filter(|p| versioned_name(&p.name, &p.version, &p.version).is_some())
+            .take(4);
+        for p in named {
+            for (name, version, date) in history.iter().filter(|h| h.0 == p.name) {
+                if let Some(renamed) = versioned_name(name, &p.version, version) {
+                    released.insert((renamed, version.as_str()), date.to_string());
+                }
+            }
+        }
+        let fs = self.fs;
+        for line in lines(fs, "/var/log/dpkg.log") {
+            let mut words = line.split(' ');
+            let (Some(day), Some(_time), Some(verb), Some(id)) =
+                (words.next(), words.next(), words.next(), words.next())
+            else {
+                continue;
+            };
+            if !matches!(verb, "install" | "upgrade") {
+                continue;
+            }
+            let name = id.split(':').next().unwrap_or(id);
+            let Some(new) = words.nth(1) else {
+                continue;
+            };
+            if let Some(date) = released.get(&(name.to_owned(), new))
+                && day < date.as_str()
+            {
+                self.error(
+                    "release",
+                    "",
+                    format!("{name} {new} of {date} installed on {day}"),
+                );
+            }
+        }
+    }
+
     /// The package database says what the host runs, and the host's applications agree.
     fn packages(&mut self) {
         let mut installed: BTreeMap<&str, &str> = BTreeMap::new();
@@ -338,7 +389,11 @@ impl Files<'_, '_> {
             .flat_map(|l| &l.packages);
         for p in names {
             let want = system.version_of(image, &p.name, now);
-            let have = installed.get(p.name.as_str()).copied();
+            // A package named after its version is listed under the name it has now.
+            let name = want
+                .and_then(|v| versioned_name(&p.name, &p.version, v))
+                .unwrap_or_else(|| p.name.clone());
+            let have = installed.get(name.as_str()).copied();
             if want != have {
                 self.error(
                     "package",

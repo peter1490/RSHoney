@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::calendar::{DAY, civil_from_days, weekday_of_days};
-use crate::model::LogEntry;
+use crate::model::{Host, LogEntry};
 
 /// Month names of the `C` locale.
 const MONTHS: [&str; 12] = [
@@ -103,6 +103,31 @@ pub fn rfc3339_offset(offset_minutes: i64) -> String {
     let sign = if offset_minutes < 0 { '-' } else { '+' };
     let m = offset_minutes.unsigned_abs();
     format!("{sign}{:02}:{:02}", m / 60, m % 60)
+}
+
+/// The start of the host that a process running at `at` dates from.
+pub(crate) fn boot_before(host: &Host, at: i64) -> i64 {
+    let last = host.last_boot.unix_seconds();
+    let patched = host
+        .patch
+        .as_ref()
+        .map(|p| p.installed.unix_seconds().saturating_add(3 * 60));
+    [patched, Some(last)]
+        .into_iter()
+        .flatten()
+        .filter(|t| *t <= at && *t <= last)
+        .fold(host.installed.unix_seconds(), i64::max)
+}
+
+/// The process number of the daemon of log stream `stream` started at `start`.
+pub(crate) fn daemon_pid(host: &str, stream: &str, start: i64) -> u32 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let minute = start.div_euclid(60).to_le_bytes();
+    for b in host.bytes().chain(stream.bytes()).chain(minute) {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    300u32.saturating_add(u32::try_from(hash % 30_000).unwrap_or(0))
 }
 
 /// `text` without control characters: one field cannot start another line.

@@ -233,6 +233,30 @@ def first_start(cap, final):
     return out
 
 
+# Log files a daemon writes itself and keeps the owner of, by application.
+DAEMON_LOGS = {"redis": "/var/log/redis/redis-server.log"}
+
+
+def daemon_logs(cap, app, final):
+    """The entry of the application's log file, as the booted system of the capture had it."""
+    path = DAEMON_LOGS.get(app)
+    if path is None:
+        return {}
+    for row in rows(os.path.join(cap, "logs", "var-log.ls")):
+        if row[0] == path:
+            _path, _kind, mode, _uid, _gid, user, group = row[:7]
+            return {path: {
+                "kind": "f",
+                "mode": mode,
+                "uid": int(final["passwd"][user].split(":")[2]),
+                "gid": int(final["group"][group].split(":")[2]),
+                "size": 0,
+                "mtime": final["files"][os.path.dirname(path)]["mtime"],
+                "target": "",
+            }}
+    die(f"no entry for {path} in the capture")
+
+
 def keep(path):
     """Whether an entry of the captured filesystem belongs in the catalogue."""
     if path == "/":
@@ -472,7 +496,11 @@ class Builder:
 
     def content(self, path):
         if path == "/etc/apt/sources.list.d/debian.sources":
-            return self.sources
+            # The image build's comment names the snapshot it was made from, with its date.
+            return "".join(
+                line for line in self.sources.splitlines(True)
+                if not (line.startswith("#") and "snapshot.debian.org" in line)
+            )
         if not (path.startswith("/etc/") or path in ("/root/.bashrc", "/root/.profile")):
             return None
         if NO_CONTENT.search(path):
@@ -552,7 +580,9 @@ def kernel(cap):
     return release, package, files
 
 
-def history_rows(histdir, names):
+def history_rows(histdir, names, kernel_name):
+    """Rows `[package, version, date]`. The kernel's package is named after its version:
+    the versions of the `linux-image-amd64` metapackage are its history."""
     snapshot_date = {f[0]: f[1] for f in rows(os.path.join(histdir, "releases.tsv"))}
     if snapshot_date != RELEASED:
         die("releases.tsv does not match the release dates of this script")
@@ -570,6 +600,8 @@ def history_rows(histdir, names):
     out = []
     for f in rows(os.path.join(histdir, "history.tsv")):
         name, version, snapshot = f[0], f[1], f[2]
+        if name == "linux-image-amd64":
+            name = kernel_name
         if name not in names:
             continue
         out.append([name, version, snapshot_date[by_snapshot[snapshot]]])
@@ -746,6 +778,7 @@ def main():
             ):
                 chosen.setdefault(path, f)
         chosen.update(started.get(app, {}))
+        chosen.update(daemon_logs(cap, app, final))
         removed = sorted(
             p for p in previous["files"] if p not in this["files"] and keep(p)
         )
@@ -799,10 +832,9 @@ def main():
     used = {kpkg["name"]} | {p["name"] for p in base_packages}
     for layer in overlays.values():
         used |= {r[0] for r in layer["packages"]}
-    history = history_rows(histdir, used)
+    history = history_rows(histdir, used, kpkg["name"])
     have = {h[0] for h in history}
-    history.append([kpkg["name"], kpkg["version"], RELEASED["13.8"]])
-    missing = sorted(used - have - {kpkg["name"]})
+    missing = sorted(used - have)
     if missing:
         die(f"no history for {missing[:10]}")
     # `version_at` takes the last row of a package published by then: order by date.
@@ -967,10 +999,12 @@ postgresql, redis, http, ldap); the logs those produced are the evidence for the
 | contents of `/etc` | the files of the captured system, packages' conffiles keep their own licence notes |
 | users, groups, shadow line shapes | `/etc/passwd`, `group`, `shadow` (hashes replaced) |
 | `/boot`, kernel modules (top levels) | the files of the package `{kpkg['name']}` {kpkg['version']} (a container has no kernel; the initrd it would build is absent) |
-| history (versions by date) | the snapshot indexes, one after each point release; a version is dated with the point release of the first index that holds it, so security uploads between two point releases show from the later one |
+| history (versions by date) | the snapshot indexes, one after each point release; a version is dated with the point release of the first index that holds it, so security uploads between two point releases show from the later one. The kernel's versions are those of `linux-image-amd64` (read again on 2026-12-24 with `history.py`); the files of an older kernel are those of the captured one under its name, so their sizes are not its own |
 | banners | the first line each service sent |
-| log line layouts and events | `logs/var-log/*` of `capture.sh` and the output of `cron.sh` |
-| processes | `ps` in the booted system |
+| log line layouts and events | `logs/var-log/*` of `capture.sh` and the output of `cron.sh`. Adapted by the crate: the mail logs are written from the messages of each host (SMTP deliveries as from localhost); the `sudo` lines are those of a session with a terminal (`TTY=`, the user name padded to 8, checked on 2026-12-24 in the same image with sudo 1.9.16p2); the slapd line has the time format of syslog |
+| owner and mode of the redis log | the file of the booted system (`logs/var-log.ls`) |
+| access log sizes | Apache's captured answer for `/` and each server's for a missing page; nginx's for `/` is the size of its `index.nginx-debian.html` |
+| processes | `ps` in the booted system; the exim daemon, which postfix had replaced there, is the command of `EXIMSERVICE` in the captured `/etc/default/exim4` |
 
 ## Left out or changed
 
@@ -980,7 +1014,8 @@ postgresql, redis, http, ldap); the logs those produced are the evidence for the
 - `/proc`, `/sys`, `/dev` and the contents of `/run`, `/tmp`, `/home` are not captured.
 - What a container adds to the image (`/.dockerenv`, `policy-rc.d`, the docker apt and dpkg
   settings) is left out, as is `/etc/fstab`, which the image leaves unconfigured.
-- `/var/lib/apt/lists` is left out: it names the snapshot the packages came from.
+- `/var/lib/apt/lists` is left out: it names the snapshot the packages came from. For the
+  same reason the comment lines of `debian.sources` that name it are removed.
 - The name of the capture host is written `@HOST@`.
 
 ## Not carried

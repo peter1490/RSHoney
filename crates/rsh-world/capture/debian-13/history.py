@@ -112,7 +112,8 @@ def versions_in(index, wanted):
 
 def main():
     packages_tsv, outdir = sys.argv[1], sys.argv[2]
-    wanted = set()
+    # The kernel's package is named after its version, which the metapackage follows.
+    wanted = {"linux-image-amd64"}
     with open(packages_tsv, encoding="utf-8") as f:
         for line in f:
             wanted.add(line.rstrip("\n").split("\t", 1)[0].split(":", 1)[0])

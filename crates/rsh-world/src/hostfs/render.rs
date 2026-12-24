@@ -4,15 +4,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::calendar::{DAY, civil_from_days};
-use crate::image::{ImagePackage, Layer};
-use crate::logfmt::{format_time, render_line};
+use crate::image::{ImagePackage, Layer, versioned_name};
+use crate::logfmt::{boot_before, daemon_pid, format_time, render_line, rfc3339_offset};
 use crate::model::{FileEntry, HostRole, LogEntry, LogStream, MailParty, ShellFile, TreeKind};
 use crate::system::{PackageRun, RunKind};
 
-use super::{Accounts, Builder, FsEntry, FsKind, accounts as merged, share_dir, stable, ts};
+use super::{
+    Accounts, Builder, FsEntry, FsKind, MAX_ENTRIES, accounts as merged, share_dir, stable, ts,
+};
 
 /// Largest number of lines of one rendered log file.
 const MAX_LOG_LINES: usize = 50_000;
+/// Most package runs written to the logs; a host has a handful.
+const MAX_RUNS: usize = 256;
+/// Largest number of addresses in one `To` or `Cc` header.
+const MAX_HEADER_ADDRESSES: usize = 100;
 /// Largest rendered mailbox, bytes.
 const MAX_MBOX: usize = 1 << 20;
 
@@ -364,6 +370,131 @@ fn aliases(b: &mut Builder<'_>, accounts: &Accounts) {
     b.rewrite(path, at, text);
 }
 
+/// Most packages named after their version that are followed, and most versions of one: a
+/// world from a file cannot multiply one by the other and by the files without bound.
+const MAX_RENAMED: usize = 4;
+const MAX_VERSIONS: usize = 32;
+
+/// One version that the host has had of a package named after its version.
+struct Renamed {
+    /// Name in the image, which its history and file list are under.
+    source: String,
+    name: String,
+    version: String,
+    /// What follows the kind of package in the captured and in this name
+    /// (`6.12.118+deb13-amd64`), as its file paths hold it.
+    release: Option<(String, String)>,
+    /// The run that installed it.
+    at: i64,
+}
+
+/// Every version of the packages of the base named after their version, oldest first: a
+/// later one is installed beside the earlier ones.
+fn renamed_packages(b: &Builder<'_>) -> Vec<Renamed> {
+    let release = |name: &str| {
+        name.find(|c: char| c.is_ascii_digit())
+            .and_then(|at| name.get(at..))
+            .map(str::to_owned)
+    };
+    let mut out: Vec<Renamed> = Vec::new();
+    let named = b
+        .image
+        .image
+        .base
+        .packages
+        .iter()
+        .filter(|p| versioned_name(&p.name, &p.version, &p.version).is_some())
+        .take(MAX_RENAMED);
+    for p in named {
+        let mut versions = 0;
+        let mut last = None;
+        for run in &b.system.runs {
+            if !matches!(run.kind, RunKind::Install | RunKind::Upgrade) || versions >= MAX_VERSIONS
+            {
+                continue;
+            }
+            let Some(v) = b.image.image.version_at(&p.name, run.as_of) else {
+                continue;
+            };
+            if last == Some(v) || out.iter().any(|r| r.source == p.name && r.version == v) {
+                continue;
+            }
+            last = Some(v);
+            versions += 1;
+            let Some(name) = versioned_name(&p.name, &p.version, v) else {
+                continue;
+            };
+            out.push(Renamed {
+                source: p.name.clone(),
+                release: release(&p.name).zip(release(&name)),
+                name,
+                version: v.to_owned(),
+                at: run.at.unix_seconds(),
+            });
+        }
+    }
+    out
+}
+
+/// The files of the base that belong to a package named after its version, under the name
+/// of each version the host has: `/boot/vmlinuz-...`, `/usr/lib/modules/...`.
+pub(super) fn versioned_files(b: &mut Builder<'_>) {
+    let renamed = renamed_packages(b);
+    let mut originals: BTreeMap<&str, Vec<FsEntry>> = BTreeMap::new();
+    for r in &renamed {
+        let Some((from, _)) = &r.release else {
+            continue;
+        };
+        originals.entry(r.source.as_str()).or_insert_with(|| {
+            b.image
+                .image
+                .base
+                .files
+                .iter()
+                .filter(|f| f.path.contains(from.as_str()))
+                .filter_map(|f| b.entry(&f.path).cloned())
+                .collect()
+        });
+    }
+    let mut put = Vec::new();
+    for r in &renamed {
+        let Some((from, to)) = &r.release else {
+            continue;
+        };
+        let released = b
+            .image
+            .image
+            .history
+            .iter()
+            .find(|(n, v, _)| n == &r.source && v == &r.version)
+            .map_or(i64::MAX, |(_, _, d)| d.midnight_utc() - DAY);
+        for e in originals.get(r.source.as_str()).into_iter().flatten() {
+            if put.len() >= MAX_ENTRIES {
+                break;
+            }
+            let mut e = e.clone();
+            e.path = e.path.replace(from.as_str(), to);
+            e.mtime = ts(if e.kind == FsKind::Dir {
+                r.at
+            } else {
+                released.min(r.at)
+            });
+            put.push(e);
+        }
+    }
+    let gone: Vec<String> = originals
+        .values()
+        .flatten()
+        .map(|e| e.path.clone())
+        .collect();
+    for path in gone {
+        b.remove(&path);
+    }
+    for e in put {
+        b.put(e);
+    }
+}
+
 /// The packages present on the host, with their version and whether only their
 /// configuration files remain.
 fn installed_packages(b: &Builder<'_>) -> Vec<(ImagePackage, bool)> {
@@ -373,12 +504,22 @@ fn installed_packages(b: &Builder<'_>) -> Vec<(ImagePackage, bool)> {
         .flat_map(|(_, l, _)| l.removed_packages.iter().map(String::as_str))
         .collect();
     let mut out: Vec<(ImagePackage, bool)> = Vec::new();
+    let renamed = renamed_packages(b);
     let stack: Vec<&Layer> = std::iter::once(&b.image.image.base)
         .chain(b.layers.iter().map(|(_, l, _)| *l))
         .collect();
     for (index, layer) in stack.iter().enumerate() {
         for p in &layer.packages {
             if out.iter().any(|(q, _)| q.name == p.name) {
+                continue;
+            }
+            if index == 0 && renamed.iter().any(|r| r.source == p.name) {
+                for r in renamed.iter().filter(|r| r.source == p.name) {
+                    let mut p = p.clone();
+                    p.name.clone_from(&r.name);
+                    p.version.clone_from(&r.version);
+                    out.push((p, false));
+                }
                 continue;
             }
             let mut p = p.clone();
@@ -477,15 +618,25 @@ fn file_lists(b: &mut Builder<'_>, installed: &[(ImagePackage, bool)]) {
         .chain(b.layers.iter().map(|(id, l, _)| (Some(*id), *l)))
         .collect();
     let mut lists = Vec::new();
+    let renamed_all = renamed_packages(b);
     for (p, _) in installed {
         let mut paths = BTreeSet::new();
         // The package is unpacked by the run of the layer that first has it.
         let mut owner = None;
+        // A renamed package is in the image under the name it was captured with.
+        let renamed = renamed_all.iter().find(|r| r.name == p.name);
+        let source = renamed.map_or(p.name.as_str(), |r| r.source.as_str());
+        let renaming = renamed.and_then(|r| r.release.as_ref());
         for (id, layer) in &stack {
-            if owner.is_none() && layer.packages.iter().any(|x| x.name == p.name) {
+            if owner.is_none() && layer.packages.iter().any(|x| x.name == source) {
                 owner = Some(*id);
             }
-            for path in layer.lists.get(&p.name).into_iter().flatten() {
+            for path in layer.lists.get(source).into_iter().flatten() {
+                let path = match &renaming {
+                    Some((from, to)) => path.replace(from.as_str(), to),
+                    None => path.clone(),
+                };
+                let path = &path;
                 if b.entry(path).is_none() {
                     continue;
                 }
@@ -508,7 +659,10 @@ fn file_lists(b: &mut Builder<'_>, installed: &[(ImagePackage, bool)]) {
         } else {
             p.name.clone()
         };
-        let at = run_of(b, owner.flatten()).map_or(0, |r| r.at.unix_seconds());
+        let at = match renamed {
+            Some(r) => r.at,
+            None => run_of(b, owner.flatten()).map_or(0, |r| r.at.unix_seconds()),
+        };
         lists.push((name, at, text));
     }
     for (name, at, text) in lists {
@@ -557,7 +711,7 @@ fn changes(
                     .to_owned();
                 present.insert(p.name.clone(), new.clone());
                 out.push(Change {
-                    name: p.name.clone(),
+                    name: versioned_name(&p.name, &p.version, &new).unwrap_or(p.name.clone()),
                     arch: p.architecture.clone(),
                     old: None,
                     new,
@@ -566,10 +720,10 @@ fn changes(
             }
         }
         None => {
-            let arches: BTreeMap<&str, &str> = std::iter::once(&b.image.image.base)
+            let captured: BTreeMap<&str, &ImagePackage> = std::iter::once(&b.image.image.base)
                 .chain(b.layers.iter().map(|(_, l, _)| *l))
                 .flat_map(|l| &l.packages)
-                .map(|p| (p.name.as_str(), p.architecture.as_str()))
+                .map(|p| (p.name.as_str(), p))
                 .collect();
             for (name, old) in present.iter_mut() {
                 let Some(new) = b.image.image.version_at(name, run.as_of) else {
@@ -578,14 +732,16 @@ fn changes(
                 if new == old {
                     continue;
                 }
+                let package = captured.get(name.as_str());
+                let renamed = package.and_then(|p| versioned_name(&p.name, &p.version, new));
+                // A package of a new name is installed beside the old one.
+                let upgraded = renamed.is_none().then(|| old.clone());
                 out.push(Change {
-                    name: name.clone(),
-                    arch: arches
-                        .get(name.as_str())
-                        .copied()
-                        .unwrap_or("all")
+                    name: renamed.unwrap_or_else(|| name.clone()),
+                    arch: package
+                        .map_or("all", |p| p.architecture.as_str())
                         .to_owned(),
-                    old: Some(old.clone()),
+                    old: upgraded,
                     new: new.to_owned(),
                     requested: false,
                 });
@@ -602,7 +758,8 @@ fn run_logs(b: &Builder<'_>) -> (String, String) {
     let mut apt = String::new();
     let mut present: BTreeMap<String, String> = BTreeMap::new();
     let now = b.now();
-    for run in &b.system.runs {
+    // Each run looks at every package: the runs of a world from a file are bounded here.
+    for run in b.system.runs.iter().take(MAX_RUNS) {
         let changes = changes(b, run, &mut present);
         if changes.is_empty() {
             continue;
@@ -660,29 +817,35 @@ fn run_logs(b: &Builder<'_>) -> (String, String) {
         }
         let began = local_time(b, "%Y-%m-%d  %H:%M:%S", start);
         let ended = local_time(b, "%Y-%m-%d  %H:%M:%S", seconds(i));
-        let (command, verb) = match &run.kind {
-            RunKind::Upgrade => ("apt upgrade -y".to_owned(), "Upgrade"),
+        let command = match &run.kind {
+            RunKind::Upgrade => "apt upgrade -y".to_owned(),
             _ => {
                 let asked: Vec<&str> = changes
                     .iter()
                     .filter(|c| c.requested)
                     .map(|c| c.name.as_str())
                     .collect();
-                (format!("apt install -y {}", asked.join(" ")), "Install")
+                format!("apt install -y {}", asked.join(" "))
             }
         };
-        let list: Vec<String> = changes
-            .iter()
-            .map(|c| match &c.old {
-                Some(old) => format!("{}:{} ({old}, {})", c.name, c.arch, c.new),
-                None if c.requested => format!("{}:{} ({})", c.name, c.arch, c.new),
-                None => format!("{}:{} ({}, automatic)", c.name, c.arch, c.new),
-            })
-            .collect();
-        apt.push_str(&format!(
-            "\nStart-Date: {began}\nCommandline: {command}\n{verb}: {}\nEnd-Date: {ended}\n",
-            list.join(", ")
-        ));
+        let of = |upgrades: bool| -> Vec<String> {
+            changes
+                .iter()
+                .filter(|c| c.old.is_some() == upgrades)
+                .map(|c| match &c.old {
+                    Some(old) => format!("{}:{} ({old}, {})", c.name, c.arch, c.new),
+                    None if c.requested => format!("{}:{} ({})", c.name, c.arch, c.new),
+                    None => format!("{}:{} ({}, automatic)", c.name, c.arch, c.new),
+                })
+                .collect()
+        };
+        apt.push_str(&format!("\nStart-Date: {began}\nCommandline: {command}\n"));
+        for (verb, list) in [("Install", of(false)), ("Upgrade", of(true))] {
+            if !list.is_empty() {
+                apt.push_str(&format!("{verb}: {}\n", list.join(", ")));
+            }
+        }
+        apt.push_str(&format!("End-Date: {ended}\n"));
     }
     (dpkg, apt)
 }
@@ -913,13 +1076,50 @@ fn rfc5322(b: &Builder<'_>, at: i64) -> String {
 struct Message {
     at: i64,
     text: String,
+    /// Identifier the delivery agent logs.
+    queue: String,
+    /// Envelope sender.
+    from: String,
+    /// The submitting user of a local message, `None` for one received over SMTP.
+    uid: Option<u32>,
+    /// `Message-Id` header, with its angle brackets.
+    message_id: String,
+}
+
+/// The mail transport of the captured system, which decides the form of messages and logs.
+enum Transport {
+    Postfix,
+    /// Exim and its version.
+    Exim(String),
+}
+
+/// `width` base-62 digits of `value`, as Exim writes the parts of a message identifier.
+fn base62(mut value: u64, width: usize) -> String {
+    const DIGITS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut out = vec!['0'; width];
+    for slot in out.iter_mut().rev() {
+        let digit = usize::try_from(value % 62).unwrap_or(0);
+        *slot = char::from(DIGITS.get(digit).copied().unwrap_or(b'0'));
+        value /= 62;
+    }
+    out.into_iter().collect()
+}
+
+/// An Exim 4.97+ message identifier: time, process and part of a second.
+fn exim_id(at: i64, seed: &str) -> String {
+    format!(
+        "{}-{}-{}",
+        base62(u64::try_from(at).unwrap_or(0), 6),
+        base62(300 + stable(&[seed, "pid"], 60_000), 11),
+        base62(stable(&[seed, "fraction"], 500_000), 4),
+    )
 }
 
 /// One local message, as the delivery agent of the captured system appends it.
 #[allow(clippy::too_many_arguments)]
 fn local_message(
     b: &Builder<'_>,
-    exim: bool,
+    transport: &Transport,
     at: i64,
     from: &str,
     to: &str,
@@ -927,30 +1127,47 @@ fn local_message(
     queue: &str,
     subject: &str,
     body: &str,
-) -> String {
+) -> Message {
     let short = b.host.hostname.to_ascii_lowercase();
     let fqdn = &b.host.fqdn;
     let date = rfc5322(b, at);
-    let id_date = local_time(b, "%Y%m%d%H%M%S", at);
     let body = mbox_body(body);
-    if exim {
-        format!(
-            "From {from}@{fqdn} {asctime}\nReturn-path: <{from}@{fqdn}>\nEnvelope-to: {to}@{fqdn}\n\
-             Delivery-date: {date}\nReceived: from {from} by {fqdn} with local (Exim 4.98.2)\n\
-             \t(envelope-from <{from}@{fqdn}>)\n\tid {queue}\n\tfor {to}@{fqdn};\n\t{date}\n\
-             Subject: {subject}\nMessage-Id: <E{queue}@{fqdn}>\nFrom: {from}@{fqdn}\n\
-             Date: {date}\n\n{body}\n\n",
-            asctime = asctime(b, at),
-        )
-    } else {
-        format!(
-            "From {from}@{short}  {asctime}\nReturn-Path: <{from}@{fqdn}>\nX-Original-To: {to}\n\
-             Delivered-To: {to}@{fqdn}\nReceived: by {fqdn} (Postfix, from userid {from_uid})\n\
-             \tid {queue}; {date}\nSubject: {subject}\n\
-             Message-Id: <{id_date}.{queue}@{fqdn}>\nDate: {date}\nFrom: {from} <{from}@{fqdn}>\n\n\
-             {body}\n\n",
-            asctime = asctime(b, at),
-        )
+    let (text, queue, message_id) = match transport {
+        Transport::Exim(version) => {
+            let id = exim_id(at, queue);
+            let date = date.trim_end_matches(" (UTC)");
+            let message_id = format!("<E{id}@{fqdn}>");
+            let text = format!(
+                "From {from}@{fqdn} {asctime}\nReturn-path: <{from}@{fqdn}>\nEnvelope-to: {to}@{fqdn}\n\
+                 Delivery-date: {date}\nReceived: from {from} by {fqdn} with local (Exim {version})\n\
+                 \t(envelope-from <{from}@{fqdn}>)\n\tid {id}\n\tfor {to}@{fqdn};\n\t{date}\n\
+                 Subject: {subject}\nMessage-Id: {message_id}\nFrom: {from} <{from}@{fqdn}>\n\
+                 Date: {date}\n\n{body}\n\n",
+                asctime = asctime(b, at),
+            );
+            (text, id, message_id)
+        }
+        Transport::Postfix => {
+            let id_date = local_time(b, "%Y%m%d%H%M%S", at);
+            let message_id = format!("<{id_date}.{queue}@{fqdn}>");
+            let text = format!(
+                "From {from}@{short}  {asctime}\nReturn-Path: <{from}@{fqdn}>\nX-Original-To: {to}\n\
+                 Delivered-To: {to}@{fqdn}\nReceived: by {fqdn} (Postfix, from userid {from_uid})\n\
+                 \tid {queue}; {date}\nSubject: {subject}\n\
+                 Message-Id: {message_id}\nDate: {date}\nFrom: {from} <{from}@{fqdn}>\n\n\
+                 {body}\n\n",
+                asctime = asctime(b, at),
+            );
+            (text, queue.to_owned(), message_id)
+        }
+    };
+    Message {
+        at,
+        text,
+        queue,
+        from: from.to_owned(),
+        uid: Some(from_uid),
+        message_id,
     }
 }
 
@@ -969,24 +1186,152 @@ fn mbox_body(body: &str) -> String {
         .join("\n")
 }
 
+/// What the delivery agent logged of the messages in the mailboxes: `(time, line)`.
+fn delivery_log(
+    b: &Builder<'_>,
+    transport: &Transport,
+    delivered: &[(String, Message)],
+) -> Vec<(i64, String)> {
+    let installed = b.host.installed.unix_seconds();
+    let fqdn = &b.host.fqdn;
+    let short = b.host.hostname.to_ascii_lowercase();
+    // One message of several recipients has one identifier and one set of queue lines.
+    let mut queued: BTreeMap<(i64, &str), Vec<(&str, &Message)>> = BTreeMap::new();
+    for (account, m) in delivered {
+        if m.at >= installed && m.at <= b.now() {
+            queued
+                .entry((m.at, m.queue.as_str()))
+                .or_default()
+                .push((account.as_str(), m));
+        }
+    }
+    let mut out = Vec::new();
+    for ((at, queue), recipients) in queued {
+        let Some((_, m)) = recipients.first() else {
+            continue;
+        };
+        let size = m.text.len();
+        let from = &m.from;
+        match transport {
+            Transport::Exim(_) => {
+                let time = local_time(b, "%Y-%m-%d %H:%M:%S", at);
+                let mut line = |text: String| out.push((at, format!("{time} {queue} {text}")));
+                line(format!("<= {from}@{fqdn} U={from} P=local S={size}"));
+                for (account, _) in &recipients {
+                    line(format!(
+                        "=> {account} <{account}@{fqdn}> R=local_user T=mail_spool"
+                    ));
+                }
+                line("Completed".to_owned());
+            }
+            Transport::Postfix => {
+                // The daemons that stay: their process numbers last until the next boot.
+                let master = daemon_pid(fqdn, "mail", boot_before(b.host, at));
+                let (pickup, qmgr) = (master + 1, master + 2);
+                // The others are started for the message.
+                let other =
+                    |what: &str| u64::from(master) + 3 + stable(&[fqdn, queue, what], 20_000);
+                let time = local_time(b, "%Y-%m-%dT%H:%M:%S", at);
+                let zone = rfc3339_offset(offset_at(b, at));
+                let mut micros = stable(&[fqdn, queue], 900_000);
+                let mut line = |daemon: &str, pid: u64, text: String| {
+                    micros += 137;
+                    out.push((
+                        at,
+                        format!("{time}.{micros:06}{zone} {short} postfix/{daemon}[{pid}]: {text}"),
+                    ));
+                };
+                let message_id = &m.message_id;
+                let smtpd = other("smtpd");
+                match m.uid {
+                    Some(uid) => line(
+                        "pickup",
+                        u64::from(pickup),
+                        format!("{queue}: uid={uid} from=<{from}>"),
+                    ),
+                    None => {
+                        line("smtpd", smtpd, "connect from localhost[127.0.0.1]".into());
+                        line(
+                            "smtpd",
+                            smtpd,
+                            format!("{queue}: client=localhost[127.0.0.1]"),
+                        );
+                    }
+                }
+                line(
+                    "cleanup",
+                    other("cleanup"),
+                    format!("{queue}: message-id={message_id}"),
+                );
+                let sender = if m.uid.is_some() {
+                    format!("{from}@{fqdn}")
+                } else {
+                    from.clone()
+                };
+                let n = recipients.len();
+                line(
+                    "qmgr",
+                    u64::from(qmgr),
+                    format!("{queue}: from=<{sender}>, size={size}, nrcpt={n} (queue active)"),
+                );
+                for (account, _) in &recipients {
+                    let original = if m.uid.is_some() {
+                        format!(", orig_to=<{account}>")
+                    } else {
+                        String::new()
+                    };
+                    line(
+                        "local",
+                        other("local"),
+                        format!(
+                            "{queue}: to=<{account}@{fqdn}>{original}, relay=local, delay=0.05, delays=0.03/0.01/0/0, dsn=2.0.0, status=sent (delivered to mailbox)"
+                        ),
+                    );
+                }
+                line("qmgr", u64::from(qmgr), format!("{queue}: removed"));
+                if m.uid.is_none() {
+                    line(
+                        "smtpd",
+                        smtpd,
+                        format!(
+                            "disconnect from localhost[127.0.0.1] ehlo=1 mail=1 rcpt={n} data=1 quit=1 commands={}",
+                            n + 4
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The mail spool of every account that has mail: the host's own messages and, on a mail
-/// server, the organisation's mail delivered to the account's owner.
+/// server, the organisation's mail delivered to the account's owner. The delivery agent's
+/// log is written from the same messages.
 pub(super) fn mail(b: &mut Builder<'_>, accounts: &Accounts) {
-    let exim = !b.layers.iter().any(|(id, _, _)| {
+    let postfix = b.layers.iter().any(|(id, _, _)| {
         b.image
             .layers
             .get(*id)
             .is_some_and(|l| l.packages.iter().any(|p| p.name == "postfix"))
     });
+    let exim = package_version(b, "exim4-daemon-light").map(|v| {
+        let v = v.split_once(':').map_or(v.as_str(), |(_, rest)| rest);
+        Transport::Exim(v.split('-').next().unwrap_or(v).to_owned())
+    });
+    let transport = match exim {
+        Some(exim) if !postfix => exim,
+        _ => Transport::Postfix,
+    };
     let now = b.now();
     let mail_gid = accounts.gid("mail").unwrap_or(8);
     let mut boxes: BTreeMap<String, Vec<Message>> = BTreeMap::new();
     for m in &b.system.mail {
         let at = m.at.unix_seconds();
         let from_uid = accounts.uid(&m.from).map_or(0, |u| u.uid);
-        let text = local_message(
+        let message = local_message(
             b,
-            exim,
+            &transport,
             at,
             &m.from,
             &m.account,
@@ -995,12 +1340,9 @@ pub(super) fn mail(b: &mut Builder<'_>, accounts: &Accounts) {
             &m.subject,
             &m.body,
         );
-        boxes
-            .entry(m.account.clone())
-            .or_default()
-            .push(Message { at, text });
+        boxes.entry(m.account.clone()).or_default().push(message);
     }
-    if b.host.role == HostRole::MailServer {
+    if b.host.role == HostRole::MailServer && postfix {
         organisation_mail(b, &mut boxes);
     }
     b.dir(
@@ -1010,6 +1352,11 @@ pub(super) fn mail(b: &mut Builder<'_>, accounts: &Accounts) {
         mail_gid,
         b.host.installed.unix_seconds(),
     );
+    let mode = match transport {
+        Transport::Exim(_) => 0o660,
+        Transport::Postfix => 0o600,
+    };
+    let mut delivered: Vec<(String, Message)> = Vec::new();
     for (account, mut messages) in boxes {
         let Some(user) = accounts.uid(&account) else {
             continue;
@@ -1028,12 +1375,51 @@ pub(super) fn mail(b: &mut Builder<'_>, accounts: &Accounts) {
             }
             first = i;
         }
-        for m in messages.iter().skip(first) {
+        for m in messages.into_iter().skip(first) {
             out.push_str(&m.text);
             last = m.at;
+            delivered.push((account.clone(), m));
         }
         let path = format!("/var/mail/{account}");
-        b.file(&path, 0o600, uid, mail_gid, last.min(now), out);
+        b.file(&path, mode, uid, mail_gid, last.min(now), out);
+    }
+    let lines = delivery_log(b, &transport, &delivered);
+    match transport {
+        Transport::Postfix => b.mail_log = lines,
+        Transport::Exim(_) => exim_log(b, accounts, lines),
+    }
+}
+
+/// `/var/log/exim4/mainlog` and the day before it, rotated daily as the captured rule says.
+fn exim_log(b: &mut Builder<'_>, accounts: &Accounts, mut lines: Vec<(i64, String)>) {
+    let Some(uid) = accounts.uid("Debian-exim").map(|u| u.uid) else {
+        return;
+    };
+    let gid = accounts.gid("adm").unwrap_or(4);
+    bounded(&mut lines);
+    let zone = &b.world.organisation.calendar.zone;
+    let installed = b.host.installed.unix_seconds();
+    let now = b.now();
+    let mut files = rotate(lines, 1, now, |at| {
+        local_days(at, zone.offset_minutes_at(at))
+    });
+    files.entry(0).or_insert((String::new(), installed));
+    for (age, (text, last)) in files {
+        let path = match age {
+            0 => "/var/log/exim4/mainlog",
+            1 => "/var/log/exim4/mainlog.1",
+            _ => continue,
+        };
+        b.file(path, 0o640, uid, gid, last.min(now), text);
+    }
+}
+
+/// Keeps the newest [`MAX_LOG_LINES`] of the lines, oldest first.
+fn bounded(lines: &mut Vec<(i64, String)>) {
+    lines.sort_by_key(|(at, _)| *at);
+    if lines.len() > MAX_LOG_LINES {
+        let cut = lines.len() - MAX_LOG_LINES;
+        lines.drain(..cut);
     }
 }
 
@@ -1046,18 +1432,31 @@ fn organisation_mail(b: &Builder<'_>, boxes: &mut BTreeMap<String, Vec<Message>>
         .iter()
         .filter_map(|a| Some((a.person.as_ref()?, a.name.as_str())))
         .collect();
+    let people: BTreeMap<&crate::model::PersonId, &crate::model::Person> =
+        world.people.iter().map(|p| (&p.id, p)).collect();
     let address = |party: &MailParty| -> Option<(String, String)> {
         match party {
-            MailParty::Person(id) => world
-                .people
-                .iter()
-                .find(|p| &p.id == id)
+            MailParty::Person(id) => people
+                .get(id)
                 .map(|p| (p.display_name.clone(), p.email.clone())),
             MailParty::External { name, address } => Some((name.clone(), address.clone())),
         }
     };
     let header = |s: &str| s.replace(['\r', '\n'], " ");
+    let mut deliveries = 0usize;
     for m in &world.content.messages {
+        // The accounts of this host among the recipients, each once.
+        let accounts: BTreeSet<&str> =
+            m.to.iter()
+                .chain(&m.cc)
+                .filter_map(|party| match party {
+                    MailParty::Person(id) => owners.get(id).copied(),
+                    MailParty::External { .. } => None,
+                })
+                .collect();
+        if accounts.is_empty() {
+            continue;
+        }
         let at = m.sent.unix_seconds();
         let Some((from_name, from_address)) = address(&m.from) else {
             continue;
@@ -1065,54 +1464,58 @@ fn organisation_mail(b: &Builder<'_>, boxes: &mut BTreeMap<String, Vec<Message>>
         let list = |parties: &[MailParty]| -> String {
             parties
                 .iter()
+                .take(MAX_HEADER_ADDRESSES)
                 .filter_map(address)
                 .map(|(n, a)| format!("{} <{a}>", header(&n)))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        for party in m.to.iter().chain(&m.cc) {
-            let MailParty::Person(id) = party else {
-                continue;
-            };
-            let Some(account) = owners.get(id) else {
-                continue;
-            };
+        let to = list(&m.to);
+        let cc = list(&m.cc);
+        let cc = if cc.is_empty() {
+            String::new()
+        } else {
+            format!("Cc: {cc}\n")
+        };
+        for account in accounts {
+            if deliveries >= MAX_LOG_LINES {
+                return;
+            }
+            deliveries += 1;
             let date = rfc5322(b, at);
+            // One message has one identifier, whoever gets it.
             let queue: String = (0..11)
                 .map(|i| {
-                    let n = stable(&[&m.message_id, account, &i.to_string()], 16);
+                    let n = stable(&[&m.message_id, &i.to_string()], 16);
                     char::from_digit(u32::try_from(n).unwrap_or(0), 16)
                         .unwrap_or('0')
                         .to_ascii_uppercase()
                 })
                 .collect();
-            let client = from_address.split('@').next_back().unwrap_or("localhost");
-            let cc = list(&m.cc);
-            let cc = if cc.is_empty() {
-                String::new()
-            } else {
-                format!("Cc: {cc}\n")
-            };
             let text = format!(
                 "From {from_address}  {asctime}\nReturn-Path: <{from_address}>\n\
                  X-Original-To: {account}\nDelivered-To: {account}@{fqdn}\n\
-                 Received: from {client} ({client} [127.0.0.1])\n\
+                 Received: from localhost (localhost [127.0.0.1])\n\
                  \tby {fqdn} (Postfix) with ESMTP id {queue}\n\
                  \tfor <{account}@{fqdn}>; {date}\n\
-                 Subject: {subject}\nMessage-ID: <{message_id}>\nDate: {date}\n\
+                 Subject: {subject}\nMessage-ID: {message_id}\nDate: {date}\n\
                  From: {from_name} <{from_address}>\nTo: {to}\n{cc}\n{body}\n\n",
                 asctime = asctime(b, at),
                 fqdn = b.host.fqdn,
                 subject = header(&m.subject),
                 message_id = header(&m.message_id),
                 from_name = header(&from_name),
-                to = list(&m.to),
+                to = to,
                 body = mbox_body(&m.body),
             );
-            boxes
-                .entry((*account).to_owned())
-                .or_default()
-                .push(Message { at, text });
+            boxes.entry(account.to_owned()).or_default().push(Message {
+                at,
+                text,
+                queue,
+                from: header(&from_address),
+                uid: None,
+                message_id: header(&m.message_id),
+            });
         }
     }
 }
@@ -1146,6 +1549,9 @@ pub(super) fn logs(b: &mut Builder<'_>) {
         // Lines of this stream and of the streams its file also holds, each in its format.
         let mut lines: Vec<(i64, String)> = Vec::new();
         for source in std::iter::once(&stream.id).chain(&stream.includes) {
+            if streams.iter().any(|s| &s.id == source && s.name == "mail") {
+                lines.extend(b.mail_log.iter().cloned());
+            }
             let Some(layout) = streams
                 .iter()
                 .find(|s| &s.id == source)
@@ -1162,11 +1568,7 @@ pub(super) fn logs(b: &mut Builder<'_>) {
                 ));
             }
         }
-        lines.sort_by_key(|(at, _)| *at);
-        if lines.len() > MAX_LOG_LINES {
-            let cut = lines.len() - MAX_LOG_LINES;
-            lines.drain(..cut);
-        }
+        bounded(&mut lines);
         let period = i64::from(stream.rotation_days.max(1));
         let mut files = rotate(lines, period, now, |at| {
             local_days(at, zone.offset_minutes_at(at))

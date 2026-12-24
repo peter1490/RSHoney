@@ -225,7 +225,12 @@ rotated, as with `notifempty`). A log descriptor without a path has no file of i
 lines reach the files whose descriptor `includes` it (the system log takes mariadb's and
 slapd's start lines that way), and `clock` formats the time a daemon writes inside its own
 message. Field templates of a log can also use `noepoch` and `revision`, the parts of the
-package version, and `boot_pid`, the process of one start. Paths that are not absolute and
+package version, `boot_pid`, the process of the stream's daemon since the newest start of the
+host, and `user8`, a login name padded as `sudo` writes it. The delivery lines of
+`mail.log` (Postfix) or `exim4/mainlog` (hosts whose Exim was not replaced) are not log
+entries of the world: `HostFs::of` writes them from the messages in the host's mailboxes. A
+package named after its version (the kernel) gets the name and files of each version the
+host has had, and keeps the older ones. Paths that are not absolute and
 normalised are left out, and at most 100 000 entries are built.
 
 Versions follow the runs: a package has the version that the history had on the date of the
@@ -320,7 +325,8 @@ addresses belong to a host on that side, PTR, MX, CNAME, NS and SRV targets reso
 a record, an alias stands alone, zones are the organisation's own), `HostFiles` (the built
 files of each lived-in host, at most 256 hosts: accounts, groups and shadow agree; every entry
 has a directory, a known owner and no future time; each added account has its home and mail;
-`dpkg` has the versions the host runs and each application its package; the log lines of
+`dpkg` has the versions the host runs and each application its package, and `dpkg.log` installs
+nothing before the date the history gives that version; the log lines of
 every lived-in host fall between its installation and the reference time, and boot messages
 agree with its last boot). One finding per rule and path (the most
 severe wins), capped by `CheckOptions::max_findings`.
@@ -373,6 +379,9 @@ application's package), run on 2026-12-24 on a 60-person world (seed 7, the host
 | slapd | 2680 | 0 | 0 of 2316 | 163 / 0 |
 | vsftpd | 2541 | 0 | 0 of 2202 | 152 / 19 |
 
+This run was made before the kernel history, the redis log's owner and the mail changes of
+the same day and was not repeated (on a host behind the newest point release the kernel
+paths now carry an older version's name, which the real lists will not have).
 A host with other versions is one or more point releases behind the pinned image. With the
 generated files applied, `pwck`, `grpck`, `dpkg -l`, `sshd -t` and `ifup --no-act` succeed on
 all nine, and so does the check of each daemon: `postfix check`, `testparm`, `apache2ctl
@@ -385,7 +394,10 @@ the files; nothing there shows that a generated history is likely.
 
 **Captured** (`catalogs/debian-13/PROVENANCE.md`): packages and versions, files with owners,
 modes, sizes and times, `/etc` text, users and groups, service banners, log line layouts.
-**Assumed**: the traffic mix, shell histories and home files, which role runs what,
+**Assumed**: the traffic mix (which requests, logins and `sudo` commands; the size of each
+access-log answer is Apache's captured one for `/`, the size of nginx's default page, or each
+server's captured one for a missing page), shell histories and home
+files, which role runs what,
 application uids,
 the `/etc/network/interfaces` stanzas and `resolv.conf`, `machine-id` form, the mbox and
 welcome mail, the boot lines' order within a minute, that IPv4 is preferred to unique-local
@@ -416,6 +428,21 @@ not measured. Substitute holidays are not modelled.
 - The version history has one point per point release, so a security upload between two
   point releases shows from the later one.
 - Logs of a captured host cover only `log_tail_days`; a quiet daemon's file can be empty.
+- Mail logs hold one delivery per message in a mailbox, SMTP ones as submitted from
+  localhost: no rejected clients, bounces or queue runs. `rsh-farm` writes logs from the
+  world's log entries, so its `mail.log` has the daemon's start only.
+- Kernels other than the captured one have its file names under their version, with its
+  file sizes. The `linux-image-amd64` metapackage is not listed.
+- A log line that is the same on every message of a kind (`delay=0.05`) stays so; `sudo`'s
+  terminal is not tied to an ssh session.
+- Weekly logs rotate on Thursdays (logrotate: Sunday); `dpkg.log` and apt's logs never
+  rotate, although their rules say monthly.
+- `dpkg.log` and apt's history have no removal (`Remove:`) or trigger lines, and `status` has
+  none of `Source`, `Replaces`, `Recommends`, `Suggests`, `Breaks`, `Conflicts`, `Homepage` or
+  the long description.
+- The two process numbers of a `vsftpd` session (`CONNECT`, `LOGIN`) are unrelated.
+- The checker has no rule for mail logs against mailboxes, daemon process numbers, the order
+  of a daemon's lines or log owners; `tests/debian.rs` asserts them on generated worlds.
 - DNS: no delegation, no public reverse zones; nothing here answers queries: an integration
   has to load the zones into a DNS decoy.
 - Network devices have no routing protocols, ACLs or port assignments.

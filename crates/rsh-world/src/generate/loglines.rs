@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use crate::calendar::{HOUR, MINUTE};
 use crate::catalog::{AccountClass, FollowUp, LogDescriptor, LogEventDescriptor, ScheduledEvent};
 use crate::error::WorldError;
-use crate::logfmt::{format_time, rfc3339_offset};
+use crate::logfmt::{boot_before, daemon_pid, format_time, rfc3339_offset};
 use crate::model::{Host, LogEntry, World};
 use crate::rng::Rng;
 use crate::text::Slots;
@@ -153,6 +153,7 @@ pub(super) fn moment(
         })
         .collect();
     let job = job_pid(&host.fqdn, at);
+    let daemon = daemon_pid(&host.fqdn, &extra.stream, boot_before(host, at));
     let ms = format!("{:03}", us / 1000);
     slots
         .set("us", format!("{us:06}"))
@@ -171,6 +172,8 @@ pub(super) fn moment(
         .set("size", rng.log_spread(2_000, 900).to_string())
         .set("tpid", job.to_string())
         .set("tpid2", job.saturating_add(2).to_string())
+        // The process of this stream's daemon, the same until the host starts again.
+        .set("boot_pid", daemon.to_string())
         .set("version", extra.version.clone())
         .set("build", extra.build.clone())
         // A Debian package version without its epoch, and its revision alone.
@@ -223,6 +226,8 @@ pub(super) fn login_slots(extra: &mut Extra, at: i64, slots: &mut Slots) -> bool
     };
     slots
         .set("user", login.name.clone())
+        // As sudo pads the name of its caller.
+        .set("user8", format!("{:>8}", login.name))
         .set("uid", login.uid.to_string());
     true
 }
@@ -241,7 +246,8 @@ pub(super) fn follow_ups(
     out: &mut Vec<LogEntry>,
 ) -> Result<(), WorldError> {
     let mut at = parent.at.unix_seconds();
-    let mut us = parent.fields.get("us").and_then(|v| v.parse::<u32>().ok());
+    let part = |key: &str| parent.fields.get(key).and_then(|v| v.parse::<u32>().ok());
+    let mut us = part("us").or_else(|| part("ms").map(|ms| ms.saturating_mul(1000)));
     let fields = parent.fields.clone();
     for f in follow.iter().take(MAX_CHAIN) {
         if !extra.rng.chance(f.permille) {
@@ -309,8 +315,10 @@ fn fixed_line(
         event: event.to_owned(),
         fields,
     };
+    // The line comes before those that follow it, also when they share its instant.
+    let at = out.len();
     follow_ups(ctx, w, host, extra, follow, &entry, &slots, to, out)?;
-    out.push(entry);
+    out.insert(at, entry);
     Ok(us)
 }
 
@@ -339,12 +347,6 @@ fn boot_lines(
     out: &mut Vec<LogEntry>,
 ) -> Result<(), WorldError> {
     for boot in boots(host, from, to) {
-        // The process that one daemon's start lines name.
-        let mut base = base.clone();
-        base.set(
-            "boot_pid",
-            job_pid(&format!("{}:{}", host.fqdn, extra.stream), boot).to_string(),
-        );
         let mut at = boot;
         let mut us = None;
         for (i, e) in events.iter().enumerate() {
@@ -360,7 +362,7 @@ fn boot_lines(
                 w,
                 host,
                 extra,
-                &base,
+                base,
                 &e.event,
                 &e.fields,
                 &e.follow,
