@@ -34,7 +34,7 @@ use crate::retention::RetentionPolicy;
 
 pub use clickhouse::ClickHouseEventStore;
 pub use columns::{ColumnInfo, ColumnOrigin, ColumnRef};
-pub use expiry::{RefMark, RefScope, RefSet, References, Spare};
+pub use expiry::{RefKind, RefMark, RefScope, RefSet, References, Spare};
 pub use ingest::{IngestError, IngestFailure, IngestStats, Ingester, Receipt};
 pub use memory::MemoryEventStore;
 pub use pivot::{SynFingerprint, SynMatch, TtlMatch};
@@ -415,6 +415,30 @@ pub trait EventStore: Send + Sync + 'static {
 
     /// Protects `references`: every delete whose mark is older than this call spares them.
     fn add_protected<'a>(&'a self, _references: &'a References) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async { no_retention() })
+    }
+
+    /// Which of `values` the set of `scope` names as `kind`. An error unless that set is whole
+    /// when it answers: a value that went missing must not read as one nobody names.
+    fn referenced<'a>(
+        &'a self,
+        _scope: &'a RefScope,
+        _kind: RefKind,
+        _values: &'a [String],
+    ) -> BoxFuture<'a, StoreResult<std::collections::BTreeSet<String>>> {
+        Box::pin(async { no_retention() })
+    }
+
+    /// The different values that the set of `scope` names as `kind`, in byte order, those
+    /// after `after` (`None`: from the first), at most `limit`. A page shorter than `limit` is
+    /// the last. An error as for [`Self::referenced`].
+    fn referenced_page<'a>(
+        &'a self,
+        _scope: &'a RefScope,
+        _kind: RefKind,
+        _after: Option<&'a str>,
+        _limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
         Box::pin(async { no_retention() })
     }
 

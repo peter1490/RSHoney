@@ -994,11 +994,136 @@ async fn erasure_documents(c: &Container) -> R<()> {
             ));
         }
     }
+    erasure_of_much(&state, env.as_ref(), &events).await?;
     let audit = state.verify_audit().await;
     state.close().await;
     let audit = audit.map_err(err("audit chain"))?;
     if audit.broken.is_some() || audit.checked == 0 {
         return Err(format!("audit chain: {audit:?}"));
+    }
+    Ok(())
+}
+
+/// A request that lists far more places than an audit record holds, with a field name of
+/// 70,000 bytes, and keyed documents in the same database: completed, with one record of it.
+async fn erasure_of_much(
+    state: &PgStateStore,
+    env: &dyn Env,
+    events: &rsh_store::events::MemoryEventStore,
+) -> R<()> {
+    use rsh_store::actor_state::{CasActorStateStore, PgActorStateStore};
+    use rsh_store::jobs::{Buckets, Jobs, MAX_LISTED};
+    use rsh_store::state::model::{ErasureRequest, ErasureStatus};
+    const ADDRESS: &str = "198.51.100.9";
+    let setting = |key: String, value| Setting {
+        id: Id::generate(env),
+        key,
+        value,
+    };
+    for i in 0..20 {
+        let value: serde_json::Map<String, serde_json::Value> = (0..70)
+            .map(|p| (format!("f{p:03}"), ADDRESS.into()))
+            .collect();
+        let row = setting(format!("api/many/{i:03}"), value.into());
+        state.create("a", &row).await.map_err(err("many"))?;
+    }
+    let long = serde_json::json!({ "outer": { ("k".repeat(70_000)): ADDRESS } });
+    state
+        .create("a", &setting("api/long/one".into(), long))
+        .await
+        .map_err(err("long"))?;
+
+    let actors = PgActorStateStore::from_state_store(state);
+    let documents = [
+        (
+            "rsh-workers/session/0000",
+            serde_json::json!({ "record": { "kind": "session", "body": { "summary": {
+                "session_id": "s-1", "source": { "ip": ADDRESS } } } } }),
+        ),
+        (
+            "rsh-workers/alert/0000",
+            serde_json::json!({ "record": { "kind": "alert", "body": {
+                "title": format!("scan from {ADDRESS}") } } }),
+        ),
+        (
+            "cluster_ops",
+            serde_json::json!({ "note": format!("block {ADDRESS}") }),
+        ),
+    ];
+    for (namespace, document) in &documents {
+        let value = serde_json::to_vec(document).map_err(err("document"))?;
+        actors
+            .compare_and_set(
+                namespace,
+                "much",
+                None,
+                value.into(),
+                Some(Duration::from_secs(86_400)),
+            )
+            .await
+            .map_err(err("keyed"))?;
+    }
+    let request = ErasureRequest {
+        id: Id::generate(env),
+        subject: format!("{ADDRESS}/32").parse().map_err(err("subject"))?,
+        requested_by: None,
+        reason: "data subject request".into(),
+        status: ErasureStatus::Pending,
+        report: serde_json::json!({}),
+        completed_at: None,
+    };
+    state.create("a", &request).await.map_err(err("request"))?;
+    let policy = Default::default();
+    let jobs = Jobs {
+        events,
+        state,
+        objects: Buckets::new().keyed(&actors),
+        policy: &policy,
+        actor: "system:retention",
+    };
+    let report = jobs.erase_source(request.id).await.map_err(err("erase"))?;
+    if report.more
+        || report.documents_listed.len() != MAX_LISTED
+        || report.documents_listed_total < 1_401
+        || !report.keyed_searched
+        || (report.keyed_deleted, report.keyed_rewritten) != (1, 1)
+    {
+        return Err(format!(
+            "listed {} of {}, keyed {} {} {}, more {}",
+            report.documents_listed.len(),
+            report.documents_listed_total,
+            report.keyed_searched,
+            report.keyed_deleted,
+            report.keyed_rewritten,
+            report.more
+        ));
+    }
+    let stored = state
+        .get::<ErasureRequest>(request.id)
+        .await
+        .map_err(err("get request"))?
+        .ok_or("no request")?
+        .record;
+    if stored.status != ErasureStatus::Completed {
+        return Err(format!("status {:?}", stored.status));
+    }
+    let id = request.id.to_string();
+    let mut after = 0;
+    let mut executed = Vec::new();
+    loop {
+        let page = state
+            .audit_records(after, 1_000)
+            .await
+            .map_err(err("audit"))?;
+        let Some(last) = page.last() else { break };
+        after = last.seq;
+        executed.extend(
+            page.into_iter()
+                .filter(|r| r.action == "erasure.execute" && r.subject_id == id),
+        );
+    }
+    if executed.len() != 1 || executed.iter().any(|r| r.details.len() > 64 * 1024) {
+        return Err(format!("{} records of the run", executed.len()));
     }
     Ok(())
 }

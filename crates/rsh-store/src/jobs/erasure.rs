@@ -17,11 +17,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::Jobs;
+use super::keyed::KeyedPosition;
+use super::names::Names;
 use super::notation::{
     canonical, in_network, names_network, rare_probes, redact_json, redact_opt, redact_string,
     text_probes,
 };
 use crate::error::{StoreError, StoreResult};
+use crate::events::RefKind;
 use crate::state::model::{ActorLink, Alert};
 use crate::state::table::snapshot;
 use crate::state::{
@@ -73,6 +76,8 @@ pub struct Resume {
     pub enrichment_updates: RowPosition,
     /// The documents, by table (`probe` 1: that table is done).
     pub documents: BTreeMap<String, PassPosition>,
+    /// The keyed documents.
+    pub keyed: KeyedPosition,
     /// The queued messages.
     pub outbox: OutboxPosition,
 }
@@ -175,16 +180,20 @@ pub(super) fn probe_addresses(net: &IpNet, known: &Known) -> (Vec<String>, bool)
     }
 }
 
+/// The sessions a row of `E` is of: a legal hold on one of them keeps it.
+pub(super) type SessionsOf<E> = dyn Fn(&E) -> Vec<String> + Sync;
+
 impl Jobs<'_> {
-    /// Purges the rows of `E` matching `conditions` except those `keep` spares, page by page:
-    /// one change set and one audit record per page. Goes on from `at` and examines about
-    /// `bound` rows; `kept` counts every row spared since `at` was new. Addresses of the
-    /// purged rows go into `known` (for the alert probes).
+    /// Purges the rows of `E` matching `conditions` except those of a session that `held`
+    /// names (the sessions of a row are what `of` gives), page by page: one change set and
+    /// one audit record per page. Goes on from `at` and examines about `bound` rows; `kept`
+    /// counts every row spared since `at` was new. Addresses of the purged rows go into
+    /// `known` (for the alert probes).
     pub(super) async fn erase_rows<E: Entity>(
         &self,
         conditions: Vec<Cond>,
         (verb, subject_kind, subject): (&str, &str, &str),
-        keep: &(dyn Fn(&E) -> bool + Sync),
+        (held, of): (&Names<'_>, &SessionsOf<E>),
         address: &(dyn Fn(&E) -> Option<IpAddr> + Sync),
         known: &mut Known,
         (at, bound): (&mut RowPosition, usize),
@@ -197,11 +206,13 @@ impl Jobs<'_> {
         let mut listed = 0usize;
         loop {
             let page = self.state.list::<E>(&q).await?;
+            let sessions = page.items.iter().flat_map(|v| of(&v.record)).collect();
+            let sessions = held.among(RefKind::Session, sessions).await?;
             let mut cs = ChangeSet::new(self.actor);
             for v in &page.items {
                 listed = listed.saturating_add(1);
                 at.after = Some(v.record.id().uuid());
-                if keep(&v.record) {
+                if of(&v.record).iter().any(|s| sessions.contains(s)) {
                     at.kept += 1;
                     continue;
                 }

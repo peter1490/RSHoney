@@ -23,6 +23,31 @@ pub struct References {
     pub sha256: BTreeSet<String>,
 }
 
+/// One of the four ways a case names events ([`References`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefKind {
+    /// Event identifiers.
+    EventId,
+    /// Store keys of events that have no identifier.
+    Key,
+    /// Sessions.
+    Session,
+    /// Digests of files.
+    Sha256,
+}
+
+impl RefKind {
+    /// The name the sets use.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            RefKind::EventId => "event_id",
+            RefKind::Key => "key",
+            RefKind::Session => "session",
+            RefKind::Sha256 => "sha256",
+        }
+    }
+}
+
 /// The kinds of references, with the column of the events table each one names.
 pub(crate) const REFERENCE_KINDS: [(&str, &str); 4] = [
     ("event_id", "event_id"),

@@ -5,7 +5,7 @@
 //! `insert_deduplication_token` derived from the batch, so a retried batch is written once
 //! (including into the materialised views).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +20,9 @@ use crate::config::{ClickHouseConfig, QueryLimits};
 use crate::error::{StoreError, StoreResult};
 use crate::events::NOT_WHOLE;
 use crate::events::columns::{ColumnOrigin, ColumnRef, canonical_ip, ip_to_v6};
-use crate::events::expiry::{REFERENCE_KINDS, RefMark, RefScope, RefSet, References, Spare};
+use crate::events::expiry::{
+    REFERENCE_KINDS, RefKind, RefMark, RefScope, RefSet, References, Spare,
+};
 use crate::events::query::{
     self, AggregateQuery, AggregateResult, ExportQuery, Filter, HistogramBucket, RAggregation,
     SearchPage, SearchQuery, StoredEvent, TailPage, TailQuery, TermBucket, TimeRange,
@@ -99,6 +101,8 @@ const PROTECTED_KEPT_MICROS: u64 = 24 * 3_600 * 1_000_000;
 const REFERENCES_PER_INSERT: usize = 20_000;
 /// The scope of what was protected beside the sets.
 const PROTECTED: &str = "protected";
+/// Values asked about in one query: each is a parameter of the request.
+const REFERENCES_PER_QUESTION: usize = 500;
 /// The kind of the row written after a set: its value is how many references the set has.
 const SEAL: &str = "seal";
 /// The pause between the two looks that must both find no delete. It is for a part a delete
@@ -889,6 +893,95 @@ impl ClickHouseEventStore {
         Ok(())
     }
 
+    /// Fails unless the set of `seal` is whole. Asked after a read of it: rows only leave a
+    /// set, so one that is whole afterwards was whole while it was read.
+    async fn whole(&self, scope: &str, seal: Seal) -> StoreResult<()> {
+        let mut b = Builder::new();
+        let name = b.string(scope);
+        let generation = b.param("UInt64", seal.generation.to_string());
+        let sql = b.finish(format!(
+            "SELECT count() FROM {} WHERE `scope` = {name} AND `generation` = {generation}",
+            self.references()
+        ));
+        if first_count(&self.select(&sql, &self.cfg.limits, 1, "references").await?) == seal.rows {
+            Ok(())
+        } else {
+            Err(StoreError::Unavailable(NOT_WHOLE.to_owned()))
+        }
+    }
+
+    /// The values of the first column of the rows of `sql`, at most `max`.
+    async fn values(&self, sql: &Sql, max: usize) -> StoreResult<Vec<String>> {
+        let limits = QueryLimits {
+            max_result_rows: u64::try_from(max).unwrap_or(u64::MAX),
+            ..self.cfg.limits
+        };
+        self.select(sql, &limits, max, "references")
+            .await?
+            .iter()
+            .map(|r| {
+                r.first()
+                    .and_then(Json::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| StoreError::Rejected("unreadable reference".into()))
+            })
+            .collect()
+    }
+
+    async fn referenced_in_set(
+        &self,
+        scope: &RefScope,
+        kind: RefKind,
+        values: &[String],
+    ) -> StoreResult<BTreeSet<String>> {
+        self.ensure_references().await?;
+        let name = scope.name();
+        let seal = self.seal(&name).await?;
+        let mut named = BTreeSet::new();
+        for chunk in values.chunks(REFERENCES_PER_QUESTION) {
+            let mut b = Builder::new();
+            let scope = b.string(&name);
+            let generation = b.param("UInt64", seal.generation.to_string());
+            let kind = b.string(kind.name());
+            let list: Vec<String> = chunk.iter().map(|v| b.string(v)).collect();
+            let sql = b.finish(format!(
+                "SELECT DISTINCT `value` FROM {} WHERE `scope` = {scope} AND \
+                 `generation` = {generation} AND `kind` = {kind} AND `value` IN ({})",
+                self.references(),
+                list.join(", ")
+            ));
+            named.extend(self.values(&sql, chunk.len()).await?);
+        }
+        self.whole(&name, seal).await?;
+        Ok(named)
+    }
+
+    async fn page_of_set(
+        &self,
+        scope: &RefScope,
+        kind: RefKind,
+        after: Option<&str>,
+        limit: usize,
+    ) -> StoreResult<Vec<String>> {
+        self.ensure_references().await?;
+        let name = scope.name();
+        let seal = self.seal(&name).await?;
+        let mut b = Builder::new();
+        let scope = b.string(&name);
+        let generation = b.param("UInt64", seal.generation.to_string());
+        let kind = b.string(kind.name());
+        let past = after.map_or_else(String::new, |a| format!(" AND `value` > {}", b.string(a)));
+        let most = b.param("UInt64", limit.to_string());
+        let sql = b.finish(format!(
+            "SELECT DISTINCT `value` FROM {} WHERE `scope` = {scope} AND \
+             `generation` = {generation} AND `kind` = {kind}{past} ORDER BY `value` LIMIT {most}",
+            self.references()
+        ));
+        let page = self.values(&sql, limit).await?;
+        self.whole(&name, seal).await?;
+        Ok(page)
+    }
+
     /// The condition under which `spare` names a row in none of the four ways. It is read when
     /// the statement runs, not when it is sent, and it fails, taking nothing, unless the set
     /// of `seal` is then whole. Each look at the references checks what itself has read, so
@@ -1601,6 +1694,25 @@ impl EventStore for ClickHouseEventStore {
             self.ensure_references().await?;
             self.insert_references(PROTECTED, references, None).await
         })
+    }
+
+    fn referenced<'a>(
+        &'a self,
+        scope: &'a RefScope,
+        kind: RefKind,
+        values: &'a [String],
+    ) -> BoxFuture<'a, StoreResult<BTreeSet<String>>> {
+        Box::pin(self.referenced_in_set(scope, kind, values))
+    }
+
+    fn referenced_page<'a>(
+        &'a self,
+        scope: &'a RefScope,
+        kind: RefKind,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+        Box::pin(self.page_of_set(scope, kind, after, limit))
     }
 
     fn drop_references<'a>(&'a self, scope: &'a RefScope) -> BoxFuture<'a, StoreResult<()>> {

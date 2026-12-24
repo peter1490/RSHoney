@@ -13,7 +13,7 @@ use rsh_core::{ExposureClass, Severity};
 use super::{
     CaptureExpiryReport, CredentialExpiryReport, DownsampleReport, ExpiryPreview, Jobs,
     MAX_RECORDS_PER_RUN, RollupPruned, Scope, Sink, before, ceil_day, days, erasure, floor_day,
-    min_timestamp, text,
+    min_timestamp, names, text,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::events::{
@@ -330,11 +330,9 @@ impl Jobs<'_> {
             .erase_rows::<CredentialRow>(
                 vec![Cond::Lt("observed_at".into(), SqlValue::Timestamp(cutoff))],
                 ("expire", "EventStore", "credentials"),
-                &|r| {
-                    r.session_id
-                        .as_ref()
-                        .is_some_and(|s| held.references.sessions.contains(s))
-                },
+                (&names::Names::Memory(&held.references), &|r| {
+                    r.session_id.iter().cloned().collect()
+                }),
                 &|_| None,
                 &mut ignored,
                 (&mut position, CREDENTIAL_ROWS_PER_STEP),

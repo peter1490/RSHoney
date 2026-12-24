@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 use crate::config::QueryLimits;
 use crate::error::{StoreError, StoreResult};
 use crate::events::columns::{ColumnRef, INSERTED_AT_COLUMN, KEY_COLUMN};
-use crate::events::expiry::{REFERENCE_KINDS, RefMark, RefScope, References, Spare};
+use crate::events::expiry::{REFERENCE_KINDS, RefKind, RefMark, RefScope, References, Spare};
 use crate::events::query::{
     self, AggregateQuery, AggregateResult, ExportQuery, HistogramBucket, Order, RAggregation,
     RFilter, SearchPage, SearchQuery, StoredEvent, TailPage, TailQuery, TermBucket, TimeRange,
@@ -831,6 +831,51 @@ impl EventStore for MemoryEventStore {
             let order = refs.order;
             refs.protected.push((order, references.clone()));
             Ok(())
+        })
+    }
+
+    fn referenced<'a>(
+        &'a self,
+        scope: &'a RefScope,
+        kind: RefKind,
+        values: &'a [String],
+    ) -> BoxFuture<'a, StoreResult<BTreeSet<String>>> {
+        Box::pin(async move {
+            let refs = self.references.read();
+            let set = refs
+                .sets
+                .get(&scope.name())
+                .ok_or_else(|| StoreError::Unavailable(NOT_WHOLE.to_owned()))?;
+            let named = set.of(kind.name());
+            Ok(values
+                .iter()
+                .filter(|v| named.is_some_and(|n| n.contains(v.as_str())))
+                .cloned()
+                .collect())
+        })
+    }
+
+    fn referenced_page<'a>(
+        &'a self,
+        scope: &'a RefScope,
+        kind: RefKind,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+        Box::pin(async move {
+            let refs = self.references.read();
+            let set = refs
+                .sets
+                .get(&scope.name())
+                .ok_or_else(|| StoreError::Unavailable(NOT_WHOLE.to_owned()))?;
+            Ok(set
+                .of(kind.name())
+                .into_iter()
+                .flatten()
+                .filter(|v| after.is_none_or(|a| v.as_str() > a))
+                .take(limit)
+                .cloned()
+                .collect())
         })
     }
 

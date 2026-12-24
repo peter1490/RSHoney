@@ -9,30 +9,92 @@
 //! manifest digest. Its files, which the row does name, are kept.
 
 use std::collections::BTreeSet;
+use std::ops::Bound;
 
 use rsh_core::Timestamp;
 use rsh_core::digest::Sha256Digest;
-use rsh_core::ids::{Id, kind::Session};
+use rsh_core::ids::{Id, kind::Alert as AlertKind, kind::Case, kind::Session};
 use uuid::Uuid;
 
-use super::super::{Jobs, Scope, Sink, before};
+use super::super::{CASES_PER_QUERY, Jobs, Scope, before};
 use super::{
     CHUNK, NewRecording, RECORDINGS_PER_STEP, UPLOAD_GRACE, register, severities_above_low,
 };
 use crate::error::StoreResult;
+use crate::state::model::{Alert, CaseItem, CaseItemKind};
 use crate::state::value::SqlField;
-use crate::state::{Cond, ListQuery, SessionRow, SqlValue, StateStoreExt};
+use crate::state::{AlertDetails, Cond, ListQuery, SessionRow, SqlValue, StateStoreExt};
 
-/// Where a walk over the sessions to register stands.
+/// Sessions remembered as looked at, so that one named twice is not looked at twice; the
+/// memory is emptied when full.
+const MAX_SEEN: usize = 100_000;
+
+/// Which part of what the cases name is being read.
+#[derive(Debug, Default)]
+enum Collect {
+    /// The cases are still to be listed.
+    #[default]
+    Cases,
+    /// Their items.
+    Items,
+    /// The alerts that name one of them.
+    Linked,
+    /// The alert details that name one of them.
+    Details,
+    /// The sessions the caller follows, after the one kept.
+    Followed(Option<String>),
+    /// Those above low severity.
+    Severity,
+}
+
+/// Where a walk over the sessions to register stands. What the cases name is read a page at
+/// a time and looked at as it comes: no more than one page, or one alert's sessions, waits.
 #[derive(Debug, Default)]
 pub(super) struct Registration {
-    /// The sessions of cases and those the caller follows, once collected.
-    named: Option<Vec<String>>,
-    next: usize,
+    collect: Collect,
+    cases: Vec<Id<Case>>,
+    /// The chunk of cases that is being read.
+    chunk: usize,
+    /// Sessions read and not yet looked at.
+    pending: BTreeSet<String>,
+    /// Alerts read and not yet followed to their sessions.
+    alerts: Vec<Id<AlertKind>>,
+    seen: BTreeSet<String>,
     after: Option<Uuid>,
     pub(super) done: bool,
     /// Sessions that are over and whose recording cannot be told.
     pub(super) unknown: BTreeSet<String>,
+}
+
+impl Registration {
+    fn wait(&mut self, session: String) {
+        if !self.seen.contains(&session) {
+            self.pending.insert(session);
+        }
+    }
+
+    /// Takes some of the waiting sessions.
+    fn take(&mut self, most: usize) -> Vec<String> {
+        let taken: Vec<String> = std::iter::from_fn(|| self.pending.pop_first())
+            .take(most)
+            .collect();
+        if self.seen.len().saturating_add(taken.len()) > MAX_SEEN {
+            self.seen.clear();
+        }
+        self.seen.extend(taken.iter().cloned());
+        taken
+    }
+
+    /// The next part of what is to be read, from the start of it.
+    fn then(&mut self, collect: Collect) {
+        self.collect = collect;
+        self.after = None;
+    }
+
+    /// The identifiers of the chunk of cases being read.
+    fn chunk_of_cases(&self) -> Option<&[Id<Case>]> {
+        self.cases.chunks(CASES_PER_QUERY).nth(self.chunk)
+    }
 }
 
 /// What looking at some sessions found.
@@ -169,8 +231,97 @@ impl Jobs<'_> {
         Ok(all)
     }
 
-    /// One step: a few sessions of cases and followed ones, then a page of those above low
-    /// severity recorded since registration began. Deletes nothing.
+    /// Reads one page of what the cases of `walk` name.
+    async fn collect_step(
+        &self,
+        walk: &mut Registration,
+        followed: &BTreeSet<String>,
+    ) -> StoreResult<()> {
+        let typed = |ids: &[Id<Case>]| ids.iter().map(|c| c.to_sql()).collect::<Vec<_>>();
+        let text = |ids: &[Id<Case>]| {
+            ids.iter()
+                .map(|c| SqlValue::Text(c.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let in_cases = |values: Vec<SqlValue>, after: Option<Uuid>| {
+            let mut q = ListQuery::new(self.state.limits().max_list_rows);
+            q.conditions = vec![Cond::In("case_id".into(), values)];
+            q.after = after;
+            q
+        };
+        match &walk.collect {
+            Collect::Cases => {
+                walk.cases = self.cases(Scope::Any).await?.into_iter().collect();
+                walk.then(Collect::Items);
+            }
+            Collect::Items => {
+                let Some(chunk) = walk.chunk_of_cases() else {
+                    walk.cases.clear();
+                    walk.then(Collect::Followed(None));
+                    return Ok(());
+                };
+                let q = in_cases(typed(chunk), walk.after);
+                let page = self.state.list::<CaseItem>(&q).await?;
+                for item in page.items {
+                    let i = item.record;
+                    match i.item_kind {
+                        CaseItemKind::Session => walk.wait(i.item_ref),
+                        CaseItemKind::Alert => {
+                            walk.alerts.extend(i.item_ref.parse::<Id<AlertKind>>().ok())
+                        }
+                        _ => {}
+                    }
+                }
+                match page.next {
+                    Some(n) => walk.after = Some(n),
+                    None => walk.then(Collect::Linked),
+                }
+            }
+            Collect::Linked => {
+                let q = in_cases(typed(walk.chunk_of_cases().unwrap_or_default()), walk.after);
+                let page = self.state.list::<Alert>(&q).await?;
+                walk.alerts.extend(page.items.iter().map(|a| a.record.id));
+                match page.next {
+                    Some(n) => walk.after = Some(n),
+                    None => walk.then(Collect::Details),
+                }
+            }
+            Collect::Details => {
+                let q = in_cases(text(walk.chunk_of_cases().unwrap_or_default()), walk.after);
+                let page = self.state.list::<AlertDetails>(&q).await?;
+                walk.alerts.extend(page.items.iter().map(|d| d.record.id));
+                match page.next {
+                    Some(n) => walk.after = Some(n),
+                    None => {
+                        walk.chunk = walk.chunk.saturating_add(1);
+                        walk.then(Collect::Items);
+                    }
+                }
+            }
+            Collect::Followed(after) => {
+                let from = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+                let step = usize::try_from(RECORDINGS_PER_STEP).unwrap_or(100);
+                let next: Vec<String> = followed
+                    .range::<str, _>((from, Bound::Unbounded))
+                    .take(step)
+                    .cloned()
+                    .collect();
+                match next.last().cloned() {
+                    Some(last) => {
+                        next.into_iter().for_each(|s| walk.wait(s));
+                        walk.collect = Collect::Followed(Some(last));
+                    }
+                    None => walk.then(Collect::Severity),
+                }
+            }
+            Collect::Severity => {}
+        }
+        Ok(())
+    }
+
+    /// One step: a few of the sessions that cases name and the caller follows, or a page of
+    /// what names them, then a page of those above low severity recorded since registration
+    /// began. Deletes nothing.
     pub(super) async fn register_sessions_step(
         &self,
         walk: &mut Registration,
@@ -180,21 +331,16 @@ impl Jobs<'_> {
         if walk.done {
             return Ok(BTreeSet::new());
         }
-        if walk.named.is_none() {
-            let mut named = self.refs(Scope::Any, Sink::Rows).await?.references.sessions;
-            named.extend(followed.iter().cloned());
-            walk.named = Some(named.into_iter().collect());
-        }
         let step = usize::try_from(RECORDINGS_PER_STEP).unwrap_or(100);
-        let chunk: Vec<String> = walk
-            .named
-            .iter()
-            .flatten()
-            .skip(walk.next)
-            .take(step)
-            .cloned()
-            .collect();
-        let looked = if chunk.is_empty() {
+        let severity = matches!(walk.collect, Collect::Severity);
+        let looked = if walk.pending.len() >= step || (severity && !walk.pending.is_empty()) {
+            let some = walk.take(step);
+            self.look_at_sessions(&some, since).await?
+        } else if let Some(alert) = walk.alerts.pop() {
+            let of_alert = self.alert_sessions(alert).await?.sessions;
+            of_alert.into_iter().for_each(|s| walk.wait(s));
+            Looked::default()
+        } else if severity {
             let mut q = ListQuery::new(self.page(RECORDINGS_PER_STEP));
             q.conditions = vec![
                 Cond::In("severity".into(), severities_above_low()),
@@ -210,8 +356,8 @@ impl Jobs<'_> {
             let rows = page.items.into_iter().map(|v| v.record).collect();
             self.look_at_rows(rows, since).await?
         } else {
-            walk.next = walk.next.saturating_add(chunk.len());
-            self.look_at_sessions(&chunk, since).await?
+            self.collect_step(walk, followed).await?;
+            Looked::default()
         };
         for session in looked.over {
             if walk.unknown.len() < super::MAX_RECORDS_PER_RUN {
@@ -219,5 +365,83 @@ impl Jobs<'_> {
             }
         }
         Ok(looked.files)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::sync::Arc;
+
+    use rsh_base::{Env, TestEnv};
+    use rsh_core::Severity;
+
+    use super::*;
+    use crate::config::QueryLimits;
+    use crate::events::MemoryEventStore;
+    use crate::jobs::Buckets;
+    use crate::retention::RetentionPolicy;
+    use crate::state::model::{Case, CaseStatus};
+    use crate::state::{MemoryStateStore, StateLimits, StateStoreExt};
+
+    /// The sessions of a case are read a page at a time: however many there are, those
+    /// waiting stay within a page and a step, and every one is looked at.
+    #[tokio::test]
+    async fn the_sessions_of_cases_are_not_collected_before_they_are_looked_at() {
+        let env = Arc::new(TestEnv::default());
+        let dyn_env: Arc<dyn Env> = env.clone();
+        let limits = StateLimits {
+            max_list_rows: 50,
+            ..StateLimits::default()
+        };
+        let state = MemoryStateStore::with_limits(dyn_env.clone(), limits);
+        let events = MemoryEventStore::new(dyn_env, QueryLimits::default(), 1_000);
+        let policy = RetentionPolicy::default();
+        let case = Case {
+            id: Id::generate(env.as_ref()),
+            title: "incident".into(),
+            status: CaseStatus::Open,
+            severity: Severity::High,
+            summary: None,
+            assignee: None,
+            legal_hold: false,
+            closed_at: None,
+            retain_until: None,
+        };
+        state.create("a", &case).await.unwrap();
+        for i in 0..430 {
+            let item = CaseItem {
+                id: Id::generate(env.as_ref()),
+                case_id: case.id,
+                item_kind: CaseItemKind::Session,
+                item_ref: format!("s-{i:04}"),
+                note: None,
+                sha256: None,
+                added_by: None,
+            };
+            state.create("a", &item).await.unwrap();
+        }
+        let jobs = Jobs {
+            events: &events,
+            state: &state,
+            objects: Buckets::new(),
+            policy: &policy,
+            actor: "system:retention",
+        };
+        let followed: BTreeSet<String> = (0..230).map(|i| format!("f-{i:04}")).collect();
+        let mut walk = Registration::default();
+        let step = usize::try_from(RECORDINGS_PER_STEP).unwrap();
+        let mut turns = 0;
+        while !walk.done {
+            jobs.register_sessions_step(&mut walk, &followed, Timestamp::now(env.as_ref()))
+                .await
+                .unwrap();
+            assert!(walk.pending.len() <= step + 50, "{}", walk.pending.len());
+            turns += 1;
+            assert!(turns < 200, "the walk does not end");
+        }
+        assert_eq!(walk.seen.len(), 660);
+        assert!(walk.pending.is_empty() && walk.alerts.is_empty());
     }
 }

@@ -10,16 +10,20 @@ use rsh_core::{Severity, Timestamp};
 use serde_json::json;
 
 use super::*;
+use crate::actor_state::{CasActorStateStore as _, MemoryCasActorStateStore};
 use crate::config::QueryLimits;
 use crate::events::MemoryEventStore;
 use crate::jobs::{Buckets, ErasureReport};
 use crate::objects::MemoryObjects;
 use crate::retention::RetentionPolicy;
+use crate::state::audit::MAX_AUDIT_DETAILS;
 use crate::state::model::{
     ApprovalStatus, CampaignStatus, CaseStatus, ErasureRequest, ErasureStatus, Persona,
     ProfileStatus, ProfileVersion, RuleKind, User, UserId, kind,
 };
-use crate::state::{ChangeSet, MemoryStateStore, OutboxInput, StateLimits, StateStore};
+use crate::state::{
+    AuditRecord, ChangeSet, MemoryStateStore, OutboxInput, StateLimits, StateStore,
+};
 
 const ADDRESS: &str = "203.0.113.5";
 
@@ -28,6 +32,7 @@ struct World {
     events: MemoryEventStore,
     state: MemoryStateStore,
     objects: MemoryObjects,
+    keyed: MemoryCasActorStateStore,
     policy: RetentionPolicy,
 }
 
@@ -42,7 +47,8 @@ impl World {
         Self {
             events: MemoryEventStore::new(dyn_env.clone(), QueryLimits::default(), 1_000),
             state: MemoryStateStore::with_limits(dyn_env.clone(), limits),
-            objects: MemoryObjects::new(dyn_env),
+            objects: MemoryObjects::new(dyn_env.clone()),
+            keyed: MemoryCasActorStateStore::new(dyn_env),
             policy: RetentionPolicy::default(),
             env,
         }
@@ -60,7 +66,9 @@ impl World {
         Jobs {
             events: &self.events,
             state: &self.state,
-            objects: Buckets::new().with(ObjectKind::Artifact, &self.objects),
+            objects: Buckets::new()
+                .with(ObjectKind::Artifact, &self.objects)
+                .keyed(&self.keyed),
             policy: &self.policy,
             actor: "system:retention",
         }
@@ -140,6 +148,24 @@ impl World {
         };
         self.create(&request).await;
         request.id
+    }
+
+    /// Every audit record of `action`.
+    async fn audited(&self, action: &str) -> Vec<AuditRecord> {
+        let mut after = 0;
+        let mut out = Vec::new();
+        loop {
+            let page = self.state.audit_records(after, 1_000).await.unwrap();
+            let Some(last) = page.last() else {
+                return out;
+            };
+            after = last.seq;
+            out.extend(page.into_iter().filter(|r| r.action == action));
+        }
+    }
+
+    async fn status(&self, request: Id<<ErasureRequest as Entity>::Kind>) -> ErasureStatus {
+        self.read::<ErasureRequest>(request).await.status
     }
 
     /// Runs the request `bound` rows at a time until it completes; the last report.
@@ -679,4 +705,442 @@ async fn persona_profile_and_queued_text_is_rewritten() {
         listed(&report, "personas", "descriptor/banner"),
         [ListedWhy::Value]
     );
+}
+
+/// `n` settings, each with `places` values naming the address.
+async fn many_places(w: &World, n: usize, places: usize) -> Vec<Setting> {
+    let mut out = Vec::new();
+    for i in 0..n {
+        let value: serde_json::Map<String, serde_json::Value> = (0..places)
+            .map(|p| (format!("f{p:03}"), json!(ADDRESS)))
+            .collect();
+        out.push(w.setting(&format!("api/thing/{i:03}"), value.into()).await);
+    }
+    out
+}
+
+/// The request's own record: completed, one audit record of it, the chain whole, and that
+/// record small whatever was found.
+async fn completed_once(w: &World, request: Id<<ErasureRequest as Entity>::Kind>) {
+    assert_eq!(w.status(request).await, ErasureStatus::Completed);
+    let records = w.audited("erasure.execute").await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert!(records[0].details.len() <= MAX_AUDIT_DETAILS);
+    let details: serde_json::Value = serde_json::from_str(&records[0].details).unwrap();
+    assert!(details.get("documents_listed").is_none(), "{details}");
+    assert!(details.get("resume").is_none());
+    assert!(w.audited("erasure.failed").await.is_empty());
+    w.state.verify_audit().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_report_that_lists_much_still_completes() {
+    let w = World::new();
+    many_places(&w, 20, 70).await;
+    let request = w.request().await;
+
+    let report = w.jobs().erase_source(request).await.unwrap();
+
+    assert_eq!(report.documents_listed.len(), MAX_LISTED);
+    assert_eq!(report.documents_listed_total, 1_400);
+    completed_once(&w, request).await;
+    let stored: ErasureRequest = w.read(request).await;
+    assert_eq!(stored.report["documents_listed_total"], 1_400);
+    assert_eq!(
+        stored.report["documents_listed"].as_array().map(Vec::len),
+        Some(MAX_LISTED),
+        "the request keeps the list"
+    );
+}
+
+#[tokio::test]
+async fn a_long_field_name_is_cut_at_a_step_and_does_not_stop_the_run() {
+    let w = World::new();
+    let long = "k".repeat(70_000);
+    w.setting(
+        "api/thing/long",
+        json!({ "outer": { long.as_str(): ADDRESS } }),
+    )
+    .await;
+    let request = w.request().await;
+
+    let report = w.jobs().erase_source(request).await.unwrap();
+
+    let fields: Vec<&str> = report
+        .documents_listed
+        .iter()
+        .map(|l| l.field.as_str())
+        .collect();
+    assert_eq!(fields, ["value/outer/…"]);
+    completed_once(&w, request).await;
+}
+
+#[test]
+fn a_path_is_cut_at_whole_steps() {
+    assert_eq!(short_path("value/a/b"), "value/a/b");
+    let long = format!("value/{}/{}", "a".repeat(200), "b".repeat(200));
+    assert_eq!(short_path(&long), format!("value/{}/…", "a".repeat(200)));
+    assert_eq!(short_path(&"z".repeat(1_000)), "…");
+    assert!(short_path(&"é/".repeat(500)).len() <= MAX_LISTED_FIELD);
+}
+
+#[test]
+fn the_list_of_places_is_bounded_as_it_grows() {
+    let place = |i: usize| ListedReference {
+        table: "t".into(),
+        id: format!("{i:06}"),
+        field: "f".into(),
+        why: ListedWhy::Value,
+    };
+    let mut listing = Listing::default();
+    for i in 0..MAX_LISTED * 3 {
+        listing.add(place(i));
+        listing.add(place(0));
+    }
+    listing.count(5);
+    assert_eq!(listing.total(), MAX_LISTED as u64 * 3 + 5);
+    assert_eq!(listing.into_places().len(), MAX_LISTED);
+}
+
+#[tokio::test]
+async fn running_a_completed_request_again_starts_its_list_anew() {
+    let w = World::new();
+    let settings = many_places(&w, 3, 70).await;
+    let request = w.request().await;
+    let first = w.jobs().erase_source(request).await.unwrap();
+    assert_eq!(first.documents_listed_total, 210);
+
+    // One of them no longer names the address.
+    let current = w
+        .state
+        .get::<Setting>(settings[0].id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut quiet = current.record.clone();
+    quiet.value = json!({});
+    w.state
+        .update("a", &quiet, current.meta.revision)
+        .await
+        .unwrap();
+    let again = w.jobs().erase_source(request).await.unwrap();
+
+    assert_eq!(again.documents_listed_total, 140);
+    let gone = settings[0].id.to_string();
+    assert!(again.documents_listed.iter().all(|l| l.id != gone));
+}
+
+#[tokio::test]
+async fn an_approval_of_a_held_case_is_listed_not_rewritten() {
+    let w = World::new();
+    let analyst = w.user("analyst").await;
+    let held = w.case("incident", true).await;
+    let approval = |subject: String, payload: serde_json::Value| Approval {
+        id: w.id(),
+        action: "case.close".into(),
+        subject,
+        reason: format!("callback to {ADDRESS} seen"),
+        requested_by: analyst,
+        status: ApprovalStatus::Pending,
+        decided_by: None,
+        decided_at: None,
+        expires_at: w.now(),
+        payload,
+    };
+    let by_subject = approval(format!("case:{}", held.id), json!({}));
+    let by_payload = approval("elsewhere".into(), json!({ "case": held.id.to_string() }));
+    let other = approval("elsewhere".into(), json!({}));
+    for a in [&by_subject, &by_payload, &other] {
+        w.create(a).await;
+    }
+
+    let (_, report) = w.finish(1_000).await;
+
+    for a in [&by_subject, &by_payload] {
+        assert_eq!(w.read::<Approval>(a.id).await.reason, a.reason);
+        let why: Vec<_> = report
+            .documents_listed
+            .iter()
+            .filter(|l| l.id == a.id.to_string() && l.field == "reason")
+            .map(|l| l.why)
+            .collect();
+        assert_eq!(why, [ListedWhy::LegalHold]);
+    }
+    assert_eq!(
+        w.read::<Approval>(other.id).await.reason,
+        "callback to [erased] seen"
+    );
+}
+
+/// The keyed documents as the pipeline writes them: an envelope around the tagged record.
+/// Written from the writer's code (rsh-workers), not captured from a run.
+async fn doc(w: &World, kind: &str, key: &str, body: serde_json::Value) -> (String, String) {
+    let namespace = format!("rsh-workers/{kind}/0000");
+    let envelope = json!({
+        "format": "rsh-workers/doc/1",
+        "kind": kind,
+        "entity": key,
+        "key": key,
+        "record": { "kind": kind, "body": body },
+    });
+    keyed_put(w, &namespace, key, &serde_json::to_vec(&envelope).unwrap()).await;
+    (namespace, key.to_owned())
+}
+
+async fn keyed_put(w: &World, namespace: &str, key: &str, value: &[u8]) {
+    w.keyed
+        .compare_and_set(
+            namespace,
+            key,
+            None,
+            Bytes::copy_from_slice(value),
+            Some(std::time::Duration::from_secs(86_400)),
+        )
+        .await
+        .unwrap();
+}
+
+async fn keyed_get(w: &World, at: &(String, String)) -> Option<serde_json::Value> {
+    let entry = w.keyed.get_entry(&at.0, &at.1).await.unwrap()?;
+    Some(serde_json::from_slice(&entry.value).unwrap())
+}
+
+#[tokio::test]
+async fn keyed_documents_of_the_source_are_removed_rewritten_or_listed() {
+    let w = World::new();
+    let held = w.case("incident", true).await;
+    let item = CaseItem {
+        id: w.id(),
+        case_id: held.id,
+        item_kind: CaseItemKind::Session,
+        item_ref: "ses-held".into(),
+        note: None,
+        sha256: None,
+        added_by: None,
+    };
+    w.create(&item).await;
+    // Enough further sessions that the set of held ones leaves memory.
+    for i in 0..6 {
+        let mut more = item.clone();
+        more.id = w.id();
+        more.item_ref = format!("ses-more-{i}");
+        w.create(&more).await;
+    }
+
+    let summary = |session: &str, ip: &str| {
+        json!({ "phase": "closed", "summary": {
+            "session_id": session, "source": { "ip": ip, "port": 4444 },
+            "paths": ["/"], "usernames": ["root"],
+        }})
+    };
+    // The source's own records.
+    let gone = [
+        doc(&w, "session", "a1", summary("ses-1", ADDRESS)).await,
+        doc(
+            &w,
+            "visit",
+            "a2",
+            json!({ "visit_id": "v1", "source_ip": ADDRESS, "sessions": ["ses-1"] }),
+        )
+        .await,
+        doc(
+            &w,
+            "finding",
+            "a3",
+            json!({ "subject": { "source_ip": ADDRESS, "session_id": "ses-1" } }),
+        )
+        .await,
+        doc(
+            &w,
+            "token_trip",
+            "a4",
+            json!({ "observed": { "source_ip": ADDRESS, "session_id": null } }),
+        )
+        .await,
+        doc(
+            &w,
+            "enrichment_update",
+            "a5",
+            json!({ "source_ip": ADDRESS, "session_id": "ses-1", "changed": [] }),
+        )
+        .await,
+        doc(
+            &w,
+            "credential",
+            "a6",
+            json!({ "context": { "source_ip": ADDRESS, "session_id": "ses-1" } }),
+        )
+        .await,
+        doc(
+            &w,
+            "link",
+            "a7",
+            json!({ "link_type": "same_key", "from": format!("source:{ADDRESS}"), "to": "actor:1" }),
+        )
+        .await,
+    ];
+    let refused = {
+        let namespace = "rsh-workers/rejected_event/0000".to_owned();
+        let envelope = json!({ "kind": "rejected_event", "key": "a8", "record": {
+            "key": "a8", "reason": "too large",
+            "event": { "event": { "id": "evt-9" }, "source": { "ip": ADDRESS } },
+        }});
+        keyed_put(
+            &w,
+            &namespace,
+            "a8",
+            &serde_json::to_vec(&envelope).unwrap(),
+        )
+        .await;
+        (namespace, "a8".to_owned())
+    };
+    // Kept by the hold.
+    let kept = doc(&w, "session", "b1", summary("ses-held", ADDRESS)).await;
+    let kept_more = doc(&w, "session", "b2", summary("ses-more-5", ADDRESS)).await;
+    // Rewritten.
+    let alert = doc(
+        &w,
+        "alert",
+        "c1",
+        json!({ "rule": "r", "title": format!("scan from {ADDRESS}"), "sessions": ["ses-1"],
+                "sources": [ADDRESS, "198.51.100.7"], "sessions_cut": false, "sessions_total": 1 }),
+    )
+    .await;
+    // Listed: another source's record that mentions the address, a document of the platform,
+    // a value that is not JSON, and a key that says it.
+    let mention = {
+        let mut body = summary("ses-2", "198.51.100.7");
+        body["summary"]["usernames"] = json!([ADDRESS]);
+        doc(&w, "session", "d1", body).await
+    };
+    keyed_put(
+        &w,
+        "cluster_ops",
+        "op-1",
+        json!({ "note": format!("block {ADDRESS}") })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    keyed_put(&w, "working", "raw", format!("last {ADDRESS}").as_bytes()).await;
+    keyed_put(&w, "working", &format!("ip:{ADDRESS}"), b"{}").await;
+    // Nothing to do with it.
+    let other = doc(&w, "session", "e1", summary("ses-3", "198.51.100.7")).await;
+
+    let (runs, report) = w.finish(3).await;
+
+    assert!(
+        runs.len() > 3,
+        "the pass goes on across runs: {}",
+        runs.len()
+    );
+    let total = |f: fn(&ErasureReport) -> u64| runs.iter().map(f).sum::<u64>();
+    assert!(report.keyed_searched);
+    assert_eq!(total(|r| r.keyed_deleted), 8);
+    assert_eq!(total(|r| r.keyed_held), 2);
+    assert_eq!(total(|r| r.keyed_rewritten), 1);
+    for at in gone.iter().chain([&refused]) {
+        assert_eq!(keyed_get(&w, at).await, None, "{at:?}");
+    }
+    for at in [&kept, &kept_more, &mention, &other] {
+        assert!(keyed_get(&w, at).await.is_some(), "{at:?}");
+    }
+    let rewritten = keyed_get(&w, &alert).await.unwrap();
+    assert_eq!(rewritten["record"]["body"]["title"], "scan from [erased]");
+    assert_eq!(
+        rewritten["record"]["body"]["sources"],
+        json!(["198.51.100.7"])
+    );
+    assert_eq!(rewritten["record"]["body"]["sessions_cut"], false);
+
+    let in_table: Vec<&ListedReference> = report
+        .documents_listed
+        .iter()
+        .filter(|l| l.table == "actor_state")
+        .collect();
+    let why = |id: &str| -> Vec<ListedWhy> {
+        in_table
+            .iter()
+            .filter(|l| l.id == id)
+            .map(|l| l.why)
+            .collect()
+    };
+    assert_eq!(why("rsh-workers/session/0000/b1"), [ListedWhy::LegalHold]);
+    assert_eq!(why("rsh-workers/session/0000/b2"), [ListedWhy::LegalHold]);
+    assert_eq!(why("rsh-workers/session/0000/d1"), [ListedWhy::Value]);
+    assert_eq!(why("cluster_ops/op-1"), [ListedWhy::Value]);
+    assert_eq!(why("working/raw"), [ListedWhy::Value]);
+    assert_eq!(why("working/ip:[erased]"), [ListedWhy::Value]);
+    assert!(
+        in_table
+            .iter()
+            .all(|l| !l.id.contains(ADDRESS) && !l.field.contains(ADDRESS))
+    );
+    // Neither the report nor the position it keeps says the address.
+    let stored: ErasureRequest = {
+        let records = w.audited("actor_state.erase").await;
+        assert!(!records.is_empty());
+        assert!(records.iter().all(|r| !r.details.contains(ADDRESS)));
+        let request = w
+            .state
+            .list_all::<ErasureRequest>(Vec::new(), 10)
+            .await
+            .unwrap();
+        request.into_iter().next().unwrap().record
+    };
+    let mut report = stored.report;
+    report.as_object_mut().unwrap().remove("subject");
+    assert!(!report.to_string().contains(ADDRESS), "{report}");
+}
+
+#[tokio::test]
+async fn without_the_keyed_store_the_report_says_so() {
+    let w = World::new();
+    let at = doc(
+        &w,
+        "session",
+        "a1",
+        json!({ "summary": { "source": { "ip": ADDRESS } } }),
+    )
+    .await;
+    let jobs = Jobs {
+        objects: Buckets::new().with(ObjectKind::Artifact, &w.objects),
+        ..w.jobs()
+    };
+    let report = jobs.erase_source(w.request().await).await.unwrap();
+    assert!(!report.keyed_searched);
+    assert!(keyed_get(&w, &at).await.is_some());
+}
+
+/// A failed run is recorded on the request as it stands, not as it was read; one that
+/// another run completed meanwhile stays completed.
+#[tokio::test]
+async fn a_failed_run_is_recorded_on_a_request_that_changed_meanwhile() {
+    let w = World::new();
+    for completed in [false, true] {
+        let id = w.request().await;
+        let read = w.state.get::<ErasureRequest>(id).await.unwrap().unwrap();
+        let mut changed = read.record.clone();
+        changed.reason = "looked at".into();
+        if completed {
+            changed.status = ErasureStatus::Completed;
+        }
+        w.state
+            .update("a", &changed, read.meta.revision)
+            .await
+            .unwrap();
+        let why = crate::error::StoreError::Unavailable("the store went".into());
+        w.jobs().not_finished(&read, &why).await;
+        let now: ErasureRequest = w.read(id).await;
+        assert_eq!(now.reason, "looked at");
+        if completed {
+            assert_eq!(now.status, ErasureStatus::Completed);
+        } else {
+            assert_eq!(now.status, ErasureStatus::Failed);
+            let error = now.report["error"].as_str().unwrap();
+            assert!(error.contains("the store went"), "{error}");
+        }
+    }
+    assert_eq!(w.audited("erasure.failed").await.len(), 2);
+    w.state.verify_audit().await.unwrap();
 }

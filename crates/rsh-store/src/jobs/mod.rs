@@ -35,7 +35,7 @@
 //! | [`Jobs::expire_captures`] | deletes captures older than `captures_days` unless flagged, on legal hold, referred to by a case or above low severity |
 //! | [`Jobs::expiry_preview`] | counts what the three jobs above would delete now |
 //! | [`Jobs::protect_case`] | protects what a case refers to from the deletes under way |
-//! | [`Jobs::erase_source`] | executes an [`ErasureRequest`]: events, source roll-ups, objects, honeytoken trips, the pipeline and intake rows (sessions, visits, findings, source links, cluster memberships, credential records, enrichment updates) of an address block, except case evidence under legal hold; rewrites alert rows, alert details and their history snapshots so they no longer name an erased address; rewrites the prose of documents and the queued messages, and lists what a person has to decide |
+//! | [`Jobs::erase_source`] | executes an [`ErasureRequest`]: events, source roll-ups, objects, honeytoken trips, the pipeline and intake rows (sessions, visits, findings, source links, cluster memberships, credential records, enrichment updates) of an address block, except case evidence under legal hold; rewrites alert rows, alert details and their history snapshots so they no longer name an erased address; rewrites the prose of documents and the queued messages, removes the keyed documents of the address (given their store, [`Buckets::keyed`]), and lists what a person has to decide |
 //! | [`Jobs::set_case_legal_hold`] | sets or releases a case's legal hold and propagates it to the objects it references (state flag and S3 object lock) |
 //!
 //! The first three are also available one step at a time ([`Jobs::expired_days`],
@@ -54,14 +54,16 @@ use rsh_core::event::FlatValue;
 use rsh_core::ids::Id;
 use serde::Serialize;
 
+use crate::actor_state::CasActorStateStore;
 use crate::error::{StoreError, StoreResult};
 use crate::events::query::{max_timestamp, min_timestamp};
 use crate::events::{
     AggregateQuery, AggregateResult, Aggregation, DeleteRequest, DimFilter, EventStore, Filter,
-    RefScope, RefSet, References, Rollup, Spare, TimeRange,
+    RefKind, RefScope, RefSet, References, Rollup, Spare, TimeRange,
 };
 use crate::objects::{ObjectKind, ObjectStoreExt};
 use crate::retention::RetentionPolicy;
+use crate::state::audit::{MAX_AUDIT_DETAILS, canonical_json};
 use crate::state::model::{
     Alert, Case, CaseItem, CaseItemKind, CaseStatus, ErasureRequest, ErasureStatus, ObjectRecord,
     TokenTrip, kind,
@@ -75,6 +77,8 @@ use crate::state::{
 mod documents;
 mod erasure;
 mod expiry;
+mod keyed;
+mod names;
 mod notation;
 mod recordings;
 #[cfg(test)]
@@ -93,7 +97,7 @@ pub use recordings::{
 };
 pub use sessions::{AlertSessions, MAX_ALERT_SESSIONS, UNRECORDED_CUT, alert_key_digest};
 
-pub use documents::{ListedReference, ListedWhy, MAX_LISTED};
+pub use documents::{ListedReference, ListedWhy, MAX_LISTED, MAX_LISTED_FIELD};
 pub use erasure::{OutboxPosition, PassPosition, Resume, RowPosition};
 pub use notation::{ERASED, in_network, names_network, redact_addresses, redact_json};
 
@@ -109,6 +113,8 @@ pub struct Buckets<'a> {
     stores: Vec<(ObjectKind, &'a dyn ObjectStoreExt)>,
     /// How the manifests of recordings in the captures store are read.
     manifests: Option<&'a dyn ManifestReader>,
+    /// The keyed documents (table `actor_state`).
+    keyed: Option<&'a dyn CasActorStateStore>,
 }
 
 impl<'a> Buckets<'a> {
@@ -128,6 +134,13 @@ impl<'a> Buckets<'a> {
     /// the jobs know nothing of recordings: they neither expire nor mark them.
     pub fn reading(mut self, manifests: &'a dyn ManifestReader) -> Self {
         self.manifests = Some(manifests);
+        self
+    }
+
+    /// Gives the keyed documents, so that an erasure removes what they keep of the source
+    /// ([`ErasureReport::keyed_searched`]).
+    pub fn keyed(mut self, store: &'a dyn CasActorStateStore) -> Self {
+        self.keyed = Some(store);
         self
     }
 
@@ -311,13 +324,24 @@ pub struct ErasureReport {
     /// History snapshots of those rows rewritten.
     pub document_history_rewritten: u64,
     /// Places that still name the network and were left for a person: values a program
-    /// reads, what a legal hold or a seal keeps, rendered files. Over all the runs of the
-    /// request, at most [`MAX_LISTED`]; never the address.
+    /// reads, what a legal hold or a seal keeps, rendered files, keyed documents. Over all the
+    /// runs of the request, at most [`MAX_LISTED`]; never the address.
     pub documents_listed: Vec<ListedReference>,
     /// How many places there are, also past [`MAX_LISTED`].
     pub documents_listed_total: u64,
     /// Queued messages (the outbox) rewritten to stop naming the network.
     pub outbox_rewritten: u64,
+    /// The keyed documents (table `actor_state`: what the pipeline keeps of sessions, visits,
+    /// findings, credentials and alerts, and the platform's own) were looked at: only with the
+    /// store of [`Buckets::keyed`]. Without it, `completed` says nothing about them.
+    pub keyed_searched: bool,
+    /// Keyed documents of the source (its sessions, visits, findings, trips, credential and
+    /// enrichment records, links and refused events) removed.
+    pub keyed_deleted: u64,
+    /// Keyed alert documents rewritten.
+    pub keyed_rewritten: u64,
+    /// Keyed documents of the source kept because a case under legal hold names their session.
+    pub keyed_held: u64,
     /// The per-run limit stopped one of the table passes; run the request again.
     pub more: bool,
     /// Where the passes that examine rows go on, when `more`.
@@ -369,19 +393,19 @@ enum Scope {
 /// Most cases, or values of one column, read in one query.
 const CASES_PER_QUERY: usize = 500;
 
-/// Event identifiers and store keys kept in memory before they are written to the store in
-/// parts.
+/// References kept in memory before they are written to the store in parts.
 const SPILL_AT: usize = if cfg!(test) { 4 } else { 50_000 };
 
-/// Where the event identifiers and store keys that cases name go as they are read. Sessions
-/// and files stay in memory: rows and records are compared with them.
+/// Where what cases name goes as it is read.
 #[derive(Clone, Copy, Debug)]
 enum Sink<'a> {
-    /// Into memory, all of them.
+    /// Into memory, all of it.
     Memory,
-    /// Nowhere: the caller compares sessions and files only.
+    /// Sessions and files into memory, to compare rows and records with; event identifiers
+    /// and keys nowhere: the caller does not ask for them.
     Rows,
-    /// Into the set of a scope that a delete reads, in parts once they are many.
+    /// Into the set of a scope that a delete reads, in parts once they are many. What has
+    /// left memory is asked for through [`Held::names`].
     Set(&'a RefScope),
     /// Among what is protected from deletes, in parts once they are many.
     Protect,
@@ -409,6 +433,25 @@ impl Held {
     fn keys(&self) -> u64 {
         self.moved_keys
             .saturating_add(self.references.keys.len() as u64)
+    }
+
+    /// Where the sessions and files named are to be asked for: here, or, when they left
+    /// memory, in the set of `scope`.
+    fn names<'a>(&'a self, events: &'a dyn EventStore, scope: &'a RefScope) -> names::Names<'a> {
+        match self.set {
+            Some(_) => names::Names::Stored { events, scope },
+            None => names::Names::Memory(&self.references),
+        }
+    }
+
+    /// Takes everything out of memory.
+    fn take_all(&mut self) -> References {
+        let part = std::mem::take(&mut self.references);
+        self.moved_event_ids = self
+            .moved_event_ids
+            .saturating_add(part.event_ids.len() as u64);
+        self.moved_keys = self.moved_keys.saturating_add(part.keys.len() as u64);
+        part
     }
 
     /// Takes the event identifiers and keys out of memory.
@@ -466,6 +509,58 @@ fn details<T: Serialize>(report: &T) -> serde_json::Value {
     serde_json::to_value(report).unwrap_or(serde_json::Value::Null)
 }
 
+/// Longest error text kept on a request and in the audit log, bytes.
+const MAX_ERROR_BYTES: usize = 2 * 1024;
+/// Longest text and list kept in audit details that had to be cut.
+const CUT_TEXT_BYTES: usize = 1024;
+const CUT_LIST: usize = 32;
+
+/// `s`, cut at a character boundary to at most `most` bytes.
+fn cut(s: &str, most: usize) -> String {
+    let mut end = s.len().min(most);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.get(..end).unwrap_or_default().to_owned()
+}
+
+fn shorten(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) if s.len() > CUT_TEXT_BYTES => *s = cut(s, CUT_TEXT_BYTES),
+        serde_json::Value::Array(a) => {
+            a.truncate(CUT_LIST);
+            a.iter_mut().for_each(shorten);
+        }
+        serde_json::Value::Object(o) => o.values_mut().for_each(shorten),
+        _ => {}
+    }
+}
+
+/// `details` as the audit log takes them: never larger than [`MAX_AUDIT_DETAILS`], so that a
+/// job that found much is not one whose record is refused.
+fn fitted(mut details: serde_json::Value) -> serde_json::Value {
+    if canonical_json(&details).len() <= MAX_AUDIT_DETAILS {
+        return details;
+    }
+    shorten(&mut details);
+    let bytes = canonical_json(&details).len();
+    if bytes <= MAX_AUDIT_DETAILS {
+        return details;
+    }
+    serde_json::json!({ "cut": true, "bytes": bytes })
+}
+
+/// What the audit log keeps of an erasure report: its counts. The places listed and where the
+/// run stopped stay in the request.
+fn audit_of(report: &ErasureReport) -> serde_json::Value {
+    let mut v = details(report);
+    if let Some(o) = v.as_object_mut() {
+        o.remove("documents_listed");
+        o.remove("resume");
+    }
+    fitted(v)
+}
+
 impl Jobs<'_> {
     async fn audit<T: Serialize>(
         &self,
@@ -477,7 +572,8 @@ impl Jobs<'_> {
         self.state
             .append_audit(
                 self.actor,
-                AuditInput::new(action, subject_kind, subject_id).with_details(details(report)),
+                AuditInput::new(action, subject_kind, subject_id)
+                    .with_details(fitted(details(report))),
             )
             .await
             .map(drop)
@@ -588,9 +684,15 @@ impl Jobs<'_> {
             loop {
                 let page = self.state.list::<CaseItem>(&q).await?;
                 for i in page.items {
+                    // The sessions of an alert can be many: they go where the sink puts them
+                    // before the next item is read.
+                    let many = i.record.item_kind == CaseItemKind::Alert;
                     self.item_refs(i.record, &mut held).await?;
+                    if many {
+                        self.move_references(sink, &mut held).await?;
+                    }
                 }
-                self.move_events(sink, &mut held).await?;
+                self.move_references(sink, &mut held).await?;
                 match page.next {
                     Some(n) => q.after = Some(n),
                     None => break,
@@ -626,6 +728,7 @@ impl Jobs<'_> {
             for alert in linked {
                 let of_alert = self.alert_sessions(alert).await?.sessions;
                 held.references.sessions.extend(of_alert);
+                self.move_references(sink, &mut held).await?;
             }
         }
         self.finish_refs(sink, &mut held).await?;
@@ -662,20 +765,14 @@ impl Jobs<'_> {
         Ok(())
     }
 
-    /// Takes event identifiers and keys out of memory when the sink has somewhere for them
-    /// and they are many.
-    async fn move_events(&self, sink: Sink<'_>, held: &mut Held) -> StoreResult<()> {
-        let many = held
-            .references
-            .event_ids
-            .len()
-            .saturating_add(held.references.keys.len())
-            >= SPILL_AT;
+    /// Takes what was read out of memory when the sink has somewhere for it and it is much.
+    async fn move_references(&self, sink: Sink<'_>, held: &mut Held) -> StoreResult<()> {
+        let many = held.references.len() >= SPILL_AT;
         match sink {
             Sink::Memory => {}
             Sink::Rows => drop(held.take_events()),
             Sink::Set(scope) if many => {
-                let part = held.take_events();
+                let part = held.take_all();
                 let set = match held.set {
                     Some((set, _)) => set,
                     None => self.events.open_references(scope).await?,
@@ -685,7 +782,7 @@ impl Jobs<'_> {
                 held.set = Some((set, before.saturating_add(part.len() as u64)));
             }
             Sink::Protect if many => {
-                let part = held.take_events();
+                let part = held.take_all();
                 self.events.add_protected(&part).await?;
             }
             Sink::Set(_) | Sink::Protect => {}
@@ -697,7 +794,7 @@ impl Jobs<'_> {
     async fn finish_refs(&self, sink: Sink<'_>, held: &mut Held) -> StoreResult<()> {
         match (sink, held.set) {
             (Sink::Set(scope), Some((set, count))) => {
-                // Sessions, files and the last identifiers.
+                // What was read since the last part.
                 let rest = &held.references;
                 self.events.append_references(scope, set, rest).await?;
                 let count = count.saturating_add(rest.len() as u64);
@@ -745,42 +842,82 @@ impl Jobs<'_> {
             })?;
         let done = self.erase_run(&req, bound).await;
         if let Err(e) = &done {
-            self.not_finished(&req, e).await?;
+            self.not_finished(&req, e).await;
         }
         done
     }
 
     /// Records on the request that a run of it did not finish, and why, and drops the set of
-    /// references it had written. Where an earlier run had stopped is kept.
-    async fn not_finished(
-        &self,
-        req: &Versioned<ErasureRequest>,
-        why: &StoreError,
-    ) -> StoreResult<()> {
+    /// references it had written. What cannot be recorded is logged: the run's own error is
+    /// what the caller gets.
+    async fn not_finished(&self, req: &Versioned<ErasureRequest>, why: &StoreError) {
         let request_id = req.record.id.to_string();
-        let mut error = why.to_string();
+        let mut error = cut(&why.to_string(), MAX_ERROR_BYTES);
         let scope = RefScope::Erasure(request_id.clone());
         if let Err(e) = self.events.drop_references(&scope).await {
             error = format!("{error}; its set of references was not dropped: {e}");
         }
-        let mut failed = req.record.clone();
-        failed.status = ErasureStatus::Failed;
-        match failed.report.as_object_mut() {
-            Some(report) => {
-                report.insert("error".into(), error.clone().into());
-            }
-            None => failed.report = serde_json::json!({ "error": error }),
+        if let Err(e) = self.record_failure(req, &error).await {
+            tracing::warn!(request = %request_id, error = %e, "failed erasure not recorded");
         }
-        self.state
-            .update(self.actor, &failed, req.meta.revision)
-            .await?;
-        self.audit(
-            "erasure.failed",
-            "ErasureRequest",
-            &request_id,
-            &serde_json::json!({ "error": error }),
-        )
-        .await
+    }
+
+    /// Marks the request `failed` as it stands now, with `error` in its report, and audits
+    /// it. A request that another run completed since this one read it is left as it is.
+    async fn record_failure(
+        &self,
+        req: &Versioned<ErasureRequest>,
+        error: &str,
+    ) -> StoreResult<()> {
+        let id = req.record.id;
+        let request_id = id.to_string();
+        let record = AuditInput::new("erasure.failed", "ErasureRequest", &request_id)
+            .with_details(fitted(serde_json::json!({ "error": error })));
+        let marked = match self.state.get::<ErasureRequest>(id).await? {
+            Some(current)
+                if current.meta.revision == req.meta.revision
+                    || current.record.status != ErasureStatus::Completed =>
+            {
+                let mut failed = current.record.clone();
+                failed.status = ErasureStatus::Failed;
+                match failed.report.as_object_mut() {
+                    Some(report) => {
+                        report.insert("error".into(), error.into());
+                    }
+                    None => failed.report = serde_json::json!({ "error": error }),
+                }
+                let cs = self
+                    .updated(&failed, current.meta.revision)
+                    .audit(record.clone());
+                self.state.apply(&cs).await.map(drop)
+            }
+            _ => {
+                return self.state.append_audit(self.actor, record).await.map(drop);
+            }
+        };
+        if marked.is_err() {
+            self.state.append_audit(self.actor, record).await?;
+        }
+        marked
+    }
+
+    /// The change set that replaces the request at `revision`, with the record of that.
+    fn updated(&self, request: &ErasureRequest, revision: i64) -> ChangeSet {
+        ChangeSet::new(self.actor)
+            .op(Op::Update {
+                table: ErasureRequest::TABLE,
+                id: request.id.uuid(),
+                expected_revision: revision,
+                values: request.to_row(),
+            })
+            .audit(
+                AuditInput::new(
+                    "erasure_requests.update",
+                    "ErasureRequest",
+                    request.id.to_string(),
+                )
+                .with_details(serde_json::json!({ "revision": revision.saturating_add(1) })),
+            )
     }
 
     /// One run of `req`.
@@ -804,13 +941,14 @@ impl Jobs<'_> {
         // Before the cases are read: a hold recorded meanwhile is spared too.
         let since = self.events.reference_mark().await?;
         // They are written, as they are read, into a set of this request's own, which the
-        // delete of events reads as it runs.
+        // delete of events reads as it runs, and the passes after it ask.
         let scope = RefScope::Erasure(request_id.clone());
         let held = self.refs(Scope::LegalHold, Sink::Set(&scope)).await?;
+        let names = held.names(self.events, &scope);
         let mut report = ErasureReport {
             subject: subject.to_string(),
             held_event_ids: held.event_ids(),
-            held_sessions: held.references.sessions.len() as u64,
+            held_sessions: names.count(RefKind::Session).await?,
             held_content_keys: held.keys(),
             ..ErasureReport::default()
         };
@@ -873,7 +1011,6 @@ impl Jobs<'_> {
                 },
             )
             .await?;
-        self.events.drop_references(&scope).await?;
 
         // Source roll-ups (per address and per session): the whole network by range where the
         // store can, else by value.
@@ -911,16 +1048,17 @@ impl Jobs<'_> {
             .state
             .list_all::<ObjectRecord>(within.clone(), MAX_RECORDS_PER_RUN)
             .await?;
+        let sessions = records.iter().filter_map(|v| v.record.session_id.clone());
+        let sessions = names.among(RefKind::Session, sessions.collect()).await?;
+        let files = records.iter().map(|v| v.record.sha256.clone());
+        let files = names.among(RefKind::Sha256, files.collect()).await?;
         for v in records {
             let r = &v.record;
             if let Some(ip) = erasure::host_of_net(r.source_ip) {
                 known.add(ip, MAX_ERASURE_ADDRESSES as usize);
             }
-            let session_held = r
-                .session_id
-                .as_ref()
-                .is_some_and(|s| held.references.sessions.contains(s));
-            if r.legal_hold || held.references.sha256.contains(&r.sha256) || session_held {
+            let session_held = r.session_id.as_ref().is_some_and(|s| sessions.contains(s));
+            if r.legal_hold || files.contains(&r.sha256) || session_held {
                 report.objects_held += 1;
                 continue;
             }
@@ -947,7 +1085,7 @@ impl Jobs<'_> {
         }
 
         // Recordings: the objects of the source's sessions that nothing else needs.
-        let recordings = self.erase_recordings(subject, &held).await?;
+        let recordings = self.erase_recordings(subject, &names).await?;
         report.recordings_deleted = recordings.deleted;
         report.recordings_held = recordings.held;
         report.recordings_unlisted = recordings.unlisted;
@@ -975,13 +1113,11 @@ impl Jobs<'_> {
 
         // Pipeline and intake tables.
         let audit = ("erase", "ErasureRequest", request_id.as_str());
-        let session_held =
-            |s: Option<&str>| s.is_some_and(|s| held.references.sessions.contains(s));
         let r = self
             .erase_rows::<SessionRow>(
                 within.clone(),
                 audit,
-                &|s: &SessionRow| held.references.sessions.contains(&s.id.to_string()),
+                (&names, &|s: &SessionRow| vec![s.id.to_string()]),
                 &|s: &SessionRow| s.source_ip,
                 &mut known,
                 (&mut resume.sessions, bound),
@@ -993,11 +1129,7 @@ impl Jobs<'_> {
             .erase_rows::<VisitRow>(
                 within.clone(),
                 audit,
-                &|v: &VisitRow| {
-                    v.sessions
-                        .iter()
-                        .any(|s| held.references.sessions.contains(s))
-                },
+                (&names, &|v: &VisitRow| v.sessions.clone()),
                 &|v: &VisitRow| v.source_ip,
                 &mut known,
                 (&mut resume.visits, bound),
@@ -1009,7 +1141,9 @@ impl Jobs<'_> {
             .erase_rows::<FindingRow>(
                 within.clone(),
                 audit,
-                &|f: &FindingRow| session_held(f.session_id.as_deref()),
+                (&names, &|f: &FindingRow| {
+                    f.session_id.iter().cloned().collect()
+                }),
                 &|f: &FindingRow| f.source_ip,
                 &mut known,
                 (&mut resume.findings, bound),
@@ -1021,7 +1155,9 @@ impl Jobs<'_> {
             .erase_rows::<CredentialRow>(
                 within.clone(),
                 audit,
-                &|c: &CredentialRow| session_held(c.session_id.as_deref()),
+                (&names, &|c: &CredentialRow| {
+                    c.session_id.iter().cloned().collect()
+                }),
                 &|c: &CredentialRow| c.source_ip,
                 &mut known,
                 (&mut resume.credential_records, bound),
@@ -1036,7 +1172,7 @@ impl Jobs<'_> {
             .erase_rows::<EnrichmentRow>(
                 within.clone(),
                 audit,
-                &|_| false,
+                (&names, &|_| Vec::new()),
                 &|e: &EnrichmentRow| e.source_ip,
                 &mut known,
                 (&mut resume.enrichment_updates, bound),
@@ -1076,35 +1212,52 @@ impl Jobs<'_> {
         report.more |= alerts.more || alert_details.more;
 
         // The documents: rewritten where they are prose, listed elsewhere. What earlier
-        // runs of the request listed stays listed.
+        // runs of an unfinished request listed stays listed.
+        let mut listing = documents::Listing::default();
+        if req.record.report.get("resume").is_some() {
+            listing = documents::Listing::of(&req.record.report);
+        }
         let holds = documents::Holds::new(&self.cases(Scope::LegalHold).await?);
         let found = self
-            .erase_documents(&subject, &holds, &request_id, &mut resume.documents, bound)
+            .erase_documents(
+                &subject,
+                &holds,
+                &request_id,
+                &mut resume.documents,
+                (bound, &mut listing),
+            )
             .await?;
         report.documents_rewritten = found.rewritten;
         report.document_history_rewritten = found.history;
         report.more |= found.more;
-        let before_run = &req.record.report;
-        let mut listed: BTreeSet<ListedReference> = before_run
-            .get("documents_listed")
-            .and_then(|v| serde::Deserialize::deserialize(v).ok())
-            .unwrap_or_default();
-        let earlier = listed.len();
-        let total = before_run
-            .get("documents_listed_total")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        listed.extend(found.listed);
-        report.documents_listed_total = total
-            .saturating_add(listed.len().saturating_sub(earlier) as u64)
-            .saturating_add(found.over);
-        report.documents_listed = listed.into_iter().take(MAX_LISTED).collect();
+
+        if let Some(keyed) = self.objects.keyed {
+            let found = self
+                .erase_keyed(
+                    keyed,
+                    &subject,
+                    &names,
+                    &request_id,
+                    (&mut resume.keyed, bound, &mut listing),
+                )
+                .await?;
+            report.keyed_searched = true;
+            report.keyed_deleted = found.deleted;
+            report.keyed_rewritten = found.rewritten;
+            report.keyed_held = found.held;
+            report.more |= found.more;
+        }
+        report.documents_listed_total = listing.total();
+        report.documents_listed = listing.into_places();
 
         let (rewritten, more) = self
             .erase_outbox(&subject, (&mut resume.outbox, bound))
             .await?;
         report.outbox_rewritten = rewritten;
         report.more |= more;
+
+        // Nothing asks what is held any more.
+        self.events.drop_references(&scope).await?;
 
         report.addresses_truncated |= known.truncated;
         report.resume = report.more.then_some(resume);
@@ -1116,11 +1269,12 @@ impl Jobs<'_> {
             done.status = ErasureStatus::Completed;
             done.completed_at = Some(now);
         }
-        self.state
-            .update(self.actor, &done, req.meta.revision)
-            .await?;
-        self.audit("erasure.execute", "ErasureRequest", &request_id, &report)
-            .await?;
+        // One change set: a request is never stored as done without its record.
+        let cs = self.updated(&done, req.meta.revision).audit(
+            AuditInput::new("erasure.execute", "ErasureRequest", &request_id)
+                .with_details(audit_of(&report)),
+        );
+        self.state.apply(&cs).await?;
         Ok(report)
     }
 

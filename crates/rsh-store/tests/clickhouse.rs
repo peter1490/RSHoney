@@ -24,8 +24,8 @@ use rsh_store::events::pivot::layouts_query;
 use rsh_store::events::schema::{EventsSchemaOptions, column_type, events_ddl};
 use rsh_store::events::{
     AggregateQuery, AggregateResult, Aggregation, ClickHouseEventStore, ColumnRef, DeleteRequest,
-    DimFilter, EventBatch, EventStore, ExportQuery, Filter, MemoryEventStore, Order, RefScope,
-    References, Rollup, RollupQuery, SearchQuery, SessionListQuery, SessionOrder, Spare,
+    DimFilter, EventBatch, EventStore, ExportQuery, Filter, MemoryEventStore, Order, RefKind,
+    RefScope, References, Rollup, RollupQuery, SearchQuery, SessionListQuery, SessionOrder, Spare,
     StoredEvent, SynFingerprint, SynMatch, TailQuery, TimeRange,
 };
 use rsh_store::retention::RetentionPolicy;
@@ -507,6 +507,7 @@ async fn clickhouse_backend() {
     step!("retention_grants", retention_grants(&container));
     step!("client_syn_columns", client_syn_columns(&container));
     step!("large_reference_sets", large_reference_sets(&container));
+    step!("values_of_a_set", values_of_a_set(&container));
     step!("round_trip_every_dataset", round_trip(port));
     step!("idempotent_reinsert_and_rollups", idempotent(port));
     step!("differential_queries", differential(port));
@@ -1618,6 +1619,87 @@ async fn client_syn_columns(c: &Container) -> R<()> {
             "cleared twice: {before} then {}",
             client(c, mutations)?
         ));
+    }
+    Ok(())
+}
+
+/// What the passes of an erasure ask of a set that left their memory: which of some values it
+/// names, and its values in byte order. A set that lost a row answers neither.
+async fn values_of_a_set(c: &Container) -> R<()> {
+    let (store, mem, _) = fresh(c.host_port, "asked_refs").await?;
+    let scope = RefScope::Erasure("asked".into());
+    let mut references = References::default();
+    references.sessions.extend(
+        (0..1_200)
+            .map(|i| format!("s-{i:04}"))
+            .chain(["o'brien", "a\\b", "é", "Z", "%", "{p0:String}", ""].map(str::to_owned)),
+    );
+    references.sha256.insert("f".repeat(64));
+    for events in [&store as &dyn EventStore, &mem as &dyn EventStore] {
+        events
+            .set_references(&scope, &references)
+            .await
+            .map_err(err("set"))?;
+    }
+    // More than one question's worth, with what is not there.
+    let asked: Vec<String> = references
+        .sessions
+        .iter()
+        .cloned()
+        .chain((0..600).map(|i| format!("absent-{i}")))
+        .collect();
+    for events in [&store as &dyn EventStore, &mem as &dyn EventStore] {
+        let named = events
+            .referenced(&scope, RefKind::Session, &asked)
+            .await
+            .map_err(err("referenced"))?;
+        if named != references.sessions {
+            return Err(format!("{} named of {}", named.len(), asked.len()));
+        }
+        let other = events
+            .referenced(&scope, RefKind::Sha256, &asked)
+            .await
+            .map_err(err("referenced files"))?;
+        if !other.is_empty() {
+            return Err(format!("sessions named as files: {other:?}"));
+        }
+        let mut walked = Vec::new();
+        loop {
+            let page = events
+                .referenced_page(
+                    &scope,
+                    RefKind::Session,
+                    walked.last().map(String::as_str),
+                    500,
+                )
+                .await
+                .map_err(err("page"))?;
+            let done = page.len() < 500;
+            walked.extend(page);
+            if done {
+                break;
+            }
+        }
+        if !walked.iter().eq(references.sessions.iter()) {
+            return Err(format!("{} walked", walked.len()));
+        }
+    }
+    client(
+        c,
+        "ALTER TABLE rsh.asked_refs_refs DELETE WHERE value = 's-0007' \
+         SETTINGS mutations_sync = 2",
+    )?;
+    let asked = ["s-0001".to_owned()];
+    if store
+        .referenced(&scope, RefKind::Session, &asked)
+        .await
+        .is_ok()
+        || store
+            .referenced_page(&scope, RefKind::Session, None, 5)
+            .await
+            .is_ok()
+    {
+        return Err("a set that lost a row answered".into());
     }
     Ok(())
 }

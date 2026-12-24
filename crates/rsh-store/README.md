@@ -91,10 +91,12 @@ trait ObjectStoreExt: ObjectStore { put_with(PutOptions{expected, ..}), put_stre
 // Actor state
 let actors = PgActorStateStore::from_state_store(&state);
 trait CasActorStateStore: ActorStateStore { get_entry, compare_and_set, compare_and_delete,
-    keys_after(namespace, after: Option<&str>, limit), purge_expired, limits }
+    keys_after(namespace, after: Option<&str>, limit), scan_after(after, limit), purge_expired,
+    limits }
 
 // Retention / privacy jobs (each returns a serialisable report, audits, is re-runnable)
-let jobs = Jobs { events: events.as_ref(), state: &state, objects: Buckets::new().with(ObjectKind::Capture, &captures),
+let jobs = Jobs { events: events.as_ref(), state: &state,
+                  objects: Buckets::new().with(ObjectKind::Capture, &captures).keyed(&actors),
                   policy: &cfg.retention, actor: "system:retention" };
 jobs.expire_credentials().await?; jobs.downsample(2).await?; jobs.expire_captures().await?;
 // The same, one step at a time, for a caller that locks and waits between steps:
@@ -504,8 +506,9 @@ These are the interpretations, and they are assumptions:
   and host names made of the numbers (`203-0-113-5.example.net`), bare hexadecimal
   (`cb007105`), numbers separated by spaces or commas, a number glued to other characters
   (`ip_3405803781`), an address inside a longer chain of dotted numbers (`203.0.113.5.80`, the
-  port as `tcpdump` writes it, or `203.0.113.5.1.2`), Unicode digits, base64 and other
-  encodings, addresses written as JSON numbers.
+  port as `tcpdump` writes it, or `203.0.113.5.1.2`), an IPv6 address without brackets with a
+  short port joined to it (`2001:db8::5:22` reads as one longer address), Unicode digits,
+  base64 and other encodings, addresses written as JSON numbers.
 - **Documents** (`jobs/documents.rs`). After the alerts, erasure reads the tables of
   `cases`, `case_items`, `approvals`, `actors`, `campaigns`, `decoy_links`, `honeytokens`,
   `suppression_rules`, `saved_searches`, `published_indicators`, `integrations`,
@@ -517,18 +520,40 @@ These are the interpretations, and they are assumptions:
   the address): what a program reads or may (an address alone, a query, a matcher, a string
   under any other key, a key), a detection rule or rule draft with all its text (an object
   holding `when`, `conditions`, `sequence`, `threshold` or `absence`), what a case under legal
-  hold keeps, what a digest beside it covers (`change` beside `change_digest`), soft-deleted
+  hold keeps (its own rows, documents that name it, approvals about it), what a digest beside
+  it covers (`change` beside `change_digest`), soft-deleted
   rows, and a report's rendered files (textual ones of at most 16 MiB are read; others are
   listed as not read, as are the files past the 64th of one document). At most 1,000 places are
-  kept in the report and 64 of one row; `documents_listed_total` counts the rest. Counts are in
-  `documents_rewritten` and `document_history_rewritten`. History snapshots are rewritten in
-  full, also where the row itself keeps a value. Nothing else acts on the list yet.
+  kept in the report (never more in memory) and 64 of one row; `documents_listed_total` counts
+  the rest. A field path longer than 256 bytes is cut after a whole step (`value/outer/…`).
+  The list is added to while the request goes on; running a completed request again starts it
+  anew. The audit record of a run (`erasure.execute`) holds its counts, not the list, which
+  stays in the request. Counts are in `documents_rewritten` and `document_history_rewritten`.
+  History snapshots are rewritten in full, also where the row itself keeps a value. Nothing
+  else acts on the list yet.
+- **Keyed documents** (`jobs/keyed.rs`): table `actor_state`, where the pipeline keeps a JSON
+  document of every session, visit, finding, honeytoken trip, credential record, enrichment,
+  link and alert (`rsh-workers/<kind>/<shard>`; the pipeline's retention is 400 days,
+  credentials 90) beside the platform's own documents. The pass runs when the job is given the
+  store (`Buckets::keyed`; `ErasureReport.keyed_searched` says it did). It walks every
+  unexpired entry (`CasActorStateStore::scan_after`) after dropping the expired ones. A record
+  whose every source address is in the network is **removed** (session, visit, finding, trip,
+  enrichment, credential and refused event, and links with an end there), unless a case under
+  legal hold names one of its sessions: then it is kept and listed. Alert records are
+  **rewritten** in their texts, every field and type kept. Everything else that names the
+  network is **listed** (table `actor_state`, the address redacted from the identifier):
+  records of other sources that mention it, working state a program reads, the platform's
+  documents, values that are not JSON. Compressed or encoded contents of a value are not read.
+  Counts are `keyed_deleted`, `keyed_rewritten` and `keyed_held`, each page with changes has
+  an `actor_state.erase` audit record, and the pass goes on across runs like the others.
 - **The outbox.** Queued messages, delivered or not, that name the network are rewritten in key
   and payload (`StateStore::rewrite_outbox`; `outbox_rewritten` counts them).
 - **Not looked at** by an erasure: the audit log (append-only and chained), events and pipeline
   rows of other sources that mention the address, the other tables of the state store (users,
   sensors, decoys, vulnerability packs, feeds, API keys, desired-state documents, quarantine
-  details, the requests to erase themselves), and documents outside the state store.
+  details, the requests to erase themselves), files outside the state store other than those a
+  document names, and, when the job is not given the keyed-document store, the whole of
+  `actor_state` (`keyed_searched` false).
 
 ## Verified against real systems (in throwaway containers, same images as compose.yaml)
 - **ClickHouse 26.8.**
@@ -556,6 +581,9 @@ These are the interpretations, and they are assumptions:
     Columns added bare, with a merge since, read their values after `ensure_schema`, which
     clears them once.
   - What was protected long ago is dropped when the retention pass writes its set in parts.
+  - A set asked what it names (`values_of_a_set`): more values than one query takes, its values
+    paged in byte order, hostile ones included, the same as the double; after one row is
+    removed it answers neither.
   - 1,000,010 references written in 20 parts and sealed, counted and deleted against; with a
     part removed afterwards the delete takes nothing. Two runs on a development machine:
     written in 5 to 7 s, counted in 0.4 to 0.9 s, deleted in 1.1 to 1.6 s, the largest query
@@ -582,7 +610,8 @@ These are the interpretations, and they are assumptions:
     migration 5. (That the planner uses them was not looked at: no measurements.)
   - Checksum-mismatch and unknown-version detection.
   - State and actor-state conformance, the keyed-document cursor (`keys_after`: byte order,
-    expired keys) and the port's revision methods included.
+    expired keys), the walk of the whole store (`scan_after`: every entry once at page sizes 1,
+    3 and 1,000, expired ones not) and the port's revision methods included.
   - Sorted-query conformance, identical to the double: Unicode folding (É, final sigma),
     literal glob metacharacters, quote, comment, separator and dollar-quote sequences as
     data, ranked, inet, array and case-insensitive orders, nulls last, every page size from 1
@@ -596,7 +625,9 @@ These are the interpretations, and they are assumptions:
   - An erasure request run as `rsh_app` (`erasure_documents`): the address is rewritten in a
     case (history included), a note, a rule, an API document and a queued message, the held
     case is left and listed with the values, a stored alert rule comes out as it went in, and
-    the audit chain verifies.
+    the audit chain verifies. A second request listing more than 1,400 places, one under a
+    field name of 70,000 bytes, completes with one audit record, and removes and rewrites
+    keyed documents of the same database.
   - Audit tamper detection.
   - A read-only database and a missing table answer `Unavailable` through the port. A real
     failover between two servers was not staged.
@@ -647,10 +678,17 @@ might carry the old rules into the parts it has not reached yet: not tried.
   by it. The document pass reads its tables whole (in pages); no index narrows it. It knows a
   rule by the keys it holds: a program's text under an unknown key is listed, not rewritten,
   but a prose key inside one (a `title` a program compares) is rewritten.
-- A large reference set no longer loads in the job, but ClickHouse still builds the set in
+- An erasure does not hold a large reference set in the job: event ids, content keys,
+  sessions and digests are written to the store as they are read (the sessions of one alert, at
+  most 100,000, at a time) and the passes ask the stored set (`EventStore::referenced`,
+  `referenced_page`; both fail when the set is not whole). ClickHouse still builds the set in
   memory when a count or a delete reads it: about 275 MiB for a million event ids in the one
-  measurement above, so size the server for the largest cases. The sessions and file digests
-  that cases and alerts name are still collected in the job's memory.
+  measurement above, so size the server for the largest cases. The expiry, capture, preview
+  and case-coverage passes still collect the sessions and digests of cases in the job's memory.
+- The keyed-document pass reads the whole of `actor_state`; no index narrows it. It takes the
+  pipeline's envelope and record shapes from the writer's code (`rsh-workers`), and takes a
+  record of a kind it removes for one of the source only when every source address in it is in
+  the network. A record the pipeline cut to fit holds only its digest and is left alone.
 - The memory double cannot delete a roll-up network without enumerating it (at most 4096
   addresses); larger networks fall back to the addresses found in the events.
 - `session_list` is not used by the console yet: it reads the PostgreSQL `sessions` rows

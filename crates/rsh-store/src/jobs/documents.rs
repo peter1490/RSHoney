@@ -15,8 +15,9 @@
 //! Not looked at: the audit log (append-only and chained), events and pipeline rows of other
 //! sources that mention the address (a command line, say), the other tables of the state store
 //! (users, sensors, decoys, vulnerability packs, feeds, API keys, desired-state documents,
-//! quarantine details, the requests to erase themselves), and documents outside the state
-//! store.
+//! quarantine details, the requests to erase themselves), and files outside the state store
+//! but those a document names. The keyed documents (table `actor_state`) have their own pass
+//! ([`super::keyed`]).
 
 use std::collections::BTreeSet;
 
@@ -39,6 +40,8 @@ use crate::state::{Entity, RowCursor, RowFilter, RowQuery, StateStoreExt, Versio
 
 /// Most places kept in a request's report (the total counts past it).
 pub const MAX_LISTED: usize = 1_000;
+/// Longest field path kept of a listed place, bytes: whole steps of it, the rest left out.
+pub const MAX_LISTED_FIELD: usize = 256;
 /// Most places of one row that are kept (the total counts past them).
 const MAX_PLACES_PER_ROW: usize = 64;
 /// Most rendered files of one document that are read.
@@ -140,6 +143,77 @@ pub struct ListedReference {
     pub why: ListedWhy,
 }
 
+/// `path` with at most [`MAX_LISTED_FIELD`] bytes: whole steps of it from the start, then
+/// `…` for what was left out. A step is never cut, so none reads as an address it was not.
+pub(super) fn short_path(path: &str) -> String {
+    if path.len() <= MAX_LISTED_FIELD {
+        return path.to_owned();
+    }
+    let mut out = String::new();
+    for step in path.split('/') {
+        let next = out.len() + step.len() + usize::from(!out.is_empty());
+        if next > MAX_LISTED_FIELD - "/…".len() {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(step);
+    }
+    if !out.is_empty() {
+        out.push('/');
+    }
+    out.push('…');
+    out
+}
+
+/// The places left for a person: the first [`MAX_LISTED`] found, and how many there are.
+#[derive(Debug, Default)]
+pub(super) struct Listing {
+    places: BTreeSet<ListedReference>,
+    total: u64,
+}
+
+impl Listing {
+    /// What the report of an unfinished request's earlier runs holds.
+    pub(super) fn of(report: &Value) -> Self {
+        let places: BTreeSet<ListedReference> = report
+            .get("documents_listed")
+            .and_then(|v| Deserialize::deserialize(v).ok())
+            .unwrap_or_default();
+        let total = report
+            .get("documents_listed_total")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .max(places.len() as u64);
+        Self { places, total }
+    }
+
+    /// One more place; one that is kept already counts once.
+    pub(super) fn add(&mut self, place: ListedReference) {
+        if self.places.contains(&place) {
+            return;
+        }
+        self.total = self.total.saturating_add(1);
+        if self.places.len() < MAX_LISTED {
+            self.places.insert(place);
+        }
+    }
+
+    /// `n` more places that are only counted.
+    pub(super) fn count(&mut self, n: u64) {
+        self.total = self.total.saturating_add(n);
+    }
+
+    pub(super) fn total(&self) -> u64 {
+        self.total
+    }
+
+    pub(super) fn into_places(self) -> Vec<ListedReference> {
+        self.places.into_iter().collect()
+    }
+}
+
 /// What a part of a JSON document is, as far as rewriting goes.
 #[derive(Clone, Copy, Debug, Default)]
 struct Part {
@@ -151,21 +225,21 @@ struct Part {
 
 /// What one row names. Only the first places are kept; the rest are counted.
 #[derive(Debug, Default)]
-struct Found {
+pub(super) struct Found {
     /// Free text that was rewritten, by place.
     rewritten: Vec<String>,
     /// Rewritten places past those kept.
     rewritten_over: u64,
     /// Places that are not rewritten, and why.
-    listed: Vec<(String, ListedWhy)>,
+    pub(super) listed: Vec<(String, ListedWhy)>,
     /// Places not rewritten past those kept.
-    listed_over: u64,
+    pub(super) listed_over: u64,
 }
 
 impl Found {
     fn changed(&mut self, place: &str) {
         if self.rewritten.len() < MAX_PLACES_PER_ROW {
-            self.rewritten.push(place.to_owned());
+            self.rewritten.push(short_path(place));
         } else {
             self.rewritten_over += 1;
         }
@@ -173,7 +247,7 @@ impl Found {
 
     fn left(&mut self, place: &str, why: ListedWhy) {
         if self.listed.len() < MAX_PLACES_PER_ROW {
-            self.listed.push((place.to_owned(), why));
+            self.listed.push((short_path(place), why));
         } else {
             self.listed_over += 1;
         }
@@ -206,7 +280,7 @@ impl Found {
     }
 
     /// A JSON document a program reads: everything is listed.
-    fn program(&mut self, field: &str, v: &Value, net: &IpNet) {
+    pub(super) fn program(&mut self, field: &str, v: &Value, net: &IpNet) {
         let mut pointer = field.to_owned();
         let mut copy = v.clone();
         let part = Part {
@@ -323,6 +397,11 @@ impl Holds {
         }
     }
 
+    /// Whether a key or a subject (`api/case/<id>`, `case:<id>`) names a held case.
+    fn named_by(&self, s: &str) -> bool {
+        s.split(['/', ':']).any(|part| self.cases.contains(part))
+    }
+
     /// Whether `v` refers to a held case.
     fn named_in(&self, v: &Value, depth: usize) -> bool {
         if self.cases.is_empty() || depth > MAX_JSON_DEPTH {
@@ -395,6 +474,12 @@ impl Document for Approval {
         f.value("subject", &self.subject, net);
         f.document("payload", &mut self.payload, net);
         f
+    }
+
+    /// An approval about a case under legal hold is part of what the hold keeps.
+    fn kept_whole(&self, holds: &Holds) -> Option<ListedWhy> {
+        (holds.named_by(&self.subject) || holds.named_in(&self.payload, 0))
+            .then_some(ListedWhy::LegalHold)
     }
 }
 
@@ -525,11 +610,8 @@ impl Document for Setting {
 
     fn kept_whole(&self, holds: &Holds) -> Option<ListedWhy> {
         // The API keys a document `api/<collection>/<id>`.
-        let keyed = self
-            .key
-            .split(['/', ':'])
-            .any(|part| holds.cases.contains(part));
-        (keyed || holds.named_in(&self.value, 0)).then_some(ListedWhy::LegalHold)
+        (holds.named_by(&self.key) || holds.named_in(&self.value, 0))
+            .then_some(ListedWhy::LegalHold)
     }
 
     fn files_in(&self) -> Option<&Value> {
@@ -562,9 +644,6 @@ pub(super) const DOCUMENT_TABLES: [&str; 16] = [
 pub(super) struct DocumentErasure {
     pub rewritten: u64,
     pub history: u64,
-    pub listed: BTreeSet<ListedReference>,
-    /// Places of single rows past those kept: only counted.
-    pub over: u64,
     pub more: bool,
 }
 
@@ -577,7 +656,14 @@ struct FileRef {
 
 /// The objects of the form `{ "sha256": …, "media_type": … }` inside a document, at most
 /// [`MAX_FILES_PER_ROW`]; returns whether there are more, or parts too deep to look in.
-fn file_refs(v: &Value, pointer: &mut String, depth: usize, out: &mut Vec<FileRef>) -> bool {
+/// Addresses of `net` in the keys on the way are replaced in the places.
+fn file_refs(
+    v: &Value,
+    net: &IpNet,
+    pointer: &mut String,
+    depth: usize,
+    out: &mut Vec<FileRef>,
+) -> bool {
     if depth > MAX_JSON_DEPTH {
         return true;
     }
@@ -597,7 +683,7 @@ fn file_refs(v: &Value, pointer: &mut String, depth: usize, out: &mut Vec<FileRe
                         .iter()
                         .any(|t| media.contains(t));
                 out.push(FileRef {
-                    pointer: pointer.clone(),
+                    pointer: short_path(pointer),
                     sha256,
                     text,
                 });
@@ -605,8 +691,10 @@ fn file_refs(v: &Value, pointer: &mut String, depth: usize, out: &mut Vec<FileRe
             for (k, item) in o {
                 let end = pointer.len();
                 pointer.push('/');
+                let shown = redact_addresses(k, net);
+                let k = shown.as_deref().unwrap_or(k);
                 pointer.push_str(&k.replace('~', "~0").replace('/', "~1"));
-                more |= file_refs(item, pointer, depth + 1, out);
+                more |= file_refs(item, net, pointer, depth + 1, out);
                 pointer.truncate(end);
             }
         }
@@ -615,7 +703,7 @@ fn file_refs(v: &Value, pointer: &mut String, depth: usize, out: &mut Vec<FileRe
                 let end = pointer.len();
                 pointer.push('/');
                 pointer.push_str(&i.to_string());
-                more |= file_refs(item, pointer, depth + 1, out);
+                more |= file_refs(item, net, pointer, depth + 1, out);
                 pointer.truncate(end);
             }
         }
@@ -633,7 +721,7 @@ impl Jobs<'_> {
         holds: &Holds,
         request: &str,
         positions: &mut std::collections::BTreeMap<String, PassPosition>,
-        bound: usize,
+        (bound, listing): (usize, &mut Listing),
     ) -> StoreResult<DocumentErasure> {
         let mut out = DocumentErasure::default();
         for table in DOCUMENT_TABLES {
@@ -642,7 +730,7 @@ impl Jobs<'_> {
             if at.probe > 0 {
                 continue;
             }
-            let pass = (net, holds, request, at, bound, &mut out);
+            let pass = (net, holds, request, at, bound, &mut out, &mut *listing);
             match table {
                 "cases" => self.document_table::<Case>(pass).await?,
                 "case_items" => self.document_table::<CaseItem>(pass).await?,
@@ -670,13 +758,14 @@ impl Jobs<'_> {
 
     async fn document_table<E: Document>(
         &self,
-        (net, holds, request, at, bound, out): (
+        (net, holds, request, at, bound, out, listing): (
             &IpNet,
             &Holds,
             &str,
             &mut PassPosition,
             usize,
             &mut DocumentErasure,
+            &mut Listing,
         ),
     ) -> StoreResult<()> {
         let page_size = self.state.limits().max_list_rows.clamp(1, 200);
@@ -696,7 +785,8 @@ impl Jobs<'_> {
             let page = self.state.query_records::<E>(&q).await?;
             for v in page.items {
                 listed = listed.saturating_add(1);
-                self.document_row(v, net, holds, request, out).await?;
+                self.document_row(v, net, holds, request, (&mut *out, &mut *listing))
+                    .await?;
             }
             match page.next {
                 Some(next) => at.after = Some(next.id),
@@ -717,11 +807,11 @@ impl Jobs<'_> {
         net: &IpNet,
         holds: &Holds,
         request: &str,
-        out: &mut DocumentErasure,
+        (out, listing): (&mut DocumentErasure, &mut Listing),
     ) -> StoreResult<()> {
         let id = row.record.id().to_string();
         let mut add = |field: String, why: ListedWhy| {
-            out.listed.insert(ListedReference {
+            listing.add(ListedReference {
                 table: E::TABLE.name.to_owned(),
                 id: id.clone(),
                 field,
@@ -735,23 +825,24 @@ impl Jobs<'_> {
             for place in found.rewritten.into_iter().chain(listed) {
                 add(place, why);
             }
-            out.over += found.rewritten_over + found.listed_over;
-            return self
-                .document_files(row.record.files_in(), net, &mut add)
-                .await;
+            self.document_files(row.record.files_in(), net, &mut add)
+                .await?;
+            listing.count(found.rewritten_over + found.listed_over);
+            return Ok(());
         }
         for (place, why) in found.listed {
             add(place, why);
         }
-        out.over += found.listed_over;
+        let mut over = found.listed_over;
         if row.meta.deleted_at.is_some() {
             for place in found.rewritten {
                 add(place, ListedWhy::Deleted);
             }
-            out.over += found.rewritten_over;
+            over += found.rewritten_over;
         }
         self.document_files(row.record.files_in(), net, &mut add)
             .await?;
+        listing.count(over);
         let redact = |e: &mut E, net: &IpNet| !e.redact(net).rewritten.is_empty();
         let (changed, history) = self.rewrite_row(row, net, request, &redact).await?;
         out.rewritten += u64::from(changed);
@@ -770,7 +861,7 @@ impl Jobs<'_> {
             return Ok(());
         };
         let mut files = Vec::new();
-        if file_refs(value, &mut "value".to_owned(), 0, &mut files) {
+        if file_refs(value, net, &mut "value".to_owned(), 0, &mut files) {
             add("value".to_owned(), ListedWhy::FileNotRead);
         }
         for file in files {

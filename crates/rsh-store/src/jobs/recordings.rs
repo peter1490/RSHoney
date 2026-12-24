@@ -38,8 +38,10 @@ mod register;
 
 use register::Registration;
 
+use super::names::Names;
 use super::{Held, Jobs, MAX_RECORDS_PER_RUN, Scope, Sink, StepGate, before, days, min_timestamp};
 use crate::error::{StoreError, StoreResult};
+use crate::events::RefKind;
 use crate::objects::{ObjectKind, ObjectStoreExt};
 use crate::state::model::{Alert, ObjectRecord, Setting, kind as model};
 use crate::state::value::SqlField;
@@ -416,7 +418,7 @@ struct Kept {
 /// How the objects of one recording are deleted.
 struct Removal<'r> {
     /// What the cases that stop this removal refer to.
-    held: &'r Held,
+    held: &'r Names<'r>,
     /// Objects the caller keeps for itself.
     kept: &'r BTreeSet<String>,
     since: Timestamp,
@@ -944,7 +946,7 @@ impl Jobs<'_> {
                 walk.report.unreadable_dropped += 1;
             } else {
                 let removal = Removal {
-                    held: &held,
+                    held: &Names::Memory(&held.references),
                     kept: &walk.kept,
                     since: walk.since.unwrap_or(now),
                     age_grace: true,
@@ -1162,8 +1164,8 @@ impl Jobs<'_> {
     }
 
     /// Whether anything but the recording `id` names the object `sha`.
-    async fn named_elsewhere(&self, sha: &str, id: &str, held: &Held) -> StoreResult<bool> {
-        if held.references.sha256.contains(sha) {
+    async fn named_elsewhere(&self, sha: &str, id: &str, held: &Names<'_>) -> StoreResult<bool> {
+        if held.has(RefKind::Sha256, sha).await? {
             return Ok(true);
         }
         let other = ListQuery::new(1)
@@ -1198,7 +1200,7 @@ impl Jobs<'_> {
     /// Whether a stored-file record needs the recording's copy of `sha`. The pipeline writes
     /// one for every file of a session, and only the recording holds the bytes until the file
     /// is read (and so copied to the artifacts bucket).
-    async fn listed_file_needs(&self, sha: &str, held: &Held) -> StoreResult<bool> {
+    async fn listed_file_needs(&self, sha: &str, held: &Names<'_>) -> StoreResult<bool> {
         let mut query = ListQuery::new(ROWS_PER_DIGEST)
             .when(Cond::Eq("sha256".into(), SqlValue::Text(sha.to_owned())));
         query.include_deleted = true;
@@ -1206,15 +1208,18 @@ impl Jobs<'_> {
         if page.next.is_some() {
             return Ok(true);
         }
+        let sessions = page
+            .items
+            .iter()
+            .filter_map(|r| r.record.session_id.clone());
+        let sessions = held.among(RefKind::Session, sessions.collect()).await?;
         for row in page.items {
             let r = row.record;
             let matters = r.flagged
                 || r.legal_hold
                 || r.severity.is_some_and(|s| s > Severity::Low)
                 || r.kind == ObjectKind::Capture
-                || r.session_id
-                    .as_ref()
-                    .is_some_and(|s| held.references.sessions.contains(s));
+                || r.session_id.as_ref().is_some_and(|s| sessions.contains(s));
             if matters {
                 return Ok(true);
             }
@@ -1634,7 +1639,7 @@ impl Jobs<'_> {
     pub(super) async fn erase_recordings(
         &self,
         subject: IpNet,
-        held: &Held,
+        held: &Names<'_>,
     ) -> StoreResult<RecordingErasure> {
         let mut out = RecordingErasure::default();
         let within = vec![Cond::Within("source_ip".into(), subject)];
@@ -1657,10 +1662,16 @@ impl Jobs<'_> {
             self.list_recordings_step(&mut walk).await?;
         }
         // What a held session's row names and its recording does not say yet.
-        let kept = self
-            .look_at_sessions(&held.references.sessions, since)
-            .await?
-            .files;
+        let mut kept = BTreeSet::new();
+        let mut past: Option<String> = None;
+        loop {
+            let page = held.page(RefKind::Session, past.as_deref(), CHUNK).await?;
+            kept.extend(self.look_at_sessions(&page, since).await?.files);
+            if page.len() < CHUNK {
+                break;
+            }
+            past = page.last().cloned();
+        }
         for _ in 0..MAX_ERASURE_LISTINGS {
             if walk.done() {
                 break;
@@ -1668,8 +1679,10 @@ impl Jobs<'_> {
             self.list_recordings_step(&mut walk).await?;
         }
         let mut listed = Vec::new();
+        let sessions = rows.iter().map(|r| r.record.session_id.clone()).collect();
+        let sessions = held.among(RefKind::Session, sessions).await?;
         for row in rows {
-            if held.references.sessions.contains(&row.record.session_id) {
+            if sessions.contains(&row.record.session_id) {
                 out.held += 1;
                 continue;
             }

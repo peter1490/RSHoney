@@ -45,6 +45,7 @@ pub async fn run(store: &dyn CasActorStateStore, env: &dyn Env, clock: Clock<'_>
     concurrent_cas(store, &ns).await?;
     port_revisions(store, &ns, clock).await?;
     paging(store, &ns, clock).await?;
+    scanning(store, &ns, clock).await?;
     limits(store, &ns).await?;
     Ok(())
 }
@@ -578,6 +579,70 @@ async fn paging(store: &dyn CasActorStateStore, ns: &str, clock: Clock<'_>) -> O
     ensure!(got == ["ab", "z"], "expired key listed: {got:?}");
     for k in ordered {
         store.delete(ns, k).await.map_err(ctx("cleanup"))?;
+    }
+    Ok(())
+}
+
+/// A walk of the whole store: everything there is read exactly once, whatever the page size,
+/// what has expired is not, and a cursor is a position.
+async fn scanning(store: &dyn CasActorStateStore, ns: &str, clock: Clock<'_>) -> Outcome {
+    let spaces = [
+        format!("{ns}-scan-a"),
+        format!("{ns}-scan-a b%'\\"),
+        format!("{ns}-scan-B"),
+    ];
+    let most = store.limits().max_entries.min(4);
+    let mut put = Vec::new();
+    for space in &spaces {
+        for key in ["", "A", "a", "é"].into_iter().take(most) {
+            store
+                .put(space, key, Bytes::from(format!("{space}/{key}")), None)
+                .await
+                .map_err(ctx("put"))?;
+            put.push((space.clone(), key.to_owned()));
+        }
+    }
+    put.sort();
+    let gone = format!("{ns}-scan-gone");
+    store
+        .put(&gone, "k", Bytes::new(), Some(Duration::from_secs(1)))
+        .await
+        .map_err(ctx("short-lived"))?;
+    clock(Duration::from_secs(2));
+    let mine = format!("{ns}-scan-");
+    for size in [1, 3, 1000] {
+        let mut after: Option<(String, String)> = None;
+        let mut got = Vec::new();
+        for turn in 0.. {
+            ensure!(turn < 100_000, "the walk does not end");
+            let cursor = after.as_ref().map(|(n, k)| (n.as_str(), k.as_str()));
+            let page = store.scan_after(cursor, size).await.map_err(ctx("scan"))?;
+            ensure!(page.len() <= size, "page of {} for {size}", page.len());
+            let last = page.len() < size;
+            after = page.last().map(|e| (e.namespace.clone(), e.key.clone()));
+            for e in page {
+                if e.namespace.starts_with(&mine) {
+                    ensure!(
+                        e.entry.value == format!("{}/{}", e.namespace, e.key).as_bytes(),
+                        "value of {} {}: {:?}",
+                        e.namespace,
+                        e.key,
+                        e.entry.value
+                    );
+                    got.push((e.namespace, e.key));
+                }
+            }
+            if last {
+                break;
+            }
+        }
+        got.sort();
+        ensure!(got == put, "pages of {size}: {got:?}");
+    }
+    let none = store.scan_after(None, 0).await.map_err(ctx("none"))?;
+    ensure!(none.is_empty(), "limit 0: {}", none.len());
+    for (space, key) in &put {
+        store.delete(space, key).await.map_err(ctx("cleanup"))?;
     }
     Ok(())
 }
