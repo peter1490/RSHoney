@@ -5,7 +5,7 @@
 //! show (a bound never reached, a timer longer than the run) is taken from the kernel's
 //! published behaviour and marked `assumed` in the provenance.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::Observation;
 use super::analyze::{self, Seen};
@@ -99,10 +99,20 @@ impl Build<'_> {
 /// The type-of-service rule that turns each request byte into the reply byte.
 fn tos_rule(pairs: &[(u8, u8)]) -> Result<TosRule> {
     let fits = |f: &dyn Fn(u8) -> u8| pairs.iter().all(|(q, r)| f(*q) == *r);
+    // Whether the byte is copied whole or without its ECN bits shows only where a request
+    // had one of them set.
+    let ecn_probed = pairs.iter().any(|(q, _)| q & 3 != 0);
     if fits(&|_| 0) {
         Ok(TosRule::Zero)
     } else if fits(&|q| q) {
+        if !ecn_probed {
+            return Err(format!(
+                "copied type of service, but no request had an ECN bit set: {pairs:?}"
+            ));
+        }
         Ok(TosRule::Echo)
+    } else if fits(&|q| q & 0xfc) {
+        Ok(TosRule::EchoDscp)
     } else if fits(&|q| (q & 0x1e) | 0xc0) {
         Ok(TosRule::InternetControl)
     } else {
@@ -198,7 +208,7 @@ impl Build<'_> {
         };
 
         let echo_df = self.df_of(&["icmp4/echo", "icmp4/echo-nodf"])?;
-        let echo_tos = self.tos_of(&["icmp4/echo-tos"])?;
+        let echo_tos = self.tos_of(&["icmp4/echo-tos", "icmp4/echo-ecn", "icmp4/echo-ect"])?;
         class(
             self,
             ReplyClass::IcmpEchoReply,
@@ -206,10 +216,15 @@ impl Build<'_> {
             Some(echo_df),
             Some(echo_tos),
             Some("peer"),
-            "icmp4/echo, icmp4/echo-nodf, icmp4/echo-tos, icmp4/echo-series",
+            "icmp4/echo, icmp4/echo-nodf, icmp4/echo-tos, echo-ecn, echo-ect, echo-series",
         );
         let err_df = self.df_of(&["udp4/closed-4", "udp4/closed-nodf"])?;
-        let err_tos = self.tos_of(&["udp4/closed-tos", "udp4/closed-tos-ce", "udp4/closed-4"])?;
+        let err_tos = self.tos_of(&[
+            "udp4/closed-tos",
+            "udp4/closed-tos-ce",
+            "udp4/closed-tos-all",
+            "udp4/closed-4",
+        ])?;
         class(
             self,
             ReplyClass::IcmpError,
@@ -220,7 +235,11 @@ impl Build<'_> {
             "udp4/closed-4, udp4/closed-nodf, udp4/closed-tos, udp4/closed-series",
         );
         let info_df = self.df_of(&["icmp4/timestamp"])?;
-        let info_tos = self.tos_of(&["icmp4/timestamp", "icmp4/timestamp-tos"])?;
+        let info_tos = self.tos_of(&[
+            "icmp4/timestamp",
+            "icmp4/timestamp-tos",
+            "icmp4/timestamp-ecn",
+        ])?;
         class(
             self,
             ReplyClass::IcmpInfoReply,
@@ -228,7 +247,7 @@ impl Build<'_> {
             Some(info_df),
             Some(info_tos),
             Some("peer"),
-            "icmp4/timestamp, icmp4/timestamp-tos",
+            "icmp4/timestamp, icmp4/timestamp-tos, icmp4/timestamp-ecn",
         );
         let udp_df = self.df_of(&["udp4/echo"])?;
         class(
@@ -240,7 +259,13 @@ impl Build<'_> {
             Some("peer"),
             "udp4/echo: the echo service's datagrams",
         );
-        let closed_tos = self.tos_of(&["probe4/closed/syn-tos", "probe4/closed/fin-tos"])?;
+        let closed_tos = self.tos_of(&[
+            "probe4/closed/syn-tos",
+            "probe4/closed/fin-tos",
+            "probe4/closed/ecn-syn",
+            "probe4/closed/ecn-fin",
+            "probe4/closed/ecn-ack",
+        ])?;
         class(
             self,
             ReplyClass::ClosedPortReset,
@@ -248,9 +273,14 @@ impl Build<'_> {
             None,
             Some(closed_tos),
             None,
-            "probe4/closed/syn-tos, probe4/closed/fin-tos",
+            "probe4/closed/syn-tos, fin-tos, ecn-syn, ecn-fin, ecn-ack",
         );
-        let open_tos = self.tos_of(&["probe4/open/ack-tos"])?;
+        let open_tos = self.tos_of(&[
+            "probe4/open/ack-tos",
+            "probe4/open/ecn-ack-ect",
+            "probe4/open/ecn-ack-ce",
+            "probe4/open/ecn-ack-all",
+        ])?;
         class(
             self,
             ReplyClass::OpenPortReset,
@@ -258,7 +288,7 @@ impl Build<'_> {
             None,
             Some(open_tos),
             None,
-            "probe4/open/ack-tos",
+            "probe4/open/ack-tos, ecn-ack-ect, ecn-ack-ce, ecn-ack-all",
         );
         class(
             self,
@@ -398,13 +428,72 @@ impl Build<'_> {
         let trim = self.answered("frag4/odd")?;
         self.note("ip.fragments.trim_unaligned", "frag4/odd");
         self.note("ip.fragments.min_fragment_payload", "frag4/tiny answered");
+        let empty_discards = self.empty_fragment_discards(4, "ip.fragments")?;
+        let combine_ecn = self.fragment_ecn(4, "ip.fragments")?;
         Ok(FragmentSpec {
             timeout_ms: timeout,
             overlap: OverlapPolicy::DiscardPartial,
             time_exceeded: true,
             min_fragment_payload: 0,
             trim_unaligned: trim,
+            empty_discards,
+            combine_ecn,
         })
+    }
+
+    /// Whether a fragment without data costs the datagram it belongs to.
+    fn empty_fragment_discards(&mut self, family: u8, prefix: &str) -> Result<bool> {
+        let ids = [
+            format!("frag{family}/empty-middle"),
+            format!("frag{family}/empty-last"),
+        ];
+        let mut answered = 0;
+        for id in &ids {
+            answered += usize::from(self.echo_answered(id)?);
+        }
+        self.note(&format!("{prefix}.empty_discards"), ids.join(", "));
+        match answered {
+            0 => Ok(true),
+            n if n == ids.len() => Ok(false),
+            _ => Err(format!("{}: only some were answered", ids.join(", "))),
+        }
+    }
+
+    /// Whether the ECN bits of the fragments of a datagram are combined.
+    fn fragment_ecn(&mut self, family: u8, prefix: &str) -> Result<bool> {
+        let mixed = [
+            format!("frag{family}/ecn-not-ect"),
+            format!("frag{family}/ecn-not-ce"),
+        ];
+        let mut answered = 0;
+        for id in &mixed {
+            answered += usize::from(self.echo_answered(id)?);
+        }
+        let marked = format!("frag{family}/ecn-ect-ce");
+        self.note(
+            &format!("{prefix}.combine_ecn"),
+            format!("{}, {marked}", mixed.join(", ")),
+        );
+        if answered == mixed.len() {
+            return Ok(false);
+        }
+        let v = self.seen(&marked)?;
+        let congestion = v
+            .iter()
+            .find(|s| s.rx() && s.icmp().is_some_and(|m| m.kind == 0 || m.kind == 129))
+            .is_some_and(|s| s.ip.tos & 3 == 3);
+        if answered != 0 || !congestion {
+            return Err(format!(
+                "{}, {marked}: the ECN bits are handled unlike any rule known",
+                mixed.join(", ")
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Whether an echo request of the conversation was answered with an echo reply.
+    fn echo_answered(&self, id: &str) -> Result<bool> {
+        Ok(analyze::rx_icmp(&self.seen(id)?).any(|(_, m)| m.kind == 0 || m.kind == 129))
     }
 
     /// The reassembly time: the setting, checked against when the error arrived.
@@ -548,7 +637,26 @@ impl Build<'_> {
             quote_next_byte: next,
             renew_after_half: renewed,
             advertise_learned: advertise,
+            keep_df_on_syn_ack: clear_df && self.syn_ack_keeps_df(&name("keep_df_on_syn_ack"))?,
         })
+    }
+
+    /// Whether the SYN-ACK of a connection opened after a report below the floor still has
+    /// the don't-fragment bit, its data not.
+    fn syn_ack_keeps_df(&mut self, field: &str) -> Result<bool> {
+        let id = "pmtu4/tcp-below-floor";
+        let v = self.seen(id)?;
+        let at = v
+            .iter()
+            .rposition(|s| s.rx() && s.tcp().is_some_and(Tcp::syn))
+            .ok_or_else(|| format!("{id}: no second SYN-ACK"))?;
+        let after = v.get(at..).unwrap_or(&[]);
+        let data_clear = analyze::rx_tcp(after).any(|(s, t)| t.payload > 0 && !s.ip.df);
+        if !data_clear {
+            return Err(format!("{id}: the data of the second connection has DF"));
+        }
+        self.note(field, id);
+        Ok(after.first().is_some_and(|s| s.ip.df))
     }
 
     // ---------------------------------------------------------------------------------------
@@ -974,6 +1082,128 @@ impl Build<'_> {
             .is_some_and(|t| t.flags == TcpFlags::ACK && t.payload == 0))
     }
 
+    /// Whether an acknowledgment that echoes a timestamp nobody sent leaves the connection
+    /// half open and is answered.
+    fn checks_tsecr(&self) -> Result<bool> {
+        let bare = |t: &Tcp| !t.syn() && !t.rst() && t.payload == 0;
+        let future = self.acked_after("synrcv/tsecr-future", bare)?;
+        let past = self.acked_after("synrcv/tsecr-past", bare)?;
+        let zero = self.acked_after("synrcv/tsecr-zero", bare)?;
+        match (future, past, zero) {
+            (true, true, false) => Ok(true),
+            (false, false, false) => Ok(false),
+            other => Err(format!("synrcv/tsecr-*: future, past, zero: {other:?}")),
+        }
+    }
+
+    /// Whether the acknowledgment of a half-open connection copies the DSCP of what it
+    /// answers.
+    fn half_open_ack_dscp(&self) -> Result<bool> {
+        let id = "tos4/half-open";
+        let v = self.seen(id)?;
+        let at = v
+            .iter()
+            .position(|s| s.tx() && s.ip.tos != 0 && s.tcp().is_some_and(|t| !t.syn()))
+            .ok_or_else(|| format!("{id}: no probe"))?;
+        let sent = v.get(at).map_or(0, |s| s.ip.tos);
+        let reply = v
+            .get(at..)
+            .unwrap_or(&[])
+            .iter()
+            .find(|s| s.rx())
+            .ok_or_else(|| format!("{id}: not answered"))?;
+        match reply.ip.tos {
+            0 => Ok(false),
+            t if t == sent & 0xfc && sent & 3 != 0 => Ok(true),
+            t => Err(format!("{id}: {sent:#04x} answered with {t:#04x}")),
+        }
+    }
+
+    /// Whether a reset closed the connection of a conversation that sends one the system can
+    /// only obey if it takes it as exact: the prober's later segment then meets no
+    /// connection and is answered with a reset.
+    fn reset_taken(&self, id: &str) -> Result<bool> {
+        Ok(analyze::rx_tcp(&self.seen(id)?).any(|(_, t)| t.rst()))
+    }
+
+    fn reset_after_fin(&mut self) -> Result<bool> {
+        let one = self.reset_taken("reset/after-fin")?;
+        if self.reset_taken("reset/after-fin-2")? {
+            return Err("reset/after-fin-2: a reset two bytes early was taken".into());
+        }
+        self.note(
+            "tcp.connection.reset_after_peer_fin",
+            "reset/after-fin, reset/after-fin-2",
+        );
+        Ok(one)
+    }
+
+    /// Whether a FIN counts in SACK blocks, and one received again is reported.
+    fn sack_covers_fin(&mut self) -> Result<bool> {
+        // The block reported for data with a FIN ahead of a hole.
+        let id = "fin4/hole";
+        let v = self.seen(id)?;
+        let sent = v
+            .iter()
+            .find(|s| s.tx() && s.tcp().is_some_and(|t| t.fin() && t.payload > 0))
+            .and_then(Seen::tcp)
+            .ok_or_else(|| format!("{id}: no FIN with data"))?;
+        let block = analyze::rx_tcp(&v)
+            .find_map(|(_, t)| t.parsed.sack_blocks.first().copied())
+            .ok_or_else(|| format!("{id}: no SACK block"))?;
+        let counted = match block.1.wrapping_sub(sent.seq).checked_sub(sent.payload) {
+            Some(1) => true,
+            Some(0) => false,
+            _ => return Err(format!("{id}: a block of {block:?}")),
+        };
+        // A FIN that arrives a second time.
+        let id = "fin4/again";
+        let v = self.seen(id)?;
+        let reported = analyze::rx_tcp(&v).any(|(_, t)| !t.parsed.sack_blocks.is_empty());
+        if reported != counted {
+            return Err(format!(
+                "{id} and fin4/hole disagree about whether a FIN counts in SACK blocks"
+            ));
+        }
+        self.note("tcp.connection.sack_covers_fin", "fin4/hole, fin4/again");
+        Ok(counted)
+    }
+
+    /// Whether queued data waits for the persist timer while the window is smaller than a
+    /// segment, with nothing in flight.
+    fn holds_window_limited(&mut self) -> Result<bool> {
+        let mut held = Vec::new();
+        for (id, window) in [("window/reopen-500", 500u16), ("window/reopen-128", 1)] {
+            let v = self.seen(id)?;
+            let opened = v
+                .iter()
+                .position(|s| s.tx() && s.tcp().is_some_and(|t| t.window == window))
+                .ok_or_else(|| format!("{id}: the window was not reopened"))?;
+            let at = v.get(opened).map_or(0.0, Seen::ms);
+            let after = analyze::rx_tcp(v.get(opened..).unwrap_or(&[]))
+                .find(|(_, t)| t.payload > 0)
+                .map(|(s, _)| s.ms() - at)
+                .ok_or_else(|| format!("{id}: nothing was sent into the window"))?;
+            held.push(after > 150.0);
+        }
+        self.note(
+            "tcp.connection.hold_window_limited",
+            "window/reopen-500, window/reopen-128",
+        );
+        match held.as_slice() {
+            [a, b] if a == b => Ok(*a),
+            _ => Err("window/reopen-*: held in one conversation, sent at once in the other".into()),
+        }
+    }
+
+    /// Whether the congestion window starts again after the connection was idle.
+    fn slow_start_after_idle(&mut self) -> Result<bool> {
+        Ok(self.setting(
+            "tcp.connection.slow_start_after_idle",
+            "net/ipv4/tcp_slow_start_after_idle",
+        )? != 0)
+    }
+
     fn connection(&mut self) -> Result<ConnectionSpec> {
         let (_, sa) = self.syn_ack("syn4/linux")?;
         self.note(
@@ -1110,10 +1340,13 @@ impl Build<'_> {
                 let v = self.seen("synrcv/rst-inwindow")?;
                 analyze::rx_tcp(&v).any(|(_, t)| t.rst())
             },
+            check_tsecr: self.checks_tsecr()?,
+            ack_echoes_dscp: self.half_open_ack_dscp()?,
         };
         self.note(
             "tcp.connection.half_open",
-            "synrcv/old-seq, synrcv/new-syn, synrcv/rst-inwindow",
+            "synrcv/old-seq, synrcv/new-syn, synrcv/rst-inwindow, synrcv/tsecr-*, \
+             tos4/half-open",
         );
 
         self.assumed(
@@ -1178,6 +1411,14 @@ impl Build<'_> {
             retransmit_into_zero_window: self.retransmit_into_zero_window()?,
             undo_spurious_recovery: self.undo_spurious_recovery()?,
             window_grows_by_acked: self.window_grows_by_acked()?,
+            slow_start_after_idle: self.slow_start_after_idle()?,
+            reset_at_sack_edge: {
+                self.note("tcp.connection.reset_at_sack_edge", "reset/sack-edge");
+                self.reset_taken("reset/sack-edge")?
+            },
+            reset_after_peer_fin: self.reset_after_fin()?,
+            sack_covers_fin: self.sack_covers_fin()?,
+            hold_window_limited: self.holds_window_limited()?,
             accept_straddling_window: self.accept_straddling_window()?,
             time_wait_ms: time_wait,
             fin_wait2_timeout_ms: u32::try_from(fin_wait * 1000).map_err(|e| e.to_string())?,
@@ -1870,11 +2111,15 @@ impl Build<'_> {
         );
         self.assumed(
             "tcp.syn_cookies",
-            "the cookie's counter, MSS table and lifetime are those of the kernel's source",
+            "the cookie's counter and lifetime are those of the kernel's source",
         );
+        let own = self.syn_ack("cookie4/linux")?.1.parsed.mss.unwrap_or(0);
+        let mss_table = self
+            .cookie_mss_table(4, own)?
+            .ok_or("no cookie4/data-* conversations")?;
         Ok(SynCookieSpec {
             when: CookieWhen::Overflow,
-            mss_table: vec![536, 1300, 1440, 1460],
+            mss_table,
             counter_bits: 8,
             mss_bits: 2,
             period_ms: 60_000,
@@ -1885,22 +2130,119 @@ impl Build<'_> {
         })
     }
 
-    /// The segment size used towards a peer that named none, options included.
-    fn default_peer_mss(&mut self) -> Result<u16> {
-        let v = self.seen("data4/nomss")?;
-        let largest = analyze::rx_tcp(&v)
+    /// The MSS values a cookie of one address family can hold, from connections rebuilt
+    /// from cookies for SYNs that offered different ones (`cookie4/data-mss1300`): the size
+    /// of the segments sent and the window show which value was restored. `None` when the
+    /// observation has no such conversations.
+    fn cookie_mss_table(&mut self, family: u8, own: u16) -> Result<Option<Vec<u16>>> {
+        let prefix = format!("cookie{family}/data-");
+        // What the SYN offered, the largest segment, the window of the first segment after
+        // the handshake, and the bytes the system had received by then.
+        let mut probes: Vec<(Option<u16>, u16, u32, u32)> = Vec::new();
+        for c in &self.o.conversations {
+            let Some(rest) = c.id.strip_prefix(&prefix) else {
+                continue;
+            };
+            let offered = match rest.strip_prefix("mss") {
+                Some(n) => Some(n.parse::<u16>().map_err(|e| format!("{}: {e}", c.id))?),
+                None if rest == "nomss" => None,
+                None => continue,
+            };
+            let v = self.seen(&c.id)?;
+            let segment = self.largest_segment(&c.id)?;
+            let window = analyze::rx_tcp(&v)
+                .find(|(_, t)| !t.syn())
+                .map(|(_, t)| u32::from(t.window))
+                .ok_or_else(|| format!("{}: nothing after the handshake", c.id))?;
+            let received = v
+                .iter()
+                .find_map(|s| s.tcp().filter(|t| s.tx() && t.payload > 0))
+                .map_or(0, |t| t.payload);
+            probes.push((offered, segment, window, received));
+        }
+        if probes.is_empty() {
+            return Ok(None);
+        }
+        probes.sort_by_key(|p| p.0);
+        // The window is the largest whole number of the cookie's segments, less what has
+        // arrived unless the system had reason to leave it as it was.
+        let fits = |mss: u16, window: u32, received: u32| {
+            let whole = u32::from((u16::MAX / mss.max(1)) * mss);
+            whole == window || whole == window.saturating_add(received)
+        };
+        let mut table: Vec<u16> = Vec::new();
+        let mut previous: Option<(Option<u16>, u16, u32)> = None;
+        for &(offered, segment, window, received) in &probes {
+            if previous.is_none_or(|p| (p.1, p.2) != (segment, window)) {
+                let value = if segment < own {
+                    Some(segment)
+                } else {
+                    let low = previous.and_then(|p| p.0).map_or(own, |m| m.max(own));
+                    let high = offered.unwrap_or(own);
+                    (low..=high).rev().find(|m| fits(*m, window, received))
+                };
+                let value = value.ok_or_else(|| {
+                    format!("{prefix}*: no MSS gives segments of {segment} and window {window}")
+                })?;
+                if table.last().is_some_and(|last| *last >= value) {
+                    return Err(format!("{prefix}*: the values found do not ascend"));
+                }
+                table.push(value);
+            }
+            previous = Some((offered, segment, window));
+        }
+        let default = self.largest_segment(&format!("data{family}/nomss-bare"))?;
+        for &(offered, segment, window, received) in &probes {
+            let peer = offered.unwrap_or(default);
+            let held = table
+                .iter()
+                .rev()
+                .find(|m| **m <= peer)
+                .or_else(|| table.first())
+                .copied()
+                .unwrap_or(0);
+            if held.min(own) != segment || !fits(held, window, received) {
+                return Err(format!(
+                    "{prefix}*: an offer of {offered:?} does not fit the table {table:?}"
+                ));
+            }
+        }
+        let field = if family == 4 {
+            "tcp.syn_cookies.mss_table"
+        } else {
+            "ipv6.cookie_mss_table"
+        };
+        self.note(
+            field,
+            format!(
+                "{prefix}*: segment sizes and windows of connections rebuilt for {} offers",
+                probes.len()
+            ),
+        );
+        Ok(Some(table))
+    }
+
+    /// The largest data segment of a conversation, TCP options included.
+    fn largest_segment(&self, id: &str) -> Result<u16> {
+        let largest = analyze::rx_tcp(&self.seen(id)?)
             .filter(|(_, t)| t.payload > 0 && !t.syn())
             .map(|(_, t)| {
                 t.payload
                     .saturating_add(u32::try_from(t.options.len()).unwrap_or(0))
             })
             .max()
-            .ok_or("data4/nomss: no data")?;
+            .ok_or_else(|| format!("{id}: no data"))?;
+        u16::try_from(largest).map_err(|e| e.to_string())
+    }
+
+    /// The segment size used towards a peer that named none, options included.
+    fn default_peer_mss(&mut self) -> Result<u16> {
+        let largest = self.largest_segment("data4/nomss")?;
         self.note(
             "tcp.syn_validation.default_peer_mss",
             "data4/nomss: the largest segment to a peer that named no MSS, options included",
         );
-        u16::try_from(largest).map_err(|e| e.to_string())
+        Ok(largest)
     }
 
     fn tcp(&mut self) -> Result<TcpBehaviour> {
@@ -2146,41 +2488,46 @@ impl Build<'_> {
         if sa.ip.flow_label == 0 {
             return Err("syn6/linux: no flow label".into());
         }
-        let v = self.seen("data6/w100")?;
-        let labels: Vec<u32> = v
-            .iter()
-            .filter(|s| s.rx())
-            .map(|s| s.ip.flow_label)
-            .collect();
-        if labels.windows(2).any(|w| w[0] != w[1]) {
-            return Err("data6/w100: the flow label changes within a connection".into());
-        }
-        self.note(
-            "ipv6.flow_label",
-            "syn6/linux, data6/w100: one label per flow",
-        );
+        let flow_label = self.flow_label()?;
+        let default_peer_mss = self.default_peer_mss6()?;
+        let cookie_mss_table = self.cookie_mss_table(6, mss.unwrap_or(0))?;
 
         let mut per_class = BTreeMap::new();
         for (class, name, ids) in [
             (
                 ReplyClass::ClosedPortReset,
                 "closed_port_reset",
-                &["probe6/closed/syn-tos", "probe6/closed/fin-tos"][..],
+                &[
+                    "probe6/closed/syn-tos",
+                    "probe6/closed/fin-tos",
+                    "probe6/closed/ecn-syn",
+                    "probe6/closed/ecn-fin",
+                    "probe6/closed/ecn-ack",
+                ][..],
             ),
             (
                 ReplyClass::OpenPortReset,
                 "open_port_reset",
-                &["probe6/open/ack-tos"][..],
+                &[
+                    "probe6/open/ack-tos",
+                    "probe6/open/ecn-ack-ect",
+                    "probe6/open/ecn-ack-ce",
+                    "probe6/open/ecn-ack-all",
+                ][..],
             ),
             (
                 ReplyClass::IcmpEchoReply,
                 "icmp_echo_reply",
-                &["icmp6/echo-tos"][..],
+                &["icmp6/echo-tos", "icmp6/echo-ecn", "icmp6/echo-ect"][..],
             ),
             (
                 ReplyClass::IcmpError,
                 "icmp_error",
-                &["udp6/closed-tos", "udp6/closed-tos-ce"][..],
+                &[
+                    "udp6/closed-tos",
+                    "udp6/closed-tos-ce",
+                    "udp6/closed-tos-all",
+                ][..],
             ),
         ] {
             let rule = self.tos_of(ids)?;
@@ -2247,6 +2594,8 @@ impl Build<'_> {
                 time_exceeded: true,
                 min_fragment_payload: 0,
                 trim_unaligned: false,
+                empty_discards: self.empty_fragment_discards(6, "ipv6.fragments")?,
+                combine_ecn: self.fragment_ecn(6, "ipv6.fragments")?,
             }
         };
         self.note("ipv6.mtu", "the link of the observation");
@@ -2276,9 +2625,11 @@ impl Build<'_> {
         Ok(Ipv6Behaviour {
             hop_limit: sa.ip.ttl,
             traffic_class,
-            flow_label: FlowLabelRule::PerFlow,
+            flow_label,
             per_class,
             mss,
+            default_peer_mss: Some(default_peer_mss),
+            cookie_mss_table,
             echo,
             errors: Icmp6ErrorSpec {
                 max_reply_len: max,
@@ -2298,6 +2649,88 @@ impl Build<'_> {
             silent_routing_types,
             fragment_errors,
         })
+    }
+
+    /// How IPv6 flow labels change, from the same exchanges repeated.
+    fn flow_label(&mut self) -> Result<FlowLabelRule> {
+        // Whether all, or one only, of the labels of the packets `pick` keeps are alike.
+        let distinct = |v: &[Seen], pick: &dyn Fn(&Seen) -> bool| {
+            let labels: Vec<u32> = v
+                .iter()
+                .filter(|s| s.rx() && pick(s))
+                .map(|s| s.ip.flow_label)
+                .collect();
+            let count = labels.iter().collect::<BTreeSet<_>>().len();
+            (labels.len(), count)
+        };
+        let within = self.seen("data6/w100")?;
+        let (sent, labels) = distinct(&within, &|_| true);
+        if sent < 2 || labels != 1 {
+            return Err("data6/w100: the flow label changes within a connection".into());
+        }
+        let syn = |s: &Seen| s.tcp().is_some_and(Tcp::syn);
+        let data = |s: &Seen| s.tcp().is_some_and(|t| t.payload > 0 && !t.syn());
+        // SYN-ACKs sent again, connections of one address pair and ports after each other,
+        // and data sent again after timeouts (the first repetition is a loss probe, which
+        // keeps the label).
+        let repeated = distinct(&self.seen("rto6/synack")?, &syn);
+        let again = distinct(&self.seen("isn6/same")?, &syn);
+        let timeouts = distinct(&self.seen("rto6/data")?, &data);
+        let all = [repeated, again, timeouts];
+        if all.iter().any(|(n, _)| *n < 4) {
+            return Err(format!("the flow label: too few packets to tell: {all:?}"));
+        }
+        let redrawn = |(n, distinct): (usize, usize)| distinct + 2 >= n;
+        let rule = if all.iter().all(|x| redrawn(*x)) {
+            // A packet that belongs to no connection: by ICMPv6 type.
+            let types = self.seen("flow6/types")?;
+            let of = |kind: u8| {
+                analyze::rx_icmp(&types)
+                    .filter(move |(_, m)| m.kind == kind)
+                    .map(|(s, _)| s.ip.flow_label)
+                    .next()
+            };
+            match (of(129), of(1)) {
+                (Some(echo), Some(unreachable)) if echo != unreachable => {}
+                other => {
+                    return Err(format!(
+                        "flow6/types: echo reply and unreachable labels: {other:?}"
+                    ));
+                }
+            }
+            FlowLabelRule::PerConnection
+        } else if all.iter().all(|(_, distinct)| *distinct == 1) {
+            FlowLabelRule::PerFlow
+        } else {
+            return Err(format!(
+                "the flow label: (packets, distinct labels) of rto6/synack, isn6/same and \
+                 rto6/data fit no rule: {all:?}"
+            ));
+        };
+        self.note(
+            "ipv6.flow_label",
+            "data6/w100 (one label within a connection), rto6/synack and rto6/data (a new one \
+             at each repetition of the SYN-ACK and each retransmission timeout), isn6/same (a \
+             new one per connection), flow6/types (ICMPv6 errors and echo replies differ)",
+        );
+        Ok(rule)
+    }
+
+    /// The segment size used over IPv6 towards a peer that named none, options included.
+    fn default_peer_mss6(&mut self) -> Result<u16> {
+        let largest = self.largest_segment("data6/nomss")?;
+        let bare = self.largest_segment("data6/nomss-bare")?;
+        if largest != bare {
+            return Err(format!(
+                "data6/nomss: {largest} bytes with options, {bare} without"
+            ));
+        }
+        self.note(
+            "ipv6.default_peer_mss",
+            "data6/nomss, data6/nomss-bare: the largest segment to a peer that named no MSS, \
+             options included",
+        );
+        Ok(largest)
     }
 
     fn neighbor(&mut self) -> Result<NeighborSpec> {
@@ -2380,4 +2813,25 @@ pub fn persona(o: &Observation, name: &str) -> Result<Compiled> {
         persona,
         provenance: b.provenance,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copied_type_of_service_needs_a_probe_with_ecn_bits() {
+        // DSCP values alone do not tell a whole copy from one without the ECN bits.
+        assert!(tos_rule(&[(0x08, 0x08), (0x04, 0x04)]).is_err());
+        assert_eq!(tos_rule(&[(0x08, 0x08), (0xff, 0xff)]), Ok(TosRule::Echo));
+        assert_eq!(
+            tos_rule(&[(0x08, 0x08), (0xff, 0xfc), (0x02, 0x00)]),
+            Ok(TosRule::EchoDscp)
+        );
+        assert_eq!(
+            tos_rule(&[(0x08, 0xc8), (0x0f, 0xce)]),
+            Ok(TosRule::InternetControl)
+        );
+        assert_eq!(tos_rule(&[(0x08, 0x00), (0xff, 0x00)]), Ok(TosRule::Zero));
+    }
 }

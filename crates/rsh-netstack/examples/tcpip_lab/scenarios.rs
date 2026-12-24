@@ -1587,6 +1587,7 @@ pub fn all() -> Vec<Scenario> {
     neighbor_scenarios(&mut l);
     rate_scenarios(&mut l);
     super::edge::scenarios(&mut l);
+    super::more::scenarios(&mut l);
     l.0
 }
 
@@ -1664,5 +1665,6 @@ pub fn cookies() -> Vec<Scenario> {
             p.listen(Duration::from_secs(8));
         });
     }
+    super::more::cookies(&mut l);
     l.0
 }

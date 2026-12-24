@@ -348,12 +348,25 @@ impl Peer {
 
     /// An IPv4 fragment of an upper-layer message.
     pub fn fragment4(&mut self, id: u16, protocol: u8, data: &[u8], offset: usize, more: bool) {
+        self.fragment4_tos(0, id, protocol, data, offset, more);
+    }
+
+    /// The same with a type of service.
+    pub fn fragment4_tos(
+        &mut self,
+        tos: u8,
+        id: u16,
+        protocol: u8,
+        data: &[u8],
+        offset: usize,
+        more: bool,
+    ) {
         let (IpAddr::V4(src), IpAddr::V4(dst)) = (self.src, self.dst) else {
             return;
         };
         let mut p = ipv4::build(
             &ipv4::Ipv4Out {
-                tos: 0,
+                tos,
                 id,
                 df: false,
                 ttl: 64,
@@ -373,12 +386,29 @@ impl Peer {
 
     /// An IPv6 fragment of an upper-layer message.
     pub fn fragment6(&mut self, id: u32, protocol: u8, data: &[u8], offset: usize, more: bool) {
+        self.fragment6_tos(0, id, protocol, data, offset, more);
+    }
+
+    /// The same with a traffic class.
+    pub fn fragment6_tos(
+        &mut self,
+        tos: u8,
+        id: u32,
+        protocol: u8,
+        data: &[u8],
+        offset: usize,
+        more: bool,
+    ) {
         let mut payload = vec![protocol, 0];
         let field = ((offset / 8) as u16) << 3 | u16::from(more);
         payload.extend_from_slice(&field.to_be_bytes());
         payload.extend_from_slice(&id.to_be_bytes());
         payload.extend_from_slice(data);
-        self.send(Ip::default(), ipv6::next::FRAGMENT, &payload);
+        let ip = Ip {
+            tos,
+            ..Ip::default()
+        };
+        self.send(ip, ipv6::next::FRAGMENT, &payload);
     }
 }
 

@@ -136,7 +136,7 @@ Added fields (all optional; omitted they keep the earlier behaviour):
 - `tcp.connection.urgent`: `{pointer: after_last | at_last, out_of_band}` (RFC 6093 conventions; `out_of_band` holds the urgent byte apart, read with `recv_urgent`).
 - `ipv6`: `{hop_limit, traffic_class, flow_label: zero | echo | per_flow | random, per_class, mss, echo, errors: {max_reply_len, unused, rate_limit}, unknown_next_header, neighbor: {router, override_flag, link_address, answer_dad}, fragments, path_mtu_discovery, options: {recognised}}`. Needed to serve an IPv6 address.
   - `path_mtu_discovery` (default false): a Packet Too Big quoting data in flight lowers that connection's send MSS and the data is resent. An MTU below 1280 is ignored; so is the code (RFC 4443 §3.2).
-  - `fragment_errors` (default false): a fragment that cannot be reassembled (a length that is no multiple of 8 with more to follow, or an end past 65,535) is answered with a parameter problem (RFC 8200 §4.5).
+  - `fragment_errors` (default false): a fragment that cannot be reassembled (a length that is no multiple of 8 with more to follow, or an end past 65,535) is answered with a parameter problem (RFC 8200 §4.5), whatever the data of a later fragment holds; only a packet or first fragment that is an ICMPv6 error draws none.
   - `options` (default absent: options are not looked at): Hop-by-Hop and Destination Options other than Pad1, PadN and `recognised` are skipped, dropped or answered with a parameter problem as their two high bits say; a late Hop-by-Hop header is refused.
   - Router advertisements and redirects are never acted on (they appear as `Icmp` events).
 
@@ -174,6 +174,23 @@ Fields for what a system refuses, and for how it takes loss, congestion and odd 
 | `ipv6.silent_next_headers`, `ipv6.unprocessed_headers` | Next headers taken without a word; extension headers treated as an unknown upper layer |
 | `ipv6.silent_routing_types` | Routing types dropped in silence while segments are left; others draw a parameter problem |
 | `ipv6.options.{max_padding, zero_padding, max_options, report_small_jumbo}` | Limits on padding and option count, and the small Jumbo payload report |
+
+Fields for odd input and for what differs between the address families (all optional; omitted they keep the earlier behaviour; `linux-6.18` sets every one):
+
+| Field | Meaning |
+| --- | --- |
+| `tos: echo_dscp` | The request's type of service without its two ECN bits |
+| `ip.fragments.{empty_discards, combine_ecn}` (and under `ipv6`) | A fragment without data drops its queue; Not-ECT mixed with ECT or CE fragments drops the datagram, a CE among ECT ones marks it |
+| `ip.path_mtu.keep_df_on_syn_ack` | A new SYN-ACK keeps DF where `clear_df_below_min` clears it on data |
+| `tcp.connection.slow_start_after_idle` | The congestion window is halved for each timeout the connection was idle, no further than the initial one |
+| `tcp.connection.{reset_at_sack_edge, reset_after_peer_fin}` | A reset at the end of the data held, or one before the next byte after the peer's FIN, closes |
+| `tcp.connection.sack_covers_fin` | An out-of-order or repeated FIN counts in SACK and D-SACK blocks |
+| `tcp.connection.hold_window_limited` | With nothing in flight, a segment larger than the peer's window waits for the persist timer, which sends what fits |
+| `tcp.connection.half_open.{check_tsecr, ack_echoes_dscp}` | The last ACK of a handshake has to echo a timestamp that was sent; its answers copy the DSCP |
+| `ipv6.flow_label: per_connection` | A label per connection, a new one with each repeated SYN-ACK and each retransmission timeout (not into a closed window); ICMPv6 messages are labelled by type and code |
+| `ipv6.{default_peer_mss, cookie_mss_table}` | IPv6 values where the IPv4 ones of `tcp.syn_validation` and `tcp.syn_cookies` differ |
+
+A connection that a reset or an error closed gives up its addresses at once, whether or not the application has released it: what arrives for them afterwards is answered as for no connection.
 
 Each field is documented in the rustdoc of `rsh_netstack::persona`.
 
@@ -221,11 +238,11 @@ Not expressible today:
 
 `profiles/tcpip/linux-6.18/` holds a `provenance: captured` persona of Debian's `linux-image-6.18.15+deb13-cloud-amd64`, compiled from an observation of that kernel, with the observation, the provenance of every field and the check report (`profiles/tcpip/README.md`). It loads with `serde_yaml_ng::with::singleton_map_recursive`, as `rsh-farm` loads `netstack` descriptors.
 
-- **Observe** (`scripts/tcpip-observe.sh [--vm] OUTPUT.json`): `examples/tcpip_lab` runs a listening application on one side and a prober that writes its own packets on the other, 523 conversations over IPv4 and IPv6 (SYN option sets, probes to open and closed ports, ICMP errors and their rate, retransmission schedules, data transfers, FIN and reset handling, keep-alive, fragments, path MTU, urgent data, malformed and refused TCP options, UDP lengths, ECN, protocol numbers, IPv6 extension headers, IPv4 options, ICMP errors to half-open connections, zero windows, loss without SACK, data past the window, nmap `-O` and p0f). `--vm` boots the pinned kernel in a QEMU guest (two namespaces, a veth pair); without it two containers on an internal Docker network observe the host's kernel.
+- **Observe** (`scripts/tcpip-observe.sh [--vm] OUTPUT.json`): `examples/tcpip_lab` runs a listening application on one side and a prober that writes its own packets on the other, 625 conversations over IPv4 and IPv6 (SYN option sets, probes to open and closed ports, ICMP errors and their rate, retransmission schedules, data transfers, FIN and reset handling, keep-alive, fragments, path MTU, urgent data, malformed and refused TCP options, UDP lengths, ECN, protocol numbers, IPv6 extension headers, IPv4 options, ICMP errors to half-open connections, zero windows, loss without SACK, data past the window, IPv6 flow labels and defaults, ECN bits on probes and fragments, empty fragments, idle restart, reopened windows, SYN cookies over several MSS values, nmap `-O` and p0f). `--vm` boots the pinned kernel in a QEMU guest (two namespaces, a veth pair); without it two containers on an internal Docker network observe the host's kernel.
 - **Compile** (`cargo run --example tcpip_lab -- compile --observation O --out DIR --name NAME`): every value comes from the observation or from the kernel settings it records; what neither shows is marked `assumed` in `provenance.json`.
 - **Check** (`scripts/tcpip-check.sh PERSONA.yaml REFERENCE.json CHECK.json`): serves the persona on a TUN device inside the same guest, observes it with the same programs and tools, and lists what differs. `RSH_KEEP_WORK=1` keeps the observation of the stack.
 - **Comparison** (`compare::compare`): a conversation is `Identical`, or differs by the first of timing, PSH bits, when pure ACKs are sent, window values, how the same bytes are cut into segments, the number of packets, or anything else. `Segmentation` and `AckPacing` still require the same data ranges, header values, flags, option kinds, last acknowledgment and retransmissions.
-- **Tests**: `tests/captured.rs` replays every recorded probe into the stack without a network and requires the kernel's answers, except the conversations its `EXPECTED` table names with their reason. The replayed application writes when the observed one did, and the prober's timestamp echoes are translated to the stack's. It also requires the same flights around an ECE, about as many PSH marks and pure ACKs as the kernel sent, and that the persona is what the compiler makes of the observation. `tests/edges.rs` sends built packets for each behaviour in the table above; `tests/observe.rs` damages observations and packets.
+- **Tests**: `tests/captured.rs` replays every recorded probe into the stack without a network and requires the kernel's answers, except the conversations its `EXPECTED` table names with their reason. The replayed application writes when the observed one did (at once where the command came with a closed window, which hides that time), and the prober's timestamp echoes are translated to the stack's. Flow labels are compared by which packets of a conversation share one. It also requires the same flights around an ECE, about as many PSH marks and pure ACKs as the kernel sent, and that the persona is what the compiler makes of the observation. `tests/edges.rs` and `tests/linux_rules.rs` send built packets for each behaviour in the tables above; `tests/observe.rs` damages observations and packets.
 
 ## Verified, and not verified
 
@@ -271,6 +288,9 @@ Differences seen and left, against the 6.18 capture (each is a conversation of `
 - The kernel cuts some short segments inside long writes (at the end of a small window) and, after a path MTU report, resegments each buffered pair or triple of segments on its own; both vary with how the data was buffered.
 - The window of pure ACKs can be a unit or a few lower while the application has not read yet, and with nothing read it shrinks faster than the bytes held (memory accounting by receive buffer).
 - After an ECE, CUBIC grows by less than a segment a round trip and the stack by a whole one: the fourth flight after it has 17 segments against 16.
+- In a SYN-cookie connection without window scaling and a jumbo MSS (8940), the kernel's window returns to the 62580 it offered; the stack keeps the edge it had, 7 bytes lower.
+- IPv4 options are judged as the kernel judges them but not repeated in the answer (`ipopt4/more-*`).
+- A reopened window: the replay's round trip is shorter than the guest's, so in `window/reopen-128` the stack probes the closed window once more than the kernel did.
 - The emulated guest's own delays show in the reference. In `zerowin*/closed-partial` and `ecn4/retransmit` the kernel's tail loss probe and separate acknowledgment are missing where two other captures of the same conversation have them, as the stack does; in `ecn6/retransmit` its retransmission timeout holds a round trip measured inside the guest, which the prober cannot see (300 to 410 ms in three captures, 268 ms for the stack).
 
 The earlier differences with Linux 7.2 about a 13-byte first IPv4 fragment, a quote of the next byte, path MTU renewal and a first IPv6 fragment too short for UDP are options of the persona now (`trim_unaligned`, `quote_next_byte`, `renew_after_half`, `header_chain_errors`).
@@ -296,6 +316,7 @@ Done for Linux 6.18 (above): capture, compile, serve and compare. For another sy
 - Congestion control is Reno-shaped: after a reduction Linux's CUBIC departs from the stack's growth within a few round trips (the fourth flight after an ECE: 17 segments against 16). No RACK and no F-RTO: loss is detected by duplicate acknowledgments and SACK counts, and a spurious timeout is not undone.
 - A retransmission timeout that backed off stays backed off until a new segment has been timed (Karn); Linux, with timestamps, takes a sample from the next acknowledgment.
 - IPv4 options of a datagram are never repeated in the reply to it.
+- Linux also draws a new IPv6 flow label when it sees the same data again or the peer's label change; the stack only on its own timeouts and repeated SYN-ACKs.
 - A ping to the all-nodes address `ff02::1` is not answered (Linux answers it).
 - A SYN cookie's timestamp carries the options of the SYN in the low bits of the value sent; Linux encodes them before adding its per-connection offset. Both are invisible without the key.
 - ICMPv6 destination-unreachable codes are mapped from the surface's ICMPv4 filter code.

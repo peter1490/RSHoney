@@ -245,6 +245,9 @@ fn answers(c: &Conversation) -> Vec<Line> {
     // The port an outgoing connection leaves from is the system's choice each time.
     let outgoing = c.id.starts_with("active");
     let mut lines = Vec::new();
+    // The system's flow labels, in the order they first appear: their values are its own
+    // choice, when it changes them is not.
+    let mut labels: Vec<u32> = Vec::new();
     for s in &seen {
         if s.tx() {
             if let Some(t) = s.tcp() {
@@ -276,12 +279,17 @@ fn answers(c: &Conversation) -> Vec<Line> {
                 if ip.id == 0 { " id=0" } else { " id=n" }
             )
         } else {
-            format!(
-                "hl={} tc={:#04x}{}",
-                ip.ttl,
-                ip.tos,
-                if ip.flow_label == 0 { " fl=0" } else { " fl=n" }
-            )
+            let label = match ip.flow_label {
+                0 => "0".to_owned(),
+                l => {
+                    let at = labels.iter().position(|x| *x == l).unwrap_or_else(|| {
+                        labels.push(l);
+                        labels.len() - 1
+                    });
+                    format!("n{}", at + 1)
+                }
+            };
+            format!("hl={} tc={:#04x} fl={label}", ip.ttl, ip.tos)
         };
         let header = format!("{fixed} len={}{fragment}", ip.len);
         let answer = match &ip.body {

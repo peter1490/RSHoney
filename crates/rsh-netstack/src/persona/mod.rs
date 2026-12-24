@@ -222,6 +222,9 @@ pub enum TosRule {
     Zero,
     /// Copied from the packet being answered.
     Echo,
+    /// Copied from the packet being answered with its two ECN bits cleared, as Linux does in
+    /// its resets.
+    EchoDscp,
     /// A fixed value.
     Fixed(u8),
     /// The type-of-service bits of the packet being answered under the "internetwork control"
@@ -1041,6 +1044,28 @@ pub struct ConnectionSpec {
     /// past it (Linux).
     #[serde(default)]
     pub accept_straddling_window: bool,
+    /// Data written after the connection sent nothing for longer than its retransmission
+    /// timeout starts from the initial congestion window again: the window is halved once for
+    /// each timeout of silence, down to the initial one (Linux `tcp_slow_start_after_idle`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slow_start_after_idle: bool,
+    /// A reset at the right edge of the out-of-order data held (the end of the last SACK
+    /// block) closes the connection as an exact one does (Linux).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset_at_sack_edge: bool,
+    /// Once the peer's FIN has been taken and until the connection closes, a reset one byte
+    /// before the byte expected closes it too (Linux).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset_after_peer_fin: bool,
+    /// A FIN counts in the SACK block of data held ahead of a hole, and a FIN received again
+    /// is reported as a duplicate (RFC 2883).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sack_covers_fin: bool,
+    /// Queued data is not cut to fit what is left of the peer's window, even with nothing in
+    /// flight: it waits until a whole segment fits, or for the persist timer, which then sends
+    /// what fits (Linux).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_window_limited: bool,
 }
 
 /// Retransmission timeout bounds (RFC 6298).
@@ -1327,6 +1352,29 @@ pub struct PersonaError {
 }
 
 impl NetPersona {
+    /// The MSS assumed for a peer at `peer` that names none.
+    pub(crate) fn default_peer_mss(&self, peer: std::net::IpAddr) -> u16 {
+        let six = self
+            .ipv6
+            .as_ref()
+            .filter(|_| peer.is_ipv6())
+            .and_then(|v| v.default_peer_mss);
+        six.unwrap_or(self.tcp.syn_validation.default_peer_mss)
+    }
+
+    /// The MSS values a SYN cookie sent to `peer` encodes.
+    pub(crate) fn cookie_mss_table<'a>(
+        &'a self,
+        peer: std::net::IpAddr,
+        spec: &'a SynCookieSpec,
+    ) -> &'a [u16] {
+        self.ipv6
+            .as_ref()
+            .filter(|_| peer.is_ipv6())
+            .and_then(|v| v.cookie_mss_table.as_deref())
+            .unwrap_or(&spec.mss_table)
+    }
+
     /// Checks internal consistency and bounds. The stack refuses unvalidated personas.
     pub fn validate(&self) -> Result<(), PersonaError> {
         let err = |problem: String| PersonaError {
@@ -1524,6 +1572,14 @@ impl NetPersona {
         }
         if let Some(v) = &self.ipv6 {
             extended::check_ipv6(v).map_err(|p| err(format!("ipv6: {p}")))?;
+            if let (Some(c), Some(t)) = (&tcp.syn_cookies, &v.cookie_mss_table)
+                && (1usize << c.mss_bits.min(4)) < t.len()
+            {
+                return Err(err(
+                    "ipv6.cookie_mss_table has more entries than tcp.syn_cookies.mss_bits can index"
+                        .into(),
+                ));
+            }
         }
         Ok(())
     }

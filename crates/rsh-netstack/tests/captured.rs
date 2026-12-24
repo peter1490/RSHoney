@@ -784,15 +784,27 @@ fn link_address(o: &Observation) -> Option<HexBytes> {
         })
 }
 
-/// When the observed system sent data it had not sent before, per pair of ports.
+/// When the observed system sent data it had not sent before, per pair of ports: the time
+/// its application took to answer. Nothing says it where the command came with a closed
+/// window, as the data then leaves when the window lets it.
 fn new_data_times(c: &Conversation) -> HashMap<(u16, u16), Vec<Duration>> {
     let mut highest: HashMap<(u16, u16), u32> = HashMap::new();
     let mut times: HashMap<(u16, u16), Vec<Duration>> = HashMap::new();
-    for p in c.packets.iter().filter(|p| p.dir == Dir::Rx) {
+    let mut hidden: Vec<(u16, u16)> = Vec::new();
+    for p in &c.packets {
         let Some(Body::Tcp(t)) = decode::packet(p).map(|d| d.body) else {
             continue;
         };
+        if p.dir == Dir::Tx {
+            if t.payload > 0 && t.window == 0 {
+                hidden.push((t.sport, t.dport));
+            }
+            continue;
+        }
         let key = (t.dport, t.sport);
+        if hidden.contains(&key) {
+            continue;
+        }
         let end = t.seq.wrapping_add(t.payload);
         if t.syn() {
             highest.remove(&key);
@@ -931,6 +943,40 @@ const EXPECTED: &[(&str, Class, &str)] = &[
     ("zerowin6/closed", Class::Push, "the same"),
     ("zerowin4/nosack-loss", Class::Push, "the same"),
     ("zerowin4/nosack-spurious", Class::Push, "the same"),
+    // PSH again: these write more than a flight holds.
+    ("cookie4/data-ts", Class::Push, "the same"),
+    ("idle4/*", Class::Push, "the same"),
+    ("idle6/*", Class::Push, "the same"),
+    (
+        "pmtu4/tcp-below-floor",
+        Class::Segmentation,
+        "as pmtu4/tcp: the kernel cuts each buffer on its own after the report",
+    ),
+    (
+        "window/reopen-128",
+        Class::AckPacing,
+        "the replay's round trip is shorter than the guest's, so it probes the closed window \
+         once before the window reopens; the kernel's probe was not due yet",
+    ),
+    // Known gap: the kernel repeats the options of a packet in its answer, the stack sends
+    // none. What it decides about the options is held by
+    // `the_captured_persona_judges_ip_options_as_the_kernel`.
+    (
+        "ipopt4/more-cipso-*",
+        Class::Different,
+        "options not repeated",
+    ),
+    ("ipopt4/more-ts-overflow14", Class::Different, "the same"),
+    ("ipopt4/more-ts-full-*", Class::Different, "the same"),
+    ("ipopt4/more-ts-room-flag5", Class::Different, "the same"),
+    (
+        "cookie6/data-mss8940",
+        Class::Window,
+        "without window scaling the kernel's window returns to the 62580 it offered once the \
+         data is read, and the stack keeps the edge it had, 7 bytes lower; the room the kernel \
+         decides this by is not observable",
+    ),
+    ("cookie6/data-mss9000", Class::Window, "the same"),
     // What the last flight sends beyond the kernel's is cut off first (`without_overshoot`).
     ("ecn4/echo", Class::Push, "the same"),
     ("ecn6/echo", Class::Push, "the same"),
@@ -1057,6 +1103,38 @@ fn the_captured_persona_answers_as_the_kernel_did() {
         report.counts,
         unexpected.join("\n")
     );
+}
+
+/// Whether IP options are refused, and at which byte, is the kernel's even where the answers
+/// differ by the options it repeats in them.
+#[test]
+fn the_captured_persona_judges_ip_options_as_the_kernel() {
+    let persona = persona();
+    let reference = observation();
+    let verdicts = |c: &Conversation| -> Vec<(u8, u8, u8)> {
+        c.packets
+            .iter()
+            .filter(|p| p.dir == Dir::Rx)
+            .filter_map(|p| match decode::packet(p)?.body {
+                // The first of the four bytes is the pointer of a parameter problem.
+                Body::Icmp {
+                    kind, code, rest, ..
+                } => Some((kind, code, if kind == 12 { rest[0] } else { 0 })),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut judged = 0;
+    for c in reference
+        .conversations
+        .iter()
+        .filter(|c| c.id.starts_with("ipopt4/more-"))
+    {
+        let ours = replay(&reference, c, &persona);
+        assert_eq!(verdicts(&ours), verdicts(c), "{}", c.id);
+        judged += 1;
+    }
+    assert_eq!(judged, 12);
 }
 
 /// The shipped persona is what the compiler makes of the shipped observation.

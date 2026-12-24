@@ -371,6 +371,9 @@ fn everything_on(cookies_always: bool) -> Stack {
     let mut v6 = typed.expect("ipv6 fixture");
     v6.path_mtu_discovery = true;
     v6.fragment_errors = true;
+    v6.flow_label = rsh_netstack::persona::FlowLabelRule::PerConnection;
+    v6.default_peer_mss = Some(1220);
+    v6.cookie_mss_table = Some(vec![1220, 1420]);
     v6.options = Some(rsh_netstack::persona::Ipv6OptionSpec {
         recognised: vec![5],
         max_padding: Some(7),
@@ -383,6 +386,8 @@ fn everything_on(cookies_always: bool) -> Stack {
     v6.silent_routing_types = Some(vec![2, 3, 4]);
     let mut p = common::persona("illustrative-alpha");
     v6.fragments = v6.fragments.map(|mut f| {
+        f.empty_discards = true;
+        f.combine_ecn = true;
         f.overlap = rsh_netstack::persona::OverlapPolicy::DiscardPartial;
         f
     });
@@ -396,6 +401,7 @@ fn everything_on(cookies_always: bool) -> Stack {
         quote_next_byte: false,
         renew_after_half: false,
         advertise_learned: false,
+        keep_df_on_syn_ack: true,
     });
     p.ipv6 = Some(v6);
     p.tcp.connection.sack_recovery = true;
@@ -408,6 +414,8 @@ fn everything_on(cookies_always: bool) -> Stack {
         reset_on_syn: true,
         challenge_rst: true,
         reset_on_rst: false,
+        check_tsecr: true,
+        ack_echoes_dscp: true,
     };
     p.tcp.connection.ignore_data_after_fin = true;
     p.tcp.connection.silent_rst_in_time_wait = true;
@@ -426,6 +434,11 @@ fn everything_on(cookies_always: bool) -> Stack {
     p.tcp.connection.probe_floor_ms = 8;
     p.tcp.connection.push_every_segments = 2;
     p.tcp.connection.dsack = true;
+    p.tcp.connection.sack_covers_fin = true;
+    p.tcp.connection.slow_start_after_idle = true;
+    p.tcp.connection.reset_at_sack_edge = true;
+    p.tcp.connection.reset_after_peer_fin = true;
+    p.tcp.connection.hold_window_limited = true;
     p.tcp.connection.reset_window_current = true;
     p.tcp.connection.reset_with_options = true;
     p.tcp.connection.keepalive_timeout_resets = true;

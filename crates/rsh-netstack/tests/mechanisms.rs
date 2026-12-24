@@ -444,6 +444,8 @@ fn reassemble(policy: OverlapPolicy, pieces: &[(usize, usize, Option<u8>)]) -> O
         time_exceeded: true,
         min_fragment_payload: 0,
         trim_unaligned: false,
+        empty_discards: false,
+        combine_ecn: false,
     });
     let mut s = stack_of(p);
     let datagram = udp::build(7_000, OPEN_UDP, &[b'.'; 56], PROBER.into(), DECOY.into());
@@ -1225,6 +1227,7 @@ fn a_half_open_connection_answers_as_the_persona_says() {
         reset_on_syn: true,
         challenge_rst: true,
         reset_on_rst: false,
+        ..HalfOpenSpec::default()
     };
     for (rules, linux) in [(HalfOpenSpec::default(), false), (all, true)] {
         // Outside the window with a good acknowledgment: the SYN replayed with an ACK, and

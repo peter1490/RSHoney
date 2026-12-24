@@ -116,6 +116,15 @@ pub struct FragmentSpec {
     /// (IPv4 Linux); otherwise it is dropped.
     #[serde(default)]
     pub trim_unaligned: bool,
+    /// A fragment with no data, or none left after `trim_unaligned`, drops its datagram
+    /// (Linux). Off: it is ignored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub empty_discards: bool,
+    /// The ECN bits of the fragments are combined (RFC 3168 §5.3): a datagram that mixes
+    /// not-ECN-capable fragments with others is dropped, and one with a "congestion
+    /// experienced" fragment carries that mark.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub combine_ecn: bool,
 }
 
 /// Learning the path MTU to a peer from ICMP "fragmentation needed" (IPv4, RFC 1191). Later
@@ -144,6 +153,10 @@ pub struct PathMtuSpec {
     /// (Linux), not the link's.
     #[serde(default)]
     pub advertise_learned: bool,
+    /// SYN-ACKs keep the don't-fragment bit after a report below `min_mtu`, although
+    /// `clear_df_below_min` clears it on everything else (Linux).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_df_on_syn_ack: bool,
 }
 
 /// Treatment of data carried by a SYN to an open port.
@@ -219,6 +232,15 @@ pub struct HalfOpenSpec {
     /// Any RST inside the window removes the half-open connection (Linux).
     #[serde(default)]
     pub reset_on_rst: bool,
+    /// The acknowledgment that would complete the handshake is refused, and answered with an
+    /// ACK, when it echoes a timestamp the SYN-ACK did not carry (Linux). A zero echo is
+    /// accepted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_tsecr: bool,
+    /// Acknowledgments of a half-open connection carry the DSCP of the segment they answer,
+    /// without its ECN bits (Linux).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ack_echoes_dscp: bool,
 }
 
 /// Stateless SYN-ACKs whose initial sequence number encodes the handshake (SYN cookies).
@@ -305,6 +327,11 @@ pub enum FlowLabelRule {
     Echo,
     /// A keyed hash of the addresses, protocol and ports: constant per flow.
     PerFlow,
+    /// Linux's automatic labels. A connection has one of its own, drawn when it is created
+    /// and again at each repetition of its SYN-ACK and each retransmission timeout. Other
+    /// packets carry a keyed hash of the addresses, the protocol and the ports, or, for
+    /// ICMPv6, the type and code.
+    PerConnection,
     /// Random per packet.
     Random,
 }
@@ -376,6 +403,13 @@ pub struct Ipv6Behaviour {
     /// MSS of SYN-ACKs and active opens over IPv6 (`tcp.syn_ack.mss.value` when absent).
     #[serde(default)]
     pub mss: Option<u16>,
+    /// MSS assumed over IPv6 for a peer that names none
+    /// (`tcp.syn_validation.default_peer_mss` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_peer_mss: Option<u16>,
+    /// MSS values a SYN cookie encodes over IPv6 (`tcp.syn_cookies.mss_table` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie_mss_table: Option<Vec<u16>>,
     /// Echo replies.
     pub echo: EchoSpec,
     /// Error messages.
@@ -459,16 +493,22 @@ pub(crate) fn check_fragments(f: &FragmentSpec) -> Result<(), String> {
     Ok(())
 }
 
+/// An MSS table a cookie can encode: 1 to 16 values of at least 64, strictly ascending.
+fn check_mss_table(name: &str, table: &[u16]) -> Result<(), String> {
+    if table.is_empty() || table.len() > 16 {
+        return Err(format!("{name} needs 1..=16 entries"));
+    }
+    if table.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(format!("{name} must be strictly ascending"));
+    }
+    if table.iter().any(|m| *m < 64) {
+        return Err(format!("{name} entries must be at least 64"));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_cookies(c: &SynCookieSpec) -> Result<(), String> {
-    if c.mss_table.is_empty() || c.mss_table.len() > 16 {
-        return Err("mss_table needs 1..=16 entries".into());
-    }
-    if c.mss_table.windows(2).any(|w| w[0] >= w[1]) {
-        return Err("mss_table must be strictly ascending".into());
-    }
-    if c.mss_table.iter().any(|m| *m < 64) {
-        return Err("mss_table entries must be at least 64".into());
-    }
+    check_mss_table("mss_table", &c.mss_table)?;
     if c.counter_bits == 0 || c.counter_bits > 8 {
         return Err("counter_bits must be 1..=8".into());
     }
@@ -498,6 +538,12 @@ pub(crate) fn check_ipv6(v: &Ipv6Behaviour) -> Result<(), String> {
         && m < 64
     {
         return Err("mss below 64".into());
+    }
+    if v.default_peer_mss == Some(0) {
+        return Err("default_peer_mss must be positive".into());
+    }
+    if let Some(t) = &v.cookie_mss_table {
+        check_mss_table("cookie_mss_table", t)?;
     }
     if v.errors.max_reply_len < 96 || v.errors.max_reply_len > 1280 {
         return Err("errors.max_reply_len must be 96..=1280".into());

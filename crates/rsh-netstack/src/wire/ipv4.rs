@@ -203,8 +203,9 @@ fn build_raw(out: &Ipv4Out, flags_fragment: u16, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Checks an options area the way Linux does before it uses a received datagram
-/// (`ip_options_compile`): `Ok` says whether it asks for a source route, `Err` gives the
-/// offset inside the area of the byte that makes it unusable.
+/// (`ip_options_compile`, on a system with no CIPSO domain configured): `Ok` says whether it
+/// asks for a source route, `Err` gives the offset inside the area of the byte that makes it
+/// unusable.
 pub fn check_options(options: &[u8]) -> Result<bool, usize> {
     let (mut at, mut source_route) = (0usize, false);
     let (mut record_route, mut timestamp) = (false, false);
@@ -237,24 +238,45 @@ pub fn check_options(options: &[u8]) -> Result<bool, usize> {
                 }
                 source_route = true;
             }
-            // Record route and time stamp: the pointer must leave room for an entry.
-            7 | 68 => {
-                let (seen, least, first) = if kind == 7 {
-                    (&mut record_route, 3, 4)
-                } else {
-                    (&mut timestamp, 4, 5)
-                };
-                if std::mem::replace(seen, true) {
+            // Record route: the pointer must leave room for a whole entry, or none.
+            7 => {
+                if std::mem::replace(&mut record_route, true) {
                     return Err(at);
                 }
-                if length < least {
+                if length < 3 {
                     return Err(at + 1);
                 }
                 let pointer = byte(2);
-                if pointer < first || (kind == 7 && pointer <= length && pointer + 3 > length) {
+                if pointer < 4 || (pointer <= length && pointer + 3 > length) {
                     return Err(at + 2);
                 }
             }
+            // Time stamp.
+            68 => {
+                if std::mem::replace(&mut timestamp, true) {
+                    return Err(at);
+                }
+                if length < 4 {
+                    return Err(at + 1);
+                }
+                let pointer = byte(2);
+                if pointer < 5 {
+                    return Err(at + 2);
+                }
+                // With addresses (flags 1 and 3) an entry is 8 bytes.
+                let flags = byte(3) & 0x0f;
+                if pointer <= length {
+                    let entry = if flags == 1 || flags == 3 { 8 } else { 4 };
+                    if pointer + entry - 1 > length {
+                        return Err(at + 2);
+                    }
+                } else if flags != 3 && byte(3) >> 4 == 15 {
+                    // Full, and the count of those left out cannot grow.
+                    return Err(at + 3);
+                }
+            }
+            // CIPSO: no domain of interpretation is configured, so every label is refused.
+            134 => return Err(at + if length < 8 { 1 } else { 2 }),
             // Router alert.
             148 if length < 4 => return Err(at + 1),
             _ => {}
@@ -267,6 +289,24 @@ pub fn check_options(options: &[u8]) -> Result<bool, usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn options_are_refused_at_the_byte_linux_points_at() {
+        // Time stamp: a full area whose count of addresses left out is already 15, a
+        // pointer too close to the end for one entry, and one with addresses.
+        assert_eq!(check_options(&[68, 8, 9, 0xf0, 0, 0, 0, 0]), Err(3));
+        assert_eq!(check_options(&[68, 8, 9, 0xe0, 0, 0, 0, 0]), Ok(false));
+        assert_eq!(check_options(&[68, 8, 9, 0xf3, 0, 0, 0, 0]), Ok(false));
+        assert_eq!(check_options(&[68, 8, 7, 0, 0, 0, 0, 0]), Err(2));
+        assert_eq!(check_options(&[68, 8, 5, 1, 0, 0, 0, 0]), Err(2));
+        assert_eq!(check_options(&[68, 8, 5, 5, 0, 0, 0, 0]), Ok(false));
+        assert_eq!(check_options(&[68, 3, 5, 0]), Err(1));
+        // CIPSO with no domain configured.
+        assert_eq!(check_options(&[134, 6, 0, 0, 0, 1, 0, 0]), Err(1));
+        assert_eq!(check_options(&[134, 10, 0, 0, 0, 1, 1, 4, 0, 1]), Err(2));
+        // A stream identifier is ignored.
+        assert_eq!(check_options(&[136, 4, 0, 1]), Ok(false));
+    }
 
     #[test]
     fn build_then_parse_round_trips() {

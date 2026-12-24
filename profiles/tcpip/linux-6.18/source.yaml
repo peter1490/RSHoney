@@ -10,3 +10,4 @@ commands:
   - "nmap -O -sS -Pn -n -p 80,81 --osscan-guess -d <target>"
   - "p0f -i eth0 'tcp and host <target>' while connecting to port 80"
   - "scripts/tcpip-observe.sh --vm again at 2026-12-24T06:54:28Z, same image and kernel: the 124 conversations added since 2026-12-23T23:57:57Z and fin4/peer-first, fin6/peer-first come from this run, the others from the first"
+  - "scripts/tcpip-observe.sh --vm again at 2026-12-24T13:59:03Z, same image and kernel: the 102 conversations of examples/tcpip_lab/more.rs come from that run"

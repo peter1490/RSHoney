@@ -31,12 +31,12 @@ ip:
     open_port_reset:
       ttl: null
       df: null
-      tos: echo
+      tos: echo_dscp
       ip_id: null
     closed_port_reset:
       ttl: null
       df: null
-      tos: echo
+      tos: echo_dscp
       ip_id: null
     icmp_echo_reply:
       ttl: null
@@ -74,6 +74,8 @@ ip:
     time_exceeded: true
     min_fragment_payload: 0
     trim_unaligned: true
+    empty_discards: true
+    combine_ecn: true
   mtu: 1500
   path_mtu:
     min_mtu: 552
@@ -83,6 +85,7 @@ ip:
     quote_next_byte: true
     renew_after_half: true
     advertise_learned: true
+    keep_df_on_syn_ack: true
   fragment_ip_id: null
   drop_source_routed: true
   report_bad_options: true
@@ -406,6 +409,8 @@ tcp:
       reset_on_syn: true
       challenge_rst: false
       reset_on_rst: true
+      check_tsecr: true
+      ack_echoes_dscp: true
     ignore_data_after_fin: true
     silent_rst_in_time_wait: true
     half_window_segments_above: 536
@@ -444,6 +449,11 @@ tcp:
     undo_spurious_recovery: true
     window_grows_by_acked: true
     accept_straddling_window: true
+    slow_start_after_idle: true
+    reset_at_sack_edge: true
+    reset_after_peer_fin: true
+    sack_covers_fin: true
+    hold_window_limited: true
   active_open:
     window: 64240
     window_rule:
@@ -522,15 +532,15 @@ udp:
 ipv6:
   hop_limit: 64
   traffic_class: zero
-  flow_label: per_flow
+  flow_label: per_connection
   per_class:
     open_port_reset:
       hop_limit: null
-      traffic_class: echo
+      traffic_class: echo_dscp
       flow_label: null
     closed_port_reset:
       hop_limit: null
-      traffic_class: echo
+      traffic_class: echo_dscp
       flow_label: null
     icmp_echo_reply:
       hop_limit: null
@@ -541,6 +551,12 @@ ipv6:
       traffic_class: zero
       flow_label: null
   mss: 1440
+  default_peer_mss: 1220
+  cookie_mss_table:
+  - 1220
+  - 1420
+  - 1440
+  - 8940
   echo:
     respond: true
     respond_to_nonzero_code: true
@@ -576,6 +592,8 @@ ipv6:
     time_exceeded: true
     min_fragment_payload: 0
     trim_unaligned: false
+    empty_discards: true
+    combine_ecn: true
   path_mtu_discovery: true
   mtu: 1500
   path_mtu:

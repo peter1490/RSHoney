@@ -93,6 +93,7 @@ mod tests {
         quote_next_byte: false,
         renew_after_half: false,
         advertise_learned: false,
+        keep_df_on_syn_ack: false,
     };
 
     fn peer(n: u32) -> IpAddr {

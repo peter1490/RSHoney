@@ -800,6 +800,7 @@ impl Stack {
                     data: p.payload,
                     first,
                     max_payload,
+                    ecn: p.header.tos & 3,
                 };
                 if let Some((first, data)) = self.add_fragment(now, key, &spec, frag) {
                     let mut whole = first.prefix;
@@ -995,6 +996,7 @@ impl Stack {
                     data: chain.payload,
                     first,
                     max_payload: 65_535 - 8,
+                    ecn: p.traffic_class & 3,
                 };
                 if let Some((first, data)) = self.add_fragment(now, key, &spec, frag) {
                     let mut whole = first.prefix;
@@ -1322,7 +1324,18 @@ impl Stack {
         if r.limited {
             self.limit(LimitKind::Reassembly, peer);
         }
-        r.complete
+        let congestion = r.congestion;
+        let six = key.src.is_ipv6();
+        r.complete.map(|(mut first, data)| {
+            if congestion {
+                // Into the second byte of the header: the TOS over IPv4, the low half of
+                // the traffic class over IPv6.
+                if let Some(b) = first.prefix.get_mut(1) {
+                    *b |= if six { 0x30 } else { 0x03 };
+                }
+            }
+            (first, data)
+        })
     }
 
     /// Gives up on fragmented datagrams past their deadline, answering with time exceeded
@@ -1366,18 +1379,22 @@ impl Stack {
 
     /// Sends an ICMP error about the packet of `ipm` in the destination host's address family.
     fn icmp_error(&mut self, now: Duration, ipm: &IpMeta<'_>, err: IcmpErr) -> bool {
-        // Never about an ICMP error or an ICMPv6 redirect (RFC 1122 §3.2.2, RFC 4443 §2.4(e)).
+        // Never about an ICMP error or an ICMPv6 redirect (RFC 1122 §3.2.2, RFC 4443 §2.4(e)),
+        // and over IPv4 never about a fragment other than the first. The type of an ICMPv6
+        // message can only be read where the message starts: not in a later fragment.
         let about_error = if ipm.dst.is_ipv4() {
             ipv4::parse(ipm.packet).is_ok_and(|p| {
-                p.header.protocol == 1
-                    && p.payload
-                        .first()
-                        .is_some_and(|t| matches!(t, 3 | 4 | 5 | 11 | 12))
+                p.header.frag_offset != 0
+                    || (p.header.protocol == 1
+                        && p.payload
+                            .first()
+                            .is_some_and(|t| matches!(t, 3 | 4 | 5 | 11 | 12)))
             })
         } else {
             ipv6::parse(ipm.packet).is_ok_and(|p| {
                 ipv6::walk(&p, self.ext.max_ipv6_extension_headers).is_ok_and(|c| {
                     c.protocol == ipv6::next::ICMPV6
+                        && c.fragment.is_none_or(|f| f.offset == 0)
                         && c.payload.first().is_some_and(|t| *t < 128 || *t == 137)
                 })
             })
@@ -1649,6 +1666,7 @@ impl Stack {
             opts,
             payload: seg.payload,
             ce: ipm.tos & 3 == 3,
+            tos: ipm.tos,
         };
         let outcome = self.with_conn(id, now, |c, ctx| c.on_segment(ctx, &segin));
         if let Some(Outcome::StatelessReply(class)) = outcome {
@@ -1742,6 +1760,7 @@ impl Stack {
             opts,
             payload: seg.payload,
             ce: ipm.tos & 3 == 3,
+            tos: ipm.tos,
         };
         let mut ctx = Ctx {
             now,
@@ -1780,6 +1799,7 @@ impl Stack {
                 s,
                 None,
                 None,
+                conn.flow(),
             );
         }
         self.buffered = self.buffered.saturating_add(conn.buffered());
@@ -1883,9 +1903,12 @@ impl Stack {
         let sa = &persona.tcp.syn_ack;
         let v = &persona.tcp.syn_validation;
         let own = h.own_mss_to(remote.ip(), now);
-        let peer_mss = view.mss.unwrap_or(v.default_peer_mss).max(v.min_peer_mss);
-        let idx = spec
-            .mss_table
+        let peer_mss = view
+            .mss
+            .unwrap_or_else(|| persona.default_peer_mss(remote.ip()))
+            .max(v.min_peer_mss);
+        let idx = persona
+            .cookie_mss_table(remote.ip(), spec)
             .iter()
             .rposition(|m| *m <= peer_mss)
             .unwrap_or(0);
@@ -1949,6 +1972,7 @@ impl Stack {
             payload: Vec::new(),
             class: ReplyClass::SynAck,
             ect: false,
+            tos: 0,
         };
         reply::send_tcp(
             h,
@@ -1959,6 +1983,7 @@ impl Stack {
             &out,
             None,
             None,
+            reply::Flow::Fresh,
         );
         if let Some(cs) = client_syn {
             let key = (local, remote);
@@ -2011,8 +2036,8 @@ impl Stack {
         } else {
             (cookie >> hb) & ((1u32 << mb) - 1)
         };
-        let Some(&mss) = spec
-            .mss_table
+        let Some(&mss) = persona
+            .cookie_mss_table(remote.ip(), spec)
             .get(usize::try_from(idx).unwrap_or(usize::MAX))
         else {
             return false;
@@ -2069,6 +2094,7 @@ impl Stack {
             opts,
             payload: seg.payload,
             ce: ipm.tos & 3 == 3,
+            tos: ipm.tos,
         };
         let mut ctx = Ctx {
             now,
@@ -2180,7 +2206,7 @@ impl Stack {
         }
         let after = conn.buffered();
         self.buffered = self.buffered.saturating_sub(before).saturating_add(after);
-        let (local, remote) = (conn.local, conn.remote);
+        let (local, remote, flow) = (conn.local, conn.remote, conn.flow());
         for s in &segs {
             reply::send_tcp(
                 host,
@@ -2191,6 +2217,7 @@ impl Stack {
                 s,
                 None,
                 None,
+                flow,
             );
         }
         self.after_conn(id, was_half_open);
@@ -2242,6 +2269,11 @@ impl Stack {
             }
         }
         if c.state == TcpState::Closed {
+            // As a kernel takes a dead socket out of its table although the application
+            // still holds it: what arrives for these addresses is for no connection.
+            if self.by_tuple.get(&(c.local, c.remote)) == Some(&id) {
+                self.by_tuple.remove(&(c.local, c.remote));
+            }
             if !c.closed_reported {
                 c.closed_reported = true;
                 let summary = ClosedSummary {
@@ -2301,7 +2333,10 @@ impl Stack {
         let Some(c) = self.conns.remove(&id) else {
             return;
         };
-        self.by_tuple.remove(&(c.local, c.remote));
+        // Another connection may hold these addresses by now.
+        if self.by_tuple.get(&(c.local, c.remote)) == Some(&id) {
+            self.by_tuple.remove(&(c.local, c.remote));
+        }
         if let Some(k) = c.timer_key {
             self.timers.remove(&(k, id));
         }
@@ -2826,6 +2861,7 @@ impl Stack {
                 s,
                 None,
                 None,
+                conn.flow(),
             );
         }
         self.conns.insert(id, conn);
