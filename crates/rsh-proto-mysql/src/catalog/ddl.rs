@@ -1,10 +1,11 @@
 //! `CREATE`, `DROP`, `ALTER` and `RENAME` of databases and tables. Only the structure is kept:
 //! names, column definitions and the rows that were there.
 
+use super::define::{self, Named};
 use super::state::{
     MAX_COLUMNS, Note, NoteLevel, SessionColumn, SessionTable, TableData, TableState,
 };
-use super::value::{self, Literal, parse_type};
+use super::value::parse_type;
 use super::{Cursor, Cx, Handled, View, list, ok, store};
 use crate::responder::{Effect, StatementResult};
 use crate::sqltok::{Token, TokenKind};
@@ -63,24 +64,10 @@ fn ddl_ok(cx: &Cx<'_>, affected: u64, notes: Vec<Note>) -> StatementResult {
 
 fn create_database(cx: &Cx<'_>, mut cur: Cursor<'_>) -> Handled {
     let ine = if_exists(&mut cur, true);
-    let Some(name) = cur.ident() else {
-        return Handled::No;
+    let name = match define::identifier(cx, &mut cur) {
+        Ok((n, _)) => n,
+        Err(h) => return *h,
     };
-    // Character set, collation and encryption options change nothing kept here.
-    while !cur.done() {
-        cur.word("default");
-        let option =
-            cur.words(&["character", "set"]) || cur.any(&["charset", "collate", "encryption"]);
-        if !option {
-            return Handled::No;
-        }
-        if cur.peek().is_some_and(|t| t.value == "=") {
-            cur.advance();
-        }
-        if cur.advance().is_none() {
-            return Handled::No;
-        }
-    }
     if cx.access().is_none() {
         return Handled::No;
     }
@@ -88,14 +75,19 @@ fn create_database(cx: &Cx<'_>, mut cur: Cursor<'_>) -> Handled {
     if cx.is_ignore_case(&name) || !cx.may_write(&name) {
         return cx.deny_database(&name);
     }
+    let notes = match define::database_options(cx, &mut cur) {
+        Ok(n) => n,
+        Err(h) => return *h,
+    };
+    if let Err(h) = define::check_name(cx, &name, Named::Database) {
+        return *h;
+    }
     let session = cx.req.session;
     if cx.database_exists(&name) {
         let vars = [("db", name.as_str())];
         return if ine {
-            let notes = cx
-                .note(NoteLevel::Note, "database_exists", &vars)
-                .into_iter()
-                .collect();
+            let mut notes = notes;
+            notes.extend(cx.note(NoteLevel::Note, "database_exists", &vars));
             Handled::one(ddl_ok(cx, 1, notes))
         } else {
             cx.fail("database_exists", &vars)
@@ -105,7 +97,7 @@ fn create_database(cx: &Cx<'_>, mut cur: Cursor<'_>) -> Handled {
     {
         return Handled::Miss;
     }
-    let mut r = ddl_ok(cx, 1, Vec::new());
+    let mut r = ddl_ok(cx, 1, notes);
     r.effects.push(Effect::CreateDatabase(name));
     Handled::one(r)
 }
@@ -178,348 +170,109 @@ fn resolve(
     Ok(database)
 }
 
-/// The type of a column definition as `SHOW COLUMNS` writes it, whether it warns, and
-/// whether it was `SERIAL`.
-fn column_type(cur: &mut Cursor<'_>) -> Option<(String, bool, bool)> {
-    let t = cur.advance().filter(|t| t.kind == TokenKind::Word)?;
-    let mut base = match t.value.as_str() {
-        "integer" => "int",
-        "numeric" | "fixed" => "decimal",
-        "real" => "double",
-        "bool" | "boolean" => return Some(("tinyint(1)".into(), false, false)),
-        "serial" => return Some(("bigint unsigned".into(), false, true)),
-        b @ ("tinyint" | "smallint" | "mediumint" | "int" | "bigint" | "decimal" | "float"
-        | "double" | "varchar" | "char" | "tinytext" | "text" | "mediumtext" | "longtext"
-        | "blob" | "mediumblob" | "longblob" | "datetime" | "timestamp" | "date" | "time"
-        | "year" | "json" | "bit" | "binary" | "varbinary" | "enum") => b,
-        _ => return None,
+/// `[db.]name` of a table that is to be made.
+fn new_name(cx: &Cx<'_>, cur: &mut Cursor<'_>) -> Result<(Option<String>, String), define::Stop> {
+    let (first, _) = define::identifier(cx, cur)?;
+    if cur.punct(".") {
+        let (name, _) = define::identifier(cx, cur)?;
+        return Ok((Some(first), name));
     }
-    .to_owned();
-    if base == "double" {
-        cur.word("precision");
-    }
-    let mut args: Vec<String> = Vec::new();
-    if let Some(inner) = cur.group() {
-        for item in list(inner) {
-            match item {
-                [n] if n.kind == TokenKind::Number && base != "enum" => {
-                    n.value.parse::<u32>().ok()?;
-                    args.push(n.value.clone());
-                }
-                [s] if s.kind == TokenKind::String && base == "enum" => {
-                    args.push(format!("'{}'", s.value.replace('\'', "''")));
-                }
-                _ => return None,
-            }
-        }
-    }
-    let unsigned = cur.word("unsigned");
-    if cur.word("zerofill") {
-        return None;
-    }
-    cur.word("signed");
-    let integer = matches!(
-        base.as_str(),
-        "tinyint" | "smallint" | "mediumint" | "int" | "bigint"
-    );
-    let mut warns = false;
-    match base.as_str() {
-        _ if integer => {
-            if !args.is_empty() {
-                // A display width is dropped (with a warning), `tinyint(1)` aside.
-                if base == "tinyint" && args == ["1"] {
-                    base = "tinyint(1)".into();
-                } else {
-                    warns = true;
-                }
-                args.clear();
-            }
-        }
-        "decimal" => {
-            if args.is_empty() {
-                args.push("10".into());
-            }
-            if args.len() == 1 {
-                args.push("0".into());
-            }
-        }
-        "char" | "binary" | "bit" if args.is_empty() => args.push("1".into()),
-        "varchar" | "varbinary" | "enum" if args.is_empty() => return None,
-        "float" | "double" | "year" | "datetime" | "timestamp" | "time" | "text" | "blob"
-            if !args.is_empty() =>
-        {
-            return None;
-        }
-        _ => {}
-    }
-    let mut out = base;
-    if !args.is_empty() {
-        out = format!("{out}({})", args.join(","));
-    }
-    if unsigned {
-        out.push_str(" unsigned");
-    }
-    Some((out, warns, false))
+    Ok((None, first))
 }
 
-/// One column definition. `None`: not a definition this module reads.
-fn column(cx: &Cx<'_>, item: &[Token]) -> Option<(SessionColumn, bool)> {
-    let mut cur = cx.cursor().over(item);
-    let name = cur.ident()?;
-    let (ty, warns, serial) = column_type(&mut cur)?;
-    let mut c = SessionColumn {
-        name,
-        ty,
-        nullable: !serial,
-        primary: false,
-        unique: serial,
-        default: None,
-        auto_increment: serial,
-    };
-    while !cur.done() {
-        if cur.words(&["not", "null"]) {
-            c.nullable = false;
-        } else if cur.word("null") {
-        } else if cur.word("auto_increment") {
-            c.auto_increment = true;
-        } else if cur.words(&["primary", "key"]) || cur.word("key") {
-            c.primary = true;
-            c.nullable = false;
-        } else if cur.word("unique") {
-            cur.word("key");
-            c.unique = true;
-        } else if cur.word("comment") {
-            cur.advance().filter(|t| t.kind == TokenKind::String)?;
-        } else if cur.word("collate") || cur.words(&["character", "set"]) {
-            cur.advance()?;
-        } else if cur.word("default") {
-            c.default = match value::literal(&mut cur)? {
-                Literal::Null => None,
-                Literal::Text(t) | Literal::Number(t) => Some(t),
-                Literal::Now => Some("CURRENT_TIMESTAMP".into()),
-                Literal::Default => return None,
-            };
-        } else {
-            return None;
-        }
-    }
-    Some((c, warns))
-}
-
-/// What a `CREATE TABLE` body describes.
-struct Body {
-    columns: Vec<SessionColumn>,
-    warnings: usize,
-    /// Nothing was said that the columns do not keep.
-    renderable: bool,
-}
-
-/// An item of a definition says something `SessionColumn` does not keep.
-fn says_more(item: &[Token]) -> bool {
-    item.iter().any(|t| {
-        ["comment", "collate", "character", "charset"]
+/// A system database a session may make tables in.
+fn writable(cx: &Cx<'_>, database: &str) -> bool {
+    !cx.spec.system_databases.iter().any(|d| d == database)
+        || cx
+            .spec
+            .writable_system_databases
             .iter()
-            .any(|w| t.is_word(w))
-    })
+            .any(|d| d == database)
 }
 
-fn body(cx: &Cx<'_>, inner: &[Token]) -> Result<Body, Box<Handled>> {
-    let mut out = Body {
-        columns: Vec::new(),
-        warnings: 0,
-        renderable: true,
-    };
-    let mut keys: Vec<(bool, String)> = Vec::new();
-    for item in list(inner) {
-        let mut cur = cx.cursor().over(item);
-        let primary = cur.words(&["primary", "key"]);
-        if primary || cur.word("unique") {
-            let mut key_name = None;
-            if !primary {
-                cur.any(&["key", "index"]);
-                if !cur.peek().is_some_and(|t| t.is_punct("(")) {
-                    key_name = cur.ident();
-                }
-            }
-            let names = cur.group().ok_or_else(|| Box::new(Handled::Miss))?;
-            let parts = list(names);
-            if !primary && parts.len() != 1 {
-                return Err(Box::new(Handled::Miss));
-            }
-            for part in parts {
-                let mut c = cur.over(part);
-                let name = c.ident().ok_or_else(|| Box::new(Handled::Miss))?;
-                // A key under another name than its column's is not kept.
-                if key_name.as_ref().is_some_and(|k| *k != name) {
-                    out.renderable = false;
-                }
-                keys.push((primary, name));
-            }
-            if !cur.done() {
-                return Err(Box::new(Handled::Miss));
-            }
-            continue;
-        }
-        let (c, warns) = column(cx, item).ok_or_else(|| Box::new(Handled::Miss))?;
-        if out
-            .columns
-            .iter()
-            .any(|o| o.name.eq_ignore_ascii_case(&c.name))
-        {
-            return Err(Box::new(
-                cx.fail("duplicate_column", &[("column", &c.name)]),
-            ));
-        }
-        out.warnings = out.warnings.saturating_add(usize::from(warns));
-        out.renderable &= !says_more(item);
-        out.columns.push(c);
-        if out.columns.len() > MAX_COLUMNS {
-            return Err(Box::new(Handled::Miss));
-        }
-    }
-    for (primary, name) in keys {
-        let c = out
-            .columns
-            .iter_mut()
-            .find(|c| c.name.eq_ignore_ascii_case(&name))
-            .ok_or_else(|| Box::new(Handled::Miss))?;
-        if primary {
-            c.primary = true;
-            c.nullable = false;
-        } else {
-            c.unique = true;
-        }
-    }
-    if out.columns.is_empty() {
-        return Err(Box::new(Handled::Miss));
-    }
-    // The order of a key over several columns is not kept.
-    out.renderable &= out.columns.iter().filter(|c| c.primary).count() <= 1;
-    let autos = out.columns.iter().filter(|c| c.auto_increment).count();
-    if autos > 1
-        || out
-            .columns
-            .iter()
-            .any(|c| c.auto_increment && !c.primary && !c.unique)
-    {
-        return Err(Box::new(cx.fail("auto_key", &[])));
-    }
-    // `SERIAL` alone is the primary key, as the reference shows it.
-    if !out.columns.iter().any(|c| c.primary)
-        && let Some(c) = out
-            .columns
-            .iter_mut()
-            .find(|c| c.unique && c.auto_increment && !c.nullable)
-    {
-        c.primary = true;
-        c.unique = false;
-    }
-    Ok(out)
+fn create_table(cx: &Cx<'_>, cur: Cursor<'_>) -> Handled {
+    run_create_table(cx, cur).unwrap_or_else(|h| *h)
 }
 
-/// Table options after the column list: the next id, and whether they are the server's own
-/// defaults.
-fn options(cur: &mut Cursor<'_>) -> Option<(u64, bool)> {
-    let mut next_auto = 1;
-    let mut plain = true;
-    while !cur.done() {
-        cur.punct(",");
-        cur.word("default");
-        let auto = cur.word("auto_increment");
-        let engine = cur.word("engine");
-        let charset = cur.words(&["character", "set"]) || cur.word("charset");
-        let option = auto || engine || charset || cur.any(&["collate", "comment", "row_format"]);
-        if !option {
-            return None;
-        }
-        if cur.peek().is_some_and(|t| t.value == "=") {
-            cur.advance();
-        }
-        let value = cur.advance()?;
-        if auto {
-            next_auto = value.value.parse().ok()?;
-        } else {
-            plain &= (engine && value.value.eq_ignore_ascii_case("innodb"))
-                || (charset && value.value.eq_ignore_ascii_case("utf8mb4"));
-        }
-    }
-    Some((next_auto, plain))
-}
-
-fn create_table(cx: &Cx<'_>, mut cur: Cursor<'_>) -> Handled {
+fn run_create_table(cx: &Cx<'_>, mut cur: Cursor<'_>) -> Result<Handled, define::Stop> {
     let ine = if_exists(&mut cur, true);
-    let Some((database, name)) = cur.qualified() else {
-        return Handled::No;
-    };
-    let database = match resolve(cx, database, &name, "CREATE") {
-        Ok(d) => d,
-        Err(h) => return *h,
-    };
+    let (database, name) = new_name(cx, &mut cur)?;
+    let database = resolve(cx, database, &name, "CREATE")?;
+    // `LIKE t`, `(LIKE t)`; otherwise the definition is read before anything is looked up.
+    let mut like = cur;
+    let parenthesised = like.punct("(");
+    let mut source = None;
+    let mut parsed = None;
+    if like.word("like") {
+        let Some((from_db, from)) = like.qualified() else {
+            return Ok(Handled::No);
+        };
+        if (parenthesised && !like.punct(")")) || !like.done() {
+            return Ok(Handled::No);
+        }
+        source = Some((from_db, from));
+    } else {
+        let Some(inner) = cur.group() else {
+            return Ok(Handled::Miss);
+        };
+        let body = define::body(cx, inner)?;
+        let options = define::options(cx, &mut cur)?;
+        parsed = Some((body, options));
+    }
     if !cx.database_exists(&database) {
-        return cx.fail("unknown_database", &[("db", &database)]);
+        return Ok(cx.fail("unknown_database", &[("db", &database)]));
     }
     if !matches!(cx.view(&database, &name), View::Missing) {
         let vars = [("table", name.as_str())];
-        return if ine {
-            let notes = cx
-                .note(NoteLevel::Note, "table_exists", &vars)
-                .into_iter()
-                .collect();
+        return Ok(if ine {
+            let mut notes = Vec::new();
+            if let Some((body, options)) = parsed {
+                notes.extend(body.notes);
+                notes.extend(options.notes);
+            }
+            notes.extend(cx.note(NoteLevel::Note, "table_exists", &vars));
             Handled::one(ddl_ok(cx, 0, notes))
         } else {
             cx.fail("table_exists", &vars)
-        };
+        });
     }
-    if cx.spec.system_databases.contains(&database) {
-        return Handled::Miss;
+    if !writable(cx, &database) {
+        return Ok(Handled::Miss);
     }
-    // `LIKE t`, `(LIKE t)`.
-    let mut like = cur;
-    let parenthesised = like.punct("(");
-    let (data, warnings) = if like.word("like") {
-        let Some((from_db, from)) = like.qualified() else {
-            return Handled::No;
-        };
-        if (parenthesised && !like.punct(")")) || !like.done() {
-            return Handled::No;
-        }
+    define::check_name(cx, &name, Named::Table)?;
+    let (data, notes) = if let Some((from_db, from)) = source {
         let from_db = match from_db.or_else(|| cx.req.session.database.clone()) {
             Some(d) => cx.canonical(&d),
-            None => return cx.no_database(),
+            None => return Ok(cx.no_database()),
         };
         if matches!(cx.view(&from_db, &from), View::Missing | View::NoDatabase) {
-            return cx.fail("no_such_table", &[("db", &from_db), ("table", &from)]);
+            return Ok(cx.fail("no_such_table", &[("db", &from_db), ("table", &from)]));
         }
         let Some(mut data) = cx.data(&from_db, &from) else {
-            return Handled::Miss;
+            return Ok(Handled::Miss);
         };
         data.rows.clear();
         data.next_auto = 1;
-        (data, 0)
+        (data, Vec::new())
     } else {
-        let Some(inner) = cur.group() else {
-            return Handled::Miss;
+        let Some((body, options)) = parsed else {
+            return Ok(Handled::Miss);
         };
-        let b = match body(cx, inner) {
-            Ok(b) => b,
-            Err(h) => return *h,
-        };
-        let Some((next_auto, plain)) = options(&mut cur) else {
-            return Handled::Miss;
-        };
+        let mut notes = body.notes.clone();
+        notes.extend(options.notes.iter().cloned());
+        let seen = body.notes.len();
+        let checked = define::check(cx, body, &options)?;
+        notes.extend(checked.notes.into_iter().skip(seen));
         (
             TableData {
-                columns: b.columns,
+                columns: checked.columns,
                 rows: Vec::new(),
-                next_auto: next_auto.max(1),
-                renderable: b.renderable && plain,
+                next_auto: options.next_auto,
+                renderable: checked.renderable,
             },
-            b.warnings,
+            notes,
         )
     };
-    let notes: Vec<Note> = std::iter::repeat_n((), warnings.min(super::state::MAX_NOTES))
-        .filter_map(|()| cx.note(NoteLevel::Warning, "display_width", &[]))
-        .collect();
     let mut catalog = cx.req.session.catalog.clone();
     let made = name.clone();
     catalog.put_table(SessionTable {
@@ -529,12 +282,12 @@ fn create_table(cx: &Cx<'_>, mut cur: Cursor<'_>) -> Handled {
         state: TableState::Data(data),
     });
     let Some(stored) = store(catalog) else {
-        return Handled::Miss;
+        return Ok(Handled::Miss);
     };
     let mut r = ddl_ok(cx, 0, notes);
     r.effects.push(Effect::CreateTable(made));
     r.effects.push(stored);
-    Handled::one(r)
+    Ok(Handled::one(r))
 }
 
 fn drop_table(cx: &Cx<'_>, mut cur: Cursor<'_>) -> Handled {
@@ -565,7 +318,9 @@ fn drop_table(cx: &Cx<'_>, mut cur: Cursor<'_>) -> Handled {
         };
         if matches!(cx.view(&database, &name), View::Missing | View::NoDatabase) {
             missing.push(format!("{database}.{name}"));
-        } else if cx.spec.system_databases.contains(&database) {
+        } else if cx.spec.system_databases.contains(&database)
+            && !matches!(cx.view(&database, &name), View::Session(t) if t.created)
+        {
             return Handled::Miss;
         } else {
             found.push((database, name));
@@ -614,6 +369,7 @@ fn drop_table(cx: &Cx<'_>, mut cur: Cursor<'_>) -> Handled {
     let mut gone = Vec::new();
     for (database, name) in found {
         gone.push(name.clone());
+        catalog.forget_counter(&database, &name);
         let recorded = cx.recorded_names(&database).contains(&name);
         if !recorded && matches!(catalog.table(&database, &name), Some(t) if t.created) {
             catalog.remove_table(&database, &name);
@@ -672,6 +428,7 @@ fn moved(
             state: TableState::Dropped,
         });
     }
+    catalog.forget_counter(database, from);
     catalog.put_table(SessionTable {
         database: database.to_owned(),
         name: to.to_owned(),
@@ -707,7 +464,8 @@ pub(crate) fn rename(cx: &Cx<'_>) -> Handled {
             Ok(d) => d,
             Err(h) => return *h,
         };
-        if database != to_database || cx.spec.system_databases.contains(&database) {
+        let own = matches!(cx.view(&database, &from), View::Session(t) if t.created);
+        if database != to_database || (cx.spec.system_databases.contains(&database) && !own) {
             return Handled::Miss;
         }
         let present = |n: &str, exists: &std::collections::BTreeMap<(String, String), bool>| {
@@ -748,10 +506,10 @@ pub(crate) fn rename(cx: &Cx<'_>) -> Handled {
 }
 
 /// What a row of a column added with `NOT NULL` and no default holds.
-fn implicit_value(c: &SessionColumn) -> Option<String> {
+pub(crate) fn implicit_value(c: &SessionColumn) -> Option<String> {
     let (base, args, _) = parse_type(&c.ty);
     Some(match base {
-        "tinyint" | "smallint" | "mediumint" | "int" | "bigint" => "0".into(),
+        "tinyint" | "smallint" | "mediumint" | "int" | "bigint" | "float" | "double" => "0".into(),
         "decimal" => {
             let scale = args.get(1).copied().unwrap_or(0).min(30) as usize;
             if scale == 0 {
@@ -760,9 +518,15 @@ fn implicit_value(c: &SessionColumn) -> Option<String> {
                 format!("0.{}", "0".repeat(scale))
             }
         }
-        "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" => String::new(),
+        "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "varbinary"
+        | "tinyblob" | "blob" | "mediumblob" | "longblob" => String::new(),
+        "binary" => "\0".repeat(args.first().copied().unwrap_or(1).min(255) as usize),
         "datetime" | "timestamp" => "0000-00-00 00:00:00".into(),
         "date" => "0000-00-00".into(),
+        "time" => "00:00:00".into(),
+        "year" => "0000".into(),
+        "json" => "null".into(),
+        "enum" => c.ty.strip_prefix("enum('")?.split('\'').next()?.to_owned(),
         _ => return None,
     })
 }
@@ -774,9 +538,10 @@ enum Change {
 }
 
 /// The actions of an `ALTER TABLE` this module reads; `None` for any other.
-fn changes(cx: &Cx<'_>, rest: &[Token]) -> Option<(Vec<Change>, usize)> {
+fn changes(cx: &Cx<'_>, rest: &[Token]) -> Result<(Vec<Change>, Vec<Note>), define::Stop> {
     let mut out = Vec::new();
-    let mut warnings = 0usize;
+    let mut notes = Vec::new();
+    let unhandled = || Box::new(Handled::No);
     for item in list(rest) {
         let mut cur = cx.cursor().over(item);
         if cur.word("add") {
@@ -787,14 +552,27 @@ fn changes(cx: &Cx<'_>, rest: &[Token]) -> Option<(Vec<Change>, usize)> {
                     .iter()
                     .any(|w| cur.peek().is_some_and(|t| t.is_word(w)))
             {
-                return None;
+                return Err(unhandled());
             }
-            let (c, warns) = column(cx, cur.rest())?;
+            if let Some(t) = cur.peek()
+                && t.kind == TokenKind::Word
+                && cx.is_reserved(&t.value)
+            {
+                return Err(Box::new(cx.syntax_at(t)));
+            }
+            let body = define::body(cx, cur.rest())?;
+            notes.extend(body.notes.iter().cloned());
+            let seen = body.notes.len();
+            let checked = define::check(cx, body, &define::Options::default())?;
+            notes.extend(checked.notes.iter().skip(seen).cloned());
+            let mut columns = checked.columns.into_iter();
+            let (Some(c), None) = (columns.next(), columns.next()) else {
+                return Err(unhandled());
+            };
             // A column said to be more than it is kept as is not added.
-            if c.primary || c.unique || c.auto_increment || says_more(cur.rest()) {
-                return None;
+            if c.primary || c.unique || c.auto_increment || !checked.renderable {
+                return Err(unhandled());
             }
-            warnings = warnings.saturating_add(usize::from(warns));
             out.push(Change::Add(c));
         } else if cur.word("drop") {
             let explicit = cur.word("column");
@@ -804,27 +582,34 @@ fn changes(cx: &Cx<'_>, rest: &[Token]) -> Option<(Vec<Change>, usize)> {
                     .iter()
                     .any(|w| cur.peek().is_some_and(|t| t.is_word(w)))
             {
-                return None;
+                return Err(unhandled());
             }
-            let name = cur.ident()?;
+            let name = cur.ident().ok_or_else(unhandled)?;
             if !cur.done() {
-                return None;
+                return Err(unhandled());
             }
             out.push(Change::DropColumn(name));
         } else if cur.word("auto_increment") {
             if cur.peek().is_some_and(|t| t.value == "=") {
                 cur.advance();
             }
-            let n = cur.advance()?.value.parse().ok()?;
+            let n = cur.advance().and_then(|t| t.value.parse().ok());
             if !cur.done() {
-                return None;
+                return Err(unhandled());
             }
-            out.push(Change::AutoIncrement(n));
+            out.push(Change::AutoIncrement(n.ok_or_else(unhandled)?));
+        } else if cur.peek().is_some_and(|t| t.is_word("engine")) {
+            // Only the refusal of an unknown engine is worked out.
+            define::options(cx, &mut cur)?;
+            return Err(unhandled());
         } else {
-            return None;
+            return Err(unhandled());
         }
     }
-    (out.len() <= MAX_COLUMNS).then_some((out, warnings))
+    if out.len() > MAX_COLUMNS {
+        return Err(unhandled());
+    }
+    Ok((out, notes))
 }
 
 pub(crate) fn alter(cx: &Cx<'_>) -> Handled {
@@ -845,7 +630,8 @@ pub(crate) fn alter(cx: &Cx<'_>) -> Handled {
     if matches!(cx.view(&database, &name), View::Missing) {
         return cx.fail("no_such_table", &[("db", &database), ("table", &name)]);
     }
-    if cx.spec.system_databases.contains(&database) {
+    let own = matches!(cx.view(&database, &name), View::Session(t) if t.created);
+    if cx.spec.system_databases.contains(&database) && !own {
         return Handled::No;
     }
     // `RENAME [TO|AS] name`.
@@ -878,8 +664,9 @@ pub(crate) fn alter(cx: &Cx<'_>) -> Handled {
         }
         return Handled::No;
     }
-    let Some((changes, warnings)) = changes(cx, cur.rest()) else {
-        return Handled::No;
+    let (changes, notes) = match changes(cx, cur.rest()) {
+        Ok(c) => c,
+        Err(h) => return *h,
     };
     let Some(mut data) = cx.data(&database, &name) else {
         return Handled::Miss;
@@ -895,11 +682,31 @@ pub(crate) fn alter(cx: &Cx<'_>) -> Handled {
                     return Handled::Miss;
                 }
                 let value = match &c.default {
-                    Some(d) if !d.eq_ignore_ascii_case("current_timestamp") => Some(d.clone()),
+                    Some(d) if !d.eq_ignore_ascii_case("current_timestamp") => {
+                        Some(d.clone().into_bytes())
+                    }
                     Some(_) => return Handled::Miss,
                     None if c.nullable => None,
+                    // The strict modes refuse the zero date a filled table would need.
+                    None if !data.rows.is_empty()
+                        && matches!(parse_type(&c.ty).0, "datetime" | "date") =>
+                    {
+                        let (kind, value) = match parse_type(&c.ty).0 {
+                            "date" => ("date", "0000-00-00"),
+                            _ => ("datetime", "0000-00-00 00:00:00"),
+                        };
+                        return cx.fail(
+                            "incorrect_datetime",
+                            &[
+                                ("type", kind),
+                                ("value", value),
+                                ("column", &c.name),
+                                ("row", "1"),
+                            ],
+                        );
+                    }
                     None => match implicit_value(&c) {
-                        Some(v) => Some(v),
+                        Some(v) => Some(v.into_bytes()),
                         None => return Handled::Miss,
                     },
                 };
@@ -931,9 +738,6 @@ pub(crate) fn alter(cx: &Cx<'_>) -> Handled {
             Change::AutoIncrement(n) => data.next_auto = n.max(data.next_auto),
         }
     }
-    let notes: Vec<Note> = std::iter::repeat_n((), warnings.min(super::state::MAX_NOTES))
-        .filter_map(|()| cx.note(NoteLevel::Warning, "display_width", &[]))
-        .collect();
     let count = u64::try_from(notes.len()).unwrap_or(u64::MAX);
     let mut catalog = cx.req.session.catalog.clone();
     catalog.put_table(SessionTable {

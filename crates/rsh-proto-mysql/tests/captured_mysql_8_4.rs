@@ -79,7 +79,7 @@ impl Engine {
         Self {
             persona: Arc::new(persona()),
             services: Arc::new(services),
-            env: Arc::new(TestEnv::new(1_798_105_790, 7)),
+            env: Arc::new(TestEnv::new(1_798_133_510, 7)),
             port: std::sync::atomic::AtomicU16::new(40_000),
         }
     }
@@ -469,4 +469,44 @@ async fn captured_mysql_8_4_live_reference() {
     println!("{text}");
     let unexpected: Vec<_> = o.different.iter().map(|(id, _)| id.clone()).collect();
     assert!(unexpected.is_empty(), "{text}");
+}
+
+/// `SHOW GLOBAL VARIABLES` lists the names the reference lists (`global-variable-names.txt`,
+/// written by `variable_checks.py`; values differ with the machine, so they are not compared
+/// here), and the session's listing also holds those without a `GLOBAL` value.
+#[tokio::test]
+async fn global_variables_are_the_reference_ones() {
+    use common::{Raw, Reply, cap};
+    let responder = RecordedResponder::from_yaml(&read("exchanges.yaml")).expect("exchanges load");
+    let mut opts = common::Opts::new(persona());
+    opts.services = Some(MyServices::new(Arc::new(responder)));
+    opts.honey = common::Honey::with(&[("root", "LabRoot-2026")]);
+    let mut h = common::start(opts);
+    let mut c = Raw::new(&mut h.client);
+    let caps = cap::BASE;
+    let (_, last) = common::login(&mut c, caps, "root", "LabRoot-2026", None).await;
+    assert_eq!(last.first(), Some(&0), "logged in: {last:02x?}");
+    let mut names = async |sql: &str| -> Vec<String> {
+        match c.query1(caps, sql).await {
+            Reply::Rows { rows, .. } => {
+                let mut names: Vec<String> = rows
+                    .iter()
+                    .filter_map(|r| r.first().cloned().flatten())
+                    .map(|n| String::from_utf8_lossy(&n).into_owned())
+                    .collect();
+                names.sort();
+                names
+            }
+            other => panic!("{sql}: {other:?}"),
+        }
+    };
+    let mut reference: Vec<String> = read("global-variable-names.txt")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    reference.sort();
+    assert_eq!(names("SHOW GLOBAL VARIABLES").await, reference);
+    let session = names("SHOW VARIABLES").await;
+    assert!(reference.iter().all(|n| session.contains(n)));
+    assert_eq!(session.len(), reference.len() + 24);
 }

@@ -10,8 +10,11 @@
 
 mod accounts;
 mod ddl;
+mod define;
 mod dml;
+pub(crate) mod expr;
 mod files;
+mod savepoint;
 mod show;
 mod spec;
 mod state;
@@ -22,13 +25,13 @@ pub use spec::{
     Maintenance, ShowCreate, ShowDatabases, ShowTables,
 };
 pub use state::{
-    Catalog, Grant, Note, NoteLevel, ScopedGrant, SessionColumn, SessionFile, SessionTable,
-    SessionUser, TableData, TableState,
+    Catalog, Counter, Grant, Note, NoteLevel, Savepoint, ScopedGrant, SessionColumn, SessionFile,
+    SessionTable, SessionUser, TableData, TableState,
 };
 
 pub(crate) use show::listing_rows;
-pub(crate) use state::MAX_NOTES;
-pub(crate) use value::{column_spec, parse_datetime};
+pub(crate) use state::{MAX_BYTES, MAX_NOTES, MAX_VALUE};
+pub(crate) use value::{Literal, column_spec, now_at, parse_datetime};
 
 use crate::responder::{Cell, Effect, QueryPath, QueryRequest, StatementResult, ValueSpec};
 use crate::sqltok::{Token, TokenKind};
@@ -112,11 +115,23 @@ pub(crate) fn answer(cx: &Cx<'_>) -> Handled {
         },
         "describe" | "desc" | "explain" => show::describe(cx),
         "optimize" | "check" | "analyze" | "repair" => show::maintenance(cx),
+        "savepoint" => savepoint::savepoint(cx),
+        "rollback" => savepoint::rollback_to(cx),
+        "release" => savepoint::release(cx),
         _ => Handled::No,
     }
 }
 
 impl<'a> Cx<'a> {
+    /// What a constant expression of the statement is computed against.
+    pub(crate) fn env(&self) -> expr::Env<'a> {
+        expr::Env {
+            spec: Some(self.spec),
+            recorded: self.recorded,
+            req: self.req,
+        }
+    }
+
     pub(crate) fn cursor(&self) -> Cursor<'a> {
         Cursor {
             req: self.req,
@@ -253,22 +268,22 @@ impl<'a> Cx<'a> {
         if columns.len() != spec.columns.len() {
             return None;
         }
-        let rows: Vec<Vec<Option<String>>> = rows_of(spec, self.req, self.recorded.max_rows)
+        let rows: Vec<Vec<Option<Vec<u8>>>> = rows_of(spec, self.req, self.recorded.max_rows)
             .into_iter()
             .map(|r| {
                 r.into_iter()
                     .map(|c| match c {
                         Cell::Null => None,
-                        Cell::Value(v) => Some(String::from_utf8_lossy(&v).into_owned()),
+                        Cell::Value(v) => Some(v),
                     })
                     .collect()
             })
             .collect();
-        let mut next_auto = 1u64;
+        let mut next_auto = self.req.session.catalog.counter(database, name);
         if let Some(i) = columns.iter().position(|c| c.auto_increment) {
             for r in &rows {
                 if let Some(Some(v)) = r.get(i)
-                    && let Ok(v) = v.parse::<u64>()
+                    && let Ok(v) = std::str::from_utf8(v).unwrap_or_default().parse::<u64>()
                 {
                     next_auto = next_auto.max(v.saturating_add(1));
                 }
@@ -313,6 +328,7 @@ impl<'a> Cx<'a> {
                     nullable: text(r.get(2)).as_deref() == Some("YES"),
                     primary: key == "PRI",
                     unique: key == "UNI",
+                    multiple: key == "MUL",
                     default: text(r.get(4)),
                     auto_increment: text(r.get(5))
                         .unwrap_or_default()
@@ -320,6 +336,21 @@ impl<'a> Cx<'a> {
                 })
             })
             .collect()
+    }
+
+    /// Whether a word is reserved and so no identifier without quotes.
+    pub(crate) fn is_reserved(&self, word: &str) -> bool {
+        self.spec
+            .reserved_words
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case(word))
+    }
+
+    /// The syntax error the server gives at this token.
+    pub(crate) fn syntax_at(&self, t: &Token) -> Handled {
+        self.recorded
+            .syntax_error(self.req, Some(t))
+            .map_or(Handled::Miss, Handled::one)
     }
 
     /// An error of the descriptor, with these values.

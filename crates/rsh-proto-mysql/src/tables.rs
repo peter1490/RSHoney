@@ -995,7 +995,7 @@ impl<'a> Recorded<'a> {
         let keys: Vec<String> = data
             .columns
             .iter()
-            .filter(|c| c.primary || c.unique)
+            .filter(|c| c.primary || c.unique || c.multiple)
             .map(|c| c.name.clone())
             .collect();
         let indexed: Vec<String> = match recorded {
@@ -1016,10 +1016,14 @@ impl<'a> Recorded<'a> {
         };
         t.covering = recorded.is_some_and(|r| r.covering);
         t.status_add = recorded.map_or(status::NO_INDEX_USED, |r| r.status_add);
+        let value = |v: &Vec<u8>| match std::str::from_utf8(v) {
+            Ok(t) => ValueSpec::Text(t.to_owned()),
+            Err(_) => ValueSpec::Form(ValueForm::Hex(hex::encode(v))),
+        };
         t.rows = data
             .rows
             .iter()
-            .map(|r| r.iter().map(|v| v.clone().map(ValueSpec::Text)).collect())
+            .map(|r| r.iter().map(|v| v.as_ref().map(value)).collect())
             .collect();
         Some(t)
     }
@@ -1073,7 +1077,11 @@ impl<'a> Recorded<'a> {
     }
 
     /// The syntax error at a token.
-    fn syntax_error(&self, req: &QueryRequest<'_>, at: Option<&Token>) -> Option<StatementResult> {
+    pub(crate) fn syntax_error(
+        &self,
+        req: &QueryRequest<'_>,
+        at: Option<&Token>,
+    ) -> Option<StatementResult> {
         let catalog = self.catalog?;
         let t = at?;
         let tail = req.statement.raw.get(t.span.start..)?;
@@ -1705,7 +1713,8 @@ fn index_used(
             || (aggregated && read.iter().all(|&i| indexed(i)) && only_indexed());
     }
     if aggregated {
-        return only_indexed();
+        // `performance_schema` has no index to count from: it reads every row.
+        return t.schema != "performance_schema" && only_indexed();
     }
     if t.id == "session" && order.is_empty() {
         return covered(t, outputs);
@@ -2220,6 +2229,7 @@ pub(crate) fn rows_of(t: &TableSpec, req: &QueryRequest<'_>, max_rows: usize) ->
             .session
             .variables
             .iter()
+            .filter(|(key, _)| !(global && req.session.session_only.contains(*key)))
             .take(max_rows)
             .map(|(key, (name, value))| {
                 let value = if global {

@@ -9,10 +9,12 @@ pub(crate) const MAX_TABLES: usize = 64;
 pub(crate) const MAX_ROWS: usize = 512;
 /// Columns of a table a session creates.
 pub(crate) const MAX_COLUMNS: usize = 64;
-/// Bytes of one value.
-pub(crate) const MAX_VALUE: usize = 4096;
+/// Bytes of one value, a user variable's included.
+pub(crate) const MAX_VALUE: usize = 128 * 1024;
 /// Bytes of all values and files together.
-pub(crate) const MAX_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_BYTES: usize = 512 * 1024;
+/// Savepoints of a transaction.
+pub(crate) const MAX_SAVEPOINTS: usize = 16;
 /// Accounts a session may hold.
 pub(crate) const MAX_USERS: usize = 32;
 /// Grants of one account.
@@ -68,6 +70,9 @@ pub struct SessionColumn {
     /// Has a unique key.
     #[serde(default)]
     pub unique: bool,
+    /// Leads a key that is not unique over it alone (`SHOW COLUMNS` says `MUL`).
+    #[serde(default)]
+    pub multiple: bool,
     /// Declared default (`None`: none, or `NULL` for a nullable column).
     pub default: Option<String>,
     /// `auto_increment`.
@@ -79,8 +84,8 @@ pub struct SessionColumn {
 pub struct TableData {
     /// Columns.
     pub columns: Vec<SessionColumn>,
-    /// Rows, values as the server would send them.
-    pub rows: Vec<Vec<Option<String>>>,
+    /// Rows, values as the server would send them (binary columns hold any bytes).
+    pub rows: Vec<Vec<Option<Vec<u8>>>>,
     /// The next generated id.
     pub next_auto: u64,
     /// `columns` say everything the definition did, so `SHOW CREATE TABLE` can write it.
@@ -186,6 +191,26 @@ pub struct SessionFile {
     pub content: Vec<u8>,
 }
 
+/// The tables as they stood at a `SAVEPOINT`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Savepoint {
+    /// Name as written.
+    pub name: String,
+    /// The tables then.
+    pub tables: Vec<SessionTable>,
+}
+
+/// The next generated id of a table whose changes were rolled back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Counter {
+    /// Database.
+    pub database: String,
+    /// Table.
+    pub name: String,
+    /// Next id.
+    pub next: u64,
+}
+
 /// Everything a session changed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
@@ -198,12 +223,81 @@ pub struct Catalog {
     /// Files.
     #[serde(default)]
     pub files: Vec<SessionFile>,
+    /// Savepoints of the open transaction, oldest first.
+    #[serde(default)]
+    pub savepoints: Vec<Savepoint>,
+    /// Id counters that outlive a rollback.
+    #[serde(default)]
+    pub counters: Vec<Counter>,
 }
 
 impl Catalog {
     /// Nothing was changed.
     pub fn is_empty(&self) -> bool {
-        self.tables.is_empty() && self.users.is_empty() && self.files.is_empty()
+        self.tables.is_empty()
+            && self.users.is_empty()
+            && self.files.is_empty()
+            && self.savepoints.is_empty()
+            && self.counters.is_empty()
+    }
+
+    /// Puts the tables back as `tables` had them. An id the server has set aside is not given
+    /// again, so each table's counter is kept.
+    pub(crate) fn restore(&mut self, mut tables: Vec<SessionTable>) {
+        let used: Vec<(String, String, u64)> = self
+            .tables
+            .iter()
+            .filter(|t| !t.created)
+            .filter_map(|t| match &t.state {
+                TableState::Data(d) => Some((t.database.clone(), t.name.clone(), d.next_auto)),
+                _ => None,
+            })
+            .collect();
+        for (database, name, next) in used {
+            self.count(&database, &name, next);
+        }
+        for t in &mut tables {
+            if let TableState::Data(d) = &mut t.state {
+                let counted = self.counter(&t.database, &t.name);
+                if let Some(TableState::Data(now)) =
+                    self.table(&t.database, &t.name).map(|n| &n.state)
+                {
+                    d.next_auto = d.next_auto.max(now.next_auto);
+                }
+                d.next_auto = d.next_auto.max(counted);
+            }
+        }
+        self.tables = tables;
+    }
+
+    /// The next id a table of the reference must not go below.
+    pub(crate) fn counter(&self, database: &str, name: &str) -> u64 {
+        self.counters
+            .iter()
+            .find(|c| c.database == database && c.name == name)
+            .map_or(1, |c| c.next)
+    }
+
+    fn count(&mut self, database: &str, name: &str, next: u64) {
+        for c in &mut self.counters {
+            if c.database == database && c.name == name {
+                c.next = c.next.max(next);
+                return;
+            }
+        }
+        if self.counters.len() < MAX_TABLES {
+            self.counters.push(Counter {
+                database: database.to_owned(),
+                name: name.to_owned(),
+                next,
+            });
+        }
+    }
+
+    /// Forgets the counter of a table that was dropped or emptied.
+    pub(crate) fn forget_counter(&mut self, database: &str, name: &str) {
+        self.counters
+            .retain(|c| !(c.database == database && c.name == name));
     }
 
     /// The entry of a table.
@@ -244,19 +338,22 @@ impl Catalog {
             }
             _ => true,
         });
+        let size = |t: &SessionTable| match &t.state {
+            TableState::Data(d) => d.size(),
+            _ => 1,
+        };
         let bytes = self
             .tables
             .iter()
-            .map(|t| match &t.state {
-                TableState::Data(d) => d.size(),
-                _ => 1,
-            })
+            .chain(self.savepoints.iter().flat_map(|s| &s.tables))
+            .map(size)
             .chain(self.files.iter().map(|f| f.content.len()))
             .fold(0usize, usize::saturating_add);
         rows_ok
             && bytes <= MAX_BYTES
             && self.tables.len() <= MAX_TABLES
             && self.files.len() <= MAX_FILES
+            && self.savepoints.len() <= MAX_SAVEPOINTS
             && self.users.len() <= MAX_USERS
             && self.users.iter().all(|u| u.scoped.len() <= MAX_GRANTS)
     }

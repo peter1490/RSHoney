@@ -7,7 +7,7 @@ use super::dml::flags_of;
 use super::state::SessionColumn;
 use super::{CatalogSpec, Cursor, Cx};
 use crate::codec::column_flags;
-use crate::responder::ColumnSpec;
+use crate::responder::{ColumnSpec, QueryRequest, UserValueKind, literal_value};
 use crate::sqltok::{TokenKind, decode_hex};
 use crate::template::{Template, render_time};
 
@@ -17,6 +17,8 @@ pub(crate) enum Literal {
     Null,
     Default,
     Text(String),
+    /// Bytes of a hexadecimal or bit literal, or of a binary value.
+    Binary(Vec<u8>),
     Number(String),
     /// `NOW()` / `CURRENT_TIMESTAMP`.
     Now,
@@ -67,14 +69,12 @@ pub(crate) fn literal(cur: &mut Cursor<'_>) -> Option<Literal> {
         TokenKind::Hex => {
             cur.advance();
             let bytes = decode_hex(&t.value)?;
-            (bytes.len() <= super::state::MAX_VALUE)
-                .then(|| Literal::Text(String::from_utf8_lossy(&bytes).into_owned()))
+            (bytes.len() <= super::state::MAX_VALUE).then_some(Literal::Binary(bytes))
         }
         TokenKind::Variable => {
             let name = t.value.strip_prefix('@').filter(|n| !n.starts_with('@'))?;
-            let v = cur.req.session.user_variables.get(name)?;
             cur.advance();
-            Some(Literal::Text(v.clone()))
+            Some(user_variable(cur.req, name))
         }
         TokenKind::Word => match t.value.as_str() {
             "null" => cur.word("null").then_some(Literal::Null),
@@ -99,10 +99,36 @@ pub(crate) fn literal(cur: &mut Cursor<'_>) -> Option<Literal> {
     }
 }
 
+/// What a user variable holds: `NULL` for one that was never set.
+pub(crate) fn user_variable(req: &QueryRequest<'_>, name: &str) -> Literal {
+    let key = name.to_ascii_lowercase();
+    let Some(written) = req.session.user_variables.get(&key) else {
+        return Literal::Null;
+    };
+    let kind = req
+        .session
+        .user_variable_kinds
+        .get(&key)
+        .copied()
+        .unwrap_or_default();
+    match kind {
+        UserValueKind::Null => Literal::Null,
+        UserValueKind::Integer | UserValueKind::Decimal | UserValueKind::Real => {
+            Literal::Number(String::from_utf8_lossy(&literal_value(kind, written)).into_owned())
+        }
+        UserValueKind::Binary => Literal::Binary(literal_value(kind, written)),
+        UserValueKind::String => Literal::Text(written.clone()),
+    }
+}
+
 /// The wall clock of the session.
 pub(crate) fn now(cx: &Cx<'_>) -> String {
-    let nanos = cx
-        .req
+    now_at(cx.req)
+}
+
+/// The wall clock of a request.
+pub(crate) fn now_at(req: &QueryRequest<'_>) -> String {
+    let nanos = req
         .now
         .duration_since(UNIX_EPOCH)
         .map(|d| i128::try_from(d.as_nanos()).unwrap_or(0))
@@ -110,7 +136,7 @@ pub(crate) fn now(cx: &Cx<'_>) -> String {
     render_time(
         nanos,
         "[year]-[month]-[day] [hour]:[minute]:[second]",
-        cx.req.utc_offset_minutes,
+        req.utc_offset_minutes,
     )
     .unwrap_or_default()
 }
@@ -143,9 +169,9 @@ pub(crate) fn parse_type(ty: &str) -> (&str, Vec<u32>, bool) {
 
 /// The outcome of storing a value in a column.
 pub(crate) enum Conversion {
-    Value(String),
+    Value(Vec<u8>),
     /// Stored rounded or cut, with a note.
-    Truncated(String),
+    Truncated(Vec<u8>),
     /// Error key, type word and the value as written.
     Refused(&'static str, &'static str, String),
     /// Not something this module can tell.
@@ -205,7 +231,7 @@ fn integer(text: &str, base: &str, unsigned: bool, written_number: bool) -> Conv
     if value < low || value > high {
         return Conversion::Refused("out_of_range", "integer", text.to_owned());
     }
-    Conversion::Value(value.to_string())
+    Conversion::Value(value.to_string().into_bytes())
 }
 
 fn decimal(text: &str, precision: u32, scale: u32, unsigned: bool) -> Conversion {
@@ -267,9 +293,9 @@ fn decimal(text: &str, precision: u32, scale: u32, unsigned: bool) -> Conversion
         format!("{sign}{int}.{}", text_of(frac))
     };
     if truncated {
-        Conversion::Truncated(out)
+        Conversion::Truncated(out.into_bytes())
     } else {
-        Conversion::Value(out)
+        Conversion::Value(out.into_bytes())
     }
 }
 
@@ -331,13 +357,59 @@ fn text_of_literal(cx: &Cx<'_>, v: &Literal) -> Option<String> {
         Literal::Text(t) => Some(t.clone()),
         Literal::Number(n) => number_text(n),
         Literal::Now => Some(now(cx)),
+        Literal::Binary(b) => std::str::from_utf8(b).ok().map(str::to_owned),
         Literal::Null | Literal::Default => None,
     }
+}
+
+/// Bytes stored in a `binary`, `varbinary` or blob column.
+fn binary_value(base: &str, args: &[u32], bytes: Vec<u8>) -> Conversion {
+    let max = match base {
+        "binary" | "varbinary" => args.first().copied().unwrap_or(1) as usize,
+        "tinyblob" => 255,
+        "blob" => 65_535,
+        _ => usize::MAX,
+    };
+    if bytes.len() > max {
+        return Conversion::Refused(
+            "data_too_long",
+            "string",
+            String::from_utf8_lossy(&bytes).into_owned(),
+        );
+    }
+    let mut out = bytes;
+    if base == "binary" {
+        out.resize(max, 0);
+    }
+    Conversion::Value(out)
 }
 
 /// What storing `v` in `column` gives, in strict mode.
 pub(crate) fn convert(cx: &Cx<'_>, column: &SessionColumn, v: &Literal) -> Conversion {
     let (base, args, unsigned) = parse_type(&column.ty);
+    let binary = matches!(
+        base,
+        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob"
+    );
+    if binary {
+        let bytes = match v {
+            Literal::Binary(b) => b.clone(),
+            v => match text_of_literal(cx, v) {
+                Some(t) => t.into_bytes(),
+                None => return Conversion::Unknown,
+            },
+        };
+        return binary_value(base, &args, bytes);
+    }
+    // A hexadecimal value is a number where a number is wanted; not worked out here.
+    if matches!(v, Literal::Binary(_))
+        && !matches!(
+            base,
+            "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext"
+        )
+    {
+        return Conversion::Unknown;
+    }
     let Some(text) = text_of_literal(cx, v) else {
         return Conversion::Unknown;
     };
@@ -353,7 +425,7 @@ pub(crate) fn convert(cx: &Cx<'_>, column: &SessionColumn, v: &Literal) -> Conve
         }
         "float" | "double" => match text.trim().parse::<f64>() {
             Ok(f) if f.is_finite() && f.abs() < 1e14 && (f == 0.0 || f.abs() > 1e-4) => {
-                Conversion::Value(f.to_string())
+                Conversion::Value(f.to_string().into_bytes())
             }
             Ok(_) => Conversion::Unknown,
             Err(_) => Conversion::Refused("incorrect_value", "double", text),
@@ -370,27 +442,29 @@ pub(crate) fn convert(cx: &Cx<'_>, column: &SessionColumn, v: &Literal) -> Conve
                 out.truncate(out.trim_end_matches(' ').len());
             }
             if out.chars().count() <= max {
-                return Conversion::Value(out);
+                return Conversion::Value(out.into_bytes());
             }
             let cut: String = out.chars().take(max).collect();
             if out.chars().skip(max).all(|c| c == ' ') {
-                Conversion::Truncated(cut)
+                Conversion::Truncated(cut.into_bytes())
             } else {
                 Conversion::Refused("data_too_long", "string", text)
             }
         }
-        "blob" | "mediumblob" | "longblob" => Conversion::Value(text),
         "datetime" | "timestamp" | "date" => {
             let word = if base == "date" { "date" } else { "datetime" };
             if number {
                 return Conversion::Unknown;
             }
             match parse_datetime(&text) {
-                Some([y, mo, d, h, mi, s]) => Conversion::Value(if base == "date" {
-                    format!("{y:04}-{mo:02}-{d:02}")
-                } else {
-                    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")
-                }),
+                Some([y, mo, d, h, mi, s]) => Conversion::Value(
+                    if base == "date" {
+                        format!("{y:04}-{mo:02}-{d:02}")
+                    } else {
+                        format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")
+                    }
+                    .into_bytes(),
+                ),
                 None if text.contains('.') => Conversion::Unknown,
                 None => Conversion::Refused("incorrect_datetime", word, text),
             }

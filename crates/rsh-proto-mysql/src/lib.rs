@@ -74,7 +74,7 @@ pub use persona::{
     OutOfOrderSeq, Pacing, ParsecConfig, PersonaError, Plugin, PrepareMiss, Protocol,
     REQUIRED_ERRORS, ReplicationReplies, ScrambleRule, SessionConfig, SetOptionReply,
     SwitchScramble, Timeout, Timeouts, TlsConfig, TlsResponseCaps, TrackConfig, UnitColumn,
-    UnitValue, Variable,
+    UnitValue, ValueCheck, Variable,
 };
 pub use responder::{
     Answer, Cell, DescriptorError, Effect, ErrorOut, Exchanges, FallbackResponder, MissResponder,

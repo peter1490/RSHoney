@@ -12700,3 +12700,1443 @@ recordings:
     kind: command
     packets: []
     end: eof
+- id: atk-refused-definitions
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: login
+    packets:
+    - 2|\x01\x03
+    - 3|\x00\x00\x00\x02@\x00\x00\x00\x10\x01\x0e\x0dnorthwind_erp
+    end: ok
+  - step: 2
+    kind: query
+    packets:
+    - 1|\xff,\x04#42000Multiple primary key defined
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\xff+\x04#42000Invalid default value for 'a'
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\xff+\x04#42000Invalid default value for 'a'
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\xff2\x04#42000Column length too big for column 'a' (max = 16383); use BLOB or TEXT instead
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\xff2\x04#42000Column length too big for column 'a' (max = 255); use BLOB or TEXT instead
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\xff\x92\x05#42000Too-big precision 80 specified for 'a'. Maximum is 65.
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\xff\x93\x05#42000For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'a').
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\xff\x9f\x05#42000Display width out of range for column 'a' (max = 64)
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\xff\x06\x05#42000Unknown storage engine 'foo'
+    end: ok
+  - step: 11
+    kind: query
+    packets:
+    - '1|\xff[\x04#42000Unknown character set: ''foo'''
+    end: ok
+  - step: 12
+    kind: query
+    packets:
+    - '1|\xff\xf9\x04#HY000Unknown collation: ''foo'''
+    end: ok
+  - step: 13
+    kind: query
+    packets:
+    - 1|\xffM\x04#42000BLOB, TEXT, GEOMETRY or JSON column 'a' can't have a default value
+    end: ok
+  - step: 14
+    kind: query
+    packets:
+    - 1|\xff\x92\x04#42000BLOB/TEXT column 'a' used in key specification without a key length
+    end: ok
+  - step: 15
+    kind: query
+    packets:
+    - 1|\xff\x92\x04#42000BLOB/TEXT column 'a' used in key specification without a key length
+    end: ok
+  - step: 16
+    kind: query
+    packets:
+    - 1|\xffP\x0c#42000JSON column 'a' supports indexing only via generated columns on a specified JSON path.
+    end: ok
+  - step: 17
+    kind: query
+    packets:
+    - 1|\xff'\x04#42000Incorrect column specifier for column 'a'
+    end: ok
+  - step: 18
+    kind: query
+    packets:
+    - 1|\xff(\x04#42000You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'int)' at line 1
+    end: ok
+  - step: 19
+    kind: query
+    packets:
+    - 1|\xffO\x04#42000Incorrect table name 'bad/name '
+    end: ok
+  - step: 20
+    kind: query
+    packets:
+    - 1|\xff^\x04#42000Row size too large. The maximum row size for the used table type, not counting BLOBs, is 65535. This includes storage overhead, check the manual. You have to change some columns to TEXT or BLOBs
+    end: ok
+  - step: 21
+    kind: query
+    packets:
+    - 1|\xff\xe5\x04#42000COLLATION 'utf8mb4_bin' is not valid for CHARACTER SET 'latin1'
+    end: ok
+  - step: 22
+    kind: query
+    packets:
+    - 1|\xff\x0b\x05#HY000Column 'a' has duplicated value 'x' in ENUM
+    end: ok
+  - step: 23
+    kind: query
+    packets:
+    - 1|\xff0\x04#42000Key column 'b' doesn't exist in table
+    end: ok
+  - step: 24
+    kind: query
+    packets:
+    - 1|\xff3\x04#42000Incorrect table definition; there can be only one auto column and it must be defined as a key
+    end: ok
+  - step: 25
+    kind: query
+    packets:
+    - 1|\xff+\x04#42000Invalid default value for 'z'
+    end: ok
+  - step: 26
+    kind: query
+    packets:
+    - 1|\xff2\x04#42000Column length too big for column 'w' (max = 16383); use BLOB or TEXT instead
+    end: ok
+  - step: 27
+    kind: query
+    packets:
+    - '1|\xff[\x04#42000Unknown character set: ''nosuch'''
+    end: ok
+  - step: 28
+    kind: query
+    packets:
+    - 1|\xff(\x04#42000You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'select' at line 1
+    end: ok
+  - step: 29
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x06TABLES\x06tables\x17Tables_in_northwind_erp\x17Tables_in_northwind_erp\x0c\xff\x00\x00\x01\x00\x00\xfd\x81\x10\x00\x00\x00
+    - 3|\x09customers
+    - 4|\x06orders
+    - 5|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 30
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x08SCHEMATA\x08schemata\x08Database\x08Database\x0c\xff\x00\x00\x01\x00\x00\xfd\x81\x10\x00\x00\x00
+    - 3|\x12information_schema
+    - 4|\x05mysql
+    - 5|\x0dnorthwind_erp
+    - 6|\x12performance_schema
+    - 7|\x03sys
+    - 8|\xfe\x00\x00"\x00\x00\x00
+    end: ok
+  - step: 31
+    kind: command
+    packets: []
+    end: eof
+- id: atk-udf-drop
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: login
+    packets:
+    - 2|\x01\x03
+    - 3|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 2
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02@\x00\x00\x00\x08\x01\x06\x05mysql
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\x00\x01\x00\x02\x00\x00\x00
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\x00\x01\x00\x02\x00\x00\x00
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\x00\x01\x00\x02\x00\x00\x00
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x05mysql\x07rsh_foo\x07rsh_foo\x04line\x04line\x0c?\x00\xff\xff\x00\x00\xfc\x90\x00\x00\x00\x00
+    - 3|\xfb
+    - 4|\x05\x7fELF\x01
+    - 5|\x02ab
+    - 6|\xfe\x00\x00"\x00\x00\x00
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x0c@@plugin_dir\x00\x0c\xff\x00TU\x01\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|\x18/usr/lib64/mysql/plugin/
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 11
+    kind: query
+    packets:
+    - 1|\x00\x01\x00\x02\x00\x00\x00
+    end: ok
+  - step: 12
+    kind: query
+    packets:
+    - '1|\x00\x01\x00"\x00\x00\x00(Rows matched: 1  Changed: 1  Warnings: 0'
+    end: ok
+  - step: 13
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x05mysql\x07rsh_udf\x07rsh_udf\x04data\x04data\x0c?\x00\xff\xff\xff\xff\xfc\x90\x00\x00\x00\x00
+    - 3|\x04MZ\x90\x00
+    - 4|\xfe\x00\x00"\x00\x00\x00
+    end: ok
+  - step: 14
+    kind: query
+    packets:
+    - 1|\x00\x01\x00"\x00\x00\x00
+    end: ok
+  - step: 15
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x003hex(load_file('/var/lib/mysql-files/rsh_udf_1.so'))\x00\x0c\xff\x00\x00\x00\x00 \xfb\x00\x00\x1f\x00\x00
+    - 3|\x084D5A9000
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 16
+    kind: query
+    packets:
+    - 1|\x00\x01\x00\x02\x00\x00\x00
+    end: ok
+  - step: 17
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x003hex(load_file('/var/lib/mysql-files/rsh_udf_2.so'))\x00\x0c\xff\x00\x00\x00\x00 \xfb\x00\x00\x1f\x00\x00
+    - 3|\x084D5A9000
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 18
+    kind: query
+    packets:
+    - 1|\x00\x01\x00\x02\x00\x00\x00
+    end: ok
+  - step: 19
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x006length(load_file('/var/lib/mysql-files/rsh_udf_3.so'))\x00\x0c?\x00\x0a\x00\x00\x00\x08\x80\x00\x00\x00\x00
+    - 3|\x012
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 20
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 21
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 22
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x06TABLES\x06tables\x16Tables_in_mysql (rsh%)\x16Tables_in_mysql (rsh%)\x0c\xff\x00\x00\x01\x00\x00\xfd\x81\x10\x00\x00\x00
+    - 3|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 23
+    kind: command
+    packets: []
+    end: eof
+- id: atk-write-savepoints
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: login
+    packets:
+    - 2|\x01\x03
+    - 3|\x00\x00\x00\x02@\x00\x00\x00\x10\x01\x0e\x0dnorthwind_erp
+    end: ok
+  - step: 2
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\xff\x19\x05#42000SAVEPOINT a does not exist
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x03@\x00\x00\x00\x0b\x05\x09\x08T_______
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\x00\x01\x00\x03\x00\x00\x00
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x03\x00\x00\x00
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\x00\x01\x00\x03\x00\x00\x00
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x03\x00\x00\x00
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\x00\x01\x00\x03\x00\x00\x00
+    end: ok
+  - step: 11
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x03\x00\x00\x00
+    end: ok
+  - step: 12
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x0dnorthwind_erp\x06rsh_sp\x06rsh_sp\x01a\x01a\x0c?\x00\x0b\x00\x00\x00\x03\x00\x00\x00\x00\x00
+    - 3|\x011
+    - 4|\xfe\x00\x00#\x00\x00\x00
+    end: ok
+  - step: 13
+    kind: query
+    packets:
+    - 1|\xff\x19\x05#42000SAVEPOINT b does not exist
+    end: ok
+  - step: 14
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x03\x00\x00\x00
+    end: ok
+  - step: 15
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x03\x00\x00\x00
+    end: ok
+  - step: 16
+    kind: query
+    packets:
+    - 1|\xff\x19\x05#42000SAVEPOINT c does not exist
+    end: ok
+  - step: 17
+    kind: query
+    packets:
+    - 1|\xff\x19\x05#42000SAVEPOINT nosuch does not exist
+    end: ok
+  - step: 18
+    kind: query
+    packets:
+    - 1|\xff\x19\x05#42000SAVEPOINT nosuch does not exist
+    end: ok
+  - step: 19
+    kind: query
+    packets:
+    - 1|\xff(\x04#42000You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ''x'' at line 1
+    end: ok
+  - step: 20
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x03\x00\x00\x00
+    end: ok
+  - step: 21
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02@\x00\x00\x00\x0b\x05\x09\x08________
+    end: ok
+  - step: 22
+    kind: query
+    packets:
+    - 1|\xff\x19\x05#42000SAVEPOINT a does not exist
+    end: ok
+  - step: 23
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x0dnorthwind_erp\x06rsh_sp\x06rsh_sp\x01a\x01a\x0c?\x00\x0b\x00\x00\x00\x03\x00\x00\x00\x00\x00
+    - 3|\x011
+    - 4|\xfe\x00\x00"\x00\x00\x00
+    end: ok
+  - step: 24
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 25
+    kind: command
+    packets: []
+    end: eof
+- id: atk-read-columns
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: login
+    packets:
+    - 2|\x01\x03
+    - 3|\x00\x00\x00\x02@\x00\x00\x00\x10\x01\x0e\x0dnorthwind_erp
+    end: ok
+  - step: 2
+    kind: query
+    packets:
+    - 1|\x02
+    - 2|\x03def\x12information_schema\x07columns\x07COLUMNS\x0cTABLE_SCHEMA\x0cTABLE_SCHEMA\x0c\xff\x00\x00\x01\x00\x00\xfd\x81P\x00\x00\x00
+    - 3|\x03def\x12information_schema\x07columns\x07COLUMNS\x0aTABLE_NAME\x0aTABLE_NAME\x0c\xff\x00\x00\x01\x00\x00\xfd\x81P\x00\x00\x00
+    - 4|\x0dnorthwind_erp\x09customers
+    - 5|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\x03
+    - 2|\x03def\x12information_schema\x07columns\x07COLUMNS\x0cTABLE_SCHEMA\x0cTABLE_SCHEMA\x0c\xff\x00\x00\x01\x00\x00\xfd\x81P\x00\x00\x00
+    - 3|\x03def\x12information_schema\x07columns\x07COLUMNS\x0aTABLE_NAME\x0aTABLE_NAME\x0c\xff\x00\x00\x01\x00\x00\xfd\x81P\x00\x00\x00
+    - 4|\x03def\x00\x07columns\x07COLUMNS\x0bCOLUMN_NAME\x0bCOLUMN_NAME\x0c\xff\x00\x00\x01\x00\x00\xfd\x00\x00\x1f\x00\x00
+    - 5|\x0dnorthwind_erp\x09customers\x05email
+    - 6|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x07columns\x07COLUMNS\x0bCOLUMN_NAME\x0bCOLUMN_NAME\x0c\xff\x00\x00\x01\x00\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|\x02id
+    - 4|\x04name
+    - 5|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\x03
+    - 2|\x03def\x00\x07columns\x07COLUMNS\x0bCOLUMN_NAME\x0bCOLUMN_NAME\x0c\xff\x00\x00\x01\x00\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|\x03def\x12information_schema\x07columns\x07COLUMNS\x0bCOLUMN_TYPE\x0bCOLUMN_TYPE\x0c\xff\x00\xfc\xff\xff\x03\xfc\x91\x10\x00\x00\x00
+    - 4|\x03def\x12information_schema\x07columns\x07COLUMNS\x10ORDINAL_POSITION\x10ORDINAL_POSITION\x0c?\x00\x0a\x00\x00\x00\x03!P\x00\x00\x00
+    - 5|\x15authentication_string\x04text\x0241
+    - 6|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\x02
+    - 2|\x03def\x12information_schema\x07columns\x07COLUMNS\x0cTABLE_SCHEMA\x0cTABLE_SCHEMA\x0c\xff\x00\x00\x01\x00\x00\xfd\x81P\x00\x00\x00
+    - 3|\x03def\x12information_schema\x07columns\x07COLUMNS\x0aTABLE_NAME\x0aTABLE_NAME\x0c\xff\x00\x00\x01\x00\x00\xfd\x81P\x00\x00\x00
+    - 4|\x0dnorthwind_erp\x06orders
+    - 5|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x08count(*)\x00\x0c?\x00\x15\x00\x00\x00\x08\x81\x00\x00\x00\x00
+    - 3|\x043560
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x08count(*)\x00\x0c?\x00\x15\x00\x00\x00\x08\x81\x00\x00\x00\x00
+    - 3|\x041019
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x08count(*)\x00\x0c?\x00\x15\x00\x00\x00\x08\x81\x00\x00\x00\x00
+    - 3|\x03624
+    - 4|\xfe\x00\x00"\x00\x00\x00
+    end: ok
+  - step: 10
+    kind: command
+    packets: []
+    end: eof
+- id: atk-write-grant-levels
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: login
+    packets:
+    - 2|\x01\x03
+    - 3|\x00\x00\x00\x02@\x00\x00\x00\x10\x01\x0e\x0dnorthwind_erp
+    end: ok
+  - step: 2
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\xff\xc5\x04#HY000Incorrect usage of DB GRANT and GLOBAL PRIVILEGES
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\xff\xc5\x04#HY000Incorrect usage of DB GRANT and GLOBAL PRIVILEGES
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\xffx\x04#42000Illegal GRANT/REVOKE command; please consult the manual to see which privileges can be used
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\xff#\x0e#HY000Illegal privilege level specified for CONNECTION_ADMIN
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\xff#\x0e#HY000Illegal privilege level specified for customers
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\xff\x82\x05#42000You are not allowed to create a user with GRANT
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\xff\xc5\x04#HY000Incorrect usage of DB GRANT and GLOBAL PRIVILEGES
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\xff\xbe\x05#HY000String 'uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu' is too long for user name (should be no longer than 32)
+    end: ok
+  - step: 11
+    kind: query
+    packets:
+    - 1|\xff\xbe\x05#HY000String 'uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu' is too long for user name (should be no longer than 32)
+    end: ok
+  - step: 12
+    kind: query
+    packets:
+    - 1|\xff\xbe\x05#HY000String 'uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu' is too long for user name (should be no longer than 32)
+    end: ok
+  - step: 13
+    kind: query
+    packets:
+    - 1|\xff\xbe\x05#HY000String 'nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn' is too long for user name (should be no longer than 32)
+    end: ok
+  - step: 14
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x13Grants for rsh_s1@%\x00\x0c\xff\x00\x00\x10\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|"GRANT USAGE ON *.* TO `rsh_s1`@`%`
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 15
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 16
+    kind: command
+    packets: []
+    end: eof
+- id: atk-write-variables
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: login
+    packets:
+    - 2|\x01\x03
+    - 3|\x00\x00\x00\x02@\x00\x00\x00\x10\x01\x0e\x0dnorthwind_erp
+    end: ok
+  - step: 2
+    kind: query
+    packets:
+    - 1|\xff\xcd\x04#HY000Variable 'max_connections' is a GLOBAL variable and should be set with SET GLOBAL
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\xff\xd0\x04#42000Incorrect argument type to variable 'max_connections'
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x01\x00
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\x03
+    - 2|\x03def\x00\x00\x00\x05Level\x00\x0c\xff\x00\x1c\x00\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|\x03def\x00\x00\x00\x04Code\x00\x0c?\x00\x05\x00\x00\x00\x03\xa1\x00\x00\x00\x00
+    - 4|\x03def\x00\x00\x00\x07Message\x00\x0c\xff\x00\x00\x08\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - '5|\x07Warning\x0412925Truncated incorrect max_connections value: ''99999999'''
+    - 6|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x18@@global.max_connections\x00\x0c?\x00\x15\x00\x00\x00\x08\xa0\x00\x00\x00\x00
+    - 3|\x06100000
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x01\x00
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\x03
+    - 2|\x03def\x00\x00\x00\x05Level\x00\x0c\xff\x00\x1c\x00\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|\x03def\x00\x00\x00\x04Code\x00\x0c?\x00\x05\x00\x00\x00\x03\xa1\x00\x00\x00\x00
+    - 4|\x03def\x00\x00\x00\x07Message\x00\x0c\xff\x00\x00\x08\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - '5|\x07Warning\x041292/Truncated incorrect sort_buffer_size value: ''1'''
+    - 6|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x12@@sort_buffer_size\x00\x0c?\x00\x15\x00\x00\x00\x08\xa0\x00\x00\x00\x00
+    - 3|\x0532768
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 11
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 12
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x01\x00
+    end: ok
+  - step: 13
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x12@@join_buffer_size\x00\x0c?\x00\x15\x00\x00\x00\x08\xa0\x00\x00\x00\x00
+    - 3|\x071234560
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 14
+    kind: query
+    packets:
+    - 1|\xff\xd0\x04#42000Incorrect argument type to variable 'wait_timeout'
+    end: ok
+  - step: 15
+    kind: query
+    packets:
+    - 1|\xff\xd0\x04#42000Incorrect argument type to variable 'wait_timeout'
+    end: ok
+  - step: 16
+    kind: query
+    packets:
+    - 1|\xff\xd0\x04#42000Incorrect argument type to variable 'wait_timeout'
+    end: ok
+  - step: 17
+    kind: query
+    packets:
+    - 1|\xff\xd0\x04#42000Incorrect argument type to variable 'long_query_time'
+    end: ok
+  - step: 18
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 19
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x11@@long_query_time\x00\x0c?\x00\x17\x00\x00\x00\x05\x80\x00\x06\x00\x00
+    - 3|\x082.500000
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 20
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x01\x00
+    end: ok
+  - step: 21
+    kind: query
+    packets:
+    - 1|\x03
+    - 2|\x03def\x00\x00\x00\x05Level\x00\x0c\xff\x00\x1c\x00\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|\x03def\x00\x00\x00\x04Code\x00\x0c?\x00\x05\x00\x00\x00\x03\xa1\x00\x00\x00\x00
+    - 4|\x03def\x00\x00\x00\x07Message\x00\x0c\xff\x00\x00\x08\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - '5|\x07Warning\x041292?Truncated incorrect secondary_engine_cost_threshold value: ''-5'''
+    - 6|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 22
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00(@@global.secondary_engine_cost_threshold\x00\x0c?\x00\x17\x00\x00\x00\x05\x80\x00\x06\x00\x00
+    - 3|\x080.000000
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 23
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 24
+    kind: query
+    packets:
+    - 1|\xff\x06\x05#42000Unknown storage engine 'foo'
+    end: ok
+  - step: 25
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 26
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x18@@default_storage_engine\x00\x0c\xff\x00TU\x01\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|\x06InnoDB
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 27
+    kind: query
+    packets:
+    - '1|\xff\x12\x05#HY000Unknown or incorrect time zone: ''nowhere'''
+    end: ok
+  - step: 28
+    kind: query
+    packets:
+    - '1|\xff\x12\x05#HY000Unknown or incorrect time zone: ''+14:01'''
+    end: ok
+  - step: 29
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02@\x00\x00\x00\x13\x00\x11\x09time_zone\x06+05:30
+    end: ok
+  - step: 30
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x0b@@time_zone\x00\x0c\xff\x00TU\x01\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|\x06+05:30
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 31
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02@\x00\x00\x00\x19\x00\x17\x09time_zone\x0ceurope/paris
+    end: ok
+  - step: 32
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x0b@@time_zone\x00\x0c\xff\x00TU\x01\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|\x0ceurope/paris
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 33
+    kind: query
+    packets:
+    - '1|\xff[\x04#42000Unknown character set: ''foo'''
+    end: ok
+  - step: 34
+    kind: query
+    packets:
+    - '1|\xff[\x04#42000Unknown character set: ''foo'''
+    end: ok
+  - step: 35
+    kind: query
+    packets:
+    - '1|\xff\xf9\x04#HY000Unknown collation: ''nosuch'''
+    end: ok
+  - step: 36
+    kind: query
+    packets:
+    - 1|\xff\xcf\x04#42000Variable 'binlog_format' can't be set to the value of 'zzz'
+    end: ok
+  - step: 37
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 38
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02@\x00\x00\x00\x1e\x00\x1c\x14character_set_client\x06latin1
+    end: ok
+  - step: 39
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02@\x00\x00\x00\x1f\x00\x1d\x14character_set_client\x07utf8mb4
+    end: ok
+  - step: 40
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x16@@character_set_client\x00\x0c\xff\x00TU\x01\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|\x07utf8mb4
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 41
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 42
+    kind: query
+    packets:
+    - 1|\x03
+    - 2|\x03def\x00\x00\x00\x02@a\x00\x0c\xff\x00\xf0\xff\xff\x0f\xfb\x00\x00\x1f\x00\x00
+    - 3|\x03def\x00\x00\x00\x02@b\x00\x0c?\x00\xff\xff\xff\x00\xfa\x80\x00\x1f\x00\x00
+    - 4|\x03def\x00\x00\x00\x02@c\x00\x0c?\x00\x15\x00\x00\x00\x08\x80\x00\x00\x00\x00
+    - 5|\x0212\x02AB\x012
+    - 6|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 43
+    kind: query
+    packets:
+    - 1|\xff\xd6\x04#HY000Variable 'sql_log_bin' is a SESSION variable
+    end: ok
+  - step: 44
+    kind: query
+    packets:
+    - 1|\xff\xcc\x04#HY000Variable 'sql_log_bin' is a SESSION variable and can't be used with SET GLOBAL
+    end: ok
+  - step: 45
+    kind: query
+    packets:
+    - 1|\xff]\x05#HY000Target log not found in binlog index
+    end: ok
+  - step: 46
+    kind: query
+    packets:
+    - 1|\xff(\x04#42000You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'master logs before '2000-01-01'' at line 1
+    end: ok
+  - step: 47
+    kind: command
+    packets: []
+    end: eof
+- id: atk-write-row-order
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: login
+    packets:
+    - 2|\x01\x03
+    - 3|\x00\x00\x00\x02@\x00\x00\x00\x10\x01\x0e\x0dnorthwind_erp
+    end: ok
+  - step: 2
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\x00\x01\x00\x02\x00\x01\x00
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\x03
+    - 2|\x03def\x00\x00\x00\x05Level\x00\x0c\xff\x00\x1c\x00\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|\x03def\x00\x00\x00\x04Code\x00\x0c?\x00\x05\x00\x00\x00\x03\xa1\x00\x00\x00\x00
+    - 4|\x03def\x00\x00\x00\x07Message\x00\x0c\xff\x00\x00\x08\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 5|\x07Warning\x041364&Field 'n' doesn't have a default value
+    - 6|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - '1|\x00\x02\x00\x02\x00\x00\x00&Records: 2  Duplicates: 0  Warnings: 0'
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\x02
+    - 2|\x03def\x0dnorthwind_erp\x06rsh_o1\x06rsh_o1\x02id\x02id\x0c?\x00\x0b\x00\x00\x00\x03\x03P\x00\x00\x00
+    - 3|\x03def\x0dnorthwind_erp\x06rsh_o1\x06rsh_o1\x01n\x01n\x0c?\x00\x0b\x00\x00\x00\x03\x01\x10\x00\x00\x00
+    - 4|\x011\x010
+    - 5|\x013\x011
+    - 6|\x015\x011
+    - 7|\xfe\x00\x00"\x00\x00\x00
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\x00\x01\x05\x02\x00\x00\x00
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\x00\x01\x02\x02\x00\x00\x00
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\x00\x01\x06\x02\x00\x00\x00
+    end: ok
+  - step: 11
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x03@\x00\x00\x00\x0b\x05\x09\x08T_______
+    end: ok
+  - step: 12
+    kind: query
+    packets:
+    - 1|\x00\x01\x07\x03\x00\x00\x00
+    end: ok
+  - step: 13
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02@\x00\x00\x00\x0b\x05\x09\x08________
+    end: ok
+  - step: 14
+    kind: query
+    packets:
+    - 1|\x00\x01\x08\x02\x00\x00\x00
+    end: ok
+  - step: 15
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x10last_insert_id()\x00\x0c?\x00\x15\x00\x00\x00\x08\xa1\x00\x00\x00\x00
+    - 3|\x018
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 16
+    kind: query
+    packets:
+    - 1|\x02
+    - 2|\x03def\x0dnorthwind_erp\x06rsh_o2\x06rsh_o2\x02id\x02id\x0c?\x00\x0b\x00\x00\x00\x03\x03B\x00\x00\x00
+    - 3|\x03def\x0dnorthwind_erp\x06rsh_o2\x06rsh_o2\x01n\x01n\x0c?\x00\x0b\x00\x00\x00\x03\x00\x00\x00\x00\x00
+    - 4|\x012\x011
+    - 5|\x015\x011
+    - 6|\x016\x011
+    - 7|\x018\x011
+    - 8|\xfe\x00\x00"\x00\x00\x00
+    end: ok
+  - step: 17
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x01\x00
+    end: ok
+  - step: 18
+    kind: query
+    packets:
+    - 1|\x03
+    - 2|\x03def\x00\x00\x00\x05Level\x00\x0c\xff\x00\x1c\x00\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|\x03def\x00\x00\x00\x04Code\x00\x0c?\x00\x05\x00\x00\x00\x03\xa1\x00\x00\x00\x00
+    - 4|\x03def\x00\x00\x00\x07Message\x00\x0c\xff\x00\x00\x08\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 5|\x07Warning\x043719\xab'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+    - 6|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 19
+    kind: query
+    packets:
+    - 1|\x00\x01\x00\x02\x00\x01\x00
+    end: ok
+  - step: 20
+    kind: query
+    packets:
+    - 1|\x03
+    - 2|\x03def\x00\x00\x00\x05Level\x00\x0c\xff\x00\x1c\x00\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|\x03def\x00\x00\x00\x04Code\x00\x0c?\x00\x05\x00\x00\x00\x03\xa1\x00\x00\x00\x00
+    - 4|\x03def\x00\x00\x00\x07Message\x00\x0c\xff\x00\x00\x08\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 5|\x07Warning\x043719\xab'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+    - 6|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 21
+    kind: query
+    packets:
+    - 1|\xff\x94\x04#42000Result consisted of more than one row
+    end: ok
+  - step: 22
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00-load_file('/var/lib/mysql-files/rsh_order_1')\x00\x0c?\x00\x00\x00\x00\x01\xfb\x80\x00\x1f\x00\x00
+    - 3|\x0212
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 23
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x01\x00\x00
+    end: ok
+  - step: 24
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 25
+    kind: command
+    packets: []
+    end: eof
+- id: atk-write-transaction-state
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: login
+    packets:
+    - 2|\x01\x03
+    - 3|\x00\x00\x00\x02@\x00\x00\x00\x10\x01\x0e\x0dnorthwind_erp
+    end: ok
+  - step: 2
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x03@\x00\x00\x00\x0b\x05\x09\x08T_______
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x03@\x00\x00\x00\x00
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x011\x00\x0c?\x00\x02\x00\x00\x00\x08\x81\x00\x00\x00\x00
+    - 3|\x011
+    - 4|\xfe\x00\x00\x03\x00\x00\x00
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02@\x00\x00\x00\x0b\x05\x09\x08________
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x03@\x00\x00\x00\x0b\x05\x09\x08T_______
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\x00\x01\x00\x03\x00\x00\x00
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x03\x00\x00\x00
+    end: ok
+  - step: 11
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02@\x00\x00\x00\x0b\x05\x09\x08________
+    end: ok
+  - step: 12
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x00@\x00\x00\x00\x11\x00\x0f\x0aautocommit\x03OFF
+    end: ok
+  - step: 13
+    kind: query
+    packets:
+    - 1|\x00\x01\x00\x01\x00\x00\x00
+    end: ok
+  - step: 14
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x00\x00\x00\x00
+    end: ok
+  - step: 15
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02@\x00\x00\x00\x10\x00\x0e\x0aautocommit\x02ON
+    end: ok
+  - step: 16
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x03@\x00\x00\x00\x0b\x05\x09\x08T_______
+    end: ok
+  - step: 17
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x03@\x00\x00\x00\x10\x00\x0e\x0aautocommit\x02ON
+    end: ok
+  - step: 18
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02@\x00\x00\x00\x0b\x05\x09\x08________
+    end: ok
+  - step: 19
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x03@\x00\x00\x00\x0b\x05\x09\x08T_______
+    end: ok
+  - step: 20
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02@\x00\x00\x00\x0b\x05\x09\x08________
+    end: ok
+  - step: 21
+    kind: command
+    packets: []
+    end: eof
+- id: atk-write-modes
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: login
+    packets:
+    - 2|\x01\x03
+    - 3|\x00\x00\x00\x02@\x00\x00\x00\x10\x01\x0e\x0dnorthwind_erp
+    end: ok
+  - step: 2
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\x06
+    - 2|\x03def\x00\x07COLUMNS\x00\x05Field\x05Field\x0c\xff\x00\x00\x01\x00\x00\xfd\x00\x00\x00\x00\x00
+    - 3|\x03def\x00\x07COLUMNS\x07columns\x04Type\x04Type\x0c\xff\x00\xfc\xff\xff\x03\xfc\x91\x10\x00\x00\x00
+    - 4|\x03def\x00\x07COLUMNS\x00\x04Null\x04Null\x0c\xff\x00\x0c\x00\x00\x00\xfd\x01\x00\x00\x00\x00
+    - 5|\x03def\x00\x07COLUMNS\x07columns\x03Key\x03Key\x0c\xff\x00\x0c\x00\x00\x00\xfe\x81\x11\x00\x00\x00
+    - 6|\x03def\x00\x07COLUMNS\x07columns\x07Default\x07Default\x0c\xff\x00\xfc\xff\x03\x00\xfc\x90\x00\x00\x00\x00
+    - 7|\x03def\x00\x07COLUMNS\x00\x05Extra\x05Extra\x0c\xff\x00\x00\x04\x00\x00\xfd\x00\x00\x00\x00\x00
+    - 8|\x01a\x03int\x02NO\x03PRI\xfb\x00
+    - 9|\x01b\x03int\x03YES\x03MUL\xfb\x00
+    - 10|\x01c\x0bvarchar(10)\x03YES\x03UNI\xfb\x00
+    - 11|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\x02
+    - 2|\x03def\x00\x07columns\x07COLUMNS\x0bCOLUMN_NAME\x0bCOLUMN_NAME\x0c\xff\x00\x00\x01\x00\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|\x03def\x12information_schema\x07columns\x07COLUMNS\x0aCOLUMN_KEY\x0aCOLUMN_KEY\x0c\xff\x00\x0c\x00\x00\x00\xfe\x81\x11\x00\x00\x00
+    - 4|\x01a\x03PRI
+    - 5|\x01b\x03MUL
+    - 6|\x01c\x03UNI
+    - 7|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\xff\xcf\x04#42000Variable 'sql_mode' can't be set to the value of 'nosuch'
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x0a@@sql_mode\x00\x0c\xff\x00TU\x01\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|\x00
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x0a@@sql_mode\x00\x0c\xff\x00TU\x01\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|NREAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ONLY_FULL_GROUP_BY,ANSI
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 11
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 12
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x0a@@sql_mode\x00\x0c\xff\x00TU\x01\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|\x8cANSI_QUOTES,STRICT_TRANS_TABLES,STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,TRADITIONAL,NO_ENGINE_SUBSTITUTION
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 13
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 14
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x0a@@sql_mode\x00\x0c\xff\x00TU\x01\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|\x19REAL_AS_FLOAT,ANSI_QUOTES
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 15
+    kind: query
+    packets:
+    - 1|\xff;\x0f#HY000sql_mode=0x00000300 is not supported.
+    end: ok
+  - step: 16
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x01\x00
+    end: ok
+  - step: 17
+    kind: query
+    packets:
+    - 1|\xff\xcf\x04#42000Variable 'timestamp' can't be set to the value of '3000000000'
+    end: ok
+  - step: 18
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 19
+    kind: query
+    packets:
+    - 1|\xff\xd0\x04#42000Incorrect argument type to variable 'sql_mode'
+    end: ok
+  - step: 20
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 21
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x0a@@sql_mode\x00\x0c\xff\x00TU\x01\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|uONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 22
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 23
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x13@@global.log_output\x00\x0c\xff\x00TU\x01\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|\x0aFILE,TABLE
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 24
+    kind: query
+    packets:
+    - 1|\xff\xcf\x04#42000Variable 'log_output' can't be set to the value of ''
+    end: ok
+  - step: 25
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 26
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02@\x01\x00\x00b\x00\x1d\x14character_set_client\x07utf8mb3\x00!\x18character_set_connection\x07utf8mb3\x00\x1e\x15character_set_results\x07utf8mb3
+    end: ok
+  - step: 27
+    kind: query
+    packets:
+    - 1|\x03
+    - 2|\x03def\x00\x00\x00\x05Level\x00\x0c!\x00\x15\x00\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|\x03def\x00\x00\x00\x04Code\x00\x0c?\x00\x05\x00\x00\x00\x03\xa1\x00\x00\x00\x00
+    - 4|\x03def\x00\x00\x00\x07Message\x00\x0c!\x00\x00\x06\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 5|\x07Warning\x043719\xab'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+    - 6|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 28
+    kind: query
+    packets:
+    - 1|\xff\xe5\x04#42000COLLATION 'latin1_bin' is not valid for CHARACTER SET 'utf8mb4'
+    end: ok
+  - step: 29
+    kind: query
+    packets:
+    - '1|\xff\xf9\x04#HY000Unknown collation: ''nosuch'''
+    end: ok
+  - step: 30
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02@\x00\x00\x00b\x00\x1d\x14character_set_client\x07utf8mb4\x00!\x18character_set_connection\x07utf8mb4\x00\x1e\x15character_set_results\x07utf8mb4
+    end: ok
+  - step: 31
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x16@@collation_connection\x00\x0c.\x00TU\x01\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|\x0butf8mb4_bin
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 32
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02@\x00\x00\x00b\x00\x1d\x14character_set_client\x07utf8mb4\x00!\x18character_set_connection\x07utf8mb4\x00\x1e\x15character_set_results\x07utf8mb4
+    end: ok
+  - step: 33
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x16@@collation_connection\x00\x0c\xff\x00TU\x01\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|\x12utf8mb4_0900_ai_ci
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 34
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02@\x01\x00\x00 \x00\x1e\x15character_set_results\x07utf8mb3
+    end: ok
+  - step: 35
+    kind: query
+    packets:
+    - 1|\x03
+    - 2|\x03def\x00\x00\x00\x05Level\x00\x0c!\x00\x15\x00\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|\x03def\x00\x00\x00\x04Code\x00\x0c?\x00\x05\x00\x00\x00\x03\xa1\x00\x00\x00\x00
+    - 4|\x03def\x00\x00\x00\x07Message\x00\x0c!\x00\x00\x06\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 5|\x07Warning\x041287['utf8mb3' is deprecated and will be removed in a future release. Please use utf8mb4 instead
+    - 6|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 36
+    kind: command
+    packets: []
+    end: eof

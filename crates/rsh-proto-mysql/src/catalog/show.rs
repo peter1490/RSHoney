@@ -10,6 +10,19 @@ use crate::responder::{Cell, ColumnSpec, QueryRequest, StatementResult};
 use crate::sqltok::TokenKind;
 use crate::tables::{Recorded, TableSpec, like_match};
 
+/// What `SHOW COLUMNS` says of a column's keys.
+fn column_key(c: &SessionColumn) -> &'static str {
+    if c.primary {
+        "PRI"
+    } else if c.unique {
+        "UNI"
+    } else if c.multiple {
+        "MUL"
+    } else {
+        ""
+    }
+}
+
 fn column(cx: &Cx<'_>, spec: &ColumnSpec, name: Option<String>) -> crate::codec::ColumnDef {
     crate::responder::column_def(
         spec,
@@ -427,13 +440,7 @@ fn describe_rows(cx: &Cx<'_>, data: &[SessionColumn]) -> Handled {
     let rows = data
         .iter()
         .map(|c| {
-            let key = if c.primary {
-                "PRI"
-            } else if c.unique {
-                "UNI"
-            } else {
-                ""
-            };
+            let key = column_key(c);
             vec![
                 value(&c.name),
                 value(&c.ty),
@@ -837,13 +844,7 @@ pub(crate) fn listing_rows(
                         "IS_NULLABLE" => Some(value(if c.nullable { "YES" } else { "NO" })),
                         "DATA_TYPE" => Some(value(parse_type(&c.ty).0)),
                         "COLUMN_TYPE" => Some(value(&c.ty)),
-                        "COLUMN_KEY" => Some(value(if c.primary {
-                            "PRI"
-                        } else if c.unique {
-                            "UNI"
-                        } else {
-                            ""
-                        })),
+                        "COLUMN_KEY" => Some(value(column_key(c))),
                         "EXTRA" => Some(value(if c.auto_increment {
                             "auto_increment"
                         } else {

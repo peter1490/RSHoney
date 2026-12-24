@@ -187,8 +187,9 @@ checked), `password_path: statement`. An account's password is redacted in that 
 
 ## Gaps
 
-- No per-actor state: tables an actor creates are not remembered (the PostgreSQL service has
-  this).
+- What an actor writes is kept by the engine for one connection only (with a descriptor that
+  has a `catalog` section, as `captured-mysql-8.4.13` does): the tables, rows, accounts and
+  grants are gone on the next one. The PostgreSQL service keeps them per actor.
 - The response sent before a plugin switch is not a credential event of its own, so it is not
   counted or matched as one; offline cracking of it needs the stored object and the challenge.
 - The engine also verifies scrambles itself, via `known_password`, so each attempt is

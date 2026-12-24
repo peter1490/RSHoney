@@ -17,7 +17,7 @@ use crate::auth::{
     ed25519_verify, native_crackable, native_response, parsec_salt, parsec_verify, rsa_password,
 };
 use crate::budget::Charge;
-use crate::catalog::{MAX_NOTES, SessionTable};
+use crate::catalog::{MAX_BYTES, MAX_NOTES, MAX_VALUE, Note, NoteLevel, SessionTable};
 use crate::classify::{Classification, truncate_str};
 use crate::codec::{
     BinParam, ChangeUser, ClientHello, CodecError, ColumnDef, Command, HandshakeResponse,
@@ -35,7 +35,7 @@ use crate::persona::{
     AccountMatch, AdmissionPoint, BulkConfig, BulkInsertId, ChangeUserAuth, CommandReply, ConnType,
     EarlyData, FactorAnswer, FastAuth, Field, Item, LimitAction, MalformedScramble, MyPersona,
     OutOfOrderSeq, Plugin, PrepareMiss, SetOptionReply, SwitchScramble, TlsResponseCaps, UnitValue,
-    Variable,
+    ValueCheck, Variable,
 };
 use crate::responder::{
     Answer, Cell, Effect, ErrorOut, PreparedInfo, QueryPath, QueryRequest, SessionState, Statement,
@@ -61,6 +61,10 @@ const MAX_IDENTIFIER: usize = 1024;
 const TRACK_SYSTEM_VARIABLES: u8 = 0;
 const TRACK_SCHEMA: u8 = 1;
 const TRACK_STATE_CHANGE: u8 = 2;
+const TRACK_TRANSACTION_STATE: u8 = 5;
+/// The state of a transaction begun by a statement and nothing done in it, and of none.
+const IN_TRANSACTION: &str = "T_______";
+const NO_TRANSACTION: &str = "________";
 /// Auth-more-data markers (protocol constants).
 const MORE_DATA: u8 = 0x01;
 const FAST_AUTH_SUCCESS: u8 = 0x03;
@@ -139,6 +143,9 @@ struct Track {
     variables: Vec<(String, String)>,
     schema: Option<String>,
     state: bool,
+    /// The transaction state: `Some(None)` marks a change with nothing to report (`BEGIN`
+    /// inside a transaction).
+    transaction: Option<Option<&'static str>>,
 }
 
 pub(crate) struct Session {
@@ -164,6 +171,8 @@ pub(crate) struct Session {
     stats: Stats,
     state: SessionState,
     initial_vars: BTreeMap<String, (String, String)>,
+    /// The client was told a statement began a transaction, and not yet that it ended.
+    begun: bool,
     /// Collation number and bytes per character results are sent in, and the default the
     /// persona's columns are written for (`None`: no conversion).
     results: Option<(u16, u32)>,
@@ -261,12 +270,27 @@ fn parse_bool(v: &str) -> Option<bool> {
     }
 }
 
-fn global_of(e: &Effect) -> bool {
-    matches!(e, Effect::SetVariable { global: true, .. })
+/// What the check of a variable makes of a value.
+enum Judged {
+    Refused(ErrorOut),
+    /// The value the server keeps, and its warnings.
+    Store(String, Vec<Note>),
+    AsWritten,
 }
 
-fn default_of(e: &Effect) -> bool {
-    matches!(e, Effect::SetVariable { value: None, .. })
+/// `+h:mm` or `-h:mm` as the server writes it, from -13:59 to +14:00.
+fn zone_offset(text: &str) -> Option<String> {
+    let sign = text.get(..1)?;
+    let (hours, minutes) = text.get(1..)?.split_once(':')?;
+    let digits = |s: &str, max: usize| {
+        (!s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u32>().ok())
+            .flatten()
+    };
+    let (h, m) = (digits(hours, 2)?, digits(minutes, 2)?);
+    let total = h.checked_mul(60)?.checked_add(m)?;
+    let limit = if sign == "+" { 14 * 60 } else { 14 * 60 - 1 };
+    (m < 60 && total <= limit).then(|| format!("{sign}{h:02}:{m:02}"))
 }
 
 /// Passwords reported from one statement; all of them are cut out of its events.
@@ -389,6 +413,7 @@ impl Session {
             stats: Stats::default(),
             state: SessionState::default(),
             initial_vars: BTreeMap::new(),
+            begun: false,
             results: None,
             default_results: None,
             server_caps: 0,
@@ -1023,7 +1048,12 @@ impl Session {
             put_lenenc_bytes(&mut d, b"1");
             enc::track_entry(&mut out, TRACK_STATE_CHANGE, &d);
         }
-        (!out.is_empty()).then_some(out)
+        if let Some(Some(state)) = t.transaction {
+            let mut d = Vec::new();
+            put_lenenc_bytes(&mut d, state.as_bytes());
+            enc::track_entry(&mut out, TRACK_TRANSACTION_STATE, &d);
+        }
+        (!out.is_empty() || t.transaction.is_some()).then_some(out)
     }
 
     fn put_ok_full(
@@ -1634,6 +1664,13 @@ impl Session {
             .and_then(|(_, v)| persona.charsets.default_of(v));
         self.results = self.default_results;
         self.initial_vars = m.clone();
+        self.state.session_only = persona
+            .session
+            .variables
+            .iter()
+            .filter(|v| v.session_only)
+            .map(|v| v.name.to_ascii_lowercase())
+            .collect();
         // A session starts from the global values, which this connection may have changed.
         for (key, value) in &self.state.global_variables {
             m.insert(key.clone(), value.clone());
@@ -1648,6 +1685,7 @@ impl Session {
         self.state.user_variable_kinds.clear();
         self.state.autocommit = persona.session.autocommit;
         self.state.in_transaction = false;
+        self.begun = false;
         // An open transaction is rolled back.
         if let Some(tables) = self.tables_before.take() {
             self.state.catalog.tables = tables;
@@ -3457,7 +3495,7 @@ impl Session {
             self.diag = self.diag.saturating_add(r.warnings.saturating_sub(1));
             return true;
         }
-        if let Some(e) = self.check_effects(&r) {
+        if let Some(e) = self.check_effects(&mut r) {
             self.put_error_out(&e);
             return true;
         }
@@ -3567,10 +3605,28 @@ impl Session {
         false
     }
 
-    /// Checks effects; returns the error to send instead of the result, if any.
-    fn check_effects(&self, r: &StatementResult) -> Option<ErrorOut> {
+    /// Checks effects; returns the error to send instead of the result, if any. A value the
+    /// server would cut or rewrite is rewritten in the effect, with its warning.
+    fn check_effects(&self, r: &mut StatementResult) -> Option<ErrorOut> {
         let lenient = r.source == "session:set_names";
-        for e in &r.effects {
+        let quoted: Vec<String> = r
+            .effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Quoted(name) => Some(name.to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect();
+        let mut notes = Vec::new();
+        // `SET NAMES` names its character set once: the server warns of it once, and of no
+        // `SET CHARACTER SET`.
+        let names = lenient
+            && r.effects.iter().any(|e| {
+                matches!(e, Effect::SetVariable { name, .. } if name == "character_set_connection")
+            });
+        let mut charset = None;
+        let mut results = None;
+        for e in &mut r.effects {
             match e {
                 Effect::Use(db) => {
                     if let Some(key) = self.database_refusal(db) {
@@ -3580,7 +3636,11 @@ impl Session {
                         });
                     }
                 }
-                Effect::SetVariable { name, .. } => match self.persona.variable(name) {
+                Effect::SetVariable {
+                    name,
+                    value,
+                    global,
+                } => match self.persona.variable(name) {
                     None if lenient => {}
                     None => {
                         return Some(ErrorOut::Persona {
@@ -3595,20 +3655,59 @@ impl Session {
                         });
                     }
                     Some(v) => {
-                        let refused = v.set_error.as_ref().filter(|_| {
-                            !global_of(e) && !v.set_error_exempt.contains(&self.state.user)
-                        });
-                        let no_default = v.default_error.as_ref().filter(|_| default_of(e));
-                        let only_session = v.global_error.as_ref().filter(|_| global_of(e));
+                        let refused = v
+                            .set_error
+                            .as_ref()
+                            .filter(|_| !*global && !v.set_error_exempt.contains(&self.state.user));
+                        let no_default = v.default_error.as_ref().filter(|_| value.is_none());
+                        let only_session = v.global_error.as_ref().filter(|_| *global);
+                        let judged = match (&v.check, value.as_deref()) {
+                            (Some(check), Some(written)) => {
+                                let text = quoted.contains(&name.to_ascii_lowercase());
+                                Some(self.judged(v, check, written, text))
+                            }
+                            _ => None,
+                        };
+                        // A value of the wrong type is refused before the server looks at
+                        // whether the session may set the variable.
+                        if only_session.is_none()
+                            && refused.is_some_and(|k| k == "session_read_only")
+                            && let Some(Judged::Refused(error)) = &judged
+                        {
+                            return Some(error.clone());
+                        }
                         if let Some(key) = only_session.or(refused).or(no_default) {
                             return Some(ErrorOut::Persona {
                                 key: key.clone(),
                                 vars: vec![("name".into(), v.name.clone())],
                             });
                         }
-                        if let Effect::SetVariable {
-                            value: Some(value), ..
-                        } = e
+                        match judged {
+                            Some(Judged::Refused(error)) => return Some(error),
+                            Some(Judged::Store(kept, warnings)) => {
+                                if !lenient
+                                    || names
+                                        && matches!(
+                                            name.as_str(),
+                                            "character_set_client" | "collation_connection"
+                                        )
+                                {
+                                    notes.extend(warnings);
+                                }
+                                if lenient && name == "character_set_client" {
+                                    charset = Some(kept.clone());
+                                }
+                                if lenient && name == "collation_connection" {
+                                    if let Some(error) = self.collation_mismatch(&kept, &charset) {
+                                        return Some(error);
+                                    }
+                                    results = Some(kept.clone());
+                                }
+                                *value = Some(kept);
+                            }
+                            Some(Judged::AsWritten) | None => {}
+                        }
+                        if let Some(value) = value.as_deref()
                             && let Some(error) = self.value_refusal(v, value)
                         {
                             return Some(error);
@@ -3618,7 +3717,342 @@ impl Session {
                 _ => {}
             }
         }
+        if !notes.is_empty() {
+            r.warnings = r
+                .warnings
+                .saturating_add(u16::try_from(notes.len()).unwrap_or(u16::MAX));
+            r.effects.push(Effect::Notes(notes));
+        }
+        r.effects.extend(results.map(Effect::ResultsCollation));
         None
+    }
+
+    /// What `check` makes of the value written (`quoted`: as a string).
+    fn judged(&self, v: &Variable, check: &ValueCheck, value: &str, quoted: bool) -> Judged {
+        let text = value.trim();
+        let lower = text.to_ascii_lowercase();
+        let null = !quoted && lower == "null";
+        let refuse = |key: &str, shown: &str| {
+            Judged::Refused(ErrorOut::Persona {
+                key: key.to_owned(),
+                vars: vec![
+                    ("name".into(), v.name.clone()),
+                    ("value".into(), self.truncate_text(shown)),
+                ],
+            })
+        };
+        let number = match lower.as_str() {
+            "true" => "1",
+            "false" => "0",
+            _ => text,
+        };
+        let unsigned = number.trim_start_matches(['-', '+']);
+        let digits = !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_digit());
+        match check {
+            ValueCheck::Integer {
+                min,
+                max,
+                block,
+                outside,
+            } => {
+                let (low, high) = (i128::from(*min), i128::from(*max));
+                let Some(n) = number.parse::<i128>().ok().filter(|n| {
+                    !quoted && *n >= i128::from(i64::MIN) && *n <= i128::from(u64::MAX)
+                }) else {
+                    return refuse("wrong_type", text);
+                };
+                if let Some(key) = outside
+                    && (n < low || n > high)
+                {
+                    return refuse(key, number);
+                }
+                let mut kept = n.clamp(low, high.max(low));
+                let unit = i128::from(*block);
+                if unit > 1 && kept > 0 {
+                    kept = kept
+                        .saturating_sub(kept.checked_rem(unit).unwrap_or(0))
+                        .max(low);
+                }
+                let warnings = (kept != n)
+                    .then(|| self.truncated_note(&v.name, number))
+                    .flatten();
+                Judged::Store(kept.to_string(), warnings.into_iter().collect())
+            }
+            ValueCheck::Number {
+                min,
+                max,
+                places,
+                above,
+            } => {
+                let plain = digits
+                    || unsigned.split_once('.').is_some_and(|(i, f)| {
+                        i.bytes().chain(f.bytes()).all(|b| b.is_ascii_digit())
+                            && !(i.is_empty() && f.is_empty())
+                    })
+                    || (unsigned.starts_with(|c: char| c.is_ascii_digit())
+                        && unsigned.contains(['e', 'E']));
+                let parsed = number.parse::<f64>().ok().filter(|n| n.is_finite());
+                let (Some(n), false, true) = (parsed, quoted, plain) else {
+                    return refuse("wrong_type", text);
+                };
+                let low = min.parse::<f64>().unwrap_or(f64::MIN);
+                let high = max.parse::<f64>().unwrap_or(f64::MAX);
+                if n > high
+                    && let Some(key) = above
+                {
+                    return refuse(key, text);
+                }
+                let kept = if n < low {
+                    low
+                } else if n > high {
+                    high
+                } else {
+                    n
+                };
+                let shown = if n.abs() >= 1e15 {
+                    format!("{n:e}")
+                } else {
+                    number.to_owned()
+                };
+                let warnings = (kept != n)
+                    .then(|| self.truncated_note(&v.name, &shown))
+                    .flatten();
+                let places = usize::from((*places).min(30));
+                Judged::Store(format!("{kept:.places$}"), warnings.into_iter().collect())
+            }
+            ValueCheck::Enumeration { values } => {
+                let named = values.iter().find(|x| x.eq_ignore_ascii_case(text));
+                let indexed = (digits && !quoted)
+                    .then(|| number.parse::<usize>().ok().and_then(|i| values.get(i)))
+                    .flatten();
+                match named.or(indexed) {
+                    Some(x) if !null => Judged::Store(x.clone(), Vec::new()),
+                    _ => refuse("wrong_value", if null { "NULL" } else { text }),
+                }
+            }
+            ValueCheck::Engine { names } => {
+                if null {
+                    refuse("wrong_value", "NULL")
+                } else if digits && !quoted {
+                    refuse("wrong_type", text)
+                } else if let Some(x) = names.get(&lower) {
+                    Judged::Store(x.clone(), Vec::new())
+                } else {
+                    refuse("unknown_engine", text)
+                }
+            }
+            ValueCheck::TimeZone { zones } => {
+                if null {
+                    refuse("wrong_value", "NULL")
+                } else if digits && !quoted {
+                    refuse("wrong_type", text)
+                } else if lower == "system" {
+                    Judged::Store("SYSTEM".into(), Vec::new())
+                } else if text.starts_with(['+', '-']) {
+                    match zone_offset(text) {
+                        Some(x) => Judged::Store(x, Vec::new()),
+                        None => refuse("unknown_time_zone", text),
+                    }
+                } else if zones.iter().any(|z| z.eq_ignore_ascii_case(text)) {
+                    // The server keeps the name as it was written.
+                    Judged::AsWritten
+                } else {
+                    refuse("unknown_time_zone", text)
+                }
+            }
+            ValueCheck::Set {
+                members,
+                expands,
+                empty,
+                unsupported,
+            } => {
+                if null {
+                    return refuse("wrong_value", "NULL");
+                }
+                let bit = |name: &str| {
+                    members
+                        .iter()
+                        .take(64)
+                        .position(|m| !m.is_empty() && m.eq_ignore_ascii_case(name))
+                        .map_or(0, |i| 1u64 << i)
+                };
+                let numeric = !quoted
+                    && number.starts_with(|c: char| c.is_ascii_digit() || "+-.".contains(c))
+                    && number.parse::<f64>().is_ok();
+                let mut bits = 0u64;
+                if numeric {
+                    let Ok(n) = number.parse::<u64>() else {
+                        return match number.parse::<i64>() {
+                            Ok(_) => refuse("wrong_value", text),
+                            Err(_) => refuse("wrong_type", text),
+                        };
+                    };
+                    let known = u32::try_from(members.len()).unwrap_or(u32::MAX);
+                    if n.checked_shr(known).unwrap_or(0) != 0 {
+                        return refuse("wrong_value", text);
+                    }
+                    let missing = members
+                        .iter()
+                        .take(64)
+                        .enumerate()
+                        .filter(|(_, m)| m.is_empty())
+                        .fold(0u64, |all, (i, _)| all | (n & (1u64 << i)));
+                    if missing != 0
+                        && let Some(key) = unsupported
+                    {
+                        return refuse(key, &format!("0x{missing:08x}"));
+                    }
+                    bits = n;
+                } else {
+                    // The server drops trailing spaces of the list and no others.
+                    let written = if quoted { value.trim_end() } else { text };
+                    for item in written.split(',').filter(|i| !i.is_empty()) {
+                        let found = bit(item);
+                        if found == 0 {
+                            let shown = if !quoted && lower == "on" { "ON" } else { item };
+                            return refuse("wrong_value", shown);
+                        }
+                        bits |= found;
+                    }
+                }
+                for (name, others) in expands {
+                    if bits & bit(name) != 0 {
+                        bits |= others.iter().fold(0, |all, o| all | bit(o));
+                    }
+                }
+                if bits == 0 && !empty {
+                    return refuse("wrong_value", value);
+                }
+                let kept: Vec<&str> = members
+                    .iter()
+                    .take(64)
+                    .enumerate()
+                    .filter(|(i, _)| bits & (1u64 << i) != 0)
+                    .map(|(_, m)| m.as_str())
+                    .collect();
+                Judged::Store(kept.join(","), Vec::new())
+            }
+            ValueCheck::CharacterSet { null: allowed } => {
+                let sets = &self.persona.charsets.sets;
+                if sets.is_empty() {
+                    return Judged::AsWritten;
+                }
+                if null {
+                    return if *allowed {
+                        // The server keeps it as empty, which reads back as NULL.
+                        Judged::Store(String::new(), Vec::new())
+                    } else {
+                        refuse("wrong_value", "NULL")
+                    };
+                }
+                let found = if digits && !quoted {
+                    number
+                        .parse::<u16>()
+                        .ok()
+                        .and_then(|id| self.persona.charsets.collation(id))
+                        .map(|c| c.charset.clone())
+                } else {
+                    let wanted = if lower == "utf8" { "utf8mb3" } else { &lower };
+                    sets.keys()
+                        .find(|n| n.eq_ignore_ascii_case(wanted))
+                        .cloned()
+                };
+                match found {
+                    // A client cannot speak the character sets the greeting refuses.
+                    Some(x)
+                        if v.name.eq_ignore_ascii_case("character_set_client")
+                            && self.persona.charsets.refused_client.contains_key(&x) =>
+                    {
+                        refuse("wrong_value", &x)
+                    }
+                    Some(x) => {
+                        // `utf8` is warned of as a name, `utf8mb3` however it is written.
+                        let key = if lower == "utf8" {
+                            Some("utf8_alias")
+                        } else {
+                            (x == "utf8mb3").then_some("utf8mb3_deprecated")
+                        };
+                        let notes = key.and_then(|k| self.note(k, &[])).into_iter().collect();
+                        Judged::Store(x, notes)
+                    }
+                    None => refuse("unknown_charset", text),
+                }
+            }
+            ValueCheck::Collation => {
+                let all = &self.persona.charsets.collations;
+                if all.is_empty() {
+                    return Judged::AsWritten;
+                }
+                if null {
+                    return refuse("wrong_value", "NULL");
+                }
+                let found = if digits && !quoted {
+                    number
+                        .parse::<u16>()
+                        .ok()
+                        .and_then(|id| self.persona.charsets.collation(id))
+                } else {
+                    let wanted = match lower.strip_prefix("utf8_") {
+                        Some(rest) => format!("utf8mb3_{rest}"),
+                        None => lower.clone(),
+                    };
+                    all.iter().find(|c| c.name.eq_ignore_ascii_case(&wanted))
+                };
+                match found {
+                    Some(c) => {
+                        let notes = c
+                            .name
+                            .starts_with("utf8mb3_")
+                            .then(|| {
+                                self.note("utf8mb3_collation", &[("collation", c.name.clone())])
+                            })
+                            .flatten()
+                            .into_iter()
+                            .collect();
+                        Judged::Store(c.name.clone(), notes)
+                    }
+                    None => refuse("unknown_collation", text),
+                }
+            }
+        }
+    }
+
+    /// `SET NAMES x COLLATE y` with a collation of another character set.
+    fn collation_mismatch(&self, collation: &str, charset: &Option<String>) -> Option<ErrorOut> {
+        let charset = charset.as_ref()?;
+        let of = &self
+            .persona
+            .charsets
+            .collations
+            .iter()
+            .find(|c| c.name == collation)?
+            .charset;
+        (of != charset).then(|| ErrorOut::Persona {
+            key: "collation_mismatch".into(),
+            vars: vec![
+                ("collation".into(), collation.to_owned()),
+                ("charset".into(), charset.clone()),
+            ],
+        })
+    }
+
+    /// The warning of a value the server cut.
+    fn truncated_note(&self, name: &str, value: &str) -> Option<Note> {
+        let vars = [
+            ("name", name.to_owned()),
+            ("value", self.truncate_text(value)),
+        ];
+        self.note("truncated_value", &vars)
+    }
+
+    /// The warning of the persona's error `key`, if it has one.
+    fn note(&self, key: &str, vars: &[(&str, String)]) -> Option<Note> {
+        let spec = self.persona.errors.get(key)?;
+        Some(Note {
+            level: NoteLevel::Warning,
+            code: spec.code,
+            message: spec.message.render(&|n, a| self.var(n, a, vars)),
+        })
     }
 
     /// Why `SET` may not give `v` the value written as `value`: not a value of the
@@ -3633,14 +4067,10 @@ impl Session {
                 ("value".into(), self.truncate_text(value.trim())),
             ],
         };
-        // Only a literal can be judged: `@saved` or an expression is stored as written.
-        let literal = value
-            .trim()
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
         // A file variable has no list of values: its type and its place are judged.
         if v.directories.is_empty()
-            && let (Some(key), None, true) = (&v.invalid_error, stored, literal)
+            && v.check.is_none()
+            && let (Some(key), None) = (&v.invalid_error, stored)
         {
             return Some(refuse(key));
         }
@@ -3692,6 +4122,16 @@ impl Session {
         }
         let parent = parts.join("/");
         directories.iter().any(|d| d.trim_matches('/') == parent)
+    }
+
+    /// The open transaction is over; what it wrote stays.
+    fn end_transaction(&mut self) {
+        self.tables_before = None;
+        self.state.catalog.savepoints.clear();
+        self.state.in_transaction = false;
+        if std::mem::take(&mut self.begun) {
+            self.track.transaction = Some(Some(NO_TRANSACTION));
+        }
     }
 
     /// What the server keeps of a statement that failed: a change of the session's tables.
@@ -3767,9 +4207,9 @@ impl Session {
                     if key == "autocommit"
                         && let Some(on) = parse_bool(&val)
                     {
-                        if on {
-                            self.state.in_transaction = false;
-                            self.tables_before = None;
+                        // Turning it on commits; setting it again does not.
+                        if on && !self.state.autocommit {
+                            self.end_transaction();
                         }
                         self.state.autocommit = on;
                     }
@@ -3808,7 +4248,21 @@ impl Session {
                     // The kind, if the responder knows it, follows as its own effect.
                     self.state.user_variable_kinds.remove(&key);
                     if !full || self.state.user_variables.contains_key(&key) {
-                        let v = self.truncate_text(value);
+                        let held: usize = self
+                            .state
+                            .user_variables
+                            .iter()
+                            .filter(|(k, _)| **k != key)
+                            .map(|(_, v)| v.len())
+                            .sum();
+                        // A hexadecimal literal is kept as written: two digits a byte.
+                        let fits = value.len() <= MAX_VALUE.saturating_mul(2).saturating_add(2)
+                            && held.saturating_add(value.len()) <= MAX_BYTES.saturating_mul(2);
+                        let v = if fits {
+                            value.clone()
+                        } else {
+                            self.truncate_text(value)
+                        };
                         self.state.user_variables.insert(key, v);
                     }
                     changed = true;
@@ -3822,17 +4276,19 @@ impl Session {
                 Effect::Begin => {
                     // Starting a transaction commits the one that was open.
                     self.tables_before = None;
+                    self.state.catalog.savepoints.clear();
                     self.state.in_transaction = true;
+                    if track.transaction {
+                        self.track.transaction = Some((!self.begun).then_some(IN_TRANSACTION));
+                        self.begun = true;
+                    }
                 }
-                Effect::Commit => {
-                    self.tables_before = None;
-                    self.state.in_transaction = false;
-                }
+                Effect::Commit => self.end_transaction(),
                 Effect::Rollback => {
                     if let Some(tables) = self.tables_before.take() {
-                        self.state.catalog.tables = tables;
+                        self.state.catalog.restore(tables);
                     }
-                    self.state.in_transaction = false;
+                    self.end_transaction();
                 }
                 Effect::Catalog(catalog) => {
                     if !definition
@@ -3883,6 +4339,17 @@ impl Session {
                 Effect::DropTable(t) => self.state.created_tables.retain(|c| c != t),
                 // Applied before the result is sent (`delay_for`).
                 Effect::Delay(_) => {}
+                // Read by the value checks.
+                Effect::Quoted(_) => {}
+                Effect::ResultsCollation(name) => {
+                    let cs = &persona.charsets;
+                    if let Some(c) = cs.collations.iter().find(|c| &c.name == name)
+                        && let Some(m) = cs.maxlen_of(c.id)
+                        && cs.results_variable.is_some()
+                    {
+                        self.results = Some((c.id, m));
+                    }
+                }
             }
         }
         if changed && track.state_change {
@@ -4513,7 +4980,7 @@ impl Session {
                 }
                 Answer::Results(rs) => rs,
             };
-            let Some(r) = rs.into_iter().next() else {
+            let Some(mut r) = rs.into_iter().next() else {
                 self.miss_error(&st);
                 stopped = true;
                 continue;
@@ -4527,7 +4994,7 @@ impl Session {
                     vars: vec![("command".into(), "mysql_stmt_bulk_execute".into())],
                 })
             } else {
-                self.check_effects(&r)
+                self.check_effects(&mut r)
             };
             if let Some(e) = refusal {
                 self.apply_kept(&r.effects);

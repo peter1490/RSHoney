@@ -4,8 +4,8 @@
 
 use super::state::{MAX_BYTES, MAX_FILES, SessionFile};
 use super::value::{self, Literal};
-use super::{Cursor, Cx, Handled, View, ok, store};
-use crate::responder::{Cell, ColumnSpec, StatementResult};
+use super::{CatalogSpec, Cursor, Cx, Handled, View, ok, store};
+use crate::responder::{Cell, ColumnSpec, QueryRequest, StatementResult};
 use crate::sqltok::{Token, TokenKind};
 
 /// Resolves `.` and `..` of an absolute path; `None` for a relative one.
@@ -34,9 +34,9 @@ enum Place {
     Outside,
 }
 
-fn place(cx: &Cx<'_>, path: &str) -> Option<Place> {
-    let files = cx.spec.files.as_ref()?;
-    let allowed = cx.req.session.variable(&files.directory_variable)?;
+fn place(spec: &CatalogSpec, req: &QueryRequest<'_>, path: &str) -> Option<Place> {
+    let files = spec.files.as_ref()?;
+    let allowed = req.session.variable(&files.directory_variable)?;
     if allowed.eq_ignore_ascii_case("null") || allowed.is_empty() || path.len() > 4096 {
         return Some(Place::Outside);
     }
@@ -56,14 +56,28 @@ fn place(cx: &Cx<'_>, path: &str) -> Option<Place> {
     })
 }
 
-fn content<'a>(cx: &Cx<'a>, resolved: &str) -> Option<&'a [u8]> {
-    cx.req
-        .session
+fn content<'a>(req: &QueryRequest<'a>, resolved: &str) -> Option<&'a [u8]> {
+    req.session
         .catalog
         .files
         .iter()
         .find(|f| f.path == resolved)
         .map(|f| f.content.as_slice())
+}
+
+/// What `LOAD_FILE(path)` reads for this session: `Some(None)` is `NULL`, `None` is not
+/// known.
+pub(crate) fn read(
+    spec: &CatalogSpec,
+    req: &QueryRequest<'_>,
+    path: &str,
+) -> Option<Option<Vec<u8>>> {
+    spec.files.as_ref()?;
+    let global = spec.accounts.get(&req.session.user)?.global;
+    Some(match place(spec, req, path)? {
+        Place::Inside(p) if global => content(req, &p).map(<[u8]>::to_vec),
+        _ => None,
+    })
 }
 
 /// The clauses of `FIELDS`/`LINES`.
@@ -204,30 +218,28 @@ fn into_file(cx: &Cx<'_>, at: usize) -> Handled {
     // The statement without the clause.
     let mut select: Vec<Token> = cx.toks.get(..at).unwrap_or_default().to_vec();
     select.extend_from_slice(cur.rest());
-    let Some(result) = cx.recorded.select(cx.req, &select) else {
-        return Handled::Miss;
+    let result = match selected(cx, &select) {
+        Ok(r) => r,
+        Err(h) => return *h,
     };
-    if result.error.is_some() {
-        return Handled::one(result);
-    }
-    let resolved = match place(cx, &path) {
+    let resolved = match place(cx.spec, cx.req, &path) {
         Some(Place::Inside(p)) => p,
         Some(Place::Directory) => return cx.fail("file_exists", &[("path", &path)]),
         Some(Place::Outside) => return cx.fail("secure_file_priv", &[]),
         None => return Handled::Miss,
     };
-    if content(cx, &resolved).is_some() {
+    if content(cx.req, &resolved).is_some() {
         return cx.fail("file_exists", &[("path", &path)]);
     }
-    if dump && result.rows.len() > 1 {
-        return cx.fail("too_many_rows", &[]);
-    }
     let mut out = Vec::new();
-    for row in &result.rows {
+    // A dump file holds one row; the server writes the second before it gives up on the third.
+    let written = if dump { 2 } else { usize::MAX };
+    for row in result.rows.iter().take(written) {
         if dump {
             for cell in row {
-                if let Cell::Value(v) = cell {
-                    out.extend(v);
+                match cell {
+                    Cell::Value(v) => out.extend(v),
+                    Cell::Null => out.push(0),
                 }
             }
         } else {
@@ -255,11 +267,120 @@ fn into_file(cx: &Cx<'_>, at: usize) -> Handled {
     let Some(stored) = store(catalog) else {
         return Handled::Miss;
     };
+    if dump && result.rows.len() > 2 {
+        let mut r = cx.error("too_many_rows", &[]);
+        r.effects.push(stored);
+        return Handled::one(r);
+    }
     let rows = u64::try_from(result.rows.len()).unwrap_or(u64::MAX);
     let mut r = ok("write:file", rows, Vec::new());
     r.status_add |= result.status_add;
     r.effects.push(stored);
     Handled::one(r)
+}
+
+/// The rows a statement writes to a file.
+struct Rows {
+    rows: Vec<Vec<Cell>>,
+    status_add: u16,
+}
+
+/// The rows of `SELECT …` (without its `INTO` clause): expressions without a table are
+/// computed, a table's rows are read as the recorded evaluator reads them, with a function
+/// of one column applied to each.
+fn selected(cx: &Cx<'_>, toks: &[Token]) -> Result<Rows, Box<Handled>> {
+    let miss = || Box::new(Handled::Miss);
+    let Some((first, body)) = toks.split_first() else {
+        return Err(miss());
+    };
+    let from = super::at_depth0(body, |t| {
+        ["from", "where", "union", "group", "order", "limit"]
+            .iter()
+            .any(|w| t.is_word(w))
+    });
+    if from.is_none() {
+        let env = cx.env();
+        let mut row = Vec::new();
+        for item in super::list(body) {
+            let expr = match item {
+                [head @ .., a, _] if a.is_word("as") => head,
+                item => item,
+            };
+            let value = super::expr::evaluate(&env, expr).ok_or_else(miss)?;
+            row.push(cell_of(cx, value).ok_or_else(miss)?);
+        }
+        return Ok(Rows {
+            rows: vec![row],
+            status_add: 0,
+        });
+    }
+    let list_end = from.unwrap_or(body.len());
+    let mut select = vec![first.clone()];
+    let mut wrappers: Vec<Option<&str>> = Vec::new();
+    let items = super::list(body.get(..list_end).ok_or_else(miss)?);
+    for (i, item) in items.into_iter().enumerate() {
+        if i > 0 {
+            select.push(Token {
+                kind: TokenKind::Punct,
+                value: ",".into(),
+                span: first.span.clone(),
+            });
+        }
+        match item {
+            [f, open, column, close]
+                if super::expr::FUNCTIONS.contains(&f.value.as_str())
+                    && f.value != "load_file"
+                    && open.is_punct("(")
+                    && close.is_punct(")")
+                    && matches!(column.kind, TokenKind::Word | TokenKind::QuotedIdent) =>
+            {
+                wrappers.push(Some(f.value.as_str()));
+                select.push(column.clone());
+            }
+            item => {
+                wrappers.extend(std::iter::repeat_n(None, 1));
+                select.extend_from_slice(item);
+            }
+        }
+    }
+    select.extend_from_slice(body.get(list_end..).unwrap_or_default());
+    let result = cx.recorded.select(cx.req, &select).ok_or_else(miss)?;
+    if result.error.is_some() {
+        return Err(Box::new(Handled::one(result)));
+    }
+    let mut rows = result.rows;
+    if wrappers.iter().any(Option::is_some) {
+        let env = cx.env();
+        for row in &mut rows {
+            // A `*` widens the row, and then the positions are not the list's.
+            if row.len() != wrappers.len() {
+                return Err(miss());
+            }
+            for (cell, wrapper) in row.iter_mut().zip(&wrappers) {
+                let Some(name) = wrapper else { continue };
+                let value = match cell {
+                    Cell::Null => Literal::Null,
+                    Cell::Value(v) => Literal::Binary(std::mem::take(v)),
+                };
+                let value = super::expr::apply(&env, name, &[value]).ok_or_else(miss)?;
+                *cell = cell_of(cx, value).ok_or_else(miss)?;
+            }
+        }
+    }
+    Ok(Rows {
+        rows,
+        status_add: result.status_add,
+    })
+}
+
+fn cell_of(cx: &Cx<'_>, v: Literal) -> Option<Cell> {
+    Some(match v {
+        Literal::Null => Cell::Null,
+        Literal::Text(t) | Literal::Number(t) => Cell::Value(t.into_bytes()),
+        Literal::Binary(b) => Cell::Value(b),
+        Literal::Now => Cell::Value(value::now(cx).into_bytes()),
+        Literal::Default => return None,
+    })
 }
 
 /// Whether the expression is `LOAD_FILE(path)`, `HEX(…)` or `LENGTH(…)` of it: its wrapper
@@ -344,8 +465,8 @@ fn load_file(cx: &Cx<'_>) -> Handled {
         let mut c = cur.over(expr);
         let (spec, cell): (&ColumnSpec, Cell) = match file_call(&mut c) {
             Some((wrapper, path)) if c.done() => {
-                let found = match place(cx, &path) {
-                    Some(Place::Inside(p)) if cx.global() => content(cx, &p),
+                let found = match place(cx.spec, cx.req, &path) {
+                    Some(Place::Inside(p)) if cx.global() => content(cx.req, &p),
                     _ => None,
                 };
                 match wrapper {
@@ -438,10 +559,10 @@ pub(crate) fn load_data(cx: &Cx<'_>) -> Handled {
     {
         return cx.fail("no_such_table", &[("db", &database), ("table", &name)]);
     }
-    match place(cx, &path) {
+    match place(cx.spec, cx.req, &path) {
         Some(Place::Outside) => cx.fail("secure_file_priv", &[]),
         Some(Place::Inside(p)) => {
-            if content(cx, &p).is_some() {
+            if content(cx.req, &p).is_some() {
                 // Reading it back into a table is not worked out.
                 Handled::Miss
             } else {

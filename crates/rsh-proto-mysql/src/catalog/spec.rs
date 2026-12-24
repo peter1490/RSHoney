@@ -9,7 +9,7 @@ use crate::responder::{ColumnSpec, ErrorRef};
 use crate::template::Template;
 
 /// Error keys the mechanism raises; a descriptor with a `catalog` section names each.
-pub(crate) const REQUIRED_ERRORS: [&str; 51] = [
+pub(crate) const REQUIRED_ERRORS: [&str; 85] = [
     "unknown_database",
     "no_such_table",
     "unknown_table",
@@ -61,6 +61,40 @@ pub(crate) const REQUIRED_ERRORS: [&str; 51] = [
     "auto_key",
     "global_access_denied",
     "host_unresolved",
+    "savepoint_missing",
+    "unknown_charset",
+    "unknown_collation",
+    "collation_mismatch",
+    "utf8_alias",
+    "utf8mb3_deprecated",
+    "utf8mb3_collation",
+    "bad_database_name",
+    "bad_table_name",
+    "bad_column_name",
+    "name_too_long",
+    "column_specifier",
+    "width_out_of_range",
+    "column_too_long",
+    "precision_too_big",
+    "scale_too_big",
+    "scale_above_precision",
+    "unsigned_deprecated",
+    "blob_default",
+    "invalid_default",
+    "duplicate_value",
+    "multiple_primary",
+    "duplicate_key_name",
+    "key_column_missing",
+    "primary_null",
+    "key_too_long",
+    "row_too_big",
+    "blob_key",
+    "json_key",
+    "unknown_engine",
+    "account_name_too_long",
+    "database_grant_global",
+    "illegal_table_grant",
+    "illegal_privilege_level",
 ];
 
 /// What a login account may change.
@@ -207,6 +241,12 @@ pub struct Grants {
     pub privileges: Vec<String>,
     /// Dynamic privileges `ALL` includes on `*.*`.
     pub dynamic: Vec<String>,
+    /// Privileges that exist only on `*.*`.
+    #[serde(default)]
+    pub global_only: Vec<String>,
+    /// Privileges a single table takes.
+    #[serde(default)]
+    pub table_privileges: Vec<String>,
     /// Accounts the reference has.
     pub accounts: Vec<GrantAccount>,
     /// Column of `SHOW GRANTS`; its name may use `{user}` and `{host}`.
@@ -249,6 +289,13 @@ pub struct CatalogSpec {
     /// handled).
     #[serde(default)]
     pub system_databases: Vec<String>,
+    /// System databases in which an account with global privileges may make tables of its
+    /// own, as the reference let it.
+    #[serde(default)]
+    pub writable_system_databases: Vec<String>,
+    /// The words that are no identifiers without quotes, lower case.
+    #[serde(default)]
+    pub reserved_words: Vec<String>,
     /// What each login user may change; other users' statements are not handled.
     pub accounts: BTreeMap<String, Access>,
     /// Foreign keys.

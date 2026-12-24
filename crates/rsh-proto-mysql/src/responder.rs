@@ -8,6 +8,7 @@ use rsh_base::{BoxFuture, ConnInfo};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{self, Catalog, CatalogSpec, Handled, Note};
+use crate::catalog::{Literal, MAX_BYTES, expr, now_at};
 use crate::classify::StatementClass;
 use crate::codec::{BinParam, ColumnDef, types};
 use crate::matcher::{MatchIndex, MatchRule, StatementForms};
@@ -91,6 +92,9 @@ pub struct SessionState {
     /// `LAST_INSERT_ID()`.
     #[serde(default)]
     pub last_insert_id: u64,
+    /// Variables without a GLOBAL value, lower case.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub session_only: BTreeSet<String>,
 }
 
 impl SessionState {
@@ -200,6 +204,10 @@ pub enum Effect {
         /// `GLOBAL`/`PERSIST` scope was written.
         global: bool,
     },
+    /// The value the following `SetVariable` of this name gives was written as a string.
+    Quoted(String),
+    /// `SET NAMES … COLLATE`: results are described with that collation.
+    ResultsCollation(String),
     /// User variable.
     SetUserVariable {
         /// Name without `@`.
@@ -903,6 +911,10 @@ const CATALOG_VARIABLES: &[&str] = &[
     "name",
     "referenced",
     "referenced_column",
+    "kind",
+    "max",
+    "charset",
+    "collation",
 ];
 
 fn check_catalog(c: &CatalogSpec) -> Result<(), DescriptorError> {
@@ -1345,13 +1357,13 @@ pub(crate) struct VariableLayout<'a> {
     pub(crate) deprecated: bool,
 }
 
-/// The layout of the variable written as `lower` (`@@x`, `@@global.x`): `Err` holds the name
-/// of a variable the session does not have.
+/// The layout of the variable written as `lower` (`@@x`, `@@global.x`): `Err` holds the error
+/// key and the name of a variable that cannot be read so.
 pub(crate) fn variable_layout<'a>(
     spec: &'a SelectVariables,
     req: &QueryRequest<'_>,
     lower: &str,
-) -> Option<Result<VariableLayout<'a>, String>> {
+) -> Option<Result<VariableLayout<'a>, (&'static str, String)>> {
     let raw = lower.trim_start_matches('@');
     let name = raw
         .strip_prefix("session.")
@@ -1359,13 +1371,21 @@ pub(crate) fn variable_layout<'a>(
         .or_else(|| raw.strip_prefix("local."))
         .unwrap_or(raw);
     let global = raw.starts_with("global.");
+    if global
+        && req
+            .session
+            .session_only
+            .contains(&name.to_ascii_lowercase())
+    {
+        return Some(Err(("not_global_variable", name.to_owned())));
+    }
     let Some(v) = req.session.variable(name).map(|v| {
         global
             .then(|| req.session.global_value(name))
             .flatten()
             .unwrap_or(v)
     }) else {
-        return Some(Err(name.to_owned()));
+        return Some(Err(("unknown_variable", name.to_owned())));
     };
     let lname = name.to_ascii_lowercase();
     let deprecated = spec
@@ -1490,7 +1510,7 @@ fn above_signed(written: &str) -> bool {
 /// What a server returns for a user variable set from the literal `written`: the bytes of a
 /// hexadecimal or bit literal, `1`/`0` for `TRUE`/`FALSE`, a number without its `+`, and a
 /// floating-point number written out.
-fn literal_value(kind: UserValueKind, written: &str) -> Vec<u8> {
+pub(crate) fn literal_value(kind: UserValueKind, written: &str) -> Vec<u8> {
     let number = written.strip_prefix('+').unwrap_or(written);
     let text = match kind {
         UserValueKind::Binary => {
@@ -1549,6 +1569,41 @@ fn set_value(st: &Statement, toks: &[Token]) -> String {
                 .to_owned()
         }
     }
+}
+
+/// Whether a `SET` value is one literal as written (a system variable also takes a word).
+fn written_out(rhs: &[Token], user: bool) -> bool {
+    match rhs {
+        [s, t] if s.kind == TokenKind::Operator && (s.value == "-" || s.value == "+") => {
+            t.kind == TokenKind::Number
+        }
+        [t] => match t.kind {
+            TokenKind::String | TokenKind::Number | TokenKind::Hex | TokenKind::Bits => true,
+            TokenKind::QuotedIdent => !user,
+            TokenKind::Word => !user || matches!(t.value.as_str(), "null" | "true" | "false"),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The name a variable is known by within one `SET` statement.
+fn assigned_name(written: &str, user: bool) -> String {
+    let name = written.trim_start_matches('@').to_ascii_lowercase();
+    if user {
+        return format!("@{name}");
+    }
+    name.rsplit_once('.')
+        .map_or(name.clone(), |(_, n)| n.to_owned())
+}
+
+/// The text a system variable is given: computed bytes (`UNHEX`, `LOAD_FILE`) have to be
+/// text. A hexadecimal literal written out stays as written.
+fn system_value(value: String, kind: UserValueKind, computed: bool) -> Option<String> {
+    if !computed || kind != UserValueKind::Binary {
+        return Some(value);
+    }
+    String::from_utf8(hex::decode(value.strip_prefix("0x")?).ok()?).ok()
 }
 
 /// Splits tokens on top-level commas.
@@ -1752,7 +1807,7 @@ impl RecordedResponder {
             return Some(r);
         }
         if rules.set && first.ident_eq("set") {
-            return self.set_statement(st, toks.get(1..).unwrap_or_default());
+            return self.set_statement(req, toks.get(1..).unwrap_or_default());
         }
         if let Some(su) = &rules.select_user_variables
             && first.ident_eq("select")
@@ -1773,7 +1828,47 @@ impl RecordedResponder {
         None
     }
 
-    fn set_statement(&self, st: &Statement, toks: &[Token]) -> Option<StatementResult> {
+    /// What `SET` gives for a right-hand side that is not written out as one literal: the
+    /// value as it is kept, its kind, and whether it is a string.
+    fn computed_value(
+        &self,
+        req: &QueryRequest<'_>,
+        toks: &[Token],
+    ) -> Option<(String, UserValueKind, bool)> {
+        let recorded = self.recorded();
+        let env = expr::Env {
+            spec: self.descriptor.catalog.as_ref(),
+            recorded: &recorded,
+            req,
+        };
+        Some(match expr::evaluate(&env, toks)? {
+            Literal::Null => ("NULL".into(), UserValueKind::Null, false),
+            Literal::Text(t) => (t, UserValueKind::String, true),
+            Literal::Number(n) => {
+                let kind = if n.contains(['e', 'E']) {
+                    UserValueKind::Real
+                } else if n.contains('.') {
+                    UserValueKind::Decimal
+                } else {
+                    UserValueKind::Integer
+                };
+                (n, kind, false)
+            }
+            Literal::Binary(b) => (
+                format!("0x{}", hex::encode_upper(b)),
+                UserValueKind::Binary,
+                false,
+            ),
+            Literal::Now => (now_at(req), UserValueKind::String, true),
+            Literal::Default => return None,
+        })
+    }
+
+    fn set_statement(&self, req: &QueryRequest<'_>, toks: &[Token]) -> Option<StatementResult> {
+        let st = req.statement;
+        // What this statement has assigned so far.
+        let mut assigned: Vec<String> = Vec::new();
+        let mut held: usize = req.session.user_variables.values().map(String::len).sum();
         let mut r = StatementResult::named("session:set");
         let mut names_result = StatementResult::named("session:set_names");
         // SET NAMES x [COLLATE y] / SET CHARACTER SET x / SET CHARSET x
@@ -1787,10 +1882,12 @@ impl RecordedResponder {
             };
             if let Some(skip) = charset_form {
                 let v = toks.get(skip)?;
-                let value = match v.kind {
-                    TokenKind::String | TokenKind::QuotedIdent => v.value.clone(),
-                    _ => st.text_of(v).to_owned(),
+                // `DEFAULT`, unquoted, is no name.
+                let written = |v: &Token| match v.kind {
+                    TokenKind::String | TokenKind::QuotedIdent => Some(v.value.clone()),
+                    _ => (!v.ident_eq("default")).then(|| st.text_of(v).to_owned()),
                 };
+                let value = written(v);
                 let names: &[&str] = if skip == 1 && t.ident_eq("names") {
                     &[
                         "character_set_client",
@@ -1803,7 +1900,17 @@ impl RecordedResponder {
                 for n in names {
                     names_result.effects.push(Effect::SetVariable {
                         name: (*n).to_owned(),
-                        value: Some(value.clone()),
+                        value: value.clone(),
+                        global: false,
+                    });
+                }
+                if t.ident_eq("names")
+                    && toks.get(2).is_some_and(|x| x.ident_eq("collate"))
+                    && let Some(collation) = toks.get(3)
+                {
+                    names_result.effects.push(Effect::SetVariable {
+                        name: "collation_connection".to_owned(),
+                        value: written(collation),
                         global: false,
                     });
                 }
@@ -1836,28 +1943,54 @@ impl RecordedResponder {
             let op = part.get(eq)?;
             let oplen = if op.value.starts_with(":=") { 2 } else { 1 };
             let rhs = part.get(eq + 1..)?;
-            let (value, default) = if op.value.len() == oplen {
+            let user = matches!(lhs, [v] if v.kind == TokenKind::Variable
+                && !v.value.starts_with("@@"));
+            // A value that names a variable this statement has already set is not computed.
+            if rhs.iter().any(|t| {
+                t.kind == TokenKind::Variable
+                    && assigned.contains(&assigned_name(&t.value, !t.value.starts_with("@@")))
+            }) {
+                return None;
+            }
+            let default = rhs.len() == 1 && rhs.first().is_some_and(|t| t.ident_eq("default"));
+            let (value, kind, quoted, computed) = if op.value.len() == oplen {
                 if rhs.is_empty() {
                     return None;
                 }
-                let default = rhs.len() == 1 && rhs.first().is_some_and(|t| t.ident_eq("default"));
-                (set_value(st, rhs), default)
+                if default || written_out(rhs, user) {
+                    let string = matches!(rhs, [t] if t.kind == TokenKind::String);
+                    (set_value(st, rhs), value_kind(rhs), string, false)
+                } else {
+                    let (value, kind, string) = self.computed_value(req, rhs)?;
+                    (value, kind, string, true)
+                }
             } else {
+                // A sign lexed with the `=`: only a number may follow.
+                if !matches!(rhs, [t] if t.kind == TokenKind::Number) {
+                    return None;
+                }
                 let end = rhs.last().map_or(op.span.end, |t| t.span.end);
                 let start = op.span.start.checked_add(oplen)?;
-                (st.raw.get(start..end)?.trim().to_owned(), false)
+                (
+                    st.raw.get(start..end)?.trim().to_owned(),
+                    value_kind(rhs),
+                    false,
+                    false,
+                )
             };
             match lhs {
                 [v] if v.kind == TokenKind::Variable && !v.value.starts_with("@@") => {
                     let name = v.value.trim_start_matches('@').to_owned();
+                    held = held.saturating_add(value.len());
+                    if held > MAX_BYTES.saturating_mul(2) {
+                        return None;
+                    }
+                    assigned.push(assigned_name(&v.value, true));
                     r.effects.push(Effect::SetUserVariable {
                         name: name.clone(),
                         value,
                     });
-                    r.effects.push(Effect::UserVariableKind {
-                        name,
-                        kind: value_kind(rhs),
-                    });
+                    r.effects.push(Effect::UserVariableKind { name, kind });
                 }
                 [v] if v.kind == TokenKind::Variable => {
                     let raw = v.value.trim_start_matches('@');
@@ -1866,6 +1999,11 @@ impl RecordedResponder {
                         Some((_, n)) => (false, n),
                         None => (false, raw),
                     };
+                    assigned.push(assigned_name(&v.value, false));
+                    let value = system_value(value, kind, computed)?;
+                    if quoted || (computed && kind == UserValueKind::Binary) {
+                        r.effects.push(Effect::Quoted(name.to_owned()));
+                    }
                     r.effects.push(Effect::SetVariable {
                         name: name.to_owned(),
                         value: (!default).then_some(value),
@@ -1873,6 +2011,11 @@ impl RecordedResponder {
                     });
                 }
                 [v] if matches!(v.kind, TokenKind::Word | TokenKind::QuotedIdent) => {
+                    assigned.push(assigned_name(&v.value, false));
+                    let value = system_value(value, kind, computed)?;
+                    if quoted || (computed && kind == UserValueKind::Binary) {
+                        r.effects.push(Effect::Quoted(v.value.clone()));
+                    }
                     r.effects.push(Effect::SetVariable {
                         name: v.value.clone(),
                         value: (!default).then_some(value),
@@ -1944,9 +2087,9 @@ impl RecordedResponder {
                     cols.push(column_def(v.column, &s, Some(&written)));
                     row.push(v.cell);
                 }
-                Some(Err(name)) => {
+                Some(Err((key, name))) => {
                     r.error = Some(ErrorOut::Persona {
-                        key: "unknown_variable".into(),
+                        key: key.into(),
                         vars: vec![("name".into(), name)],
                     });
                     return Some(r);
@@ -2071,6 +2214,9 @@ impl RecordedResponder {
         }
         r.columns = Some(columns);
         for (key, (canonical, value)) in &req.session.variables {
+            if global.is_some() && req.session.session_only.contains(key) {
+                continue;
+            }
             let value = match global {
                 Some(_) => req.session.global_value(key).unwrap_or(value),
                 None => value,

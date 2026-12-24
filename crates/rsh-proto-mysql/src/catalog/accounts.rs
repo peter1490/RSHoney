@@ -9,6 +9,38 @@ use crate::sqltok::{Token, TokenKind};
 
 /// Accounts one statement may name.
 const MAX_NAMED: usize = 16;
+/// Characters of a user name.
+const MAX_USER: usize = 32;
+/// Characters of a host name.
+const MAX_HOST: usize = 255;
+/// Bytes of a name the refusal of a long one shows.
+const SHOWN: usize = 70;
+
+/// The refusal of the first account whose user or host is longer than the server keeps.
+fn too_long(cx: &Cx<'_>, accounts: &[Account]) -> Option<Handled> {
+    let (value, kind, max) = accounts.iter().find_map(|a| {
+        if a.user.chars().count() > MAX_USER {
+            Some((&a.user, "user name", MAX_USER))
+        } else if a.host.chars().count() > MAX_HOST {
+            Some((&a.host, "host name", MAX_HOST))
+        } else {
+            None
+        }
+    })?;
+    let mut end = value.len().min(SHOWN);
+    while !value.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    let max = max.to_string();
+    Some(cx.fail(
+        "account_name_too_long",
+        &[
+            ("value", value.get(..end).unwrap_or_default()),
+            ("kind", kind),
+            ("max", &max),
+        ],
+    ))
+}
 
 /// An account name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,14 +83,19 @@ fn account(cx: &Cx<'_>, cur: &mut Cursor<'_>) -> Option<Account> {
         }
         return Some(own(cx));
     }
+    // A name longer than an identifier is still a name: the server refuses its length.
     let user = match t.kind {
-        TokenKind::String => {
+        TokenKind::String | TokenKind::QuotedIdent => {
             cur.advance();
             t.value.clone()
         }
-        _ => cur.ident()?,
+        TokenKind::Word => {
+            cur.advance();
+            cur.req.statement.raw.get(t.span.clone())?.to_owned()
+        }
+        _ => return None,
     };
-    if user.chars().count() > 80 {
+    if user.len() > 1024 {
         return None;
     }
     let mut host = "%".to_owned();
@@ -77,7 +114,7 @@ fn account(cx: &Cx<'_>, cur: &mut Cursor<'_>) -> Option<Account> {
         } else {
             written.to_owned()
         };
-        if host.chars().count() > 255 {
+        if host.len() > 1024 {
             return None;
         }
     }
@@ -372,6 +409,9 @@ pub(crate) fn create_user(cx: &Cx<'_>) -> Handled {
     if !cx.global() {
         return create_user_denied(cx);
     }
+    if let Some(refusal) = too_long(cx, &named.accounts) {
+        return refusal;
+    }
     if let Some(plugin) = named.plugin {
         return cx.fail("plugin_not_loaded", &[("plugin", &plugin)]);
     }
@@ -430,6 +470,9 @@ pub(crate) fn drop_user(cx: &Cx<'_>) -> Handled {
     if !cx.global() {
         return create_user_denied(cx);
     }
+    if let Some(refusal) = too_long(cx, &named.accounts) {
+        return refusal;
+    }
     let mut catalog = cx.req.session.catalog.clone();
     let (present, missing): (Vec<Account>, Vec<Account>) = named
         .accounts
@@ -475,6 +518,9 @@ pub(crate) fn alter_user(cx: &Cx<'_>) -> Handled {
     }
     if !cx.global() && named.accounts.iter().any(|a| *a != own(cx)) {
         return create_user_denied(cx);
+    }
+    if let Some(refusal) = too_long(cx, &named.accounts) {
+        return refusal;
     }
     if let Some(plugin) = named.plugin {
         return cx.fail("plugin_not_loaded", &[("plugin", &plugin)]);
@@ -538,6 +584,13 @@ pub(crate) fn rename_user(cx: &Cx<'_>) -> Handled {
     }
     if !cx.global() {
         return create_user_denied(cx);
+    }
+    let named: Vec<Account> = pairs
+        .iter()
+        .flat_map(|(a, b)| [a.clone(), b.clone()])
+        .collect();
+    if let Some(refusal) = too_long(cx, &named) {
+        return refusal;
     }
     let mut catalog = cx.req.session.catalog.clone();
     let mut failed = Vec::new();
@@ -607,6 +660,9 @@ pub(crate) fn set_password(cx: &Cx<'_>) -> Handled {
     if target != own(cx) && !cx.global() {
         return cx.deny_database("mysql");
     }
+    if let Some(refusal) = too_long(cx, std::slice::from_ref(&target)) {
+        return refusal;
+    }
     if !exists(cx, &cx.req.session.catalog, &target) {
         return cx.fail("password_no_user", &[]);
     }
@@ -641,6 +697,8 @@ enum Level {
 struct Privileges {
     all: bool,
     listed: Vec<String>,
+    /// Dynamic privileges listed, which only `*.*` takes.
+    dynamic: Vec<String>,
     grant_option: bool,
     proxy: bool,
 }
@@ -651,6 +709,7 @@ fn privileges(cx: &Cx<'_>, items: &[Token]) -> Option<Privileges> {
     let mut out = Privileges {
         all: false,
         listed: Vec::new(),
+        dynamic: Vec::new(),
         grant_option: false,
         proxy: false,
     };
@@ -669,10 +728,48 @@ fn privileges(cx: &Cx<'_>, items: &[Token]) -> Option<Privileges> {
             "GRANT OPTION" => out.grant_option = true,
             "PROXY" => out.proxy = true,
             _ if grants.privileges.contains(&name) => out.listed.push(name),
+            _ if grants.dynamic.contains(&name) => out.dynamic.push(name),
             _ => return None,
         }
     }
     Some(out)
+}
+
+/// The refusal of privileges that the level of a grant or revoke does not take, which the
+/// server makes before it looks for the accounts.
+fn wrong_level(cx: &Cx<'_>, p: &Privileges, level: &Level) -> Option<Handled> {
+    let grants = cx.spec.grants.as_ref()?;
+    let table = match level {
+        Level::Global => {
+            // Dynamic privileges listed one by one are not handled.
+            return (!p.dynamic.is_empty()).then_some(Handled::No);
+        }
+        Level::Database(_) => false,
+        Level::Table(..) => true,
+    };
+    if table
+        && !grants.table_privileges.is_empty()
+        && p.listed
+            .iter()
+            .any(|x| !grants.table_privileges.contains(x))
+    {
+        return Some(cx.fail("illegal_table_grant", &[]));
+    }
+    p.dynamic.first().map(|name| {
+        // On a table the server names the table, not the privilege.
+        let name = match level {
+            Level::Table(_, table) => table,
+            _ => name,
+        };
+        cx.fail("illegal_privilege_level", &[("name", name)])
+    })
+}
+
+/// Privileges that exist only on `*.*`, refused on a database.
+fn database_level(cx: &Cx<'_>, p: &Privileges, level: &Level) -> Option<Handled> {
+    let grants = cx.spec.grants.as_ref()?;
+    (matches!(level, Level::Database(_)) && p.listed.iter().any(|x| grants.global_only.contains(x)))
+        .then(|| cx.fail("database_grant_global", &[]))
 }
 
 /// `*.*`, `*`, `db.*`, `db.t`, `t`. `None`: a level this module does not read; `Err`: no
@@ -771,6 +868,12 @@ pub(crate) fn grant(cx: &Cx<'_>) -> Handled {
     if !cur.done() {
         return Handled::No;
     }
+    if let Some(refusal) = wrong_level(cx, &p, &level) {
+        return refusal;
+    }
+    if let Some(refusal) = too_long(cx, &named.accounts) {
+        return refusal;
+    }
     if !cx.global() {
         return match &level {
             Level::Global => cx.fail("global_access_denied", &[("user", &cx.req.session.user)]),
@@ -780,6 +883,9 @@ pub(crate) fn grant(cx: &Cx<'_>) -> Handled {
     let mut catalog = cx.req.session.catalog.clone();
     if named.accounts.iter().any(|a| !exists(cx, &catalog, a)) {
         return cx.fail("grant_creates_user", &[]);
+    }
+    if let Some(refusal) = database_level(cx, &p, &level) {
+        return refusal;
     }
     if let Level::Table(database, table) = &level
         && matches!(cx.view(database, table), View::Missing | View::NoDatabase)
@@ -844,6 +950,12 @@ pub(crate) fn revoke(cx: &Cx<'_>) -> Handled {
     };
     if !cur.done() || cx.access().is_none() || p.proxy {
         return Handled::No;
+    }
+    if let Some(refusal) = wrong_level(cx, &p, &level)
+        .or_else(|| too_long(cx, &named.accounts))
+        .or_else(|| database_level(cx, &p, &level).filter(|_| cx.global()))
+    {
+        return refusal;
     }
     // `REVOKE ALL ON *.*` takes every grant, those on databases and tables too, and asks for
     // the privilege that the form without `ON` asks for.
@@ -1087,6 +1199,9 @@ pub(crate) fn show(cx: &Cx<'_>) -> Handled {
     };
     if !cur.done() || cx.access().is_none() {
         return Handled::No;
+    }
+    if let Some(refusal) = too_long(cx, std::slice::from_ref(&target)) {
+        return refusal;
     }
     let mine = target == own(cx);
     let catalog = &cx.req.session.catalog;

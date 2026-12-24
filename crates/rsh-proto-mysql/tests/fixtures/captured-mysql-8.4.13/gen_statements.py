@@ -357,15 +357,8 @@ def tables_plan():
         names="defined")
     add("i_s.tables", "SELECT * FROM information_schema.TABLES", schema=I, name="TABLES",
         names="defined")
-    add("i_s.columns", {
-        "root": "SELECT * FROM information_schema.COLUMNS WHERE TABLE_SCHEMA IN ('northwind_erp','mysql')",
-        "erp_app": "SELECT * FROM information_schema.COLUMNS WHERE TABLE_SCHEMA IN ('northwind_erp')"},
-        users=["root"], schema=I, name="COLUMNS", names="defined",
-        partial={"column": "TABLE_SCHEMA", "values": ["northwind_erp", "mysql"]})
-    add("i_s.columns", {
-        "erp_app": "SELECT * FROM information_schema.COLUMNS WHERE TABLE_SCHEMA IN ('northwind_erp')"},
-        users=["erp_app"], schema=I, name="COLUMNS", names="defined",
-        partial={"column": "TABLE_SCHEMA", "values": ["northwind_erp"]})
+    add("i_s.columns", "SELECT * FROM information_schema.COLUMNS", schema=I, name="COLUMNS",
+        names="defined")
     for tid, name in [("i_s.user_privileges", "USER_PRIVILEGES"),
                       ("i_s.schema_privileges", "SCHEMA_PRIVILEGES")]:
         add(tid, f"SELECT * FROM information_schema.{name}", schema=I, name=name)
@@ -679,7 +672,8 @@ def admin_plan():
     # so that no broader pattern (`^flush …`) takes them.
     add("removed-statements",
         r"^(?:show (?:master status|master logs|slave hosts|slave status)$|flush hosts$"
-        r"|reset master$|start slave$|stop slave$|change master )", R, "show master status",
+        r"|reset master$|start slave$|stop slave$|change master |purge master logs )", R,
+        "show master status",
         {"master status": "{tail.2}"}, when={})
     # Replication, binary logs and flushes of erp_app, and what root gets back.
     for xid, pattern, statement in [
@@ -691,7 +685,7 @@ def admin_plan():
             ("reset-replica-denied", r"^reset replica(?: all)?$", "reset replica"),
             ("stop-replica-denied", r"^stop replica$", "stop replica"),
             ("start-replica-denied", r"^start replica$", "start replica"),
-            ("purge-logs-denied", r"^purge (?:binary|master) logs ",
+            ("purge-logs-denied", r"^purge binary logs ",
              "purge binary logs before now()"),
             ("innodb-status-denied", r"^show engine innodb (?:status|mutex)$",
              "show engine innodb status")]:
@@ -756,7 +750,9 @@ def admin_plan():
         for who in [R, E]:
             add(f"checksum-{table}-{who}", rf"^checksum table (?:northwind_erp\.)?{table}$",
                 who, f"checksum table {table}", when={"database": ["northwind_erp"]})
-    add("purge-logs", r"^purge (?:binary|master) logs ", R, "purge binary logs before now()")
+    add("purge-logs", r"^purge binary logs (?:before |to 'binlog\.00000[12]'$)", R,
+        "purge binary logs before now()")
+    add("purge-logs-unknown", r"^purge binary logs to '", R, "purge binary logs to 'rsh-nosuch'")
 
     for user in [R, E]:
         add(f"start-transaction-modifiers-{user}", r"^start transaction ", user,
@@ -1035,6 +1031,61 @@ def note_from(a, key, code, substitutions):
     return {"code": code, "state": "HY000", "message": template_of(rows[0][2], substitutions)}
 
 
+def capture_definition_errors(ref, e, n, root, warning):
+    """What `CREATE` and `ALTER` refuse, and warn of."""
+    def refused(key, code, statement, *subst):
+        e(key, root(statement), code, *subst)
+
+    refused("unknown_charset", 1115, "create table d01 (a int) charset=rshfoo",
+            ("rshfoo", "{name}"))
+    refused("unknown_collation", 1273, "create table d02 (a int) collate=rshfoo",
+            ("rshfoo", "{name}"))
+    refused("collation_mismatch", 1253,
+            "create table d03 (a int) charset=latin1 collate=utf8mb4_bin",
+            ("utf8mb4_bin", "{collation}"), ("'latin1'", "'{charset}'"))
+    n("utf8_alias", warning("create table d04 (a int) charset=utf8"), 3719)
+    n("utf8mb3_deprecated", warning("create table d05 (a int) charset=utf8mb3"), 1287)
+    n("utf8mb3_collation", warning("create table d06 (a int) collate=utf8mb3_general_ci"), 3778,
+      ("utf8mb3_general_ci", "{collation}"))
+    refused("bad_database_name", 1102, "create database `rsh_d `", ("rsh_d ", "{name}"))
+    refused("bad_table_name", 1103, "create table `d07 ` (a int)", ("d07 ", "{name}"))
+    refused("bad_column_name", 1166, "create table d08 (`a ` int)", ("'a '", "'{name}'"))
+    refused("name_too_long", 1059, f"create table {'x' * 65} (a int)", ("x" * 65, "{name}"))
+    refused("column_specifier", 1063, "create table d09 (s varchar(10) auto_increment key)",
+            ("'s'", "'{column}'"))
+    refused("width_out_of_range", 1439, "create table d10 (a bit(65))", ("'a'", "'{column}'"),
+            ("max = 64", "max = {max}"))
+    refused("column_too_long", 1074, "create table d11 (a char(256))", ("'a'", "'{column}'"),
+            ("max = 255", "max = {max}"))
+    refused("precision_too_big", 1426, "create table d12 (a decimal(80,2))", ("80", "{value}"),
+            ("'a'", "'{column}'"), ("65", "{max}"))
+    refused("scale_too_big", 1425, "create table d13 (a decimal(40,31))", ("31", "{value}"),
+            ("'a'", "'{column}'"), ("30", "{max}"))
+    refused("scale_above_precision", 1427, "create table d14 (a decimal(2,3))",
+            ("'a'", "'{column}'"))
+    n("unsigned_deprecated", warning("create table d15 (a decimal(10,2) unsigned)"), 1681)
+    refused("blob_default", 1101, "create table d16 (a text default 'x')",
+            ("'a'", "'{column}'"))
+    refused("invalid_default", 1067, "create table d17 (a int default 'x')",
+            ("'a'", "'{column}'"))
+    refused("duplicate_value", 1291, "create table d18 (a enum('x','x'))", ("'a'", "'{column}'"),
+            ("'x'", "'{value}'"), ("ENUM", "{type}"))
+    refused("multiple_primary", 1068,
+            "create table d19 (a int primary key, b int primary key)")
+    refused("duplicate_key_name", 1061,
+            "create table d20 (a int, b int, unique key k (a), unique key k (b))",
+            ("'k'", "'{name}'"))
+    refused("key_column_missing", 1072, "create table d21 (a int, primary key (b))",
+            ("'b'", "'{column}'"))
+    refused("primary_null", 1171, "create table d22 (a int null primary key)")
+    refused("key_too_long", 1071, "create table d23 (a varchar(1000) primary key)")
+    refused("row_too_big", 1118, "create table d24 (a varchar(10000), b varchar(10000))")
+    refused("blob_key", 1170, "create table d25 (a text primary key)", ("'a'", "'{column}'"))
+    refused("json_key", 3152, "create table d26 (a json primary key)", ("'a'", "'{column}'"))
+    refused("unknown_engine", 1286, "create table d27 (a int) engine=rshfoo",
+            ("rshfoo", "{name}"))
+
+
 def capture_errors(ref):
     out = {}
     db = TMP
@@ -1143,6 +1194,8 @@ def capture_errors(ref):
     e("file_not_found", root(f"load data infile '{missing}' into table par_t"), 13,
       (missing, "{path}"))
     e("duplicate_column", root("alter table par_t add col_p int"), 1060, ("'col_p'", "'{column}'"))
+    capture_definition_errors(ref, e, n, root, warning)
+    e("savepoint_missing", root("rollback to savepoint rsh_nosp"), 1305, ("rsh_nosp", "{name}"))
     ref.run(ROOT, db, ["create user rsh_tmp_g identified by 'x-Tmp-9999'"])
     e("no_such_grant_table", root(f"revoke select on {db}.par_t from rsh_tmp_g"), 1147,
       ("'rsh_tmp_g'", "'{user}'"), ("'%'", "'{host}'"), ("'par_t'", "'{table}'"))
@@ -1156,6 +1209,14 @@ def capture_errors(ref):
     ref.run(ROOT, db, ["create user 'rsh_tmp_h'@'rshtmphost' identified by 'x-Tmp-9999'"])
     n("host_unresolved", warning("grant usage on *.* to 'rsh_tmp_h'@'rshtmphost'"), 1285)
     e("auto_key", root("create table ak_t (a int auto_increment)"), 1075)
+
+    long_name = "u" * 33
+    e("account_name_too_long", root(f"drop user {long_name}"), 1470, (long_name, "{value}"),
+      ("user name", "{kind}"), ("32", "{max}"))
+    e("database_grant_global", root(f"grant file on {db}.* to rsh_tmp_g"), 1221)
+    e("illegal_table_grant", root(f"grant file on {db}.par_t to rsh_tmp_g"), 1144)
+    e("illegal_privilege_level", root(f"grant connection_admin on {db}.* to rsh_tmp_g"), 3619,
+      ("CONNECTION_ADMIN", "{name}"))
 
     info_update = root("update par_t set filler = 5 where col_p = 1")["ok"]["info"]
     info_insert = root("insert into nul_t values (1, 1), (2, 2)")["ok"]["info"]
@@ -1280,11 +1341,35 @@ def capture_grants(ref):
     plugins = [r[0] for r in rows_text(ref.run(ROOT, None, [
         "select plugin_name from information_schema.plugins "
         "where plugin_type = 'AUTHENTICATION' and plugin_status = 'ACTIVE'"])[0])]
-    grants = {"privileges": privileges, "dynamic": dynamic, "accounts": accounts,
+    global_only, table_privileges = capture_levels(ref, privileges)
+    grants = {"privileges": privileges, "dynamic": dynamic, "global_only": global_only,
+              "table_privileges": table_privileges, "accounts": accounts,
               "column": column, "plugins": plugins, "users_table": "mysql.user",
               "row_template": "erp_app",
               "unknown_columns": ["authentication_string", "password_last_changed"]}
     return access, grants
+
+
+def capture_levels(ref, privileges):
+    """Privileges that only `*.*` takes, and those a single table takes."""
+    who = "rsh_tmp_level"
+    ref.run(ROOT, None, [f"drop user if exists {who}",
+                         f"create user {who} identified by 'x-Tmp-9999'"])
+    global_only, table = [], []
+    for name in privileges:
+        a = ref.run(ROOT, None, [f"grant {name.lower()} on northwind_erp.* to {who}",
+                                 f"grant {name.lower()} on northwind_erp.customers to {who}"])
+        codes = [x.get("error", {}).get("code") for x in a]
+        if codes[0] == 1221:
+            global_only.append(name)
+        elif codes[0] is not None:
+            raise SystemExit(f"grant {name} on a database: {a[0]}")
+        if codes[1] is None:
+            table.append(name)
+        elif codes[1] not in (1144, 1221):
+            raise SystemExit(f"grant {name} on a table: {a[1]}")
+    ref.run(ROOT, None, [f"drop user {who}"])
+    return global_only, table
 
 
 def catalog_reads(ref):
@@ -1336,6 +1421,11 @@ def catalog_block(ref, reads):
         else:
             lines.append(f"{pad}{flow(key)}: {flow(value)}")
 
+    reserved = rows_text(ref.run(ROOT, None, [
+        "select lower(word) from information_schema.keywords where reserved = 1 "
+        "order by word"])[0])
+    put("reserved_words", [r[0] for r in reserved])
+    put("writable_system_databases", ["mysql", "sys"])
     put("databases", reads["databases"])
     put("ignore_case_databases", ["information_schema"])
     put("system_databases", SYSTEM_DATABASES)

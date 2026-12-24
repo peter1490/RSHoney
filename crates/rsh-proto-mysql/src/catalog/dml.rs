@@ -64,7 +64,8 @@ fn target(
             cx.fail("unknown_database", &[("db", &database)])
         }));
     }
-    if cx.spec.system_databases.contains(&database) {
+    let made = matches!(cx.view(&database, &name), View::Session(t) if t.created);
+    if cx.spec.system_databases.contains(&database) && !made {
         if !cx.system_table_exists(&database, &name) {
             return Err(stop(
                 cx.fail("no_such_table", &[("db", &database), ("table", &name)]),
@@ -107,17 +108,22 @@ fn layout(cx: &Cx<'_>, t: &Target, data: &TableData) -> Result<TableSpec, Stop> 
     Ok(spec)
 }
 
-fn cells(rows: &[Vec<Option<String>>]) -> Vec<Vec<Cell>> {
+/// One stored value.
+type Stored = Option<Vec<u8>>;
+
+fn cells(rows: &[Vec<Stored>]) -> Vec<Vec<Cell>> {
     rows.iter()
         .map(|r| {
             r.iter()
-                .map(|v| {
-                    v.as_ref()
-                        .map_or(Cell::Null, |s| Cell::Value(s.clone().into_bytes()))
-                })
+                .map(|v| v.as_ref().map_or(Cell::Null, |s| Cell::Value(s.clone())))
                 .collect()
         })
         .collect()
+}
+
+/// A stored value as text; bytes that are not UTF-8 give the empty string.
+fn text(v: &[u8]) -> &str {
+    std::str::from_utf8(v).unwrap_or_default()
 }
 
 fn checks_enabled(cx: &Cx<'_>) -> bool {
@@ -143,7 +149,7 @@ fn check_references(
     cx: &Cx<'_>,
     t: &Target,
     data: &TableData,
-    values: &[Option<String>],
+    values: &[Stored],
 ) -> Result<(), Stop> {
     if !checks_enabled(cx) {
         return Ok(());
@@ -180,7 +186,7 @@ fn check_referenced(
     cx: &Cx<'_>,
     t: &Target,
     data: &TableData,
-    values: &[Option<String>],
+    values: &[Stored],
 ) -> Result<(), Stop> {
     if !checks_enabled(cx) {
         return Ok(());
@@ -235,16 +241,49 @@ fn keys(t: &Target, data: &TableData) -> Vec<(String, Vec<usize>)> {
     out
 }
 
+/// Whether two values of a text column are one under the accent- and case-insensitive
+/// collation: `None` when that is not known.
+fn same_text(a: &[u8], b: &[u8]) -> Option<bool> {
+    if a.eq_ignore_ascii_case(b) {
+        return Some(true);
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return Some(false);
+    }
+    // An accented letter compares equal to letters without the accent, so only values whose
+    // ASCII letters fit into one another may be one.
+    let skeleton = |s: &[u8]| {
+        s.iter()
+            .filter(|b| b.is_ascii())
+            .map(u8::to_ascii_lowercase)
+            .collect::<Vec<u8>>()
+    };
+    let (x, y) = (skeleton(a), skeleton(b));
+    let within = |s: &[u8], l: &[u8]| {
+        let mut rest = l.iter();
+        s.iter().all(|c| rest.any(|d| d == c))
+    };
+    if within(&x, &y) || within(&y, &x) {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+fn holds_bytes(ty: &str) -> bool {
+    ty.contains("binary") || ty.contains("blob")
+}
+
 /// The row of `data` (other than `skip`) holding the same key as `row`, with the key's name
 /// and value.
 fn duplicate(
     keys: &[(String, Vec<usize>)],
     data: &TableData,
-    row: &[Option<String>],
+    row: &[Stored],
     skip: Option<usize>,
-) -> Option<(usize, String, String)> {
+) -> Result<Option<(usize, String, String)>, Stop> {
     for (name, columns) in keys {
-        let key: Option<Vec<&String>> = columns
+        let key: Option<Vec<&Vec<u8>>> = columns
             .iter()
             .map(|&i| row.get(i).and_then(Option::as_ref))
             .collect();
@@ -253,19 +292,92 @@ fn duplicate(
             if Some(n) == skip {
                 continue;
             }
-            let same = columns.iter().zip(&key).all(|(&i, v)| {
-                other
-                    .get(i)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|o| o.eq_ignore_ascii_case(v))
-            });
+            let mut same = true;
+            for (&i, v) in columns.iter().zip(&key) {
+                let Some(o) = other.get(i).and_then(Option::as_ref) else {
+                    same = false;
+                    break;
+                };
+                let exact = data.columns.get(i).is_some_and(|c| holds_bytes(&c.ty));
+                let equal = if exact {
+                    o == *v
+                } else {
+                    same_text(o, v).ok_or_else(miss)?
+                };
+                if !equal {
+                    same = false;
+                    break;
+                }
+            }
             if same {
-                let value = key.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("-");
-                return Some((n, name.clone(), value));
+                let value = key
+                    .iter()
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .collect::<Vec<_>>()
+                    .join("-");
+                return Ok(Some((n, name.clone(), value)));
             }
         }
     }
-    None
+    Ok(None)
+}
+
+/// Puts the rows in the order of the primary key, which is the order the storage engine reads
+/// them in. A text key with other than ASCII letters is left as it is.
+fn order_by_key(data: &mut TableData) {
+    let primary: Vec<(usize, bool)> = data
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.primary)
+        .map(|(i, c)| {
+            let (base, ..) = value::parse_type(&c.ty);
+            let number = matches!(
+                base,
+                "tinyint"
+                    | "smallint"
+                    | "mediumint"
+                    | "int"
+                    | "bigint"
+                    | "decimal"
+                    | "float"
+                    | "double"
+            );
+            (i, number)
+        })
+        .collect();
+    let comparable = data.rows.iter().all(|r| {
+        primary.iter().all(|&(i, number)| {
+            r.get(i)
+                .and_then(Option::as_ref)
+                .is_some_and(|v| number || v.is_ascii())
+        })
+    });
+    if primary.is_empty() || !comparable {
+        return;
+    }
+    data.rows.sort_by(|a, b| {
+        for &(i, number) in &primary {
+            let at = |r: &Vec<Stored>| r.get(i).cloned().flatten().unwrap_or_default();
+            let (x, y) = (at(a), at(b));
+            let order = if number {
+                let n = |v: &[u8]| text(v).parse::<i128>().ok();
+                match (n(&x), n(&y)) {
+                    (Some(p), Some(q)) => p.cmp(&q),
+                    _ => text(&x)
+                        .parse::<f64>()
+                        .unwrap_or(0.0)
+                        .total_cmp(&text(&y).parse::<f64>().unwrap_or(0.0)),
+                }
+            } else {
+                x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase())
+            };
+            if !order.is_eq() {
+                return order;
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
 }
 
 /// Saves the table and answers.
@@ -394,11 +506,7 @@ fn parse_insert<'a>(
             }
             let mut row: Written = vec![None; width];
             for (item, &i) in items.iter().zip(&columns) {
-                let mut c = cur.over(item);
-                let v = value::literal(&mut c).ok_or_else(unhandled)?;
-                if !c.done() {
-                    return Err(unhandled());
-                }
+                let v = written_value(cx, &cur, item)?;
                 if let Some(slot) = row.get_mut(i) {
                     *slot = Some(v);
                 }
@@ -422,12 +530,9 @@ fn parse_insert<'a>(
         for item in list(assignments) {
             let mut c = cur.over(item);
             let (i, negate) = assignment_start(cx, &mut c, data)?;
-            let mut v = value::literal(&mut c).ok_or_else(unhandled)?;
+            let mut v = written_value(cx, &cur, c.rest())?;
             if negate {
                 v = v.negated().ok_or_else(unhandled)?;
-            }
-            if !c.done() {
-                return Err(unhandled());
             }
             if let Some(slot) = row.get_mut(i) {
                 *slot = Some(v);
@@ -454,7 +559,7 @@ fn parse_insert<'a>(
                 if let Some(slot) = row.get_mut(i) {
                     *slot = Some(match cell {
                         Cell::Null => Literal::Null,
-                        Cell::Value(v) => Literal::Text(String::from_utf8_lossy(v).into_owned()),
+                        Cell::Value(v) => stored_literal(v),
                     });
                 }
             }
@@ -492,6 +597,25 @@ fn parse_insert<'a>(
     })
 }
 
+/// A value written in `VALUES` or `SET`: a literal, or a constant expression.
+fn written_value(cx: &Cx<'_>, cur: &Cursor<'_>, item: &[Token]) -> Result<Literal, Stop> {
+    let mut c = cur.over(item);
+    if item.first().is_some_and(|t| t.is_word("default")) {
+        let v = value::literal(&mut c).ok_or_else(unhandled)?;
+        return if c.done() { Ok(v) } else { Err(unhandled()) };
+    }
+    let env = cx.env();
+    super::expr::evaluate(&env, item).ok_or_else(miss)
+}
+
+/// A stored value read back: text, or bytes.
+fn stored_literal(v: &[u8]) -> Literal {
+    match std::str::from_utf8(v) {
+        Ok(t) => Literal::Text(t.to_owned()),
+        Err(_) => Literal::Binary(v.to_vec()),
+    }
+}
+
 /// `column =`, and whether a minus sign was lexed with the `=`.
 fn assignment_start(
     cx: &Cx<'_>,
@@ -517,7 +641,7 @@ fn assignment_start(
 
 /// The row as it goes into the table, the id it generated and the notes it raised.
 struct Built {
-    values: Vec<Option<String>>,
+    values: Vec<Stored>,
     generated: Option<u64>,
     explicit: Option<u64>,
     notes: Vec<Note>,
@@ -529,6 +653,7 @@ fn build(
     written: &Written,
     number: u64,
     next_auto: u64,
+    ignore: bool,
 ) -> Result<Built, Stop> {
     let row = number.to_string();
     let mut out = Built {
@@ -547,6 +672,15 @@ fn build(
                 } else if column.nullable {
                     out.values.push(None);
                     continue;
+                } else if ignore {
+                    out.notes.extend(cx.note(
+                        NoteLevel::Warning,
+                        "no_default",
+                        &[("column", &column.name)],
+                    ));
+                    let v = super::ddl::implicit_value(column).ok_or_else(miss)?;
+                    out.values.push(Some(v.into_bytes()));
+                    continue;
                 } else {
                     return Err(stop(cx.fail("no_default", &[("column", &column.name)])));
                 }
@@ -556,22 +690,34 @@ fn build(
                 out.values.push(None);
                 continue;
             }
+            Some(Literal::Null) if ignore => {
+                out.notes.extend(cx.note(
+                    NoteLevel::Warning,
+                    "bad_null",
+                    &[("column", &column.name)],
+                ));
+                let v = super::ddl::implicit_value(column).ok_or_else(miss)?;
+                out.values.push(Some(v.into_bytes()));
+                continue;
+            }
             Some(Literal::Null) => {
                 return Err(stop(cx.fail("bad_null", &[("column", &column.name)])));
             }
             Some(v) => Some(v.clone()),
         };
-        let mut stored = None;
+        let mut stored: Stored = None;
         if let Some(v) = v {
-            stored = Some(convert(cx, column, &v, &row, &mut out.notes)?);
+            let converted = convert(cx, column, &v, &row, &mut out.notes);
+            // What `IGNORE` stores for a value it refuses is not worked out.
+            stored = Some(converted.map_err(|h| if ignore { miss() } else { h })?);
         }
         if column.auto_increment {
-            let id = stored.as_deref().and_then(|s| s.parse::<u64>().ok());
+            let id = stored.as_deref().and_then(|s| text(s).parse::<u64>().ok());
             match id {
                 Some(id) if id != 0 => out.explicit = Some(id),
-                _ if stored.as_deref().is_none_or(|s| s == "0") => {
+                _ if stored.as_deref().is_none_or(|s| s == b"0") => {
                     out.generated = Some(next_auto);
-                    stored = Some(next_auto.to_string());
+                    stored = Some(next_auto.to_string().into_bytes());
                 }
                 _ => {}
             }
@@ -590,7 +736,7 @@ fn convert(
     v: &Literal,
     row: &str,
     notes: &mut Vec<Note>,
-) -> Result<String, Stop> {
+) -> Result<Vec<u8>, Stop> {
     match value::convert(cx, column, v) {
         Conversion::Value(v) => Ok(v),
         Conversion::Truncated(v) => {
@@ -630,7 +776,7 @@ fn generates(data: &TableData, written: &Written) -> bool {
             && match v {
                 None | Some(Literal::Default | Literal::Null) => true,
                 Some(Literal::Number(n) | Literal::Text(n)) => n == "0",
-                Some(Literal::Now) => false,
+                Some(Literal::Now | Literal::Binary(_)) => false,
             }
     })
 }
@@ -680,14 +826,14 @@ fn apply_insert(
     let wanted = u64::try_from(wanted).unwrap_or(u64::MAX);
     for (n, written) in statement.rows.iter().enumerate() {
         let number = u64::try_from(n).unwrap_or(u64::MAX).saturating_add(1);
-        let built = build(cx, &data, written, number, data.next_auto)?;
+        let built = build(cx, &data, written, number, data.next_auto, statement.ignore)?;
         notes.extend(built.notes.iter().cloned());
         // The id moves past a row only once the row is kept: a skipped one is used again.
         let after = built
             .generated
             .or(built.explicit)
             .map_or(0, |id| id.saturating_add(1));
-        if let Some((other, key, value)) = duplicate(&keys, &data, &built.values, None) {
+        if let Some((other, key, value)) = duplicate(&keys, &data, &built.values, None)? {
             if statement.replace {
                 let old = data.rows.get(other).cloned().ok_or_else(miss)?;
                 check_referenced(cx, t, &data, &old)
@@ -725,7 +871,7 @@ fn apply_insert(
                         .columns
                         .iter()
                         .position(|c| c.auto_increment)
-                        .and_then(|i| new.get(i)?.as_ref()?.parse().ok());
+                        .and_then(|i| text(new.get(i)?.as_ref()?).parse().ok());
                     if let Some(slot) = data.rows.get_mut(other) {
                         *slot = new;
                     }
@@ -797,6 +943,7 @@ fn apply_insert(
     if let Some(id) = first_generated {
         answer.effects.push(Effect::LastInsertId(id));
     }
+    order_by_key(&mut data);
     commit(cx, t, data, created, answer)
 }
 
@@ -806,7 +953,8 @@ enum Expr {
     Column(usize),
     /// Column, operator, number.
     Arithmetic(usize, char, String),
-    Concat(Vec<Expr>),
+    /// A function the evaluator computes, over columns and literals.
+    Call(String, Vec<Expr>),
     /// `VALUES(column)` of `ON DUPLICATE KEY UPDATE`.
     Values(usize),
 }
@@ -815,7 +963,7 @@ impl Expr {
     fn uses_values(&self) -> bool {
         match self {
             Expr::Values(_) => true,
-            Expr::Concat(a) => a.iter().any(Expr::uses_values),
+            Expr::Call(_, a) => a.iter().any(Expr::uses_values),
             _ => false,
         }
     }
@@ -833,7 +981,13 @@ fn expression(
         return Err(unhandled());
     }
     let call = cur.peek_at(1).is_some_and(|t| t.is_punct("("));
-    if !negate && call && cur.word("concat") {
+    let function = cur
+        .peek()
+        .filter(|t| t.kind == TokenKind::Word && call && !negate)
+        .filter(|t| super::expr::FUNCTIONS.contains(&t.value.as_str()));
+    if let Some(function) = function {
+        let name = function.value.clone();
+        cur.advance();
         let inner = cur.group().ok_or_else(unhandled)?;
         let mut args = Vec::new();
         for item in list(inner) {
@@ -843,7 +997,7 @@ fn expression(
                 return Err(unhandled());
             }
         }
-        return Ok(Expr::Concat(args));
+        return Ok(Expr::Call(name, args));
     }
     if !negate && call && upsert && cur.word("values") {
         let inner = cur.group().ok_or_else(unhandled)?;
@@ -888,7 +1042,11 @@ fn expression(
         }
         return Ok(Expr::Column(i));
     }
-    let mut v = value::literal(cur).ok_or_else(unhandled)?;
+    // The rest of the expression is a constant.
+    let rest = cur.rest();
+    cur.at = cur.toks.len();
+    let env = cx.env();
+    let mut v = super::expr::evaluate(&env, rest).ok_or_else(miss)?;
     if negate {
         v = v.negated().ok_or_else(unhandled)?;
     }
@@ -900,11 +1058,11 @@ fn evaluate(
     cx: &Cx<'_>,
     data: &TableData,
     e: &Expr,
-    row: &[Option<String>],
-    inserted: Option<&[Option<String>]>,
+    row: &[Stored],
+    inserted: Option<&[Stored]>,
 ) -> Result<Literal, Stop> {
-    let column = |from: &[Option<String>], i: usize| match from.get(i).and_then(Option::as_ref) {
-        Some(v) => Literal::Text(v.clone()),
+    let column = |from: &[Stored], i: usize| match from.get(i).and_then(Option::as_ref) {
+        Some(v) => stored_literal(v),
         None => Literal::Null,
     };
     Ok(match e {
@@ -915,6 +1073,7 @@ fn evaluate(
         Expr::Arithmetic(i, op, n) => match row.get(*i).and_then(Option::as_ref) {
             None => Literal::Null,
             Some(v) => {
+                let v = text(v);
                 let decimals = |s: &str| s.split_once('.').map_or(0, |(_, f)| f.len());
                 let (a, b): (f64, f64) = match (v.parse(), n.parse()) {
                     (Ok(a), Ok(b)) => (a, b),
@@ -931,20 +1090,12 @@ fn evaluate(
                 Literal::Number(format!("{r:.*}", places.min(10)))
             }
         },
-        Expr::Concat(args) => {
-            let mut out = String::new();
+        Expr::Call(name, args) => {
+            let mut values = Vec::with_capacity(args.len());
             for a in args {
-                match evaluate(cx, data, a, row, inserted)? {
-                    Literal::Null => return Ok(Literal::Null),
-                    Literal::Text(t) | Literal::Number(t) => out.push_str(&t),
-                    Literal::Now => out.push_str(&value::now(cx)),
-                    Literal::Default => return Err(unhandled()),
-                }
-                if out.len() > super::state::MAX_VALUE {
-                    return Err(miss());
-                }
+                values.push(evaluate(cx, data, a, row, inserted)?);
             }
-            Literal::Text(out)
+            super::expr::apply(&cx.env(), name, &values).ok_or_else(miss)?
         }
     })
 }
@@ -1026,16 +1177,14 @@ fn selection(
         picked.sort_by(|&a, &b| {
             let at = |n: usize| data.rows.get(n).and_then(|r| r.get(i)).cloned().flatten();
             let (x, y) = (at(a), at(b));
-            let o = match (
-                x.as_deref().map(str::parse::<f64>),
-                y.as_deref().map(str::parse::<f64>),
-            ) {
+            let number = |v: &Option<Vec<u8>>| v.as_deref().map(|v| text(v).parse::<f64>());
+            let o = match (number(&x), number(&y)) {
                 (Some(Ok(p)), Some(Ok(q))) => {
                     p.partial_cmp(&q).unwrap_or(std::cmp::Ordering::Equal)
                 }
                 _ => x
-                    .map(|s| s.to_lowercase())
-                    .cmp(&y.map(|s| s.to_lowercase())),
+                    .map(|s| s.to_ascii_lowercase())
+                    .cmp(&y.map(|s| s.to_ascii_lowercase())),
             };
             if descending { o.reverse() } else { o }
         });
@@ -1139,7 +1288,7 @@ fn run_update(cx: &Cx<'_>) -> Result<Handled, Stop> {
         if new == old {
             continue;
         }
-        if let Some((_, key, value)) = duplicate(&keys, &data, &new, Some(at)) {
+        if let Some((_, key, value)) = duplicate(&keys, &data, &new, Some(at))? {
             // A changed key that other rows refer to is refused for that first.
             check_key_change(cx, &t, &data, &old, &new)?;
             return Err(stop(
@@ -1170,6 +1319,7 @@ fn run_update(cx: &Cx<'_>) -> Result<Handled, Stop> {
             ("warnings", warnings),
         ],
     );
+    order_by_key(&mut data);
     commit(cx, &t, data, created, answer)
 }
 
@@ -1178,8 +1328,8 @@ fn check_key_change(
     cx: &Cx<'_>,
     t: &Target,
     data: &TableData,
-    old: &[Option<String>],
-    new: &[Option<String>],
+    old: &[Stored],
+    new: &[Stored],
 ) -> Result<(), Stop> {
     let changed = cx.spec.foreign_keys.iter().any(|fk| {
         fk.database == t.database
@@ -1269,7 +1419,16 @@ fn run_truncate(cx: &Cx<'_>) -> Result<Handled, Stop> {
     let mut answer = ok("write:truncate", 0, Vec::new());
     // Data definition ends the transaction.
     answer.effects.push(Effect::Commit);
-    commit(cx, &t, data, created, answer)
+    let mut catalog = cx.req.session.catalog.clone();
+    catalog.forget_counter(&t.database, &t.name);
+    catalog.put_table(SessionTable {
+        database: t.database.clone(),
+        name: t.name.clone(),
+        created,
+        state: TableState::Data(data),
+    });
+    answer.effects.push(store(catalog).ok_or_else(miss)?);
+    Ok(Handled::one(answer))
 }
 
 /// Flags of a column as the wire shows it.
