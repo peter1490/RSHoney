@@ -1,5 +1,5 @@
 name: vsftpd-3.0.5
-description: Compiled by rsh-lab from the TLS behaviour observed for "ftp.northwind-trading.example" on 2026-12-23T20:51:27Z.
+description: Compiled by rsh-lab from the TLS behaviour observed for "ftp.northwind-trading.example" on 2026-12-24T06:14:03Z.
 versions:
 - TLSv1.3
 - TLSv1.2
@@ -20,8 +20,10 @@ signature_schemes:
 - rsa_pkcs1_sha256
 - rsa_pkcs1_sha384
 - rsa_pkcs1_sha512
+- rsa_pkcs1_sha224
 signature_preference: client
 tls12_missing_signature_algorithms: refuse
+tls12_missing_supported_groups: no_ecdhe
 dhe: null
 server_hello:
   tls12_extensions:
@@ -58,6 +60,8 @@ server_hello:
 encrypted_extensions:
 - type: server_name
   when: if_offered
+- type: max_fragment_length
+  when: if_offered
 - type: application_layer_protocol_negotiation
   when: if_offered
 encrypted_extensions_resumption: null
@@ -85,6 +89,7 @@ sni:
   on_unknown:
     action: continue
   ack: any
+  ack_empty_name: true
 sessions:
   tls12_tickets: true
   tls12_ticket_lifetime_hint: 2147483647
@@ -112,8 +117,10 @@ records:
   handshake_fragment: 16384
   coalesce_handshake: false
   single_write_flight: true
+  first_ccs_alert_version: TLSv1.2
+  unread_hello_alert_version: TLSv1.2
   initial_record_version:
-    mode: negotiated
+    mode: client_hello
   gcm_explicit_nonce: sequence
   tls13_compat_ccs: always
 downgrade:
@@ -135,11 +142,7 @@ reactions:
     data: 353030204f4f50533a206572726f723a30413030303130423a53534c20726f7574696e65733a3a77726f6e672076657273696f6e206e756d6265720d0a
     linger_ms: 0
   sslv2_hello:
-    action: alert
-    level: 2
-    description: protocol_version
-    linger_ms: 0
-    then_text: "500 OOPS: error:0A000102:SSL routines::unsupported protocol\r\n"
+    action: continue
   malformed_hello:
     action: alert
     level: 2
@@ -214,6 +217,7 @@ reactions:
     level: 2
     description: illegal_parameter
     linger_ms: 0
+    then_text: "500 OOPS: error:0800006B:elliptic curve routines::point is not on curve\r\n"
   bad_finished:
     action: alert
     level: 2
@@ -291,10 +295,20 @@ reactions:
     description: handshake_failure
     linger_ms: 0
     then_text: "500 OOPS: error:0A0000C1:SSL routines::no shared cipher\r\n"
+  tls13_repeated_ccs:
+    action: continue
+  tls13_plaintext_alert:
+    action: continue
   ssl3_hello:
     action: alert
     level: 2
     description: handshake_failure
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A00018C:SSL routines::version too low\r\n"
+  pre_ssl3_hello:
+    action: alert
+    level: 2
+    description: protocol_version
     linger_ms: 0
     then_text: "500 OOPS: error:0A00018C:SSL routines::version too low\r\n"
   unlisted_key_share:
@@ -376,6 +390,77 @@ reactions:
       action: respond
       data: 353030204f4f50533a206572726f723a30413030303434323a53534c20726f7574696e65733a3a746c73763120616c65727420757365722063616e63656c6c65640d0a
       linger_ms: 0
+  invalid_max_fragment_length:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A0000E8:SSL routines::ssl3 ext invalid max fragment length\r\n"
+  http_methods:
+    prefixed:
+    - prefixes:
+      - PATCH
+      - TRACE
+      reaction:
+        action: respond
+        data: 353030204f4f50533a206572726f723a30413030303039433a53534c20726f7574696e65733a3a6874747020726571756573740d0a
+        linger_ms: 0
+  duplicate_extension:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A00006E:SSL routines::bad extension\r\n"
+  duplicate_unknown_extension:
+    action: continue
+  trailing_hello_bytes:
+    action: alert
+    level: 2
+    description: decode_error
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A00009F:SSL routines::length mismatch\r\n"
+  empty_extension_list:
+    action: alert
+    level: 2
+    description: decode_error
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A00006E:SSL routines::bad extension\r\n"
+  server_name_list:
+    action: alert
+    level: 2
+    description: decode_error
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A00006E:SSL routines::bad extension\r\n"
+  server_name_value:
+    action: alert
+    level: 2
+    description: unrecognized_name
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A00006E:SSL routines::bad extension\r\n"
+  oversized_message:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A000098:SSL routines::excessive message size\r\n"
+  malformed_alert:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A0000CD:SSL routines::invalid alert\r\n"
+  unknown_alert_level:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A0000F6:SSL routines::unknown alert type\r\n"
+  record_version_change:
+    action: alert
+    level: 2
+    description: protocol_version
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A00010B:SSL routines::wrong version number\r\n"
 limits:
   handshake_timeout_ms: 300000
   max_record_len: 18432

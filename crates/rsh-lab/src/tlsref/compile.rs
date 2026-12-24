@@ -17,6 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::certificate;
+use super::compile_strict;
 use super::{
     Difference, Extension, ObserveOptions, Order, Patience, Reply, SessionId, Timeouts,
     TlsObservation, compare, observe,
@@ -41,16 +42,16 @@ pub struct CompiledTls {
     pub warnings: Vec<String>,
 }
 
-struct Build {
-    persona: Map<String, Value>,
+pub(super) struct Build {
+    pub(super) persona: Map<String, Value>,
     provenance: IndexMap<String, String>,
-    unknown: Vec<String>,
+    pub(super) unknown: Vec<String>,
     /// The observation's text after alerts, by probe.
     trailers: IndexMap<String, String>,
 }
 
 impl Build {
-    fn put(&mut self, section: &str, key: &str, value: Value, from: &str) {
+    pub(super) fn put(&mut self, section: &str, key: &str, value: Value, from: &str) {
         let path = if section.is_empty() {
             key.to_owned()
         } else {
@@ -107,7 +108,7 @@ impl Build {
     }
 
     /// The reaction a persona can express for `reply`, drawn by the probe `probe`.
-    fn reaction(
+    pub(super) fn reaction(
         &mut self,
         name: &str,
         probe: &str,
@@ -153,7 +154,7 @@ fn session_id(s: SessionId) -> Value {
 
 /// The bytes of a complete answer outside TLS, an HTTP page's `Date` value made the time of
 /// sending; `None` for anything else.
-fn plain_answer(reply: &Reply) -> Option<Vec<u8>> {
+pub(super) fn plain_answer(reply: &Reply) -> Option<Vec<u8>> {
     let Reply::Other {
         data: Some(data), ..
     } = reply
@@ -162,6 +163,7 @@ fn plain_answer(reply: &Reply) -> Option<Vec<u8>> {
     };
     let mut bytes = hex::decode(data).ok()?;
     if !bytes.starts_with(b"HTTP/") {
+        bytes.truncate(first_reply(&bytes));
         return Some(bytes);
     }
     let head = crate::util::find(&bytes, b"\r\n\r\n").unwrap_or(bytes.len());
@@ -173,7 +175,18 @@ fn plain_answer(reply: &Reply) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn respond(bytes: &[u8]) -> Value {
+/// The length of `bytes` that answers: of a line protocol's numbered reply (`500 …`), its
+/// first line. vsftpd writes a second line after some, by a race between its processes.
+fn first_reply(bytes: &[u8]) -> usize {
+    let numbered =
+        matches!(bytes, [a, b, c, b' ', ..] if [a, b, c].iter().all(|d| d.is_ascii_digit()));
+    match crate::util::find(bytes, b"\r\n") {
+        Some(at) if numbered => at.saturating_add(2),
+        _ => bytes.len(),
+    }
+}
+
+pub(super) fn respond(bytes: &[u8]) -> Value {
     json!({"action": "respond", "data": hex::encode(bytes)})
 }
 
@@ -494,11 +507,15 @@ fn timeouts(b: &mut Build, t: &Timeouts) {
 /// Compiles `obs` into a persona named `name`. Fails when the observation does not hold
 /// enough for a persona that loads (for instance no signature scheme at all).
 pub fn compile(obs: &TlsObservation, name: &str) -> Result<CompiledTls, LabError> {
+    let mut trailers = obs.trailers.clone();
+    for (name, text) in obs.strict.iter().flat_map(|s| &s.trailers) {
+        trailers.entry(name.clone()).or_insert_with(|| text.clone());
+    }
     let mut b = Build {
         persona: Map::new(),
         provenance: IndexMap::new(),
         unknown: obs.unknown.clone(),
-        trailers: obs.trailers.clone(),
+        trailers,
     };
     b.put("", "name", json!(name), "given to the compiler");
     b.put(
@@ -654,8 +671,8 @@ pub fn compile(obs: &TlsObservation, name: &str) -> Result<CompiledTls, LabError
             .map(|e| if e { "empty" } else { "omit" }),
         "a hello without extensions",
     );
-    if let Some(ee) = &obs.encrypted_extensions {
-        let rules = b.rules("encrypted_extensions", ee);
+    if let Some(ee) = compile_strict::encrypted_extensions(obs) {
+        let rules = b.rules("encrypted_extensions", &ee);
         b.put(
             "",
             "encrypted_extensions",
@@ -791,6 +808,7 @@ pub fn compile(obs: &TlsObservation, name: &str) -> Result<CompiledTls, LabError
     if let Some(t) = &obs.timeouts {
         timeouts(&mut b, t);
     }
+    compile_strict::strictness(&mut b, obs);
 
     let persona: TlsPersona = serde_json::from_value(Value::Object(b.persona))
         .map_err(|e| LabError::Invalid(format!("the observation makes no persona: {e}")))?;

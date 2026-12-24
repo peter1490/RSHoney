@@ -45,7 +45,11 @@ const TIME_JITTER_S: u64 = 2;
 
 /// ECDHE suites among the code points the observer asks about.
 pub(super) fn is_ecdhe(suite: u16) -> bool {
-    matches!(suite, 0xc000..=0xc0ff | 0xcca8 | 0xcca9) && !is_static_rsa(suite) && !is_dhe(suite)
+    matches!(suite, 0xc000..=0xc0ff | 0xcca8 | 0xcca9)
+        && !is_static_rsa(suite)
+        && !is_dhe(suite)
+        // ECDH_anon: a key exchange without a signature.
+        && !matches!(suite, 0xc015..=0xc019)
 }
 
 /// Static-RSA suites among the code points the observer asks about.
@@ -125,7 +129,7 @@ pub(super) async fn key_shares(
 }
 
 /// Sends `second` after the server's TLS 1.2 flight and reads what follows.
-async fn after(p: &Prober, second: &[u8]) -> Result<Option<Answer>, LabError> {
+pub(super) async fn after(p: &Prober, second: &[u8]) -> Result<Option<Answer>, LabError> {
     let first = p.legacy(0x0303, LEGACY_SUITES).record(p.env.as_ref());
     let Some(x) = wire::exchange_after(p.addr, &first, second, p.waits).await? else {
         return Ok(None);

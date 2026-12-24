@@ -282,7 +282,7 @@ impl<S: rsh_base::Io> TlsStream<S> {
             events: Vec::new(),
             observer: ctx.observer,
             max_renegotiations: persona.limits.max_renegotiations,
-            hs_fragment: usize::from(persona.records.handshake_fragment).max(1),
+            hs_fragment: conn.handshake_fragment(true),
             coalesce: persona.records.coalesce_handshake,
             pending_hs: Vec::new(),
             rules: persona.post_handshake.clone(),

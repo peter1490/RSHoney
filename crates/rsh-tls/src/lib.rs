@@ -50,6 +50,7 @@ pub mod error;
 mod ffdhe;
 #[cfg(test)]
 mod fidelity_tests;
+mod flight;
 #[cfg(test)]
 mod golden_tests;
 pub mod hello;
@@ -73,6 +74,8 @@ mod scenario_tests;
 mod server;
 pub mod session;
 pub mod stream;
+#[cfg(test)]
+mod strict_tests;
 mod suites;
 #[cfg(test)]
 mod testclient;

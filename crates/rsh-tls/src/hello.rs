@@ -105,7 +105,49 @@ pub struct ClientHelloInfo {
     /// The hello had an extensions block, possibly an empty one.
     #[serde(skip)]
     pub(crate) has_extension_block: bool,
+    /// What a strict server may refuse although it parses.
+    #[serde(skip)]
+    pub(crate) oddities: Oddities,
 }
+
+/// Well-formed oddities of a ClientHello that some servers refuse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Oddities {
+    /// `supported_groups` or `signature_algorithms` with an empty list.
+    pub empty_list: bool,
+    /// A `server_name` list with an entry that is no host name, or with two entries.
+    pub sni_list: bool,
+    /// A host name with a NUL byte or longer than 255 bytes.
+    pub sni_value: bool,
+    /// A host name entry of no bytes.
+    pub sni_empty: bool,
+}
+
+/// Extension types whose second occurrence OpenSSL refuses: the ones it reads.
+const KNOWN_EXTENSIONS: &[u16] = &[
+    ext::SERVER_NAME,
+    ext::MAX_FRAGMENT_LENGTH,
+    ext::STATUS_REQUEST,
+    ext::SUPPORTED_GROUPS,
+    ext::EC_POINT_FORMATS,
+    ext::SIGNATURE_ALGORITHMS,
+    ext::HEARTBEAT,
+    ext::ALPN,
+    ext::SCT,
+    21, // padding
+    ext::ENCRYPT_THEN_MAC,
+    ext::EXTENDED_MASTER_SECRET,
+    ext::RECORD_SIZE_LIMIT,
+    ext::SESSION_TICKET,
+    ext::PRE_SHARED_KEY,
+    ext::EARLY_DATA,
+    ext::SUPPORTED_VERSIONS,
+    ext::COOKIE,
+    ext::PSK_KEY_EXCHANGE_MODES,
+    ext::SIGNATURE_ALGORITHMS_CERT,
+    ext::KEY_SHARE,
+    ext::RENEGOTIATION_INFO,
+];
 
 /// Why a ClientHello was rejected as malformed.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
@@ -214,11 +256,21 @@ impl ClientHelloInfo {
             anomalies: vec![HelloAnomaly::Sslv2Framing],
             alpn_raw: Vec::new(),
             has_extension_block: false,
+            oddities: Oddities::default(),
         })
     }
 
     /// Parses a ClientHello body (the handshake message without its four-byte header).
     pub fn parse(body: &[u8], record_version: u16) -> Result<Self, HelloError> {
+        Self::parse_with(body, record_version, false)
+    }
+
+    /// [`Self::parse`], accepting a second occurrence of an extension type it does not read.
+    pub(crate) fn parse_with(
+        body: &[u8],
+        record_version: u16,
+        tolerate_unknown_duplicates: bool,
+    ) -> Result<Self, HelloError> {
         let mut r = Reader::new(body);
         let legacy_version = r.u16().ok_or(HelloError::Truncated)?;
         let random = r.take(32).ok_or(HelloError::Truncated)?.to_vec();
@@ -257,6 +309,7 @@ impl ClientHelloInfo {
             anomalies: Vec::new(),
             alpn_raw: Vec::new(),
             has_extension_block: false,
+            oddities: Oddities::default(),
         };
         if !(0x0300..=0x0304).contains(&record_version) {
             hello.anomalies.push(HelloAnomaly::UnusualRecordVersion {
@@ -277,7 +330,8 @@ impl ClientHelloInfo {
         while !er.is_empty() {
             let t = er.u16().ok_or(HelloError::Truncated)?;
             let data = er.vec16().ok_or(HelloError::Truncated)?;
-            if hello.has_extension(t) {
+            let repeated = hello.has_extension(t);
+            if repeated && !(tolerate_unknown_duplicates && !KNOWN_EXTENSIONS.contains(&t)) {
                 return Err(HelloError::DuplicateExtension {
                     ext_type: ExtensionType(t),
                 });
@@ -286,7 +340,9 @@ impl ClientHelloInfo {
                 ext_type: ExtensionType(t),
                 data: data.to_vec(),
             });
-            hello.parse_extension(t, data)?;
+            if !repeated {
+                hello.parse_extension(t, data)?;
+            }
         }
         if let Some(pos) = hello
             .extensions
@@ -315,9 +371,18 @@ impl ClientHelloInfo {
                     return Err(bad());
                 }
                 let mut lr = Reader::new(list);
+                let mut entries = 0usize;
                 while !lr.is_empty() {
                     let name_type = lr.u8().ok_or_else(bad)?;
                     let name = lr.vec16().ok_or_else(bad)?;
+                    entries = entries.saturating_add(1);
+                    if name_type != 0 || entries > 1 {
+                        self.oddities.sni_list = true;
+                    }
+                    self.oddities.sni_empty |= name_type == 0 && name.is_empty();
+                    if name_type == 0 && (name.len() > 255 || name.contains(&0)) {
+                        self.oddities.sni_value = true;
+                    }
                     if name_type == 0 && self.sni.is_none() {
                         match std::str::from_utf8(name) {
                             Ok(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()) => {
@@ -333,6 +398,7 @@ impl ClientHelloInfo {
                 if !r.is_empty() {
                     return Err(bad());
                 }
+                self.oddities.empty_list |= list.is_empty();
                 self.supported_groups = u16_list(list)
                     .ok_or_else(bad)?
                     .into_iter()
@@ -351,6 +417,7 @@ impl ClientHelloInfo {
                 if !r.is_empty() {
                     return Err(bad());
                 }
+                self.oddities.empty_list |= list.is_empty();
                 let v: Vec<SignatureScheme> = u16_list(list)
                     .ok_or_else(bad)?
                     .into_iter()

@@ -26,6 +26,8 @@ pub(crate) enum Auth {
     Any,
     Rsa,
     Ecdsa,
+    /// Anonymous key exchange (`DH_anon`, `ECDH_anon`): no certificate, no signature.
+    Anon,
 }
 
 /// Bulk cipher.
@@ -226,6 +228,21 @@ static SUITES: &[SuiteInfo] = &[
     suite!(0x0067, Dhe, Rsa, Aes128Cbc, Sha256, Sha256, V12, V12),
     suite!(0x006b, Dhe, Rsa, Aes256Cbc, Sha256, Sha256, V12, V12),
     suite!(0x0016, Dhe, Rsa, TripleDesCbc, Sha1, Sha256, V10, V12),
+    // Anonymous (RFC 5246 A.5, RFC 8422 §5.1.4): offered by servers with a weak cipher list.
+    suite!(0x001b, Dhe, Anon, TripleDesCbc, Sha1, Sha256, V10, V12),
+    suite!(0x0034, Dhe, Anon, Aes128Cbc, Sha1, Sha256, V10, V12),
+    suite!(0x003a, Dhe, Anon, Aes256Cbc, Sha1, Sha256, V10, V12),
+    suite!(0x0046, Dhe, Anon, Camellia128Cbc, Sha1, Sha256, V10, V12),
+    suite!(0x0089, Dhe, Anon, Camellia256Cbc, Sha1, Sha256, V10, V12),
+    suite!(0x006c, Dhe, Anon, Aes128Cbc, Sha256, Sha256, V12, V12),
+    suite!(0x006d, Dhe, Anon, Aes256Cbc, Sha256, Sha256, V12, V12),
+    suite!(0x00a6, Dhe, Anon, Aes128Gcm, Aead, Sha256, V12, V12),
+    suite!(0x00a7, Dhe, Anon, Aes256Gcm, Aead, Sha384, V12, V12),
+    suite!(0x00bf, Dhe, Anon, Camellia128Cbc, Sha256, Sha256, V12, V12),
+    suite!(0x00c5, Dhe, Anon, Camellia256Cbc, Sha256, Sha256, V12, V12),
+    suite!(0xc017, Ecdhe, Anon, TripleDesCbc, Sha1, Sha256, V10, V12),
+    suite!(0xc018, Ecdhe, Anon, Aes128Cbc, Sha1, Sha256, V10, V12),
+    suite!(0xc019, Ecdhe, Anon, Aes256Cbc, Sha1, Sha256, V10, V12),
     // Static RSA
     suite!(0x009c, Rsa, Rsa, Aes128Gcm, Aead, Sha256, V12, V12),
     suite!(0x009d, Rsa, Rsa, Aes256Gcm, Aead, Sha384, V12, V12),

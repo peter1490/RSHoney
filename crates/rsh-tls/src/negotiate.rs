@@ -10,7 +10,7 @@ use crate::identity::{CertifiedKey, IdentityEntry, ServerIdentity};
 use crate::keys::KeyKind;
 use crate::persona::{
     ExtensionRule, MissingSignatureAlgorithms, MissingSupportedGroups, Preference, Reaction,
-    TlsPersona, UnofferedCurve, When,
+    SniAck, TlsPersona, UnofferedCurve, When,
 };
 use crate::suites::{self, Auth, Kx, SuiteInfo};
 use crate::{codes, kx};
@@ -168,6 +168,7 @@ fn common_groups_with(
     persona: &TlsPersona,
     ch: &ClientHelloInfo,
     usable: fn(u16) -> bool,
+    order: Preference,
 ) -> Vec<u16> {
     let ours: Vec<u16> = persona
         .groups
@@ -176,13 +177,30 @@ fn common_groups_with(
         .filter(|g| usable(*g))
         .collect();
     let theirs: Vec<u16> = ch.supported_groups.iter().map(|g| g.0).collect();
-    ordered_common(&ours, &theirs, persona.group_preference)
+    ordered_common(&ours, &theirs, order)
+}
+
+/// Whether the ServerHello (or EncryptedExtensions) acknowledges the client's `server_name`;
+/// `matched` says the name is one the identity carries.
+pub(crate) fn acknowledges_name(persona: &TlsPersona, ch: &ClientHelloInfo, matched: bool) -> bool {
+    let named = match persona.sni.ack {
+        SniAck::Matched => matched,
+        SniAck::Any => ch.sni.is_some(),
+    };
+    named || (persona.sni.ack_empty_name && ch.oddities.sni_empty)
+}
+
+/// Whose order decides among groups of equal standing.
+pub(crate) fn equal_order(persona: &TlsPersona) -> Preference {
+    persona
+        .equal_group_preference
+        .unwrap_or(persona.group_preference)
 }
 
 /// TLS 1.3 groups both sides support (elliptic curves, RFC 7919 groups and ML-KEM
 /// hybrids), in negotiation order.
 pub(crate) fn common_groups(persona: &TlsPersona, ch: &ClientHelloInfo) -> Vec<u16> {
-    common_groups_with(persona, ch, kx::is_implemented)
+    common_groups_with(persona, ch, kx::is_implemented, persona.group_preference)
 }
 
 /// TLS ≤ 1.2 ECDHE group. Without `supported_groups` the server may use any group
@@ -194,7 +212,9 @@ pub(crate) fn select_group_12(persona: &TlsPersona, ch: &ClientHelloInfo) -> Opt
         }
         return persona.groups.iter().map(|g| g.0).find(|g| kx::is_ec(*g));
     }
-    common_groups_with(persona, ch, kx::is_ec).first().copied()
+    common_groups_with(persona, ch, kx::is_ec, equal_order(persona))
+        .first()
+        .copied()
 }
 
 /// TLS ≤ 1.2 DHE parameters (RFC 7919 §4 when the persona negotiates finite-field groups).
@@ -204,7 +224,8 @@ pub(crate) fn select_dh_params(persona: &TlsPersona, ch: &ClientHelloInfo) -> Op
     if dhe.negotiate_ffdhe {
         let client_ff = ch.supported_groups.iter().any(|g| kx::in_ffdhe_range(g.0));
         if client_ff {
-            if let Some(g) = common_groups_with(persona, ch, kx::is_ffdhe).first() {
+            let common = common_groups_with(persona, ch, kx::is_ffdhe, equal_order(persona));
+            if let Some(g) = common.first() {
                 return kx::DhParams::named(*g);
             }
             if dhe.on_no_common_ffdhe == crate::persona::NoCommonFfdhe::SkipDhe {
@@ -287,10 +308,25 @@ pub(crate) fn select_suite_12<'i>(
         if !suite.usable_in(version) || suite.kx == Kx::Tls13 {
             continue;
         }
-        let Some(cert) = entry.key_of(suite.auth == Auth::Rsa) else {
+        // An anonymous suite authenticates nothing: any entry stands for "no certificate".
+        let anonymous = suite.auth == Auth::Anon;
+        let Some(cert) = (if anonymous {
+            entry.keys.first()
+        } else {
+            entry.key_of(suite.auth == Auth::Rsa)
+        }) else {
             continue;
         };
+        if persona.tls12_certificate_needs_signature
+            && !anonymous
+            && version >= 0x0303
+            && ch.has_extension(ext::SIGNATURE_ALGORITHMS)
+            && select_sig_12(persona, ch, cert, version).is_none()
+        {
+            continue;
+        }
         if persona.tls12_unoffered_ecdsa_curve == UnofferedCurve::Skip
+            && !anonymous
             && ch.has_extension(ext::SUPPORTED_GROUPS)
             && let Some(curve) = cert.key.curve()
             && !ch.supported_groups.iter().any(|g| g.0 == curve)
@@ -311,14 +347,15 @@ pub(crate) fn select_suite_12<'i>(
                 let Some(dh) = select_dh_params(persona, ch) else {
                     continue;
                 };
-                let Some(sig) = select_sig_12(persona, ch, cert, version) else {
+                let sig = select_sig_12(persona, ch, cert, version);
+                if sig.is_none() && !anonymous {
                     continue;
-                };
+                }
                 return Some(Choice12 {
                     suite,
                     cert,
                     group: dh.group,
-                    sig: Some(sig),
+                    sig: sig.filter(|_| !anonymous),
                     dh: Some(dh),
                 });
             }
@@ -326,14 +363,15 @@ pub(crate) fn select_suite_12<'i>(
                 let Some(group) = select_group_12(persona, ch) else {
                     continue;
                 };
-                let Some(sig) = select_sig_12(persona, ch, cert, version) else {
+                let sig = select_sig_12(persona, ch, cert, version);
+                if sig.is_none() && !anonymous {
                     continue;
-                };
+                }
                 return Some(Choice12 {
                     suite,
                     cert,
                     group: Some(group),
-                    sig: Some(sig),
+                    sig: sig.filter(|_| !anonymous),
                     dh: None,
                 });
             }

@@ -2,10 +2,12 @@
 reference: lab/refs/wordpress-7.2.0
 variant: a
 image: "built from lab/refs/_shared/wordpress/Dockerfile: Apache 2.4.71-1~deb13u1 on debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
-address: "127.0.0.1:18081"   # the lab gateway, byte for byte
-observed_at: "2026-12-23T21:09:07Z"
+address: "127.0.0.1:38081"   # a second copy of the reference (same image and configuration files) behind the lab's gateway script
+observed_at: "2026-12-24T07:10:29Z"
 tool: "rsh-lab 0.1.0"
-command: "rsh-lab tls --addr 127.0.0.1:18081 --sni www.northwind-trading.example --name wordpress-7.2.0 --lifetime-wait 400 --out profiles/tls/wordpress/7.2.0"
+command: "rsh-lab tls --addr 127.0.0.1:38081 --sni www.northwind-trading.example --name wordpress-7.2.0 --lifetime-wait 400 --out <directory>"   # its four files were then copied here
 platform: x86_64   # the capture of 2026-12-22 was taken on arm64
 changes_from_the_arm64_capture:   # besides what new probes added, and the lab's own certificate
   - "missing_signature_algorithms is refuse_handshake: a new probe shows static-RSA suites refused too"
+retake_of_2026-12-24:   # against the capture of 2026-12-23, on the same platform
+  - "only new probes add values (the strict section, rsa_pkcs1_sha224); nothing observed before reads otherwise"

@@ -11,7 +11,7 @@ use crate::hello::ClientHelloInfo;
 use crate::identity::ServerIdentity;
 use crate::kx;
 use crate::negotiate as neg;
-use crate::persona::{CompatCcs, ExtensionRule, Preference, Reaction, SniAck, TlsPersona, When};
+use crate::persona::{CompatCcs, ExtensionRule, Preference, Reaction, TlsPersona, When};
 use crate::psk;
 use crate::record::{AeadKey, Cipher, DirState};
 use crate::server::{Established, Tls13Keys};
@@ -112,6 +112,9 @@ enum GroupDecision {
 }
 
 fn decide_group(persona: &TlsPersona, ch: &ClientHelloInfo) -> GroupDecision {
+    if !persona.group_tuples.is_empty() {
+        return decide_by_tuples(persona, ch);
+    }
     let common = neg::common_groups(persona, ch);
     let shares: Vec<u16> = ch.key_shares.iter().map(|k| k.group.0).collect();
     let Some(best) = common.first().copied() else {
@@ -134,6 +137,43 @@ fn decide_group(persona: &TlsPersona, ch: &ClientHelloInfo) -> GroupDecision {
     } else {
         GroupDecision::None
     }
+}
+
+/// `group_tuples`: a usable share of the best tuple that holds a group the client lists, or a
+/// retry for one of that tuple.
+fn decide_by_tuples(persona: &TlsPersona, ch: &ClientHelloInfo) -> GroupDecision {
+    let usable = |g: u16| persona.groups.iter().any(|p| p.0 == g) && kx::is_implemented(g);
+    let mut tuples: Vec<Vec<u16>> = persona
+        .group_tuples
+        .iter()
+        .map(|t| t.iter().map(|g| g.0).filter(|g| usable(*g)).collect())
+        .collect();
+    tuples.extend(
+        persona
+            .groups
+            .iter()
+            .filter(|g| usable(g.0) && !persona.group_tuples.iter().any(|t| t.contains(g)))
+            .map(|g| vec![g.0]),
+    );
+    let listed: Vec<u16> = ch.supported_groups.iter().map(|g| g.0).collect();
+    let shares: Vec<u16> = ch.key_shares.iter().map(|k| k.group.0).collect();
+    let order = neg::equal_order(persona);
+    for tuple in &tuples {
+        let candidates = neg::ordered_common(tuple, &listed, order);
+        let Some(best) = candidates.first().copied() else {
+            continue;
+        };
+        let shared = match order {
+            Preference::Server => candidates.iter().copied().find(|g| shares.contains(g)),
+            Preference::Client => shares.iter().copied().find(|g| candidates.contains(g)),
+        };
+        match shared {
+            Some(g) => return GroupDecision::Share(g),
+            None if persona.hello_retry.enabled => return GroupDecision::Retry(best),
+            None => {}
+        }
+    }
+    GroupDecision::None
 }
 
 fn missing(persona: &TlsPersona, t: u16) -> Fail {
@@ -323,13 +363,8 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
                 }
             };
             let record_version = conn.client_record_version.unwrap_or(0x0301);
-            let ch2 = ClientHelloInfo::parse(raw2.get(4..).unwrap_or(&[]), record_version)
-                .map_err(|reason| {
-                    Fail::react(
-                        TlsErrorKind::MalformedHello { reason },
-                        &persona.reactions.malformed_hello,
-                    )
-                })?;
+            let ch2 =
+                crate::server::parse_hello(persona, raw2.get(4..).unwrap_or(&[]), record_version)?;
             conn.early_data_budget = 0;
             conn.client_hello = Some(Box::new(ch2.clone()));
             conn.client_hello_raw = Some(raw2.clone());
@@ -485,15 +520,14 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
     let ee_exts = neg::build_extensions(ee_rules, &ch, |rule| {
         let data = rule.data.clone();
         match rule.ext_type.0 {
-            ext::SERVER_NAME => {
-                let ack = match persona.sni.ack {
-                    SniAck::Matched => sni_matched,
-                    SniAck::Any => ch.sni.is_some(),
-                };
-                ack.then(Vec::new)
-            }
+            ext::SERVER_NAME => neg::acknowledges_name(persona, &ch, sni_matched).then(Vec::new),
             ext::ALPN => alpn.as_deref().map(neg::alpn_body),
-            ext::SUPPORTED_GROUPS => Some(data.unwrap_or_else(|| neg::groups_body(persona))),
+            ext::SUPPORTED_GROUPS => {
+                let body = data.unwrap_or_else(|| neg::groups_body(persona));
+                // The list's first entry follows its two-byte length.
+                let preferred = body.get(2..4) == Some(&group.to_be_bytes()[..]);
+                (!(preferred && persona.omit_supported_groups_if_preferred)).then_some(body)
+            }
             ext::MAX_FRAGMENT_LENGTH => mfl.map(|c| vec![c]),
             ext::RECORD_SIZE_LIMIT => {
                 if rule.when == When::IfOffered && rsl.is_none() {

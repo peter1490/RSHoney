@@ -91,6 +91,8 @@ fixtures in `tests/fixtures/` are worked examples.
 |---|---|
 | `versions`, `cipher_suites`, `groups`, `signature_schemes` | What is accepted, in server preference order |
 | `cipher_preference`, `group_preference`, `signature_preference` | `server` or `client` order wins |
+| `group_tuples`, `equal_group_preference` | TLS 1.3 groups of equal standing, best tuple first (OpenSSL 3.5). A usable share is taken from the first tuple holding a group the client lists, else a retry asks for one of that tuple. `equal_group_preference` (unset: `group_preference`) says whose order decides within a tuple, and for the TLS ≤ 1.2 ECDHE curve. No tuples: every group stands alone |
+| `tls12_certificate_needs_signature` | TLS ≤ 1.2: a certificate whose key no offered `signature_algorithms` entry fits serves no suite, static RSA included (off) |
 | `tls13_without_common_suite` | Client offers 1.3 but no common 1.3 suite: `fail` or `next_version` |
 | `tls12_missing_signature_algorithms` | `assume_sha1` (RFC 5246), `first_supported`, `refuse` (suites that sign are passed over; static RSA still serves), `refuse_handshake` (nothing serves; `no_common_signature`) |
 | `tls12_missing_supported_groups` | A TLS ≤ 1.2 hello without `supported_groups`: `any_group` (default: the persona's first curve) or `no_ecdhe` |
@@ -102,13 +104,13 @@ fixtures in `tests/fixtures/` are worked examples.
 | `server_hello.random` | `random` or `unix_time_prefix` |
 | `server_hello.session_id`, `session_id_with_ticket` | `{mode: random, length}`, `empty`, `echo` |
 | `server_hello.empty_extensions_block` | `omit` or `empty` (`00 00`) |
-| `encrypted_extensions` | TLS 1.3 EncryptedExtensions set and order |
+| `encrypted_extensions`, `omit_supported_groups_if_preferred` | TLS 1.3 EncryptedExtensions set and order; the flag leaves `supported_groups` out when the negotiated group is the first of the list that would be sent (off) |
 | `hello_retry` | `enabled`, `prefer_server_group`, `cookie_len`, HRR extension order |
 | `alpn` | `protocols`, `preference`, `on_no_overlap` (reaction or `continue`), `fallback` (answered when the client offers none of `protocols`, although it was not offered; `on_no_overlap` must be `continue`), `before_hello_retry` (`on_no_overlap` applies before a HelloRetryRequest; default off: after the retry) |
-| `sni` | `on_unknown` (reaction or `continue`), `ack: matched\|any` |
+| `sni` | `on_unknown` (reaction or `continue`), `ack: matched\|any`, `ack_empty_name` (acknowledge a host name of no bytes; off) |
 | `sessions` | TLS 1.2 tickets and lifetime hint; TLS 1.3 ticket count, lifetime, nonce length; `ticket_len` (both versions), `tls12_ticket_len` (TLS ≤ 1.2; unset: `ticket_len`), `ticket_key_name_len` (0–32, default 0: the leading bytes that are one value for all of this server's tickets, derived from its default private key; OpenSSL's are 16). A ticket needs 16 random bytes after the name. Resumption needs a `SessionCache` from the caller. TLS 1.2: `tls12_session_id_resumption`, `tls12_ticket_resumption`, `tls12_renew_ticket_on_resumption`, `tls12_session_lifetime` (s, 0 = until evicted), `ems_mismatch` (RFC 7627 §5.3: `continue` = full handshake, or a reaction), `tls12_resume_under_other_name` (off); needs the same version and an offered suite. TLS 1.3 (see below): `tls13_psk_resumption` (off), `tls13_ticket_use: reusable\|single_use`, `tls13_ticket_age_tolerance_ms` (unset: the client's reported age is not compared), `tls13_ticket_count_on_resumption` (unset: `tls13_ticket_count`), `tls13_session_lifetime` (s from the full handshake; unset: the ticket lifetime; 0: no total), `tls13_resume_under_other_name` (off) |
 | `encrypted_extensions_resumption` | EncryptedExtensions of a resumed TLS 1.3 handshake (unset: `encrypted_extensions`) |
-| `records` | `max_fragment`, `handshake_fragment`, `coalesce_handshake`, `single_write_flight`, `initial_record_version`, `gcm_explicit_nonce: sequence\|random`, `tls13_compat_ccs: never\|always\|if_client_session_id`. `initial_record_version: {mode: negotiated\|client_record\|fixed\|client_hello}` (`client_hello`: the negotiated version, before that the hello's, before a hello the record's) |
+| `records` | `max_fragment`, `handshake_fragment`, `coalesce_handshake`, `single_write_flight`, `initial_record_version`, `gcm_explicit_nonce: sequence\|random`, `tls13_compat_ccs: never\|always\|if_client_session_id`. `initial_record_version: {mode: negotiated\|client_record\|fixed\|client_hello}` (`client_hello`: the negotiated version, before that the hello's, before a hello the record's), `first_ccs_alert_version`, `unread_hello_alert_version` (under `client_hello`: an alert about a first message whose hello was never read; unset: the record's) |
 | `downgrade` | `sentinel` (RFC 8446 DOWNGRD), `honor_fallback_scsv` |
 | `post_handshake` | `client_renegotiation: refuse\|secure\|any` (TLS ≤ 1.2; `secure` needs the RFC 5746 binding of the previous handshake), `renegotiation` (reaction when refused; default warning `no_renegotiation`), `hello_request: {after_client_bytes}` (server-initiated renegotiation, see below), `heartbeat: ignore\|respond`, `reply_close_notify` |
 | `reactions.*` | For each abnormal condition (`not_tls`, `sslv2_hello`, `malformed_hello`, `unsupported_version`, `no_common_cipher`, `no_common_group`, `no_common_signature`, `no_null_compression`, `inappropriate_fallback`, `missing_extension`, `renegotiation_info_mismatch` (RFC 5746 binding wrong or SCSV in a renegotiation; default `handshake_failure`), `unexpected_message`, `bad_record`, `record_overflow`, `bad_record_mac`, `bad_key_exchange`, `bad_finished`, `bad_psk` (default `illegal_parameter`), `bad_psk_binder` (default `decrypt_error`), `unimplemented`, `timeout`): `{action: alert, level, description, linger_ms, then_text}`, `{action: close}`, `{action: hang, max_ms}` or `{action: continue}`. `then_text` (at most 16 KiB, `{http_date}` replaced) is written in the clear after a fatal alert that ends a handshake, as vsftpd writes its `500 OOPS` line. More conditions, unset by default, are under "Reactions that are unset by default" |
@@ -123,6 +125,8 @@ and `supported_groups` are computed. `renegotiation_info` carries the RFC 5746 b
 sends the rule's `data`, else the certificate's `sct_list`; in TLS 1.3 an
 `encrypted_extensions` rule for it (or for `status_request`) puts it in the leaf
 CertificateEntry, in rule order. Any other type is sent with the rule's `data`.
+A `max_fragment_length` or `record_size_limit` that the server's extension list acknowledges
+bounds its handshake records as well as its application data (a long Certificate is split).
 `validate()` refuses types whose behaviour the engine would only pretend to have
 (`encrypt_then_mac`, `early_data`, NPN, and `pre_shared_key` anywhere but where TLS 1.3
 resumption needs it). It warns about versions, suites, groups and schemes it will skip.
@@ -152,6 +156,21 @@ The last column is what OpenSSL did, at its default security level, in the compa
 | `ssl3_hello` | A hello offering at most SSL 3.0 | `unsupported_version` | 3.5: alert 40 (other refused versions: 70) |
 | `unlisted_key_share` | A TLS 1.3 `key_share` for a group the hello does not list, before or after a usable one (the refusal applies to either) | ignored | 3.5: alert 47 (the lab's references) |
 | `peer_alert` | List of `{descriptions: [..], reaction}`: what an alert the client sends during the handshake draws; the first rule naming it wins | closes | closes; vsftpd writes a line |
+| `pre_ssl3_hello` | A hello of a version below SSL 3.0 | `unsupported_version` | 3.5: as configured by the product |
+| `invalid_max_fragment_length` | A `max_fragment_length` code outside 1–4 | ignored | 3.5: alert 47 (the lab's references) |
+| `first_byte` | `{tls: [22], tls_high_bit, not_a_record, high_bit}`: who reads a connection, by its first byte. Another byte makes it a plain one, record header or not; a TLS-like start that is no record gets `not_a_record` (`high_bit` where the top bit is set and it differs) | record headers and SSL 2.0 hellos are TLS | nginx looks at this byte |
+| `http_methods` | `{prefixed: [..], any}`: plain requests by method, after `not_tls_prefixed`; `any` is a method, a space and a path | `not_tls` | products differ |
+| `duplicate_extension`, `duplicate_unknown_extension` | A known type twice; a type the engine does not read twice (`continue`: accepted) | `malformed_hello` | alert 50; accepted |
+| `trailing_hello_bytes` | Bytes after the extensions inside the hello | ignored | alert 50 |
+| `empty_extension_list` | An empty `supported_groups`, `signature_algorithms` or ALPN list | read as absent (ALPN: `malformed_hello`) | alert 50 |
+| `server_name_list`, `server_name_value` | A name of another type or two names; a NUL byte or more than 255 bytes | first name counts; unknown name | alerts 47 or 50, 112 |
+| `oversized_message` | A handshake header declaring more than `limits.max_handshake_message` | `bad_record` | alert 47 |
+| `malformed_alert`, `unknown_alert_level` | An alert not two bytes long; a level other than 1 or 2 | `bad_record`; read as fatal | alerts 50, 47 |
+| `record_version_change` | TLS ≤ 1.2: a record of another version than the negotiated one | accepted (a major version other than 3: `bad_record`) | alert 70 |
+
+With `sessions.tls13_psk_resumption`, a pre-shared key offered without
+`psk_key_exchange_modes`, or not as the last extension, is refused before any
+HelloRetryRequest.
 
 `ChangeCipherSpec`, Finished and record faults of TLS ≤ 1.2 that OpenSSL answers as the
 engine always did (a second CCS: alert 10, a CCS value 2: alert 10) need no field.
@@ -264,6 +283,8 @@ it shows that the server does what we read the RFC to say, not that a real clien
 | TLS 1.2 ECDHE-RSA/ECDSA with AES-GCM, ChaCha20, AES-CBC SHA/SHA256/SHA384; EMS; tickets | Implemented | rustls, OpenSSL, curl |
 | TLS 1.2 static-RSA (AES-GCM, AES-CBC) | Implemented, with a Bleichenbacher-safe premaster fallback | OpenSSL |
 | TLS 1.0/1.1 CBC (chained IV in 1.0, explicit IV in 1.1), MD5+SHA-1 PRF and signatures | Implemented | OpenSSL (`@SECLEVEL=0`) |
+| Anonymous suites `TLS_DH_anon_*` (with `dhe`) and `TLS_ECDH_anon_*`: no Certificate, an unsigned ServerKeyExchange | Implemented (only when a persona lists them) | `rsh-lab tls` against Postfix, which accepts them; scripted |
+| SHA-224 signatures (`rsa_pkcs1_sha224`, `ecdsa_sha224`), TLS 1.2 | Implemented | OpenSSL 3.0.13 `s_client -sigalgs` (both key types); scripted |
 | 3DES suites (`000a`, `c008`, `c012`, `0016`) | Implemented | Record protection: known answers computed with Python `hmac` and `openssl enc -des-ede3-cbc`. Negotiation on TLS 1.0–1.2: scripted only. **No independent TLS client here offers 3DES.** |
 | AES-CCM and CCM-8 (`c09c`–`c0a3`, `c0ac`–`c0af`; TLS 1.3 `1304`, `1305`), ARIA-GCM (`c050`–`c053`, `c05c`, `c05d`, `c060`, `c061`), Camellia-CBC (`0041`, `0045`, `0084`, `0088`, `00ba`, `00be`, `00c0`, `00c4`, `c072`, `c073`, `c076`, `c077`) | Implemented | Every one completes a handshake and echoes data with `s_client` of OpenSSL 3.0.13 and 3.5.9 (the SHA-1 Camellia suites in TLS 1.0/1.1 too); NIST SP 800-38C example 3 (CCM-8), RFC 3713 (Camellia) and RFC 5794 (ARIA) vectors |
 | Groups x448 and secp521r1, TLS 1.2 ECDHE and TLS 1.3, also after HRR | Implemented | OpenSSL 3.0.13 and 3.5.9; RFC 7748 vectors |
@@ -283,8 +304,8 @@ it shows that the server does what we read the RFC to say, not that a real clien
 | What the lab's references do around a handshake (text after alerts, answers to the client's alerts, unlisted key shares, SSL 3.0 hellos, ALPN quirks, time limits) | Implemented (persona) | `rsh-lab tls` against seven references; `src/fidelity_tests.rs` |
 | DHE-DSS, SSLv2 and SSLv3 as protocols, SEED, IDEA, RC4, PSK and SRP suites, brainpool groups, Ed25519/RSA-PSS certificates, `psk_ke` and external PSKs, 0-RTT, client certificates, encrypt-then-MAC | **Refused.** Skipped at selection with a validation warning (suites, groups, schemes), rejected by validation (extensions), or ignored in favour of a full handshake (PSKs). Never accepted by accident. | — |
 
-Tests (`cargo test`, 219 in all): unit, known-answer, scripted scenario and reaction tests
-and the comparisons with OpenSSL (133), rustls interop (14), OpenSSL/curl interop (9 basic,
+Tests (`cargo test`, 238 in all): unit, known-answer, scripted scenario and reaction tests
+and the comparisons with OpenSSL (152), rustls interop (14), OpenSSL/curl interop (9 basic,
 21 features, 4 algorithms), Node interop (5), JARM-style determinism and persona reflection
 (8), certificate factory (8), and hostile input (17, including proptest over arbitrary and
 mutated hellos and records, flood and size limits, timeout and hang caps). The OpenSSL, curl
@@ -337,20 +358,21 @@ clients.
 
 ## Differences from the lab's references
 
-`rsh-lab tls` observed each reference on 23 December 2026, compiled a persona from what it saw,
-served it with this engine under a certificate of the captured one's shape, observed that the
-same way and compared (`profiles/tls/*/*/check.json`). For nginx 1.30.9, nginx 1.28.3, Apache
-2.4.72, WordPress 7.2.0 (Apache 2.4.71), vsftpd 3.0.5, Postfix 3.10.13 and OpenLDAP 2.6.10
-**nothing observed differs** besides the certificate's own key and values. That covers the ten
-hellos of JARM (each persona's JARM is its reference's), what follows an alert of either side,
-and the handshake's time limits.
+`rsh-lab tls` observed each reference (on 24 December 2026), compiled a persona from what it
+saw, served it with this engine under a certificate of the captured one's shape, observed that
+the same way and compared (`profiles/tls/*/*/check.json`). For nginx 1.30.9, nginx 1.28.3,
+Apache 2.4.72, WordPress 7.2.0 (Apache 2.4.71), Postfix 3.10.13 and OpenLDAP 2.6.10 **nothing
+observed differs** besides the certificate's own key and values; vsftpd 3.0.5 differs in one
+field, the `CertificateRequest` it sends. That covers the ten hellos of JARM (each persona's
+JARM is its reference's), what follows an alert of either side, and the handshake's time
+limits.
 
 What the references do that needed a persona field:
 
 | Behaviour | Field | Who |
 |---|---|---|
 | A key share for a group not listed: alert 47 | `reactions.unlisted_key_share` | all (OpenSSL 3.5) |
-| SSL 3.0 hello: alert 40, other refused versions: alert 70 | `reactions.ssl3_hello` | all but Postfix, which refuses no other version and so needs only `unsupported_version` |
+| SSL 3.0 hello: alert 40, other refused versions: alert 70 | `reactions.ssl3_hello` | all but Postfix |
 | No `ftp` offered: refused before any retry | `alpn.before_hello_retry` | vsftpd, nginx |
 | `http/1.1` answered although not offered | `alpn.fallback` | Apache, WordPress |
 | `500 OOPS: …` in clear after a fatal alert | `then_text` | vsftpd |
@@ -358,8 +380,15 @@ What the references do that needed a persona field:
 | First record of unknown type, a later one | `reactions.first_record_unknown_type`, `unknown_record_type` | all |
 | Hello without an extensions block, or an empty one: alert 40 | `reactions.hello_without_extensions`, `hello_empty_extensions_block` | all but Postfix, which serves it |
 | Static RSA without `signature_algorithms` refused too | `tls12_missing_signature_algorithms: refuse_handshake` | nginx, Apache, WordPress, OpenLDAP |
-| SSL 2.0 framed hello answered with a TLS 1.0 ServerHello | `reactions.sslv2_hello: continue` | Postfix |
-| TLS 1.2 ticket shorter than the 1.3 one, both starting with the server's 16-byte key name | `sessions.tls12_ticket_len`, `ticket_key_name_len: 16` | all but WordPress, which keeps sessions in a cache (32-byte TLS 1.3 tickets, none in TLS 1.2) |
+| SSL 2.0 framed hello answered with a ServerHello | `reactions.sslv2_hello: continue` | Postfix (and, for a version 1.2 hello, the others) |
+| TLS 1.2 ticket shorter than the 1.3 one, both starting with the server's 16-byte key name | `sessions.tls12_ticket_len`, `ticket_key_name_len: 16` | all but WordPress, which keeps sessions in a cache |
+| `max_fragment_length` splits the handshake records and is echoed in EncryptedExtensions | engine; `reactions.invalid_max_fragment_length` | all |
+| `supported_groups` in EncryptedExtensions only when the chosen group is not the preferred one | `omit_supported_groups_if_preferred` | all |
+| Groups chosen by tuple, within one by the client's shares or the server's order | `group_tuples`, `equal_group_preference` | all but vsftpd (one curve) |
+| Which alert record version a broken first message gets | `records.initial_record_version`, `first_ccs_alert_version`, `unread_hello_alert_version` | all |
+| Who reads a connection (nginx: by the first byte), and plain requests by method | `reactions.first_byte`, `http_methods` | nginx, Apache |
+
+Which of these a persona carries is in its `persona.yaml`, and why in its `provenance.json`.
 
 Time limits measured (seconds until the server closed; the observer waits at most 400):
 
@@ -373,30 +402,34 @@ Time limits measured (seconds until the server closed; the observer waits at mos
 | OpenLDAP 2.6.10 (after StartTLS) | still open | still open | still open | none |
 
 Where a client was not closed, `limits.handshake_timeout_ms` is 460000 (the wait and a margin):
-the real bound, if any, is not known.
+the real bound, if any, is not known. A decoy that serves these personas holds such an
+unfinished handshake that long, so it needs a limit on concurrent connections.
 
-What the observation does **not** ask, and is known to differ:
+Known to differ, from a wider set of hellos and first bytes than the observer's (not part of
+`check.json`):
 
 - **Certificate requests.** vsftpd (Debian's default `ssl_request_cert=YES`) sends a
   `CertificateRequest` in its flight (certificate types 1, 2 and 64, no CA names). The engine
-  cannot send one and `check.json` does not compare it: a client that completes a handshake
-  with vsftpd can tell.
-- **Group choice among several key shares.** OpenSSL 3.5 takes groups in tuples
-  (`X25519MLKEM768`; `x25519` and `secp256r1`; …) and within a tuple nginx follows the order
-  of the client's shares: shares `[secp256r1, x25519]` get `secp256r1`. A persona has one list
-  in one order.
-- **`CONNECT` on nginx** is answered `405 Not Allowed`; the persona answers it with the 400
-  page it gives other requests (the methods are asked only where a request is told from other
-  bytes: nginx answers both with a 400).
+  cannot send one: `check.json` lists `strict.certificate_requested`, and a client that
+  completes a handshake with vsftpd can tell.
+- **nginx waits for a whole request line** before it answers a plain request; this engine
+  answers once the method and the start of the target have arrived. So a request cut off by
+  end of stream, or empty lines alone, get a page here and nothing from nginx.
+- **Data sent behind the first hello**, before the server's flight, is judged here as the
+  client's next record; Postfix closes (or waits) without an alert, and so does nginx for an
+  over-long record.
+- vsftpd's `500 OOPS` line quotes OpenSSL's reason, one per condition. A persona has one text
+  per reaction field, so a condition that shares a field with another (say `bad extension`
+  against `length mismatch`) carries that one's words.
 - vsftpd writes a second `500 OOPS` line on some connections and not others (two processes
   write); the persona writes the first.
+- **End of stream during the handshake**: vsftpd answers a half-closed connection with alert
+  50 and a `500 OOPS` line (`unexpected eof while reading`); this engine closes. The other six
+  close.
 - Bytes of a ticket depend on what the session holds (SNI, ALPN, client certificate); a
   persona has one length per version.
-- With OpenSSL 3.0.13, a ChangeCipherSpec sent before any hello is refused with record
-  version `0303`; ours carries the record's.
-- The reactions the observer does not probe (the table under "Reactions that are unset by
-  default", `tls12_missing_supported_groups`, `tls12_unoffered_ecdsa_curve`,
-  `records.initial_record_version`) were measured against `s_server`, not against these seven.
+- What the observer does not ask about (`tls12_unoffered_ecdsa_curve`, renegotiation and
+  heartbeats) was measured against `s_server`, not against these seven.
 
 ## Known gaps and follow-ups
 
@@ -409,8 +442,7 @@ What the observation does **not** ask, and is known to differ:
   interleaves with it, as RFC 5246 allows.
 - `rsh-lab tls` compares JARM with `rsh-fingerprint`'s own implementation of its hellos; the
   published JARM, JA4S and ja3 tools have not been run against reference and decoy.
-- No `CertificateRequest`, and no choice of a group by tuples as OpenSSL 3.5 makes it (both
-  described under "Differences from the lab's references").
+- No `CertificateRequest` (described under "Differences from the lab's references").
 - 3DES has no independent interop test on this machine.
 - CBC decryption checks padding and MAC with uniform errors but is not Lucky13
   constant-time. Acceptable for a decoy, noted for completeness.

@@ -1,7 +1,7 @@
 {
   "schema": "rsh-lab/tls-observation@1",
   "tool": "rsh-lab 0.1.0",
-  "observed_at": "2026-12-23T20:51:27Z",
+  "observed_at": "2026-12-24T06:14:03Z",
   "sni": "ftp.northwind-trading.example",
   "starttls": "ftp",
   "versions": [
@@ -34,7 +34,8 @@
       "rsa_pss_rsae_sha512",
       "rsa_pkcs1_sha256",
       "rsa_pkcs1_sha384",
-      "rsa_pkcs1_sha512"
+      "rsa_pkcs1_sha512",
+      "rsa_pkcs1_sha224"
     ],
     "preference": "client"
   },
@@ -371,7 +372,7 @@
     "45": {
       "kind": "other",
       "start": "500 OOPS: error:0A000415:SSL routines::ssl/tls alert certificate",
-      "data": "353030204f4f50533a206572726f723a30413030303431353a53534c20726f7574696e65733a3a73736c2f746c7320616c65727420636572746966696361746520657870697265640d0a"
+      "data": "353030204f4f50533a206572726f723a30413030303431353a53534c20726f7574696e65733a3a73736c2f746c7320616c65727420636572746966696361746520657870697265640d0a353030204f4f50533a20"
     },
     "46": {
       "kind": "other",
@@ -401,7 +402,7 @@
     "90": {
       "kind": "other",
       "start": "500 OOPS: error:0A000442:SSL routines::tlsv1 alert user cancelle",
-      "data": "353030204f4f50533a206572726f723a30413030303434323a53534c20726f7574696e65733a3a746c73763120616c65727420757365722063616e63656c6c65640d0a"
+      "data": "353030204f4f50533a206572726f723a30413030303434323a53534c20726f7574696e65733a3a746c73763120616c65727420757365722063616e63656c6c65640d0a353030204f4f50533a20"
     }
   },
   "timeouts": {
@@ -430,5 +431,236 @@
         "data": "353030204f4f50533a206572726f723a30303030303030303a6c69622830293a3a726561736f6e2830290d0a"
       }
     }
+  },
+  "strict": {
+    "replies": {
+      "method_put": {
+        "kind": "other",
+        "start": "500 OOPS: error:0A00009C:SSL routines::http request\\r\\n",
+        "data": "353030204f4f50533a206572726f723a30413030303039433a53534c20726f7574696e65733a3a6874747020726571756573740d0a"
+      },
+      "method_delete": {
+        "kind": "other",
+        "start": "500 OOPS: error:0A00009C:SSL routines::http request\\r\\n",
+        "data": "353030204f4f50533a206572726f723a30413030303039433a53534c20726f7574696e65733a3a6874747020726571756573740d0a"
+      },
+      "method_patch": {
+        "kind": "other",
+        "start": "500 OOPS: error:0A00009C:SSL routines::http request\\r\\n",
+        "data": "353030204f4f50533a206572726f723a30413030303039433a53534c20726f7574696e65733a3a6874747020726571756573740d0a"
+      },
+      "method_propfind": {
+        "kind": "other",
+        "start": "500 OOPS: error:0A00010B:SSL routines::wrong version number\\r\\n",
+        "data": "353030204f4f50533a206572726f723a30413030303130423a53534c20726f7574696e65733a3a77726f6e672076657273696f6e206e756d6265720d0a"
+      },
+      "method_trace": {
+        "kind": "other",
+        "start": "500 OOPS: error:0A00009C:SSL routines::http request\\r\\n",
+        "data": "353030204f4f50533a206572726f723a30413030303039433a53534c20726f7574696e65733a3a6874747020726571756573740d0a"
+      },
+      "method_connect": {
+        "kind": "other",
+        "start": "500 OOPS: error:0A00009B:SSL routines::https proxy request\\r\\n",
+        "data": "353030204f4f50533a206572726f723a30413030303039423a53534c20726f7574696e65733a3a68747470732070726f787920726571756573740d0a"
+      },
+      "first_broken_handshake": {
+        "kind": "other",
+        "start": "500 OOPS: error:0A00010B:SSL routines::wrong version number\\r\\n",
+        "data": "353030204f4f50533a206572726f723a30413030303130423a53534c20726f7574696e65733a3a77726f6e672076657273696f6e206e756d6265720d0a"
+      },
+      "first_high_bytes": {
+        "kind": "other",
+        "start": "500 OOPS: error:0A00010B:SSL routines::wrong version number\\r\\n",
+        "data": "353030204f4f50533a206572726f723a30413030303130423a53534c20726f7574696e65733a3a77726f6e672076657273696f6e206e756d6265720d0a"
+      },
+      "first_heartbeat": {
+        "kind": "alert",
+        "level": 2,
+        "description": 10
+      },
+      "first_ccs": {
+        "kind": "alert",
+        "level": 2,
+        "description": 10
+      },
+      "first_application_data": {
+        "kind": "alert",
+        "level": 2,
+        "description": 10
+      },
+      "oversized_message": {
+        "kind": "alert",
+        "level": 2,
+        "description": 47
+      },
+      "duplicate_extension": {
+        "kind": "alert",
+        "level": 2,
+        "description": 47
+      },
+      "duplicate_unknown_extension": {
+        "kind": "hello",
+        "version": "tls1.2"
+      },
+      "empty_extension_list": {
+        "kind": "alert",
+        "level": 2,
+        "description": 50
+      },
+      "server_name_other_type": {
+        "kind": "alert",
+        "level": 2,
+        "description": 50
+      },
+      "server_name_twice": {
+        "kind": "alert",
+        "level": 2,
+        "description": 50
+      },
+      "server_name_nul": {
+        "kind": "alert",
+        "level": 2,
+        "description": 112
+      },
+      "server_name_long": {
+        "kind": "alert",
+        "level": 2,
+        "description": 112
+      },
+      "trailing_hello_bytes": {
+        "kind": "alert",
+        "level": 2,
+        "description": 50
+      },
+      "bogus_version": {
+        "kind": "alert",
+        "level": 2,
+        "description": 70
+      },
+      "refused_suites": {
+        "kind": "alert",
+        "level": 2,
+        "description": 40
+      },
+      "no_supported_groups": {
+        "kind": "alert",
+        "level": 2,
+        "description": 40
+      },
+      "sslv2_hello_12": {
+        "kind": "alert",
+        "level": 2,
+        "description": 40
+      },
+      "invalid_max_fragment_length": {
+        "kind": "alert",
+        "level": 2,
+        "description": 47
+      },
+      "alert_short": {
+        "kind": "alert",
+        "level": 2,
+        "description": 10
+      },
+      "alert_unknown_level": {
+        "kind": "alert",
+        "level": 2,
+        "description": 47
+      },
+      "record_version_change": {
+        "kind": "alert",
+        "level": 2,
+        "description": 70
+      },
+      "tls13_two_ccs": {
+        "kind": "silent"
+      },
+      "tls13_plain_alert": {
+        "kind": "other",
+        "start": "500 OOPS: error:0A000418:SSL routines::tlsv1 alert unknown ca\\r\\n",
+        "data": "353030204f4f50533a206572726f723a30413030303431383a53534c20726f7574696e65733a3a746c73763120616c65727420756e6b6e6f776e2063610d0a"
+      },
+      "bad_key_share": {
+        "kind": "alert",
+        "level": 2,
+        "description": 47
+      }
+    },
+    "alert_versions": {
+      "first_heartbeat": 771,
+      "first_ccs": 771,
+      "first_application_data": 770,
+      "oversized_message": 771,
+      "duplicate_extension": 771,
+      "empty_extension_list": 771,
+      "server_name_other_type": 771,
+      "server_name_twice": 771,
+      "server_name_nul": 771,
+      "server_name_long": 771,
+      "trailing_hello_bytes": 771,
+      "bogus_version": 512,
+      "refused_suites": 771,
+      "no_supported_groups": 771,
+      "sslv2_hello_12": 771,
+      "invalid_max_fragment_length": 771,
+      "alert_short": 771,
+      "alert_unknown_level": 771,
+      "record_version_change": 771,
+      "bad_key_share": 771
+    },
+    "trailers": {
+      "first_heartbeat": "500 OOPS: error:0A0000F4:SSL routines::unexpected message\r\n",
+      "first_ccs": "500 OOPS: error:0A0000F4:SSL routines::unexpected message\r\n",
+      "first_application_data": "500 OOPS: error:0A0000F4:SSL routines::unexpected message\r\n",
+      "oversized_message": "500 OOPS: error:0A000098:SSL routines::excessive message size\r\n",
+      "duplicate_extension": "500 OOPS: error:0A00006E:SSL routines::bad extension\r\n",
+      "empty_extension_list": "500 OOPS: error:0A00006E:SSL routines::bad extension\r\n",
+      "server_name_other_type": "500 OOPS: error:0A00006E:SSL routines::bad extension\r\n",
+      "server_name_twice": "500 OOPS: error:0A00006E:SSL routines::bad extension\r\n",
+      "server_name_nul": "500 OOPS: error:0A00006E:SSL routines::bad extension\r\n",
+      "server_name_long": "500 OOPS: error:0A00006E:SSL routines::bad extension\r\n",
+      "trailing_hello_bytes": "500 OOPS: error:0A00009F:SSL routines::length mismatch\r\n",
+      "bogus_version": "500 OOPS: error:0A00018C:SSL routines::version too low\r\n",
+      "refused_suites": "500 OOPS: error:0A0000C1:SSL routines::no shared cipher\r\n",
+      "no_supported_groups": "500 OOPS: error:0A0000C1:SSL routines::no shared cipher\r\n",
+      "sslv2_hello_12": "500 OOPS: error:0A0000C1:SSL routines::no shared cipher\r\n",
+      "invalid_max_fragment_length": "500 OOPS: error:0A0000E8:SSL routines::ssl3 ext invalid max fragment length\r\n",
+      "alert_short": "500 OOPS: error:0A0000CD:SSL routines::invalid alert\r\n",
+      "alert_unknown_level": "500 OOPS: error:0A0000F6:SSL routines::unknown alert type\r\n",
+      "record_version_change": "500 OOPS: error:0A00010B:SSL routines::wrong version number\r\n",
+      "bad_key_share": "500 OOPS: error:0800006B:elliptic curve routines::point is not on curve\r\n"
+    },
+    "empty_name_acknowledged": true,
+    "certificate_requested": true,
+    "fragment_tls12": 512,
+    "fragment_tls13": 512,
+    "encrypted_extensions_fragment": [
+      {
+        "type": 0
+      },
+      {
+        "type": 1,
+        "data": "01"
+      },
+      {
+        "type": 16,
+        "data": "000403667470"
+      }
+    ],
+    "encrypted_extensions_first_group": [
+      {
+        "type": 0
+      },
+      {
+        "type": 16,
+        "data": "000403667470"
+      }
+    ],
+    "group_tuples": [
+      [
+        "secp256r1"
+      ]
+    ]
   }
 }

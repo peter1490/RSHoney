@@ -137,6 +137,29 @@ pub(crate) struct Offer<'a> {
     pub suite: &'static SuiteInfo,
 }
 
+/// What a hello offering a pre-shared key must hold, whether or not the key is then used
+/// (RFC 8446 §4.2.9 and §4.2.11): `pre_shared_key` last, and `psk_key_exchange_modes`.
+pub(crate) fn check_offer_shape(persona: &TlsPersona, hello: &ClientHelloInfo) -> Result<(), Fail> {
+    if !hello.has_extension(ext::PRE_SHARED_KEY) {
+        return Ok(());
+    }
+    if hello.extensions.last().map(|e| e.ext_type.0) != Some(ext::PRE_SHARED_KEY) {
+        return Err(Fail::react(
+            TlsErrorKind::BadPreSharedKey,
+            &persona.reactions.bad_psk,
+        ));
+    }
+    if !hello.has_extension(ext::PSK_KEY_EXCHANGE_MODES) {
+        return Err(Fail::react(
+            TlsErrorKind::MissingExtension {
+                ext_type: crate::codes::ExtensionType(ext::PSK_KEY_EXCHANGE_MODES),
+            },
+            &persona.reactions.missing_extension,
+        ));
+    }
+    Ok(())
+}
+
 /// Looks at a hello that may offer PSKs. `Ok(None)`: continue with a full handshake. The
 /// caller has checked that the persona resumes at all.
 pub(crate) fn select(offer: &Offer<'_>) -> Result<Option<Accepted>, Fail> {
@@ -153,18 +176,7 @@ pub(crate) fn select(offer: &Offer<'_>) -> Result<Option<Accepted>, Fail> {
         return Ok(None);
     };
     let bad = || Fail::react(TlsErrorKind::BadPreSharedKey, &persona.reactions.bad_psk);
-    // RFC 8446 §4.2.11 and §4.2.9.
-    if hello.extensions.last().map(|e| e.ext_type.0) != Some(ext::PRE_SHARED_KEY) {
-        return Err(bad());
-    }
-    if !hello.has_extension(ext::PSK_KEY_EXCHANGE_MODES) {
-        return Err(Fail::react(
-            TlsErrorKind::MissingExtension {
-                ext_type: crate::codes::ExtensionType(ext::PSK_KEY_EXCHANGE_MODES),
-            },
-            &persona.reactions.missing_extension,
-        ));
-    }
+    check_offer_shape(persona, hello)?;
     let offered = parse_offered(body).ok_or_else(bad)?;
     let Some(cache) = cache else {
         return Ok(None);

@@ -309,6 +309,8 @@ static GROUPS: &[(u16, &str)] = &[
 static SIGNATURE_SCHEMES: &[(u16, &str)] = &[
     (0x0201, "rsa_pkcs1_sha1"),
     (0x0203, "ecdsa_sha1"),
+    (0x0301, "rsa_pkcs1_sha224"),
+    (0x0303, "ecdsa_sha224"),
     (0x0401, "rsa_pkcs1_sha256"),
     (0x0403, "ecdsa_secp256r1_sha256"),
     (0x0501, "rsa_pkcs1_sha384"),

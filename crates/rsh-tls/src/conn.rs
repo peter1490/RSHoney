@@ -7,10 +7,11 @@ use rsh_base::Env;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
-use crate::codes::{AlertDescription, alert, content, level};
+use crate::codes::{AlertDescription, alert, content, ext, level};
 use crate::error::TlsErrorKind;
 use crate::hello::ClientHelloInfo;
-use crate::persona::{Reaction, RecordVersionRule, TlsPersona};
+use crate::negotiate as neg;
+use crate::persona::{ExtensionRule, Reaction, RecordVersionRule, TlsPersona};
 use crate::record::{DirState, RecordError};
 
 /// `now + ms`, saturating far in the future instead of overflowing.
@@ -89,6 +90,10 @@ pub(crate) struct Conn<'a, S> {
     pub hs_buf: Vec<u8>,
     /// Handshake transcript (messages with headers).
     pub transcript: Vec<u8>,
+    /// The client's `max_fragment_length`, in bytes, once the server acknowledges it.
+    max_fragment_length: Option<usize>,
+    /// The client's `record_size_limit`, once the server acknowledges it.
+    record_size_limit: Option<usize>,
     records_read: u32,
     empty_records: u32,
     warnings: u32,
@@ -122,6 +127,8 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             hello_version: None,
             hs_buf: Vec::new(),
             transcript: Vec::new(),
+            max_fragment_length: None,
+            record_size_limit: None,
             records_read: 0,
             empty_records: 0,
             warnings: 0,
@@ -262,6 +269,11 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             if !known || vmaj != 3 {
                 if vmaj == 3 {
                     self.rule(&self.reactions().unknown_record_type, "unknown record type")?;
+                } else if known && self.version.is_some_and(|v| v <= 0x0303) {
+                    self.rule(
+                        &self.reactions().record_version_change,
+                        "record version changed",
+                    )?;
                 }
                 return Err(self.bad_record("invalid record header"));
             }
@@ -332,7 +344,19 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             let judged_ccs = tls13
                 && inner == content::CHANGE_CIPHER_SPEC
                 && self.reactions().tls13_bad_ccs.is_some();
-            if data.is_empty() && inner != content::APPLICATION_DATA && !judged_ccs {
+            if let Some(version_now) = self.version
+                && version_now <= 0x0303
+                && version != version_now
+            {
+                self.rule(
+                    &self.reactions().record_version_change,
+                    "record version changed",
+                )?;
+            }
+            let judged_alert =
+                inner == content::ALERT && self.reactions().malformed_alert.is_some();
+            if data.is_empty() && inner != content::APPLICATION_DATA && !judged_ccs && !judged_alert
+            {
                 if tls13 && inner == content::HANDSHAKE {
                     self.rule(
                         &self.reactions().tls13_empty_handshake_record,
@@ -376,6 +400,7 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
                     _ => usize::MAX,
                 };
                 if len > max {
+                    self.rule(&self.reactions().oversized_message, "message too long")?;
                     return Err(self.bad_record("handshake message too long"));
                 }
                 let total = len.saturating_add(4);
@@ -437,10 +462,13 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
     }
 
     fn on_alert(&mut self, data: &[u8]) -> Result<(), Fail> {
-        let (lvl, desc) = match data {
-            [l, d] => (*l, *d),
-            _ => return Err(self.bad_record("malformed alert")),
+        let &[lvl, desc] = data else {
+            self.rule(&self.reactions().malformed_alert, "malformed alert")?;
+            return Err(self.bad_record("malformed alert"));
         };
+        if lvl != level::WARNING && lvl != level::FATAL {
+            self.rule(&self.reactions().unknown_alert_level, "unknown alert level")?;
+        }
         let tls13 = self.version == Some(0x0304);
         let mut ignored = lvl == level::WARNING && desc != 0 && !tls13;
         if tls13
@@ -498,7 +526,7 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             RecordVersionRule::ClientRecord => client,
             RecordVersionRule::Fixed(v) => v.0,
             RecordVersionRule::ClientHello => negotiated
-                .or(self.hello_version.filter(|v| (0x0300..=0x0303).contains(v)))
+                .or(self.hello_version.filter(|v| *v <= 0x0303))
                 .unwrap_or(client),
         }
     }
@@ -518,12 +546,38 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             .map_err(|_| Fail::internal("record sealing", self.persona))
     }
 
+    /// Keeps to the record sizes of the hello's extensions that `rules` acknowledges.
+    pub(crate) fn acknowledge_limits(&mut self, rules: &[ExtensionRule], ch: &ClientHelloInfo) {
+        let listed = |t: u16| rules.iter().any(|r| r.ext_type.0 == t);
+        self.max_fragment_length = neg::max_fragment_code(ch)
+            .filter(|_| listed(ext::MAX_FRAGMENT_LENGTH))
+            .map(neg::max_fragment_size);
+        self.record_size_limit =
+            neg::client_record_size_limit(ch).filter(|_| listed(ext::RECORD_SIZE_LIMIT));
+    }
+
+    /// Largest handshake plaintext of one record, protected or not.
+    pub(crate) fn handshake_fragment(&self, protected: bool) -> usize {
+        let mut max = usize::from(self.persona.records.handshake_fragment);
+        if let Some(limit) = self.max_fragment_length {
+            max = max.min(limit);
+        }
+        if let Some(limit) = self.record_size_limit
+            && protected
+        {
+            // In TLS 1.3 the limit counts the inner content type (RFC 8449 §4).
+            let inner = usize::from(self.version == Some(0x0304));
+            max = max.min(limit.saturating_sub(inner));
+        }
+        max.max(1)
+    }
+
     /// Turns queued handshake messages into records under the current write state.
     pub(crate) fn pack_pending(&mut self) -> Result<(), Fail> {
         if self.pending_hs.is_empty() {
             return Ok(());
         }
-        let frag = usize::from(self.persona.records.handshake_fragment).max(1);
+        let frag = self.handshake_fragment(self.write.is_protected());
         let msgs = std::mem::take(&mut self.pending_hs);
         let groups: Vec<Vec<u8>> = if self.persona.records.coalesce_handshake {
             vec![msgs.concat()]

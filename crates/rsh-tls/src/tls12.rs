@@ -25,7 +25,7 @@ use crate::persona::{
 use crate::record::{AeadKey, BlockKey, Cipher, DirState};
 use crate::server::Established;
 use crate::session::{SessionCache, SessionKey, StoredSession};
-use crate::suites::{self, Kx, SuiteInfo};
+use crate::suites::{self, Auth, Kx, SuiteInfo};
 
 /// Hash used for the TLS ≤ 1.2 handshake transcript.
 fn transcript_alg(version: u16, suite: &SuiteInfo) -> HashAlg {
@@ -359,13 +359,7 @@ fn sh_extensions(
         let t = rule.ext_type.0;
         let data = rule.data.clone();
         match t {
-            ext::SERVER_NAME => {
-                let ack = match persona.sni.ack {
-                    crate::persona::SniAck::Matched => f.sni_matched,
-                    crate::persona::SniAck::Any => ch.sni.is_some(),
-                };
-                ack.then(Vec::new)
-            }
+            ext::SERVER_NAME => neg::acknowledges_name(persona, ch, f.sni_matched).then(Vec::new),
             ext::EC_POINT_FORMATS => f
                 .suite
                 .uses_ecc()
@@ -528,6 +522,7 @@ impl Server12 {
             && ch.has_extension(ext::SESSION_TICKET);
         let staple = listed(ext::STATUS_REQUEST)
             && ch.has_extension(ext::STATUS_REQUEST)
+            && suite.auth != Auth::Anon
             && cert.ocsp_response.is_some();
         let (mfl, rsl) = fragment_limits(rules, ch);
 
@@ -584,16 +579,22 @@ impl Server12 {
         let body = w
             .finish()
             .map_err(|_| Fail::internal("certificate chain too long", persona))?;
-        queue(
-            enc(
-                handshake_message(hs::CERTIFICATE, &body),
-                persona,
-                "Certificate",
-            )?,
-            &mut outs,
-        );
+        let anonymous = suite.auth == Auth::Anon;
+        if !anonymous {
+            queue(
+                enc(
+                    handshake_message(hs::CERTIFICATE, &body),
+                    persona,
+                    "Certificate",
+                )?,
+                &mut outs,
+            );
+        }
 
-        if staple && let Some(ocsp) = &cert.ocsp_response {
+        if staple
+            && !anonymous
+            && let Some(ocsp) = &cert.ocsp_response
+        {
             let mut w = Writer::new();
             w.u8(1).vec24(|w| {
                 w.bytes(ocsp);
@@ -685,6 +686,7 @@ impl Server12 {
                             w.bytes(&sig);
                         });
                     }
+                    None if anonymous => {}
                     None => {
                         return Err(Fail::react(
                             TlsErrorKind::NoCommonSignature,

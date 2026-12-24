@@ -1,1 +1,7 @@
-[]
+[
+  {
+    "field": "strict.certificate_requested",
+    "reference": true,
+    "candidate": false
+  }
+]

@@ -1,7 +1,7 @@
 {
   "schema": "rsh-lab/tls-observation@1",
   "tool": "rsh-lab 0.1.0",
-  "observed_at": "2026-12-23T20:53:42Z",
+  "observed_at": "2026-12-24T06:16:31Z",
   "sni": "mail.northwind-trading.example",
   "starttls": "smtp",
   "versions": [
@@ -63,7 +63,19 @@
       "TLS_RSA_WITH_AES_128_CCM_8",
       "TLS_RSA_WITH_AES_256_CCM_8",
       "TLS_DHE_RSA_WITH_AES_128_CCM_8",
-      "TLS_DHE_RSA_WITH_AES_256_CCM_8"
+      "TLS_DHE_RSA_WITH_AES_256_CCM_8",
+      "0x0034",
+      "0x003a",
+      "0x0046",
+      "0x0089",
+      "0x006c",
+      "0x006d",
+      "0x00a6",
+      "0x00a7",
+      "0x00bf",
+      "0x00c5",
+      "0xc018",
+      "0xc019"
     ],
     "preference": "client"
   },
@@ -94,7 +106,8 @@
       "rsa_pkcs1_sha256",
       "rsa_pkcs1_sha384",
       "rsa_pkcs1_sha512",
-      "rsa_pkcs1_sha1"
+      "rsa_pkcs1_sha1",
+      "rsa_pkcs1_sha224"
     ],
     "preference": "client"
   },
@@ -384,5 +397,199 @@
     "trickle": {
       "closed_after_s": null
     }
+  },
+  "strict": {
+    "replies": {
+      "method_put": {
+        "kind": "closed"
+      },
+      "method_delete": {
+        "kind": "closed"
+      },
+      "method_patch": {
+        "kind": "closed"
+      },
+      "method_propfind": {
+        "kind": "closed"
+      },
+      "method_trace": {
+        "kind": "closed"
+      },
+      "method_connect": {
+        "kind": "closed"
+      },
+      "first_broken_handshake": {
+        "kind": "closed"
+      },
+      "first_high_bytes": {
+        "kind": "closed"
+      },
+      "first_heartbeat": {
+        "kind": "alert",
+        "level": 2,
+        "description": 10
+      },
+      "first_ccs": {
+        "kind": "alert",
+        "level": 2,
+        "description": 10
+      },
+      "first_application_data": {
+        "kind": "alert",
+        "level": 2,
+        "description": 10
+      },
+      "oversized_message": {
+        "kind": "alert",
+        "level": 2,
+        "description": 47
+      },
+      "duplicate_extension": {
+        "kind": "alert",
+        "level": 2,
+        "description": 47
+      },
+      "duplicate_unknown_extension": {
+        "kind": "hello",
+        "version": "tls1.2"
+      },
+      "empty_extension_list": {
+        "kind": "alert",
+        "level": 2,
+        "description": 50
+      },
+      "server_name_other_type": {
+        "kind": "alert",
+        "level": 2,
+        "description": 50
+      },
+      "server_name_twice": {
+        "kind": "alert",
+        "level": 2,
+        "description": 50
+      },
+      "server_name_nul": {
+        "kind": "alert",
+        "level": 2,
+        "description": 112
+      },
+      "server_name_long": {
+        "kind": "alert",
+        "level": 2,
+        "description": 112
+      },
+      "trailing_hello_bytes": {
+        "kind": "alert",
+        "level": 2,
+        "description": 50
+      },
+      "bogus_version": {
+        "kind": "alert",
+        "level": 2,
+        "description": 70
+      },
+      "refused_suites": {
+        "kind": "alert",
+        "level": 2,
+        "description": 40
+      },
+      "no_usable_signature": {
+        "kind": "alert",
+        "level": 2,
+        "description": 40
+      },
+      "no_supported_groups": {
+        "kind": "hello",
+        "version": "tls1.2"
+      },
+      "sslv2_hello_12": {
+        "kind": "hello",
+        "version": "tls1.2"
+      },
+      "invalid_max_fragment_length": {
+        "kind": "alert",
+        "level": 2,
+        "description": 47
+      },
+      "alert_short": {
+        "kind": "alert",
+        "level": 2,
+        "description": 10
+      },
+      "alert_unknown_level": {
+        "kind": "alert",
+        "level": 2,
+        "description": 47
+      },
+      "record_version_change": {
+        "kind": "alert",
+        "level": 2,
+        "description": 70
+      },
+      "tls13_two_ccs": {
+        "kind": "silent"
+      },
+      "tls13_plain_alert": {
+        "kind": "closed"
+      },
+      "bad_key_share": {
+        "kind": "alert",
+        "level": 2,
+        "description": 47
+      }
+    },
+    "alert_versions": {
+      "first_heartbeat": 771,
+      "first_ccs": 771,
+      "first_application_data": 770,
+      "oversized_message": 771,
+      "duplicate_extension": 771,
+      "empty_extension_list": 771,
+      "server_name_other_type": 771,
+      "server_name_twice": 771,
+      "server_name_nul": 771,
+      "server_name_long": 771,
+      "trailing_hello_bytes": 771,
+      "bogus_version": 512,
+      "refused_suites": 771,
+      "no_usable_signature": 771,
+      "invalid_max_fragment_length": 771,
+      "alert_short": 771,
+      "alert_unknown_level": 771,
+      "record_version_change": 771,
+      "bad_key_share": 771
+    },
+    "empty_name_acknowledged": false,
+    "certificate_requested": false,
+    "suite_without_groups": "TLS_RSA_WITH_AES_128_GCM_SHA256",
+    "fragment_tls12": 512,
+    "fragment_tls13": 512,
+    "encrypted_extensions_fragment": [
+      {
+        "type": 1,
+        "data": "01"
+      }
+    ],
+    "encrypted_extensions_first_group": [],
+    "encrypted_extensions_other_group": [
+      {
+        "type": 10,
+        "data": "000e001d001e00170018001901000101"
+      }
+    ],
+    "group_tuples": [
+      [
+        "x25519",
+        "secp256r1",
+        "secp384r1",
+        "secp521r1",
+        "x448",
+        "ffdhe2048",
+        "ffdhe3072"
+      ]
+    ],
+    "share_preference": "client",
+    "shares_over_list": true,
+    "curve_preference": "client"
   }
 }

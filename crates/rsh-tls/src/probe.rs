@@ -13,6 +13,7 @@ use rsh_base::Env;
 use crate::codec::Writer;
 use crate::codes::ext;
 use crate::describe::describe_server_bytes;
+pub use crate::flight::{ClientShare, FirstFlight, read_first_flight};
 
 /// How the probe's cipher list is ordered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

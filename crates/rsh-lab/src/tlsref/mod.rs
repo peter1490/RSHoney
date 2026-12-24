@@ -8,10 +8,12 @@
 
 pub mod certificate;
 pub mod compile;
+mod compile_strict;
 mod extras;
 mod full;
 #[cfg(test)]
 mod replay_tests;
+mod strict;
 mod wire;
 
 use std::net::SocketAddr;
@@ -30,6 +32,7 @@ use serde_json::Value;
 use crate::error::LabError;
 pub use extras::{JarmSeen, Patience, Timeouts};
 use full::{Client, Handshake};
+pub use strict::Strict;
 pub use wire::Reply;
 pub(crate) use wire::flight_shape;
 use wire::{Exchange, Flight, Hello, Waits, alpn_body, list16, sni_body, vec16};
@@ -52,6 +55,10 @@ const LEGACY_SUITES: &[u16] = &[
     0x003c, 0x003d, 0x000a, 0x0005, 0x0004, 0xc09c, 0xc09d, 0x0041, 0x0084, 0x0096, 0xc050, 0xc051,
     0xc05c, 0xc05d, 0xc060, 0xc061, 0xc072, 0xc073, 0xc076, 0xc077, 0x0045, 0x0088, 0x00ba, 0x00be,
     0x00c0, 0x00c4, 0xc052, 0xc053, 0xc0a0, 0xc0a1, 0xc0a2, 0xc0a3,
+    // Anonymous (no certificate) suites, after the others so that a server which follows the
+    // client's order is asked for them last.
+    0x001b, 0x0034, 0x003a, 0x0046, 0x0089, 0x006c, 0x006d, 0x00a6, 0x00a7, 0x00bf, 0x00c5, 0xc017,
+    0xc018, 0xc019,
 ];
 const MAX_FRAGMENT_LENGTH: u16 = 1;
 const GROUPS: &[u16] = &[
@@ -60,7 +67,7 @@ const GROUPS: &[u16] = &[
 ];
 const SCHEMES: &[u16] = &[
     0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0807, 0x0808, 0x0809,
-    0x080a, 0x080b, 0x0203, 0x0201,
+    0x080a, 0x080b, 0x0203, 0x0201, 0x0303, 0x0301,
 ];
 
 /// The plaintext exchange a protocol needs before the TLS handshake.
@@ -342,6 +349,9 @@ pub struct TlsObservation {
     /// How long the server waits for a handshake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeouts: Option<Timeouts>,
+    /// What stricter probes showed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<Strict>,
 }
 
 struct Prober {
@@ -1313,6 +1323,25 @@ pub async fn observe(
         Some(extras::timeouts(&p, wait).await?)
     };
 
+    let static_rsa: Vec<u16> = legacy_suites
+        .values
+        .iter()
+        .map(|s| s.0)
+        .filter(|s| extras::is_static_rsa(*s))
+        .collect();
+    let strict = strict::observe(
+        &p,
+        &strict::Seen {
+            legacy: legacy.map(|l| l.0),
+            has13,
+            tls12: versions.iter().any(|v| v == "tls1.2"),
+            groups: &groups.values.iter().map(|g| g.0).collect::<Vec<_>>(),
+            ecdhe: &ecdhe,
+            static_rsa: &static_rsa,
+        },
+    )
+    .await?;
+
     let engine = base64::engine::general_purpose::STANDARD;
     Ok(TlsObservation {
         schema: OBSERVATION_SCHEMA.into(),
@@ -1345,6 +1374,7 @@ pub async fn observe(
         trailers,
         peer_alerts,
         timeouts,
+        strict: Some(strict),
     })
 }
 
@@ -1444,19 +1474,98 @@ fn shapes(o: &TlsObservation) -> Vec<String> {
         .collect()
 }
 
+/// What `candidate` was asked that `reference` was not, among the single probes of `strict`:
+/// an observation taken before a probe existed says nothing about it.
+fn unasked_probes(reference: &Strict, candidate: &Strict) -> Vec<String> {
+    candidate
+        .replies
+        .keys()
+        .filter(|probe| !reference.replies.contains_key(*probe))
+        .cloned()
+        .collect()
+}
+
+/// The parts of an observation that only one of the two made, which [`compare`] therefore
+/// leaves out: nothing can be said of them.
+pub fn not_compared(reference: &TlsObservation, candidate: &TlsObservation) -> Vec<&'static str> {
+    let made = |o: &TlsObservation| {
+        [
+            ("timeouts", o.timeouts.is_some()),
+            (
+                "sessions.tls13_chain_bounded",
+                o.sessions.tls13_chain_bounded.is_some(),
+            ),
+            ("strict", o.strict.is_some()),
+        ]
+    };
+    made(reference)
+        .into_iter()
+        .zip(made(candidate))
+        .filter(|((_, a), (_, b))| a != b)
+        .map(|((name, _), _)| name)
+        .collect()
+}
+
 /// Where the behaviour of `candidate` differs from `reference`. Certificates are compared by
 /// shape, under `certificates`. A field neither side observed is equal by absence: read
-/// `unknown` too.
+/// `unknown` too. A block only one side asked for (see [`not_compared`]) is left out and
+/// logged.
 pub fn compare(reference: &TlsObservation, candidate: &TlsObservation) -> Vec<Difference> {
     let mut candidate_times = candidate.clone();
     extras::align_timeouts(reference, &mut candidate_times);
     let candidate = &candidate_times;
+    let skipped = not_compared(reference, candidate);
+    if !skipped.is_empty() {
+        tracing::warn!(blocks = ?skipped, "not compared: only one side observed these");
+    }
     let value = |o: &TlsObservation| {
         let mut o = o.clone();
-        for reply in o.reactions.values_mut().chain(o.peer_alerts.values_mut()) {
+        if skipped.contains(&"timeouts") {
+            o.timeouts = None;
+        }
+        if skipped.contains(&"sessions.tls13_chain_bounded") {
+            o.sessions.tls13_chain_bounded = None;
+        }
+        if skipped.contains(&"strict") {
+            o.strict = None;
+        }
+        if let (Some(theirs), Some(s)) = (&reference.strict, o.strict.as_mut()) {
+            for probe in unasked_probes(theirs, candidate.strict.as_ref().unwrap_or(theirs)) {
+                s.replies.shift_remove(&probe);
+                s.alert_versions.shift_remove(&probe);
+                s.trailers.shift_remove(&probe);
+            }
+            // An alert the reference drew with no version beside it was taken before the
+            // version of that probe's alert was recorded.
+            s.alert_versions.retain(|probe, _| {
+                theirs.alert_versions.contains_key(probe)
+                    || !matches!(theirs.replies.get(probe), Some(Reply::Alert { .. }))
+            });
+            if theirs.empty_name_acknowledged.is_none() {
+                s.empty_name_acknowledged = None;
+            }
+            if theirs.shares_over_list.is_none() {
+                s.shares_over_list = None;
+            }
+        }
+        let strict = o.strict.iter_mut().flat_map(|s| s.replies.values_mut());
+        for reply in o
+            .reactions
+            .values_mut()
+            .chain(o.peer_alerts.values_mut())
+            .chain(strict)
+        {
             // A plain HTTP answer carries the time it was given: compare what precedes it.
             if let Reply::Other { start, data } = reply {
                 if let Some(at) = start.find("Date: ") {
+                    start.truncate(at);
+                }
+                // A numbered reply of a line protocol is its first line: whether a second
+                // follows is a race between vsftpd's processes (`start` is escaped).
+                if matches!(start.as_bytes(), [a, b, c, b' ', ..]
+                    if [a, b, c].iter().all(|d| d.is_ascii_digit()))
+                    && let Some(at) = start.find("\\r\\n")
+                {
                     start.truncate(at);
                 }
                 *data = None;
@@ -1506,6 +1615,72 @@ mod tests {
         for n in 0..11 {
             assert!(dh_parameters(&body[..n]).is_none(), "{n}");
         }
+    }
+
+    /// A candidate observed without waiting for handshake timeouts (`tls-compare`), or before
+    /// a block of probes existed, differs in nothing it was not asked.
+    #[test]
+    fn a_block_only_one_side_asked_for_is_left_out() {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../profiles/tls/nginx/1.30.9/observation.json"
+        ))
+        .unwrap();
+        let mut reference: TlsObservation = serde_json::from_str(&text).unwrap();
+        reference.timeouts = Some(Timeouts {
+            waited_s: 100,
+            silent: Patience::default(),
+            partial: Patience::default(),
+            trickle: Patience::default(),
+        });
+        reference.sessions.tls13_chain_bounded = Some(false);
+        reference.strict = Some(Strict::default());
+        let mut candidate = reference.clone();
+        assert!(not_compared(&reference, &candidate).is_empty());
+        assert!(compare(&reference, &candidate).is_empty());
+        candidate.timeouts = None;
+        candidate.sessions.tls13_chain_bounded = None;
+        candidate.strict = None;
+        for (a, b) in [(&reference, &candidate), (&candidate, &reference)] {
+            assert_eq!(
+                not_compared(a, b),
+                ["timeouts", "sessions.tls13_chain_bounded", "strict"]
+            );
+            assert!(compare(a, b).is_empty(), "{:?}", compare(a, b));
+        }
+        // What both asked for is still compared.
+        let mut newer = reference.clone();
+        let asked = newer.strict.get_or_insert_default();
+        asked.replies.insert("a_later_probe".into(), Reply::Closed);
+        asked.alert_versions.insert("a_later_probe".into(), 0x0303);
+        asked.empty_name_acknowledged = Some(true);
+        // An alert recorded without its version, against one with it.
+        let alert = Reply::Alert {
+            level: 2,
+            description: 47,
+        };
+        reference
+            .strict
+            .get_or_insert_default()
+            .replies
+            .insert("an_old_probe".into(), alert.clone());
+        let asked = newer.strict.get_or_insert_default();
+        asked.replies.insert("an_old_probe".into(), alert);
+        asked.alert_versions.insert("an_old_probe".into(), 0x0303);
+        assert!(
+            compare(&reference, &newer).is_empty(),
+            "{:?}",
+            compare(&reference, &newer)
+        );
+        // What the reference was asked and the candidate did not answer stays a difference.
+        assert!(!compare(&newer, &reference).is_empty());
+        candidate.honors_fallback_scsv = Some(false);
+        reference.honors_fallback_scsv = Some(true);
+        let fields: Vec<String> = compare(&reference, &candidate)
+            .into_iter()
+            .map(|d| d.field)
+            .collect();
+        assert_eq!(fields, ["honors_fallback_scsv"]);
     }
 
     #[test]
