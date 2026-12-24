@@ -398,6 +398,8 @@ restore() {
   # whose memory is not found could not be left stopped: nothing is replaced then.
   local volume services
   volume=$(farm_memory)
+  # A farm behind a compose profile that is not active has no container here, but may have a volume.
+  [ -n "$volume" ] || volume=$(volume_name farm-state)
   services=$(dc config --services)
   if [ -z "$volume" ] && grep -qx farm <<<"$services"; then
     die "nothing is mounted at /var/lib/rsh-farm in the farm's container: the farm could not be left stopped"
@@ -406,7 +408,7 @@ restore() {
   if [ -n "$volume" ]; then
     restore_farm_state "$volume"
   else
-    say "$COMPOSE_FILE_ has no farm service: no farm was stopped"
+    say "$COMPOSE_FILE_ has no active farm service: no farm was stopped"
   fi
 
   for v in $VOLUMES; do

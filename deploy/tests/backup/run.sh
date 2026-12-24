@@ -402,7 +402,7 @@ fi
 # A farm's memory carried over with `docker volume create` has none of compose's labels. Compose
 # mounts it all the same: it is backed up, kept and left stopped like any other.
 stop_app
-dc rm -f farm keys >/dev/null 2>&1 # the job that made the volumes may hold it
+dc rm -f -v farm keys >/dev/null 2>&1 # the job that made the volumes may hold it
 docker volume rm "${PROJECT}_farm-state" >/dev/null || die "remove the farm volume"
 docker volume create "${PROJECT}_farm-state" >/dev/null || die "make a farm volume by hand"
 kill_list 50 '{\"id\":\"ks_1\",\"scope\":\"decoy\",\"target\":\"dcy_web01\"}' |
