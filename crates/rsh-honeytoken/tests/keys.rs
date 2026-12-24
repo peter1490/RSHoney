@@ -84,7 +84,7 @@ fn public_key(token: &Token) -> Vec<u8> {
     STANDARD.decode(&value.value).unwrap()
 }
 
-const ALGORITHMS: [PrivateKeyAlgorithm; 8] = [
+const ALGORITHMS: [PrivateKeyAlgorithm; 14] = [
     PrivateKeyAlgorithm::Ed25519Pkcs8,
     PrivateKeyAlgorithm::Ed25519Openssh,
     PrivateKeyAlgorithm::RsaPkcs1,
@@ -93,6 +93,12 @@ const ALGORITHMS: [PrivateKeyAlgorithm; 8] = [
     PrivateKeyAlgorithm::EcdsaP256Sec1,
     PrivateKeyAlgorithm::EcdsaP256Pkcs8,
     PrivateKeyAlgorithm::EcdsaP256Openssh,
+    PrivateKeyAlgorithm::EcdsaP384Sec1,
+    PrivateKeyAlgorithm::EcdsaP384Pkcs8,
+    PrivateKeyAlgorithm::EcdsaP384Openssh,
+    PrivateKeyAlgorithm::EcdsaP521Sec1,
+    PrivateKeyAlgorithm::EcdsaP521Pkcs8,
+    PrivateKeyAlgorithm::EcdsaP521Openssh,
 ];
 
 #[test]
@@ -254,6 +260,7 @@ fn asymmetric_token_signatures_verify_with_openssl() {
         (JwtAlgorithm::RS512, "RS512", "-sha512"),
         (JwtAlgorithm::ES256, "ES256", "-sha256"),
         (JwtAlgorithm::ES384, "ES384", "-sha384"),
+        (JwtAlgorithm::ES512, "ES512", "-sha512"),
         // Ed25519 takes the message itself: no digest.
         (JwtAlgorithm::EdDSA, "EdDSA", ""),
     ];
@@ -352,4 +359,122 @@ fn hmac_token_signatures_verify_with_openssl() {
             assert_eq!(mac, signature, "{name}");
         }
     }
+}
+
+/// Encrypted OpenSSH keys, judged by `ssh-keygen`, and recognised with the passphrase alone:
+/// without an active set, only the private section can name an Ed25519 or ECDSA token.
+#[test]
+fn encrypted_openssh_keys_open_with_the_passphrase_and_are_recognised() {
+    const PASSPHRASE: &str = "correct horse 42";
+    let algorithms = [
+        PrivateKeyAlgorithm::Ed25519Openssh,
+        PrivateKeyAlgorithm::RsaOpenssh,
+        PrivateKeyAlgorithm::EcdsaP256Openssh,
+        PrivateKeyAlgorithm::EcdsaP384Openssh,
+        PrivateKeyAlgorithm::EcdsaP521Openssh,
+    ];
+    let specs: Vec<KindSpec> = algorithms
+        .iter()
+        .map(|a| {
+            let mut spec = PrivateKeySpec::new(&format!("sealed-{a:?}").to_lowercase(), *a);
+            spec.comment = Some("svc@decoy".into());
+            spec.passphrase = Some(PASSPHRASE.into());
+            KindSpec::PrivateKey(spec)
+        })
+        .collect();
+    let (m, env, tokens) = mint(&specs, 74);
+    let dir = tempfile::tempdir().unwrap();
+    for (algorithm, token) in algorithms.iter().zip(&tokens) {
+        assert!(
+            token
+                .value
+                .starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+        );
+        // aes256-ctr and bcrypt, as `ssh-keygen` names them.
+        let body: String = token
+            .value
+            .lines()
+            .filter(|l| !l.starts_with('-'))
+            .collect();
+        let blob = STANDARD.decode(body).unwrap();
+        assert!(
+            blob.starts_with(b"openssh-key-v1\0\0\0\0\x0aaes256-ctr\0\0\0\x06bcrypt"),
+            "{algorithm:?}"
+        );
+        let path = file(dir.path(), "key", token.value.as_bytes());
+        if let Some(out) = tool!("ssh-keygen", "-y", "-P", PASSPHRASE, "-f", path) {
+            let line = String::from_utf8(out).unwrap();
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(
+                STANDARD.decode(fields[1]).unwrap(),
+                public_key(token),
+                "{algorithm:?}"
+            );
+            assert_eq!(fields.get(2), Some(&"svc@decoy"), "{algorithm:?}");
+            let wrong = Command::new("ssh-keygen")
+                .args(["-y", "-P", "wrong", "-f"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(!wrong.status.success(), "{algorithm:?}");
+        }
+        let log = format!("cat id\n{}\n$", token.value);
+        let trips = m.scanner(env.clone()).scan(log.as_bytes()).trips;
+        assert!(
+            trips.iter().any(|t| t.kind == token.kind),
+            "{algorithm:?}: {trips:?}"
+        );
+        // Written again by `ssh-keygen`, under its own salt, it is still opened.
+        if tool!(
+            "ssh-keygen",
+            "-p",
+            "-q",
+            "-P",
+            PASSPHRASE,
+            "-N",
+            PASSPHRASE,
+            "-f",
+            path
+        )
+        .is_some()
+        {
+            let rewritten = std::fs::read_to_string(&path).unwrap();
+            assert_ne!(rewritten, token.value, "{algorithm:?}");
+            let trips = m.scanner(env.clone()).scan(rewritten.as_bytes()).trips;
+            assert!(
+                trips.iter().any(|t| t.kind == token.kind),
+                "{algorithm:?}: {trips:?}"
+            );
+        }
+        // Minting again gives the same text: the salt is derived, not drawn.
+        let p = m.new_placement(PlacementId(5), env.as_ref()).unwrap();
+        let again = m
+            .mint(&token.kind, &p, &Discriminator::None, env.as_ref())
+            .unwrap();
+        assert_eq!(again.value, token.value, "{algorithm:?}");
+    }
+}
+
+#[test]
+fn passphrases_and_rounds_are_checked_when_the_descriptor_is_loaded() {
+    let e = env(75);
+    let ring = keyring(e.as_ref());
+    let spec = |algorithm, passphrase: Option<&str>, rounds| {
+        let mut spec = PrivateKeySpec::new("k", algorithm);
+        spec.passphrase = passphrase.map(str::to_owned);
+        spec.kdf_rounds = rounds;
+        Minter::from_specs(
+            ring.clone(),
+            &[KindSpec::PrivateKey(spec)],
+            MinterConfig::default(),
+        )
+        .map(|_| ())
+    };
+    use PrivateKeyAlgorithm::{EcdsaP256Pkcs8, Ed25519Openssh};
+    assert!(spec(Ed25519Openssh, Some("x"), Some(16)).is_ok());
+    assert!(spec(Ed25519Openssh, Some(""), None).is_err());
+    assert!(spec(Ed25519Openssh, Some("x"), Some(0)).is_err());
+    assert!(spec(Ed25519Openssh, Some("x"), Some(65)).is_err());
+    assert!(spec(Ed25519Openssh, None, Some(16)).is_err());
+    assert!(spec(EcdsaP256Pkcs8, Some("x"), None).is_err());
 }

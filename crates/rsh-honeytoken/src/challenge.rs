@@ -17,7 +17,7 @@
 //! | `ntlmv1`, `ntlmv1-ess`, `lm` (MS-NLMP) | 8-byte server challenge | `LM ‖ NT` (48 bytes) or one 24-byte response |
 //! | `scram-sha-1`, `-256`, `-512`, each also `-plus` (RFC 5802) | AuthMessage, or its first two messages | proof, or the client-final message |
 //! | `http-digest-<algorithm>` (RFC 7616) | `realm:nonce:METHOD:uri:qop:nc:cnonce` | hex response |
-//! | `kerberos-pa-enc-timestamp-<etype>` (RFC 3962, 4757) | salt | cipher text |
+//! | `kerberos-pa-enc-timestamp-<etype>` (RFC 3962, 4757, 8009) | salt | cipher text |
 //!
 //! Everything compares in constant time per candidate and never fails on malformed input.
 //! Some candidates are expensive, and some exchanges cannot be checked at all: [`plan`] says
@@ -28,6 +28,7 @@ mod kerberos;
 mod netntlm;
 mod scram;
 
+use crate::scanner::NotTried;
 use hmac::{Hmac, KeyInit, Mac};
 use md4::Md4;
 use md5::Md5;
@@ -73,7 +74,11 @@ pub(crate) fn supported(scheme: &str) -> bool {
         || scheme.strip_prefix(KERBEROS).is_some_and(|e| {
             matches!(
                 e,
-                "rc4-hmac" | "aes128-cts-hmac-sha1-96" | "aes256-cts-hmac-sha1-96"
+                "rc4-hmac"
+                    | "aes128-cts-hmac-sha1-96"
+                    | "aes256-cts-hmac-sha1-96"
+                    | "aes128-cts-hmac-sha256-128"
+                    | "aes256-cts-hmac-sha384-192"
             )
         })
 }
@@ -83,40 +88,64 @@ pub(crate) struct Plan {
     /// Hash rounds: the iterations of a key derivation, or the ways a capture splits into its
     /// fields; 1 for the rest.
     pub cost: u64,
-    /// False when no candidate can be ruled out: the exchange has a shape, a size or a
-    /// parameter this module does not compute, so only part of it, or none, is tried.
-    pub complete: bool,
+    /// Why no candidate can be ruled out: the exchange has a shape, a size or a parameter
+    /// this module does not compute, so only part of it, or none, is tried.
+    pub gap: Option<NotTried>,
+    /// Kerberos AES: the iteration counts a candidate is derived with.
+    pub iterations: Vec<u32>,
 }
 
-/// The [`Plan`] for a supported scheme.
-pub(crate) fn plan(scheme: &str, cred: &CapturedCredential, challenge: &[u8]) -> Plan {
+impl Plan {
+    fn new(cost: u64, gap: Option<NotTried>) -> Self {
+        Self {
+            cost,
+            gap,
+            iterations: Vec::new(),
+        }
+    }
+}
+
+/// The [`Plan`] for a supported scheme. `kerberos_iterations` are tried besides the default
+/// count of a Kerberos AES type.
+pub(crate) fn plan(
+    scheme: &str,
+    cred: &CapturedCredential,
+    challenge: &[u8],
+    kerberos_iterations: &[u32],
+) -> Plan {
     let scheme = scheme.to_ascii_lowercase();
-    let exactly = |cost| Plan {
-        cost,
-        complete: true,
-    };
     if scheme.starts_with(SCRAM) {
         return match scram::iterations(challenge) {
-            Some(n) => Plan {
-                cost: u64::from(n),
-                complete: !scram::ambiguous(challenge),
-            },
-            None => Plan {
-                cost: 1,
-                complete: false,
-            },
+            Ok(n) => Plan::new(
+                u64::from(n),
+                scram::ambiguous(challenge).then_some(NotTried::ScramServerFirst),
+            ),
+            Err(why) => Plan::new(1, Some(why)),
         };
     }
     if scheme.starts_with(DIGEST) {
         return digest::plan(cred.domain.as_deref(), challenge);
     }
-    if scheme
-        .strip_prefix(KERBEROS)
-        .is_some_and(|e| e.starts_with("aes"))
-    {
-        return exactly(u64::from(kerberos::ITERATIONS));
+    if let Some(etype) = scheme.strip_prefix(KERBEROS) {
+        let iterations = kerberos::counts(etype, kerberos_iterations);
+        let cost = iterations.iter().map(|n| u64::from(*n)).sum::<u64>().max(1);
+        return Plan {
+            cost,
+            gap: None,
+            iterations,
+        };
     }
-    exactly(1)
+    Plan::new(1, None)
+}
+
+/// How many derivations `password` takes under `scheme`, and why it may not be provable.
+pub(crate) fn candidate(scheme: &str, password: &str) -> (u64, Option<NotTried>) {
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme.starts_with(SCRAM) {
+        return (scram::forms(password).count() as u64, None);
+    }
+    let unwritable = scheme == "lm" && !password.is_ascii();
+    (1, unwritable.then_some(NotTried::LmPassword))
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -232,12 +261,14 @@ fn postgres_md5(password: &str, cred: &CapturedCredential, salt: &[u8], response
 }
 
 /// Whether `response` to `challenge` under `scheme` was computed from `password`.
+/// `iterations` are those of the exchange's [`Plan`].
 pub(crate) fn verify(
     scheme: &str,
     password: &str,
     cred: &CapturedCredential,
     challenge: &[u8],
     response: &[u8],
+    iterations: &[u32],
 ) -> bool {
     let scheme = scheme.to_ascii_lowercase();
     if let Some(hash) = scheme.strip_prefix(SCRAM) {
@@ -249,7 +280,7 @@ pub(crate) fn verify(
         return digest::verify(algorithm, user, realm, password, challenge, response);
     }
     if let Some(etype) = scheme.strip_prefix(KERBEROS) {
-        return kerberos::verify(etype, password, challenge, response);
+        return kerberos::verify(etype, password, challenge, response, iterations);
     }
     match scheme.as_str() {
         "ntlmv1" => netntlm::v1(password, challenge, response),
@@ -286,6 +317,9 @@ mod tests {
         challenge: String,
         response: String,
         source: String,
+        /// Kerberos: a string-to-key iteration count that is not the default.
+        #[serde(default)]
+        iterations: Option<u32>,
     }
 
     #[derive(Deserialize)]
@@ -301,21 +335,42 @@ mod tests {
             workstation: None,
             secret: CapturedSecret::None,
         };
-        verify(&v.scheme, password, &cred, challenge, response)
+        let extra: Vec<u32> = v.iterations.into_iter().collect();
+        let plan = plan(&v.scheme, &cred, challenge, &extra);
+        verify(
+            &v.scheme,
+            password,
+            &cred,
+            challenge,
+            response,
+            &plan.iterations,
+        )
     }
 
     /// Exchanges written by client libraries that share no code with this module are proven
     /// by their password and by no other, and no damaged response is accepted.
     #[test]
     fn exchanges_from_reference_clients_are_verified() {
-        let file: File = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/vectors.json"
-        )))
-        .expect("vectors");
-        assert!(file.challenges.len() >= 100);
+        let challenges: Vec<Vector> = [
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/vectors.json"
+            )),
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/vectors-extra.json"
+            )),
+        ]
+        .iter()
+        .flat_map(|text| {
+            serde_json::from_str::<File>(text)
+                .expect("vectors")
+                .challenges
+        })
+        .collect();
+        assert!(challenges.len() >= 100);
         let mut wrong = Vec::new();
-        for v in &file.challenges {
+        for v in &challenges {
             let challenge = hex::decode(&v.challenge).expect("challenge");
             let response = hex::decode(&v.response).expect("response");
             let what = format!("{} {:?} ({})", v.scheme, v.password, v.source);
@@ -327,8 +382,13 @@ mod tests {
                 wrong.push(format!("not proven: {what}"));
                 continue;
             }
-            let other = format!("{}x", v.password);
+            let other = format!("x{}", v.password);
             assert!(!check(v, &other, &challenge, &response), "{what}");
+            // LM keeps 14 characters: a longer ending changes nothing past them.
+            if v.scheme != "lm" || v.password.len() < 14 {
+                let other = format!("{}x", v.password);
+                assert!(!check(v, &other, &challenge, &response), "{what}");
+            }
             for cut in [0, response.len() / 2, response.len().saturating_sub(2)] {
                 assert!(
                     !check(v, &v.password, &challenge, &response[..cut]),

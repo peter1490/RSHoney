@@ -20,6 +20,7 @@
 //! sets [`ScanStats::truncated`] instead of failing.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -130,6 +131,35 @@ struct Group {
     min_len: usize,
 }
 
+/// Why a credential check could not rule out every honey credential.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum NotTried {
+    /// A candidate or key-derivation budget ran out.
+    Budget,
+    /// The challenge–response scheme is not one this crate computes.
+    UnknownScheme,
+    /// The challenge or the response is longer than 64 KiB.
+    Oversized,
+    /// HTTP Digest with `qop=auth-int`: the response covers the request body, which the
+    /// capture does not carry.
+    DigestBodyNotCaptured,
+    /// The capture does not have the shape its scheme requires, or reads in more ways than
+    /// are tried.
+    Capture,
+    /// SCRAM: the server's first message is missing or can be read in more than one way.
+    ScramServerFirst,
+    /// SCRAM: the iteration count is above 1 000 000, or zero.
+    ScramIterations,
+    /// LM: a candidate password has characters that depend on the client's code page.
+    LmPassword,
+    /// Scanning a field hit a limit.
+    ScanTruncated,
+    /// The check itself did not finish.
+    Failed,
+}
+
 /// The trips of one captured credential, and whether the search was complete.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CredentialReport {
@@ -139,6 +169,9 @@ pub struct CredentialReport {
     /// challenge–response exchange has a shape, size or parameter that cannot be computed.
     /// The absence of a trip then means "not found among what was tried", never "no match".
     pub not_all_tried: bool,
+    /// Why, when `not_all_tried` is set; each reason once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_tried: Vec<NotTried>,
 }
 
 /// A token bucket of key-derivation rounds, shared by a scanner and its clones.
@@ -194,6 +227,7 @@ pub struct Scanner {
     challenge_budget: usize,
     derivation_budget: u64,
     shared_rounds: Arc<SharedRounds>,
+    kerberos_iterations: Vec<u32>,
 }
 
 impl fmt::Debug for Scanner {
@@ -281,6 +315,7 @@ impl Scanner {
             classes: None,
             challenge_budget: 4096,
             derivation_budget: DERIVATION_BUDGET,
+            kerberos_iterations: Vec::new(),
         }
     }
 
@@ -347,7 +382,8 @@ impl Scanner {
     ///   modulus verifies by MAC), and its base64 form and fingerprint are matched against the
     ///   active set (Ed25519 and P-256 honey keys list their public blob there).
     /// * **Challenge–response** exchanges (`cram-md5`, `apop`, `ntlmv2`, `mysql_native_password`,
-    ///   `caching_sha2_password`, `postgres-md5`): the response is recomputed from every
+    ///   `caching_sha2_password`, `postgres-md5`, NTLMv1, SCRAM, HTTP Digest, Kerberos
+    ///   encrypted timestamps): the response is recomputed from every
     ///   candidate honey password — the active set's password values, and passwords re-sealed
     ///   from a honey user name of the same kind found in this credential — at most
     ///   [`Scanner::with_challenge_budget`] candidates. A match is reported with the
@@ -372,13 +408,14 @@ impl Scanner {
                 CredentialReport {
                     trips: Vec::new(),
                     not_all_tried: true,
+                    not_tried: vec![NotTried::Failed],
                 }
             })
     }
 
     /// [`Scanner::check_credential`], with whether everything was tried.
     pub fn check_credential_report(&self, cred: &CapturedCredential) -> CredentialReport {
-        let mut not_all_tried = false;
+        let mut not_tried = BTreeSet::new();
         let mut fields: Vec<(&str, Cow<'_, [u8]>)> = Vec::new();
         if let Some(u) = &cred.username {
             fields.push(("username", Cow::Borrowed(u.as_bytes())));
@@ -415,7 +452,9 @@ impl Scanner {
         let mut out: Vec<TokenTrip> = Vec::new();
         for (name, bytes) in fields {
             let report = self.scan(&bytes);
-            not_all_tried |= report.stats.truncated;
+            if report.stats.truncated {
+                not_tried.insert(NotTried::ScanTruncated);
+            }
             for mut t in report.trips {
                 t.field = Some(name.to_owned());
                 if !out.iter().any(|o| same_token(o, &t)) {
@@ -430,13 +469,14 @@ impl Scanner {
             ..
         } = &cred.secret
         {
-            let (proven, skipped) = self.check_challenge(cred, scheme, challenge, response, &out);
+            let proven =
+                self.check_challenge(cred, scheme, challenge, response, &out, &mut not_tried);
             out.extend(proven);
-            not_all_tried |= skipped;
         }
         CredentialReport {
             trips: out,
-            not_all_tried,
+            not_all_tried: !not_tried.is_empty(),
+            not_tried: not_tried.into_iter().collect(),
         }
     }
 
@@ -452,6 +492,14 @@ impl Scanner {
     /// password; the other schemes count one.
     pub fn with_derivation_budget(mut self, rounds: u64) -> Self {
         self.derivation_budget = rounds;
+        self
+    }
+
+    /// Adds string-to-key iteration counts to try for Kerberos AES exchanges, besides the
+    /// default of each encryption type: the counts the decoy KDCs announce. The first four
+    /// between 1 and 1 000 000 are used.
+    pub fn with_kerberos_iterations(mut self, iterations: Vec<u32>) -> Self {
+        self.kerberos_iterations = iterations;
         self
     }
 
@@ -471,20 +519,27 @@ impl Scanner {
         challenge: &[u8],
         response: &[u8],
         seen: &[TokenTrip],
-    ) -> (Vec<TokenTrip>, bool) {
+        not_tried: &mut BTreeSet<NotTried>,
+    ) -> Vec<TokenTrip> {
         let mut out = Vec::new();
-        if !crate::challenge::supported(scheme)
-            || response.len() > 64 * 1024
-            || challenge.len() > 64 * 1024
-        {
-            return (out, true);
+        if !crate::challenge::supported(scheme) {
+            not_tried.insert(NotTried::UnknownScheme);
+            return out;
+        }
+        if response.len() > 64 * 1024 || challenge.len() > 64 * 1024 {
+            not_tried.insert(NotTried::Oversized);
+            return out;
         }
         let mut budget = self.challenge_budget;
         let mut rounds = self.derivation_budget;
-        let plan = crate::challenge::plan(scheme, cred, challenge);
-        let cost = plan.cost;
-        // Takes one candidate out of every budget; false when one is spent.
-        let mut afford = move || {
+        let plan = crate::challenge::plan(scheme, cred, challenge, &self.kerberos_iterations);
+        if let Some(gap) = plan.gap {
+            not_tried.insert(gap);
+        }
+        let (per_derivation, iterations) = (plan.cost, plan.iterations);
+        // Takes one candidate of `derivations` out of every budget; false when one is spent.
+        let mut afford = move |derivations: u64| {
+            let cost = per_derivation.saturating_mul(derivations);
             let own = budget.checked_sub(1).zip(rounds.checked_sub(cost));
             let shared = || cost <= 1 || self.shared_rounds.take(self.env.monotonic(), cost);
             match own {
@@ -499,15 +554,33 @@ impl Scanner {
             }
         };
         let now = unix_seconds(self.env.as_ref());
+        // `None`: the budget is spent. Otherwise whether `password` proves the response.
+        let mut proves = |password: &str, not_tried: &mut BTreeSet<NotTried>| {
+            let (derivations, gap) = crate::challenge::candidate(scheme, password);
+            if let Some(gap) = gap {
+                not_tried.insert(gap);
+            }
+            if !afford(derivations) {
+                not_tried.insert(NotTried::Budget);
+                return None;
+            }
+            Some(crate::challenge::verify(
+                scheme,
+                password,
+                cred,
+                challenge,
+                response,
+                &iterations,
+            ))
+        };
         // Passwords re-sealed from MAC trips on the identity fields.
         if let Some(engine) = &self.engine {
             for trip in seen.iter().filter(|t| t.method == DetectionMethod::Mac) {
                 for (role, password) in engine.reseal_siblings(trip) {
-                    if !afford() {
-                        return (out, true);
-                    }
-                    if !crate::challenge::verify(scheme, &password, cred, challenge, response) {
-                        continue;
+                    match proves(&password, not_tried) {
+                        None => return out,
+                        Some(false) => continue,
+                        Some(true) => {}
                     }
                     if let Some(mut t) =
                         self.verify_candidate(&trip.kind, &role, password.as_bytes())
@@ -554,11 +627,10 @@ impl Scanner {
                     if !is_password {
                         continue;
                     }
-                    if !afford() {
-                        return (out, true);
-                    }
-                    if !crate::challenge::verify(scheme, &v.value, cred, challenge, response) {
-                        continue;
+                    match proves(&v.value, not_tried) {
+                        None => return out,
+                        Some(false) => continue,
+                        Some(true) => {}
                     }
                     let part = v
                         .role
@@ -592,7 +664,7 @@ impl Scanner {
                 }
             }
         }
-        (out, !plan.complete)
+        out
     }
 
     /// Decodes which token a canary hit used. `hit` is whatever the canary endpoint saw: a

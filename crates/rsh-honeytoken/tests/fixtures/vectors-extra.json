@@ -1,0 +1,278 @@
+{
+"challenges": [
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"password": "Tuvo-Kabomi2041!",
+"response": "e4abdea688b5d611194151ae65516def30f680de51927acf8f364ada0243866523e47fc4b40439274b1d8b9f15e3a042af5f9c373f916c50",
+"scheme": "kerberos-pa-enc-timestamp-aes128-cts-hmac-sha1-96",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"password": "p",
+"response": "f05fce05029499ac133d9557ce7bdebd825283a84d527f828b0d074a2a72e73071a37bccc786ef7b624f5102731c3bb1a2d76430e4d60fb7",
+"scheme": "kerberos-pa-enc-timestamp-aes128-cts-hmac-sha1-96",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"password": "x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#",
+"response": "1714175c7278a1949a50ca24ed5619d42b74f4a6533921bbb186c9e61b75b1b4964a4aba0184f9bd817622fcf41a5ffa59bee921228d8f11",
+"scheme": "kerberos-pa-enc-timestamp-aes128-cts-hmac-sha1-96",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"password": "pässwörd € 1",
+"response": "da79eb0015aa997ab149367cc0bc2b00eb85ee462a2f386e6bad2cb7138572b69b13c6218e3e40913992b154e96337c30d48868c9ca8a38a",
+"scheme": "kerberos-pa-enc-timestamp-aes128-cts-hmac-sha1-96",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"iterations": 10000,
+"password": "Tuvo-Kabomi2041!",
+"response": "fea5c09d973d79bbc30fa928f95cb7302ba18e4ab695c0cc59d190c43a8f22c6c841dd8b454b81fdcc3e5e0b4e207d0cf5a0596f17f952e0",
+"scheme": "kerberos-pa-enc-timestamp-aes128-cts-hmac-sha1-96",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"password": "Tuvo-Kabomi2041!",
+"response": "b1c4f3722c74b18281fdca03ef18cdb573f90f24463e70bd5144d2087f30b1008ae918f841611dac4071cba78721d359535b951044fefe30",
+"scheme": "kerberos-pa-enc-timestamp-aes256-cts-hmac-sha1-96",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"password": "p",
+"response": "95382712e7d2b719002c41de4f5ec0f3008359335f097faa771a810f5f01c31674df4e029837eeb188266723726bafd663fc05a5a994d6a7",
+"scheme": "kerberos-pa-enc-timestamp-aes256-cts-hmac-sha1-96",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"password": "x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#",
+"response": "b630cb6e7707a484984db10ea09799d4262ba1724fee422bd5ce50ca04f891ce2becc09e8eef7d79013961ce05a5239eb46a4711a3579558",
+"scheme": "kerberos-pa-enc-timestamp-aes256-cts-hmac-sha1-96",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"password": "pässwörd € 1",
+"response": "090f999a2123631d3b9309b7974abd188e2ba7add2198344dee7b20c8f9903465315eed96ad2de719bf95dd860febda29c5f59f7dbb6194f",
+"scheme": "kerberos-pa-enc-timestamp-aes256-cts-hmac-sha1-96",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"iterations": 10000,
+"password": "Tuvo-Kabomi2041!",
+"response": "32067390fc1dd6018e35fa2031e93ebd3922ecf9fe648090c0b38705d480e2321cea9369e473439d2b40425a0ad1c47bdc9df1d1c600cf16",
+"scheme": "kerberos-pa-enc-timestamp-aes256-cts-hmac-sha1-96",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"password": "Tuvo-Kabomi2041!",
+"response": "81a55f7c106cf819de86af878f683e88940e69209e527afcbc70cc63a50fca9dafdd671c50d4984584ded0fcf68ed5829e24e89b0ed8135d0dda949a",
+"scheme": "kerberos-pa-enc-timestamp-aes128-cts-hmac-sha256-128",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"password": "p",
+"response": "f303c6a7bb5e8664a2496bd5bb0507cd44a44ab7d0def3a7e3c95e612a6484676baf808c7772aafb67c34236c372f41d2a6965e75b40aa7db5f2ea85",
+"scheme": "kerberos-pa-enc-timestamp-aes128-cts-hmac-sha256-128",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"password": "x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#",
+"response": "295ea3092f2390d8e164c9c44e564582f87a358fc94bd58730e0db0871ecb1cbfe0e2317ebfd21769fcf5a9037e42bff36f13fc31fcd7ed2a05d6a2c",
+"scheme": "kerberos-pa-enc-timestamp-aes128-cts-hmac-sha256-128",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"password": "pässwörd € 1",
+"response": "f5164463b79202387eca2b2bb648e412eac71dc7171e61e56a7a973e383daec79f8ccf0ef14d856fb88b0a484fdd437f2ea09ee0dcbb52796d29114a",
+"scheme": "kerberos-pa-enc-timestamp-aes128-cts-hmac-sha256-128",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"iterations": 40000,
+"password": "Tuvo-Kabomi2041!",
+"response": "4f86d03212aa8d5a88a00f3834647ffbc008e316cf19bcd66b930d36374dbb5a56518571bf152a944d794400f2ad8a701b9525a490bdbbc75761129b",
+"scheme": "kerberos-pa-enc-timestamp-aes128-cts-hmac-sha256-128",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"password": "Tuvo-Kabomi2041!",
+"response": "5db0727b8ec74879760150b94e71a6768d2b423a54c438a732e51f7478c65de1a95d6bfb9309ef29bd62053aa6da2a239334410db3e22c471c2ec57493e95d48a6563c8c",
+"scheme": "kerberos-pa-enc-timestamp-aes256-cts-hmac-sha384-192",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"password": "p",
+"response": "b1db629164564307b721ff66a99a6bc23976c2911ee0971bd6f887ccb44c4c3974574ceef45c79842f5a2078fc48c97ece8f15999666bc774b568b05c073661839241a4d",
+"scheme": "kerberos-pa-enc-timestamp-aes256-cts-hmac-sha384-192",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"password": "x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#",
+"response": "dc180b777343dcc8569e5eb308d5fcfc7baa7628d81019dbda131350358b101b7c635be22ae8bbe40892de8e340da6dfe6aef19d6981ad93aee5f8fbf099569ea3729128",
+"scheme": "kerberos-pa-enc-timestamp-aes256-cts-hmac-sha384-192",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"password": "pässwörd € 1",
+"response": "bf3295e409af54f8a78801120792424260154f9f11f9ee6055f4c0dfe4ea1bc16f9f32ca129291c9cf3bc694f7dddd429c8fe8cf2b558bda807eef2de353574b5aeb69e9",
+"scheme": "kerberos-pa-enc-timestamp-aes256-cts-hmac-sha384-192",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "4445434f592e4558414d504c45616c696365",
+"domain": "DECOY.EXAMPLE",
+"iterations": 40000,
+"password": "Tuvo-Kabomi2041!",
+"response": "57af890ab74d8a9f0dc348e0d7311271f62d1bac797f081fcbb624c19ed3b91cd838ca3ec0a46e6db420ee48961b9062906d98b220c478619c2dc803abe7f2d1fde6209b",
+"scheme": "kerberos-pa-enc-timestamp-aes256-cts-hmac-sha384-192",
+"source": "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)",
+"username": "alice"
+},
+{
+"challenge": "6e3d616c6963652c723d30623339396434326462663834653037383630643437613838303566626261662c723d306233393964343264626638346530373836306434376138383035666262616663313833393333613931616434653536396532336265326366663663616566352c733d4f736e386a512b6756674541615370326e4a746f64673d3d2c693d343039362c633d626977732c723d30623339396434326462663834653037383630643437613838303566626261666331383339333361393161643465353639653233626532636666366361656635",
+"domain": null,
+"password": "I­X-Tuvo 2041",
+"response": "3be390e6eb206ec53ecf184b8eddb230328b4e76",
+"scheme": "scram-sha-1",
+"source": "scramp (SASLprep applied)",
+"username": "alice"
+},
+{
+"challenge": "6e3d616c6963652c723d30623339396434326462663834653037383630643437613838303566626261662c723d306233393964343264626638346530373836306434376138383035666262616663313833393333613931616434653536396532336265326366663663616566352c733d4f736e386a512b6756674541615370326e4a746f64673d3d2c693d343039362c633d626977732c723d30623339396434326462663834653037383630643437613838303566626261666331383339333361393161643465353639653233626532636666366361656635",
+"domain": null,
+"password": "I­X-Tuvo 2041",
+"response": "cd90007a41e02b89fb4ca37d254f575368485f26",
+"scheme": "scram-sha-1",
+"source": "RFC 5802 formula with hashlib, no SASLprep",
+"username": "alice"
+},
+{
+"challenge": "6e3d616c6963652c723d65303931373761333066376634373865626563376464363031653137383436322c723d653039313737613330663766343738656265633764643630316531373834363261613638616565636332383934356535613339393232373365336131326139382c733d524e2b6b51454c72456b5769466e3554704d516e61413d3d2c693d343039362c633d626977732c723d65303931373761333066376634373865626563376464363031653137383436326161363861656563633238393435653561333939323237336533613132613938",
+"domain": null,
+"password": "Kabo mi Ⅸ!",
+"response": "e985b0dda0ef7cf4804c9750e5e5696ebdbafa20",
+"scheme": "scram-sha-1",
+"source": "scramp (SASLprep applied)",
+"username": "alice"
+},
+{
+"challenge": "6e3d616c6963652c723d65303931373761333066376634373865626563376464363031653137383436322c723d653039313737613330663766343738656265633764643630316531373834363261613638616565636332383934356535613339393232373365336131326139382c733d524e2b6b51454c72456b5769466e3554704d516e61413d3d2c693d343039362c633d626977732c723d65303931373761333066376634373865626563376464363031653137383436326161363861656563633238393435653561333939323237336533613132613938",
+"domain": null,
+"password": "Kabo mi Ⅸ!",
+"response": "c9f9189c93a16dd7f78c1e3341a4647bb32cddcb",
+"scheme": "scram-sha-1",
+"source": "RFC 5802 formula with hashlib, no SASLprep",
+"username": "alice"
+},
+{
+"challenge": "6e3d616c6963652c723d66333362613266643863363934363032626230643930366332313235343832352c723d663333626132666438633639343630326262306439303663323132353438323539366262663131373537396434633132383232646663646237623365336432632c733d4f325575325246647166585a4b563649632f747531773d3d2c693d343039362c633d626977732c723d66333362613266643863363934363032626230643930366332313235343832353936626266313137353739643463313238323264666364623762336533643263",
+"domain": null,
+"password": "I­X-Tuvo 2041",
+"response": "0ab876520825c6a78970be774bbf44c1692ee3fec257b6ce047ce4b4f8bcb561",
+"scheme": "scram-sha-256",
+"source": "scramp (SASLprep applied)",
+"username": "alice"
+},
+{
+"challenge": "6e3d616c6963652c723d66333362613266643863363934363032626230643930366332313235343832352c723d663333626132666438633639343630326262306439303663323132353438323539366262663131373537396434633132383232646663646237623365336432632c733d4f325575325246647166585a4b563649632f747531773d3d2c693d343039362c633d626977732c723d66333362613266643863363934363032626230643930366332313235343832353936626266313137353739643463313238323264666364623762336533643263",
+"domain": null,
+"password": "I­X-Tuvo 2041",
+"response": "c3c1f41d27b1b7c3e76f72ebb5dca74e38187b33362e533cf8631e2c0bdfaa0d",
+"scheme": "scram-sha-256",
+"source": "RFC 5802 formula with hashlib, no SASLprep",
+"username": "alice"
+},
+{
+"challenge": "6e3d616c6963652c723d31383237306531633463313534343862383563373135303235383262633235322c723d313832373065316334633135343438623835633731353032353832626332353262653064363463306630316234633539393132313736306237346130303939372c733d756b304131346368702f4c387261434869714a4843413d3d2c693d343039362c633d626977732c723d31383237306531633463313534343862383563373135303235383262633235326265306436346330663031623463353939313231373630623734613030393937",
+"domain": null,
+"password": "Kabo mi Ⅸ!",
+"response": "5ef25f4fc3d6d0a10cd7db45228699766c7ac346a5af49c35efbaf537fc9316a",
+"scheme": "scram-sha-256",
+"source": "scramp (SASLprep applied)",
+"username": "alice"
+},
+{
+"challenge": "6e3d616c6963652c723d31383237306531633463313534343862383563373135303235383262633235322c723d313832373065316334633135343438623835633731353032353832626332353262653064363463306630316234633539393132313736306237346130303939372c733d756b304131346368702f4c387261434869714a4843413d3d2c693d343039362c633d626977732c723d31383237306531633463313534343862383563373135303235383262633235326265306436346330663031623463353939313231373630623734613030393937",
+"domain": null,
+"password": "Kabo mi Ⅸ!",
+"response": "7ef462e8fda3a2b28dbaaaf0228b6a5e85bc7c6d99965d771cb8294e5952a17a",
+"scheme": "scram-sha-256",
+"source": "RFC 5802 formula with hashlib, no SASLprep",
+"username": "alice"
+},
+{
+"challenge": "9424b9676197a13a",
+"domain": "CorpDom",
+"password": "x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#x9#",
+"response": "677c758ccb054fc281d2914feef6489314be84ee4d20fa8c",
+"scheme": "lm",
+"source": "impacket",
+"username": "Alice"
+},
+{
+"challenge": "245ff5046024f687",
+"domain": "CorpDom",
+"password": "Tuvo-Kabomi2041!",
+"response": "886535c491beeaa68e43acd9ac43ea2a3f37b17d0db2373f",
+"scheme": "lm",
+"source": "impacket",
+"username": "Alice"
+}
+]
+}

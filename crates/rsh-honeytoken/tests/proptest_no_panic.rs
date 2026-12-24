@@ -7,7 +7,10 @@ use std::sync::{Arc, OnceLock};
 use common::*;
 use proptest::prelude::*;
 use rsh_base::{CapturedCredential, CapturedSecret, TestEnv};
-use rsh_honeytoken::{ActiveSet, Discriminator, Minter, PlacementId, ScanLimits, Scanner};
+use rsh_honeytoken::kinds::pem::{PrivateKeyAlgorithm, PrivateKeySpec};
+use rsh_honeytoken::{
+    ActiveSet, Discriminator, KindSpec, Minter, MinterConfig, PlacementId, ScanLimits, Scanner,
+};
 
 struct Fixture {
     minter: Minter,
@@ -132,5 +135,98 @@ proptest! {
             }
         }
         let _ = &f.env;
+    }
+}
+
+/// A scanner that opens encrypted OpenSSH keys (one bcrypt round), and the key it minted.
+fn sealed_fixture() -> &'static (Scanner, Vec<u8>) {
+    static F: OnceLock<(Scanner, Vec<u8>)> = OnceLock::new();
+    F.get_or_init(|| {
+        let env = env(83);
+        let mut spec = PrivateKeySpec::new("sealed", PrivateKeyAlgorithm::Ed25519Openssh);
+        spec.passphrase = Some("illustrative".into());
+        spec.kdf_rounds = Some(1);
+        let minter = Minter::from_specs(
+            keyring(env.as_ref()),
+            &[KindSpec::PrivateKey(spec)],
+            MinterConfig::default(),
+        )
+        .unwrap();
+        let p = minter.new_placement(PlacementId(1), env.as_ref()).unwrap();
+        let token = minter
+            .mint("sealed", &p, &Discriminator::None, env.as_ref())
+            .unwrap();
+        let armoured: String = token
+            .value
+            .lines()
+            .filter(|l| !l.starts_with('-'))
+            .collect();
+        use base64::Engine as _;
+        let blob = base64::engine::general_purpose::STANDARD
+            .decode(armoured)
+            .unwrap();
+        (minter.scanner(env), blob)
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+
+    /// The reader of encrypted keys: a real blob cut, patched and extended.
+    #[test]
+    fn damaged_encrypted_keys_never_panic(
+        cut in 0usize..600,
+        patches in proptest::collection::vec((0usize..600, any::<u8>()), 0..12),
+        tail in proptest::collection::vec(any::<u8>(), 0..64),
+    ) {
+        let (scanner, blob) = sealed_fixture();
+        let mut bytes = blob.clone();
+        for (at, value) in patches {
+            let len = bytes.len();
+            if let Some(byte) = bytes.get_mut(at % len) {
+                *byte = value;
+            }
+        }
+        bytes.truncate(cut);
+        bytes.extend_from_slice(&tail);
+        let _ = scanner.scan(&bytes);
+        let mut prefixed = b"openssh-key-v1\0".to_vec();
+        prefixed.extend_from_slice(&tail);
+        let _ = scanner.scan(&prefixed);
+    }
+
+    #[test]
+    fn exchanges_of_arbitrary_bytes_never_panic(
+        challenge in proptest::collection::vec(any::<u8>(), 0..200),
+        response in proptest::collection::vec(any::<u8>(), 0..200),
+        password in ".{0,40}",
+    ) {
+        let f = fixture();
+        for scheme in [
+            "kerberos-pa-enc-timestamp-aes128-cts-hmac-sha256-128",
+            "kerberos-pa-enc-timestamp-aes256-cts-hmac-sha384-192",
+            "scram-sha-256",
+            "http-digest-md5",
+            "lm",
+        ] {
+            let cred = CapturedCredential {
+                mechanism: scheme.into(),
+                username: Some(password.clone()),
+                domain: None,
+                workstation: None,
+                secret: CapturedSecret::ChallengeResponse {
+                    scheme: scheme.into(),
+                    challenge: challenge.clone(),
+                    response: response.clone(),
+                    crackable: None,
+                },
+            };
+            // A few candidates: each AES or SCRAM one runs thousands of rounds.
+            let _ = f
+                .scanner
+                .clone()
+                .with_challenge_budget(2)
+                .check_credential_report(&cred);
+        }
     }
 }

@@ -126,16 +126,17 @@ trait ValidityChecker { fn check(&self, &NormalizedName, &SecretBytes) -> BoxFut
 | `detection.max_total_events` | 262144 | Budget across sources (LRU eviction) |
 | `detection.realert_after_secs` | 3600 | Same (kind, subject) burst repeated at most this often |
 | `detection.short.*` | bf 20, spray 10 users & ratio 3.0, stuffing 20 pairs, ≤ 2 tries, 0.9 / 0.8 / 0.5 | `Thresholds` |
-| `detection.long.*` | bf 30, spray 15, stuffing 30, rest as short | `Thresholds` |
+| `detection.long.*` | bf 30, spray 15, stuffing 30, rest as short | `Thresholds`; a partial override keeps the long-window defaults |
+| `detection.attempts.*` | enabled; `challenge_response` and `hash`; 3600 s; 2048 events; 20 attempts per user (30 across sources); spraying 15 users (25 across sources) with ≤ 3 attempts each | see below |
 | `detection.low_and_slow` | true | |
 | `detection.distributed` | enabled, `min_sources` 3, `max_events` 65536 | All-sources window |
-| `detection.public_keys` | enabled; `short` and `long` thresholds with the password defaults | Offered public keys through the volume detectors, see below |
+| `detection.public_keys` | enabled; `short` and `long` thresholds with the password defaults (a partial `long` keeps the long ones) | Offered public keys through the volume detectors, see below |
 | `detection.reuse` | enabled, 2 decoys or 2 products, 30 days, 100000 pairs (FIFO), 16 values per pair | |
 | `detection.wordlist` | enabled, 128 hashes, 32 bands, ≥ 20 distinct secrets, similarity ≥ 0.5, 4096 sources (LRU), 4096 counted per source | |
 | `detection.per_subject_realert_secs` | 86400 | Directory, default-credential, partial-honey de-duplication |
 | `detection.max_dedup_entries` | 65536 | |
 | `detection.max_evidence` | 8 | Evidence references per pattern finding |
-| `severity.base` | see below | Per kind |
+| `severity.base` | see below | Per kind; an override gives the kinds it changes |
 | `severity.real_accounts_floor` / `privileged_floor` | medium / high | Pattern findings that targeted real / privileged or executive accounts in the window |
 | `severity.directory` | no_match info, plausible low, disabled_or_former medium, real_account medium, real_executive high, real_privileged high | |
 | `severity.confusable_cap` | low | Look-alike matches capped |
@@ -147,7 +148,25 @@ trait ValidityChecker { fn check(&self, &NormalizedName, &SecretBytes) -> BoxFut
 `global_window_secs` 3600, `max_tracked_accounts` 100000.
 
 `StoreLimits`: `bucket_secs` 3600, `max_buckets` 336, `max_aggregates` 20000,
-`max_values_per_bucket` 1024, `top_k_capacity` 32, `max_key_bytes` 128.
+`max_values_per_bucket` 1024, `top_k_capacity` 32, `max_key_bytes` 128, `max_hash_links`
+100000.
+
+`severity.directory` is overridden the same way as `severity.base`: class by class.
+
+### Challenge–response and hash attempts
+
+The keyed hash of a challenge–response exchange is different at every attempt, so these
+attempts (and, by default, hashes sent as such) cannot enter the distinct-secret detectors:
+nothing says whether two of them used one password. They are counted instead
+(`detection.attempts`):
+
+* `brute_force`: one user name tried `min_attempts_per_user` times;
+* `password_spraying`: `min_users` user names tried from one source with at most
+  `max_attempts_per_user` attempts for each on average, which is how a sprayer stays under
+  lock-out limits (`distributed_min_users` across sources). The finding lists no secret
+  hash and has `detail.secret_kind` = `challenge_response` or `hash`: it says many accounts
+  were tried, not that one password was. A credential-stuffing run over such a protocol
+  looks the same. `min_users: 0` turns it off.
 
 ### Public keys
 
@@ -258,7 +277,7 @@ account):
 | `counts` | map string → integer | Kind-specific: `attempts`, `distinct_users`, `distinct_secrets`, `distinct_pairs`, `users_for_secret`, `distinct_secrets_for_user`, `attempts_for_user`, `pairs_tried_at_most_limit`, `email_shaped_users`, `sources_for_user`, `sources_for_secret`, `distinct_sources`, `distinct_decoys`, `distinct_products`, `a_distinct_secrets`, `b_distinct_secrets` |
 | `evidence` | [`{record_id, session_id, observed_at}`] | Records to open in the console; most recent last |
 | `detail.type` | enum | `none`, `pattern`, `directory`, `honey`, `default_credential`, `wordlist`, `validity` |
-| `detail` (`pattern`) | | `thresholds` applied; `real_accounts_targeted`, `privileged_targeted` within the window; `secret_kind` (`public_key` for patterns of keys, else absent) |
+| `detail` (`pattern`) | | `thresholds` applied; `real_accounts_targeted`, `privileged_targeted` within the window; `secret_kind` (`public_key` for patterns of keys; `challenge_response` or `hash` for spraying found by account count; else absent) |
 | `detail` (`directory`) | | `class`, `strength`, `flags`, `snapshot_version` |
 | `detail` (`honey`) | | `matched` (`full`, `name_only`, `secret_only`), `planted_at`, `planted_on`, `campaign`, `secret_presented` |
 | `detail` (`default_credential`) | | `descriptor_id`, `descriptor_product`, `product_matched` |
@@ -325,19 +344,25 @@ Assumed, not verified against a real system:
   never builds them.
 * Keyboard layouts and season/month lists are configuration defaults for English and French
   users, not data captured from the organisation.
+* The account-count thresholds of spraying (15 users, 25 across sources, 3 attempts each)
+  are judgement, like the other thresholds.
+
+Also tested (`tests/followups.rs`): spraying over challenge–response and hashes (positive,
+just under, many attempts per account, distributed, checkpoint), one entry per secret in
+the store lists across a pepper rotation and a restart, the bound on the links, partial
+overrides, and other spellings of a person's name under operator rules (with property tests
+over arbitrary rules and names).
 
 ## Known gaps and follow-ups
 
-* Challenge–response and hash attempts feed an attempt-count brute-force detector
-  (`DetectionConfig.attempts`); they still do not feed the distinct-secret detectors (their
-  keyed hashes are per exchange).
-* A partial `detection.long` (or `public_keys.long`) override takes the omitted values from
-  the short-window defaults, not from the long-window ones: give all of them.
+* Challenge–response and hash attempts are counted, not compared (see above): spraying and
+  stuffing over them cannot be told apart, and reuse and shared word lists do not see them.
 * Pepper rotation is dual-hash (`PepperRotation`: `next` before the switch, `previous` for a
   grace period after): records carry `alt_hashes`, honey matching and the detectors follow
-  both, and detector state is re-keyed when records under the new pepper arrive. The
-  store's top user-name and secret lists are still kept per pepper, so they split across the
-  rotation until the old buckets age out.
+  both, detector state is re-keyed when records under the new pepper arrive, and the store
+  lists each secret once, under the pepper of the newest record. A secret that was not
+  attempted during the dual-hash period keeps its old hash in the lists until its buckets
+  age out: the store never holds the clear value to hash it again.
 * Detector and store state survive restarts through `CredIntel::snapshot`/`restore`
   (`CredIntelSnapshot`, serde, versioned); the caller decides where it is persisted. A
   wordlist sketch is dropped on restore when its seed or hash count changed.
@@ -345,6 +370,7 @@ Assumed, not verified against a real system:
 * "Real person, wrong format" matches (`MatchStrength::FormatVariant`) need operator rules
   (`OrgNaming.name_variants`: a parse regex and target formats); none ship, so the check is
   off by default. Severity of such findings is capped by `SeverityPolicy.format_variant_cap`.
+  The rules have only been tried on the invented names of the tests.
 * Retention (docs/06 §8: passwords deleted after 90 days, user names kept in aggregate) is
   the storage layer's job: records are deletable units and the store has `purge_before`.
 * Zeroisation covers buffers this crate owns (including `RevealedSecret::to_json`); copies

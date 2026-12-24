@@ -26,7 +26,7 @@ use crate::kind::{
     AssembleContext, Assembled, Carrier, CarrierDomain, DecoyKeyPair, TokenKind, check_ident,
 };
 use crate::kinds::der;
-use crate::kinds::pem::{ED25519_PKCS8_PREFIX, p256_pkcs8_der, p256_public, p256_spki_der};
+use crate::kinds::pem::{Curve, ED25519_PKCS8_PREFIX, ec_pkcs8_der, ec_spki_der};
 use crate::kinds::rsa::{self, RsaHash, RsaKey};
 use crate::spec::FormatSpec;
 use crate::types::KindClass;
@@ -53,6 +53,8 @@ pub enum JwtAlgorithm {
     ES256,
     /// ECDSA P-384 with SHA-384.
     ES384,
+    /// ECDSA P-521 with SHA-512.
+    ES512,
     /// Ed25519, under the JOSE name `EdDSA` (RFC 8037).
     EdDSA,
 }
@@ -68,6 +70,7 @@ impl JwtAlgorithm {
             JwtAlgorithm::RS512 => "RS512",
             JwtAlgorithm::ES256 => "ES256",
             JwtAlgorithm::ES384 => "ES384",
+            JwtAlgorithm::ES512 => "ES512",
             JwtAlgorithm::EdDSA => "EdDSA",
         }
     }
@@ -107,6 +110,7 @@ enum AsymKey {
     Rsa(RsaKey),
     P256(Zeroizing<Vec<u8>>),
     P384(Zeroizing<Vec<u8>>),
+    P521(Zeroizing<Vec<u8>>),
     /// The seed.
     Ed25519(Zeroizing<[u8; 32]>),
 }
@@ -142,6 +146,17 @@ fn derive_asym(
             })
             .map(AsymKey::P384)
             .ok_or_else(|| fail("no P-384 scalar")),
+        JwtAlgorithm::ES512 => (0..EC_DRAWS)
+            .find_map(|i| {
+                let mut d = Zeroizing::new(secret(&format!("{ASYM_LABEL}/p521-{i}"), 66));
+                // The order has 521 bits: keep one bit of the first of the 66 octets.
+                if let Some(first) = d.first_mut() {
+                    *first &= 1;
+                }
+                p521::SecretKey::from_slice(&d).ok().map(|_| d)
+            })
+            .map(AsymKey::P521)
+            .ok_or_else(|| fail("no P-521 scalar")),
         JwtAlgorithm::EdDSA => {
             let drawn = Zeroizing::new(secret(&format!("{ASYM_LABEL}/ed25519"), 32));
             <[u8; 32]>::try_from(drawn.as_slice())
@@ -175,6 +190,11 @@ fn sign_asym(algorithm: JwtAlgorithm, key: &AsymKey, data: &[u8]) -> Result<Vec<
             let sig: p384::ecdsa::Signature = sk.sign(data);
             Ok(sig.to_bytes().to_vec())
         }
+        AsymKey::P521(d) => {
+            let sk = p521::ecdsa::SigningKey::from_slice(d).map_err(|_| fail("P-521 key"))?;
+            let sig: p521::ecdsa::Signature = sk.sign(data);
+            Ok(sig.to_bytes().to_vec())
+        }
         AsymKey::Ed25519(seed) => {
             let sk = ed25519_dalek::SigningKey::from_bytes(seed);
             Ok(ed25519_dalek::Signer::sign(&sk, data).to_bytes().to_vec())
@@ -186,9 +206,34 @@ fn b64u(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// PKCS#8, SPKI and JWK of an EC key.
+fn ec_key_pair(
+    algorithm: JwtAlgorithm,
+    curve: Curve,
+    name: &str,
+    d: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>, serde_json::Value)> {
+    let public = curve
+        .public(d)
+        .ok_or_else(|| HoneytokenError::Internal(format!("JWT key pair: {name} key")))?;
+    let size = curve.size();
+    let x = public.get(1..1 + size).unwrap_or_default();
+    let y = public.get(1 + size..1 + 2 * size).unwrap_or_default();
+    Ok((
+        ec_pkcs8_der(curve, d, &public),
+        ec_spki_der(curve, &public),
+        serde_json::json!({
+            "kty": "EC",
+            "crv": name,
+            "alg": algorithm.name(),
+            "use": "sig",
+            "x": b64u(x),
+            "y": b64u(y),
+        }),
+    ))
+}
+
 fn key_pair(algorithm: JwtAlgorithm, key: &AsymKey) -> Result<DecoyKeyPair> {
-    use p384::elliptic_curve::sec1::ToSec1Point;
-    let fail = |m: &str| HoneytokenError::Internal(format!("JWT key pair: {m}"));
     let (private_der, public_der, jwk) = match key {
         AsymKey::Rsa(k) => (
             k.pkcs8_der(),
@@ -201,50 +246,9 @@ fn key_pair(algorithm: JwtAlgorithm, key: &AsymKey) -> Result<DecoyKeyPair> {
                 "e": b64u(&k.e.to_bytes_be()),
             }),
         ),
-        AsymKey::P256(d) => {
-            let public = p256_public(d).ok_or_else(|| fail("P-256 key"))?;
-            let (x, y) = (public.get(1..33), public.get(33..65));
-            (
-                p256_pkcs8_der(d, &public),
-                p256_spki_der(&public),
-                serde_json::json!({
-                    "kty": "EC",
-                    "crv": "P-256",
-                    "alg": algorithm.name(),
-                    "use": "sig",
-                    "x": b64u(x.unwrap_or_default()),
-                    "y": b64u(y.unwrap_or_default()),
-                }),
-            )
-        }
-        AsymKey::P384(d) => {
-            let sk = p384::SecretKey::from_slice(d).map_err(|_| fail("P-384 key"))?;
-            let public = sk.public_key().to_sec1_point(false).as_bytes().to_vec();
-            let (x, y) = (public.get(1..49), public.get(49..97));
-            let curve = der::oid(&[0x2b, 0x81, 0x04, 0x00, 0x22]);
-            let alg = der::sequence(&[&der::oid(der::OID_EC_PUBLIC_KEY), &curve]);
-            let ec = der::sequence(&[
-                &der::integer_u32(1),
-                &der::tlv(der::TAG_OCTET_STRING, d),
-                &der::context(1, &der::bit_string(&public)),
-            ]);
-            (
-                der::sequence(&[
-                    &der::integer_u32(0),
-                    &alg,
-                    &der::tlv(der::TAG_OCTET_STRING, &ec),
-                ]),
-                der::sequence(&[&alg, &der::bit_string(&public)]),
-                serde_json::json!({
-                    "kty": "EC",
-                    "crv": "P-384",
-                    "alg": algorithm.name(),
-                    "use": "sig",
-                    "x": b64u(x.unwrap_or_default()),
-                    "y": b64u(y.unwrap_or_default()),
-                }),
-            )
-        }
+        AsymKey::P256(d) => ec_key_pair(algorithm, Curve::P256, "P-256", d)?,
+        AsymKey::P384(d) => ec_key_pair(algorithm, Curve::P384, "P-384", d)?,
+        AsymKey::P521(d) => ec_key_pair(algorithm, Curve::P521, "P-521", d)?,
         AsymKey::Ed25519(seed) => {
             let public = ed25519_dalek::SigningKey::from_bytes(seed)
                 .verifying_key()

@@ -15,6 +15,8 @@ argon2 = { version = "0.6", default-features = false, features = ["alloc", "zero
 memchr = "2.7"
 base64 = { workspace = true }
 bcrypt = "0.19"
+bcrypt-pbkdf = "0.11"
+ctr = "0.10"
 des = "0.9.0"
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 hex = { workspace = true }
@@ -27,10 +29,12 @@ num-traits = "0.2"
 p256 = { version = "0.14", default-features = false, features = ["alloc", "arithmetic", "ecdsa", "pkcs8"] }
 pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
 p384 = { version = "0.14", default-features = false, features = ["alloc", "arithmetic", "ecdsa", "pkcs8"] }
+p521 = { version = "0.14", default-features = false, features = ["alloc", "arithmetic", "ecdsa", "pkcs8"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true, features = ["zeroize"] }
+stringprep = "0.1"
 subtle = "2.6"
 thiserror = { workspace = true }
 tokio = { version = "1.54", default-features = false, features = ["rt"] }

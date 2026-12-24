@@ -2,21 +2,23 @@
 """Reference values from independent implementations, for the honeytoken tests.
 
 Challenge-response exchanges come from client libraries (smtplib, poplib, impacket, PyMySQL,
-passlib, scramp, requests) and password hashes from libxcrypt, argon2-cffi, python-bcrypt,
-passlib and impacket. Where no library covers a variant, the RFC formula is computed with
+passlib, scramp, requests, and MIT libkrb5 for the Kerberos AES types) and password hashes
+from libxcrypt, argon2-cffi, python-bcrypt, passlib and impacket. Where no library covers a variant, the RFC formula is computed with
 hashlib and the entry says so (`source`). All passwords are invented.
 
     docker build -t rsh-honeytoken-vectors -f Dockerfile.vectors .
     docker run --rm --network none -v "$PWD":/gen:ro -v OUT:/out rsh-honeytoken-vectors \
         python3 -I -B /gen/make_vectors.py /out
 
-Writes `vectors.json` into the directory given.
+Writes `vectors.json` and `vectors-extra.json` into the directory given. Some values of the
+first are random (nonces of `requests` and `scramp`, `bcrypt` salts) and differ between runs.
 """
 
 import base64
 import crypt
 import ctypes
 import hashlib
+import hmac
 import json
 import poplib
 import random
@@ -258,16 +260,139 @@ def hashes():
     return out
 
 
+class KrbData(ctypes.Structure):
+    _fields_ = [("magic", ctypes.c_int32), ("length", ctypes.c_uint), ("data", ctypes.c_void_p)]
+
+
+class KrbKeyblock(ctypes.Structure):
+    _fields_ = [("magic", ctypes.c_int32), ("enctype", ctypes.c_int32),
+                ("length", ctypes.c_uint), ("contents", ctypes.c_void_p)]
+
+
+class KrbEncData(ctypes.Structure):
+    _fields_ = [("magic", ctypes.c_int32), ("enctype", ctypes.c_int32),
+                ("kvno", ctypes.c_uint), ("ciphertext", KrbData)]
+
+
+def krb_data(value):
+    buffer = ctypes.create_string_buffer(value, len(value))
+    data = KrbData(0, len(value), ctypes.cast(buffer, ctypes.c_void_p))
+    data.keep = buffer
+    return data
+
+
+def mit_timestamp(etype, password, salt, iterations):
+    """An encrypted timestamp by MIT libkrb5 (key usage 1), with its own confounder."""
+    lib = ctypes.CDLL("libkrb5.so.3")
+    context = ctypes.c_void_p()
+    assert lib.krb5_init_context(ctypes.byref(context)) == 0
+    params = None if iterations is None else ctypes.byref(krb_data(iterations.to_bytes(4, "big")))
+    key = KrbKeyblock()
+    string, salted = krb_data(password.encode()), krb_data(salt)
+    assert lib.krb5_c_string_to_key_with_params(
+        context, etype, ctypes.byref(string), ctypes.byref(salted), params, ctypes.byref(key)) == 0
+    stamp = bytes.fromhex("301aa011180f32303236313232313132303030305aa10502030186a0")
+    length = ctypes.c_size_t()
+    assert lib.krb5_c_encrypt_length(context, etype, ctypes.c_size_t(len(stamp)),
+                                     ctypes.byref(length)) == 0
+    output = KrbEncData()
+    cipher = ctypes.create_string_buffer(length.value)
+    output.ciphertext = KrbData(0, length.value, ctypes.cast(cipher, ctypes.c_void_p))
+    plain = krb_data(stamp)
+    assert lib.krb5_c_encrypt(context, ctypes.byref(key), 1, None, ctypes.byref(plain),
+                              ctypes.byref(output)) == 0
+    return cipher.raw[:output.ciphertext.length]
+
+
+def mit_kerberos():
+    out = []
+    names = {17: "aes128-cts-hmac-sha1-96", 18: "aes256-cts-hmac-sha1-96",
+             19: "aes128-cts-hmac-sha256-128", 20: "aes256-cts-hmac-sha384-192"}
+    salt = b"DECOY.EXAMPLEalice"
+    source = "MIT libkrb5 (krb5_c_string_to_key_with_params, krb5_c_encrypt)"
+    for etype, name in names.items():
+        # MIT refuses counts below the type's default, so the other count is above it.
+        other = 10000 if etype < 19 else 40000
+        for password, iterations in [(p, None) for p in PASSWORDS] + [(PASSWORDS[0], other)]:
+            made = entry("kerberos-pa-enc-timestamp-" + name, password, salt,
+                         mit_timestamp(etype, password, salt, iterations), source, "alice",
+                         "DECOY.EXAMPLE")
+            if iterations is not None:
+                made["iterations"] = iterations
+            out.append(made)
+    return out
+
+
+# Passwords SASLprep changes: a soft hyphen (mapped to nothing), a no-break space (mapped to
+# a space) and a Roman numeral (normalised to letters).
+PREPARED = ["I\u00adX-Tuvo 2041", "Kabo\u00a0mi \u2168!"]
+
+
+def scram_saslprep():
+    """scramp prepares a password with SASLprep; a client that does not is computed from the
+    RFC 5802 formula."""
+    out = []
+    for name, digest in [("SCRAM-SHA-1", "sha1"), ("SCRAM-SHA-256", "sha256")]:
+        for password in PREPARED:
+            mechanism = scramp.ScramMechanism(name)
+            salt = noise(16)
+            info = mechanism.make_auth_info(password, iteration_count=4096, salt=salt)
+            server = mechanism.make_server(lambda user: info)
+            client = scramp.ScramClient([name], "alice", password)
+            first = client.get_client_first()
+            server.set_client_first(first)
+            server_first = server.get_server_first()
+            client.set_server_first(server_first)
+            final = client.get_client_final()
+            server.set_client_final(final)
+            without_proof, proof = final.rsplit(",p=", 1)
+            bare = first[len("n,,"):]
+            auth_message = ",".join([bare, server_first, without_proof]).encode()
+            proof = base64.b64decode(proof)
+
+            def formula(secret):
+                salted = hashlib.pbkdf2_hmac(digest, secret, salt, 4096)
+                key = hmac.new(salted, b"Client Key", digest).digest()
+                signature = hmac.new(hashlib.new(digest, key).digest(), auth_message, digest)
+                return bytes(a ^ b for a, b in zip(key, signature.digest()))
+
+            raw = formula(password.encode())
+            assert proof != raw, "scramp did not prepare the password"
+            out.append(entry(name.lower(), password, auth_message, proof,
+                             "scramp (SASLprep applied)", "alice"))
+            out.append(entry(name.lower(), password, auth_message, raw,
+                             "RFC 5802 formula with hashlib, no SASLprep", "alice"))
+    return out
+
+
+def lm_long():
+    """impacket computes the LM hash of a longer password from its first 14 characters."""
+    out = []
+    for password in ["x9#" * 30, "Tuvo-Kabomi2041!"]:
+        challenge = noise(8)
+        response = ntlm.ntlmssp_DES_encrypt(ntlm.LMOWFv1(password, ""), challenge)
+        out.append(entry("lm", password, challenge, response, "impacket", "Alice", "CorpDom"))
+    return out
+
+
+def write(path, data):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=0, sort_keys=True)
+        f.write("\n")
+
+
 def main(out):
     random.seed(20261221)
     data = {
         "challenges": cram_and_apop() + netntlm() + databases() + scram() + http_digest() + kerberos(),
         "hashes": hashes(),
     }
-    with open(out + "/vectors.json", "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=0, sort_keys=True)
-        f.write("\n")
-    print(len(data["challenges"]), "exchanges,", len(data["hashes"]), "hashes")
+    write(out + "/vectors.json", data)
+    RNG.seed(20261224)
+    extra = {"challenges": mit_kerberos() + scram_saslprep() + lm_long()}
+    write(out + "/vectors-extra.json", extra)
+    print(len(data["challenges"]), "exchanges,", len(data["hashes"]), "hashes,",
+          len(extra["challenges"]), "extra exchanges")
 
 
 if __name__ == "__main__":

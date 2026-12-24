@@ -697,3 +697,30 @@ proptest! {
         }
     }
 }
+
+/// Whoever can write in the directory can replace the journal, whatever its own mode.
+#[cfg(unix)]
+#[test]
+fn a_directory_anybody_can_write_to_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = dir.path().join("state");
+    std::fs::create_dir(&inner).unwrap();
+    let path = inner.join("registry.jsonl");
+    set_mode(&inner, 0o777);
+    let e = FileRegistry::open(&path)
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("can be written to by anybody"), "{e}");
+    // The sticky bit protects the file, and a group is only reported.
+    for mode in [0o1777, 0o775, 0o700] {
+        set_mode(&inner, mode);
+        assert!(FileRegistry::open(&path).is_ok(), "{mode:o}");
+    }
+    // The directory of the file a link names is the one that counts.
+    let link = dir.path().join("link.jsonl");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    set_mode(&inner, 0o777);
+    assert!(FileRegistry::open(&link).is_err());
+    set_mode(&inner, 0o700);
+}

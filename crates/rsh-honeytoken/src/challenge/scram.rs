@@ -5,7 +5,10 @@
 //! * `client-first-bare,server-first` as challenge and the client-final message
 //!   (`c=…,r=…,p=…`) as response.
 //!
-//! Passwords are used as they are; SASLprep is not applied, which changes nothing for ASCII.
+//! A password is tried as it is and, where SASLprep (RFC 4013) changes it, in its prepared
+//! form too: clients differ, and PostgreSQL falls back to the raw bytes.
+
+use std::borrow::Cow;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -13,7 +16,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 
-use super::{ct_eq, xor};
+use super::{NotTried, ct_eq, xor};
 
 /// Largest iteration count computed. The count comes from the decoy's own first message.
 const MAX_ITERATIONS: u32 = 1_000_000;
@@ -42,13 +45,27 @@ pub(super) fn ambiguous(challenge: &[u8]) -> bool {
         .is_some()
 }
 
-/// The iteration count of an exchange, which is what one candidate costs.
-pub(super) fn iterations(challenge: &[u8]) -> Option<u32> {
-    std::str::from_utf8(server_first(challenge)?.1)
-        .ok()?
-        .parse()
+/// The iteration count of an exchange, which is what one derivation costs, or why there is
+/// none to compute.
+pub(super) fn iterations(challenge: &[u8]) -> Result<u32, NotTried> {
+    let count: u64 = server_first(challenge)
+        .and_then(|(_, count)| std::str::from_utf8(count).ok())
+        .and_then(|count| count.parse().ok())
+        .ok_or(NotTried::ScramServerFirst)?;
+    u32::try_from(count)
         .ok()
         .filter(|n| (1..=MAX_ITERATIONS).contains(n))
+        .ok_or(NotTried::ScramIterations)
+}
+
+/// The forms of `password` a client may derive from: as typed, and prepared by SASLprep
+/// where that differs.
+pub(super) fn forms(password: &str) -> impl Iterator<Item = Cow<'_, str>> {
+    let prepared = stringprep::saslprep(password)
+        .ok()
+        .filter(|p| p.as_ref() != password)
+        .map(|p| Cow::Owned(p.into_owned()));
+    std::iter::once(Cow::Borrowed(password)).chain(prepared)
 }
 
 macro_rules! proof_check {
@@ -110,11 +127,11 @@ pub(super) fn verify(hash: &str, password: &str, challenge: &[u8], response: &[u
     if proof.len() != size {
         return false;
     }
-    let (Some(Ok(salt)), Some(rounds)) = (
+    let (Some(Ok(salt)), Ok(rounds)) = (
         server_first(challenge).map(|(salt, _)| STANDARD.decode(salt)),
         iterations(challenge),
     ) else {
         return false;
     };
-    check(password, &salt, rounds, &auth_message, &proof)
+    forms(password).any(|p| check(&p, &salt, rounds, &auth_message, &proof))
 }
