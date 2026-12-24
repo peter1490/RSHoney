@@ -1043,3 +1043,40 @@ scenarios:
       - xfer: NLST reports/st[o]ck*
       - xfer: NLST r*/st*
       - quit
+  - id: type-spacing
+    description: TYPE takes exactly one space before its second word
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - send: 'TYPE A  N\r\n'
+      - reply
+      - send: 'TYPE  I\r\n'
+      - reply
+      - cmd: TYPE A N
+      - quit
+  - id: ascii-resume
+    description: A restart offset is refused for a download in ASCII mode
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE A
+      - cmd: REST 5
+      - xfer: RETR reports/stock-2026-02.csv
+      - cmd: REST 0
+      - xfer: RETR reports/stock-2026-02.csv
+      - quit
+  - id: tilde-arguments
+    description: A leading ~ is expanded before the command sees it, except by MDTM
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: CWD ~/reports
+      - cmd: PWD
+      - cmd: CWD ~upload
+      - cmd: CWD ~
+      - cmd: PWD
+      - cmd: SIZE ~/reports/stock-2026-02.csv
+      - cmd: MDTM ~/reports/stock-2026-02.csv
+      - xfer: LIST ~
+      - xfer: NLST ~/reports
+      - quit

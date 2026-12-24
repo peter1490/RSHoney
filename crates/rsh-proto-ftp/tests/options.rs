@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
+use rsh_base::CapturedSecret;
 use rsh_proto_ftp::{
     DelayRange, EbcdicNewline, EbcdicType, FsSeed, FtpEventKind, FtpPersona, FtpServices,
     GlobRules, LangReplies, MemoryFs, OverlayLimits, OverlayRegistry, Reply, SiteChmod, SiteCopy,
@@ -144,6 +145,9 @@ fn glob(braces: bool, expand_directories: bool, no_match: Option<Reply>) -> Arc<
             brackets: false,
             directories: false,
             nlst_no_match: None,
+            nlst_dot_patterns: false,
+            backslash_escapes: false,
+            nlst_reverse_order: false,
         });
     })
 }
@@ -461,6 +465,7 @@ fn chmod_persona(unix: bool) -> Arc<FtpPersona> {
             mode_mask: None,
             missing_path: None,
             denied: None,
+            symbolic: false,
         });
     })
 }
@@ -551,6 +556,12 @@ fn copy_persona(unix: bool, max_bytes: u64) -> Arc<FtpPersona> {
             directories: false,
             bare_cpfr: None,
             bare_cpto: None,
+            merges_directories: false,
+            copies_links: false,
+            keeps_mode: false,
+            invalid_sources: Vec::new(),
+            skips_extra_spaces: false,
+            directory_denied_reason: None,
         });
     })
 }
@@ -895,4 +906,36 @@ async fn lang_is_a_command_only_where_the_persona_has_it() {
     p.commands.stru = None;
     p.commands.stru_record = Some(reply(200, "record structure"));
     assert!(p.validate().is_err());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Trailing white space in a password
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_space_behind_a_password_is_part_of_it_and_is_recorded() {
+    let persona = persona_with(|p| {
+        p.wire.trim_trailing_whitespace = true;
+        p.wire.untrimmed_verbs = vec!["USER".into(), "PASS".into()];
+    });
+    let (svc, probes) = services("kestrel");
+    let (mut c, _t) = start(persona, svc, loopback_conn(), env());
+    c.reply().await;
+    assert!(c.cmd("USER alice").await.starts_with("331 "));
+    let refused = c.cmd("PASS wonderland ").await;
+    assert!(refused.starts_with("530 "), "{refused}");
+    let recorded: Vec<CapturedSecret> = probes
+        .kinds()
+        .into_iter()
+        .filter_map(|k| match k {
+            FtpEventKind::Credential { credential, .. } => Some(credential.secret),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![CapturedSecret::Plaintext {
+            password: "wonderland ".into()
+        }]
+    );
 }

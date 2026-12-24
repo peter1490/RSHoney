@@ -3065,5 +3065,164 @@
         "ms": 0
       }
     ]
+  },
+  {
+    "id": "w-mdtm-shapes",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 13
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 111
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "200 Switching to Binary mode.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 9,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 11,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 15
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 21
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "213 File modification time set.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "213 20200101000000\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "213 File modification time set.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 22,
+        "ch": "c",
+        "data": "213 20251030120000\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 24,
+        "ch": "c",
+        "data": "213 File modification time set.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "213 20260101120000\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 28,
+        "ch": "c",
+        "data": "550 Could not get file modification time.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 30,
+        "ch": "c",
+        "data": "550 Could not get file modification time.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 32,
+        "ch": "c",
+        "data": "213 20260101120000\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 34,
+        "ch": "c",
+        "data": "550 Could not set file modification time.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 36,
+        "ch": "c",
+        "data": "550 Could not get file modification time.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 38,
+        "ch": "c",
+        "data": "250 Delete operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 40,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 41,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 1
+      }
+    ]
   }
 ]

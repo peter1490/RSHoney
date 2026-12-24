@@ -97,12 +97,23 @@ async fn candidate(persona: SmtpPersona) -> SocketAddr {
 
 /// Serves `persona` as the service of the reference that listens on `port`.
 async fn candidate_on(persona: SmtpPersona, port: u16) -> SocketAddr {
-    let tls = tls::ServerTls::self_signed(&persona.identity.hostname);
-    let services = Arc::new(
-        SmtpServices::new(Arc::new(MemorySink::new(64 << 20)))
-            .with_tls(Arc::new(tls))
-            .with_auth_policy(Arc::new(Accounts)),
-    );
+    serve(persona, port, false).await
+}
+
+/// Serves `persona`; with `fresh`, every connection meets a server that has seen nobody, as
+/// each conversation of the capture did (a new container each, so that Dovecot's penalty for
+/// failures does not pass from one to the next).
+async fn serve(persona: SmtpPersona, port: u16, fresh: bool) -> SocketAddr {
+    let tls: Arc<tls::ServerTls> =
+        Arc::new(tls::ServerTls::self_signed(&persona.identity.hostname));
+    let make = move || {
+        Arc::new(
+            SmtpServices::new(Arc::new(MemorySink::new(64 << 20)))
+                .with_tls(tls.clone())
+                .with_auth_policy(Arc::new(Accounts)),
+        )
+    };
+    let shared = make();
     let persona = Arc::new(persona);
     let env = Arc::new(SystemEnv::new());
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -116,7 +127,8 @@ async fn candidate_on(persona: SmtpPersona, port: u16) -> SocketAddr {
                 ..ConnInfo::for_test()
             };
             let persona = persona.clone();
-            let handler = services.clone() as Arc<dyn rsh_proto_smtp::SmtpHandler>;
+            let services = if fresh { make() } else { shared.clone() };
+            let handler = services as Arc<dyn rsh_proto_smtp::SmtpHandler>;
             let env = env.clone() as Arc<dyn rsh_base::Env>;
             tokio::spawn(async move {
                 let _ = serve_connection(sock, conn, persona, handler, env).await;
@@ -182,7 +194,7 @@ async fn engine_matches_the_captured_submission_service() {
     let quick: Vec<Scenario> = file.scenarios.into_iter().filter(|s| !s.slow).collect();
     let reference = reference("transcripts.json");
     assert!(quick.len() >= 35, "only {} scenarios", quick.len());
-    let observed = capture(candidate(persona()).await, &quick).await;
+    let observed = capture(serve(persona(), 587, true).await, &quick).await;
     let mut differences = Vec::new();
     for c in &observed {
         match reference.iter().find(|r| r.id == c.id) {

@@ -100,9 +100,34 @@ pub enum FsError {
     /// Not supported by this filesystem.
     #[error("unsupported")]
     Unsupported,
+    /// The node is in use (the root directory cannot be removed or renamed).
+    #[error("busy")]
+    Busy,
+    /// The operation makes no sense for this node (copying a device).
+    #[error("invalid argument")]
+    InvalidArgument,
+    /// A name longer than [`NAME_MAX`] bytes.
+    #[error("name too long")]
+    NameTooLong,
     /// Anything else.
     #[error("{0}")]
     Other(String),
+}
+
+/// The longest name of a node, in bytes, as on Linux filesystems.
+pub const NAME_MAX: usize = 255;
+
+/// Symbolic links followed in one path before it is given up.
+const MAX_LINKS: usize = 8;
+/// Names a path may have once its links are followed.
+const MAX_LINK_DEPTH: usize = 256;
+
+fn check_names(path: &FtpPath) -> Result<(), FsError> {
+    if path.components().iter().any(|c| c.len() > NAME_MAX) {
+        Err(FsError::NameTooLong)
+    } else {
+        Ok(())
+    }
 }
 
 /// How an upload opens its target.
@@ -700,44 +725,68 @@ impl MemoryFs {
         }
     }
 
-    /// Follows links (at most 8) and returns the final node and its key.
+    /// Follows links, in any component of the path (at most [`MAX_LINKS`] of them), and
+    /// returns the final node and its key.
     fn lookup(&self, path: &FtpPath) -> Result<(FtpPath, &Node), FsError> {
         let mut key = self.key(path);
-        for _ in 0..8 {
-            let node = match self.nodes.get(&key) {
-                Some(n) => n,
-                None => {
-                    // A component that is a file makes the rest "not a directory".
-                    let mut p = FtpPath::root();
-                    for c in key.components() {
-                        p = p.join(c);
-                        if let Some(n) = self.nodes.get(&p)
-                            && !n.meta.is_dir()
-                            && p != key
-                            && !matches!(n.meta.kind, FileKind::Symlink { .. })
-                        {
-                            return Err(FsError::NotADirectory);
-                        }
-                    }
-                    return Err(FsError::NotFound);
-                }
-            };
-            match &node.meta.kind {
-                FileKind::Symlink { target } => {
-                    let parent = key.parent();
-                    let t = std::str::from_utf8(target).map_err(|_| FsError::NotFound)?;
-                    let resolved = if t.starts_with('/') {
-                        FtpPath::parse(t)
-                    } else {
-                        FtpPath::parse(&format!("{}/{t}", parent.display_lossy()))
-                    };
-                    key = self.key(&resolved);
-                }
-                _ => return Ok((key, node)),
+        'follow: for _ in 0..=MAX_LINKS {
+            if let Some(n) = self.nodes.get(&key)
+                && !matches!(n.meta.kind, FileKind::Symlink { .. })
+            {
+                return Ok((key, n));
             }
+            // Walk from the root to the first link, or to what stops the walk.
+            let names = key.components();
+            let mut at = FtpPath::root();
+            for (i, name) in names.iter().enumerate() {
+                at = at.join(name);
+                let after = names.get(i.saturating_add(1)..).unwrap_or_default();
+                let Some(n) = self.nodes.get(&at) else {
+                    return Err(FsError::NotFound);
+                };
+                let FileKind::Symlink { target } = &n.meta.kind else {
+                    // A component that is a file makes the rest "not a directory".
+                    if !after.is_empty() && !n.meta.is_dir() {
+                        return Err(FsError::NotADirectory);
+                    }
+                    continue;
+                };
+                let next = linked(&at, target, after)?;
+                key = self.key(&next);
+                continue 'follow;
+            }
+            // Only the root has no component to walk.
+            return self
+                .nodes
+                .get(&key)
+                .map(|n| (key, n))
+                .ok_or(FsError::NotFound);
         }
         Err(FsError::NotFound)
     }
+}
+
+/// Where the link at `at` with `target` leads, with the names `after` it.
+fn linked(at: &FtpPath, target: &[u8], after: &[Vec<u8>]) -> Result<FtpPath, FsError> {
+    let mut next = if target.first() == Some(&b'/') {
+        FtpPath::root()
+    } else {
+        at.parent()
+    };
+    for part in target.split(|&b| b == b'/') {
+        next = match part {
+            b"" | b"." => next,
+            b".." => next.parent(),
+            _ => next.join(part),
+        };
+    }
+    for name in after {
+        next = next.join(name);
+    }
+    if next.components().len() > MAX_LINK_DEPTH {
+        return Err(FsError::NameTooLong);
+    }
+    Ok(next)
 }
 
 impl FtpFileSystem for MemoryFs {
@@ -904,6 +953,7 @@ impl OverlayFs {
         path: &FtpPath,
         change: impl FnOnce(&mut FileMeta) + Send,
     ) -> Result<(), FsError> {
+        let path = &self.through_links(path, true)?;
         let meta = self.stat_inner(path).await?;
         let changed = |mut m: FileMeta| {
             change(&mut m);
@@ -978,6 +1028,40 @@ impl OverlayFs {
         }
     }
 
+    /// `path` with the symbolic links the overlay holds followed, at most [`MAX_LINKS`] of
+    /// them; the base tree follows its own. Without `last` the final name is left as it is.
+    fn through_links(&self, path: &FtpPath, last: bool) -> Result<FtpPath, FsError> {
+        let mut current = path.clone();
+        'follow: for _ in 0..=MAX_LINKS {
+            let names = current.components();
+            let mut at = FtpPath::root();
+            for (i, name) in names.iter().enumerate() {
+                at = at.join(name);
+                let after = names.get(i.saturating_add(1)..).unwrap_or_default();
+                if after.is_empty() && !last {
+                    break;
+                }
+                let View::Node(OvNode::File { meta, .. }) = self.view(&at) else {
+                    continue;
+                };
+                let FileKind::Symlink { target } = meta.kind else {
+                    continue;
+                };
+                let next = linked(&at, &target, after)?;
+                current = next;
+                continue 'follow;
+            }
+            return Ok(current);
+        }
+        // A loop of links leads nowhere.
+        Err(FsError::NotFound)
+    }
+
+    async fn stat_followed(&self, path: &FtpPath) -> Result<FileMeta, FsError> {
+        let path = self.through_links(path, true)?;
+        self.stat_inner(&path).await
+    }
+
     async fn stat_inner(&self, path: &FtpPath) -> Result<FileMeta, FsError> {
         match self.view(path) {
             View::Node(OvNode::Dir { meta, .. })
@@ -1039,15 +1123,16 @@ impl OverlayFs {
 impl FtpFileSystem for OverlayFs {
     fn directory_order<'a>(&'a self, dir: &'a FtpPath) -> BoxFuture<'a, Option<Vec<Vec<u8>>>> {
         Box::pin(async move {
-            if self.overlay_only(dir) {
+            let dir = self.through_links(dir, true).ok()?;
+            if self.overlay_only(&dir) {
                 return None;
             }
-            self.base.directory_order(dir).await
+            self.base.directory_order(&dir).await
         })
     }
 
     fn stat<'a>(&'a self, path: &'a FtpPath) -> BoxFuture<'a, Result<FileMeta, FsError>> {
-        Box::pin(self.stat_inner(path))
+        Box::pin(self.stat_followed(path))
     }
 
     fn list<'a>(
@@ -1056,6 +1141,7 @@ impl FtpFileSystem for OverlayFs {
         max: usize,
     ) -> BoxFuture<'a, Result<Vec<DirEntry>, FsError>> {
         Box::pin(async move {
+            let dir = &self.through_links(dir, true)?;
             let meta = self.stat_inner(dir).await?;
             if !meta.is_dir() {
                 return Err(FsError::NotADirectory);
@@ -1130,6 +1216,7 @@ impl FtpFileSystem for OverlayFs {
         len: usize,
     ) -> BoxFuture<'a, Result<Bytes, FsError>> {
         Box::pin(async move {
+            let path = &self.through_links(path, true)?;
             match self.view(path) {
                 View::Node(OvNode::File { content, .. }) => Ok(slice_bytes(&content, offset, len)),
                 View::Node(OvNode::Moved { from, .. }) => self.base.read(&from, offset, len).await,
@@ -1142,6 +1229,8 @@ impl FtpFileSystem for OverlayFs {
 
     fn mkdir<'a>(&'a self, path: &'a FtpPath, now: i64) -> BoxFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            let path = &self.through_links(path, false)?;
+            check_names(path)?;
             self.parent_is_dir(path).await?;
             if self.stat_inner(path).await.is_ok() {
                 return Err(FsError::AlreadyExists);
@@ -1171,6 +1260,8 @@ impl FtpFileSystem for OverlayFs {
         now: i64,
     ) -> BoxFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            let path = &self.through_links(path, false)?;
+            check_names(path)?;
             self.parent_is_dir(path).await?;
             if self.stat_inner(path).await.is_ok() {
                 return Err(FsError::AlreadyExists);
@@ -1197,6 +1288,7 @@ impl FtpFileSystem for OverlayFs {
 
     fn remove_file<'a>(&'a self, path: &'a FtpPath) -> BoxFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            let path = &self.through_links(path, false)?;
             let meta = self.stat_inner(path).await?;
             if meta.is_dir() {
                 return Err(FsError::IsADirectory);
@@ -1207,8 +1299,9 @@ impl FtpFileSystem for OverlayFs {
 
     fn remove_dir<'a>(&'a self, path: &'a FtpPath) -> BoxFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            let path = &self.through_links(path, false)?;
             if path.is_root() {
-                return Err(FsError::PermissionDenied);
+                return Err(FsError::Busy);
             }
             let meta = self.stat_inner(path).await?;
             if !meta.is_dir() {
@@ -1228,6 +1321,12 @@ impl FtpFileSystem for OverlayFs {
         now: i64,
     ) -> BoxFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            let from = &self.through_links(from, false)?;
+            let to = &self.through_links(to, false)?;
+            if from.is_root() || to.is_root() {
+                return Err(FsError::Busy);
+            }
+            check_names(to)?;
             let meta = self.stat_inner(from).await?;
             self.parent_is_dir(to).await?;
             // rename(2) of a file onto itself does nothing and succeeds.
@@ -1235,12 +1334,24 @@ impl FtpFileSystem for OverlayFs {
                 return Ok(());
             }
             if to.starts_with(from) {
-                return Err(FsError::PermissionDenied);
+                return Err(FsError::InvalidArgument);
             }
-            if let Ok(existing) = self.stat_inner(to).await
-                && existing.is_dir()
-            {
-                return Err(FsError::AlreadyExists);
+            // rename(2) puts a directory over an empty one only, and nothing else over a
+            // directory at all.
+            if let Ok(existing) = self.stat_inner(to).await {
+                if existing.is_dir() {
+                    if from.starts_with(to) {
+                        return Err(FsError::NotEmpty);
+                    }
+                    if !meta.is_dir() {
+                        return Err(FsError::IsADirectory);
+                    }
+                    if !self.list(to, 1).await?.is_empty() {
+                        return Err(FsError::NotEmpty);
+                    }
+                } else if meta.is_dir() {
+                    return Err(FsError::NotADirectory);
+                }
             }
             let node = match self.view(from) {
                 View::Node(OvNode::File { meta, content }) => OvNode::File { meta, content },
@@ -1330,6 +1441,8 @@ impl FtpFileSystem for OverlayFs {
         now: i64,
     ) -> BoxFuture<'a, Result<Box<dyn FileWriter>, FsError>> {
         Box::pin(async move {
+            let path = &self.through_links(path, true)?;
+            check_names(path)?;
             self.parent_is_dir(path).await?;
             let existing = self.stat_inner(path).await.ok();
             if let Some(m) = &existing {

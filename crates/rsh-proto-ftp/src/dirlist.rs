@@ -204,18 +204,7 @@ impl Session {
     /// Resolves `given` and opens it as a directory: it must exist, be a directory (after
     /// links), be reachable and be readable.
     async fn open_dir(&mut self, fs: &dyn FtpFileSystem, given: &[u8]) -> Option<FtpPath> {
-        let p = Arc::clone(&self.persona);
-        let r = path::resolve(
-            &self.cwd,
-            &self.root,
-            given,
-            &p.paths,
-            p.limits.max_path_bytes,
-        );
-        if !r.shapes.is_empty() {
-            self.path_anomaly(&r.shapes, given);
-        }
-        let target = r.path?;
+        let target = self.resolve_path(given)?;
         let meta = fs.stat(&target).await.ok()?;
         if !meta.is_dir() || !self.may(&meta, 4) || !self.may_reach(fs, &target).await {
             return None;
@@ -224,12 +213,12 @@ impl Session {
     }
 
     /// Resolves a path without reporting anomalies.
-    fn resolve_quiet(&self, given: &[u8]) -> Option<FtpPath> {
+    pub(crate) fn resolve_quiet(&self, given: &[u8]) -> Option<FtpPath> {
         let p = &self.persona;
         path::resolve(
             &self.cwd,
             &self.root,
-            given,
+            &self.expand_home(given),
             &p.paths,
             p.limits.max_path_bytes,
         )

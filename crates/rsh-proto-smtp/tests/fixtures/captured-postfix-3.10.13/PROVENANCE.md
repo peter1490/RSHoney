@@ -33,7 +33,8 @@ and captured with `lab_scenarios --only ID --jobs 2`; their transcripts were mer
 `transcripts.json` without touching the earlier ones.
 
 - **Address literals** (`lit-*`, `addr-more`, `addr-routes-literal`): IPv4 literals may have
-  leading zeros (`[127.000.000.001]` is the loopback literal and local); other literals are
+  leading zeros (`[127.000.000.001]` is the loopback literal and local, see `addr-routing-*`
+  for how they are read); other literals are
   relayed (`[127.0.0.2]`, `[10.231.8.11]`, `[IPv6:...]`: `454 4.7.1`); `[x:1]`, `[1.2.3]`,
   blanks inside brackets, a bare `127.0.0.1` domain are bad syntax. `a@@domain`, `"a@"@domain`
   are refused as recipients (`syntax.reject_at_before_domain`), `""@localhost` is delivered
@@ -42,8 +43,19 @@ and captured with `lab_scenarios --only ID --jobs 2`; their transcripts were mer
   control bytes (`syntax.echo_control_bytes`); VT and FF split words.
 - **Input after STARTTLS that is no TLS hello** (`tlsg-*`): plaintext, junk and HTTP close
   without a byte; a bad handshake message, a long record, an alert record and an SSL 3.0 hello
-  get a two-byte TLS alert and a close; an SSLv2 hello is waited on
-  (`starttls.silent_on_non_tls`, `starttls.hello_alerts`).
+  get a two-byte TLS alert and a close (`starttls.silent_on_non_tls`,
+  `starttls.hello_alerts`). An SSLv2 form of the first record (high bit set, message type 1)
+  is waited on only up to the length it announces, at most 16384 (`tlsg-ssl2*`,
+  `tlsg-high-bit`): a longer one gets a record-overflow alert, a shorter one than 9 bytes or
+  of version 2 gets an alert at once. `tlsg-heartbeat`, `tlsg-unknown-type`, `tlsg-appdata*`,
+  `tlsg-ccs`, `tlsg-alert-33`, `tlsg-version-4` and `tlsg-short-ssl3` are the other record
+  heads, added 2026-12-24 with `lab_scenarios --only ID --reps 2`.
+- **Routed addresses** (`addr-routing-*`, added 2026-12-24 with `lab_scenarios --only ID
+  --reps 2`): a local domain at the end is taken off and the rest read again, `site!user` as
+  `user@site` and `user%host` as `user@host`; an operator that names no domain is `501 5.1.3`
+  (`501 5.1.7` for the sender). A literal part with a leading zero is octal when it is compared
+  with the server's addresses (`[0127.0.0.1]` and `[010.231.008.010]` are relayed,
+  `[127.000.000.001]` is local). `recipients.resolve_routing`.
 
 Observed by hand in the same session, not part of these transcripts (the containers and
 commands are in `../captured-postfix-3.10.13-submission/PROVENANCE.md`): ETRN for a queued

@@ -1,12 +1,16 @@
 //! The FTP control-connection state machine.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rsh_base::{AuthDecision, CapturedCredential, CapturedSecret, ConnInfo, Env, TlsSummary};
+use rsh_base::{
+    AuthDecision, BoxedIo, CapturedCredential, CapturedSecret, ConnInfo, Env, TlsSummary,
+};
+use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 
 use crate::command::{self, EprtError, EpsvArg};
@@ -16,17 +20,17 @@ use crate::events::{
     AnomalyKind, DataDirection, EndReason, FsOp, FtpEvent, FtpEventKind, LineEndingSeen, TlsOutcome,
 };
 use crate::framing::{Form, Mode};
-use crate::fs::{FileKind, FsError, FtpFileSystem};
+use crate::fs::{DirEntry, FileKind, FsError, FtpFileSystem};
 use crate::handler::{FtpHandler, UnixIdentity};
 use crate::listing::{self, MlsKind};
 use crate::path::{self, FtpPath, PathShape};
 use crate::persona::{
     AccountCheck, AfterAuthInput, Announce, AnonymousPassword, EbcdicNewline, EmptyArgument,
     EprtParse, ExtraInput, FlushPolicy, FtpPersona, KNOWN_VERBS, ListArgument, MlstPath, MlstRules,
-    OkFail, OverLongLine, SiteChmod, SiteCopy, format_unix,
+    OkFail, OverLongLine, SiteChmod, SiteCopy, SiteCopyCommand, format_unix,
 };
 use crate::reply::Reply;
-use crate::site::SiteVerb;
+use crate::site::{SiteVerb, symbolic_mode};
 use crate::template::{RenderContext, TransferView};
 use crate::{FtpSummary, SERVICE};
 
@@ -50,6 +54,11 @@ async fn account(fs: Arc<dyn FtpFileSystem>, c: &AccountCheck, user: &[u8]) -> (
     (known, denied)
 }
 
+/// The verbs whose argument is a path, for `paths.tilde.rewrites_argument`.
+const PATH_VERBS: &[&str] = &[
+    "APPE", "CWD", "DELE", "LIST", "MKD", "NLST", "RETR", "RMD", "RNFR", "RNTO", "SIZE", "STOR",
+    "STOU", "XCWD", "XMKD", "XRMD",
+];
 /// Most events held back until the command of a running transfer is recorded.
 const MAX_DEFERRED: usize = 64;
 /// Most reply codes recorded per command event.
@@ -82,6 +91,7 @@ pub(crate) struct Extra<'a> {
     pub offset: Option<u64>,
     pub mtime: Option<&'a str>,
     pub command: Option<&'a str>,
+    pub command_raw: Option<&'a [u8]>,
     pub operand: Option<&'a [u8]>,
     pub site_arg: Option<&'a [u8]>,
     pub reason: Option<&'a str>,
@@ -103,8 +113,17 @@ pub(crate) enum LoginState {
 
 pub(crate) enum DataSetup {
     None,
-    Passive { listener: Box<dyn PassiveListener> },
-    Active { target: SocketAddr },
+    Passive {
+        listener: Box<dyn PassiveListener>,
+    },
+    Active {
+        target: SocketAddr,
+    },
+    /// A refusal ended the passive connection: the next transfer moves nothing. The
+    /// connection that was waiting is kept half closed until another setup replaces this.
+    Spent {
+        _held: Option<BoxedIo>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +131,9 @@ pub(crate) enum XferType {
     Ascii,
     Image,
 }
+
+/// How long a refused transfer looks for a data connection that is already there.
+const SPENT_ACCEPT: Duration = Duration::from_millis(20);
 
 /// Why `SIZE` or `MDTM` has no answer.
 enum StatFail {
@@ -163,6 +185,8 @@ pub(crate) struct Session {
     pub cpfr: Option<FtpPath>,
     /// The verb of the current command as the client wrote it (upper-cased, before aliases).
     given_verb: String,
+    /// The verb being served, after aliases (what `paths.tilde` goes by).
+    active_verb: String,
     /// When the session last logged in or finished a data transfer.
     pub last_transfer: Instant,
     /// The data connection never came and the persona closes the session for that.
@@ -274,6 +298,7 @@ impl Session {
             rnfr: None,
             cpfr: None,
             given_verb: String::new(),
+            active_verb: String::new(),
             last_transfer: Instant::now(),
             data_timed_out: false,
             pbsz: tls.is_some(),
@@ -418,6 +443,7 @@ impl Session {
             address: x.address,
             bytes: x.bytes,
             facts: x.facts,
+            command_raw: x.command_raw,
             target: x.target,
             ..RenderContext::new(
                 self.env.as_ref(),
@@ -653,9 +679,10 @@ impl Session {
             }
             let Some(verb) = parsed.verb.clone() else {
                 self.binary_verb_anomaly(&parsed.verb_raw);
-                let shown = String::from_utf8_lossy(&parsed.verb_raw).into_owned();
+                // Upper-cased like any verb, and echoed byte for byte.
+                let shown = parsed.verb_raw.to_ascii_uppercase();
                 let x = Extra {
-                    command: Some(&shown),
+                    command_raw: Some(&shown),
                     ..Extra::default()
                 };
                 if self.logged_in() {
@@ -671,9 +698,29 @@ impl Session {
             self.given_verb.clone_from(&verb);
             let verb = p.aliases.get(&verb).cloned().unwrap_or(verb);
             verb_for_event.clone_from(&verb);
+            self.active_verb.clone_from(&verb);
             self.argument_anomaly(&verb, parsed.arg.as_deref());
             if verb == "PASS" {
                 redacted = true;
+            }
+            if self.rnfr.is_some()
+                && let Some(pending) = &p.commands.rnfr_pending
+            {
+                if !pending.allowed.contains(&verb) {
+                    if pending.ends.contains(&verb) {
+                        self.rnfr = None;
+                    }
+                    let x = Extra {
+                        arg: parsed.arg.as_deref(),
+                        command: Some(&verb),
+                        ..Extra::default()
+                    };
+                    break 'cmd self.reply(&pending.reply, &x).await;
+                }
+                // `RNTO` without a name is answered by its form, and forgets the name.
+                if verb == "RNTO" && parsed.arg.is_none() {
+                    self.rnfr = None;
+                }
             }
             if verb != "RNTO" && !p.commands.rnfr_persists {
                 self.rnfr = None;
@@ -711,7 +758,13 @@ impl Session {
                 };
                 break 'cmd self.reply(r, &x).await;
             }
-            self.dispatch(&verb, parsed.arg.as_deref()).await
+            let rewritten = parsed
+                .arg
+                .as_deref()
+                .filter(|_| p.paths.tilde.rewrites_argument && PATH_VERBS.contains(&verb.as_str()))
+                .map(|a| self.expand_home(a).into_owned());
+            self.dispatch(&verb, rewritten.as_deref().or(parsed.arg.as_deref()))
+                .await
         };
         // `PASS` behind a space or a tab is not read as one, and still carries a password.
         let misread = (!redacted).then(|| misread_pass(&line.content)).flatten();
@@ -777,12 +830,14 @@ impl Session {
         Box::pin(async move {
             let replies = std::mem::take(&mut self.replies_this_cmd);
             let given = self.given_verb.clone();
+            let active = self.active_verb.clone();
             let path_sent = self.path_anomaly_sent;
             self.nested = true;
             let flow = self.handle_line(line).await;
             self.nested = false;
             self.replies_this_cmd = replies;
             self.given_verb = given;
+            self.active_verb = active;
             self.path_anomaly_sent = path_sent;
             flow
         })
@@ -1126,20 +1181,45 @@ impl Session {
                     (Some(_), Some(t)) => t,
                     _ => &f.plain,
                 };
+                // `{facts}`: every `MLST` fact, those `OPTS MLST` left on starred.
+                let facts: String = p
+                    .mlst
+                    .iter()
+                    .flat_map(|m| m.facts.iter().zip(&self.mlst_enabled))
+                    .map(|(f, on)| format!("{}{};", f.name, if *on { "*" } else { "" }))
+                    .collect();
+                let x = Extra {
+                    facts: Some(&facts),
+                    ..x
+                };
                 self.reply(r, &x).await
             }
             "HELP" => {
                 let Some(h) = &c.help else {
                     return Flow::Continue;
                 };
-                let topic = arg.and_then(|a| {
+                let mut named = arg;
+                if h.first_word
+                    && let Some(a) = arg
+                {
+                    let mut words = a.split(|&b| b == b' ').filter(|w| !w.is_empty());
+                    let first = words.next();
+                    if let Some(r) = &h.site_with_more
+                        && first.is_some_and(|w| w.eq_ignore_ascii_case(b"SITE"))
+                        && words.next().is_some()
+                    {
+                        return self.reply(r, &x).await;
+                    }
+                    named = first;
+                }
+                let topic = named.and_then(|a| {
                     h.topics
                         .get(&String::from_utf8_lossy(a).to_ascii_uppercase())
                 });
                 if let Some(r) = topic {
                     return self.reply(r, &x).await;
                 }
-                match (arg, &h.command) {
+                match (named, &h.command) {
                     (Some(a), Some(r)) => {
                         let cmd = String::from_utf8_lossy(a).to_ascii_uppercase();
                         let x = Extra {
@@ -1161,7 +1241,12 @@ impl Session {
                 };
                 let sp = a.iter().position(|&b| b == b' ').unwrap_or(a.len());
                 let sub = String::from_utf8_lossy(a.get(..sp).unwrap_or(&[])).to_ascii_uppercase();
-                let rest = a.get(sp.saturating_add(1)..).filter(|r| !r.is_empty());
+                let mut rest = a.get(sp.saturating_add(1)..).filter(|r| !r.is_empty());
+                if matches!(sub.as_str(), "CPFR" | "CPTO" | "COPY")
+                    && s.copy.as_ref().is_some_and(|c| c.skips_extra_spaces)
+                {
+                    rest = rest.map(<[u8]>::trim_ascii_start).filter(|r| !r.is_empty());
+                }
                 let x = Extra {
                     arg: rest,
                     command: Some(&sub),
@@ -1216,6 +1301,12 @@ impl Session {
                 {
                     return self.site_copy(sub == "CPTO", a, rest, c).await;
                 }
+                if sub == "COPY"
+                    && let Some(cc) = &s.copy_command
+                    && let Some(c) = &s.copy
+                {
+                    return self.site_copy_command(a, rest, cc, c).await;
+                }
                 let r = s.commands.get(&sub).unwrap_or(&s.unknown);
                 self.reply(r, &x).await
             }
@@ -1233,16 +1324,38 @@ impl Session {
                 let Some(r) = &c.rest else {
                     return Flow::Continue;
                 };
+                if let Some(extra) = &r.extra_words
+                    && arg.is_some_and(|a| a.contains(&b' '))
+                {
+                    return self.reply(extra, &x).await;
+                }
                 let mut n = arg
                     .and_then(|a| std::str::from_utf8(a).ok())
+                    .map(|s| {
+                        if r.like_strtoull {
+                            s.strip_prefix('+').unwrap_or(s)
+                        } else {
+                            s
+                        }
+                    })
                     .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-                    .and_then(|s| s.parse::<u64>().ok());
+                    .and_then(|s| match s.parse::<u64>() {
+                        Ok(n) => Some(n),
+                        Err(_) if r.like_strtoull => Some(u64::MAX),
+                        Err(_) => None,
+                    });
                 if let Some(max) = r.lenient_max_digits {
                     let digits = arg.map_or(0, <[u8]>::len);
                     if digits > max as usize {
                         n = Some(0);
                     }
                     n = Some(n.unwrap_or(0));
+                }
+                if let Some(refusal) = &r.ascii_refused
+                    && self.xtype == XferType::Ascii
+                    && n.is_some_and(|n| n > 0)
+                {
+                    return self.reply(refusal, &x).await;
                 }
                 match n {
                     Some(n) => {
@@ -1326,10 +1439,23 @@ impl Session {
             "PASV" => self.cmd_pasv(false, arg).await,
             "EPSV" => self.cmd_pasv(true, arg).await,
             "PORT" | "EPRT" => self.cmd_port(verb, arg).await,
-            "LIST" | "NLST" | "MLSD" => self.cmd_list(verb, arg).await,
+            "MLSD" => self.cmd_list(verb, arg).await,
+            "LIST" | "NLST" => {
+                let flow = self.cmd_list(verb, arg).await;
+                self.spend_refused_setup().await;
+                flow
+            }
             "MLST" => self.cmd_mlst(arg).await,
-            "RETR" => self.cmd_retr(arg).await,
-            "STOR" | "APPE" | "STOU" => self.cmd_store(verb, arg).await,
+            "RETR" => {
+                let flow = self.cmd_retr(arg).await;
+                self.spend_refused_setup().await;
+                flow
+            }
+            "STOR" | "APPE" | "STOU" => {
+                let flow = self.cmd_store(verb, arg).await;
+                self.spend_refused_setup().await;
+                flow
+            }
             "AUTH" => self.cmd_auth(arg).await,
             "PBSZ" => {
                 let Some(t) = &p.tls else {
@@ -1434,6 +1560,12 @@ impl Session {
             }
             self.login = LoginState::None;
             self.fs = None;
+        }
+        if let Some(r) = &p.login.user_too_long
+            && p.login.max_user_bytes.is_some_and(|max| name.len() > max)
+        {
+            // A name given before stays in force.
+            return self.reply(r, &Extra::default()).await;
         }
         let anonymous = self.is_anonymous_name(name);
         self.user_raw = Some(name.to_vec());
@@ -1705,7 +1837,13 @@ impl Session {
                 EmptyArgument::Invalid => Err(PathFail::Invalid),
             };
         };
-        let expanded = self.tilde(a);
+        self.resolve_path(a).ok_or(PathFail::Invalid)
+    }
+
+    /// Resolves a path argument: `~` as the persona has it, then the working directory.
+    pub(crate) fn resolve_path(&mut self, a: &[u8]) -> Option<FtpPath> {
+        let p = Arc::clone(&self.persona);
+        let expanded = self.expand_home(a);
         let r = path::resolve(
             &self.cwd,
             &self.root,
@@ -1716,25 +1854,50 @@ impl Session {
         if !r.shapes.is_empty() {
             self.path_anomaly(&r.shapes, a);
         }
-        r.path.ok_or(PathFail::Invalid)
+        r.path
     }
 
-    /// Applies `paths.tilde_home`: `~` and `~/...` start at the home directory.
-    fn tilde(&self, a: &[u8]) -> Vec<u8> {
-        let home_relative = a == b"~" || a.starts_with(b"~/");
-        if self.persona.paths.tilde_home && self.logged_in() && home_relative {
-            let mut out = self.display(&self.home);
-            if out.last() == Some(&b'/') {
-                out.pop();
-            }
-            out.extend_from_slice(a.get(1..).unwrap_or_default());
-            if out.is_empty() {
-                out.push(b'/');
-            }
-            out
-        } else {
-            a.to_vec()
+    /// Applies `paths.tilde_home` and `paths.tilde`: `~` and `~/...` start at the home
+    /// directory, `~name` at the listed user's.
+    pub(crate) fn expand_home<'a>(&self, a: &'a [u8]) -> Cow<'a, [u8]> {
+        let paths = &self.persona.paths;
+        if !paths.tilde_home || !self.logged_in() || a.first() != Some(&b'~') {
+            return Cow::Borrowed(a);
         }
+        let tilde = &paths.tilde;
+        let listed = |verbs: &[String]| verbs.contains(&self.active_verb);
+        if listed(&tilde.ignored_by) {
+            return Cow::Borrowed(a);
+        }
+        let slash = a.iter().position(|&b| b == b'/').unwrap_or(a.len());
+        let name = a.get(1..slash).unwrap_or_default();
+        let mut out = if name.is_empty() {
+            self.display(&self.home)
+        } else {
+            if slash == a.len()
+                && tilde
+                    .bare_user_expanded_by
+                    .as_deref()
+                    .is_some_and(|v| !listed(v))
+            {
+                return Cow::Borrowed(a);
+            }
+            let home = std::str::from_utf8(name)
+                .ok()
+                .and_then(|n| tilde.users.get(n));
+            let Some(home) = home else {
+                return Cow::Borrowed(a);
+            };
+            home.clone().into_bytes()
+        };
+        if out.last() == Some(&b'/') {
+            out.pop();
+        }
+        out.extend_from_slice(a.get(slash..).unwrap_or_default());
+        if out.is_empty() {
+            out.push(b'/');
+        }
+        Cow::Owned(out)
     }
 
     /// Whether the session may use permission `bit` (4 read, 2 write, 1 search) on a node.
@@ -1816,6 +1979,21 @@ impl Session {
 
     /// Gives a node the session has just created to its identity, with `mode` less the
     /// umask (`unix_writes`). A filesystem that keeps neither is left as it is.
+    /// Gives a symbolic link the session has just made to the session's user. A link has no
+    /// mode of its own.
+    pub(crate) async fn claim_link(&mut self, fs: &dyn FtpFileSystem, path: &FtpPath) {
+        if !self.persona.unix_writes {
+            return;
+        }
+        let Some(id) = &self.unix else {
+            return;
+        };
+        let name = self.principal_name();
+        if let Err(e) = fs.set_owner(path, id.uid, id.gid, &name).await {
+            tracing::debug!(error = %e, "owner not kept");
+        }
+    }
+
     pub(crate) async fn claim_new(&mut self, fs: &dyn FtpFileSystem, path: &FtpPath, mode: u32) {
         if !self.persona.unix_writes {
             return;
@@ -1870,7 +2048,15 @@ impl Session {
             Ok(t) => t,
             Err(f) => return self.path_fail(f, &r.fail, &x).await,
         };
+        let blocked = match self.fs() {
+            Some(fs) => {
+                let verb = self.active_verb.clone();
+                self.way_error(fs.as_ref(), &target, &verb).await
+            }
+            None => None,
+        };
         let ok = match self.fs() {
+            _ if blocked.is_some() => Err(blocked.unwrap_or(FsError::NotFound)),
             Some(fs) => match self.examine(fs.as_ref(), &target).await {
                 Ok(m) if !m.is_dir() => Err(FsError::NotADirectory),
                 Ok(m) if !self.may(&m, 1) => Err(FsError::PermissionDenied),
@@ -1927,14 +2113,48 @@ impl Session {
             Err(f) => return self.path_fail(f, &r.fail, &x).await,
         };
         let shown = self.display(&target);
+        let verb = self.given_verb.clone();
         let x = Extra {
             path: Some(&shown),
+            command: Some(&verb),
             ..x
         };
+        let commands = &self.persona.commands;
+        let resolves_dots = commands.rmd_resolves_dots;
+        let dele_directory_first = commands.dele_checks_directory_first;
         // rmdir(2) refuses a path that ends in `.` (EINVAL) or `..` (ENOTEMPTY).
         let last = arg.and_then(|a| a.split(|&b| b == b'/').rfind(|c| !c.is_empty()));
-        if op == FsOp::Rmdir && matches!(last, Some(b"." | b"..")) {
-            return self.reply(&r.fail, &x).await;
+        if op == FsOp::Rmdir && !resolves_dots {
+            let dot = match last {
+                Some(b".") => Some(FsError::InvalidArgument),
+                Some(b"..") => Some(FsError::NotEmpty),
+                _ => None,
+            };
+            if let Some(e) = dot {
+                return self.refused(&r.fail, &x, &e).await;
+            }
+        }
+        // The root is in use: rmdir(2) refuses it before anything else.
+        if op == FsOp::Rmdir && target.is_root() {
+            return self.refused(&r.fail, &x, &FsError::Busy).await;
+        }
+        if op == FsOp::Delete
+            && dele_directory_first
+            && let Some(fs) = self.fs()
+            && self
+                .examine(fs.as_ref(), &target)
+                .await
+                .is_ok_and(|m| m.is_dir())
+        {
+            return self.refused(&r.fail, &x, &FsError::IsADirectory).await;
+        }
+        if let Some(fs) = self.fs()
+            && let Some(e) = {
+                let verb = self.active_verb.clone();
+                self.way_error(fs.as_ref(), &target, &verb).await
+            }
+        {
+            return self.refused(&r.fail, &x, &e).await;
         }
         if !self.can_write(&target, false) {
             let deny = self.persona.replies.permission_denied.clone();
@@ -1959,6 +2179,10 @@ impl Session {
             };
             match self.examine(fs.as_ref(), &looked).await {
                 Err(e) => Err(e),
+                // mkdir(2) says a name is taken before it says the parent is closed.
+                Ok(_) if op == FsOp::Mkdir && self.examine(fs.as_ref(), &target).await.is_ok() => {
+                    Err(FsError::AlreadyExists)
+                }
                 Ok(_) => Err(FsError::PermissionDenied),
             }
         } else {
@@ -1994,18 +2218,7 @@ impl Session {
 
     /// Resolves a path argument of a SITE sub-command.
     pub(crate) fn site_path(&mut self, raw: &[u8]) -> Option<FtpPath> {
-        let p = Arc::clone(&self.persona);
-        let r = path::resolve(
-            &self.cwd,
-            &self.root,
-            raw,
-            &p.paths,
-            p.limits.max_path_bytes,
-        );
-        if !r.shapes.is_empty() {
-            self.path_anomaly(&r.shapes, raw);
-        }
-        r.path
+        self.resolve_path(raw)
     }
 
     /// `SITE CHMOD <octal> <path>`.
@@ -2024,17 +2237,25 @@ impl Session {
             operand: Some(path_raw),
             ..Extra::default()
         };
+        let octal = !mode_raw.is_empty() && mode_raw.iter().all(|b| (b'0'..=b'7').contains(b));
+        // A symbolic clause is applied to the file's own mode, once it is known.
+        let mut clause = None;
         let mode = if c.lenient_mode {
             (!mode_raw.is_empty()).then(|| parse_octal_prefix(mode_raw))
+        } else if c.symbolic {
+            if octal {
+                Some(parse_octal_prefix(mode_raw))
+            } else {
+                symbolic_mode(0, mode_raw, self.umask).inspect(|_| clause = Some(mode_raw))
+            }
         } else {
             std::str::from_utf8(mode_raw)
                 .ok()
-                .filter(|m| {
-                    !m.is_empty() && m.len() <= 4 && m.bytes().all(|b| (b'0'..=b'7').contains(&b))
-                })
+                .filter(|m| m.len() <= 4 && octal)
                 .and_then(|m| u32::from_str_radix(m, 8).ok())
         };
-        let mode = mode.map(|m| m & c.mode_mask.unwrap_or(0o7777));
+        let mask = c.mode_mask.unwrap_or(0o7777);
+        let mode = mode.map(|m| m & mask);
         if (mode.is_some() || mode_raw.is_empty())
             && path_raw.is_empty()
             && let Some(r) = &c.missing_path
@@ -2054,6 +2275,15 @@ impl Session {
             path: Some(&shown),
             ..x
         };
+        let mut mode = mode;
+        if let Some(text) = clause
+            && let Ok(m) = fs.stat(&target).await
+        {
+            mode = symbolic_mode(m.mode & 0o7777, text, self.umask).map_or(mode, |m| m & mask);
+        }
+        if let Some(e) = self.way_error(fs.as_ref(), &target, "CHMOD").await {
+            return self.refused(&c.fail, &x, &e).await;
+        }
         let allowed = self.can_write(&target, false)
             && self.may_reach(fs.as_ref(), &target).await
             && fs.stat(&target).await.map_or(true, |m| self.owns(&m));
@@ -2119,7 +2349,12 @@ impl Session {
             ..x
         };
         if !to {
-            let found = match self.examine(fs.as_ref(), &target).await {
+            let looked = if c.copies_links {
+                self.lstat(fs.as_ref(), &target).await
+            } else {
+                self.examine(fs.as_ref(), &target).await
+            };
+            let found = match looked {
                 Ok(m) if m.is_dir() && !c.directories => Err(FsError::IsADirectory),
                 Ok(m) if c.cpfr_checks_read && !self.may(&m, 4) => Err(FsError::PermissionDenied),
                 Ok(_) => Ok(()),
@@ -2148,21 +2383,101 @@ impl Session {
             size: Some(size),
             ..x
         };
-        let res = if self.can_write(&target, true) {
-            self.copy_node(fs.as_ref(), &from, &target, c.directories, c.max_bytes)
-                .await
+        let res = self.copy_reported(fs.as_ref(), &from, &target, c).await;
+        match res {
+            Ok(()) => self.reply(&c.cpto_ok, &x).await,
+            Err(e) => {
+                self.copy_refused(fs.as_ref(), &c.cpto_fail, &x, &from, c, &e)
+                    .await
+            }
+        }
+    }
+
+    /// Makes a copy for `SITE CPTO` or `SITE COPY` and records it.
+    async fn copy_reported(
+        &mut self,
+        fs: &dyn FtpFileSystem,
+        from: &FtpPath,
+        to: &FtpPath,
+        c: &SiteCopy,
+    ) -> Result<(), FsError> {
+        let res = if self.can_write(to, true) {
+            self.copy_node(fs, from, to, c).await
         } else {
             Err(FsError::PermissionDenied)
         };
         self.emit(FtpEventKind::FsChange {
             op: FsOp::Copy,
             path: from.display_lossy(),
-            to: Some(target.display_lossy()),
+            to: Some(to.display_lossy()),
             error: res.clone().err(),
         });
-        match res {
-            Ok(()) => self.reply(&c.cpto_ok, &x).await,
-            Err(e) => self.refused(&c.cpto_fail, &x, &e).await,
+        res
+    }
+
+    /// Refuses a copy, with the persona's word for a directory that may not be written.
+    async fn copy_refused(
+        &mut self,
+        fs: &dyn FtpFileSystem,
+        reply: &Reply,
+        x: &Extra<'_>,
+        from: &FtpPath,
+        c: &SiteCopy,
+        e: &FsError,
+    ) -> Flow {
+        if *e == FsError::PermissionDenied
+            && let Some(word) = &c.directory_denied_reason
+            && fs.stat(from).await.is_ok_and(|m| m.is_dir())
+        {
+            let x = Extra {
+                reason: Some(word),
+                ..*x
+            };
+            return self.reply(reply, &x).await;
+        }
+        self.refused(reply, x, e).await
+    }
+
+    /// `SITE COPY <source> <destination>`.
+    async fn site_copy_command(
+        &mut self,
+        site_arg: &[u8],
+        rest: Option<&[u8]>,
+        cc: &SiteCopyCommand,
+        c: &SiteCopy,
+    ) -> Flow {
+        let x = Extra {
+            site_arg: Some(site_arg),
+            arg: rest,
+            ..Extra::default()
+        };
+        let words: Vec<&[u8]> = rest
+            .unwrap_or_default()
+            .split(|&b| b == b' ')
+            .filter(|w| !w.is_empty())
+            .collect();
+        let [source, destination] = words.as_slice() else {
+            return self.reply(&cc.usage, &x).await;
+        };
+        let from = self.site_path(source);
+        let to = self.site_path(destination);
+        let fs = self.fs();
+        let (Some(from), Some(to), Some(fs)) = (from, to, fs) else {
+            return self.refused(&cc.fail, &x, &FsError::NotFound).await;
+        };
+        let shown = self.display(&to);
+        let size = fs.stat(&from).await.map(|m| m.size).unwrap_or(0);
+        let x = Extra {
+            path: Some(&shown),
+            size: Some(size),
+            ..x
+        };
+        match self.copy_reported(fs.as_ref(), &from, &to, c).await {
+            Ok(()) => self.reply(&cc.ok, &x).await,
+            Err(e) => {
+                self.copy_refused(fs.as_ref(), &cc.fail, &x, &from, c, &e)
+                    .await
+            }
         }
     }
 
@@ -2183,6 +2498,11 @@ impl Session {
             path: Some(&shown),
             ..x
         };
+        if let Some(fs) = self.fs()
+            && let Some(e) = self.way_error(fs.as_ref(), &target, "RNFR").await
+        {
+            return self.refused(&r.fail, &x, &e).await;
+        }
         if !self.can_write(&target, false) {
             let deny = self.persona.replies.permission_denied.clone();
             return self.reply(&deny, &x).await;
@@ -2220,12 +2540,39 @@ impl Session {
             path: Some(&shown),
             ..x
         };
+        if let Some(fs) = self.fs()
+            && let Some(e) = self.way_error(fs.as_ref(), &to, "RNTO").await
+        {
+            return self.refused(&r.fail, &x, &e).await;
+        }
         if !self.can_write(&to, false) {
             let deny = self.persona.replies.permission_denied.clone();
             return self.reply(&deny, &x).await;
         }
+        // The reason a file that would replace a directory is refused with, once the
+        // directories themselves allow the change.
+        let in_the_way = match (&r.file_onto_directory_reason, self.fs()) {
+            (Some(why), Some(fs))
+                if !from.starts_with(&to)
+                    && fs.stat(&from).await.is_ok_and(|m| !m.is_dir())
+                    && fs.stat(&to).await.is_ok_and(|m| m.is_dir())
+                    && self.unix_allows(fs.as_ref(), &from, Change::Entry).await
+                    && self.unix_allows(fs.as_ref(), &to, Change::Entry).await =>
+            {
+                Some(why.clone())
+            }
+            _ => None,
+        };
+        if let Some(why) = &in_the_way {
+            let x = Extra {
+                reason: Some(why),
+                ..x
+            };
+            return self.reply(&r.fail, &x).await;
+        }
         let now = self.now_unix();
         let res = match self.fs() {
+            Some(_) if from.is_root() || to.is_root() => Err(FsError::Busy),
             Some(fs) => {
                 if self.unix_allows(fs.as_ref(), &from, Change::Entry).await
                     && self.unix_allows(fs.as_ref(), &to, Change::Entry).await
@@ -2260,6 +2607,10 @@ impl Session {
     ) -> Result<(FtpPath, crate::fs::FileMeta), StatFail> {
         let target = self.resolve_arg(arg).map_err(StatFail::Path)?;
         let fs = self.fs().ok_or(StatFail::Fs(FsError::NotFound))?;
+        let verb = self.active_verb.clone();
+        if let Some(e) = self.way_error(fs.as_ref(), &target, &verb).await {
+            return Err(StatFail::Fs(e));
+        }
         match self.examine(fs.as_ref(), &target).await {
             Ok(m) if !m.is_dir() => Ok((target, m)),
             Ok(_) => Err(StatFail::Directory),
@@ -2325,6 +2676,11 @@ impl Session {
         };
         if let Some(set) = &r.set
             && let Some((time, file)) = arg.and_then(time_and_file)
+            // An argument that names something as a whole is asked about, not split.
+            && !matches!(
+                self.stat_file(arg).await,
+                Ok(_) | Err(StatFail::Directory)
+            )
         {
             let time = time.clamp(set.time_min, set.time_max);
             return match self.set_time(file, time).await {
@@ -2389,8 +2745,19 @@ impl Session {
             ..Extra::default()
         };
         let a = arg.map(<[u8]>::to_ascii_uppercase).unwrap_or_default();
-        let words: Vec<&[u8]> = a.split(|&b| b == b' ').filter(|w| !w.is_empty()).collect();
-        match words.as_slice() {
+        let words: Vec<&[u8]> = a
+            .split(|&b| b == b' ')
+            .filter(|w| t.exact_spacing || !w.is_empty())
+            .collect();
+        let loose: Option<&[u8]> = match words.as_slice() {
+            [first @ (b"A" | b"I"), _] if t.any_second_word => Some(first),
+            _ => None,
+        };
+        let loose_words = loose.map(|w| [w]);
+        match loose_words
+            .as_ref()
+            .map_or(words.as_slice(), |w| w.as_slice())
+        {
             [b"A"] | [b"A", b"N"] => {
                 self.xtype = XferType::Ascii;
                 self.ebcdic = None;
@@ -2468,15 +2835,20 @@ impl Session {
                 let Some(m) = &p.mlst else {
                     return Flow::Continue;
                 };
-                let wanted: Vec<Vec<u8>> = rest
-                    .first()
-                    .map(|l| {
-                        l.split(|&b| b == b';')
-                            .filter(|f| !f.is_empty())
-                            .map(<[u8]>::to_vec)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let list = rest.first().copied().unwrap_or_default();
+                let list = if m.opts_facts_terminated {
+                    // What follows the last `;` is not a fact.
+                    list.iter()
+                        .rposition(|&b| b == b';')
+                        .map_or(&[][..], |i| list.get(..=i).unwrap_or(list))
+                } else {
+                    list
+                };
+                let wanted: Vec<Vec<u8>> = list
+                    .split(|&b| b == b';')
+                    .filter(|f| !f.is_empty())
+                    .map(<[u8]>::to_vec)
+                    .collect();
                 if let Some(r) = &m.opts_extra_words
                     && rest.len() > 1
                 {
@@ -2492,7 +2864,7 @@ impl Session {
                     })
                     .collect();
                 let facts = if m.opts_in_client_order {
-                    listing::requested_names(m, rest.first().copied().unwrap_or_default())
+                    listing::requested_names(m, list)
                 } else {
                     listing::enabled_names(m, &self.mlst_enabled)
                 };
@@ -2539,19 +2911,14 @@ impl Session {
             p.listing.honoured_flags.as_deref().unwrap_or("aAd"),
         );
         let target = match args.path.as_deref() {
-            Some(a) => {
-                let r = path::resolve(&self.cwd, &self.root, a, &p.paths, p.limits.max_path_bytes);
-                if !r.shapes.is_empty() {
-                    self.path_anomaly(&r.shapes, a);
-                }
-                r.path
-            }
+            Some(a) => self.resolve_path(a),
             None => Some(self.cwd.clone()),
         };
         let found = match target.as_ref() {
             Some(t) => {
                 let all = args.all || s.path_all;
-                self.long_lines(t, args.path.as_deref(), all, args.directory)
+                let directory = args.directory && !s.ignores_directory_flag;
+                self.long_lines(t, args.path.as_deref(), &args, all, directory)
                     .await
             }
             None => Err(FsError::NotFound),
@@ -2661,12 +3028,47 @@ impl Session {
         &mut self,
         target: &FtpPath,
         given: Option<&[u8]>,
+        args: &listing::ListArgs,
         all: bool,
         directory: bool,
     ) -> Result<(Vec<Vec<u8>>, usize, bool), FsError> {
         let p = Arc::clone(&self.persona);
         let fs = self.fs().ok_or(FsError::NotFound)?;
-        let meta = self.examine(fs.as_ref(), target).await?;
+        // A link named by itself is listed as a link unless it leads, from here, to a
+        // directory.
+        let mut link = None;
+        if p.listing.link_argument_from_cwd
+            && !directory
+            && let Ok(m) = self.lstat(fs.as_ref(), target).await
+            && let FileKind::Symlink { target: to } = &m.kind
+        {
+            let from_cwd = self.resolve_quiet(to);
+            let leads_to_directory = match from_cwd {
+                Some(d) => fs.stat(&d).await.is_ok_and(|m| m.is_dir()),
+                None => false,
+            };
+            if !leads_to_directory {
+                link = Some(if args.follow {
+                    self.examine(fs.as_ref(), target).await?
+                } else {
+                    m
+                });
+            }
+        }
+        if args.empty_for_link_slash
+            && given.is_some_and(|g| g.len() > 1 && g.last() == Some(&b'/'))
+            && self
+                .lstat(fs.as_ref(), target)
+                .await
+                .is_ok_and(|m| matches!(m.kind, FileKind::Symlink { .. }))
+        {
+            return Ok((Vec::new(), 0, false));
+        }
+        let meta = match &link {
+            Some(m) => m.clone(),
+            None => self.examine(fs.as_ref(), target).await?,
+        };
+        let directory = directory || link.is_some();
         let unreadable = meta.is_dir() && !directory && !self.may(&meta, 4);
         if unreadable && !p.listing.unreadable_is_empty {
             return Err(FsError::PermissionDenied);
@@ -2681,10 +3083,12 @@ impl Session {
         let mut header = 0usize;
         if meta.is_dir() && !directory {
             let entries = fs.list(target, p.limits.max_listing_entries).await?;
-            let entries = listing::prepare(rules, entries, all);
+            let mut entries = listing::prepare(rules, entries, all);
+            let dots =
+                all && rules.dot_entries && !(args.almost_all && rules.almost_all_without_dots);
             if let Some(t) = &rules.total_line {
                 let mut blocks = listing::total_blocks(&entries);
-                if all && rules.dot_entries {
+                if dots {
                     blocks = blocks.saturating_add(meta.size.div_ceil(1024).saturating_mul(2));
                 }
                 let x = Extra {
@@ -2694,8 +3098,7 @@ impl Session {
                 out.push(self.render_template(t, &x));
                 header = 1;
             }
-            if all && rules.dot_entries {
-                out.push(listing::long_line(rules, b".", &meta, now));
+            if dots {
                 // The jail root is its own parent, as in a chroot.
                 let parent = if *target == self.root {
                     meta.clone()
@@ -2704,16 +3107,31 @@ impl Session {
                         .await
                         .unwrap_or_else(|_| meta.clone())
                 };
-                out.push(listing::long_line(rules, b"..", &parent, now));
+                let dot = |name: &[u8], meta| DirEntry {
+                    name: name.to_vec(),
+                    meta,
+                };
+                entries.splice(0..0, [dot(b".", meta.clone()), dot(b"..", parent)]);
             }
+            listing::reorder(&mut entries, args);
             for e in entries {
-                out.push(listing::long_line(rules, &e.name, &e.meta, now));
+                let style = self.line_style(fs.as_ref(), target, &e, args).await;
+                out.push(listing::styled_line(rules, &e.name, &e.meta, now, style));
             }
         } else {
             let name = given.map_or_else(|| b".".to_vec(), <[u8]>::to_vec);
+            if args.hide_dot_names
+                && name
+                    .split(|&b| b == b'/')
+                    .rfind(|c| !c.is_empty())
+                    .is_some_and(|c| c.first() == Some(&b'.'))
+            {
+                return Ok((Vec::new(), 0, false));
+            }
             let mut m = meta;
             // Show a link as a link when it was named directly.
-            if let Some(n) = target.name()
+            if !(args.follow && link.is_some())
+                && let Some(n) = target.name()
                 && let Ok(entries) = fs
                     .list(&target.parent(), p.limits.max_listing_entries)
                     .await
@@ -2722,10 +3140,50 @@ impl Session {
             {
                 m = e.meta.clone();
             }
-            out.push(listing::long_line(rules, &name, &m, now));
+            let entry = DirEntry { name, meta: m };
+            let dir = target.parent();
+            let style = self.line_style(fs.as_ref(), &dir, &entry, args).await;
+            out.push(listing::styled_line(
+                rules,
+                &entry.name,
+                &entry.meta,
+                now,
+                style,
+            ));
         }
         let entries = out.len().saturating_sub(header);
         Ok((out, entries, is_file))
+    }
+
+    /// How the options of `args` render the entry `e` of `dir`.
+    pub(crate) async fn line_style(
+        &mut self,
+        fs: &dyn FtpFileSystem,
+        dir: &FtpPath,
+        e: &DirEntry,
+        args: &listing::ListArgs,
+    ) -> listing::LineStyle {
+        let mut target_suffix = None;
+        if args.classify && matches!(e.meta.kind, FileKind::Symlink { .. }) {
+            // `name` may be a path (a link named on the command line).
+            let path = match e.name.first() {
+                Some(b'/') => FtpPath::parse(&String::from_utf8_lossy(&e.name)),
+                _ => dir.join(&e.name),
+            };
+            if let Ok(m) = fs.stat(&path).await {
+                target_suffix = if m.is_dir() {
+                    Some(b'/')
+                } else {
+                    (m.mode & 0o111 != 0).then_some(b'*')
+                };
+            }
+        }
+        listing::LineStyle {
+            numeric: args.numeric,
+            human: args.human,
+            classify: args.classify,
+            target_suffix,
+        }
     }
 
     async fn cmd_mlst(&mut self, arg: Option<&[u8]>) -> Flow {
@@ -2925,6 +3383,25 @@ impl Session {
         AddressFamily::of(self.conn.peer.ip())
     }
 
+    /// After a transfer command: a passive setup it did not use was refused.
+    async fn spend_refused_setup(&mut self) {
+        if !self.persona.transfer.refusal_closes_data
+            || !matches!(self.data, DataSetup::Passive { .. })
+        {
+            return;
+        }
+        if let DataSetup::Passive { mut listener } =
+            std::mem::replace(&mut self.data, DataSetup::Spent { _held: None })
+        {
+            // A connection already made sees the end of the data rather than a reset.
+            let waiting = tokio::time::timeout(SPENT_ACCEPT, listener.accept());
+            if let Ok(Ok((mut io, _))) = waiting.await {
+                let _ = tokio::time::timeout(SPENT_ACCEPT, io.shutdown()).await;
+                self.data = DataSetup::Spent { _held: Some(io) };
+            }
+        }
+    }
+
     async fn cmd_pasv(&mut self, extended: bool, arg: Option<&[u8]>) -> Flow {
         let p = Arc::clone(&self.persona);
         let pr = &p.passive;
@@ -2942,7 +3419,7 @@ impl Session {
         };
         let family = self.control_family();
         if extended {
-            match command::parse_epsv(arg) {
+            match command::parse_epsv(arg, pr.epsv_ignores_extra_words) {
                 EpsvArg::All => {
                     self.epsv_all = true;
                     return self.reply(&pr.epsv_all, &x).await;
@@ -3034,6 +3511,9 @@ impl Session {
                 command::parse_eprt_lenient(arg.unwrap_or_default())
             }
             ("EPRT", Some(arg), EprtParse::Strict) => command::parse_eprt(arg),
+            ("EPRT", Some(arg), EprtParse::ProtocolFirst) => {
+                command::parse_eprt_protocol_first(arg)
+            }
             _ => Err(EprtError::Syntax),
         };
         let target = match parsed {
@@ -3123,7 +3603,6 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Copies `size` bytes of `from` to `to` in 64 KiB chunks.
 /// Whether `haystack` holds every needle, one after the other.
 fn contains_in_order(haystack: &[u8], needles: &[String]) -> bool {
     let mut rest = haystack;
@@ -3163,28 +3642,47 @@ fn misread_pass(line: &[u8]) -> Option<usize> {
         .then_some(after + 1)
 }
 
-/// `YYYYMMDDHHMMSS[.sss] <file>` as vsftpd reads it: the first word is a time when it is 14
-/// bytes long, or longer with a `.` after them. Every field is read like C `atoi`, and a value
-/// out of range carries into the next one.
+/// `YYYYMMDD[HHMMSS[.sss]] <file>` as vsftpd reads it: the argument starts with a digit and
+/// its first word is 8 or 14 bytes long, or longer than 15 with a `.` as the fifteenth. Every
+/// field is read like C `atoi` (a field the word does not reach is 0), and a value out of
+/// range carries into the next one.
 fn time_and_file(arg: &[u8]) -> Option<(i64, &[u8])> {
     let at = arg.iter().position(|&b| b == b' ')?;
     let (word, rest) = arg.split_at(at);
-    if word.len() < 14 || (word.len() > 14 && word.get(14) != Some(&b'.')) {
+    let shaped = matches!(word.len(), 8 | 14) || (word.len() > 15 && word.get(14) == Some(&b'.'));
+    if !shaped || !word.first().is_some_and(u8::is_ascii_digit) {
         return None;
     }
-    let field = |from: usize, to: usize| -> i64 {
-        word.get(from..to)
-            .unwrap_or_default()
-            .iter()
-            .take_while(|b| b.is_ascii_digit())
-            .fold(0i64, |n, &b| n * 10 + i64::from(b - b'0'))
-    };
+    // At most four bytes a field, so nothing overflows.
+    let field =
+        |from: usize, to: usize| -> i64 { atoi(word.get(from..to.min(word.len())).unwrap_or(&[])) };
     let month0 = field(4, 6) - 1;
     let year = field(0, 4) + month0.div_euclid(12);
     let month = month0.rem_euclid(12) + 1;
     let days = days_from_civil(year, month) + field(6, 8) - 1;
     let time = days * 86_400 + field(8, 10) * 3_600 + field(10, 12) * 60 + field(12, 14);
     Some((time, rest.get(1..).unwrap_or_default()))
+}
+
+/// C `atoi` of a short field: leading white space, a sign, then digits; 0 without them.
+fn atoi(field: &[u8]) -> i64 {
+    let mut rest = field;
+    while let [b' ' | b'\t'..=b'\r', tail @ ..] = rest {
+        rest = tail;
+    }
+    let (negative, digits) = match rest {
+        [b'-', tail @ ..] => (true, tail),
+        [b'+', tail @ ..] => (false, tail),
+        all => (false, all),
+    };
+    let value = digits
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .fold(0i64, |n, &b| {
+            n.saturating_mul(10)
+                .saturating_add(i64::from(b.saturating_sub(b'0')))
+        });
+    if negative { -value } else { value }
 }
 
 /// Days from 1970-01-01 to the first of `month` (1 to 12) of `year`.

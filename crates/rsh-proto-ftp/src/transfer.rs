@@ -20,7 +20,7 @@ use crate::events::{
 use crate::framing::{Decoder, Encoder};
 use crate::fs::{DirEntry, FileMeta, FileWriter, FsError, FtpFileSystem, WriteMode};
 use crate::listing::{self, MlsKind};
-use crate::path::{self, FtpPath};
+use crate::path::FtpPath;
 use crate::persona::{
     AsciiDownload, AsciiUpload, ForeignPeers, HiddenFiles, ListArgument, OverCap, TransferReplies,
 };
@@ -630,7 +630,6 @@ impl Session {
         self.secure_data_inner(c).await.map_err(open_fail)
     }
 
-    /// `Err(Ok(reply))` to reply, `Err(Err(error))` to close silently.
     /// Waits for `wait` while reading what the client sends meanwhile (it is served after the
     /// data connection), and reports at once a client that closed the control connection.
     /// The wait goes on either way: vsftpd serves a data connection made after its client has
@@ -661,6 +660,7 @@ impl Session {
         }
     }
 
+    /// `Err(Ok(reply))` to reply, `Err(Err(error))` to close silently.
     async fn connect_data_inner(
         &mut self,
         setup: DataSetup,
@@ -670,6 +670,14 @@ impl Session {
         let handler = Arc::clone(&self.handler);
         let (io, peer, direction) = match setup {
             DataSetup::None => return Err(Ok(p.transfer.no_data_connection.clone())),
+            // Nothing is there any more: bytes sent are lost and none arrive.
+            DataSetup::Spent { .. } => {
+                return Ok(Connected {
+                    io: Box::new(tokio::io::join(tokio::io::empty(), tokio::io::sink())),
+                    peer: None,
+                    direction: DataDirection::Passive,
+                });
+            }
             DataSetup::Passive { mut listener } => {
                 let deadline = Instant::now() + connect;
                 let mut foreign = 0u32;
@@ -780,6 +788,10 @@ impl Session {
         } = c;
         let p = Arc::clone(&self.persona);
         let handler = Arc::clone(&self.handler);
+        // Every connection made has a peer: without one there is nothing to protect.
+        if peer.is_none() {
+            return Ok(io);
+        }
         if !self.prot_private {
             self.data_event(direction, peer, DataOutcome::Established, false);
             return Ok(io);
@@ -1095,6 +1107,11 @@ impl Session {
             p.listing.honoured_flags.as_deref().unwrap_or("aAd"),
         )
         .path;
+        // `LIST` names the expanded path, `NLST` the one given.
+        let operand = match operand {
+            Some(o) if verb == "LIST" => Some(self.expand_home(&o).into_owned()),
+            o => o,
+        };
         let x = Extra {
             operand: operand.as_deref(),
             ..x
@@ -1174,15 +1191,8 @@ impl Session {
 
     /// Resolves a listing argument; `None` path when it cannot exist.
     fn resolve_listing(&mut self, given: Option<&[u8]>) -> Option<FtpPath> {
-        let p = Arc::clone(&self.persona);
         match given {
-            Some(a) => {
-                let r = path::resolve(&self.cwd, &self.root, a, &p.paths, p.limits.max_path_bytes);
-                if !r.shapes.is_empty() {
-                    self.path_anomaly(&r.shapes, a);
-                }
-                r.path
-            }
+            Some(a) => self.resolve_path(a),
             None => Some(self.cwd.clone()),
         }
     }
@@ -1201,6 +1211,13 @@ impl Session {
             return None;
         }
         let wild = |s: &[u8]| {
+            let unescaped;
+            let s = if g.backslash_escapes {
+                unescaped = without_escaped(s);
+                &unescaped
+            } else {
+                s
+            };
             s.iter()
                 .any(|&b| b == b'*' || b == b'?' || (g.braces && b == b'{'))
                 || (g.brackets && has_class(s))
@@ -1296,9 +1313,23 @@ impl Session {
         let mut out = GlobMatches::default();
         // Lines still to be listed: matches and expanded entries share one limit.
         let mut left = max;
+        // A pattern of `NLST` that begins with a dot takes the hidden files too.
+        let dots = nlst && g.nlst_dot_patterns && pat.first() == Some(&b'.');
         for (shown, dir) in places {
-            let entries = self.readable_entries(fs.as_ref(), &dir).await;
-            let entries = listing::prepare(&p.listing, entries, all);
+            let entries = if nlst && p.listing.nlst_directory_order {
+                let listed = match fs.stat(&dir).await {
+                    Ok(m) if self.may(&m, 4) && self.may_reach(fs.as_ref(), &dir).await => {
+                        self.readdir_entries(fs.as_ref(), &dir, &m, dots).await
+                    }
+                    _ => Vec::new(),
+                };
+                let mut listed = listed;
+                listed.retain(|e| dots || all || e.name.first() != Some(&b'.'));
+                listed
+            } else {
+                let entries = self.readable_entries(fs.as_ref(), &dir).await;
+                listing::prepare(&p.listing, entries, all || dots)
+            };
             for e in entries {
                 if left == 0 {
                     break;
@@ -1328,6 +1359,9 @@ impl Session {
                 });
             }
             out.dir.get_or_insert(dir);
+        }
+        if nlst && g.nlst_reverse_order {
+            out.matches.reverse();
         }
         if out.matches.is_empty()
             && let Some(r) = no_match()
@@ -1431,7 +1465,12 @@ impl Session {
             if left == 0 {
                 break;
             }
-            let Ok((list, _, _)) = self.long_lines(&dir, None, all, false).await else {
+            // A directory that may not be read is left out altogether.
+            if !fs.stat(&dir).await.is_ok_and(|m| self.may(&m, 4)) {
+                continue;
+            }
+            let none = listing::parse_list_args_with(None, p.listing.flags, "");
+            let Ok((list, _, _)) = self.long_lines(&dir, None, &none, all, false).await else {
                 continue;
             };
             body.extend_from_slice(eol);
@@ -1457,11 +1496,14 @@ impl Session {
 
     async fn list_body(&mut self, arg: Option<&[u8]>) -> Result<Listed, Refused> {
         let p = Arc::clone(&self.persona);
-        let args = listing::parse_list_args_with(
+        let mut args = listing::parse_list_args_with(
             arg,
             p.listing.flags,
             p.listing.honoured_flags.as_deref().unwrap_or("aAd"),
         );
+        args.path = args.path.map(|a| self.expand_home(&a).into_owned());
+        args.hide_dot_names = p.listing.hidden_names_need_all && !args.all;
+        args.empty_for_link_slash = p.listing.link_argument_from_cwd;
         if let Some(given) = &args.path
             && let Some(found) = self.glob_entries(given, args.all, false).await
         {
@@ -1484,11 +1526,18 @@ impl Session {
                     None => {
                         let mut name = m.prefix.clone();
                         name.extend_from_slice(&m.entry.name);
-                        body.extend_from_slice(&listing::long_line(
+                        let style = listing::LineStyle {
+                            numeric: args.numeric,
+                            human: args.human,
+                            classify: args.classify,
+                            target_suffix: None,
+                        };
+                        body.extend_from_slice(&listing::styled_line(
                             &p.listing,
                             &name,
                             &m.entry.meta,
                             now,
+                            style,
                         ));
                         body.extend_from_slice(eol);
                         n = n.saturating_add(1);
@@ -1500,7 +1549,7 @@ impl Session {
         let target = self.resolve_listing(args.path.as_deref());
         let found = match &target {
             Some(t) => {
-                self.long_lines(t, args.path.as_deref(), args.all, args.directory)
+                self.long_lines(t, args.path.as_deref(), &args, args.all, args.directory)
                     .await
             }
             None => Err(FsError::NotFound),
@@ -1542,11 +1591,13 @@ impl Session {
 
     async fn nlst_body(&mut self, arg: Option<&[u8]>) -> Result<Listed, Refused> {
         let p = Arc::clone(&self.persona);
-        let args = listing::parse_list_args_with(
+        let mut args = listing::parse_list_args_with(
             arg,
             p.listing.flags,
             p.listing.honoured_flags.as_deref().unwrap_or("aAd"),
         );
+        // What the reply names when nothing is there is what was given.
+        args.path = args.path.map(|a| self.expand_home(&a).into_owned());
         if let Some(given) = &args.path
             && let Some(found) = self.glob_entries(given, args.all, true).await
         {
@@ -1576,6 +1627,7 @@ impl Session {
             }
             return Ok(Listed::new(body, n, found.dir));
         }
+        args.directory &= !p.listing.nlst_ignores_directory_flag;
         let target = self.resolve_listing(args.path.as_deref());
         let fs = self.fs();
         let meta = match (&target, &fs) {
@@ -1605,7 +1657,9 @@ impl Session {
             let entries = if !self.may(&meta, 4) {
                 Vec::new()
             } else if p.listing.nlst_directory_order {
-                let dots = args.all && p.listing.dot_entries;
+                let dots = args.all
+                    && p.listing.dot_entries
+                    && !(args.almost_all && p.listing.almost_all_without_dots);
                 let mut entries = self.readdir_entries(fs.as_ref(), t, &meta, dots).await;
                 let hidden = match p.listing.hidden {
                     HiddenFiles::Never => false,
@@ -1621,17 +1675,40 @@ impl Session {
                     .unwrap_or_default();
                 listing::prepare(&p.listing, entries, args.all)
             };
-            for e in entries {
-                match (&args.path, p.listing.nlst_prefix) {
-                    (Some(given), true) => {
-                        let mut n = given.clone();
-                        if n.last() != Some(&b'/') {
-                            n.push(b'/');
+            let prefix = args.path.as_deref().filter(|_| p.listing.nlst_prefix);
+            let prefix = prefix.and_then(|given| {
+                let mut head = given;
+                if p.listing.nlst_drops_dot_slash {
+                    while let Some(rest) = head.strip_prefix(b"./") {
+                        head = rest;
+                    }
+                    if head.is_empty() || head == b"." {
+                        return None;
+                    }
+                    loop {
+                        if head.len() > 1 && head.last() == Some(&b'/') {
+                            head = head.get(..head.len().saturating_sub(1)).unwrap_or(head);
+                        } else if head.len() > 2 && head.ends_with(b"/.") {
+                            head = head.get(..head.len().saturating_sub(2)).unwrap_or(head);
+                        } else {
+                            break;
                         }
+                    }
+                }
+                let mut n = head.to_vec();
+                if n.last() != Some(&b'/') {
+                    n.push(b'/');
+                }
+                Some(n)
+            });
+            for e in entries {
+                match &prefix {
+                    Some(head) => {
+                        let mut n = head.clone();
                         n.extend_from_slice(&e.name);
                         names.push(n);
                     }
-                    _ => names.push(e.name),
+                    None => names.push(e.name),
                 }
             }
         } else {
@@ -1749,18 +1826,15 @@ impl Session {
                 .unwrap_or_else(|| p.transfer.not_found.clone());
             return self.reply(&r, &x).await;
         };
-        let r = path::resolve(
-            &self.cwd,
-            &self.root,
-            given,
-            &p.paths,
-            p.limits.max_path_bytes,
-        );
-        if !r.shapes.is_empty() {
-            self.path_anomaly(&r.shapes, given);
+        if offset > 0
+            && self.xtype == XferType::Ascii
+            && let Some(r) = &p.transfer.ascii_resume_refused
+        {
+            return self.reply(r, &x).await;
         }
+        let found = self.resolve_path(given);
         let fs = self.fs();
-        let (Some(target), Some(fs)) = (r.path, fs) else {
+        let (Some(target), Some(fs)) = (found, fs) else {
             return self
                 .refused(&p.transfer.not_found, &x, &FsError::NotFound)
                 .await;
@@ -1791,7 +1865,15 @@ impl Session {
             offset: Some(offset),
             ..x
         };
-        let replies = p.transfer.retr.clone();
+        if offset > meta.size
+            && let Some(r) = &p.transfer.restart_beyond_end
+        {
+            return self.reply(r, &x).await;
+        }
+        let replies = match &p.transfer.retr_nothing_left {
+            Some(r) if offset >= meta.size => r.clone(),
+            _ => p.transfer.retr.clone(),
+        };
         let mut data = match self.begin_transfer(&replies, &x).await {
             Ok(d) => d,
             Err(flow) => return flow,
@@ -1873,6 +1955,12 @@ impl Session {
         if let Some(r) = self.transfer_precheck() {
             return self.reply(&r, &x).await;
         }
+        if offset > 0
+            && mode == WriteMode::Unique
+            && let Some(r) = &p.transfer.stou_after_restart
+        {
+            return self.reply(r, &x).await;
+        }
         let naming = p.transfer.stou_naming.as_ref();
         let stou_given = arg.filter(|_| naming.is_some_and(|n| n.use_argument));
         let (target, name_raw) = if mode == WriteMode::Unique && stou_given.is_none() {
@@ -1903,17 +1991,7 @@ impl Session {
                     .unwrap_or_else(|| p.transfer.upload_denied.clone());
                 return self.reply(&r, &x).await;
             };
-            let r = path::resolve(
-                &self.cwd,
-                &self.root,
-                given,
-                &p.paths,
-                p.limits.max_path_bytes,
-            );
-            if !r.shapes.is_empty() {
-                self.path_anomaly(&r.shapes, given);
-            }
-            (r.path, given.to_vec())
+            (self.resolve_path(given), given.to_vec())
         };
         let fs = self.fs();
         let (Some(mut target), Some(fs)) = (target, fs) else {
@@ -1968,6 +2046,14 @@ impl Session {
             arg: chosen.as_deref().or(x.arg),
             ..x
         };
+        if let Some(e) = self.way_error(fs.as_ref(), &target, verb).await {
+            return self.refused(&p.transfer.upload_denied, &x, &e).await;
+        }
+        if let Some(r) = &p.transfer.upload_onto_directory
+            && fs.stat(&target).await.is_ok_and(|m| m.is_dir())
+        {
+            return self.reply(r, &x).await;
+        }
         if !self.can_write(&target, true) {
             let r = p.replies.permission_denied.clone();
             return self.reply(&r, &x).await;
@@ -1987,6 +2073,24 @@ impl Session {
             && fs.stat(&target).await.is_ok()
         {
             return self.reply(r, &x).await;
+        }
+        if offset > 0
+            && mode != WriteMode::Unique
+            && let Some(r) = &p.transfer.restart_beyond_end
+        {
+            let size = fs.stat(&target).await.map_or(0, |m| m.size);
+            if offset > size {
+                // The file is made before the offset is looked at.
+                let now = self.now_unix();
+                if fs.stat(&target).await.is_err()
+                    && let Ok(w) = fs.open_write(&target, WriteMode::Store, 0, now).await
+                    && w.finish().await.is_ok()
+                {
+                    self.claim_new(fs.as_ref(), &target, 0o666).await;
+                    self.touch_parent(fs.as_ref(), &target).await;
+                }
+                return self.reply(r, &x).await;
+            }
         }
         // The file as it was, where that matters afterwards.
         let before = if p.unix_writes || p.transfer.rest_stor_keeps_tail {
@@ -2194,6 +2298,20 @@ pub(crate) fn crlf_to_lf(input: &[u8], pending_cr: &mut bool) -> Vec<u8> {
         }
         if b == b'\r' {
             *pending_cr = true;
+        } else {
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// `s` without the bytes a backslash takes literally (and without the backslashes).
+fn without_escaped(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut bytes = s.iter();
+    while let Some(&b) = bytes.next() {
+        if b == b'\\' {
+            bytes.next();
         } else {
             out.push(b);
         }

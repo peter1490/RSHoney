@@ -8151,7 +8151,7 @@
       {
         "step": 14,
         "ch": "d",
-        "data": "reports\\r\\nw2\\r\\ncopy3\\r\\n",
+        "data": "reports\\r\\ncopy3\\r\\nw2\\r\\n",
         "end": "eof",
         "ms": 7
       },
@@ -8193,7 +8193,7 @@
       {
         "step": 23,
         "ch": "d",
-        "data": "-rw-r--r--   1 jsmith   jsmith       1045 Dec 24 04:47 copy3\\r\\ndrwx------   1 jsmith   jsmith       4096 Feb  3  2025 reports\\r\\ndrwxr-xr-x   2 jsmith   jsmith       4096 Jan  2  2025 w2\\r\\n",
+        "data": "-rw-r--r--   1 jsmith   jsmith       1045 Dec 24 {hm} copy3\\r\\ndrwx------   2 jsmith   jsmith       4096 Feb  3  2025 reports\\r\\ndrwxr-xr-x   2 jsmith   jsmith       4096 Jan  2  2025 w2\\r\\n",
         "end": "eof",
         "ms": 6
       },
@@ -8475,6 +8475,1822 @@
         "data": "",
         "end": "eof",
         "ms": 601186
+      }
+    ]
+  },
+  {
+    "id": "password-trailing-space",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 ProFTPD Server (Debian) [127.0.0.1]\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Password required for jsmith\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "530 Login incorrect.\\r\\n",
+        "end": "reply",
+        "ms": 1540
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 7,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 1
+      }
+    ]
+  },
+  {
+    "id": "copy-directories",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 ProFTPD Server (Debian) [127.0.0.1]\\r\\n",
+        "end": "reply",
+        "ms": 404
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Password required for jsmith\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 User jsmith logged in\\r\\n",
+        "end": "reply",
+        "ms": 157
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "257 \"/home/jsmith/vc\" - Directory successfully created\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "200 SITE COPY command successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "200 SITE COPY command successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 12,
+        "ch": "c",
+        "data": "550 COPY: No such file or directory\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "350 File or directory exists, ready for destination name\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "250 Copy successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "250 CWD command successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "350 File or directory exists, ready for destination name\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 22,
+        "ch": "c",
+        "data": "250 Copy successful\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 24,
+        "ch": "c",
+        "data": "250 CWD command successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "350 File or directory exists, ready for destination name\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 28,
+        "ch": "c",
+        "data": "350 File or directory exists, ready for destination name\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 30,
+        "ch": "c",
+        "data": "250 Copy successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 32,
+        "ch": "c",
+        "data": "200 SITE SYMLINK command successful\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 34,
+        "ch": "c",
+        "data": "350 File or directory exists, ready for destination name\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 36,
+        "ch": "c",
+        "data": "250 Copy successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 38,
+        "ch": "c",
+        "data": "550 SIZE not allowed in ASCII mode\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 40,
+        "ch": "c",
+        "data": "350 File or directory exists, ready for destination name\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 42,
+        "ch": "c",
+        "data": "250 Copy successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 44,
+        "ch": "c",
+        "data": "350 File or directory exists, ready for destination name\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 46,
+        "ch": "c",
+        "data": "550 SITE CPTO: Invalid argument\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 48,
+        "ch": "c",
+        "data": "350 File or directory exists, ready for destination name\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 50,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 51,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      }
+    ]
+  },
+  {
+    "id": "rename-pending",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 ProFTPD Server (Debian) [127.0.0.1]\\r\\n",
+        "end": "reply",
+        "ms": 6
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Password required for jsmith\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 User jsmith logged in\\r\\n",
+        "end": "reply",
+        "ms": 130
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "350 File or directory exists, ready for destination name\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "501 Bad sequence of commands\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "501 Bad sequence of commands\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 12,
+        "ch": "c",
+        "data": "200 NOOP command successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "501 Bad sequence of commands\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "250 Rename successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "257 \"/home/jsmith\" is the current directory\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 21,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      }
+    ]
+  },
+  {
+    "id": "tilde",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 ProFTPD Server (Debian) [127.0.0.1]\\r\\n",
+        "end": "reply",
+        "ms": 405
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Password required for jsmith\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 User jsmith logged in\\r\\n",
+        "end": "reply",
+        "ms": 109
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "250 CWD command successful\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "257 \"/home/jsmith/reports\" is the current directory\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "250 CWD command successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 12,
+        "ch": "c",
+        "data": "550 ~upload: No such file or directory\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "257 \"/home/jsmith\" is the current directory\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "550 ~jsmith: No such file or directory\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "550 ~nobody-such: No such file or directory\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "550 SIZE not allowed in ASCII mode\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 22,
+        "ch": "c",
+        "data": "550 '~' cannot be listed\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 24,
+        "ch": "c",
+        "data": "450 ~/reports: No such file or directory\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 27,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 29,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 5
+      },
+      {
+        "step": 30,
+        "ch": "d",
+        "data": "/home/jsmith/reports\\r\\n/home/jsmith/copy3\\r\\n/home/jsmith/vc\\r\\n/home/jsmith/w2\\r\\n",
+        "end": "eof",
+        "ms": 5
+      },
+      {
+        "step": 31,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 6
+      },
+      {
+        "step": 33,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 34,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 36,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 37,
+        "ch": "d",
+        "data": "/home/jsmith/reports\\r\\n",
+        "end": "eof",
+        "ms": 3
+      },
+      {
+        "step": 38,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 7
+      },
+      {
+        "step": 40,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 41,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      }
+    ]
+  },
+  {
+    "id": "restart-ascii",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 ProFTPD Server (Debian) [127.0.0.1]\\r\\n",
+        "end": "reply",
+        "ms": 407
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Password required for jsmith\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 User jsmith logged in\\r\\n",
+        "end": "reply",
+        "ms": 84
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "200 Type set to A\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "501 REST: Resuming transfers not allowed in ASCII mode\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "350 Restarting at 0. Send STORE or RETRIEVE to initiate transfer\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 12,
+        "ch": "c",
+        "data": "501 REST: Resuming transfers not allowed in ASCII mode\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "501 REST requires a value greater than or equal to 0\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "501 REST requires a value greater than or equal to 0\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "500 'REST 5 6' not understood\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "500 'REST' not understood\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 22,
+        "ch": "c",
+        "data": "200 Type set to I\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 24,
+        "ch": "c",
+        "data": "350 Restarting at 5. Send STORE or RETRIEVE to initiate transfer\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "501 REST requires a value greater than or equal to 0\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 28,
+        "ch": "c",
+        "data": "350 Restarting at 18446744073709551615. Send STORE or RETRIEVE to initiate transfer\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 30,
+        "ch": "c",
+        "data": "350 Restarting at 1000. Send STORE or RETRIEVE to initiate transfer\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 32,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 33,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 35,
+        "ch": "c",
+        "data": "554 REST: invalid reports/stock-2026-02.csv argument\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 36,
+        "ch": "d",
+        "data": "",
+        "end": "eof",
+        "ms": 1
+      },
+      {
+        "step": 37,
+        "ch": "c",
+        "data": "",
+        "end": "timeout",
+        "ms": 15002
+      },
+      {
+        "step": 39,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 40,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 1
+      }
+    ]
+  },
+  {
+    "id": "telnet-and-odd-bytes",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 ProFTPD Server (Debian) [127.0.0.1]\\r\\n",
+        "end": "reply",
+        "ms": 409
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Password required for jsmith\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 User jsmith logged in\\r\\n",
+        "end": "reply",
+        "ms": 126
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "\\xff\\xfc\\x01257 \"/home/jsmith\" is the current directory\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "200 NOOP command successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "250 CWD command successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 12,
+        "ch": "c",
+        "data": "257 \"/home/jsmith/reports\" is the current directory\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 15,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      }
+    ]
+  },
+  {
+    "id": "bad-arguments",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 ProFTPD Server (Debian) [127.0.0.1]\\r\\n",
+        "end": "reply",
+        "ms": 9
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Password required for jsmith\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 User jsmith logged in\\r\\n",
+        "end": "reply",
+        "ms": 122
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "501 EPSV: unknown network protocol\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "229 Entering Extended Passive Mode (|||{port}|)\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "550 .: Permission denied\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 12,
+        "ch": "c",
+        "data": "550 ..: Permission denied\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "550 /: Device or resource busy\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "550 reports/stock-2026-02.csv/x: No such file or directory\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "501 Invalid number of parameters\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "501 Invalid number of parameters\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 22,
+        "ch": "c",
+        "data": "522 Network protocol not supported, use (1)\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 24,
+        "ch": "c",
+        "data": "200 Type set to A\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "500 'ABOR foo' not understood\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 28,
+        "ch": "c",
+        "data": "502 Unknown command 'FOO'\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 30,
+        "ch": "c",
+        "data": "200 MLST OPTS \\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 32,
+        "ch": "c",
+        "data": "503 Bad sequence of commands\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 34,
+        "ch": "c",
+        "data": "550 reports: Is a directory\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 36,
+        "ch": "c",
+        "data": "501 Reauthentication not supported\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 38,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 39,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      }
+    ]
+  },
+  {
+    "id": "site-commands",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 ProFTPD Server (Debian) [127.0.0.1]\\r\\n",
+        "end": "reply",
+        "ms": 407
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Password required for jsmith\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 User jsmith logged in\\r\\n",
+        "end": "reply",
+        "ms": 159
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "200 SITE MKDIR command successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "200 SITE CHMOD command successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "550 'u+x,g=r': invalid mode\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 12,
+        "ch": "c",
+        "data": "200 SITE CHMOD command successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "550 'zz': invalid mode\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "200 SITE CHGRP command successful\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "550 vs: Invalid argument\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "200 SITE UTIME command successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 22,
+        "ch": "c",
+        "data": "500 UTIME bad vs: Invalid argument\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 24,
+        "ch": "c",
+        "data": "500 UTIME 20200102030405 20200102030405 20200102030405 vs UTC: Invalid argument\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "200 SITE UTIME command successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 28,
+        "ch": "c",
+        "data": "550 vs: not a plain file\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 30,
+        "ch": "c",
+        "data": "200 SITE SYMLINK command successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 32,
+        "ch": "c",
+        "data": "500 'SITE SYMLINK' not understood\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 34,
+        "ch": "c",
+        "data": "500 'SITE FOO' not understood\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 36,
+        "ch": "c",
+        "data": "200 SITE RMDIR command successful\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 38,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 39,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      }
+    ]
+  },
+  {
+    "id": "list-options",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 ProFTPD Server (Debian) [127.0.0.1]\\r\\n",
+        "end": "reply",
+        "ms": 10
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Password required for jsmith\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 User jsmith logged in\\r\\n",
+        "end": "reply",
+        "ms": 127
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 7,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 9,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 10,
+        "ch": "d",
+        "data": "drwxr-xr-x   2 root     root         4096 Dec DD {hm} certs\\r\\ndrwx--x---   2 root     ssl-cert     4096 Dec DD {hm} private\\r\\n-rw-r--r--   1 root     root        12411 Oct  3 16:00 openssl.cnf\\r\\n",
+        "end": "eof",
+        "ms": 4
+      },
+      {
+        "step": 11,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 5
+      },
+      {
+        "step": 13,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 14,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 6
+      },
+      {
+        "step": 17,
+        "ch": "d",
+        "data": "-rw-r--r--   1 root     root        12411 Oct  3 16:00 openssl.cnf\\r\\ndrwxr-xr-x   2 root     root         4096 Dec DD {hm} certs\\r\\ndrwx--x---   2 root     ssl-cert     4096 Dec DD {hm} private\\r\\n",
+        "end": "eof",
+        "ms": 6
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 7
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 21,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 23,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 24,
+        "ch": "d",
+        "data": "drwxr-xr-x   2 root     root         4096 Dec DD {hm} certs\\r\\ndrwx--x---   2 root     ssl-cert     4096 Dec DD {hm} private\\r\\n-rw-r--r--   1 root     root        12411 Oct  3 16:00 openssl.cnf\\r\\n",
+        "end": "eof",
+        "ms": 3
+      },
+      {
+        "step": 25,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 27,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 28,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 30,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 31,
+        "ch": "d",
+        "data": "drwxr-xr-x   2 root     root         4096 Dec DD {hm} certs\\r\\n-rw-r--r--   1 root     root        12411 Oct  3 16:00 openssl.cnf\\r\\ndrwx--x---   2 root     ssl-cert     4096 Dec DD {hm} private\\r\\n",
+        "end": "eof",
+        "ms": 1
+      },
+      {
+        "step": 32,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 34,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 35,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 37,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 38,
+        "ch": "d",
+        "data": "drwxr-xr-x   2 root     root         4096 Dec DD {hm} certs/\\r\\n-rw-r--r--   1 root     root        12411 Oct  3 16:00 openssl.cnf\\r\\ndrwx--x---   2 root     ssl-cert     4096 Dec DD {hm} private/\\r\\n",
+        "end": "eof",
+        "ms": 3
+      },
+      {
+        "step": 39,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 6
+      },
+      {
+        "step": 41,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 42,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 44,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 45,
+        "ch": "d",
+        "data": "drwxr-xr-x   2 0        0            4096 Dec DD {hm} certs\\r\\n-rw-r--r--   1 0        0           12411 Oct  3 16:00 openssl.cnf\\r\\ndrwx--x---   2 0        101          4096 Dec DD {hm} private\\r\\n",
+        "end": "eof",
+        "ms": 1
+      },
+      {
+        "step": 46,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 48,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 49,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 51,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 52,
+        "ch": "d",
+        "data": "drwxr-xr-x   2 root     root         4.0k Dec DD {hm} certs\\r\\n-rw-r--r--   1 root     root        12.1k Oct  3 16:00 openssl.cnf\\r\\ndrwx--x---   2 root     ssl-cert     4.0k Dec DD {hm} private\\r\\n",
+        "end": "eof",
+        "ms": 1
+      },
+      {
+        "step": 53,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 55,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 56,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 58,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 59,
+        "ch": "d",
+        "data": "drwxr-xr-x   2 root     root         4096 Dec DD {hm} certs\\r\\n-rw-r--r--   1 root     root        12411 Oct  3 16:00 openssl.cnf\\r\\ndrwx--x---   2 root     ssl-cert     4096 Dec DD {hm} private\\r\\n",
+        "end": "eof",
+        "ms": 4
+      },
+      {
+        "step": 60,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 62,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 63,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 65,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 66,
+        "ch": "d",
+        "data": "lrwxrwxrwx   1 root     root            4 Feb  4  2025 /bin/sh -> dash*\\r\\n",
+        "end": "eof",
+        "ms": 1
+      },
+      {
+        "step": 67,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 69,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 70,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 72,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 73,
+        "ch": "d",
+        "data": "lrwxrwxrwx   1 root     root            4 Feb  4  2025 /bin/sh -> dash\\r\\n",
+        "end": "eof",
+        "ms": 3
+      },
+      {
+        "step": 74,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 76,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 77,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 79,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 80,
+        "ch": "d",
+        "data": "",
+        "end": "eof",
+        "ms": 3
+      },
+      {
+        "step": 81,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 83,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 84,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 86,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 87,
+        "ch": "d",
+        "data": "",
+        "end": "eof",
+        "ms": 1
+      },
+      {
+        "step": 88,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 90,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 91,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 93,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 94,
+        "ch": "d",
+        "data": "-rw-r--r--   1 jsmith   jsmith        807 Feb 27  2026 .profile\\r\\n",
+        "end": "eof",
+        "ms": 3
+      },
+      {
+        "step": 95,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 97,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 98,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 100,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 101,
+        "ch": "d",
+        "data": "",
+        "end": "eof",
+        "ms": 3
+      },
+      {
+        "step": 102,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 104,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 105,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 107,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 108,
+        "ch": "d",
+        "data": "drwx------   N jsmith   jsmith       4096 Dec DD {hm} .\\r\\n",
+        "end": "eof",
+        "ms": 2
+      },
+      {
+        "step": 109,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 111,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 112,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 114,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 115,
+        "ch": "d",
+        "data": "..\\r\\n.profile\\r\\n.bash_logout\\r\\n.\\r\\n.bashrc\\r\\n",
+        "end": "eof",
+        "ms": 3
+      },
+      {
+        "step": 116,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 118,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 119,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 121,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 6
+      },
+      {
+        "step": 122,
+        "ch": "d",
+        "data": ".bash_logout\\r\\n.bashrc\\r\\n",
+        "end": "eof",
+        "ms": 6
+      },
+      {
+        "step": 123,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 7
+      },
+      {
+        "step": 125,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 126,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 128,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 129,
+        "ch": "d",
+        "data": "/etc/ssl/private\\r\\n/etc/ssl/openssl.cnf\\r\\n/etc/ssl/certs\\r\\n",
+        "end": "eof",
+        "ms": 0
+      },
+      {
+        "step": 130,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 132,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 133,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 135,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 136,
+        "ch": "d",
+        "data": "/etc/protocols\\r\\n/etc/proftpd\\r\\n/etc/passwd\\r\\n/etc/passwd-\\r\\n/etc/pam.d\\r\\n/etc/pam.conf\\r\\n/etc/profile.d\\r\\n/etc/profile\\r\\n",
+        "end": "eof",
+        "ms": 1
+      },
+      {
+        "step": 137,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 139,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 140,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 142,
+        "ch": "c",
+        "data": "450 re\\\\*: No such file or directory\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 143,
+        "ch": "d",
+        "data": "",
+        "end": "eof",
+        "ms": 2
+      },
+      {
+        "step": 144,
+        "ch": "c",
+        "data": "",
+        "end": "timeout",
+        "ms": 15003
+      },
+      {
+        "step": 146,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 147,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 149,
+        "ch": "c",
+        "data": "150 Opening ASCII mode data connection for file list\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 150,
+        "ch": "d",
+        "data": "drwx------   N jsmith   jsmith       4096 Feb  3  2025 /home/jsmith/reports\\r\\n",
+        "end": "eof",
+        "ms": 1
+      },
+      {
+        "step": 151,
+        "ch": "c",
+        "data": "226 Transfer complete\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 153,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 154,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 0
       }
     ]
   }

@@ -36797,6 +36797,1635 @@
      "end": "timeout"
     }
    ]
+  },
+  {
+   "id": "tlsg-ssl2-whole",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [],
+     "partial": "\\x15\\x03\\x03\\x00\\x02\\x02F",
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "tlsg-ssl2-v30",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [],
+     "partial": "\\x15\\x03\\x00\\x00\\x02\\x02(",
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "tlsg-ssl2-short-length",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [],
+     "partial": "\\x15\\x03\\x03\\x00\\x02\\x022",
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "tlsg-ssl2-long",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [],
+     "partial": "\\x15\\x03\\x03\\x00\\x02\\x02\\x16",
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "tlsg-high-bit",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "tlsg-two-bytes",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [],
+     "end": "timeout"
+    }
+   ]
+  },
+  {
+   "id": "tlsg-heartbeat",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [
+      {
+       "text": "\\x15\\x03\\x01\\x00\\x02\\x02\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "tlsg-unknown-type",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [
+      {
+       "text": "\\x15\\x03\\x01\\x00\\x02\\x02\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "tlsg-appdata",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [
+      {
+       "text": "\\x15\\x03\\x03\\x00\\x02\\x02\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "tlsg-ccs",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [
+      {
+       "text": "\\x15\\x03\\x03\\x00\\x02\\x02\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "tlsg-alert-33",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [
+      {
+       "text": "\\x15\\x03\\x03\\x00\\x02\\x02\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "tlsg-version-4",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "tlsg-short-ssl3",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [],
+     "partial": "\\x15\\x03\\x03\\x00\\x02\\x022",
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "tlsg-appdata-31",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [
+      {
+       "text": "\\x15\\x03\\x01\\x00\\x02\\x02\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "addr-routing-percent",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "250 2.1.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 8,
+     "lines": [
+      {
+       "text": "454 4.7.1 <jsmith%other.example@localhost>: Relay access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 10,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 12,
+     "lines": [
+      {
+       "text": "550 5.1.1 <nosuch%northwind-trading.example@localhost>: Recipient address rejected: User unknown in local recipient table\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 14,
+     "lines": [
+      {
+       "text": "454 4.7.1 <a%b%northwind-trading.example@localhost>: Relay access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 16,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 18,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 20,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 22,
+     "lines": [
+      {
+       "text": "454 4.7.1 <x%y@northwind-trading.example>: Relay access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 24,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 26,
+     "lines": [
+      {
+       "text": "454 4.7.1 <%x@northwind-trading.example>: Relay access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 28,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "addr-routing-bang",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "250 2.1.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 8,
+     "lines": [
+      {
+       "text": "454 4.7.1 <other.example!jsmith@localhost>: Relay access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 10,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 12,
+     "lines": [
+      {
+       "text": "454 4.7.1 <a!b@northwind-trading.example>: Relay access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 14,
+     "lines": [
+      {
+       "text": "454 4.7.1 <x!y!z@northwind-trading.example>: Relay access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 16,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 18,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 20,
+     "lines": [
+      {
+       "text": "454 4.7.1 <x!@northwind-trading.example>: Relay access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 22,
+     "lines": [
+      {
+       "text": "501 5.1.3 Bad recipient address syntax\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 24,
+     "lines": [
+      {
+       "text": "501 5.1.3 Bad recipient address syntax\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 26,
+     "lines": [
+      {
+       "text": "501 5.1.3 Bad recipient address syntax\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 28,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "addr-routing-bad",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "501 5.1.7 Bad sender address syntax\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [
+      {
+       "text": "501 5.1.7 Bad sender address syntax\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 8,
+     "lines": [
+      {
+       "text": "501 5.1.7 Bad sender address syntax\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 10,
+     "lines": [
+      {
+       "text": "250 2.1.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 12,
+     "lines": [
+      {
+       "text": "250 2.0.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 14,
+     "lines": [
+      {
+       "text": "501 5.1.3 Bad recipient address syntax\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 16,
+     "lines": [
+      {
+       "text": "501 5.1.3 Bad recipient address syntax\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 18,
+     "lines": [
+      {
+       "text": "252 2.0.0 jsmith%northwind-trading.example@localhost\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 20,
+     "lines": [
+      {
+       "text": "454 4.7.1 <other.example!jsmith@localhost>: Relay access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 22,
+     "lines": [
+      {
+       "text": "252 2.0.0 northwind-trading.example!jsmith\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 24,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "addr-routing-literal",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "250 2.1.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 8,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 10,
+     "lines": [
+      {
+       "text": "454 4.7.1 <jsmith@[0127.0.0.1]>: Relay access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 12,
+     "lines": [
+      {
+       "text": "454 4.7.1 <jsmith@[10.231.008.010]>: Relay access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 14,
+     "lines": [
+      {
+       "text": "454 4.7.1 <jsmith@[010.231.008.010]>: Relay access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 16,
+     "lines": [
+      {
+       "text": "454 4.7.1 <jsmith@[10.231.8.010]>: Relay access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 18,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 20,
+     "lines": [
+      {
+       "text": "501 5.1.3 Bad recipient address syntax\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 22,
+     "lines": [
+      {
+       "text": "501 5.1.3 Bad recipient address syntax\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 24,
+     "lines": [
+      {
+       "text": "252 2.0.0 jsmith@[127.000.000.001]\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 26,
+     "lines": [
+      {
+       "text": "454 4.7.1 <jsmith@[010.231.008.010]>: Relay access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 28,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ]
   }
  ]
 }

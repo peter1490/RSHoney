@@ -151,6 +151,15 @@ pub struct ErrorTexts {
     pub not_empty: String,
     /// Anything else.
     pub other: String,
+    /// The node is in use. Absent: `other`.
+    #[serde(default)]
+    pub busy: Option<String>,
+    /// The operation makes no sense for the node. Absent: `other`.
+    #[serde(default)]
+    pub invalid_argument: Option<String>,
+    /// A name is longer than 255 bytes. Absent: `other`.
+    #[serde(default)]
+    pub name_too_long: Option<String>,
 }
 
 /// Lines that close the connection without a reply.
@@ -256,6 +265,10 @@ pub enum TelnetHandling {
     Strip,
     /// As `Strip`, and `WILL`/`DO` offers are refused with `DONT`/`WONT`.
     StripAndRefuse,
+    /// `WILL` and `WONT` are answered `DONT`, `DO` and `DONT` are answered `WONT`, `IP` and
+    /// `DM` are removed, `IAC IAC` becomes one 0xFF byte and every other byte after `IAC`
+    /// stays with it. An option byte missing at the end of a line is the `CR` that ends it.
+    Negotiate,
 }
 
 /// What happens to input that arrives while a command is being processed.
@@ -329,6 +342,13 @@ pub struct WireRules {
     /// A line that begins with a space is answered like an empty one (`replies.empty_line`).
     #[serde(default)]
     pub leading_space_is_empty_line: bool,
+    /// The line ends at its first NUL byte, as far as the command and its argument go.
+    #[serde(default)]
+    pub nul_truncates: bool,
+    /// Verbs whose argument keeps its trailing spaces and tabs even with
+    /// `trim_trailing_whitespace`.
+    #[serde(default)]
+    pub untrimmed_verbs: Vec<String>,
 }
 
 /// The connection banner.
@@ -592,6 +612,12 @@ pub struct LoginRules {
     /// USER once logged in. Absent: USER starts a new login.
     #[serde(default)]
     pub user_after_login: Option<Reply>,
+    /// The longest name `USER` takes, in bytes; `user_too_long` answers a longer one.
+    #[serde(default)]
+    pub max_user_bytes: Option<usize>,
+    /// Answer to a name longer than `max_user_bytes`.
+    #[serde(default)]
+    pub user_too_long: Option<Reply>,
     /// Time spent checking a password, before the verdict.
     pub check_delay: DelayRange,
     /// Reply sent after the failure that reaches `limits.max_failed_logins`, then the
@@ -813,6 +839,29 @@ pub struct PathRules {
     /// A path that is `~` or starts with `~/` starts at the user's home directory.
     #[serde(default)]
     pub tilde_home: bool,
+    /// How `~` behaves beyond that. Only meaningful with `tilde_home`.
+    #[serde(default)]
+    pub tilde: TildeRules,
+}
+
+/// Details of `~` expansion (`paths.tilde_home`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TildeRules {
+    /// `~name` and `~name/...` start at that user's home directory, when `name` is listed
+    /// here (name to absolute path). Empty: `~name` is an ordinary file name.
+    #[serde(default)]
+    pub users: BTreeMap<String, String>,
+    /// Verbs that take `~` as an ordinary file name.
+    #[serde(default)]
+    pub ignored_by: Vec<String>,
+    /// The verbs that expand `~name` when nothing follows the name; the others take it as
+    /// an ordinary file name (`~name/...` is expanded by all). Absent: every verb.
+    #[serde(default)]
+    pub bare_user_expanded_by: Option<Vec<String>>,
+    /// The argument is rewritten before the command runs, so replies name the expanded path.
+    #[serde(default)]
+    pub rewrites_argument: bool,
 }
 
 /// Sort order of listings.
@@ -933,6 +982,36 @@ pub struct ListingRules {
     /// `-a`. Default: `sort`.
     #[serde(default)]
     pub nlst_directory_order: bool,
+    /// `-A` leaves out `.` and `..`, which `-a` shows.
+    #[serde(default)]
+    pub almost_all_without_dots: bool,
+    /// How `-h` writes sizes (`h` must be in `honoured_flags`).
+    #[serde(default)]
+    pub human_sizes: Option<HumanSizes>,
+    /// A symbolic link given to `LIST` is followed only when its target, read from the
+    /// working directory, is a directory; otherwise the link itself is listed.
+    #[serde(default)]
+    pub link_argument_from_cwd: bool,
+    /// `NLST` names carry no `./`: a leading `./` is dropped from the prefix and `.` adds
+    /// none.
+    #[serde(default)]
+    pub nlst_drops_dot_slash: bool,
+    /// `NLST -d` lists what is in the directory all the same.
+    #[serde(default)]
+    pub nlst_ignores_directory_flag: bool,
+    /// `LIST` of one name that begins with a dot shows nothing without `-a`.
+    #[serde(default)]
+    pub hidden_names_need_all: bool,
+}
+
+/// Sizes written the short way (`LIST -h`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanSizes {
+    /// Sizes below this are written as plain integers.
+    pub integer_below: u64,
+    /// The unit of each power of 1024, from the first (`""`), one decimal each.
+    pub units: Vec<String>,
 }
 
 /// Wildcard operands of `LIST` and `NLST` (`argument: path`).
@@ -958,6 +1037,17 @@ pub struct GlobRules {
     /// Reply of `NLST` when nothing matches. Absent: `no_match`.
     #[serde(default)]
     pub nlst_no_match: Option<Reply>,
+    /// A pattern of `NLST` that begins with a dot matches dot files (`.*`), and `.` and `..`
+    /// with them.
+    #[serde(default)]
+    pub nlst_dot_patterns: bool,
+    /// A backslash takes the following `*`, `?` or `[` literally: a pattern with none left is
+    /// an ordinary name.
+    #[serde(default)]
+    pub backslash_escapes: bool,
+    /// `NLST` names its matches last first, as the directory gives them.
+    #[serde(default)]
+    pub nlst_reverse_order: bool,
 }
 
 /// How a listing argument is understood.
@@ -1118,6 +1208,9 @@ pub struct MlstRules {
     pub mlsd: TransferReplies,
     /// `OPTS MLST` accepted (`{facts}`).
     pub opts_ok: Reply,
+    /// `OPTS MLST` takes only the facts that end with `;`.
+    #[serde(default)]
+    pub opts_facts_terminated: bool,
     /// `OPTS MLST` that leaves no fact enabled. Absent: `opts_ok`.
     #[serde(default)]
     pub opts_ok_none: Option<Reply>,
@@ -1204,6 +1297,10 @@ pub struct PassiveRules {
     /// `replies.syntax_error`.
     #[serde(default)]
     pub epsv_bad_argument: Option<Reply>,
+    /// `EPSV` with more than one word is a plain `EPSV`, and a signed number is a protocol
+    /// number (a wrong one). Otherwise such an argument is a bad one.
+    #[serde(default)]
+    pub epsv_ignores_extra_words: bool,
     /// `EPRT` stays allowed after `EPSV ALL` (only `PASV` and `PORT` get `after_epsv_all`).
     #[serde(default)]
     pub epsv_all_allows_eprt: bool,
@@ -1280,6 +1377,9 @@ pub enum EprtParse {
     /// address is four decimal numbers; the port is `atoi` of a non-empty field up to
     /// 65535; the trailing `|` is optional.
     Lenient,
+    /// Like `lenient`, but the first byte is the delimiter and the protocol, which must be
+    /// 1, is looked at before anything else is.
+    ProtocolFirst,
 }
 
 /// Replies around one kind of transfer.
@@ -1348,6 +1448,11 @@ pub struct TransferRules {
     /// `APPE`. Absent: not implemented.
     #[serde(default)]
     pub appe: Option<TransferReplies>,
+    /// A refused `RETR`, `STOR`, `APPE`, `STOU`, `NLST` or `LIST` closes a passive data
+    /// connection that waits (ProFTPD); the next transfer command without a new `PASV` is
+    /// answered as if it worked and moves nothing. Default: the connection is kept.
+    #[serde(default)]
+    pub refusal_closes_data: bool,
     /// `STOU`. Absent: not implemented.
     #[serde(default)]
     pub stou: Option<TransferReplies>,
@@ -1375,6 +1480,26 @@ pub struct TransferRules {
     /// `APPE`, or `STOR` after `REST`, over an existing file is refused with this.
     #[serde(default)]
     pub append_restart_denied: Option<Reply>,
+    /// `STOR` or `APPE` of a name that is a directory. Absent: the upload is refused like
+    /// any other that cannot open its file.
+    #[serde(default)]
+    pub upload_onto_directory: Option<Reply>,
+    /// `RETR` in `TYPE A` after a `REST` with an offset above 0, refused before the file is
+    /// looked at. Absent: the offset applies.
+    #[serde(default)]
+    pub ascii_resume_refused: Option<Reply>,
+    /// An offset past the end of the file (`{arg}`), for `RETR`, `STOR` and `APPE` (a file
+    /// that does not exist has no bytes). `STOR` and `APPE` leave an empty file behind.
+    /// Absent: the offset is taken as it is.
+    #[serde(default)]
+    pub restart_beyond_end: Option<Reply>,
+    /// `STOU` after a `REST` with an offset above 0. Absent: the offset is ignored.
+    #[serde(default)]
+    pub stou_after_restart: Option<Reply>,
+    /// The replies of a download with nothing left to send (the offset is at the end, or the
+    /// file is empty). Absent: `retr`.
+    #[serde(default)]
+    pub retr_nothing_left: Option<TransferReplies>,
     /// A data connection that never comes ends the session without a reply.
     #[serde(default)]
     pub connect_timeout_closes: bool,
@@ -1496,6 +1621,12 @@ pub struct HelpReplies {
     /// `HELP <verb>` for particular verbs (upper case), before `command`.
     #[serde(default)]
     pub topics: BTreeMap<String, Reply>,
+    /// Only the first word after `HELP` names the verb.
+    #[serde(default)]
+    pub first_word: bool,
+    /// `HELP SITE <more>` (`{arg}`: all that follows `HELP`). Absent: like any other.
+    #[serde(default)]
+    pub site_with_more: Option<Reply>,
 }
 
 /// `STAT`.
@@ -1525,6 +1656,9 @@ pub struct StatReplies {
     /// `STAT <path>` lists as with `-a`.
     #[serde(default)]
     pub path_all: bool,
+    /// `STAT -d` lists the directory's content, as without it.
+    #[serde(default)]
+    pub ignores_directory_flag: bool,
     /// Words for `{type_word}`, `{control_word}` and `{data_word}`. Absent: they render
     /// empty.
     #[serde(default)]
@@ -1587,6 +1721,25 @@ pub struct SiteReplies {
     /// entry of `commands` (or unknown).
     #[serde(default)]
     pub chmod: Option<SiteChmod>,
+    /// `SITE COPY <source> <destination>` (needs `copy`). Absent: unknown.
+    #[serde(default)]
+    pub copy_command: Option<SiteCopyCommand>,
+    /// What `SITE SYMLINK` records is the resolved absolute path of its source, not the text
+    /// given.
+    #[serde(default)]
+    pub symlink_absolute: bool,
+    /// `SITE UTIME <path> <atime> <mtime> <ctime> UTC` sets the time of modification too.
+    #[serde(default)]
+    pub utime_utc_form: bool,
+    /// `SITE UTIME` takes month and day 0 and a day past the end of the month (as `mktime`
+    /// does), and clamps what an ext4 filesystem cannot hold.
+    #[serde(default)]
+    pub utime_normalises: bool,
+    /// The host's groups by name. When given, `SITE CHGRP` takes a numeric group (`-1` for no
+    /// change), answers `error_texts.invalid_argument` for a name not listed here and
+    /// refuses a group other than the home's.
+    #[serde(default)]
+    pub groups: BTreeMap<String, u32>,
     /// `SITE CPFR <path>` / `SITE CPTO <path>`: a copy inside the virtual filesystem.
     /// Absent: ordinary entries of `commands` (or unknown).
     #[serde(default)]
@@ -1639,6 +1792,18 @@ pub struct SiteOp {
     pub denied: Option<Reply>,
 }
 
+/// `SITE COPY`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteCopyCommand {
+    /// Copy done (`{path}`, `{size}`).
+    pub ok: Reply,
+    /// Failed (`{path}`, `{reason}`).
+    pub fail: Reply,
+    /// Not exactly two paths (`{site_arg}`).
+    pub usage: Reply,
+}
+
 /// `SITE CHMOD`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1656,6 +1821,10 @@ pub struct SiteChmod {
     /// The mode bits that can be set (511 is `0o777`). Default: `0o7777`.
     #[serde(default)]
     pub mode_mask: Option<u32>,
+    /// The mode may also be one symbolic clause (`[ugoa]*[+-=][rwxst]+`, as ProFTPD reads
+    /// it), and any number of octal digits is taken.
+    #[serde(default)]
+    pub symbolic: bool,
     /// A mode but no path. Absent: `bad_argument`.
     #[serde(default)]
     pub missing_path: Option<Reply>,
@@ -1690,6 +1859,28 @@ pub struct SiteCopy {
     /// Directories can be copied, with what is in them.
     #[serde(default)]
     pub directories: bool,
+    /// A directory copied onto an existing one is merged into it, and missing parent
+    /// directories of its destination are made.
+    #[serde(default)]
+    pub merges_directories: bool,
+    /// Symbolic links are copied as links, not followed or skipped.
+    #[serde(default)]
+    pub copies_links: bool,
+    /// The copy of a file keeps the source's permission bits, without set-user-ID,
+    /// set-group-ID and sticky.
+    #[serde(default)]
+    pub keeps_mode: bool,
+    /// Paths that are devices: `CPFR` takes them and `CPTO` fails with
+    /// `error_texts.invalid_argument`.
+    #[serde(default)]
+    pub invalid_sources: Vec<String>,
+    /// Spaces before a path are skipped (`CPFR  x`).
+    #[serde(default)]
+    pub skips_extra_spaces: bool,
+    /// What `{reason}` says when a directory copy is refused for lack of permission, where
+    /// the product reports another word. Absent: `error_texts`.
+    #[serde(default)]
+    pub directory_denied_reason: Option<String>,
     /// `CPFR` without a path. Absent: `cpfr_fail`.
     #[serde(default)]
     pub bare_cpfr: Option<Reply>,
@@ -1731,6 +1922,10 @@ pub struct RntoReplies {
     pub fail: Reply,
     /// No `RNFR` before.
     pub without_rnfr: Reply,
+    /// The reason given when something that is no directory would replace one. Absent: the
+    /// filesystem's ("Is a directory").
+    #[serde(default)]
+    pub file_onto_directory_reason: Option<String>,
 }
 
 /// `SIZE`.
@@ -1784,6 +1979,10 @@ pub struct MfmtReplies {
     pub bad_date: Reply,
     /// No such path (`{arg}`: the path, `{reason}`).
     pub fail: Reply,
+    /// A path that cannot be looked at for another reason than being missing. Absent:
+    /// `fail`.
+    #[serde(default)]
+    pub fail_other: Option<Reply>,
     /// Another user's (`{arg}`: the path).
     pub denied: Reply,
     /// `time` format description of `{mtime}`.
@@ -1804,13 +2003,18 @@ pub struct MffReplies {
     pub unknown_fact: Reply,
     /// No such path (`{arg}`: the path, `{reason}`).
     pub fail: Reply,
+    /// A path that cannot be looked at for another reason than being missing. Absent:
+    /// `fail`.
+    #[serde(default)]
+    pub fail_other: Option<Reply>,
     /// Another user's (`{arg}`: the path).
     pub denied: Reply,
 }
 
-/// Setting a file's time with `MDTM`. The first word is taken for a time when it is 14
-/// characters long, or longer with a `.` as the fifteenth. Each field is read like `atoi`,
-/// and out-of-range values carry over (month 13 is January of the next year).
+/// Setting a file's time with `MDTM`. An argument that names nothing, starts with a digit and
+/// has a space is split there when the first word is 8 or 14 characters long, or longer than
+/// 15 with a `.` as the fifteenth. Each field is read like `atoi`, and out-of-range values
+/// carry over (month 13 is January of the next year).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MdtmSet {
@@ -1822,6 +2026,33 @@ pub struct MdtmSet {
     pub time_min: i64,
     /// Latest time the filesystem keeps.
     pub time_max: i64,
+}
+
+/// How a way that cannot be walked is told (`commands.walk_errors`), for a product that
+/// resolves a path before it acts on it. Names are verbs and `SITE` sub-commands, in upper
+/// case.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalkErrors {
+    /// These call a path missing when a file stands where a directory should.
+    #[serde(default)]
+    pub missing_for_not_a_directory: Vec<String>,
+    /// These call it missing when a directory on the way may not be searched.
+    #[serde(default)]
+    pub missing_for_denied: Vec<String>,
+}
+
+/// What happens while an `RNFR` name is held (`commands.rnfr_pending`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RnfrPending {
+    /// The reply to a command that is not allowed.
+    pub reply: Reply,
+    /// Verbs that run while the name is held (`RNTO` among them).
+    pub allowed: Vec<String>,
+    /// Refused verbs that also forget the name.
+    #[serde(default)]
+    pub ends: Vec<String>,
 }
 
 /// `REST`.
@@ -1836,6 +2067,16 @@ pub struct RestReplies {
     /// as 0 and accepted, instead of getting `bad`. Absent: strict parsing.
     #[serde(default)]
     pub lenient_max_digits: Option<u32>,
+    /// `REST` with an offset above 0 in `TYPE A`. Absent: accepted as in binary mode.
+    #[serde(default)]
+    pub ascii_refused: Option<Reply>,
+    /// The number is read as C `strtoull` reads it: a `+` sign is taken and a number too
+    /// large becomes the largest.
+    #[serde(default)]
+    pub like_strtoull: bool,
+    /// More than one word after `REST`. Absent: `bad`.
+    #[serde(default)]
+    pub extra_words: Option<Reply>,
 }
 
 /// `TYPE`.
@@ -1856,6 +2097,12 @@ pub struct TypeReplies {
     pub values: BTreeMap<String, Reply>,
     /// Anything else.
     pub unknown: Reply,
+    /// `A` and `I` take any one word after them.
+    #[serde(default)]
+    pub any_second_word: bool,
+    /// Words are separated by single spaces only: an extra space makes the argument unknown.
+    #[serde(default)]
+    pub exact_spacing: bool,
 }
 
 /// `MODE` / `STRU`.
@@ -1993,6 +2240,20 @@ pub struct CommandReplies {
     /// Default: any other command forgets it.
     #[serde(default)]
     pub rnfr_persists: bool,
+    /// While an `RNFR` name is held, only some commands run; the rest are refused.
+    #[serde(default)]
+    pub rnfr_pending: Option<RnfrPending>,
+    /// `RMD` resolves `.` and `..` before looking at the directory. Default: a name that
+    /// ends in one of them is refused, as `rmdir(2)` does.
+    #[serde(default)]
+    pub rmd_resolves_dots: bool,
+    /// `DELE` of a directory says so before it looks at permissions.
+    #[serde(default)]
+    pub dele_checks_directory_first: bool,
+    /// The way to a path is looked at before anything else about it, and a way that cannot
+    /// be walked is the reason given. Absent: each command finds out for itself.
+    #[serde(default)]
+    pub walk_errors: Option<WalkErrors>,
     /// `SIZE`.
     #[serde(default)]
     pub size: Option<SizeReplies>,
@@ -2398,11 +2659,23 @@ impl FtpPersona {
             return Err(perr("listing", "texts must not contain CR or LF"));
         }
         if let Some(f) = &li.honoured_flags
-            && let Some(c) = f.chars().find(|c| !"aAdrtFlR".contains(*c))
+            && let Some(c) = f.chars().find(|c| !"aAdrtFlRSnhL".contains(*c))
         {
             return Err(perr(
                 "listing.honoured_flags",
-                format!("unknown flag {c:?} (a, A, d, r, t, F, l, R)"),
+                format!("unknown flag {c:?} (a, A, d, r, t, F, l, R, S, n, h, L)"),
+            ));
+        }
+        if let Some(h) = &li.human_sizes
+            && (h.units.is_empty()
+                || h.units.len() > 8
+                || h.units
+                    .iter()
+                    .any(|u| u.len() > 8 || u.contains(['\r', '\n'])))
+        {
+            return Err(perr(
+                "listing.human_sizes.units",
+                "one to eight short texts",
             ));
         }
         if let Some(c) = &li.classify
@@ -2629,6 +2902,7 @@ impl FtpPersona {
         f("login.pass_without_user", &l.pass_without_user);
         f("login.already_logged_in", &l.already_logged_in);
         opt(f, "login.user_after_login", &l.user_after_login);
+        opt(f, "login.user_too_long", &l.user_too_long);
         opt(f, "login.limit_reply", &l.limit_reply);
         opt(f, "login.missing_home", &l.missing_home);
         opt(f, "login.user_without_argument", &l.user_without_argument);
@@ -2731,6 +3005,11 @@ impl FtpPersona {
             f,
             "transfer.append_restart_denied",
             &t.append_restart_denied,
+        );
+        opt(
+            f,
+            "transfer.upload_onto_directory",
+            &t.upload_onto_directory,
         );
         f("transfer.upload_denied", &t.upload_denied);
         opt(f, "transfer.stall_reply", &t.stall_reply);

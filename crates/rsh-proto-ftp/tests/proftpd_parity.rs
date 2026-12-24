@@ -100,7 +100,7 @@ async fn replays_reference_conversations() {
         failures.len(),
         failures.join("\n")
     );
-    assert!(only.is_some() || compared >= 69, "{compared}");
+    assert!(only.is_some() || compared >= 78, "{compared}");
 }
 
 /// Re-runs every quick scenario against a running reference and compares it with the
@@ -256,6 +256,50 @@ mod hostile {
             task.await.expect("no panic").expect("valid persona");
             reader.await.expect("reader")
         })
+    }
+
+    /// A reply that names a reason never stops at the colon before it.
+    #[test]
+    fn no_reply_ends_in_a_colon() {
+        const ODD: &[&[u8]] = &[
+            b"",
+            b".",
+            b"..",
+            b"/",
+            b"a\0b",
+            b"x",
+            b"~",
+            b"~x",
+            b"nosuch/x",
+            b"reports/stock-2026-02.csv/x",
+            b"/root",
+            b"/etc/shadow",
+            b"/proc/self/environ",
+            b"*",
+            b"-",
+            b"|2|",
+            b"\xff\xf4",
+        ];
+        const MORE: &[&str] = &[
+            "PORT", "EPRT", "EPSV", "TYPE", "ABOR", "HELP", "OPTS", "SITE", "SITE FOO", "XRMD",
+            "XMKD",
+        ];
+        for verb in VERBS.iter().chain(MORE) {
+            // AUTH and CCC would change the protection of the conversation.
+            if matches!(*verb, "AUTH" | "CCC") {
+                continue;
+            }
+            let lines = ODD.iter().map(|a| (*verb, a.to_vec())).collect();
+            let out = session(lines);
+            for line in out.split(|&b| b == b'\n') {
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                assert!(
+                    !line.ends_with(b": "),
+                    "{verb}: {:?}",
+                    String::from_utf8_lossy(line)
+                );
+            }
+        }
     }
 
     proptest! {

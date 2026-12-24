@@ -3073,6 +3073,771 @@
    ],
    "slow": true,
    "vary_auth_delays": true
+  },
+  {
+   "id": "sub-vrfy-unauth",
+   "description": "VRFY and EXPN under TLS without authentication",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "VRFY jsmith\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "VRFY jsmith\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "VRFY nosuch\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "VRFY x@other.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "VRFY <jsmith>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "VRFY postmaster\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "VRFY @\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "VRFY\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EXPN sales\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-vrfy-auth",
+   "description": "VRFY after authentication: any address that parses",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "VRFY jsmith\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "VRFY nosuch\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "VRFY x@other.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "VRFY <jsmith>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "VRFY nosuch@northwind-trading.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "VRFY jsmith SMTPUTF8\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "VRFY a b\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "VRFY jsmith@\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "VRFY\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-rcpt-postmaster",
+   "description": "Recipients without authentication: bare postmaster alone is taken",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL FROM:<x@example.com>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<postmaster>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<PostMaster>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<postmaster@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<abuse>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<jsmith>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-equals",
+   "description": "A = line where a response is prompted for",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH LOGIN anNtaXRo\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "=\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH LOGIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "=\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "=\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH CRAM-MD5\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "=\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "NOOP\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-tabs",
+   "description": "Tabs between the arguments of AUTH",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH\tLOGIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "*\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH\tPLAIN\tAGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "NOOP\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-penalty-distinct",
+   "description": "Five different wrong passwords, then the right one: Dovecot's penalty outlasts Postfix's patience",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZzA=\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZzE=\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZzI=\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZzM=\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZzQ=\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "NOOP\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-penalty-same",
+   "description": "The same wrong password again and again raises nothing more",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZw==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZw==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZw==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZw==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "NOOP\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-penalty-cram",
+   "description": "Three failed CRAM-MD5 answers, then a challenge that never comes",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH CRAM-MD5\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "cram": {
+      "user": "jsmith",
+      "password": "wrong0"
+     }
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH CRAM-MD5\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "cram": {
+      "user": "jsmith",
+      "password": "wrong1"
+     }
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH CRAM-MD5\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "cram": {
+      "user": "jsmith",
+      "password": "wrong2"
+     }
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH CRAM-MD5\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "NOOP\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
   }
  ]
 }

@@ -6450,6 +6450,1498 @@
      "certs": 1
     }
    ]
+  },
+  {
+   "id": "sub-vrfy-unauth",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 7,
+     "lines": [
+      {
+       "text": "554 5.7.1 <jsmith>: Recipient address rejected: Access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 9,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-AUTH PLAIN LOGIN CRAM-MD5\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 11,
+     "lines": [
+      {
+       "text": "554 5.7.1 <jsmith>: Recipient address rejected: Access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 13,
+     "lines": [
+      {
+       "text": "554 5.7.1 <nosuch>: Recipient address rejected: Access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 15,
+     "lines": [
+      {
+       "text": "554 5.7.1 <x@other.example>: Recipient address rejected: Access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 17,
+     "lines": [
+      {
+       "text": "554 5.7.1 <jsmith>: Recipient address rejected: Access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 19,
+     "lines": [
+      {
+       "text": "252 2.0.0 postmaster\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 21,
+     "lines": [
+      {
+       "text": "501 5.1.3 Bad recipient address syntax\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 23,
+     "lines": [
+      {
+       "text": "501 5.5.4 Syntax: VRFY address [SMTPUTF8]\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 25,
+     "lines": [
+      {
+       "text": "500 5.5.2 Error: command not recognized\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 27,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ],
+   "tls": [
+    {
+     "step": 5,
+     "version": "TLSv1_3",
+     "cipher": "TLS13_AES_256_GCM_SHA384",
+     "certs": 1
+    }
+   ]
+  },
+  {
+   "id": "sub-vrfy-auth",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 7,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-AUTH PLAIN LOGIN CRAM-MD5\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 9,
+     "lines": [
+      {
+       "text": "235 2.7.0 Authentication successful\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 11,
+     "lines": [
+      {
+       "text": "252 2.0.0 jsmith\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 13,
+     "lines": [
+      {
+       "text": "252 2.0.0 nosuch\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 15,
+     "lines": [
+      {
+       "text": "252 2.0.0 x@other.example\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 17,
+     "lines": [
+      {
+       "text": "252 2.0.0 <jsmith>\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 19,
+     "lines": [
+      {
+       "text": "252 2.0.0 nosuch@northwind-trading.example\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 21,
+     "lines": [
+      {
+       "text": "252 2.0.0 jsmith\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 23,
+     "lines": [
+      {
+       "text": "501 5.1.3 Bad recipient address syntax\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 25,
+     "lines": [
+      {
+       "text": "501 5.1.3 Bad recipient address syntax\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 27,
+     "lines": [
+      {
+       "text": "501 5.5.4 Syntax: VRFY address [SMTPUTF8]\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 29,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ],
+   "tls": [
+    {
+     "step": 5,
+     "version": "TLSv1_3",
+     "cipher": "TLS13_AES_256_GCM_SHA384",
+     "certs": 1
+    }
+   ]
+  },
+  {
+   "id": "sub-rcpt-postmaster",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 7,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-AUTH PLAIN LOGIN CRAM-MD5\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 9,
+     "lines": [
+      {
+       "text": "250 2.1.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 11,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 13,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 15,
+     "lines": [
+      {
+       "text": "554 5.7.1 <postmaster@northwind-trading.example>: Recipient address rejected: Access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 17,
+     "lines": [
+      {
+       "text": "554 5.7.1 <abuse>: Recipient address rejected: Access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 19,
+     "lines": [
+      {
+       "text": "554 5.7.1 <jsmith>: Recipient address rejected: Access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 21,
+     "lines": [
+      {
+       "text": "250 2.0.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 23,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ],
+   "tls": [
+    {
+     "step": 5,
+     "version": "TLSv1_3",
+     "cipher": "TLS13_AES_256_GCM_SHA384",
+     "certs": 1
+    }
+   ]
+  },
+  {
+   "id": "sub-auth-equals",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 7,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-AUTH PLAIN LOGIN CRAM-MD5\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 9,
+     "lines": [
+      {
+       "text": "334 UGFzc3dvcmQ6\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 11,
+     "lines": [
+      {
+       "text": "535 5.7.8 Error: authentication failed: Invalid base64 data in continued response\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 13,
+     "lines": [
+      {
+       "text": "334 VXNlcm5hbWU6\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 15,
+     "lines": [
+      {
+       "text": "535 5.7.8 Error: authentication failed: Invalid base64 data in continued response\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 17,
+     "lines": [
+      {
+       "text": "334 \r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 19,
+     "lines": [
+      {
+       "text": "535 5.7.8 Error: authentication failed: Invalid base64 data in continued response\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 21,
+     "lines": [
+      {
+       "text": "334 {cram_challenge}\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 23,
+     "lines": [
+      {
+       "text": "535 5.7.8 Error: authentication failed: Invalid base64 data in continued response\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 25,
+     "lines": [
+      {
+       "text": "250 2.0.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 27,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ],
+   "tls": [
+    {
+     "step": 5,
+     "version": "TLSv1_3",
+     "cipher": "TLS13_AES_256_GCM_SHA384",
+     "certs": 1
+    }
+   ],
+   "variables": [
+    "{cram_challenge}=<1749803736350755.1798113401@mail>"
+   ]
+  },
+  {
+   "id": "sub-auth-tabs",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 7,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-AUTH PLAIN LOGIN CRAM-MD5\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 9,
+     "lines": [
+      {
+       "text": "334 VXNlcm5hbWU6\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 11,
+     "lines": [
+      {
+       "text": "501 5.7.0 Authentication aborted\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 13,
+     "lines": [
+      {
+       "text": "235 2.7.0 Authentication successful\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 15,
+     "lines": [
+      {
+       "text": "250 2.0.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 17,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ],
+   "tls": [
+    {
+     "step": 5,
+     "version": "TLSv1_3",
+     "cipher": "TLS13_AES_256_GCM_SHA384",
+     "certs": 1
+    }
+   ]
+  },
+  {
+   "id": "sub-penalty-distinct",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 7,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-AUTH PLAIN LOGIN CRAM-MD5\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 9,
+     "lines": [
+      {
+       "text": "535 5.7.8 Error: authentication failed: (reason unavailable)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 11,
+     "lines": [
+      {
+       "text": "535 5.7.8 Error: authentication failed: (reason unavailable)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 13,
+     "lines": [
+      {
+       "text": "535 5.7.8 Error: authentication failed: (reason unavailable)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 15,
+     "lines": [
+      {
+       "text": "454 4.7.0 Temporary authentication failure: Connection lost to authentication server\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 17,
+     "lines": [
+      {
+       "text": "454 4.7.0 Temporary authentication failure: Connection lost to authentication server\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 19,
+     "lines": [
+      {
+       "text": "235 2.7.0 Authentication successful\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 21,
+     "lines": [
+      {
+       "text": "250 2.0.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 23,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ],
+   "tls": [
+    {
+     "step": 5,
+     "version": "TLSv1_3",
+     "cipher": "TLS13_AES_256_GCM_SHA384",
+     "certs": 1
+    }
+   ]
+  },
+  {
+   "id": "sub-penalty-same",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 7,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-AUTH PLAIN LOGIN CRAM-MD5\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 9,
+     "lines": [
+      {
+       "text": "535 5.7.8 Error: authentication failed: (reason unavailable)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 11,
+     "lines": [
+      {
+       "text": "535 5.7.8 Error: authentication failed: (reason unavailable)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 13,
+     "lines": [
+      {
+       "text": "535 5.7.8 Error: authentication failed: (reason unavailable)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 15,
+     "lines": [
+      {
+       "text": "535 5.7.8 Error: authentication failed: (reason unavailable)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 17,
+     "lines": [
+      {
+       "text": "235 2.7.0 Authentication successful\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 19,
+     "lines": [
+      {
+       "text": "250 2.0.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 21,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ],
+   "tls": [
+    {
+     "step": 5,
+     "version": "TLSv1_3",
+     "cipher": "TLS13_AES_256_GCM_SHA384",
+     "certs": 1
+    }
+   ]
+  },
+  {
+   "id": "sub-penalty-cram",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 7,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-AUTH PLAIN LOGIN CRAM-MD5\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 9,
+     "lines": [
+      {
+       "text": "334 {cram_challenge}\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 11,
+     "lines": [
+      {
+       "text": "535 5.7.8 Error: authentication failed: (reason unavailable)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 13,
+     "lines": [
+      {
+       "text": "334 {cram_challenge}\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 15,
+     "lines": [
+      {
+       "text": "535 5.7.8 Error: authentication failed: (reason unavailable)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 17,
+     "lines": [
+      {
+       "text": "334 {cram_challenge}\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 19,
+     "lines": [
+      {
+       "text": "535 5.7.8 Error: authentication failed: (reason unavailable)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 21,
+     "lines": [
+      {
+       "text": "454 4.7.0 Temporary authentication failure: Connection lost to authentication server\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 23,
+     "lines": [
+      {
+       "text": "250 2.0.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 25,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ],
+   "tls": [
+    {
+     "step": 5,
+     "version": "TLSv1_3",
+     "cipher": "TLS13_AES_256_GCM_SHA384",
+     "certs": 1
+    }
+   ],
+   "variables": [
+    "{cram_challenge}=<4043426776146398.1798114369@mail>",
+    "{cram_challenge}=<7087458691349777.1798114375@mail>",
+    "{cram_challenge}=<0399661564684929.1798114386@mail>"
+   ]
   }
  ]
 }

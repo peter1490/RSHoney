@@ -181,6 +181,10 @@ starttls:
     oversized_record: "15030300020216"
     not_client_hello: "1503030002020a"
     ssl3_record: "15030000020228"
+    other_record: "1503010002020a"
+    echo_record_version: true
+    sslv2_short: "15030300020232"
+    sslv2_version: "15030300020246"
   # `sub-before-tls`, `sub-before-tls-more`: smtpd_tls_security_level=encrypt.
   required:
     reply:
@@ -273,6 +277,22 @@ auth:
     text: "Temporary authentication failure: Connection lost to authentication server"
   cram_md5_ignores_initial_response: true
   login_empty_initial_prompts: true
+  # `sub-auth-equals`: a `=` line answers a prompt with "Invalid base64 data".
+  continuation_equals_is_invalid: true
+  # Dovecot's penalty for an address that has failed (`sub-penalty-*` and the timed probes of
+  # PROVENANCE.md): 4, 8 and then 15 s before the next exchange, forgotten 15 s after it was
+  # last raised. Postfix waits 10 s for Dovecot, then says so.
+  failure_penalty:
+    delays_ms: [4000, 8000, 15000]
+    forget_secs: 15
+    remembered: 10
+    record_secs: 3600
+    give_up:
+      after_ms: 10000
+      reply:
+        code: 454
+        enhanced: "4.7.0"
+        text: "Temporary authentication failure: Connection lost to authentication server"
 
 mail:
   ok:
@@ -497,9 +517,13 @@ recipients:
   relay_for_authenticated: true
   delimiter: "+"
   bare_local_is_local: true
-  routing_is_relay: true
+  # Routing in the local part is followed (`addr-routing`): `jsmith%northwind-trading.example@localhost` is
+  # jsmith, `jsmith%other@localhost` is relaying, `!x@northwind-trading.example` is a bad address.
+  resolve_routing: true
   unquote_local_part: true
 
+# `sub-vrfy-*`: without authentication the recipient restriction refuses VRFY as it refuses
+# RCPT (`rcpt.unauthenticated`); after it any address that parses is answered 252.
 vrfy:
   mode: lookup
   known:
@@ -507,13 +531,13 @@ vrfy:
     enhanced: "2.0.0"
     text: "{recipient}"
   unknown:
-    code: 550
-    enhanced: "5.1.1"
-    text: "<{address}>: Recipient address rejected: User unknown in local recipient table"
+    code: 252
+    enhanced: "2.0.0"
+    text: "{recipient}"
   not_local:
-    code: 454
-    enhanced: "4.7.1"
-    text: "<{address}>: Relay access denied"
+    code: 252
+    enhanced: "2.0.0"
+    text: "{recipient}"
   syntax:
     code: 501
     enhanced: "5.1.3"

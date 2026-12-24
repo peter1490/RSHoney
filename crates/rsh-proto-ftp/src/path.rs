@@ -253,7 +253,7 @@ pub(crate) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::persona::EmptyArgument;
+    use crate::persona::{EmptyArgument, TildeRules};
 
     fn rules(backslash: bool, fail: bool) -> PathRules {
         PathRules {
@@ -265,6 +265,7 @@ mod tests {
                 DotDotAboveRoot::Clamp
             },
             tilde_home: false,
+            tilde: TildeRules::default(),
         }
     }
 

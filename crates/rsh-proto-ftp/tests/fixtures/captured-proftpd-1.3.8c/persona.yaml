@@ -14,6 +14,9 @@ error_texts:
   is_directory: "Is a directory"
   exists: "File exists"
   not_empty: "Directory not empty"
+  busy: "Device or resource busy"
+  invalid_argument: "Invalid argument"
+  name_too_long: "File name too long"
   # Unreachable in the captures (the filesystem keeps nothing else to fail with).
   other: "Operation not permitted"
 # A line of another protocol closes the connection with no reply (exact case).
@@ -29,7 +32,11 @@ wire:
   verbs_case_insensitive: true
   line_ending: crlf_only
   reply_line_ending: crlf
-  telnet: literal
+  # WILL/WONT are answered DONT, DO/DONT are answered WONT; IP and DM are dropped.
+  telnet: negotiate
+  nul_truncates: true
+  # Both keep the spaces and tabs at their end, so a password with one is wrong.
+  untrimmed_verbs: [USER, PASS]
   skip_extra_spaces: false
   trim_trailing_whitespace: true
   strip_trailing_crs: false
@@ -87,11 +94,13 @@ login:
   pass_without_user: { code: 503, text: "Login with USER first" }
   already_logged_in: { code: 503, text: "You are already logged in" }
   user_after_login: { code: 501, text: "Reauthentication not supported" }
+  max_user_bytes: 256
+  user_too_long: { code: 501, text: "Login incorrect." }
   same_user_after_login: { code: 230, text: "User {user} logged in" }
   user_without_argument: { code: 500, text: "USER: command requires a parameter" }
   umask: 18 # 022
   check_delay: { min_ms: 50, max_ms: 300 }
-  failed_delay: { min_ms: 1850, max_ms: 2900, draws: 3 }
+  failed_delay: { min_ms: 1500, max_ms: 2950, draws: 3 }
   # A name without a system account, or one in /etc/ftpusers, is refused at once: only a
   # real account's wrong password waits for PAM.
   account_check: { accounts_file: /etc/passwd, denied_file: /etc/ftpusers }
@@ -142,6 +151,12 @@ paths:
   empty_argument: current_directory
   dotdot_above_root: clamp
   tilde_home: true
+  # `~name` for the accounts of the host; MLST, MLSD and STAT take `~` as a name, and only
+  # LIST and NLST expand a `~name` with nothing after it.
+  tilde:
+    users: { jsmith: /home/jsmith, upload: /home/upload, root: /root }
+    ignored_by: [MLST, MLSD, STAT]
+    bare_user_expanded_by: [LIST, NLST]
 listing:
   line: "{mode} {nlink:>3} {owner:<8} {group:<8} {size:>8} {mtime} {name}{link}"
   recent_date: "[month repr:short] [day padding:space] [hour]:[minute]"
@@ -155,7 +170,14 @@ listing:
   hidden: with_all_flag
   dot_entries: true
   flags: honour
-  honoured_flags: "aAdRl"
+  honoured_flags: "aAdRltSrFnhL"
+  almost_all_without_dots: true
+  # Sizes from 1000 bytes up take one decimal; the units are powers of 1024.
+  human_sizes: { integer_below: 1000, units: ["", "k", "M", "G", "T", "P"] }
+  link_argument_from_cwd: true
+  nlst_drops_dot_slash: true
+  nlst_ignores_directory_flag: true
+  hidden_names_need_all: true
   argument: path
   dir_size_text: "4096"
   link_arrow: " -> "
@@ -170,6 +192,9 @@ listing:
     brackets: true
     directories: true
     expand_directories: false
+    nlst_dot_patterns: true
+    backslash_escapes: true
+    nlst_reverse_order: true
     nlst_no_match: { code: 450, text: "No files found" }
 mlst:
   facts:
@@ -199,6 +224,7 @@ mlst:
   mlst_last: "End of list"
   mlst_path: absolute
   not_found: { code: 550, text: "'{arg}' cannot be listed" }
+  opts_facts_terminated: true
   mlsd_not_found: { code: 550, text: "{operand}: {reason}" }
   mlsd_not_dir: { code: 550, text: "'{operand}' is not a directory" }
   mlsd:
@@ -220,6 +246,9 @@ passive:
   port_range: { min: 18291, max: 18294 }
   # Unobservable: the lab control connection is IPv4.
   pasv_on_ipv6: { code: 522, text: "Network protocol not supported, use (2)" }
+  epsv_bad_argument: { code: 501, text: "EPSV: unknown network protocol" }
+  # `EPSV` with two words or more is a plain `EPSV`.
+  epsv_ignores_extra_words: true
   epsv_bad_protocol: { code: 522, text: "Network protocol not supported, use (1)" }
   epsv_all: { code: 200, text: "EPSV ALL command successful" }
   after_epsv_all: { code: 500, text: "Illegal PASV command, EPSV ALL in effect" }
@@ -232,14 +261,15 @@ active:
   port: { code: 200, text: "PORT command successful" }
   eprt: { code: 200, text: "EPRT command successful" }
   bad_syntax: { code: 501, text: "Illegal PORT command" }
-  eprt_parse: strict
-  eprt_bad_syntax: { code: 522, text: "Network protocol not supported, use (1)" }
+  eprt_parse: protocol_first
+  eprt_bad_syntax: { code: 501, text: "Illegal EPRT command" }
   eprt_bad_protocol: { code: 522, text: "Network protocol not supported, use (1)" }
   refuse_foreign: { code: 500, text: "Illegal PORT command" }
   refuse_privileged: { code: 500, text: "Illegal PORT command" }
   eprt_refused: { code: 500, text: "Illegal EPRT command" }
   after_epsv_all: { code: 500, text: "Illegal PORT command, EPSV ALL in effect" }
 transfer:
+  refusal_closes_data: true
   list:
     opening_ascii: { code: 150, text: "Opening ASCII mode data connection for file list" }
     opening_binary: { code: 150, text: "Opening BINARY mode data connection for file list" }
@@ -271,6 +301,15 @@ transfer:
   is_directory: { code: 550, text: "{arg}: Not a regular file" }
   upload_denied: { code: 550, text: "{arg}: {reason}" }
   append_restart_denied: { code: 451, text: "{arg}: Append/Restart not permitted, try again" }
+  # An offset past the end of the file; STOR and APPE create the file first.
+  restart_beyond_end: { code: 554, text: "REST: invalid {arg} argument" }
+  stou_after_restart: { code: 550, text: "STOU incompatible with REST" }
+  upload_onto_directory: { code: 550, text: "{arg}: Not a regular file" }
+  # Nothing left to send: the size is not named.
+  retr_nothing_left:
+    opening_ascii: { code: 150, text: "Opening ASCII mode data connection for {arg}" }
+    opening_binary: { code: 150, text: "Opening BINARY mode data connection for {arg}" }
+    complete: { code: 226, text: "Transfer complete" }
   over_cap: { action: truncate }
   ascii_download: lf_to_crlf
   ascii_upload: crlf_to_lf
@@ -310,7 +349,7 @@ commands:
         - " MDTM"
         - " MFF modify;UNIX.group;UNIX.mode;"
         - " MFMT"
-        - " MLST modify*;perm*;size*;type*;unique*;UNIX.group*;UNIX.groupname*;UNIX.mode*;UNIX.owner*;UNIX.ownername*;"
+        - " MLST {facts}"
         - " PBSZ"
         - " PROT"
         - " RANG STREAM"
@@ -340,6 +379,8 @@ commands:
         - " MODE    RETR    STOR    STOU    APPE    REST    ABOR    RANG    "
         - "Direct comments to root@{hostname}"
     command: { code: 502, text: "Unknown command '{command}'" }
+    first_word: true
+    site_with_more: { code: 502, text: "Unknown command 'SITE {arg}'" }
     topics:
       ABOR: { code: 214, text: "Syntax: ABOR (abort current operation)" }
       ACCT: { code: 214, text: "Syntax: ACCT is not implemented" }
@@ -403,6 +444,7 @@ commands:
   noop: { code: 200, text: "NOOP command successful" }
   quit: { code: 221, text: "Goodbye." }
   stat:
+    ignores_directory_flag: true
     general:
       code: 211
       continuation: bare
@@ -488,7 +530,16 @@ commands:
           - "Direct comments to root@{hostname}"
       QUOTA: { code: 202, text: "No quotas in effect" }
       RATIO: { code: 214, text: "Current Ratio: ( -0/0 +0/0 (0 0 0 0) = 0/0 )" }
-    unknown: { code: 500, text: "'SITE {site_arg}' not understood" }
+    # Only the first word, in capitals.
+    unknown: { code: 500, text: "'SITE {command}' not understood" }
+    symlink_absolute: true
+    utime_utc_form: true
+    utime_normalises: true
+    groups: { root: 0, daemon: 1, bin: 2, sys: 3, adm: 4, tty: 5, disk: 6, lp: 7, mail: 8, news: 9, uucp: 10, man: 12, proxy: 13, kmem: 15, dialout: 20, fax: 21, voice: 22, cdrom: 24, floppy: 25, tape: 26, sudo: 27, audio: 29, dip: 30, www-data: 33, backup: 34, operator: 37, list: 38, irc: 39, src: 40, shadow: 42, utmp: 43, video: 44, sasl: 45, plugdev: 46, staff: 50, games: 60, users: 100, nogroup: 65534, ssl-cert: 101, jsmith: 1000, upload: 1001 }
+    copy_command:
+      ok: { code: 200, text: "SITE COPY command successful" }
+      fail: { code: 550, text: "COPY: {reason}" }
+      usage: { code: 500, text: "'SITE COPY' not understood" }
     missing_arg: { code: 500, text: "'SITE' requires parameters" }
     help_with_argument: { code: 502, text: "Unknown command 'SITE {site_arg}'" }
     help_topics:
@@ -544,6 +595,7 @@ commands:
       CHGRP: { code: 530, raw: "530 Please login with USER and PASS\r\n530 Please login with USER and PASS\r\n" }
       CHMOD: { code: 530, raw: "530 Please login with USER and PASS\r\n530 Please login with USER and PASS\r\n" }
       CPFR: { code: 530, text: "Please login with USER and PASS" }
+      COPY: { code: 530, text: "Please login with USER and PASS" }
       CPTO: { code: 503, text: ["Bad sequence of commands", "Bad sequence of commands"] }
       MKDIR: { code: 530, text: "Please login with USER and PASS" }
       QUOTA: { code: 530, text: "Please login with USER and PASS" }
@@ -557,6 +609,8 @@ commands:
       bad_argument: { code: 550, text: "'{arg}': invalid mode" }
       missing_path: { code: 500, raw: "500-'SITE {site_arg}' not understood\r\n500 SITE not understood\r\n" }
       lenient_mode: false
+      # Also one clause such as `u+x`, and any number of octal digits.
+      symbolic: true
     chgrp:
       ok: { code: 200, text: "SITE CHGRP command successful" }
       fail: { code: 550, text: "{operand}: {reason}" }
@@ -565,7 +619,7 @@ commands:
     utime:
       ok: { code: 200, text: "SITE UTIME command successful" }
       fail: { code: 550, text: "{site_arg}: {reason}" }
-      bad_argument: { code: 500, text: "'SITE {site_arg}' not understood" }
+      bad_argument: { code: 500, text: "'SITE UTIME' not understood" }
       bad_value: { code: 500, text: "{site_arg}: Invalid argument" }
     mkdir:
       ok: { code: 200, text: "SITE MKDIR command successful" }
@@ -590,6 +644,12 @@ commands:
       max_bytes: 10485760
       cpfr_checks_read: false
       first_cpfr_wins: true
+      merges_directories: true
+      copies_links: true
+      keeps_mode: true
+      invalid_sources: [/dev/null, /dev/zero]
+      skips_extra_spaces: true
+      directory_denied_reason: "Success"
       directories: true
   pwd: { code: 257, text: "\"{cwd_quoted}\" is the current directory" }
   cwd:
@@ -602,7 +662,7 @@ commands:
     ok: { code: 257, text: "\"{path_quoted}\" - Directory successfully created" }
     fail: { code: 550, text: "{arg}: {reason}" }
   rmd:
-    ok: { code: 250, text: "RMD command successful" }
+    ok: { code: 250, text: "{command} command successful" }
     fail: { code: 550, text: "{arg}: {reason}" }
   dele:
     ok: { code: 250, text: "DELE command successful" }
@@ -614,7 +674,20 @@ commands:
     ok: { code: 250, text: "Rename successful" }
     fail: { code: 550, text: "{arg}: {reason}" }
     without_rnfr: { code: 503, text: "Bad sequence of commands" }
+    file_onto_directory_reason: "Operation not permitted"
   rnfr_persists: true
+  # While a name is held only RNTO and a few commands run; a transfer or listing command
+  # also gives the name up.
+  rnfr_pending:
+    reply: { code: 501, text: "Bad sequence of commands" }
+    allowed: [RNTO, NOOP, HELP, STAT, QUIT]
+    ends: [STOR, STOU, APPE, RETR, LIST, NLST, MLSD]
+  rmd_resolves_dots: true
+  dele_checks_directory_first: true
+  # Paths are resolved first; these verbs call an unresolvable one missing.
+  walk_errors:
+    missing_for_not_a_directory: [CWD, XCWD, SIZE, MDTM, CHMOD, CHGRP]
+    missing_for_denied: [CWD, XCWD]
   size:
     ok: { code: 213, text: "{size}" }
     fail: { code: 550, text: "{arg}: {reason}" }
@@ -632,6 +705,7 @@ commands:
     bad_time: { code: 501, text: "{arg}: Invalid argument" }
     bad_date: { code: 501, text: "{arg}: Invalid argument" }
     fail: { code: 550, text: "{arg}: {reason}" }
+    fail_other: { code: 501, text: "{arg}: {reason}" }
     denied: { code: 501, text: "{arg}: Operation not permitted" }
     format: "[year][month][day][hour][minute][second]"
   mff:
@@ -640,12 +714,17 @@ commands:
     bad_value: { code: 501, text: "{arg}: Invalid argument" }
     unknown_fact: { code: 504, text: "Cannot modify fact '{arg}'" }
     fail: { code: 550, text: "{arg}: {reason}" }
+    fail_other: { code: 501, text: "{arg}: {reason}" }
     # Not captured: the wording of MFMT's refusal for another user's file.
     denied: { code: 501, text: "{arg}: Operation not permitted" }
   rest:
     ok: { code: 350, text: "Restarting at {offset}. Send STORE or RETRIEVE to initiate transfer" }
     bad: { code: 501, text: "REST requires a value greater than or equal to 0" }
+    ascii_refused: { code: 501, text: "REST: Resuming transfers not allowed in ASCII mode" }
+    like_strtoull: true
+    extra_words: { code: 500, text: "'REST {arg}' not understood" }
   type:
+    any_second_word: true
     ascii: { code: 200, text: "Type set to {word}" }
     image: { code: 200, text: "Type set to {word}" }
     local8: { code: 200, text: "Type set to {word}" }
@@ -682,6 +761,8 @@ commands:
     unknown: { code: 500, text: "OPTS {word} not understood" }
   host: { code: 504, text: "{arg}: Unknown hostname provided" }
   without_argument:
+    PORT: { code: 501, text: "Invalid number of parameters" }
+    EPRT: { code: 501, text: "Invalid number of parameters" }
     AUTH: { code: 504, text: "AUTH requires at least one argument" }
     CWD: { code: 501, text: "Invalid number of parameters" }
     DELE: { code: 501, text: "Invalid number of parameters" }
@@ -703,6 +784,7 @@ commands:
     STRU: { code: 501, text: "'STRU' not understood" }
     TYPE: { code: 500, text: "'TYPE' not understood" }
   with_argument:
+    ABOR: { code: 500, text: "'ABOR {arg}' not understood" }
     CDUP: { code: 501, text: "Invalid number of parameters" }
     FEAT: { code: 501, text: "Invalid number of parameters" }
     PASV: { code: 501, text: "Invalid number of parameters" }

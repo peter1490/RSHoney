@@ -532,3 +532,30 @@ scenarios:
       - cmd: MDTM 20200102030405 w-time
       - cmd: STAT w-time
       - quit
+
+  - id: w-mdtm-shapes
+    description: Which words MDTM takes for a time, and how their fields are read
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE I
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR w-shape\r\n'
+      - reply
+      - data_send: 't'
+      - data_close
+      - reply
+      - cmd: MDTM 20200101 w-shape
+      - cmd: MDTM w-shape
+      - cmd: MDTM 2026-1-1120000 w-shape
+      - cmd: MDTM w-shape
+      - cmd: MDTM 2026+1+1120000 w-shape
+      - cmd: MDTM w-shape
+      - cmd: MDTM 20200101000000. w-shape
+      - cmd: MDTM abcdefghijklmn w-shape
+      - cmd: MDTM w-shape
+      - cmd: MDTM 20200101 00000 w-shape
+      - cmd: MDTM 0 w-shape
+      - cmd: DELE w-shape
+      - quit

@@ -52,7 +52,7 @@ one of 12306 bytes or more closes the connection (the scenarios cover 12000, sti
 | File | What | How it was captured |
 |---|---|---|
 | `persona.yaml` | The engine persona | Written from the observations below |
-| `fs.yaml` | The paths an attacker meets: `/`, `/etc` and `/etc/proftpd`, the two homes, the top level of `/srv`, `/tmp`, `/var`, `/usr` | `docker exec ... find <dir> -maxdepth N -printf`, file bodies with `cat`, `readdir` order with `ls -U -a1`. Size only, never content: the TLS key, `blacklist.dat`, `ld.so.cache`, `resolv.conf` (it names the capture host's resolver), files without world read and files that are not text. `/.dockerenv` is left out |
+| `fs.yaml` | The paths an attacker meets: `/`, `/etc` and `/etc/proftpd`, the two homes, the top level of `/srv`, `/tmp`, `/var`, `/usr`; names, sizes, modes, owners and link targets in `/usr/bin`, `/usr/sbin`, `/etc/init.d`, `/etc/apt` (with `trusted.gpg.d`), `/etc/alternatives`, `/etc/ssl`, `/dev` and a few names of `/proc` (no contents there except `/usr/lib/os-release` and `openssl.cnf`) | `docker exec ... find <dir> -maxdepth N -printf`, file bodies with `cat`, `readdir` order with `ls -U -a1`. Size only, never content: the TLS key, `blacklist.dat`, `ld.so.cache`, `resolv.conf` (it names the capture host's resolver), files without world read and files that are not text. `/.dockerenv` is left out. The system directories were added on the same day from a fresh container of the same image (`find -printf`, `ls -f` for the order) |
 | `scenarios.yaml` | 69 client conversations | |
 | `transcripts.json` | What the client observed in each, normalised (client address → `{own_ip}`, passive ports → `{p1},{p2}`/`{port}`, the per-scenario `normalise` rules); timings kept (`ms`) | |
 
@@ -78,7 +78,7 @@ Scenario names are those of `scenarios.yaml`.
 | Fields | Scenarios |
 |---|---|
 | `greeting`, `login.*` replies, `limits.max_failed_logins` | `login-ok`, `login-fail-limit`, `login-fail-then-ok`, `login-edge`, `login-anonymous` |
-| `login.failed_delay` (1.85–2.9 s, seen 1.6–2.9 s), `login.check_delay` (50–300 ms, seen 52–423 ms), `login.account_check` | the `ms` of the same scenarios: only a real account outside `/etc/ftpusers` waits |
+| `login.failed_delay` (1.5–2.95 s: seen 1.54–2.94 s), `login.check_delay` (50–300 ms, seen 52–423 ms), `login.account_check` | the `ms` of the same scenarios: only a real account outside `/etc/ftpusers` waits |
 | `login.umask` | the modes of files and directories made (`write`, `site-misc`) |
 | `pre_login`, `commands.site.before_login` | `pre-login`, `pre-login-site`, `gated-commands`, `site-help-topics` |
 | `silent_close` | `http-get`, `http-post`, `smtp-ehlo`, `ssh-banner`, `verb-*`, `http-verbs-logged-in` |
@@ -122,8 +122,7 @@ one-off scripts run in a container on the lab network (no gateway, 48 MiB file),
 - The client closing the data connection in the middle of a download: `426 Transfer aborted.
   Data connection closed` (`transfer.aborted`).
 
-Not modelled: some conversations in which the control connection closed with no reply; they were
-left out of the captures.
+Some conversations: not sent, the survey needs the server to stay up.
 
 ## Not observed (assumed, or never reached)
 

@@ -1079,6 +1079,41 @@ pub enum StartTlsPipelined {
     },
 }
 
+/// A wait that grows with the failures of one client address, across its connections, as
+/// Dovecot's authentication penalty does. It applies to the password mechanisms (PLAIN,
+/// LOGIN, CRAM-MD5) before their first prompt or their verdict. The state is kept by the
+/// handler's [`connection_counter`](crate::SmtpHandler::connection_counter), which the
+/// connections of a listener share; without one there is no penalty. A successful
+/// authentication forgets the address.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FailurePenalty {
+    /// The wait before an exchange by the count of failures against the address: the first
+    /// entry for a count of one, the last one for its length and more.
+    pub delays_ms: Vec<u64>,
+    /// A count is forgotten when nothing has raised it for this long.
+    pub forget_secs: u64,
+    /// A user and password that have raised the count do not raise it again; this many are
+    /// remembered per address. CRAM-MD5, where no password is seen, always raises it.
+    pub remembered: u32,
+    /// The record of an address is dropped this long after it was last raised.
+    pub record_secs: u64,
+    /// The mail server stops waiting for its authentication server after a while; the
+    /// attempt then counts for nothing. Absent: it waits as long as the penalty.
+    #[serde(default)]
+    pub give_up: Option<PenaltyGiveUp>,
+}
+
+/// The mail server's patience with its authentication server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PenaltyGiveUp {
+    /// How long it waits.
+    pub after_ms: u64,
+    /// What the client is told then.
+    pub reply: Reply,
+}
+
 /// STARTTLS.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1093,10 +1128,11 @@ pub struct StartTlsConfig {
     pub syntax: Reply,
     /// Bytes pipelined after STARTTLS.
     pub pipelined_input: StartTlsPipelined,
-    /// What the client sends instead of a TLS hello is looked at first: input that does not
-    /// start a TLS record closes the connection without a byte (OpenSSL does so for a
-    /// plaintext command, garbage or an HTTP request), and an SSLv2-style first byte is
-    /// waited on until the handshake timeout. Default: everything goes to the upgrader.
+    /// What the client sends instead of a TLS hello is looked at first: nothing is decided
+    /// before the five bytes of a record header, at most one record is waited for, and input
+    /// that does not start a TLS record closes the connection without a byte (OpenSSL does
+    /// so for a plaintext command, garbage or an HTTP request). Default: everything goes to
+    /// the upgrader.
     #[serde(default)]
     pub silent_on_non_tls: bool,
     /// Alerts the product's TLS library sends for a first record it rejects before reading a
@@ -1127,6 +1163,20 @@ pub struct HelloAlerts {
     /// A handshake record of version 3.0 (SSL 3.0).
     #[serde(default)]
     pub ssl3_record: Option<String>,
+    /// Any other record: application data, or a type the protocol does not have.
+    #[serde(default)]
+    pub other_record: Option<String>,
+    /// The alerts of `alert_record` and `other_record` carry the version of the client's
+    /// record instead of the one written in them.
+    #[serde(default)]
+    pub echo_record_version: bool,
+    /// An SSLv2 form of a ClientHello that announces fewer bytes than a hello has.
+    #[serde(default)]
+    pub sslv2_short: Option<String>,
+    /// An SSLv2 form of a ClientHello that names a version before SSL 3.0, or none that
+    /// exists.
+    #[serde(default)]
+    pub sslv2_version: Option<String>,
 }
 
 /// A limit on the connections of one client address (Postfix:
@@ -1315,6 +1365,14 @@ pub struct AuthConfig {
     /// as if there were none.
     #[serde(default)]
     pub login_empty_initial_prompts: bool,
+    /// A continuation line of `=` is not base64 (Dovecot behind Postfix), where otherwise it
+    /// reads as the empty response it stands for in an `AUTH` command.
+    #[serde(default)]
+    pub continuation_equals_is_invalid: bool,
+    /// A wait that grows with the failures of one client address (Dovecot's authentication
+    /// penalty). Absent: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_penalty: Option<FailurePenalty>,
     /// Mechanism only offered under TLS, used in clear text. Absent: `unsupported`.
     #[serde(default)]
     pub encryption_required: Option<Reply>,
@@ -1408,8 +1466,10 @@ pub struct RcptConfig {
     pub address_syntax: Option<Reply>,
     /// Every recipient of a client that has not authenticated (and is not in
     /// `recipients.relay_networks`) is refused with this reply, local ones included
-    /// (`permit_sasl_authenticated,reject` on a submission service). Absent: recipients are
-    /// judged by the recipient policy.
+    /// (`permit_sasl_authenticated,reject` on a submission service), and so is the address
+    /// of a `VRFY`, with `{recipient}` the address without its brackets. A bare
+    /// `postmaster`, without a domain, is taken from anyone. Absent: recipients are judged
+    /// by the recipient policy.
     #[serde(default)]
     pub unauthenticated: Option<Reply>,
     /// RCPT while a BDAT transfer is in progress. Absent: RCPT is handled as usual.
@@ -1538,6 +1598,13 @@ pub struct RecipientDirectory {
     /// domain.
     #[serde(default)]
     pub routing_is_relay: bool,
+    /// Routing in an address is followed, as Postfix's address resolver does: a local domain
+    /// at the end is taken off and what is left is read again, `site!user` as `user@site`
+    /// and `user%host` as `user@host`, and the recipient is judged where that leads. An
+    /// operator that names no domain is an address syntax error (RCPT, VRFY and MAIL). Takes
+    /// the place of `routing_is_relay`.
+    #[serde(default)]
+    pub resolve_routing: bool,
     /// A quoted local part (`"user"@domain`) is looked up without its quotes.
     #[serde(default)]
     pub unquote_local_part: bool,
@@ -1696,6 +1763,33 @@ impl SmtpPersona {
             check_range(p, v, 1, 86_400)?;
         }
         check_range("greeting.delay_ms", self.greeting.delay_ms, 0, 600_000)?;
+        if let Some(p) = &self.auth.failure_penalty {
+            if p.delays_ms.is_empty() || p.delays_ms.len() > 32 {
+                return Err(perr(
+                    "auth.failure_penalty.delays_ms",
+                    "from 1 to 32 delays",
+                ));
+            }
+            for &d in &p.delays_ms {
+                check_range("auth.failure_penalty.delays_ms", d, 0, 600_000)?;
+            }
+            check_range("auth.failure_penalty.forget_secs", p.forget_secs, 1, 86_400)?;
+            check_range("auth.failure_penalty.record_secs", p.record_secs, 1, 86_400)?;
+            check_range(
+                "auth.failure_penalty.remembered",
+                u64::from(p.remembered),
+                0,
+                64,
+            )?;
+            if let Some(g) = &p.give_up {
+                check_range(
+                    "auth.failure_penalty.give_up.after_ms",
+                    g.after_ms,
+                    1,
+                    600_000,
+                )?;
+            }
+        }
         if let Some(a) = &self.starttls.hello_alerts {
             for (path, v) in [
                 ("starttls.hello_alerts.alert_record", &a.alert_record),
@@ -1708,6 +1802,9 @@ impl SmtpPersona {
                     &a.not_client_hello,
                 ),
                 ("starttls.hello_alerts.ssl3_record", &a.ssl3_record),
+                ("starttls.hello_alerts.other_record", &a.other_record),
+                ("starttls.hello_alerts.sslv2_short", &a.sslv2_short),
+                ("starttls.hello_alerts.sslv2_version", &a.sslv2_version),
             ] {
                 if let Some(v) = v
                     && (v.len() > 128 || hex::decode(v).is_err())
@@ -1945,6 +2042,9 @@ impl SmtpPersona {
         }
         if let Some(r) = &a.extra_words {
             f("auth.extra_words", r);
+        }
+        if let Some(g) = a.failure_penalty.as_ref().and_then(|p| p.give_up.as_ref()) {
+            f("auth.failure_penalty.give_up.reply", &g.reply);
         }
         if let Some(r) = &self.limits.client_rates {
             let all = [

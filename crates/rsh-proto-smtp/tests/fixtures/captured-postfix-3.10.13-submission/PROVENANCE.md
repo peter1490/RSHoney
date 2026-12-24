@@ -12,7 +12,7 @@ credential attacks arrive.
 | Built from | `reference/` in this directory (`docker build reference/`); it is not a Golden Lab reference |
 | Product | `postfix=3.10.13-0+deb13u1`, `dovecot-core=1:2.4.1+dfsg1-6+deb13u7`, `ssl-cert=1.1.3`, `openssl` and `libssl3t64 3.5.9-1~deb13u1` |
 | Base image | `debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0`, packages from snapshot.debian.org `20261123T000000Z` |
-| Local image id | `sha256:e2bd1c158a94cefc49fa4dddc9c2bb97a77ab3c958e93670ddf4f94edcd38b5d` (built 2026-12-24) |
+| Local image id | `sha256:e2bd1c158a94cefc49fa4dddc9c2bb97a77ab3c958e93670ddf4f94edcd38b5d` (built 2026-12-24); `sha256:550f6ecf0f5eab17ac222caa48dc0396c11bac9be6fa075021773aa0fd8888b1` (the same `reference/`, rebuilt the same day) for `sub-vrfy-*`, `sub-rcpt-postmaster`, `sub-auth-equals`, `sub-auth-tabs`, `sub-penalty-*` |
 | Configuration | Debian "Internet Site" `main.cf` plus the identity, `smtpd_sasl_type = dovecot`, `smtpd_sasl_path = private/auth`; the submission service with `smtpd_tls_security_level=encrypt`, `smtpd_sasl_auth_enable=yes`, `smtpd_tls_auth_only=yes`, `smtpd_reject_unlisted_recipient=no`, `smtpd_relay_restrictions=permit_sasl_authenticated,reject` (`reference/entrypoint.sh`) |
 | Dovecot | `auth_mechanisms = plain login cram-md5`, passwd-file, `auth_username_format = %{user \| lower}`, everything else default (`reference/dovecot.conf`) |
 | Accounts | `jsmith` / `Northwind2026!`, `mlopez` / `Sales#2026` (lab values) |
@@ -23,7 +23,7 @@ credential attacks arrive.
 
 | File | What | How it was captured |
 |---|---|---|
-| `scenarios.json` | 43 client conversations (42 quick, 1 slow), ids `sub-*` | `lab_scenarios --only ID` against a **new container for every scenario**: `docker run`, 9 s, one scenario, `docker rm`. Dovecot delays the requests of an address that has failed before (see below), and restarting a used container gave `454 ... Connection lost to authentication server` once, so neither was reused |
+| `scenarios.json` | 51 client conversations (50 quick, 1 slow), ids `sub-*` | `lab_scenarios --only ID` against a **new container for every scenario**: `docker run`, 9 s, one scenario, `docker rm`. Dovecot delays the requests of an address that has failed before (see below), and restarting a used container gave `454 ... Connection lost to authentication server` once, so neither was reused |
 | `transcripts.json` | What the client observed, normalised by `tests/parity/scenario.rs` (queue ids, the CRAM-MD5 challenge; in these scenarios the arrival times of `235`, `334`, `454` and `535` lines are dropped) | the same runs |
 | `variants.json`, `variants-transcripts.json` | ETRN with queued domains and XCLIENT from an authorised client, on port 25 (`var25-*`) and on the submission service (`sub-var-*`) | a second container with `EXTRA_POSTCONF` = `relay_domains = partner.example, .sub.example` and `smtpd_authorized_xclient_hosts = 172.27.0.0/16` |
 | `rates.json`, `rates-transcripts.json`, `rates.yaml` | The `anvil` rate limits, and the `limits.client_rates` block read from them | see "Rate limits" |
@@ -32,8 +32,13 @@ credential attacks arrive.
 ## Where each value comes from
 
 Scenario ids are those of `transcripts.json`. Everything not listed here is the port-25
-persona's value, and the scenarios of this set that touch it (greeting, HELP, VRFY, errors,
-DATA) match it.
+persona's value, and the scenarios of this set that touch it (greeting, HELP, errors, DATA)
+match it.
+
+- `vrfy.known`, `unknown`, `not_local`: after `AUTH` any address that parses gets
+  `252 2.0.0 <as sent>`, whether or not it exists (`sub-vrfy-auth`); before it, `554 5.7.1` as
+  for a recipient (`sub-vrfy-unauth`), and a bare `postmaster` is taken from anyone
+  (`sub-rcpt-postmaster`).
 
 - `ehlo.keywords`: `sub-ehlo-plain`, `sub-ehlo-tls`. STARTTLS before TLS and no AUTH; after
   TLS `AUTH PLAIN LOGIN CRAM-MD5` after `ETRN`.
@@ -61,8 +66,13 @@ DATA) match it.
 - `rcpt.unauthenticated` (`554 5.7.1 <address>: Recipient address rejected: Access denied` for
   every domain, local ones too), `recipients.relay_for_authenticated`: `sub-relay-noauth`,
   `sub-relay-auth`.
-- `syntax.reject_at_before_domain`, `recipients.empty_local_part_exists`, `echo_control_bytes`:
-  observed on port 25 of the lab reference (`addr-more`, `echo-control-bytes`).
+- `syntax.reject_at_before_domain`, `recipients.empty_local_part_exists`,
+  `recipients.resolve_routing`, `echo_control_bytes`: observed on port 25 of the lab reference
+  (`addr-more`, `addr-routing-*`, `echo-control-bytes`).
+- `auth.continuation_equals_is_invalid`: a continuation line that is `=` alone is
+  `501 5.5.2` (Dovecot, `sub-auth-equals`); tabs separate the words of `AUTH`
+  (`sub-auth-tabs`).
+- `auth.failure_penalty`: see "Dovecot's penalty".
 - `errors.*`: a failed AUTH counts toward the soft and hard error limits (`sub-fail-many`,
   `sub-fail-then-errors`); an unknown mechanism is answered without the delay
   (`sub-errors-unknown-mechanism`).
@@ -106,17 +116,42 @@ Not captured: an exemption by `smtpd_client_event_limit_exceptions` (default `$m
 which the lab clients are not in), resumed TLS sessions (the reference does not count them;
 the engine does), and the connection count and connection rate both exceeded at once.
 
+## Dovecot's penalty
+
+Dovecot holds failures against the client address, across connections and users. Observed on
+2026-12-24 on new containers of the image (`sha256:550f6ecf...`), with `AUTH PLAIN` after
+`STARTTLS`, timing each reply:
+
+- Different wrong passwords on one connection took 1.5, 6 and 10 s, then `454 4.7.0 Temporary
+  authentication failure: Connection lost to authentication server` after 10 s (Postfix's
+  SASL timeout); the same across separate connections and users.
+- The same wrong password again took 2, 6, 6, 6 s: an attempt already counted raises nothing.
+  Two passwords in turn took 2, 6, 10 (`454`), 10 (`535`), 2, 2 s.
+- One failure, then 12 s: the next took 6 s; 16 s or more: 2 s. Two failures, then 12 s: 10 s;
+  18 s or more: 2 s. A count is forgotten 15 s after it was last raised.
+- A success forgets the address (the next failure takes 2 s). A success while a count stands
+  is delayed too (one failure: `235` after 4 s).
+- The wait comes before the exchange: before `334` of `AUTH LOGIN` and of `PLAIN` with no
+  initial response, and before the CRAM-MD5 challenge. An unknown mechanism and a bad initial
+  response are answered at once. CRAM-MD5 failures always raise the count.
+
+The model (`auth.failure_penalty`): waits of 4, 8 and 15 s for a count of 1, 2 and 3 or more,
+added to the 2 s of `auth.failed`; 15 s of forgetting; a give-up reply at 10 s. `sub-penalty-distinct`,
+`sub-penalty-same` and `sub-penalty-cram` record the replies; `tests/penalty.rs` checks the
+waits on a paused clock. Assumed, not measured: how many attempts are remembered per address
+(10) and how long a record is kept without a raise (3600 s), and that the waits of concurrent
+attempts from one address do not affect each other. The engine keeps the state in the
+handler's connection counter; a handler without one has no penalty.
+
 ## Not modelled
 
-- **Dovecot's per-address penalty.** After a failure the next answers to the same address are
-  delayed longer (observed 1.5, 6, 6, 6 and 2 s in a row of attempts on one server). It is
-  state across connections; the persona applies the 2 s of a first failure every time.
 - SASL mechanisms Dovecot does not offer here, `smtps` (465), and certificate authentication.
 
 ## Comparison with the reference
 
 `tests/submission_parity.rs` replays `scenarios.json` and `variants.json` against the engine
-serving this persona and compares reply bytes, grouping and how each step ends. It does not
+serving this persona and compares reply bytes, grouping and how each step ends; each
+connection of the main set meets a new server, as each capture met a new container. It does not
 compare arrival times, and reads a reset after `sub-auth-long-initial` as a close (the
 reference closes with input still unread). The slow scenario runs with the SASL timeout cut
 to 2 s. Real clients, on 2026-12-24, against the reference container and against

@@ -9405,5 +9405,356 @@
         "ms": 0
       }
     ]
+  },
+  {
+    "id": "type-spacing",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 109
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "500 Unrecognised TYPE command.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "500 Unrecognised TYPE command.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "200 Switching to ASCII mode.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 12,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 13,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      }
+    ]
+  },
+  {
+    "id": "ascii-resume",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 6
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 87
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "200 Switching to ASCII mode.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "350 Restart position accepted (5).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 11,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 13,
+        "ch": "c",
+        "data": "550 No support for resume of ASCII transfer.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 14,
+        "ch": "d",
+        "data": "",
+        "end": "timeout",
+        "ms": 15001
+      },
+      {
+        "step": 15,
+        "ch": "c",
+        "data": "",
+        "end": "timeout",
+        "ms": 30002
+      },
+      {
+        "step": 17,
+        "ch": "c",
+        "data": "350 Restart position accepted (0).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 19,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 20,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 22,
+        "ch": "c",
+        "data": "150 Opening BINARY mode data connection for reports/stock-2026-02.csv (45 bytes).\\r\\n",
+        "end": "reply",
+        "ms": 19
+      },
+      {
+        "step": 23,
+        "ch": "d",
+        "data": "sku,product,qty\\n0001,Arabica Supremo 1kg,120\\n",
+        "end": "eof",
+        "ms": 21
+      },
+      {
+        "step": 24,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 27
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 27,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      }
+    ]
+  },
+  {
+    "id": "tilde-arguments",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 11
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 90
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "250 Directory successfully changed.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "257 \"/home/jsmith/reports\" is the current directory\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "550 Failed to change directory.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 12,
+        "ch": "c",
+        "data": "250 Directory successfully changed.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "257 \"/home/jsmith\" is the current directory\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "213 45\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "550 Could not get file modification time.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 21,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 23,
+        "ch": "c",
+        "data": "150 Here comes the directory listing.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 24,
+        "ch": "d",
+        "data": "drwxr-xr-x    2 1000     1000         4096 Feb 27  2026 reports\\r\\n",
+        "end": "eof",
+        "ms": 2
+      },
+      {
+        "step": 25,
+        "ch": "c",
+        "data": "226 Directory send OK.\\r\\n",
+        "end": "reply",
+        "ms": 7
+      },
+      {
+        "step": 27,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 28,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 30,
+        "ch": "c",
+        "data": "150 Here comes the directory listing.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 31,
+        "ch": "d",
+        "data": "/home/jsmith/reports/stock-2026-02.csv\\r\\n",
+        "end": "eof",
+        "ms": 3
+      },
+      {
+        "step": 32,
+        "ch": "c",
+        "data": "226 Directory send OK.\\r\\n",
+        "end": "reply",
+        "ms": 5
+      },
+      {
+        "step": 34,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 35,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      }
+    ]
   }
 ]

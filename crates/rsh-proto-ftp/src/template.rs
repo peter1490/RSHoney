@@ -343,6 +343,8 @@ pub(crate) struct RenderContext<'a> {
     pub offset: Option<u64>,
     pub mtime: Option<&'a str>,
     pub command: Option<&'a str>,
+    /// The verb as bytes, for one that is not plain ASCII; wins over `command`.
+    pub command_raw: Option<&'a [u8]>,
     pub operand: Option<&'a [u8]>,
     pub site_arg: Option<&'a [u8]>,
     pub reason: Option<&'a str>,
@@ -400,6 +402,7 @@ impl<'a> RenderContext<'a> {
             session_bytes: None,
             transfer: None,
             facts: None,
+            command_raw: None,
             target: None,
             type_word: None,
             control_word: None,
@@ -491,7 +494,12 @@ impl<'a> RenderContext<'a> {
                 let _ = write!(out, "{}", self.offset.unwrap_or(0));
             }
             Var::Mtime => out.extend_from_slice(self.mtime.unwrap_or("").as_bytes()),
-            Var::Command => push_echo(self.command.map(str::as_bytes), false, self.echo_max, out),
+            Var::Command => push_echo(
+                self.command_raw.or(self.command.map(str::as_bytes)),
+                false,
+                self.echo_max,
+                out,
+            ),
             Var::Pasv => out.extend_from_slice(self.pasv.unwrap_or("").as_bytes()),
             Var::Port => {
                 if let Some(p) = self.port {

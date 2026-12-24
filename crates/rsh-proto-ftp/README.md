@@ -157,7 +157,7 @@ Two shared shapes:
 | `identity`, `date_format` | host name; `{date}` format and clock offset |
 | `error_texts`, `silent_close`, `argument_filter` | wording of `{reason}`; verbs and line prefixes that close without a reply; an argument pattern refused for every command but `PASS` (`drops_data`: the pending data setup goes with it) |
 | top level | `gated_commands` (verb → fixed reply, checked after the login gate: e.g. writes refused by configuration); `unix_permissions` (enforce the seed's mode bits with the principal's `UnixIdentity`: search on every directory of a path, read to open a file, copy it or list a directory, ownership for `SITE CHMOD`); `unix_writes` (with it: write bits and sticky directories are checked for writes, deletes and renames; new nodes belong to the session, with the umask applied; the directory's time moves) |
-| `wire` | `echo_stops_at_newline`, `echo_max_bytes`, `leading_space_is_empty_line`, `unread_input_resets`; case-insensitive verbs; `crlf_only` or `lf_accepted`; reply line ending; Telnet `literal` / `strip` / `strip_and_refuse`; extra-space and trailing-space handling; `strip_trailing_crs`; pipelining (`process` or `discard` queued input; flush `each_reply` or `when_input_drained`) |
+| `wire` | `echo_stops_at_newline`, `echo_max_bytes`, `leading_space_is_empty_line`, `unread_input_resets`; case-insensitive verbs; `crlf_only` or `lf_accepted`; reply line ending; Telnet `literal` / `strip` / `strip_and_refuse` / `negotiate`; `nul_truncates`; `untrimmed_verbs` (verbs whose argument keeps trailing space); extra-space and trailing-space handling; `strip_trailing_crs`; pipelining (`process` or `discard` queued input; flush `each_reply` or `when_input_drained`) |
 | `greeting` | banner reply and delay |
 | `limits` | line length (`line_max_includes_terminator`) and over-long action (`reply`, `truncate`, `discard` with `close_above`, `disconnect`; `over_long_line_immediate`: act at the limit without waiting for the end of the line); oversized-argument threshold; failed logins; session input and time; write timeout; upload cap; listing entries; data chunk; path length; `close_grace_ms` and `close_grace_bytes` (what is still read from a client that left; not seen by it) |
 | `timeouts` | idle; login (from connect); `no_transfer_secs` (a logged-in session without a transfer); data connect; data stall (`data_stall_periodic`: checked every period, fires after a period without progress); TLS handshake; `close_release_us` (gap between the FIN of a close and the release of the socket, hence the RST that unread input causes) |
@@ -166,13 +166,13 @@ Two shared shapes:
 | `login` | `account_check` (`accounts_file`, `denied_file` in the virtual filesystem: only a real account waits `failed_delay`, denied names are refused), `umask`; `USER`/`PASS` replies (`user_without_argument`, `same_user_after_login`); check delay and `failed_delay` ranges (`draws`: mean of N uniform draws); limit reply; home template; chroot; missing home; writable |
 | `anonymous` | names; password rule (`any`, `non_empty`, `email_like`); replies; principal; jail root; upload directories; writable |
 | `tls` | `AUTH` mechanisms and replies; `PBSZ`/`PROT` replies (`pbsz_nonzero`); TLS before login (anonymous exemption); private data required; `CCC` (never downgrades; `ccc_without_tls` for a plain connection; a `ccc` reply with `close` ends the server's side with `close_notify` and drops what follows); plain bytes pipelined after `AUTH` (`discard` or `process`); implicit `PROT P`; `AUTH SSL` ⇒ `PROT P`; `private_mechanisms` ⇒ `PROT P`; `prot_requires_pbsz`; `auth_after_login`; `refused_users`; `close_notify`; data handshake after the 150 (`data_handshake_after_mark`); `data_tls_failed_close`; `data_not_resumed` |
-| `paths` | backslash as separator; empty argument; `..` above the root (`clamp` or `fail`); `tilde_home` |
-| `listing` | line format (`{mode} {nlink:>3} {owner:<8} … {name}{link}`); recent/old date formats, window, future tolerance, offset; sort; hidden files; `.`/`..` entries; option words (`honour`, `ignore`, `as_path`); `total` line; directory size text; link arrow; missing-path reply (`missing_after_data`); NLST prefix and `nlst_directory_order`; `recursive` (`-R`); `unreadable_is_empty`; `glob` (wildcard operands with `argument: path`: `braces`, `brackets`, `directories`, `expand_directories`, `no_match`, `nlst_no_match`); `argument: directory_or_filter` (one option word, then a directory or a `*?{a,b}` filter) with `honoured_flags` (`aAdrtFl`), `dot_filter_implies_all`, `classify` marks, `dot_entries_sorted`, `unreadable` reply |
+| `paths` | backslash as separator; empty argument; `..` above the root (`clamp` or `fail`); `tilde_home` with `tilde` (`users`, verbs that take `~` as a name, verbs that expand a bare `~user`, whether the argument is rewritten) |
+| `listing` | line format (`{mode} {nlink:>3} {owner:<8} … {name}{link}`); recent/old date formats, window, future tolerance, offset; sort; hidden files; `.`/`..` entries; option words (`honour`, `ignore`, `as_path`); `total` line; directory size text; link arrow; missing-path reply (`missing_after_data`); NLST prefix and `nlst_directory_order`; `recursive` (`-R`); `unreadable_is_empty`; `glob` (wildcard operands with `argument: path`: `braces`, `brackets`, `directories`, `expand_directories`, `no_match`, `nlst_no_match`, `nlst_dot_patterns`, `backslash_escapes`, `nlst_reverse_order`); `almost_all_without_dots`, `human_sizes`, `link_argument_from_cwd`, `nlst_drops_dot_slash`, `nlst_ignores_directory_flag`, `hidden_names_need_all`; `argument: directory_or_filter` (one option word, then a directory or a `*?{a,b}` filter) with `honoured_flags` (`aAdrtFlRSnhL`), `dot_filter_implies_all`, `classify` marks, `dot_entries_sorted`, `unreadable` reply |
 | `mlst` | facts (spelling, order, defaults); type and perm values (`file_unreadable`, `dir_unreadable`); modify format; cdir/pdir lines; `directory_order`; `unique_device`, `session_user_names`, `mode_leading_zero`; MLST layout; replies (`mlsd_not_found`); `OPTS MLST` (`opts_ok_none`, `opts_in_client_order`, `opts_extra_words`) |
 | `passive` | PASV/EPSV replies; announced address (`control_local`, `listener`, `fixed`); port range; IPv6, `EPSV ALL` and bad-protocol replies (`epsv_bad_argument`, `epsv_all_allows_eprt`); peer check and its reply; `foreign_peers` (`refuse`, or `skip` with `max`) |
 | `active` | PORT/EPRT replies (`after_epsv_all`); syntax and protocol errors; refusal of foreign and privileged targets; `eprt_parse` (`strict` or C-like `lenient`), `eprt_bad_syntax`, `eprt_refused`; `clear_setup_first` |
-| `transfer` | opening/complete replies per verb (`already_open` 125 variant); STOU name template and `stou_naming` (`use_argument`, `collision_suffix` with `{n}`, `suffix_default`, `max_tries`; `{arg}` in the STOU replies is then the chosen name); `rest_stor_keeps_tail`; preliminary reply before or after connecting; error replies (`denied`, `append_restart_denied`, `connect_timeout_closes`); over-cap action (`truncate` or `abort`); ASCII conversions; `watch_abor`; `stall_reply`; `linger_secs` (the completion reply of a download waits for the client to close the data connection); `during` (commands are run while data moves: verbs refused, verbs with their own reply, plain binary downloads left alone, the two replies to `ABOR` over `PROT P`) |
-| `commands` | one optional block per verb (an absent block means `not_implemented`), including FEAT plain/TLS, HELP, STAT (`path_all`, `words` for `{type_word}` `{control_word}` `{data_word}`), SITE sub-commands, `SITE UMASK` (`{umask}`), `SITE CHMOD` (`site.chmod`, `lenient_mode`, `mode_mask`), `rnfr_persists` and `SITE CPFR`/`CPTO` (`site.copy`, `max_bytes`), STAT `during_transfer` (`{bytes}`), MODE/STRU/TYPE `values` (per-argument replies), `mode_block`, `mode_compressed`, `stru_record` and `type_ebcdic` (`reply`, `newline: nl|lf`), which make the transfers of RFC 959 3.1 and 3.4 take effect, `lang` (`languages`, `ok`, `unsupported`; RFC 2640), `REST` (`lenient_max_digits`), `OPTS` (`utf8_exact`, `utf8_missing`), `ABOR` (`idle_keeps_data`), `SITE CHGRP`/`UTIME`/`MKDIR`/`RMDIR`/`SYMLINK`, `site.before_login`, `site.help_with_argument`/`help_topics`, `help.topics`, `MFMT`, `MFF`, `SIZE`/`MDTM` `is_directory`, `STAT` `general_after_transfer`, `during_upload` and `words.passive_transfer`/`active_transfer`, `without_argument`, `with_argument`, `after_login`, `after_login_without_argument`, `allo_bad` and the rest |
+| `transfer` | opening/complete replies per verb (`already_open` 125 variant); STOU name template and `stou_naming` (`use_argument`, `collision_suffix` with `{n}`, `suffix_default`, `max_tries`; `{arg}` in the STOU replies is then the chosen name); `rest_stor_keeps_tail`; preliminary reply before or after connecting; error replies (`denied`, `append_restart_denied`, `connect_timeout_closes`, `upload_onto_directory`, `ascii_resume_refused`, `restart_beyond_end`, `retr_nothing_left`); `stou_after_restart`; `refusal_closes_data`; over-cap action (`truncate` or `abort`); ASCII conversions; `watch_abor`; `stall_reply`; `linger_secs` (the completion reply of a download waits for the client to close the data connection); `during` (commands are run while data moves: verbs refused, verbs with their own reply, plain binary downloads left alone, the two replies to `ABOR` over `PROT P`) |
+| `commands` | one optional block per verb (an absent block means `not_implemented`), including FEAT plain/TLS, HELP, STAT (`path_all`, `words` for `{type_word}` `{control_word}` `{data_word}`), SITE sub-commands, `SITE UMASK` (`{umask}`), `SITE CHMOD` (`site.chmod`, `lenient_mode`, `mode_mask`), `rnfr_persists` and `SITE CPFR`/`CPTO` (`site.copy`, `max_bytes`), STAT `during_transfer` (`{bytes}`), MODE/STRU/TYPE `values` (per-argument replies), `mode_block`, `mode_compressed`, `stru_record` and `type_ebcdic` (`reply`, `newline: nl|lf`), which make the transfers of RFC 959 3.1 and 3.4 take effect, `lang` (`languages`, `ok`, `unsupported`; RFC 2640), `REST` (`lenient_max_digits`), `OPTS` (`utf8_exact`, `utf8_missing`), `ABOR` (`idle_keeps_data`), `SITE CHGRP`/`UTIME`/`MKDIR`/`RMDIR`/`SYMLINK`, `site.before_login`, `site.help_with_argument`/`help_topics`, `help.topics`, `MFMT`, `MFF`, `SIZE`/`MDTM` `is_directory`, `STAT` `general_after_transfer`, `during_upload` and `words.passive_transfer`/`active_transfer`, `without_argument`, `with_argument`, `after_login`, `after_login_without_argument`, `allo_bad`, `rnfr_pending`, `rmd_resolves_dots`, `dele_checks_directory_first`, `walk_errors`, `TYPE` `exact_spacing`/`any_second_word`, `USER` `max_user_bytes`, `HELP` `first_word`, `SITE CPFR` directory/link/special-file options, `SITE CHMOD` `symbolic`, `SITE UTIME` forms and the rest |
 | `aliases`, `custom_commands` | e.g. `XPWD: PWD`; extra verbs with fixed replies |
 | `command_delays` | per verb (after aliases): a `{min_ms, max_ms, draws}` delay before the command is handled |
 
@@ -197,8 +197,8 @@ Fixtures:
 ### vsftpd 3.0.5 (Debian 13), lab reference `vsftpd-3.0.5`
 
 `tests/fixtures/captured-vsftpd-3.0.5/` holds a persona and a filesystem captured from the
-reference on 2026-12-16, the write-enabled variant and two probes on 2026-12-22, and four more
-scenarios on 2026-12-24.
+reference on 2026-12-16, the write-enabled variant and two probes on 2026-12-22, and more
+scenarios on 2026-12-24 (restart and `TYPE` spelling, `~`, the `MDTM` setter among them).
 `PROVENANCE.md` there gives the image, the capture commands and, for each persona field,
 where it was observed.
 
@@ -206,8 +206,8 @@ What is verified, and how:
 
 | Check | Result |
 |---|---|
-| `tests/vsftpd_parity.rs` (plain `cargo test`, no Docker): 60 recorded conversations replayed in memory against the engine with the captured persona, byte for byte (replies, listings and file data, connection ends, TLS outcomes), plus timing classes (delays and timeouts within 1.1 s + 1 %) | 60 / 60 identical |
-| 17 write conversations (`write_enable=YES`: STOR, APPE, STOU, REST, MKD, RMD, DELE, RNFR/RNTO, SITE CHMOD, MDTM with a time, umask, permissions) replayed the same way with `persona-writable.yaml` | 17 / 17 identical; two captures of the first 16 on the reference were identical to each other |
+| `tests/vsftpd_parity.rs` (plain `cargo test`, no Docker): 63 recorded conversations replayed in memory against the engine with the captured persona, byte for byte (replies, listings and file data, connection ends, TLS outcomes), plus timing classes (delays and timeouts within 1.1 s + 1 %) | 63 / 63 identical |
+| 18 write conversations (`write_enable=YES`: STOR, APPE, STOU, REST, MKD, RMD, DELE, RNFR/RNTO, SITE CHMOD, MDTM with a time, umask, permissions) replayed the same way with `persona-writable.yaml` | 18 / 18 identical; two captures of the first 16 on the reference were identical to each other |
 | Same conversations over TCP against `examples/lab_candidate.rs --peer-ip 127.0.0.1` on loopback (Linux x86_64, 2026-12-24) | 57 of the 58 quick ones identical; `retr-etc` differs only because the runner masks its own address, here 127.0.0.1, inside the `pasv_address` line of the file it retrieves. The 2 slow ones were last run over TCP before the last close change, which does not affect them |
 | The reference against itself: a second run of the 55 quick scenarios | 55 / 55 identical |
 | curl 8.7.1 (LibreSSL), 24 cases: listings, RETR (REST, ASCII, PASV/EPSV), every write command with `upload`, wrong password, anonymous, active mode, AUTH TLS with PROT P/C, CCC | 24 / 24 identical (replies, data, exit codes, delay class) |
@@ -277,12 +277,12 @@ Known differences and limits of the evidence:
 
 ### ProFTPD 1.3.8c (Debian 13), lab reference `proftpd-1.3.8c`
 
-`tests/fixtures/captured-proftpd-1.3.8c/` holds a persona, a filesystem and 69 conversations
+`tests/fixtures/captured-proftpd-1.3.8c/` holds a persona, a filesystem and 78 conversations
 captured on 2026-12-24.
 
 | Check | Result |
 |---|---|
-| `tests/proftpd_parity.rs` (plain `cargo test`, no Docker): the 69 conversations replayed in order over one writable tree, byte for byte, plus timing classes | 69 / 69 identical after the normalisations listed in `PROVENANCE.md` (dates of new files, `unique=`, the client's reverse name and data port, orderings and link counts that come from the container's filesystem) |
+| `tests/proftpd_parity.rs` (plain `cargo test`, no Docker): the 78 conversations replayed in order over one writable tree, byte for byte, plus timing classes | 78 / 78 identical after the normalisations listed in `PROVENANCE.md` (dates of new files, `unique=`, the client's reverse name and data port, orderings and link counts that come from the container's filesystem) |
 | The same file, module `during`: commands sent during a download (ASCII, plain binary, `PROT P`), which no replay can hold | as probed on the reference (`PROVENANCE.md`, "Probes of transfers") |
 | Python 3.13 `ftplib` (plain and `FTP_TLS`), reference against `lab_candidate --fixtures` | identical |
 | curl 8.5.0, 8 invocations (listing, download, size, missing file, bad and anonymous login, `--ssl-reqd`, `SITE CPFR`/`CPTO`) | identical |
@@ -297,7 +297,7 @@ cargo run --example lab_candidate -- --fixtures captured-proftpd-1.3.8c \
     --listen 127.0.0.1:18290 --passive 18291-18294 --peer-ip 127.0.0.1
 ```
 
-`live_recapture` (the 66 quick conversations run again against a freshly started reference)
+`live_recapture` (the 75 quick conversations run again against a freshly started reference)
 was run on 2026-12-24 and matched the checked-in transcripts.
 
 ### RFC 959 representations and `LANG` (no reference server)
@@ -372,10 +372,10 @@ For the illustrative personas (product behaviour not taken from a reference):
     in the persona), `CSID`/`SSCN` beyond a fixed reply;
   - taking TLS off the control connection (`CCC`): a client that goes on in clear text after
     ProFTPD's `200` gets no answers;
-  - commands during a listing with `transfer.during` (they are read when it has gone), and
-    conversations the reference ended without a reply;
+  - commands during a listing with `transfer.during` (they are read when it has gone);
   - renaming a directory that is not empty in `OverlayFs` (`rename` returns `Unsupported`, so
     the reply is the persona's refusal; the real servers rename it);
+  - `LIST -c` (change times): `FileMeta` holds one time, so the modification time is shown;
   - `SITE CHMOD` and uploads on the seeded `MemoryFs` alone and on filesystems that keep the default
     `FtpFileSystem::set_mode` (read-only): the reply is `chmod.fail`.
 - Wildcards (`listing.glob`): without `directories` only the last component of an operand is a
@@ -384,6 +384,13 @@ For the illustrative personas (product behaviour not taken from a reference):
   stay within `limits.max_listing_entries`.
 - `OverlayFs` lists names made during a session in name order; a real filesystem's `readdir`
   order for them is its own.
+- Seeds: the captured vsftpd tree holds no `/usr/bin`, `/usr/sbin` or `/usr/share`, so those
+  listings are shorter than the reference's. The ProFTPD tree has their names and sizes but
+  serves zero bytes for their contents; `/proc` holds a few names, not what the kernel
+  would give.
+- ProFTPD: `RETR`, `STOR` and `MLSD` without `PASV` or `PORT` answer 425 before the path is
+  looked at (the reference looks at the path first). A reply that quotes an argument keeps its
+  runs of spaces (`ABOR  foo`), where the reference joins the words with one.
 - A policy that accepts a name listed in the persona's `login.account_check.denied_file` is
   overruled, as the server itself would.
 - Without `transfer.during`, only `ABOR` (with `transfer.watch_abor`) and `STAT` (with

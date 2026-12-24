@@ -180,6 +180,10 @@ starttls:
     oversized_record: "15030300020216"
     not_client_hello: "1503030002020a"
     ssl3_record: "15030000020228"
+    other_record: "1503010002020a"
+    echo_record_version: true
+    sslv2_short: "15030300020232"
+    sslv2_version: "15030300020246"
 
 # No SASL: every AUTH gets not_advertised. The other replies are unreached and repeat
 # observed or RFC 4954 values (PROVENANCE.md).
@@ -460,7 +464,9 @@ recipients:
   relay_for_authenticated: true
   delimiter: "+"
   bare_local_is_local: true
-  routing_is_relay: true
+  # Routing in the local part is followed (`addr-routing`): `jsmith%northwind-trading.example@localhost` is
+  # jsmith, `jsmith%other@localhost` is relaying, `!x@northwind-trading.example` is a bad address.
+  resolve_routing: true
   unquote_local_part: true
 
 vrfy:

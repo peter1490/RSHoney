@@ -28,6 +28,7 @@ mod command;
 mod data;
 mod events;
 mod handler;
+mod hello;
 mod persona;
 mod policy;
 mod reply;
@@ -62,7 +63,8 @@ pub use persona::{
     XclientEffects,
 };
 pub use persona::{
-    ClientConnections, ClientRates, MAX_RATE_WINDOW_SECS, RateLimit, TlsSessionRate,
+    ClientConnections, ClientRates, FailurePenalty, MAX_RATE_WINDOW_SECS, PenaltyGiveUp, RateLimit,
+    TlsSessionRate,
 };
 pub use policy::{
     PersonaRecipientPolicy, QueryPurpose, RecipientDecision, RecipientPolicy, RecipientQuery,

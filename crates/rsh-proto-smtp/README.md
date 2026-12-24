@@ -136,10 +136,10 @@ optional and defaults to the earlier behaviour.
 | `check_order` | order of the refusal checks inside MAIL, RCPT, DATA, BDAT, AUTH, STARTTLS, ETRN, XCLIENT/XFORWARD |
 | `etrn`, `xclient`, `xforward` | replies, queued domains, whether the client is authorised, accepted attributes; per attribute the words and form a value may have (`values`: `ipv4`, `ip`, `number`, `hostname`), a value length limit, `NAME=` as not a pair. How a refused value is shown: cut at the first NUL (`values_end_at_nul`), some bytes replaced (`value_mask`, per attribute `echo_masked`). `xclient.effects`: claims act on decisions (`login_authenticates`, `authorized_networks`) |
 | `disabled_commands` | built-in verbs answered as unknown |
-| `starttls` | ready/unavailable/already-active/syntax replies; pipelined bytes `discard`, `process` (CVE-2011-0411 class), `reject`; `required` (commands refused before TLS, with the exempt verbs); `silent_on_non_tls` and `hello_alerts` (what follows the 220 and is no TLS hello) |
-| `auth` | mechanism name → `plain`, `login`, `cram_md5`, `xoauth2`, `oauthbearer`, `token_exchange {mechanism}`; exact prompts; CRAM-MD5 challenge template; OAuth error challenge; final-token handling; all result replies; optional dialogue quirks (separate replies for a bad initial response, extra words, an over-long response or extra PLAIN fields, `foreign_authzid_fails`, `cram_md5_ignores_initial_response`, the two LOGIN empty-value rules, `echo_mechanism_as_sent`) |
+| `starttls` | ready/unavailable/already-active/syntax replies; pipelined bytes `discard`, `process` (CVE-2011-0411 class), `reject`; `required` (commands refused before TLS, with the exempt verbs); `silent_on_non_tls` and `hello_alerts` (what follows the 220 and is no TLS hello, judged from the first record's header so that nothing is held beyond one record; `echo_record_version`) |
+| `auth` | mechanism name → `plain`, `login`, `cram_md5`, `xoauth2`, `oauthbearer`, `token_exchange {mechanism}`; exact prompts; CRAM-MD5 challenge template; OAuth error challenge; final-token handling; all result replies; optional dialogue quirks (separate replies for a bad initial response, extra words, an over-long response or extra PLAIN fields, `foreign_authzid_fails`, `cram_md5_ignores_initial_response`, the two LOGIN empty-value rules, `echo_mechanism_as_sent`, `continuation_equals_is_invalid`); `failure_penalty` (waits that grow with the failures of an address, forgetting, and what the client is told when the mail server stops waiting) |
 | `mail`, `rcpt`, `data` | every outcome reply; address-syntax and parameter replies (per keyword, missing value, SIZE overflow), parameters accepted without their extension, duplicates, DSN value checks and their `dsn_syntax` (`rfc3461` or `relaxed`); `rcpt.reject_unknown` (enumeration); queue-id template; end-of-data sequences; bare LF in data; oversize action; BDAT replies, chunk limit (alone or with the message so far), `BDAT 0` without LAST (`bdat_null`), failed-transfer state, size counting. `{usec_HEX:N}` in the queue-id template gives the time part of a Postfix short id, `{rand_HEX_nz:N}` a hex number without leading zero |
-| `recipients` | domains, users, authenticated relay, `relay_networks`, address extension delimiter, bare local parts, `%`/`!`/`@` routing as relay, quoted local parts, `own_address_literals` (`[local IP]` and `[127.0.0.1]` are local domains) (used by the default policy) |
+| `recipients` | domains, users, authenticated relay, `relay_networks`, address extension delimiter, bare local parts, `%`/`!`/`@` routing as relay (`routing_is_relay`) or followed to where it leads (`resolve_routing`), quoted local parts, `own_address_literals` (`[local IP]` and `[127.0.0.1]` are local domains, octal parts as the C library reads them) (used by the default policy) |
 | `vrfy`, `expn` | `static` reply or `lookup` through the recipient policy, reply for a missing argument |
 | `replies` | unknown command, empty line, invalid UTF-8, forbidden commands (verbs, header-like lines, non-letter start), syntax, bad sequence, need HELO, NOOP, RSET, HELP, QUIT, timeout, shutdown |
 | `custom_commands` | extra verbs with fixed replies; they override built-ins (`GET` → close, disable `VRFY`) |
@@ -177,9 +177,9 @@ never changes a decision. Templates (`{client_ip}`) keep showing the real peer.
 - **Captured from a real system:** two personas, each with its transcripts and
   `PROVENANCE.md`.
   - `tests/fixtures/captured-postfix-3.10.13/`: Postfix 3.10.13 on port 25 without SASL, from
-    the Golden Lab reference; 230 scenarios (224 quick, 6 slow).
+    the Golden Lab reference; 248 scenarios (242 quick, 6 slow).
   - `tests/fixtures/captured-postfix-3.10.13-submission/`: the same packages with Dovecot SASL
-    and the submission service; 43 scenarios, 4 against a variant with queued ETRN domains
+    and the submission service; 51 scenarios, 4 against a variant with queued ETRN domains
     and an authorised XCLIENT client, and 13 against a variant with the `anvil` rate limits set
     (`rates.yaml` holds the values read from it). AUTH PLAIN, LOGIN and CRAM-MD5 dialogues,
     failures and their delay, error limits, rate limits, TLS requirement, relaying.
@@ -190,7 +190,8 @@ never changes a decision. Templates (`{client_ip}`) keep showing the real peer.
   times), always against the recorded transcripts and also against the live reference when
   `lab/up.sh postfix-3.10.13` is up (skips otherwise); each takes about a minute to five.
   `tests/submission_parity.rs` does the same against the recorded submission transcripts,
-  including the rate limits, and checks the delay of a failed AUTH and the connection limit; its
+  including the rate limits, and checks the delay of a failed AUTH and the connection limit
+  (`tests/penalty.rs` times the growing penalty on a paused clock); its
   reference is built from
   `reference/` and nothing replays against it live. Real clients against both the reference and
   the engine gave the same results on submission: `smtplib`, `curl --ssl-reqd` with three
@@ -225,8 +226,9 @@ never changes a decision. Templates (`{client_ip}`) keep showing the real peer.
 - No TURN/ATRN semantics (use `custom_commands` for fixed replies); ETRN never starts a queue
   run.
 - Control bytes in an unknown XCLIENT attribute name are removed; the reference keeps them.
-- Dovecot's penalty (longer delays for an address that has failed before) is not modelled:
-  every failure waits the captured 2 s.
+- Dovecot's penalty is modelled from timed probes (`auth.failure_penalty`); how many attempts
+  it remembers per address, how long it keeps a record and what concurrent attempts from one
+  address do to each other are assumed. A handler without a `connection_counter` applies none.
 - Rate limits: no exemption list (`smtpd_client_event_limit_exceptions`) beyond clients that may
   send XCLIENT, and resumed TLS sessions are counted as new ones (the reference does not).
   The captured personas leave the limits off, as Debian does.

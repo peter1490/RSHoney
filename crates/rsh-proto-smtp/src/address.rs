@@ -57,6 +57,26 @@ pub(crate) fn ipv4(text: &str) -> Option<Ipv4Addr> {
     parts.next().is_none().then(|| Ipv4Addr::from(out))
 }
 
+/// A dotted quad as the C library reads it (`inet_aton`): a part with a leading `0` is octal,
+/// so `010` is 8 and `008` is no address at all.
+pub(crate) fn ipv4_of_c(text: &str) -> Option<Ipv4Addr> {
+    let mut parts = text.split('.');
+    let mut out = [0u8; 4];
+    for slot in &mut out {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 16 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let radix = if part.len() > 1 && part.starts_with('0') {
+            8
+        } else {
+            10
+        };
+        *slot = u8::from_str_radix(part, radix).ok()?;
+    }
+    parts.next().is_none().then(|| Ipv4Addr::from(out))
+}
+
 /// Splits `text` at blanks that are outside quotes and angle brackets (the first word of the
 /// result is `text` up to there). `\x` never splits.
 pub(crate) fn word_end(text: &[u8]) -> usize {
@@ -228,6 +248,11 @@ fn single_address(tokens: Vec<Token>) -> Result<Vec<Token>, ()> {
     }
 }
 
+/// Whether `byte` is one of the operators that route an address inside its local part.
+fn routes(byte: Option<&u8>) -> bool {
+    matches!(byte, Some(b'%' | b'!'))
+}
+
 /// Reads a path: `token` is the whole word after `FROM:` or `TO:`, or the VRFY argument.
 /// Outer brackets and a source route are removed. An empty address is returned as such.
 pub(crate) fn read_mailbox(token: &[u8]) -> Result<Mailbox, ()> {
@@ -248,7 +273,9 @@ pub(crate) fn read_mailbox(token: &[u8]) -> Result<Mailbox, ()> {
     for token in address {
         match token {
             Token::Word(w) => {
-                if after_word {
+                // A literal and the routing operator next to it make one word
+                // (`user%[192.0.2.1]`, `[192.0.2.1]!user`).
+                if after_word && !(routes(joined.last()) || routes(w.first())) {
                     return Err(());
                 }
                 after_word = true;

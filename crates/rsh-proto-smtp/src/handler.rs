@@ -73,15 +73,46 @@ struct Windows {
     swept: Duration,
 }
 
-/// The connections open now, per server port and client address, and how often each client
-/// has done what `limits.client_rates` counts. A connection is held only while it lasts.
+/// Most client addresses whose failures are remembered. When all are in use, a client with
+/// none is given no penalty until records have run out.
+const MAX_PENALTIES: usize = 1 << 16;
+
+/// What is held against one address for `auth.failure_penalty`.
+#[derive(Debug)]
+struct Penalty {
+    count: u32,
+    /// When the count was last raised, on the sessions' monotonic clock.
+    raised: Duration,
+    /// The record is dropped after this long without a raise.
+    kept: Duration,
+    /// Digests of the last attempts that raised it, newest last.
+    attempts: std::collections::VecDeque<u64>,
+}
+
+impl Penalty {
+    fn expired(&self, now: Duration) -> bool {
+        now.saturating_sub(self.raised) >= self.kept
+    }
+}
+
+#[derive(Debug, Default)]
+struct Penalties {
+    of: HashMap<IpAddr, Penalty>,
+    swept: Duration,
+}
+
+/// The connections open now, per server port and client address, how often each client has
+/// done what `limits.client_rates` counts, and the failures `auth.failure_penalty` holds
+/// against it. A connection is held only while it lasts.
 ///
-/// The rate windows are timed with the sessions' [`rsh_base::Env::monotonic`]: every session
-/// that shares a counter must share the clock too.
+/// The rate windows and the penalties are timed with the sessions'
+/// [`rsh_base::Env::monotonic`]: every session that shares a counter must share the clock
+/// too.
 #[derive(Debug, Default)]
 pub struct ConnectionCounter {
     open: Mutex<HashMap<(u16, IpAddr), u32>>,
     rates: Mutex<Windows>,
+    penalties: Mutex<Penalties>,
 }
 
 impl ConnectionCounter {
@@ -118,6 +149,68 @@ impl ConnectionCounter {
         window.length = length;
         window.count = window.count.saturating_add(1);
         window.count
+    }
+
+    /// The failures counted against `client`: none once `forget` has passed since the last.
+    pub(crate) fn penalty(&self, client: IpAddr, now: Duration, forget: Duration) -> u32 {
+        let penalties = self.penalties.lock().unwrap_or_else(|e| e.into_inner());
+        penalties
+            .of
+            .get(&client)
+            .filter(|p| !p.expired(now) && now.saturating_sub(p.raised) < forget)
+            .map_or(0, |p| p.count)
+    }
+
+    /// Counts a failed attempt of `client`, who had `seen` counted against it when it began:
+    /// its count becomes `seen + 1`, unless `attempt` has raised it before.
+    pub(crate) fn penalise(
+        &self,
+        client: IpAddr,
+        now: Duration,
+        seen: u32,
+        attempt: Option<u64>,
+        remembered: usize,
+        kept: Duration,
+    ) {
+        let mut penalties = self.penalties.lock().unwrap_or_else(|e| e.into_inner());
+        if penalties.of.len() >= MAX_PENALTIES && !penalties.of.contains_key(&client) {
+            // At most once a second, as for the rates.
+            if now.saturating_sub(penalties.swept) >= Duration::from_secs(1) {
+                penalties.swept = now;
+                penalties.of.retain(|_, p| !p.expired(now));
+            }
+            if penalties.of.len() >= MAX_PENALTIES {
+                return;
+            }
+        }
+        let p = penalties.of.entry(client).or_insert(Penalty {
+            count: 0,
+            raised: now,
+            kept,
+            attempts: std::collections::VecDeque::new(),
+        });
+        if p.expired(now) {
+            p.count = 0;
+            p.attempts.clear();
+        }
+        if let Some(a) = attempt {
+            if p.attempts.contains(&a) {
+                return;
+            }
+            p.attempts.push_back(a);
+            while p.attempts.len() > remembered {
+                p.attempts.pop_front();
+            }
+        }
+        p.count = seen.saturating_add(1);
+        p.raised = now;
+        p.kept = kept;
+    }
+
+    /// `client` has authenticated: nothing is held against it.
+    pub(crate) fn forgive(&self, client: IpAddr) {
+        let mut penalties = self.penalties.lock().unwrap_or_else(|e| e.into_inner());
+        penalties.of.remove(&client);
     }
 
     /// How many events the current window holds; nothing is counted.
@@ -339,6 +432,35 @@ mod tests {
         assert_eq!(c.record(Rated::Mail, 587, IP, at(111), ten), 1);
         let other = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 8));
         assert_eq!(c.record(Rated::Mail, 25, other, at(111), ten), 1);
+    }
+
+    #[test]
+    fn failures_are_counted_per_attempt_and_forgotten() {
+        let c = ConnectionCounter::default();
+        let at = Duration::from_secs;
+        let (forget, kept) = (at(15), at(3600));
+        let fail = |now, seen, attempt| c.penalise(IP, at(now), seen, attempt, 2, kept);
+        assert_eq!(c.penalty(IP, at(0), forget), 0);
+        fail(0, 0, Some(1));
+        assert_eq!(c.penalty(IP, at(14), forget), 1);
+        assert_eq!(c.penalty(IP, at(15), forget), 0);
+        // The same user and password raise nothing, however long ago they did.
+        fail(20, 0, Some(1));
+        assert_eq!(c.penalty(IP, at(20), forget), 0);
+        fail(21, 0, Some(2));
+        fail(22, 1, Some(3));
+        assert_eq!(c.penalty(IP, at(22), forget), 2);
+        // Two are remembered: the first counts again.
+        fail(23, 2, Some(1));
+        assert_eq!(c.penalty(IP, at(23), forget), 3);
+        // A CRAM-MD5 failure has no password to tell it from another.
+        fail(24, 3, None);
+        fail(25, 4, None);
+        assert_eq!(c.penalty(IP, at(25), forget), 5);
+        c.forgive(IP);
+        assert_eq!(c.penalty(IP, at(25), forget), 0);
+        fail(26, 0, Some(3));
+        assert_eq!(c.penalty(IP, at(26), forget), 1);
     }
 
     #[test]

@@ -167,8 +167,7 @@ is `fs.yaml` plus `/tmp/w-root`); `lab_candidate --writable` serves the persona.
 Also observed, and matched by the engine: after a refused `STOR` or `RETR` the passive setup
 is kept, so the next transfer command uses the data connection already made
 (`w-after-refusal`). Not modelled: the link counts of directories, which are those of the
-lab's overlay filesystem and are masked for `..`; `MDTM` with a time and a file, which sets
-the file's time on the reference.
+lab's overlay filesystem and are masked for `..`.
 
 ## Session of 2026-12-24
 
@@ -183,7 +182,7 @@ transcripts.
 | `TYPE E T`, `E C`, `E N`, `A C` get `500 Unrecognised TYPE command.`; `STRU P` and `MODE C` their 504; `REST` with a marker (`abc`, `110 1`, `-1`, `5,6`) is accepted as `0` | `type-carriage-and-page` |
 | `SITE` with `CHGRP`, `UTIME`, `EXEC`, `IDLE`, `ZONE`, `WHO`, `MKDIR`, `CPFR`, `CPTO`: `500 Unknown SITE command.` | `site-unknown` |
 | `[...]` is not a wildcard; a pattern in a directory component is not expanded (`226 Transfer done (but failed to open directory).`); `{a,b}` matches | `list-brackets` |
-| `MDTM <time> <file>` with `write_enable=YES` (`commands.mdtm.set`): the first word is a time when 14 bytes long, or longer with `.` at the fifteenth; fields are read like `atoi` and carry over (month 13, 30 February, hour 25); times are kept within 1901-12-13 20:45:52 and 2446-05-10 22:38:55 (the filesystem's limits); another user's file, a directory, a missing name and an empty name get `550 Could not set file modification time.`; 13 or 15 characters are part of a file name. With writes off the whole argument is a file name | `w-mdtm-set` (writable); the read-only case by hand |
+| `MDTM <time> <file>` with `write_enable=YES` (`commands.mdtm.set`): the argument is split when it names nothing, starts with a digit and its first word is 8 or 14 bytes long, or longer than 15 with `.` at the fifteenth; fields are read like `atoi` and carry over (month 13, 30 February, hour 25); times are kept within 1901-12-13 20:45:52 and 2446-05-10 22:38:55 (the filesystem's limits); another user's file, a directory, a missing name and an empty name get `550 Could not set file modification time.`; 13 or 15 characters (`20200101000000.` too) are part of a file name. With writes off the whole argument is a file name | `w-mdtm-set`, `w-mdtm-shapes` (writable); the read-only case by hand |
 
 Observed by hand in the same session (no scenario):
 

@@ -1249,3 +1249,202 @@ scenarios:
       - cmd: PASV
       - send: 'LIST\r\n'
       - eof: 620000
+
+  # ---------------------------------------------------------------------------------------------
+  # Added after validation. Each conversation makes and uses its own names.
+  # ---------------------------------------------------------------------------------------------
+  - id: password-trailing-space
+    description: A space behind the password is part of it
+    steps:
+      - reply
+      - cmd: USER jsmith
+      - send: 'PASS Northwind2026! \r\n'
+      - reply_within: 10000
+      - quit
+  - id: copy-directories
+    description: mod_copy onto what exists, into what does not, and of the current directory
+    normalise: &new
+      - ['rshlab-proftpd[A-Za-z0-9._-]+', '{own_ip}']
+      - ['Dec 2[3-5] [0-9]{2}:[0-9]{2}', 'Dec DD {hm}']
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: MKD vc
+      - cmd: SITE COPY reports vc/copy
+      - cmd: SITE COPY reports vc/copy
+      - cmd: SITE COPY reports/stock-2026-02.csv vc/no/such/file
+      - cmd: SITE CPFR reports
+      - cmd: SITE CPTO vc/no/such/dir
+      - cmd: CWD reports
+      - cmd: SITE CPFR .
+      - cmd: SITE CPTO ../vc/dot
+      - cmd: CWD ..
+      - cmd: SITE CPFR  reports
+      - cmd: SITE CPFR /proc/self/cmdline
+      - cmd: SITE CPTO vc/cmdline
+      - cmd: SITE SYMLINK reports/stock-2026-02.csv vc/link
+      - cmd: SITE CPFR vc/link
+      - cmd: SITE CPTO vc/link2
+      - cmd: SIZE vc/link2
+      - cmd: SITE CPFR /etc/hosts
+      - cmd: SITE CPTO vc/hosts
+      - cmd: SITE CPFR /dev/zero
+      - cmd: SITE CPTO vc/zero
+      - cmd: SITE CPFR /etc/shadow
+      - quit
+  - id: rename-pending
+    description: Only a few commands run while a name is held by RNFR
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: RNFR reports
+      - cmd: PWD
+      - cmd: TYPE I
+      - cmd: NOOP
+      - cmd: SITE HELP
+      - cmd: RNTO reports
+      - cmd: PWD
+      - quit
+  - id: tilde
+    description: "~ as the home directory, and the commands that take it as a name"
+    normalise:
+      - ['rshlab-proftpd[A-Za-z0-9._-]+', '{own_ip}']
+      # Names made during the capture list in the host filesystem's hash order.
+      - ['jsmith/vc\\r\\n/home/jsmith/w2\\r\\n/home/jsmith/copy3\\r\\n', 'jsmith/copy3\r\n/home/jsmith/vc\r\n/home/jsmith/w2\r\n']
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: CWD ~/reports
+      - cmd: PWD
+      - cmd: CWD ~
+      - cmd: CWD ~upload
+      - cmd: PWD
+      - cmd: CWD ~jsmith
+      - cmd: CWD ~nobody-such
+      - cmd: SIZE ~/reports/stock-2026-02.csv
+      - cmd: MLST ~
+      - cmd: STAT ~/reports
+      - xfer: NLST ~jsmith
+      - xfer: NLST ~/re*
+      - quit
+  - id: restart-ascii
+    description: REST in ASCII mode, and what REST takes
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE A
+      - cmd: REST 5
+      - cmd: REST 0
+      - cmd: REST +5
+      - cmd: REST -1
+      - cmd: REST 0x10
+      - cmd: REST 5 6
+      - cmd: REST
+      - cmd: TYPE I
+      - cmd: REST +5
+      - cmd: REST 0x10
+      - cmd: REST 99999999999999999999
+      - cmd: REST 1000
+      - cmd: PASV
+      - data_connect
+      - send: 'RETR reports/stock-2026-02.csv\r\n'
+      - reply
+      - data_read
+      - reply
+      - quit
+  - id: telnet-and-odd-bytes
+    description: Telnet commands, a NUL byte and a space behind the argument
+    steps:
+      - reply
+      - send: 'USER \xff\xf4jsmith\r\n'
+      - reply
+      - send: 'PASS Northwind2026!\r\n'
+      - reply_within: 10000
+      - send: '\xff\xfd\x01PWD\r\n'
+      - reply
+      - send: '\xff\xf4\xff\xf2NOOP\r\n'
+      - reply
+      - send: 'CWD reports\x00x\r\n'
+      - reply
+      - send: 'PWD\x00junk\r\n'
+      - reply
+      - quit
+  - id: bad-arguments
+    description: Odd arguments of EPSV, RMD, CWD, PORT, EPRT, TYPE, ABOR, HELP, USER and OPTS
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: EPSV x
+      - cmd: EPSV 1 x
+      - cmd: RMD .
+      - cmd: RMD ..
+      - cmd: RMD /
+      - cmd: CWD reports/stock-2026-02.csv/x
+      - cmd: PORT
+      - cmd: EPRT
+      - cmd: EPRT |2|
+      - cmd: TYPE A T
+      - cmd: ABOR foo
+      - cmd: HELP foo bar
+      - cmd: OPTS MLST ;
+      - cmd: RNTO nosuch/z
+      - cmd: DELE reports
+      - send: 'USER {rep:300:a}\r\n'
+      - reply
+      - quit
+  - id: site-commands
+    description: SITE sub-commands of mod_site and mod_site_misc
+    normalise: *new
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: SITE MKDIR vs
+      - cmd: SITE CHMOD 700 vs
+      - cmd: SITE CHMOD u+x,g=r vs
+      - cmd: SITE CHMOD o-rwx vs
+      - cmd: SITE CHMOD zz vs
+      - cmd: SITE CHGRP jsmith vs
+      - cmd: SITE CHGRP nosuchgroup vs
+      - cmd: SITE UTIME 202001020304 vs
+      - cmd: SITE UTIME bad vs
+      - cmd: SITE UTIME 20200102030405 20200102030405 20200102030405 vs UTC
+      - cmd: SITE UTIME vs 20200102030405 20200102030405 20200102030405 utc
+      - cmd: MDTM vs
+      - cmd: SITE SYMLINK /etc/passwd vs/pw
+      - cmd: SITE SYMLINK vs
+      - cmd: SITE FOO bar
+      - cmd: SITE RMDIR vs
+      - quit
+  - id: list-options
+    description: Sorting, classification, numbers, sizes and dot patterns
+    normalise:
+      - ['rshlab-proftpd[A-Za-z0-9._-]+', '{own_ip}']
+      - ['Dec 2[3-5] [0-9]{2}:[0-9]{2}', 'Dec DD {hm}']
+      # The container's overlayfs reports one link for directories changed after the start.
+      - ['drwxr-xr-x  [ 0-9]{2} root     root         4096 Dec DD \{hm\} \.\.', 'drwxr-xr-x  N root     root         4096 Dec DD {hm} ..']
+      - ['drwx------   [0-9] jsmith', 'drwx------   N jsmith']
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - xfer: LIST -t /etc/ssl
+      - xfer: LIST -S /etc/ssl
+      - xfer: LIST -rS /etc/ssl
+      - xfer: LIST -r /etc/ssl
+      - xfer: LIST -F /etc/ssl
+      - xfer: LIST -n /etc/ssl
+      - xfer: LIST -h /etc/ssl
+      - xfer: LIST -A /etc/ssl
+      - xfer: LIST -F /bin/sh
+      - xfer: LIST /bin/sh
+      - xfer: LIST /bin/
+      - xfer: LIST .profile
+      - xfer: LIST -a .profile
+      - xfer: LIST -d .
+      - xfer: LIST -da .
+      - xfer: NLST .*
+      - xfer: NLST .b*
+      - xfer: NLST -F /etc/ssl
+      - xfer: NLST /etc/p*
+      - xfer: NLST re\*
+      - xfer: LIST ~/re*
+      - quit
