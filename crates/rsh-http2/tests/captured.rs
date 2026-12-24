@@ -344,7 +344,7 @@ fn script_hex_runs() {
 }
 
 /// The probes whose refusals are the engine's to make, not a handler's.
-const ENGINE_REFUSES: [&str; 20] = [
+const ENGINE_REFUSES: [&str; 34] = [
     "single-value-fields",
     "single-value-expect",
     "connect",
@@ -365,6 +365,20 @@ const ENGINE_REFUSES: [&str; 20] = [
     "pseudo-unknown-empty-then-literal",
     "host-empty-then-literal",
     "host-indexed-then-literal",
+    "connect-path-percent",
+    "connect-path-percent-letters",
+    "connect-path-percent-valid",
+    "connect-path-percent-zero",
+    "connect-path-space",
+    "connect-path-above-root",
+    "connect-path-below-root",
+    "connect-path-escaped-dots",
+    "connect-path-query-percent",
+    "fault-method-then-empty-authority",
+    "fault-path-then-empty-authority",
+    "fault-scheme-then-empty-authority",
+    "fault-authority-then-empty-path",
+    "empty-method-then-ping",
 ];
 
 /// Per stream, a status 400 or 405 or a reset.

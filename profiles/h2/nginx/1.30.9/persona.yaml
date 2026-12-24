@@ -32,42 +32,50 @@ hpack:
   prefer: static
   max_entry_size: 4294967295
   unindexed_when_too_large: false
+  max_entry_percent: null
   rules:
   - name: :status
     literal: incremental_indexing
     huffman: never
     indexed: null
     name_ref: true
+    never_indexed_below: null
   - name: content-length
     literal: incremental_indexing
     huffman: never
     indexed: null
     name_ref: true
+    never_indexed_below: null
   - name: content-type
     literal: incremental_indexing
     huffman: null
     indexed: null
     name_ref: true
+    never_indexed_below: null
   - name: date
     literal: incremental_indexing
     huffman: null
     indexed: null
     name_ref: true
+    never_indexed_below: null
   - name: last-modified
     literal: incremental_indexing
     huffman: null
     indexed: null
     name_ref: true
+    never_indexed_below: null
   - name: location
     literal: incremental_indexing
     huffman: null
     indexed: null
     name_ref: true
+    never_indexed_below: null
   - name: server
     literal: incremental_indexing
     huffman: null
     indexed: null
     name_ref: true
+    never_indexed_below: null
 response_headers:
   pseudo_placement: first
   name_case: lowercase
@@ -622,6 +630,7 @@ request_checks:
   - 3b-40
   - 5b-7e
   - 80-ff
+  connect_path_parsed: true
 single_value_fields:
 - host
 - content-length

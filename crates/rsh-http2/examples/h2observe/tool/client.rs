@@ -118,6 +118,7 @@ fn client_encoder() -> Encoder {
         prefer: TablePreference::Static,
         max_entry_size: 0,
         unindexed_when_too_large: false,
+        max_entry_percent: None,
         rules: Vec::new(),
     })
 }

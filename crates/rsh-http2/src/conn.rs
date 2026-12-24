@@ -410,6 +410,9 @@ struct Engine {
     later_literal_names: bool,
     /// The GOAWAY to send when the responses under way are done (`reply_when_idle`).
     goaway_when_drained: Option<(ErrorCode, String)>,
+    /// A GOAWAY that ends the connection has been written: PINGs and SETTINGS of what is
+    /// still being read are not answered.
+    closing: bool,
     /// Bytes at the start of `out` that a connection error does not drop: the server's
     /// preface (and the 101 of an h2c upgrade).
     protected: usize,
@@ -514,6 +517,7 @@ impl Engine {
             input_error: None,
             later_literal_names: false,
             goaway_when_drained: None,
+            closing: false,
             fp: FpBuilder::default(),
             settings_count: 0,
             unknown_count: 0,
@@ -1181,6 +1185,9 @@ impl Engine {
     }
 
     fn write_timed(&mut self, kind: TimedKind) {
+        if self.closing {
+            return;
+        }
         match kind {
             TimedKind::PingAck(opaque) => frame::encode_ping(&mut self.out, true, opaque),
             TimedKind::SettingsAck => frame::encode_settings(&mut self.out, true, &[]),
@@ -2240,9 +2247,13 @@ impl Engine {
                     .collect();
                 if self.streams.is_empty() {
                     self.send_goaway(code, debug.as_bytes());
+                    self.closing = true;
                     self.linger = true;
                     self.drain_reason = CloseReason::ClientGoaway;
                 } else if unanswered.len() == self.streams.len() {
+                    if self.persona.errors.discard_queued_frames {
+                        self.discard_queued();
+                    }
                     self.stop_with(CloseReason::ClientGoaway);
                 } else {
                     for sid in unanswered {
@@ -4367,6 +4378,7 @@ impl Engine {
                     // In a write of its own, after the response.
                     self.end_write();
                     self.send_goaway(code, b"");
+                    self.closing = true;
                     self.linger = true;
                     self.drain_reason = CloseReason::Violation { violation };
                     return StepResult::Wrote;
@@ -4667,11 +4679,13 @@ fn validate_request_with(
                 rest,
                 b"method" | b"scheme" | b"authority" | b"path" | b"protocol"
             ) {
+                // Each name once, so that the lists stay as short as the names are few.
                 if pseudo.contains(&name) {
                     add(Violation::DuplicatePseudoHeader, lossy());
                     at(Violation::DuplicatePseudoHeader, index);
+                } else {
+                    pseudo.push(name);
                 }
-                pseudo.push(name);
             } else {
                 add(Violation::UnknownPseudoHeader, lossy());
                 at(Violation::UnknownPseudoHeader, index);
@@ -4695,8 +4709,9 @@ fn validate_request_with(
                 if singles.contains(&name) {
                     add(Violation::DuplicateSingleField, lossy());
                     at(Violation::DuplicateSingleField, index);
+                } else {
+                    singles.push(name);
                 }
-                singles.push(name);
             }
             let lower = name.to_ascii_lowercase();
             match &lower[..] {
@@ -4767,18 +4782,31 @@ fn validate_request_with(
             || (checks.method_token && (m.is_empty() || !m.iter().all(|&b| http1::is_tchar(b))))
     }) {
         add(Violation::InvalidMethod, ":method".into());
+        if let Some(i) = position(b":method") {
+            at(Violation::InvalidMethod, i);
+        }
     }
     let asterisk = checks.options_asterisk
         && method.as_deref() == Some(b"OPTIONS".as_slice())
         && field(b":path").as_deref() == Some(b"*".as_slice());
-    if checks.path_origin_form
-        && !is_connect
-        && !asterisk
-        && field(b":path").is_some_and(|p| {
-            !p.is_empty() && (p.first() != Some(&b'/') || p.iter().any(unsafe_byte))
-        })
-    {
+    let not_origin_form =
+        |p: &Bytes| !p.is_empty() && (p.first() != Some(&b'/') || p.iter().any(unsafe_byte));
+    // A CONNECT with :scheme and :path is judged as a request for that path by a server
+    // that parses it before it looks at the method.
+    let parsed_connect =
+        checks.connect_path_parsed && is_connect && has(b":scheme") && !has(b":protocol");
+    let wrong_path = if is_connect {
+        parsed_connect
+            && field(b":path")
+                .is_some_and(|p| !p.is_empty() && (not_origin_form(&p) || !uri_path_parses(&p)))
+    } else {
+        checks.path_origin_form && !asterisk && field(b":path").is_some_and(|p| not_origin_form(&p))
+    };
+    if wrong_path {
         add(Violation::InvalidPath, ":path".into());
+        if let Some(i) = position(b":path") {
+            at(Violation::InvalidPath, i);
+        }
     }
     let authority = field(b":authority");
     let host = field(b"host");
@@ -4791,6 +4819,9 @@ fn validate_request_with(
     };
     if authority.as_ref().is_some_and(wrong_byte) {
         add(Violation::InvalidAuthority, "authority".into());
+        if let Some(i) = position(b":authority") {
+            at(Violation::InvalidAuthority, i);
+        }
     }
     if host
         .as_ref()
@@ -4807,14 +4838,21 @@ fn validate_request_with(
         && scheme
             .as_deref()
             .is_some_and(|s| !s.is_empty() && !is_scheme(s));
-    if malformed {
-        add(Violation::MalformedScheme, ":scheme".into());
-    } else if checks.scheme_http_or_https
-        && !is_connect
-        && scheme
-            .is_some_and(|s| !s.eq_ignore_ascii_case(b"http") && !s.eq_ignore_ascii_case(b"https"))
-    {
-        add(Violation::InvalidScheme, ":scheme".into());
+    let wrong_scheme = if malformed {
+        Some(Violation::MalformedScheme)
+    } else {
+        (checks.scheme_http_or_https
+            && !is_connect
+            && scheme.is_some_and(|s| {
+                !s.eq_ignore_ascii_case(b"http") && !s.eq_ignore_ascii_case(b"https")
+            }))
+        .then_some(Violation::InvalidScheme)
+    };
+    if let Some(v) = wrong_scheme {
+        add(v, ":scheme".into());
+        if let Some(i) = position(b":scheme") {
+            at(v, i);
+        }
     }
     if checks.host_matches_authority
         && let (Some(a), Some(h)) = (&authority, &host)
@@ -4874,6 +4912,54 @@ impl Refinements<'_> {
     /// Whether the persona judges any form of CONNECT.
     fn connect_any(&self) -> bool {
         self.connect || self.connect_authority_form || self.connect_target || self.connect_partial
+    }
+}
+
+/// Whether the path of `target`, up to a query or fragment, reads as one: each `%` starts
+/// two hexadecimal digits other than `00`, and no `..` segment leads above the root once
+/// the escapes are decoded. Linear in the length of `target`.
+fn uri_path_parses(target: &[u8]) -> bool {
+    let end = target
+        .iter()
+        .position(|&b| matches!(b, b'?' | b'#'))
+        .unwrap_or(target.len());
+    let digit = |b: Option<&u8>| b.and_then(|&b| char::from(b).to_digit(16));
+    let mut bytes = target.iter().take(end);
+    // Segments are read as the bytes come, so nothing is allocated.
+    let (mut depth, mut dots, mut other) = (0usize, 0usize, false);
+    loop {
+        let next = match bytes.next() {
+            Some(b'%') => {
+                let (Some(high), Some(low)) = (digit(bytes.next()), digit(bytes.next())) else {
+                    return false;
+                };
+                match high * 16 + low {
+                    0 => return false,
+                    b if b == u32::from(b'/') => Some(b'/'),
+                    b if b == u32::from(b'.') => Some(b'.'),
+                    _ => Some(b'x'),
+                }
+            }
+            b => b.copied(),
+        };
+        match next {
+            Some(b'.') => dots = dots.saturating_add(1),
+            Some(b'/') | None => {
+                match (other, dots) {
+                    (false, 0 | 1) => {}
+                    (false, 2) => match depth.checked_sub(1) {
+                        Some(d) => depth = d,
+                        None => return false,
+                    },
+                    _ => depth = depth.saturating_add(1),
+                }
+                (dots, other) = (0, false);
+                if next.is_none() {
+                    return true;
+                }
+            }
+            Some(_) => other = true,
+        }
     }
 }
 
@@ -5017,6 +5103,101 @@ mod tests {
             f("content-length", "2"),
         ]);
         assert_eq!(k, vec![Violation::InvalidHeaderValue]);
+    }
+
+    /// The cost of repeated fields is that of reading them, not the product of how often
+    /// each of two names comes.
+    #[test]
+    fn repeated_fields_cost_no_more_than_their_number() {
+        const EACH: usize = 40_000;
+        let single = ["host".to_string(), "expect".to_string()];
+        let rules = Refinements {
+            single_fields: &single,
+            ..Refinements::default()
+        };
+        let mut fields = Vec::with_capacity(4 * EACH);
+        for (name, value) in [
+            (":method", "GET"),
+            (":path", "/"),
+            ("host", "a"),
+            ("expect", "b"),
+        ] {
+            fields.extend(std::iter::repeat_n(f(name, value), EACH));
+        }
+        let started = std::time::Instant::now();
+        let (problems, _) = validate_request_with(&fields, rules, &mut Vec::new());
+        let took = started.elapsed();
+        let found: Vec<Violation> = problems.iter().map(|(v, _)| *v).collect();
+        for v in [
+            Violation::DuplicatePseudoHeader,
+            Violation::DuplicateSingleField,
+        ] {
+            assert!(found.contains(&v), "{v:?} missing from {found:?}");
+        }
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    /// The same judgement the long way round: decode, then walk the segments.
+    fn parses_by_hand(target: &[u8]) -> bool {
+        let path = target
+            .split(|&b| matches!(b, b'?' | b'#'))
+            .next()
+            .unwrap_or_default();
+        let mut decoded = Vec::new();
+        let mut rest = path;
+        while let Some((&b, after)) = rest.split_first() {
+            rest = after;
+            if b != b'%' {
+                decoded.push(b);
+                continue;
+            }
+            let Some((hex, after)) = rest.split_at_checked(2) else {
+                return false;
+            };
+            rest = after;
+            let digits = std::str::from_utf8(hex).ok();
+            match digits.filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit())) {
+                Some(h) => match u8::from_str_radix(h, 16) {
+                    Ok(0) | Err(_) => return false,
+                    Ok(b) => decoded.push(b),
+                },
+                None => return false,
+            }
+        }
+        let mut depth = 0i64;
+        for segment in decoded.split(|&b| b == b'/') {
+            match segment {
+                b"" | b"." => {}
+                b".." => depth -= 1,
+                _ => depth += 1,
+            }
+            if depth < 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn connect_paths_of_any_bytes(
+            bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..64),
+            pieces in proptest::collection::vec(
+                proptest::sample::select(vec![
+                    "/", ".", "..", "%", "2e", "2E", "2f", "00", "a", "?", "#", "%2", "%%",
+                ]),
+                0..24,
+            ),
+        ) {
+            proptest::prop_assert_eq!(uri_path_parses(&bytes), parses_by_hand(&bytes));
+            let target = pieces.concat();
+            proptest::prop_assert_eq!(
+                uri_path_parses(target.as_bytes()),
+                parses_by_hand(target.as_bytes()),
+                "{}",
+                target
+            );
+        }
     }
 
     #[test]

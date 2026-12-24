@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
-use rsh_http2::frame::SettingId;
+use bytes::Bytes;
+use rsh_http2::frame::{self, Frame, FrameHeader, PREFACE, SettingId};
 use rsh_http2::hpack::{
     FieldRule, HpackEncoderPolicy, HuffmanPolicy, LiteralKind, SizeUpdatePolicy, TablePreference,
 };
@@ -19,7 +20,7 @@ use rsh_http2::persona::{
 };
 use rsh_http2::{ErrorCode, H2Persona, SettingEntry};
 
-use super::model::{Event, FrameRec, Observation, ProbeRecord};
+use super::model::{Act, Event, FrameRec, Observation, ProbeRecord, unpack_hex};
 use super::probes::{CONNECT_AUTHORITY_HOSTS, CONTROL_BYTES, single_fields};
 
 /// Why a value is not derived from a probe.
@@ -403,7 +404,11 @@ fn preface(c: &mut Ctx) -> Result<PrefacePolicy, String> {
 }
 
 /// A response field as one run showed it.
-struct Shown {
+struct Shown<'a> {
+    /// The probe the response answered.
+    probe: &'a str,
+    /// The dynamic table the server may use for that client (RFC 7541 default: 4096).
+    table: usize,
     name: String,
     value: String,
     literal: Option<LiteralKind>,
@@ -413,9 +418,42 @@ struct Shown {
     huff_value: bool,
 }
 
-fn shown(c: &Ctx) -> Vec<Shown> {
+/// The smallest dynamic table the client of a probe allowed: the default of 4096, or
+/// less where one of its SETTINGS says so.
+fn client_table(p: &ProbeRecord) -> usize {
+    let mut table = 4096;
+    for act in &p.script {
+        let Act::Send { hex, .. } = act else {
+            continue;
+        };
+        let Ok(data) = unpack_hex(hex) else {
+            continue;
+        };
+        let mut rest = data.strip_prefix(PREFACE.as_slice()).unwrap_or(&data);
+        while let Some(h) = FrameHeader::parse(rest) {
+            let end = 9 + h.length as usize;
+            let Some(payload) = rest.get(9..end) else {
+                break;
+            };
+            if let Ok(Frame::Settings { ack: false, params }) =
+                frame::decode_payload(&h, Bytes::copy_from_slice(payload))
+            {
+                for s in params {
+                    if s.id == SettingId::HEADER_TABLE_SIZE {
+                        table = table.min(s.value as usize);
+                    }
+                }
+            }
+            rest = rest.get(end..).unwrap_or_default();
+        }
+    }
+    table
+}
+
+fn shown<'a>(c: &Ctx<'a>) -> Vec<Shown<'a>> {
     let mut out = Vec::new();
-    for (_, events) in c.runs() {
+    for (probe, events) in c.runs() {
+        let table = client_table(probe);
         for f in frames(events).filter(|f| f.kind == "HEADERS") {
             for x in f.fields.iter().flatten() {
                 let literal = match x.repr.as_str() {
@@ -425,6 +463,8 @@ fn shown(c: &Ctx) -> Vec<Shown> {
                     _ => None,
                 };
                 out.push(Shown {
+                    probe: &probe.id,
+                    table,
                     name: x.name.clone(),
                     value: x.value.clone(),
                     literal,
@@ -444,7 +484,43 @@ fn fits_shorter(s: &str, huffman_used: bool) -> bool {
     huffman_used == (huffman::encoded_len(s.as_bytes()) < s.len())
 }
 
-fn hpack(c: &mut Ctx) -> HpackEncoderPolicy {
+/// The size a field takes in a dynamic table (RFC 7541 §4.1).
+fn entry_size(f: &Shown) -> usize {
+    f.name.len() + f.value.len() + 32
+}
+
+/// The share of the table, in percent, above which a server adds no field to it, from the
+/// probes of large fields. Absent: none of those fields was added, or every one was.
+fn entry_percent(fields: &[Shown]) -> Result<Option<u8>, String> {
+    let (mut least, mut most) = (0, usize::MAX);
+    let (mut added, mut left_out) = (false, false);
+    // The fields those probes are about: the others have representations of their own.
+    for f in fields.iter().filter(|f| {
+        f.probe.starts_with("fields-large")
+            && (f.name.starts_with("x-fill-") || f.name.starts_with("x-small-"))
+            && f.literal.is_some()
+    }) {
+        let (entry, table) = (entry_size(f), f.table.max(1));
+        if f.literal == Some(LiteralKind::IncrementalIndexing) {
+            added = true;
+            least = least.max((entry * 100).div_ceil(table));
+        } else {
+            left_out = true;
+            most = most.min((entry * 100 - 1) / table);
+        }
+    }
+    if !(added && left_out) {
+        return Ok(None);
+    }
+    if least > most {
+        return Err("fields-large: no one share of the table says which fields are added".into());
+    }
+    u8::try_from(least)
+        .map(Some)
+        .map_err(|_| "fields-large: a field above the table is added to it".into())
+}
+
+fn hpack(c: &mut Ctx) -> Result<HpackEncoderPolicy, String> {
     let fields = shown(c);
     let in_static = |n: &str| table::static_name(n.as_bytes()).is_some();
     let new_name_of_static = fields
@@ -474,11 +550,15 @@ fn hpack(c: &mut Ctx) -> HpackEncoderPolicy {
         },
     );
 
+    let percent = entry_percent(&fields)?;
+    // Too large for the table it was sent under: what the field's name gets is not seen.
+    let over = |f: &Shown| percent.is_some_and(|p| entry_size(f) * 100 > f.table * usize::from(p));
+
     // The default representation: what a server does with a field it has no rule for. It
     // is the usual one of most names (then of most fields): how often a probe happens to
     // bring one field says nothing about the others.
     let mut usual_of: BTreeMap<&str, (LiteralKind, usize)> = BTreeMap::new();
-    for f in &fields {
+    for f in fields.iter().filter(|f| !over(f)) {
         let Some(kind) = f.literal else { continue };
         if static_name || f.name_index.is_none() {
             let entry = usual_of.entry(f.name.as_str()).or_insert((kind, 0));
@@ -502,7 +582,7 @@ fn hpack(c: &mut Ctx) -> HpackEncoderPolicy {
     };
     c.note(
         "hpack.default_literal",
-        "the usual representation of most names of the response fields (with literal names, where the server has such)",
+        "the usual representation of most names of the response fields (with literal names, where the server has such); for a field name that no probe's response brought it is assumed",
     );
 
     // Huffman: the string rule that fits, then fields that are always raw although shorter.
@@ -547,22 +627,35 @@ fn hpack(c: &mut Ctx) -> HpackEncoderPolicy {
     for name in names {
         let of: Vec<&Shown> = fields
             .iter()
-            .filter(|f| f.name == name && f.literal.is_some())
+            .filter(|f| f.name == name && f.literal.is_some() && !over(f))
             .collect();
         if of.is_empty() {
             continue;
         }
+        // A name whose values are never indexed up to a length and not beyond it.
+        let never = |f: &&&Shown| f.literal == Some(LiteralKind::NeverIndexed);
+        let longest_never = of.iter().filter(never).map(|f| f.value.len()).max();
+        let shortest_other = of.iter().filter(|f| !never(f)).map(|f| f.value.len()).min();
+        let never_indexed_below = match (longest_never, shortest_other) {
+            (Some(never), Some(other)) if never < other => u32::try_from(other).ok(),
+            _ => None,
+        };
+        let long: Vec<&Shown> = of
+            .iter()
+            .copied()
+            .filter(|f| never_indexed_below.is_none_or(|n| f.value.len() >= n as usize))
+            .collect();
         let kinds: BTreeSet<u8> = of
             .iter()
             .filter_map(|f| f.literal)
             .map(|k| k as u8)
             .collect();
         // Several representations happen when the table is too small: take the usual one.
-        let usual = of
+        let usual = long
             .iter()
             .filter_map(|f| f.literal)
             .find(|k| *k == LiteralKind::IncrementalIndexing)
-            .or_else(|| of.first().and_then(|f| f.literal));
+            .or_else(|| long.first().and_then(|f| f.literal));
         let referenced = of.iter().any(|f| f.name_index.is_some());
         let never_huffman = name != "date"
             && of.iter().any(|f| !f.huff_value)
@@ -571,7 +664,11 @@ fn hpack(c: &mut Ctx) -> HpackEncoderPolicy {
         let literal = usual.filter(|k| *k != default_literal);
         let name_ref = (in_static(name) && referenced != static_name).then_some(referenced);
         let huffman = never_huffman.then_some(HuffmanPolicy::Never);
-        if literal.is_some() || name_ref.is_some() || huffman.is_some() {
+        if literal.is_some()
+            || name_ref.is_some()
+            || huffman.is_some()
+            || never_indexed_below.is_some()
+        {
             c.note(
                 &format!("hpack.rules.{name}"),
                 format!(
@@ -586,6 +683,7 @@ fn hpack(c: &mut Ctx) -> HpackEncoderPolicy {
                 huffman,
                 indexed: None,
                 name_ref,
+                never_indexed_below,
             });
         }
     }
@@ -634,13 +732,24 @@ fn hpack(c: &mut Ctx) -> HpackEncoderPolicy {
             "no entry is ever reused, so the engine keeps no table"
         },
     );
+    c.note(
+        "hpack.max_entry_percent",
+        match percent {
+            Some(p) => format!(
+                "fields-large, fields-large-table-1000, fields-large-table-65536: entries of up to {p}% of the table in use are added to it, larger ones are not"
+            ),
+            None => "fields-large, fields-large-table-1000: no field of theirs is treated differently for its size".to_string(),
+        },
+    );
     // An entry larger than a whole table that is still sent for indexing.
     let large_indexed = fields.iter().any(|f| {
         f.literal == Some(LiteralKind::IncrementalIndexing) && f.name.len() + f.value.len() > 4064
     });
     c.note(
         "hpack.max_entry_size",
-        if large_indexed {
+        if percent.is_some() {
+            "no bound of its own beside hpack.max_entry_percent"
+        } else if large_indexed {
             "redirect-long-query: a field larger than 4096 bytes is sent with incremental indexing: no bound"
         } else {
             "assumed: no response field larger than a table is sent with incremental indexing"
@@ -651,7 +760,7 @@ fn hpack(c: &mut Ctx) -> HpackEncoderPolicy {
         "static entries are never also in the dynamic table here",
     );
     c.assume("hpack.dynamic_name", "follows dynamic_exact");
-    HpackEncoderPolicy {
+    Ok(HpackEncoderPolicy {
         max_table_size: if dynamic { 4096 } else { 0 },
         size_update,
         huffman: huffman_policy,
@@ -661,10 +770,15 @@ fn hpack(c: &mut Ctx) -> HpackEncoderPolicy {
         dynamic_exact: dynamic,
         dynamic_name: dynamic,
         prefer: TablePreference::Static,
-        max_entry_size: if large_indexed { u32::MAX } else { 4096 },
+        max_entry_size: if large_indexed || percent.is_some() {
+            u32::MAX
+        } else {
+            4096
+        },
         unindexed_when_too_large,
+        max_entry_percent: percent,
         rules,
-    }
+    })
 }
 
 fn response_headers(c: &mut Ctx, refused: &BTreeSet<String>) -> ResponseHeaderPolicy {
@@ -1872,6 +1986,8 @@ fn request_checks(c: &mut Ctx) -> RequestChecks {
         host_matches_authority: refused("host-differs"),
         scheme_http_or_https: refused("scheme-ftp"),
         name_bytes,
+        connect_path_parsed: status_of("connect-path-percent").is_some()
+            && status_of("connect-path-percent") != status_of("connect-scheme-path"),
     };
     c.note(
         "request_checks.method_uppercase",
@@ -1886,6 +2002,10 @@ fn request_checks(c: &mut Ctx) -> RequestChecks {
     c.note("request_checks.scheme_http_or_https", "scheme-ftp");
     c.note("request_checks.value_no_controls", "value-control-bytes");
     c.note("request_checks.authority_no_userinfo", "authority-userinfo");
+    c.note(
+        "request_checks.connect_path_parsed",
+        "connect-path-percent against connect-scheme-path (where both are reset, a path that is not one shows nothing)",
+    );
     checks
 }
 
@@ -2336,7 +2456,7 @@ pub fn compile(label: &str, obs: &Observation) -> Result<Compiled, String> {
         .find(|s| s.id == SettingId::MAX_CONCURRENT_STREAMS)
         .map_or(100, |s| s.value);
     let goaway = goaway(&mut c, advertised);
-    let hpack = hpack(&mut c);
+    let hpack = hpack(&mut c)?;
     let max_frame = preface
         .settings
         .iter()

@@ -157,6 +157,7 @@ pub fn client_policy() -> HpackEncoderPolicy {
         prefer: TablePreference::Static,
         max_entry_size: 4096,
         unindexed_when_too_large: false,
+        max_entry_percent: None,
         rules: vec![],
     }
 }

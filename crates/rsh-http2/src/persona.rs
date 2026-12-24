@@ -109,6 +109,11 @@ pub struct RequestChecks {
     /// request is served.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name_bytes: Option<ByteSet>,
+    /// The `:path` of a CONNECT without `:protocol` that also has `:scheme` is read as a
+    /// URI path: besides what `path_origin_form` refuses, a `%` that does not start two
+    /// hexadecimal digits, `%00` and a `..` leading above the root
+    /// ([`Violation::InvalidPath`]). A query is not looked at.
+    pub connect_path_parsed: bool,
 }
 
 /// A set of byte values, written as a list of hexadecimal bytes and inclusive ranges
@@ -1438,6 +1443,13 @@ impl H2Persona {
         }
         if let Some(p) = &self.push {
             p.validate()?;
+        }
+        if self
+            .hpack
+            .max_entry_percent
+            .is_some_and(|p| !(1..=100).contains(&p))
+        {
+            return Err("hpack.max_entry_percent must be between 1 and 100".into());
         }
         for (name, v) in [
             ("limits.max_header_field_bytes", l.max_header_field_bytes),

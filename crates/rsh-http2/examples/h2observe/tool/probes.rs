@@ -1837,7 +1837,178 @@ pub fn probes(authority: &str) -> Vec<Probe> {
     connect_probes(&mut p, &b, authority);
     request_value_probes(&mut p, &b, authority);
     slow_input_probes(&mut p, &b);
+    field_probes(&mut p, &b);
+    together_probes(&mut p, &b);
     p
+}
+
+/// Locations of a copy of the reference that adds response fields to a static file (see
+/// `source.yaml`): common fields of applications, other values under the same names, and
+/// fields around three quarters of the dynamic table's size.
+pub const FIELDS_COMMON: &str = "/fields/common";
+pub const FIELDS_OTHER: &str = "/fields/other";
+pub const FIELDS_LARGE: &str = "/fields/large";
+pub const FIELDS_SMALL: &str = "/fields/small";
+
+/// How a server writes fields its static files do not have, and large ones.
+fn field_probes(p: &mut Vec<Probe>, b: &dyn Fn() -> B) {
+    p.push(
+        b().open()
+            .do_get(1, FIELDS_COMMON)
+            .do_get(3, FIELDS_COMMON)
+            .do_get(5, FIELDS_OTHER)
+            .done(
+                "fields-common",
+                "the fields an application adds, twice, then other values under some names",
+            ),
+    );
+    p.push(
+        b().open()
+            .do_get(1, FIELDS_LARGE)
+            .do_get(3, FIELDS_LARGE)
+            .done(
+                "fields-large",
+                "entries of 3072, 3073 and 3500 bytes, twice, in a table of 4096",
+            ),
+    );
+    for (id, what, table, path) in [
+        (
+            "fields-large-table-1000",
+            "entries of 750 and 751 bytes, twice, in a table of 1000",
+            1000,
+            FIELDS_SMALL,
+        ),
+        (
+            "fields-large-table-65536",
+            "the large entries for a client that allows a table of 65536",
+            65_536,
+            FIELDS_LARGE,
+        ),
+    ] {
+        p.push(
+            b().open_with(&[(SettingId::HEADER_TABLE_SIZE, table)], None)
+                .do_get(1, path)
+                .do_get(3, path)
+                .done(id, what),
+        );
+    }
+}
+
+/// A request, what needs an answer and the client's GOAWAY in one write, and a first fault
+/// before an empty value.
+fn together_probes(p: &mut Vec<Probe>, b: &dyn Fn() -> B) {
+    let x = b();
+    let mut first = PREFACE.to_vec();
+    first.extend(settings_frame(&[]));
+    first.extend(x.get(1, "/robots.txt"));
+    first.extend(goaway(0, ErrorCode::NO_ERROR));
+    p.push(
+        x.send("preface, SETTINGS, GET, GOAWAY", first)
+            .closed()
+            .done(
+                "goaway-with-first-request",
+                "a request and GOAWAY in the write of the preface",
+            ),
+    );
+    let x = b().open();
+    let mut all = ping(0x72);
+    all.extend(x.get(1, "/robots.txt"));
+    all.extend(goaway(0, ErrorCode::NO_ERROR));
+    p.push(x.send("PING, GET, GOAWAY", all).closed().done(
+        "goaway-with-ping-request",
+        "a PING, a request and GOAWAY in one write",
+    ));
+    // What follows, in the same write, something after which the server ends the connection.
+    let x = b().open();
+    let mut all = goaway(0, ErrorCode::NO_ERROR);
+    all.extend(ping(0x73));
+    all.extend(settings_frame(&[]));
+    p.push(
+        x.send("GOAWAY, PING, SETTINGS", all)
+            .wait(pong_of(0x73), 3_000)
+            .quiet(300)
+            .done(
+                "goaway-then-ping",
+                "a PING and SETTINGS behind the client's GOAWAY",
+            ),
+    );
+    let x = b().open();
+    let mut block = vec![0x02, 0x00, 0x87, 0x84];
+    block.extend(literal_field(b":authority", x.authority.as_bytes()));
+    block.extend(literal_field(b"x-after", b"1"));
+    let mut all = headers_frame(1, &block, true);
+    all.extend(ping(0x74));
+    all.extend(settings_frame(&[]));
+    p.push(
+        x.send("HEADERS, PING, SETTINGS", all)
+            .wait(pong_of(0x74), 3_000)
+            .quiet(300)
+            .done(
+                "empty-method-then-ping",
+                "a PING and SETTINGS behind a request with an empty :method",
+            ),
+    );
+    // `:method`, `:scheme`, `:authority`, `:path`, each written out, then a new literal name.
+    // The first fault is at the field named; the empty value comes after it.
+    let written = |index: u8, value: &[u8]| {
+        let mut out = vec![index, value.len() as u8];
+        out.extend_from_slice(value);
+        out
+    };
+    // Static table names (RFC 7541 Appendix A).
+    let (method, path, authority_name) = (2u8, 4u8, 1u8);
+    let https = vec![0x87];
+    let slash = vec![0x84];
+    for (id, what, fields) in [
+        (
+            "fault-method-then-empty-authority",
+            "a method in lowercase, then an empty :authority",
+            [
+                written(method, b"get"),
+                https.clone(),
+                written(authority_name, b""),
+                slash.clone(),
+            ],
+        ),
+        (
+            "fault-path-then-empty-authority",
+            "a relative :path, then an empty :authority",
+            [
+                written(method, b"GET"),
+                written(path, b"robots.txt"),
+                written(authority_name, b""),
+                https.clone(),
+            ],
+        ),
+        (
+            "fault-scheme-then-empty-authority",
+            "a :scheme that is none, then an empty :authority",
+            [
+                vec![0x82],
+                written(6, b"ht!p"),
+                written(authority_name, b""),
+                slash.clone(),
+            ],
+        ),
+        (
+            "fault-authority-then-empty-path",
+            "an :authority with a space, then an empty :path",
+            [
+                vec![0x82],
+                written(authority_name, b"a b"),
+                https.clone(),
+                written(path, b""),
+            ],
+        ),
+    ] {
+        let x = b().open();
+        let mut block = fields.concat();
+        block.extend(literal_field(b"x-after", b"1"));
+        p.push(
+            x.probe_then_ping("HEADERS", headers_frame(1, &block, true))
+                .done(id, what),
+        );
+    }
 }
 
 /// A PING of three bytes: a connection error that every server must raise.
@@ -2083,7 +2254,56 @@ fn connect_probes(p: &mut Vec<Probe>, b: &dyn Fn() -> B, authority: &str) {
         "CONNECT with :path",
         &[method, port, path],
     ));
+    for (id, what, value) in CONNECT_PATHS {
+        p.push(connect(id, what, &[method, scheme, name, (":path", value)]));
+    }
 }
+
+/// CONNECT with :scheme and a :path that is not a path, or an unusual one: probe, what it
+/// is, `:path`.
+pub const CONNECT_PATHS: [(&str, &str, &str); 9] = [
+    ("connect-path-percent", "CONNECT with a :path of `/%`", "/%"),
+    (
+        "connect-path-percent-letters",
+        "CONNECT with a :path of `/%zz`",
+        "/%zz",
+    ),
+    (
+        "connect-path-percent-valid",
+        "CONNECT with a :path of `/%41`",
+        "/%41",
+    ),
+    (
+        "connect-path-percent-zero",
+        "CONNECT with a :path of `/%00`",
+        "/%00",
+    ),
+    (
+        "connect-path-space",
+        "CONNECT with a space in :path",
+        "/a b",
+    ),
+    (
+        "connect-path-above-root",
+        "CONNECT with a :path of `/..`",
+        "/..",
+    ),
+    (
+        "connect-path-below-root",
+        "CONNECT with a :path of `/a/..`",
+        "/a/..",
+    ),
+    (
+        "connect-path-escaped-dots",
+        "CONNECT with a :path of `/%2e%2e`",
+        "/%2e%2e",
+    ),
+    (
+        "connect-path-query-percent",
+        "CONNECT with a `%` that is no escape in the query",
+        "/?%",
+    ),
+];
 
 /// Fields a request may hold once, and values some servers refuse.
 fn request_value_probes(p: &mut Vec<Probe>, b: &dyn Fn() -> B, authority: &str) {

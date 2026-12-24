@@ -16,6 +16,7 @@ use common::*;
 use proptest::prelude::*;
 use rsh_base::{BoxFuture, ConnInfo, TestEnv};
 use rsh_http2::frame::{self, Frame, FrameHeader, PREFACE, SettingEntry, SettingId, flags, kind};
+use rsh_http2::persona::ClientGoawayReaction;
 use rsh_http2::{
     ErrorCode, H2Handler, H2Persona, H2Request, H2Summary, LastStreamPolicy, Reaction, Response,
     ResponsePlan, Violation, serve_connection,
@@ -558,6 +559,212 @@ async fn an_empty_value_and_a_later_new_name_bring_a_goaway() {
         let frames = c.frames_until(|f| f.header.kind == kind::PING).await;
         assert_eq!(goaway_of(&frames).is_some(), goaway, "value {value:?}");
         drop(task);
+    }
+}
+
+#[tokio::test]
+async fn an_earlier_fault_is_the_first_one_whatever_comes_empty_after_it() {
+    let p = persona_with(|p| {
+        p.request_checks.method_token = true;
+        p.request_checks.path_origin_form = true;
+        p.request_checks.scheme_http_or_https = true;
+        p.request_checks.authority_token = true;
+        let listed = Reaction::Respond {
+            status: 400,
+            headers: Vec::new(),
+            body: "no".into(),
+            goaway_on_later_literal_names: Some(ErrorCode::PROTOCOL_ERROR),
+        };
+        for v in [
+            Violation::EmptyPseudoHeader,
+            Violation::InvalidMethod,
+            Violation::InvalidPath,
+            Violation::InvalidScheme,
+            Violation::InvalidAuthority,
+        ] {
+            p.errors.reactions.insert(v, listed.clone());
+        }
+    });
+    let method = (":method", "GET");
+    let scheme = (":scheme", "http");
+    let authority = (":authority", "decoy.test");
+    let path = (":path", "/");
+    let empty_authority = (":authority", "");
+    let after = ("x-after", "1");
+    for (fields, goaway) in [
+        // The empty value is the first fault.
+        (vec![method, scheme, empty_authority, path, after], true),
+        (
+            vec![(":method", "g t"), scheme, empty_authority, path, after],
+            false,
+        ),
+        (
+            vec![method, (":path", "a"), empty_authority, scheme, after],
+            false,
+        ),
+        (
+            vec![method, (":scheme", "ftp"), empty_authority, path, after],
+            false,
+        ),
+        (
+            vec![method, (":authority", "a b"), scheme, (":path", ""), after],
+            false,
+        ),
+        (vec![method, authority, scheme, (":path", ""), after], true),
+    ] {
+        let (mut c, task) = start(p.clone(), TestHandler::hello());
+        c.handshake().await;
+        settled(&mut c).await;
+        c.send(&headers(1, &fields)).await;
+        c.frames_until(ended(1)).await;
+        c.send(&raw_frame(kind::PING, 0, 0, b"12345678")).await;
+        let frames = c.frames_until(|f| f.header.kind == kind::PING).await;
+        assert_eq!(goaway_of(&frames).is_some(), goaway, "{fields:?}");
+        drop(task);
+    }
+}
+
+/// The kinds of the acknowledgements among `frames`.
+fn acknowledgements(frames: &[RawFrame]) -> Vec<u8> {
+    frames
+        .iter()
+        .filter(|f| {
+            matches!(f.header.kind, kind::PING | kind::SETTINGS) && f.header.flags & flags::ACK != 0
+        })
+        .map(|f| f.header.kind)
+        .collect()
+}
+
+fn ping_and_settings() -> Vec<u8> {
+    let mut b = BytesMut::from(&raw_frame(kind::PING, 0, 0, b"12345678")[..]);
+    frame::encode_settings(&mut b, false, &[]);
+    b.to_vec()
+}
+
+fn goaway_frame() -> Vec<u8> {
+    raw_frame(kind::GOAWAY, 0, 0, &[0; 8])
+}
+
+#[tokio::test]
+async fn nothing_is_acknowledged_after_a_goaway_that_ends_the_connection() {
+    let p = persona_with(|p| {
+        p.data.respond_inline = true;
+        p.goaway.on_client_goaway = ClientGoawayReaction::ReplyWhenIdle {
+            code: ErrorCode::NO_ERROR,
+            debug: String::new(),
+        };
+        p.errors.reactions.insert(
+            Violation::UppercaseHeaderName,
+            Reaction::Respond {
+                status: 400,
+                headers: Vec::new(),
+                body: "no".into(),
+                goaway_on_later_literal_names: Some(ErrorCode::PROTOCOL_ERROR),
+            },
+        );
+    });
+    // The engine's own GOAWAY after an answer, and its reply to the client's.
+    for (first, code) in [
+        (
+            headers(1, &get_with(&[("Ab", ""), ("x-after", "1")])),
+            ErrorCode::PROTOCOL_ERROR,
+        ),
+        (goaway_frame(), ErrorCode::NO_ERROR),
+    ] {
+        let (mut c, task) = start(p.clone(), TestHandler::hello());
+        c.handshake().await;
+        settled(&mut c).await;
+        let mut write = first;
+        write.extend(ping_and_settings());
+        c.send(&write).await;
+        let frames = c.frames_until_close().await;
+        assert_eq!(goaway_of(&frames).map(|g| g.1), Some(code));
+        assert_eq!(acknowledgements(&frames), Vec::<u8>::new(), "{code:?}");
+        task.await.expect("join");
+    }
+    // Without a GOAWAY both are acknowledged.
+    let (mut c, task) = start(p, TestHandler::hello());
+    c.handshake().await;
+    settled(&mut c).await;
+    c.send(&ping_and_settings()).await;
+    let frames = c
+        .frames_until(|f| f.header.kind == kind::SETTINGS && f.header.flags & flags::ACK != 0)
+        .await;
+    assert_eq!(acknowledgements(&frames), [kind::PING, kind::SETTINGS]);
+    drop(task);
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_before_any_response_gets_nothing_queued() {
+    for discard in [false, true] {
+        let p = persona_with(|p| {
+            p.data.respond_inline = false;
+            p.errors.discard_queued_frames = discard;
+            p.goaway.on_client_goaway = ClientGoawayReaction::ReplyWhenIdle {
+                code: ErrorCode::NO_ERROR,
+                debug: String::new(),
+            };
+        });
+        let (mut c, task) = start(p, TestHandler::hello());
+        c.handshake().await;
+        settled(&mut c).await;
+        let mut write = ping_and_settings();
+        write.extend(headers(1, &GET));
+        write.extend(goaway_frame());
+        c.send(&write).await;
+        let frames = c.frames_until_close().await;
+        let expected: &[u8] = if discard {
+            &[]
+        } else {
+            &[kind::PING, kind::SETTINGS]
+        };
+        assert_eq!(acknowledgements(&frames), expected, "discard {discard}");
+        assert_eq!(goaway_of(&frames), None);
+        task.await.expect("join");
+    }
+}
+
+#[tokio::test]
+async fn the_path_of_a_connect_is_read_where_the_persona_says_so() {
+    for parsed in [false, true] {
+        let p = persona_with(|p| {
+            p.request_checks.connect_path_parsed = parsed;
+            p.errors
+                .reactions
+                .insert(Violation::ConnectWithTarget, respond(405, "target"));
+            p.errors
+                .reactions
+                .insert(Violation::InvalidPath, respond(400, "path"));
+        });
+        for (path, is_one) in [
+            ("/", true),
+            ("/%41", true),
+            ("/a/..", true),
+            ("/a/b/../..", true),
+            ("/?%", true),
+            ("/...", true),
+            ("/%", false),
+            ("/%4", false),
+            ("/%zz", false),
+            ("/%00", false),
+            ("/a b", false),
+            ("a", false),
+            ("/..", false),
+            ("/a/../..", false),
+            ("/%2e%2e", false),
+            ("/.%2E/", false),
+            ("/a%2f../..", false),
+        ] {
+            let fields = [
+                (":method", "CONNECT"),
+                (":scheme", "https"),
+                (":authority", "a.test"),
+                (":path", path),
+            ];
+            let got = outcome(p.clone(), &fields).await.expect("a response").0;
+            let want = if parsed && !is_one { "400" } else { "405" };
+            assert_eq!(got, want, "{path} {parsed}");
+        }
     }
 }
 

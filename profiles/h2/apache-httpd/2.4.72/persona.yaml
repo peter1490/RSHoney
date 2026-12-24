@@ -25,24 +25,64 @@ hpack:
   dynamic_exact: true
   dynamic_name: true
   prefer: static
-  max_entry_size: 4096
+  max_entry_size: 4294967295
   unindexed_when_too_large: true
+  max_entry_percent: 75
   rules:
+  - name: age
+    literal: without_indexing
+    huffman: null
+    indexed: null
+    name_ref: null
+    never_indexed_below: null
+  - name: authorization
+    literal: never_indexed
+    huffman: null
+    indexed: null
+    name_ref: null
+    never_indexed_below: null
   - name: content-length
     literal: without_indexing
     huffman: null
     indexed: null
     name_ref: null
+    never_indexed_below: null
+  - name: cookie
+    literal: null
+    huffman: null
+    indexed: null
+    name_ref: null
+    never_indexed_below: 20
   - name: etag
     literal: without_indexing
     huffman: null
     indexed: null
     name_ref: null
+    never_indexed_below: null
+  - name: if-modified-since
+    literal: without_indexing
+    huffman: null
+    indexed: null
+    name_ref: null
+    never_indexed_below: null
+  - name: if-none-match
+    literal: without_indexing
+    huffman: null
+    indexed: null
+    name_ref: null
+    never_indexed_below: null
   - name: location
     literal: without_indexing
     huffman: null
     indexed: null
     name_ref: null
+    never_indexed_below: null
+  - name: set-cookie
+    literal: without_indexing
+    huffman: null
+    indexed: null
+    name_ref: null
+    never_indexed_below: null
 response_headers:
   pseudo_placement: first
   name_case: lowercase
@@ -590,6 +630,7 @@ request_checks:
   value_no_controls: true
   host_matches_authority: false
   scheme_http_or_https: true
+  connect_path_parsed: false
 single_value_fields:
 - host
 - content-length

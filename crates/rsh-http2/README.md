@@ -117,12 +117,14 @@ Options a capture showed to be needed:
 | Field | Values | Drives |
 |---|---|---|
 | `decoder` | `allow_long_huffman_padding`, `allow_late_size_update` | where the HPACK decoder is more lenient than RFC 7541 |
-| `request_checks` | `method_uppercase`, `method_token`, `path_origin_form`, `options_asterisk`, `require_authority`, `authority_token` (also an empty host), `authority_no_userinfo`, `value_no_controls` (bytes below 0x20 but tab, and 0x7f), `host_matches_authority`, `scheme_http_or_https` (any case) | request values some servers refuse (violations `invalid_method`, `invalid_path`, `missing_authority`, `invalid_authority`, `invalid_header_value`, `host_mismatch`, `invalid_scheme`); a CONNECT is not checked for its path or scheme |
+| `request_checks` | `method_uppercase`, `method_token`, `path_origin_form`, `options_asterisk`, `require_authority`, `authority_token` (also an empty host), `authority_no_userinfo`, `value_no_controls` (bytes below 0x20 but tab, and 0x7f), `host_matches_authority`, `scheme_http_or_https` (any case), `connect_path_parsed` (the `:path` of a CONNECT with `:scheme` is read as a URI path: a bad `%` escape, `%00` or `..` above the root is `invalid_path`, the query is not read) | request values some servers refuse (violations `invalid_method`, `invalid_path`, `missing_authority`, `invalid_authority`, `invalid_header_value`, `host_mismatch`, `invalid_scheme`); a CONNECT is not checked for its scheme, and for its path only with `connect_path_parsed` |
 | `single_value_fields` | lowercase names | request fields a server takes once only (violation `duplicate_single_field`) |
 | `preface.join_pending_input` | bool | client bytes already received are read before the preface is written, so the preface and the answers leave in one write |
 | `preface.reject_mismatch` | bool | over TLS, bytes that are not the client preface are a bad preface at once, not an HTTP/1 request |
 | `preface.split_early_response` | bool | the response to a request that arrived with the client preface has HEADERS and DATA in separate writes |
 | `hpack.size_update: on_peer_setting`, `hpack.unindexed_when_too_large` | | when the table size update is sent; how a field larger than the table is written |
+| `hpack.max_entry_percent` | 1 to 100 | a response field whose table entry (name + value + 32) is larger than this share of the current dynamic table is written without indexing |
+| `hpack.rules[].never_indexed_below` | bytes | a value of the field shorter than this is written never indexed |
 | `response_headers.last_fields` | names | fields written after all others, whatever order the handler gave (not on the engine's own refusals) |
 | `data.respond_inline` | bool | a response ready at once is written before the next client frame is read |
 | `data.read_buffers` | `buffer`, `count` | DATA frames bounded by the buffers a server reads a file into |
@@ -136,7 +138,7 @@ Options a capture showed to be needed:
 | `errors.overrides[]` | `violation`, `frame?`, `setting?`, `reaction` | a reaction for one frame type or setting (texts differ between frames) |
 | `errors.abrupt_close[]` | violations | the close that follows drops the transport without shutting it down |
 | `errors.abrupt_close_when_held` | bool | the same for any violation that ends the connection while a response waits for window, or after the client reset one that was not all written |
-| `errors.discard_queued_frames` | bool | a connection error drops what is queued and not yet written: only the server preface and the GOAWAY go out |
+| `errors.discard_queued_frames` | bool | a connection error drops what is queued and not yet written: only the server preface and the GOAWAY go out. The same for a client GOAWAY under `reply_when_idle` while no request is answered yet |
 | `errors.goaway_apart_from_response` | bool | the GOAWAY has a transport write of its own when a response ended in the unwritten output |
 | reaction `goaway.followed_by` | error code | a second GOAWAY, last stream 0, in its own write |
 | reaction `refuse_streams` | | every further stream is refused, until `limits.max_refused_streams` ends the connection |
@@ -203,7 +205,10 @@ where it prescribes nothing), `goaway{code, debug}`, `rst_stream{code}` (GOAWAY 
 when no stream is concerned), `close`, `ignore` (drop the offending frame; still counted for
 flow control and HPACK), `deliver` (request-level violations: hand the request to the handler
 with the anomaly listed), `respond` and `refuse_streams` (above). Fatal conditions (HPACK state lost, framing lost, timeouts) close
-the connection after a non-terminal reaction.
+the connection after a non-terminal reaction. After a GOAWAY that ends the connection (the
+reply to the client's while no stream is open, or that of
+`respond.goaway_on_later_literal_names`) no PING or SETTINGS still being read is
+acknowledged, as with the references.
 
 Captured personas are in `profiles/h2/` (next section). Example personas for tests:
 `tests/fixtures/illustrative-alpha.yaml`, `illustrative-beta.yaml`; **both are UNVERIFIED —
@@ -214,14 +219,16 @@ written for tests, not captured from any product.**
 `examples/h2observe` is a frame-level client over TLS with ALPN `h2`, built on this crate's
 codec. A probe is a script of writes and waits; what the server does is recorded per TLS
 record: frames, SETTINGS in order, each header field with its HPACK representation, index
-and Huffman use, DATA sizes, how and when the connection ends. There are 272 probes:
+and Huffman use, DATA sizes, how and when the connection ends. There are 293 probes:
 connection start, request and response forms (GET, HEAD, 404, 304, ranges, POST), header
 encoding and the dynamic table, flow control, PING, PRIORITY, one probe per protocol error,
 field-name bytes, limits (streams, header list, stream ids, rapid reset in one burst, in
 batches and one at a time, floods), push, uploads that an application behind a proxy reads,
 connection errors behind queued output and behind held responses, the forms of CONNECT,
 fields sent twice, empty values, schemes and control bytes, slow input, idle (also with
-PINGs) and graceful close. A probe runs three times, those added later five (the slow ones
+PINGs) and graceful close, how response fields are written (by name, value and size), a
+GOAWAY in the write of its request, a fault before an empty field value and the `:path` of a
+CONNECT. A probe runs three times, those added later five (the slow ones
 three), the floods ten; runs that differ are kept as variants.
 
 ```
@@ -238,16 +245,17 @@ cargo run --example h2observe -- check $H [--only ids] [--show]    # check.json
 The site is `lab/refs/_shared/personas/northwind/site` plus the files `site` writes, all with
 one mtime. The two `post-proxied` probes need a location `/app/` that passes the request to
 an application (see `source.yaml`); against a server without one they record its answer to
-that path. A profile directory holds `source.yaml` (reference, image digest, dates),
+that path. The `fields-*` probes likewise need four locations under `/fields/` that add
+response fields. A profile directory holds `source.yaml` (reference, image digest, dates),
 `observation.json`, `persona.yaml`, `provenance.json` (for every value, the probes it was
 read from, or `assumed: ...`) and `check.json` (the persona served by this engine and
 observed by the same tool: what differs).
 
 | Profile | Reference | Probes that differ |
 |---|---|---|
-| `profiles/h2/nginx/1.30.9` | `nginx:1.30.9-alpine`, TLS port | 3 of 272 |
-| `profiles/h2/nginx/1.28.3` | `nginx:1.28.3-alpine`, TLS port | 3 of 272 |
-| `profiles/h2/apache-httpd/2.4.72` | `httpd:2.4.72-alpine`, TLS port, `mod_http2` enabled | 6 of 272 |
+| `profiles/h2/nginx/1.30.9` | `nginx:1.30.9-alpine`, TLS port | 4 of 293 |
+| `profiles/h2/nginx/1.28.3` | `nginx:1.28.3-alpine`, TLS port | 4 of 293 |
+| `profiles/h2/apache-httpd/2.4.72` | `httpd:2.4.72-alpine`, TLS port, `mod_http2` enabled | 7 of 293 |
 
 The Apache reference of the lab does not offer `h2` and its TLS persona offers `http/1.1`
 only: the Apache persona is for a deployment that enables HTTP/2, not for a replica of that
@@ -291,7 +299,8 @@ the engine writes it.
   capture. Of the 28 probes added later, 21 (all but the floods, two of the bursts and the
   timeouts) were observed a second time: all behaved as before on both nginx,
   and 20 on Apache (the increment returned for a proxied upload was 40000 instead of 32768,
-  which one of ten runs also showed).
+  which one of ten runs also showed). The 21 probes added last were observed a second time
+  (one run each): all behaved as before on the three references.
 * `tests/observed_limits.rs` and `tests/observed_faults.rs` pin the behaviours the captures
   added to the engine with a fixture persona.
 * About 200 further variations of the probes of connection errors, CONNECT, fields sent
@@ -320,7 +329,8 @@ the engine writes it.
 * Limits under abuse: rapid reset, CONTINUATION, SETTINGS, PING, PRIORITY, WINDOW_UPDATE,
   empty-frame and provoked-reset floods, resets of an already closed stream (rate-limited by
   `limits.reset_flood`) and repeated GOAWAYs (events capped at
-  `limits.max_telemetry_items`; `H2Summary::client_goaways` counts them all), frames and
+  `limits.max_telemetry_items`; `H2Summary::client_goaways` counts them all), 160 000
+  repeated fields (the checks cost in proportion to the number of fields), frames and
   lingering input that are always ready against
   `lifetime_ms`, a header block of 16 000 table references, a window
   that stays closed (`tests/hostile.rs`, `tests/behaviour.rs`, proptest).
@@ -348,6 +358,14 @@ the engine writes it.
 * Not observed at all: cleartext h2c, anything with the client's `ENABLE_CONNECT_PROTOCOL`,
   server push (none of the three pushed in these configurations), CGI, and anything proxied
   but the upload probes.
+* How a response field is written was observed only for the names the probes' responses
+  brought (`hpack.rules`, and `hpack.default_literal` in `provenance.json`). Any other name
+  is written by the persona's default (Apache: added to the table; nginx: not added), which
+  is assumed. That the value's length matters was probed for `cookie` only (19 and 20
+  bytes), beside the share of the table (Apache: 3072 and 3073 bytes of 4096, 750 and 751 of
+  1000).
+* `connect_path_parsed` comes from nine paths on nginx. That an encoded slash (`%2f`)
+  separates segments and that empty segments are merged before `..` is counted is assumed.
 * The response a persona is served with comes from the handler. The status and fields of an
   application's answers (which resources exist, their headers, `range` and conditional
   handling) are the HTTP profile's business, not this persona's.
@@ -380,8 +398,35 @@ the engine writes it.
 * Apache drops what is queued when the faulty frame comes in the same read of 8 KiB as what
   queued it; the engine reads 16 KiB at once, so a write between the two sizes gets a PING
   answer from Apache and none from the engine.
-* Apache sometimes ends a connection with GOAWAY(INTERNAL_ERROR) when a request is
-  cancelled right after it is sent (it depends on timing); the engine does not.
+* **Apache can end the connection when a request it has just refused gets another frame in
+  the same write**; the engine only resets the stream. Each of these did so in ten runs of
+  ten: RST_STREAM after a request with an uppercase field name or without `:path`
+  (GOAWAY(INTERNAL_ERROR), `The user callback function failed`), WINDOW_UPDATE of 0 after
+  the former (GOAWAY(PROTOCOL_ERROR)), DATA after the latter (GOAWAY(STREAM_CLOSED); after
+  the former Apache only reset the stream, as the engine does). A well-formed request
+  cancelled right after it is sent gets the INTERNAL_ERROR GOAWAY in some runs (it depends
+  on timing); the engine does not.
+* **Client errors the engine does not answer as Apache does** (no captured probe sends
+  them; seen 2026-12-24, ten runs each, nginx answering as the engine does):
+  * a SETTINGS ACK the server did not ask for: Apache sends GOAWAY(PROTOCOL_ERROR,
+    `SETTINGS: unexpected ACK`), the engine nothing;
+  * 33 entries in one SETTINGS: GOAWAY(ENHANCE_YOUR_CALM,
+    `SETTINGS: too many setting entries`), the engine takes them;
+  * a client GOAWAY naming an odd last stream (5): GOAWAY(PROTOCOL_ERROR,
+    `GOAWAY: invalid last_stream_id`), the engine NO_ERROR;
+  * a client GOAWAY with ENHANCE_YOUR_CALM while a response waits for window: Apache closes
+    at once with GOAWAY(NO_ERROR) and no response, the engine writes the response headers
+    and waits;
+  * a padded DATA frame without its pad length byte: PROTOCOL_ERROR
+    (`DATA: insufficient padding space`), the engine FRAME_SIZE_ERROR;
+  * 81 920 body bytes in one write: GOAWAY(FLOW_CONTROL_ERROR) in nine runs of ten, where
+    the engine answers and resets the stream with NO_ERROR, as the tenth did.
+* **nginx, two things the engine writes differently** (seen 2026-12-24 on both versions).
+  The `vary` that `gzip_vary on` adds has the static table name (index 59) and is added to
+  the dynamic table; the persona writes the name out and does not add it, as nginx does for
+  `add_header`, and the engine cannot tell the two apart. A header string that declares more
+  bytes than nginx takes (70 000) ends the connection with GOAWAY(ENHANCE_YOUR_CALM), the
+  engine's with FRAME_SIZE_ERROR.
 * With no window for the body, Apache's response HEADERS come in some runs and not in
   others; the engine always writes them.
 * nginx returns stream window only where it reads the request body (a proxied location; a
@@ -394,6 +439,12 @@ the engine writes it.
     its own; the engine puts it with the frame before.
   * nginx 1.30.9 and 1.28.3, `goaway-mid-download`: a record boundary inside a download
     held back by both windows that the client opens with two updates in one write.
+  * nginx 1.30.9 and 1.28.3, `goaway-with-ping-request`: with a PING, a request and a GOAWAY
+    in one write nginx writes the DATA of the response in a TLS record of its own; the
+    engine puts it with the frames before.
+  * Apache 2.4.72, `empty-method-then-ping`: Apache writes the PING and SETTINGS
+    acknowledgements before the RST_STREAM of the request it refused just before them; the
+    engine writes the RST_STREAM first.
   * nginx 1.30.9 and 1.28.3, `cancel-paced`: the reference ends the connection without
     `close_notify`, the engine with one.
   * Apache 2.4.72, `cancel-paced`, `cancel-paced-open`: after about 690 cancellations one
