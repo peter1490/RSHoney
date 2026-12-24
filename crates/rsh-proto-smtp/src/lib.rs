@@ -45,7 +45,10 @@ use serde::{Deserialize, Serialize};
 pub use events::{
     AnomalyKind, EndReason, LineEndingSeen, SmtpEvent, SmtpEventKind, StartTlsOutcome,
 };
-pub use handler::{EventLog, NullObserver, SmtpHandler, SmtpObserver, SmtpServices};
+pub use handler::{
+    ConnectionCounter, ConnectionSlot, EventLog, NullObserver, SmtpHandler, SmtpObserver,
+    SmtpServices,
+};
 pub use ipnet::IpNet;
 pub use persona::{
     AuthCheck, AuthConfig, BareLfPolicy, BdatCheck, CheckOrder, DataCheck, DataConfig, DateFormat,
@@ -57,6 +60,9 @@ pub use persona::{
     RecipientDirectory, Replies, SizeCount, SmtpPersona, SoftDelayScope, StartTlsCheck,
     StartTlsConfig, StartTlsPipelined, SyntaxRules, Timeouts, VerifyBehaviour, ViolationAction,
     XclientEffects,
+};
+pub use persona::{
+    ClientConnections, ClientRates, MAX_RATE_WINDOW_SECS, RateLimit, TlsSessionRate,
 };
 pub use policy::{
     PersonaRecipientPolicy, QueryPurpose, RecipientDecision, RecipientPolicy, RecipientQuery,

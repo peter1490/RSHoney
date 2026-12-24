@@ -279,6 +279,8 @@ pub(crate) struct ListArgs {
     pub directory: bool,
     /// Path argument, if any.
     pub path: Option<Vec<u8>>,
+    /// `-R`.
+    pub recursive: bool,
 }
 
 /// Splits option words from the path according to the persona.
@@ -297,6 +299,7 @@ pub(crate) fn parse_list_args_with(
         all: false,
         directory: false,
         path: None,
+        recursive: false,
     };
     let Some(mut rest) = arg else { return out };
     if mode != ListFlags::AsPath {
@@ -319,6 +322,7 @@ pub(crate) fn parse_list_args_with(
                     match b {
                         b'a' | b'A' => out.all = true,
                         b'd' => out.directory = true,
+                        b'R' => out.recursive = true,
                         _ => {}
                     }
                 }
@@ -386,6 +390,16 @@ pub(crate) fn total_blocks(entries: &[DirEntry]) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
+/// What the facts of a node depend on, besides the node.
+pub(crate) struct FactWho {
+    /// The session may change it.
+    pub writable: bool,
+    /// The session may read it.
+    pub readable: bool,
+    /// The name `UNIX.ownername` and `UNIX.groupname` give, if not the node's own.
+    pub name: Option<String>,
+}
+
 /// Kind of an MLSx line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MlsKind {
@@ -401,7 +415,7 @@ pub(crate) fn facts(
     meta: &FileMeta,
     kind: MlsKind,
     full_path: &[u8],
-    writable: bool,
+    who: &FactWho,
 ) -> Vec<u8> {
     let mut out = Vec::new();
     for (spec, on) in rules.facts.iter().zip(enabled.iter()) {
@@ -418,16 +432,30 @@ pub(crate) fn facts(
             }),
             Fact::Size => (!meta.is_dir()).then(|| meta.size.to_string()),
             Fact::Modify => format_unix(&rules.modify_format, meta.mtime, 0),
-            Fact::Perm => Some(match (meta.is_dir(), writable) {
+            Fact::Perm => Some(match (meta.is_dir(), who.writable) {
                 (true, true) => rules.perm.dir_writable.clone(),
-                (true, false) => rules.perm.dir.clone(),
+                (true, false) => (!who.readable)
+                    .then(|| rules.perm.dir_unreadable.clone())
+                    .flatten()
+                    .unwrap_or_else(|| rules.perm.dir.clone()),
                 (false, true) => rules.perm.file_writable.clone(),
-                (false, false) => rules.perm.file.clone(),
+                (false, false) => (!who.readable)
+                    .then(|| rules.perm.file_unreadable.clone())
+                    .flatten()
+                    .unwrap_or_else(|| rules.perm.file.clone()),
             }),
-            Fact::Unique => Some(format!("{:x}", fnv1a(full_path))),
-            Fact::UnixMode => Some(format!("{:04o}", meta.mode & 0o7777)),
-            Fact::UnixOwner => Some(meta.owner.clone()),
-            Fact::UnixGroup => Some(meta.group.clone()),
+            Fact::Unique => Some(match rules.unique_device {
+                // A file number of the size real filesystems give.
+                Some(dev) => format!("{dev:X}U{:X}", fnv1a(full_path) & 0x00ff_ffff),
+                None => format!("{:x}", fnv1a(full_path)),
+            }),
+            Fact::UnixMode => Some(if rules.mode_leading_zero {
+                format!("0{:o}", meta.mode & 0o7777)
+            } else {
+                format!("{:04o}", meta.mode & 0o7777)
+            }),
+            Fact::UnixOwner => Some(who.name.clone().unwrap_or_else(|| meta.owner.clone())),
+            Fact::UnixGroup => Some(who.name.clone().unwrap_or_else(|| meta.group.clone())),
             Fact::UnixUid => Some(meta.uid.to_string()),
             Fact::UnixGid => Some(meta.gid.to_string()),
         };
@@ -451,6 +479,27 @@ pub(crate) fn enabled_names(rules: &MlstRules, enabled: &[bool]) -> String {
         }
     }
     s
+}
+
+/// The facts of `list` (`name;name;`) that the server has, in the client's order and as often
+/// as asked, spelled as the server spells them. A name without its `;` is ignored.
+pub(crate) fn requested_names(rules: &MlstRules, list: &[u8]) -> String {
+    let mut out = String::new();
+    let mut parts = list.split(|&b| b == b';').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() || out.len() > 1024 {
+            break;
+        }
+        let spec = rules
+            .facts
+            .iter()
+            .find(|f| part.eq_ignore_ascii_case(f.name.as_bytes()));
+        if let Some(spec) = spec {
+            out.push_str(&spec.name);
+            out.push(';');
+        }
+    }
+    out
 }
 
 fn fnv1a(data: &[u8]) -> u64 {
@@ -495,6 +544,10 @@ mod tests {
             classify: None,
             unreadable: None,
             glob: None,
+            missing_after_data: None,
+            recursive: false,
+            unreadable_is_empty: false,
+            nlst_directory_order: false,
         }
     }
 

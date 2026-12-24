@@ -51,6 +51,11 @@ pub struct Scenario {
     /// Takes minutes against a real server (timeouts); skipped unless asked for.
     #[serde(default, skip_serializing_if = "is_false")]
     pub slow: bool,
+    /// Arrival times of authentication replies (`235`, `334`, `454`, `535`) are dropped: the
+    /// reference's authentication server delays them by an amount that depends on earlier
+    /// failures from the same address.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vary_auth_delays: bool,
     /// Steps, in order.
     pub steps: Vec<Step>,
 }
@@ -59,7 +64,7 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// One step. Exactly one action key is set: `send`/`send_b64`, `read`, `starttls`,
+/// One step. Exactly one action key is set: `send`/`send_b64`, `cram`, `read`, `starttls`,
 /// `sleep_ms` or `half_close`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +87,9 @@ pub struct Step {
     /// Wait after the expected replies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grace_ms: Option<u64>,
+    /// Answer the CRAM-MD5 challenge of the last reply read (`334 <base64>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cram: Option<Cram>,
     /// Upgrade to TLS (client side of STARTTLS).
     #[serde(default, skip_serializing_if = "is_false")]
     pub starttls: bool,
@@ -91,6 +99,38 @@ pub struct Step {
     /// Shut the write side down.
     #[serde(default, skip_serializing_if = "is_false")]
     pub half_close: bool,
+}
+
+/// Credentials a `cram` step answers with.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cram {
+    /// User name.
+    pub user: String,
+    /// Shared secret.
+    pub password: String,
+}
+
+/// The CRAM-MD5 response line (base64 of `user SP hex(hmac-md5(password, challenge))`) to
+/// the challenge in the reply line `334 <base64>`.
+pub fn cram_answer(line: &str, c: &Cram) -> Option<Vec<u8>> {
+    use hmac::{Hmac, KeyInit, Mac};
+    let challenge = base64::engine::general_purpose::STANDARD
+        .decode(line.strip_prefix("334 ")?.trim_end())
+        .ok()?;
+    let mut mac = <Hmac<md5::Md5> as KeyInit>::new_from_slice(c.password.as_bytes()).ok()?;
+    mac.update(&challenge);
+    let hex: String = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut out = base64::engine::general_purpose::STANDARD
+        .encode(format!("{} {hex}", c.user))
+        .into_bytes();
+    out.extend_from_slice(b"\r\n");
+    Some(out)
 }
 
 /// How a read step ended.
@@ -266,6 +306,19 @@ pub async fn run(scenario: &Scenario, io: BoxedIo, tls: &dyn ClientTls) -> Trans
         let Some(stream) = io.as_mut() else { break };
         if let Some(bytes) = send_bytes(step) {
             if stream.write_all(&bytes).await.is_err() || stream.flush().await.is_err() {
+                out.stopped_at = Some(i);
+                break;
+            }
+            continue;
+        }
+        if let Some(c) = &step.cram {
+            let answer = out
+                .reads
+                .last()
+                .and_then(|r| r.lines.last())
+                .and_then(|l| cram_answer(&l.text, c))
+                .unwrap_or_else(|| b"*\r\n".to_vec());
+            if stream.write_all(&answer).await.is_err() || stream.flush().await.is_err() {
                 out.stopped_at = Some(i);
                 break;
             }
@@ -455,6 +508,12 @@ pub fn normalise(mut t: Transcript, vars: &[Variable]) -> Transcript {
                     );
                 }
             }
+            if let Some(challenge) = cram_challenge(&l.text) {
+                let mark = if challenge.1 { "" } else { "!" };
+                t.variables
+                    .push(format!("{mark}{{cram_challenge}}={}", challenge.0));
+                l.text = "334 {cram_challenge}\r\n".to_owned();
+            }
             if l.at_ms.is_some_and(|a| a < DELAY_THRESHOLD_MS) {
                 l.at_ms = None;
             }
@@ -466,6 +525,40 @@ pub fn normalise(mut t: Transcript, vars: &[Variable]) -> Transcript {
             }
         }
         r.lines = lines;
+    }
+    t
+}
+
+/// A `334` line carrying a CRAM-MD5 challenge (it decodes to `<...>`): the decoded text and
+/// whether it has the shape `<digits.digits@host>` that Dovecot sends.
+fn cram_challenge(line: &str) -> Option<(String, bool)> {
+    let b = base64::engine::general_purpose::STANDARD
+        .decode(line.strip_prefix("334 ")?.trim_end())
+        .ok()?;
+    let text = String::from_utf8(b).ok()?;
+    let inner = text.strip_prefix('<')?.strip_suffix('>')?;
+    let shaped = inner.split_once('@').is_some_and(|(stamp, host)| {
+        !host.is_empty()
+            && stamp.split_once('.').is_some_and(|(a, b)| {
+                !a.is_empty()
+                    && !b.is_empty()
+                    && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
+            })
+    });
+    Some((text.clone(), shaped))
+}
+
+/// Drops the arrival time of authentication replies (see [`Scenario::vary_auth_delays`]).
+pub fn drop_auth_delays(mut t: Transcript) -> Transcript {
+    for r in &mut t.reads {
+        for l in &mut r.lines {
+            if ["235 ", "334 ", "454 ", "535 "]
+                .iter()
+                .any(|c| l.text.starts_with(c))
+            {
+                l.at_ms = None;
+            }
+        }
     }
     t
 }

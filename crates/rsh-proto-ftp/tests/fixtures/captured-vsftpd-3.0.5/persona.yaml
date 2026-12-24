@@ -7,6 +7,8 @@
 identity:
   hostname: nwt-ftp01
 wire:
+  # T-close: the blank line after `GET` is unread at the close, and a reset follows the FIN.
+  unread_input_resets: true
   verbs_case_insensitive: true
   line_ending: lf_accepted
   reply_line_ending: crlf

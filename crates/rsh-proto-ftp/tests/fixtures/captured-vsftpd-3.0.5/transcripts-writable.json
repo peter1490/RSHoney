@@ -2001,7 +2001,7 @@
       {
         "step": 66,
         "ch": "c",
-        "data": "213-Status follows:\\r\\ndrwx------    2 1000     1000         4096 {date} .\\r\\ndrwx------    1 1000     1000         4096 {date} ..\\r\\n213 End of status\\r\\n",
+        "data": "213-Status follows:\\r\\ndrwx------    2 1000     1000         4096 {date} .\\r\\ndrwx------    {links} 1000     1000         4096 {date} ..\\r\\n213 End of status\\r\\n",
         "end": "reply",
         "ms": 1
       },
@@ -2200,7 +2200,7 @@
       {
         "step": 22,
         "ch": "c",
-        "data": "213-Status follows:\\r\\ndrwxr-xr-x    2 1000     1000         4096 {date} .\\r\\ndrwx------    1 1000     1000         4096 {date} ..\\r\\n213 End of status\\r\\n",
+        "data": "213-Status follows:\\r\\ndrwxr-xr-x    2 1000     1000         4096 {date} .\\r\\ndrwx------    {links} 1000     1000         4096 {date} ..\\r\\n213 End of status\\r\\n",
         "end": "reply",
         "ms": 1
       },
@@ -2785,6 +2785,284 @@
         "data": "",
         "end": "eof",
         "ms": 2
+      }
+    ]
+  },
+  {
+    "id": "w-mdtm-set",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 141
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "200 Switching to Binary mode.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 9,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 11,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "213 File modification time set.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "213 20200102030405\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "213 File modification time set.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 22,
+        "ch": "c",
+        "data": "213 20210102030405\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 24,
+        "ch": "c",
+        "data": "213 File modification time set.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "213 20210103030405\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 28,
+        "ch": "c",
+        "data": "213 File modification time set.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 30,
+        "ch": "c",
+        "data": "213 20200301030405\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 32,
+        "ch": "c",
+        "data": "213 File modification time set.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 34,
+        "ch": "c",
+        "data": "213 20200102030400\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 36,
+        "ch": "c",
+        "data": "213 File modification time set.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 38,
+        "ch": "c",
+        "data": "213 19600102030405\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 40,
+        "ch": "c",
+        "data": "213 File modification time set.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 42,
+        "ch": "c",
+        "data": "213 24460510223855\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 44,
+        "ch": "c",
+        "data": "213 File modification time set.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 46,
+        "ch": "c",
+        "data": "213 19011213204552\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 48,
+        "ch": "c",
+        "data": "213 File modification time set.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 50,
+        "ch": "c",
+        "data": "213 20200103010405\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 52,
+        "ch": "c",
+        "data": "550 Could not set file modification time.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 54,
+        "ch": "c",
+        "data": "550 Could not set file modification time.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 56,
+        "ch": "c",
+        "data": "550 Could not set file modification time.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 58,
+        "ch": "c",
+        "data": "550 Could not set file modification time.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 60,
+        "ch": "c",
+        "data": "550 Could not set file modification time.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 62,
+        "ch": "c",
+        "data": "550 Could not get file modification time.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 64,
+        "ch": "c",
+        "data": "550 Could not get file modification time.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 66,
+        "ch": "c",
+        "data": "550 Could not get file modification time.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 68,
+        "ch": "c",
+        "data": "550 Could not set file modification time.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 70,
+        "ch": "c",
+        "data": "213 File modification time set.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 72,
+        "ch": "c",
+        "data": "213-Status follows:\\r\\n-rw-------    1 1000     1000            1 Jan 02  2020 w-time\\r\\n213 End of status\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 74,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 75,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 0
       }
     ]
   }

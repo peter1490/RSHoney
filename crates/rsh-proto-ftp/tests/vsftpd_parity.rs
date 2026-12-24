@@ -12,201 +12,37 @@
 
 #[path = "parity/engine.rs"]
 mod engine;
+#[path = "parity/mem.rs"]
+mod mem;
 #[path = "parity/net.rs"]
 mod net;
 #[path = "parity/scenario.rs"]
 mod scenario;
 
-use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use engine::{
-    LabAccounts, LabTls, OWN_IP, SNI, fixture_dir, identities, persona, persona_file, seed,
-    writable_seed,
-};
-use rsh_base::{BoxFuture, BoxedIo, ConnInfo, TestEnv};
-use rsh_proto_ftp::{
-    DataChannelProvider, DataError, FtpFileSystem, FtpPersona, FtpServices, MemoryFs, OverlayFs,
-    OverlayLimits, PassiveListener, PassiveRequest, serve_connection,
-};
-use tokio::io::DuplexStream;
-use tokio::sync::mpsc;
+use engine::{OWN_IP, SNI, fixture_dir, persona, persona_file, seed, writable_seed};
+use mem::MemTransport;
+use rsh_base::ConnInfo;
+use rsh_proto_ftp::{MemoryFs, OverlayFs, OverlayLimits, serve_connection};
 
 /// 2026-12-16T07:00:00Z, during the capture.
 const CAPTURE_TIME: u64 = 1_797_404_400;
 
-// ---------------------------------------------------------------------------------------------
-// In-memory network: passive listeners by port, control connections served by the engine
-// ---------------------------------------------------------------------------------------------
-
-type Pending = (DuplexStream, SocketAddr);
-
-#[derive(Default)]
-struct Ports {
-    open: BTreeMap<u16, mpsc::UnboundedSender<Pending>>,
-    next: u16,
-    client_port: u16,
+/// The read-only reference.
+fn read_only() -> MemTransport {
+    let fs = MemoryFs::from_seed(&seed()).expect("seed builds");
+    MemTransport::over(persona(), Arc::new(fs), OWN_IP, CAPTURE_TIME)
 }
 
-#[derive(Default)]
-struct MemNet {
-    ports: Mutex<Ports>,
-}
-
-struct MemListener {
-    net: Arc<MemNet>,
-    port: u16,
-    rx: mpsc::UnboundedReceiver<Pending>,
-}
-
-impl Drop for MemListener {
-    fn drop(&mut self) {
-        if let Ok(mut p) = self.net.ports.lock() {
-            p.open.remove(&self.port);
-        }
-    }
-}
-
-impl PassiveListener for MemListener {
-    fn local_addr(&self) -> SocketAddr {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.port)
-    }
-
-    fn accept<'a>(&'a mut self) -> BoxFuture<'a, Result<(BoxedIo, SocketAddr), DataError>> {
-        Box::pin(async move {
-            match self.rx.recv().await {
-                Some((io, peer)) => Ok((Box::new(io) as BoxedIo, peer)),
-                None => Err(DataError::Io("listener closed".into())),
-            }
-        })
-    }
-}
-
-struct MemData(Arc<MemNet>);
-
-impl DataChannelProvider for MemData {
-    fn open_passive<'a>(
-        &'a self,
-        _conn: &'a ConnInfo,
-        request: PassiveRequest,
-    ) -> BoxFuture<'a, Result<Box<dyn PassiveListener>, DataError>> {
-        Box::pin(async move {
-            let (min, max) = request
-                .port_range
-                .map_or((18141, 18144), |r| (r.min, r.max));
-            let (tx, rx) = mpsc::unbounded_channel();
-            let mut p = self.0.ports.lock().map_err(|_| DataError::Refused)?;
-            let span = max.saturating_sub(min).saturating_add(1);
-            for i in 0..span {
-                let port = min + (p.next.wrapping_add(i)) % span;
-                if !p.open.contains_key(&port) {
-                    p.next = p.next.wrapping_add(i).wrapping_add(1);
-                    p.open.insert(port, tx);
-                    return Ok(Box::new(MemListener {
-                        net: Arc::clone(&self.0),
-                        port,
-                        rx,
-                    }) as Box<dyn PassiveListener>);
-                }
-            }
-            Err(DataError::Unavailable("no free passive port".into()))
-        })
-    }
-}
-
-struct MemTransport {
-    net: Arc<MemNet>,
-    persona: Arc<FtpPersona>,
-    services: Arc<FtpServices>,
-    env: Arc<TestEnv>,
-    tls: net::TlsClient,
-}
-
-impl MemTransport {
-    fn new() -> Self {
-        let fs = MemoryFs::from_seed(&seed()).expect("seed builds");
-        Self::with(persona(), Arc::new(fs))
-    }
-
-    /// The reference with `write_enable=YES`: its persona over a writable tree.
-    fn writable() -> Self {
-        let base = MemoryFs::from_seed(&writable_seed()).expect("seed builds");
-        let fs = OverlayFs::new(Arc::new(base), OverlayLimits::default());
-        Self::with(persona_file("persona-writable.yaml"), Arc::new(fs))
-    }
-
-    fn with(persona: FtpPersona, fs: Arc<dyn FtpFileSystem>) -> Self {
-        let net = Arc::new(MemNet::default());
-        let tls = Arc::new(LabTls::self_signed());
-        let services = FtpServices::new(fs)
-            .with_auth_policy(Arc::new(LabAccounts))
-            .with_tls(tls.clone())
-            .with_data_tls(tls)
-            .with_data_channels(Arc::new(MemData(Arc::clone(&net))))
-            .with_unix_identities(identities());
-        Self {
-            net,
-            persona: Arc::new(persona),
-            services: Arc::new(services),
-            env: Arc::new(TestEnv::new(CAPTURE_TIME, 7)),
-            tls: net::TlsClient::new(SNI),
-        }
-    }
-
-    fn client_addr(&self) -> SocketAddr {
-        let port = match self.net.ports.lock() {
-            Ok(mut p) => {
-                p.client_port = p.client_port.wrapping_add(1);
-                40_000 + p.client_port % 20_000
-            }
-            Err(_) => 40_000,
-        };
-        SocketAddr::new(OWN_IP.parse().expect("address"), port)
-    }
-}
-
-impl scenario::Transport for MemTransport {
-    fn control(&self) -> BoxFuture<'_, std::io::Result<BoxedIo>> {
-        Box::pin(async move {
-            let (client, server) = tokio::io::duplex(1 << 16);
-            let conn = ConnInfo {
-                peer: self.client_addr(),
-                local: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 21),
-                ..ConnInfo::for_test()
-            };
-            tokio::spawn(serve_connection(
-                server,
-                conn,
-                Arc::clone(&self.persona),
-                Arc::clone(&self.services) as Arc<dyn rsh_proto_ftp::FtpHandler>,
-                Arc::clone(&self.env) as Arc<dyn rsh_base::Env>,
-            ));
-            Ok(Box::new(client) as BoxedIo)
-        })
-    }
-
-    fn data(&self, port: u16) -> BoxFuture<'_, std::io::Result<BoxedIo>> {
-        Box::pin(async move {
-            let tx = self
-                .net
-                .ports
-                .lock()
-                .ok()
-                .and_then(|p| p.open.get(&port).cloned());
-            let refused = || std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
-            let tx = tx.ok_or_else(refused)?;
-            let (client, server) = tokio::io::duplex(1 << 16);
-            tx.send((server, self.client_addr()))
-                .map_err(|_| refused())?;
-            Ok(Box::new(client) as BoxedIo)
-        })
-    }
-
-    fn tls(&self, io: BoxedIo, resume: bool) -> BoxFuture<'_, std::io::Result<BoxedIo>> {
-        self.tls.handshake(io, resume)
-    }
+/// The reference with `write_enable=YES`: its persona over a writable tree.
+fn writable() -> MemTransport {
+    let base = MemoryFs::from_seed(&writable_seed()).expect("seed builds");
+    let fs = OverlayFs::new(Arc::new(base), OverlayLimits::default());
+    let persona = persona_file("persona-writable.yaml");
+    MemTransport::over(persona, Arc::new(fs), OWN_IP, CAPTURE_TIME)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -278,7 +114,7 @@ async fn replays_reference_conversations() {
     let (compared, failures) = replay(
         "scenarios.yaml",
         "transcripts.json",
-        MemTransport::new(),
+        read_only(),
         only.as_deref(),
     )
     .await;
@@ -299,7 +135,7 @@ async fn replays_reference_write_conversations() {
     let (compared, failures) = replay(
         "scenarios-writable.yaml",
         "transcripts-writable.json",
-        MemTransport::writable(),
+        writable(),
         only.as_deref(),
     )
     .await;
@@ -320,7 +156,7 @@ async fn replays_reference_write_conversations() {
 async fn data_connection_from_another_address_is_refused() {
     use scenario::Transport;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    let t = MemTransport::new();
+    let t = read_only();
     let mut control = BufReader::new(t.control().await.expect("control"));
     let mut line = String::new();
     control.read_line(&mut line).await.expect("greeting");
@@ -414,7 +250,7 @@ fn hostile_session(input: Vec<u8>) -> Vec<u8> {
         .expect("runtime");
     rt.block_on(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let t = MemTransport::new();
+        let t = read_only();
         let (client, server) = tokio::io::duplex(1 << 16);
         let conn = ConnInfo {
             peer: t.client_addr(),
@@ -549,7 +385,7 @@ scenarios:
       - eof: 5000
 "#,
     );
-    let transport = MemTransport::new();
+    let transport = read_only();
     let target = scenario::Target {
         own_ip: OWN_IP.to_owned(),
     };
@@ -576,7 +412,7 @@ scenarios:
 #[tokio::test(start_paused = true)]
 async fn close_ends_the_stream_before_releasing_the_socket() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let t = MemTransport::new();
+    let t = read_only();
     assert_eq!(t.persona.timeouts.close_release_us, 300);
     let (client, server) = tokio::io::duplex(1 << 16);
     let conn = ConnInfo {

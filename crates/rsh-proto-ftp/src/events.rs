@@ -121,6 +121,9 @@ pub enum AnomalyKind {
     BinaryVerb,
     /// Malformed `PORT`/`EPRT`/`EPSV` argument.
     BadAddressArgument,
+    /// The client closed the control connection while the server waited for its data
+    /// connection. The wait goes on, as on the imitated servers.
+    LeftAwaitingData,
 }
 
 /// Passive or active data connection.
@@ -165,6 +168,13 @@ pub enum FsOp {
     Chmod,
     /// `SITE CPFR` + `SITE CPTO`; `to` is the copy.
     Copy,
+    /// A file's time set by the client (`MDTM` with a time, `MFMT`, `SITE UTIME`); `to` is
+    /// the new time in Unix seconds.
+    SetTime,
+    /// `SITE CHGRP`; `to` holds the group asked for.
+    ChangeGroup,
+    /// `SITE SYMLINK`; `path` is the link, `to` what it points at.
+    Symlink,
 }
 
 /// What happened.

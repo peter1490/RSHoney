@@ -6,6 +6,8 @@
 identity:
   hostname: nwt-ftp01
 wire:
+  # T-close: the blank line after `GET` is unread at the close, and a reset follows the FIN.
+  unread_input_resets: true
   verbs_case_insensitive: true
   line_ending: lf_accepted
   reply_line_ending: crlf
@@ -305,6 +307,16 @@ commands:
     fail: { code: 550, text: "Could not get file modification time." }
     format: "[year][month][day][hour][minute][second]"
     utc_offset_minutes: 0
+    # `w-mdtm-set`. The limits are those of the reference's ext4-backed overlay.
+    set:
+      ok:
+        code: 213
+        text: "File modification time set."
+      fail:
+        code: 550
+        text: "Could not set file modification time."
+      time_min: -2147483648
+      time_max: 15032385535
   rest:
     ok: { code: 350, text: "Restart position accepted ({offset})." }
     # Unreachable with lenient_max_digits: every argument is accepted.

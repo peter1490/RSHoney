@@ -34,7 +34,27 @@ enum Token {
 }
 
 fn is_blank(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
+}
+
+/// A dotted quad whose parts may have leading zeros (`127.000.000.001`), as the decimal
+/// numbers they spell.
+pub(crate) fn ipv4(text: &str) -> Option<Ipv4Addr> {
+    let mut parts = text.split('.');
+    let mut out = [0u8; 4];
+    for slot in &mut out {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 16 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let digits = part.trim_start_matches('0');
+        *slot = if digits.is_empty() {
+            0
+        } else {
+            digits.parse().ok()?
+        };
+    }
+    parts.next().is_none().then(|| Ipv4Addr::from(out))
 }
 
 /// Splits `text` at blanks that are outside quotes and angle brackets (the first word of the
@@ -275,7 +295,7 @@ fn valid_domain(domain: &str) -> bool {
             Some((tag, rest)) if tag.eq_ignore_ascii_case("IPv6:") => {
                 rest.parse::<Ipv6Addr>().is_ok()
             }
-            _ => literal.parse::<Ipv4Addr>().is_ok(),
+            _ => ipv4(literal).is_some(),
         };
     }
     let name = domain.strip_suffix('.').unwrap_or(domain);

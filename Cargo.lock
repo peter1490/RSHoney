@@ -535,6 +535,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcrypt-pbkdf"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e573728da132683b9488acd528274c790e07fc06ff81ee29f9d8f8b1041e0"
+dependencies = [
+ "blowfish",
+ "pbkdf2",
+ "sha2 0.11.3",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5380,6 +5391,8 @@ dependencies = [
  "argon2",
  "base64 0.23.1",
  "bcrypt",
+ "bcrypt-pbkdf",
+ "ctr",
  "des 0.9.0",
  "ed25519-dalek 3.0.0",
  "hex",
@@ -5392,6 +5405,7 @@ dependencies = [
  "num-traits",
  "p256",
  "p384",
+ "p521",
  "pbkdf2",
  "proptest",
  "rsh-base",
@@ -5401,6 +5415,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha1 0.11.0",
  "sha2 0.11.3",
+ "stringprep",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
@@ -5511,6 +5526,7 @@ dependencies = [
  "ppmd-rust",
  "proptest",
  "regex",
+ "regex-syntax",
  "rsh-base",
  "ruzstd",
  "serde",

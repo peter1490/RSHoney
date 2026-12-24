@@ -1,0 +1,721 @@
+# Captured from the submission service (587) of Postfix 3.10.13 (Debian 13 package
+# postfix=3.10.13-0+deb13u1) with Dovecot 2.4.1 SASL, mandatory STARTTLS (reference/ in this
+# directory). The settings shared with port 25 come from captured-postfix-3.10.13; the AUTH,
+# TLS requirement and relay rules come from transcripts.json here. PROVENANCE.md says which
+# scenario each one comes from and what is assumed.
+
+identity:
+  hostname: mail.northwind-trading.example
+
+greeting:
+  reply:
+    code: 220
+    text: "{hostname} ESMTP Postfix (Debian)"
+  early_talker:
+    action: reject
+    reply:
+      code: 554
+      enhanced: "5.5.0"
+      text: "Error: SMTP protocol synchronization"
+      close: true
+  # The reference checks for input already there, at once: data sent with the connection is
+  # refused, data sent 0.5 ms later is not. 1 ms is the timer's step (PROVENANCE.md).
+  early_talker_window_ms: 1
+
+helo:
+  reply:
+    code: 250
+    text: "{hostname}"
+  syntax:
+    code: 501
+    text: "Syntax: HELO hostname"
+
+ehlo:
+  first_line: "{hostname}"
+  syntax:
+    code: 501
+    text: "Syntax: EHLO hostname"
+  keywords:
+    plain:
+      - "PIPELINING"
+      - "SIZE {max_size}"
+      - "VRFY"
+      - "ETRN"
+      - "STARTTLS"
+      - "ENHANCEDSTATUSCODES"
+      - "8BITMIME"
+      - "DSN"
+      - "SMTPUTF8"
+      - "CHUNKING"
+    tls:
+      - "PIPELINING"
+      - "SIZE {max_size}"
+      - "VRFY"
+      - "ETRN"
+      - "AUTH PLAIN LOGIN CRAM-MD5"
+      - "ENHANCEDSTATUSCODES"
+      - "8BITMIME"
+      - "DSN"
+      - "SMTPUTF8"
+      - "CHUNKING"
+
+syntax:
+  verbs_case_insensitive: true
+  allow_leading_whitespace: true
+  allow_trailing_whitespace: true
+  allow_space_after_colon: true
+  allow_missing_brackets: true
+  line_ending: lf_accepted
+  require_helo: false
+  params_require_ehlo: false
+  require_smtputf8_for_non_ascii: false
+  truncate_at_nul: true
+  strip_trailing_cr: true
+  tab_separates: true
+  allow_bare_local_part: true
+  nested_brackets: true
+  # Addresses are read as RFC 822 tokens and parameters as words (`addr-*`, `params-*`).
+  envelope: tokens
+  refuse_leading_hyphen: true
+  # A parameter a reply echoes keeps its control bytes (`echo-control-bytes`).
+  echo_control_bytes: true
+  # `addr-more`: `a@@domain` and `"a@"@domain` are bad recipients.
+  reject_at_before_domain: true
+
+limits:
+  # `smtpd_client_connection_count_limit` = 50: the 51st connection of one address is told so
+  # instead of the banner (PROVENANCE.md, "Connection limit").
+  client_connections:
+    max: 50
+    reply:
+      code: 421
+      enhanced: "4.7.0"
+      text: "{hostname} Error: too many connections from {client_ip}"
+  command_line_max: 2048
+  # `sub-auth-long-response`: smtpd_sasl_response_limit (default 12288).
+  auth_line_max: 12288
+  over_long_line:
+    action: truncate
+  # A line over 4096 bytes is taken in pieces and the connection closes after the last
+  # (`long-line-*`).
+  command_line_split:
+    bytes: 4096
+    close_after: true
+  max_message_size: 10240000
+  check_declared_size_at_mail: true
+  max_recipients: 1000
+  # Engine safety limits, not product values.
+  max_session_input_bytes: 67108864
+  max_session_secs: 3600
+  write_timeout_secs: 300
+  max_auth_legs: 4
+  max_path_length: 2048
+  echo_max_chars: 2048
+
+timeouts:
+  command_secs: 300
+  data_secs: 300
+  # `sub-timeout-auth`.
+  auth_secs: 300
+  # Assumed: the handshake was closed silently within the 330 s window.
+  tls_handshake_secs: 300
+
+errors:
+  limit: 20
+  count: negative
+  enforce: immediately
+  soft_limit: 10
+  soft_delay_ms: 1000
+  soft_delay_scope: all_replies
+  soft_delay_per_line: true
+  reset_on_message: true
+  reply:
+    code: 421
+    enhanced: "4.7.0"
+    text: "{hostname} Error: too many errors"
+    close: true
+  junk:
+    limit: 101
+    commands: [NOOP, RSET, VRFY, ETRN, HELO, EHLO]
+    reset_on_message: true
+
+pipelining:
+  violation:
+    action: reject
+    reply:
+      code: 554
+      enhanced: "5.5.0"
+      text: "Error: SMTP protocol synchronization"
+      close: true
+  flush: when_input_drained
+  group_end: [EHLO, HELO, DATA, VRFY, NOOP]
+  exempt: [QUIT]
+  check_unknown_commands: false
+  flush_before_delay: false
+
+starttls:
+  ready:
+    code: 220
+    enhanced: "2.0.0"
+    text: "Ready to start TLS"
+  # Unreached (TLS always offered): the observed unknown-command reply.
+  unavailable:
+    code: 500
+    enhanced: "5.5.2"
+    text: "Error: command not recognized"
+  already_active:
+    code: 554
+    enhanced: "5.5.1"
+    text: "Error: TLS already active"
+  syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Syntax: STARTTLS"
+  pipelined_input:
+    action: discard
+  # `tlsg-*`: OpenSSL closes without a byte when what follows is no TLS record.
+  silent_on_non_tls: true
+  # The alerts OpenSSL 3.5.9 sent for a first record it rejected (`tlsg-*`).
+  hello_alerts:
+    alert_record: "1503010002020a"
+    oversized_record: "15030300020216"
+    not_client_hello: "1503030002020a"
+    ssl3_record: "15030000020228"
+  # `sub-before-tls`, `sub-before-tls-more`: smtpd_tls_security_level=encrypt.
+  required:
+    reply:
+      code: 530
+      enhanced: "5.7.0"
+      text: "Must issue a STARTTLS command first"
+    exempt: [EHLO, HELO, STARTTLS, NOOP, HELP, XCLIENT, QUIT]
+
+# Dovecot SASL: `sub-auth-*`, `sub-fail-*`. The failure delay is Dovecot's
+# auth_failure_delay (2 s); its per-address penalty, which lengthens later attempts from an
+# address that failed before, is state across connections and is not modelled.
+auth:
+  mechanisms:
+    PLAIN: {kind: plain}
+    LOGIN: {kind: login}
+    CRAM-MD5: {kind: cram_md5}
+  accept_unadvertised: false
+  allow_initial_response: true
+  required_for_mail: false
+  plain_prompt:
+    code: 334
+    text: ""
+  login_username_prompt:
+    code: 334
+    text: "VXNlcm5hbWU6"
+  login_password_prompt:
+    code: 334
+    text: "UGFzc3dvcmQ6"
+  # The challenge names the host's short name, as Dovecot does.
+  cram_md5_challenge: "<{rand_digits:16}.{unix_time}@mail>"
+  challenge_prompt:
+    code: 334
+    text: "{challenge}"
+  # Unreached (no token mechanism).
+  token_initial_prompt:
+    code: 334
+    text: ""
+  final_token: challenge
+  success:
+    code: 235
+    enhanced: "2.7.0"
+    text: "Authentication successful"
+  failed:
+    code: 535
+    enhanced: "5.7.8"
+    text: "Error: authentication failed: (reason unavailable)"
+    delay_ms: 2000
+  unsupported:
+    code: 535
+    enhanced: "5.7.8"
+    text: "Error: authentication failed: Invalid authentication mechanism: '{mechanism}'"
+  syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Syntax: AUTH mechanism"
+  extra_words:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Syntax: AUTH mechanism"
+  already_authenticated:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Error: already authenticated"
+  in_transaction:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Error: MAIL transaction in progress"
+  cancelled:
+    code: 501
+    enhanced: "5.7.0"
+    text: "Authentication aborted"
+  bad_base64:
+    code: 535
+    enhanced: "5.7.8"
+    text: "Error: authentication failed: Invalid base64 data in continued response"
+  bad_base64_initial:
+    code: 535
+    enhanced: "5.7.8"
+    text: "Error: authentication failed: Invalid base64 data in initial response"
+  response_too_long:
+    code: 500
+    enhanced: "5.5.6"
+    text: "SASL response limit exceeded"
+  foreign_authzid_fails: true
+  echo_mechanism_as_sent: true
+  login_empty_username_fails: true
+  plain_extra_fields:
+    code: 454
+    enhanced: "4.7.0"
+    text: "Temporary authentication failure: Connection lost to authentication server"
+  cram_md5_ignores_initial_response: true
+  login_empty_initial_prompts: true
+
+mail:
+  ok:
+    code: 250
+    enhanced: "2.1.0"
+    text: "Ok"
+  syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Syntax: MAIL FROM:<address>"
+  address_syntax:
+    code: 501
+    enhanced: "5.1.7"
+    text: "Bad sender address syntax"
+  nested:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Error: nested MAIL command"
+  after_bdat:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Error: MAIL after BDAT"
+  # Unreached (required_for_mail is false): RFC 4954 §6.
+  auth_required:
+    code: 530
+    enhanced: "5.7.0"
+    text: "Authentication required"
+  param_not_implemented:
+    code: 555
+    enhanced: "5.5.4"
+    text: "Unsupported option: {param}"
+  param_missing_value:
+    code: 555
+    enhanced: "5.5.4"
+    text: "Unsupported option: {param}"
+  # Not observed (duplicates are accepted, values without a check are kept).
+  param_syntax:
+    code: 555
+    enhanced: "5.5.4"
+    text: "Unsupported option: {param}"
+  param_value_errors:
+    SIZE:
+      code: 501
+      enhanced: "5.5.4"
+      text: "Bad message size syntax"
+    BODY:
+      code: 555
+      enhanced: "5.5.4"
+      text: "Unsupported option: {param}"
+    SMTPUTF8:
+      code: 555
+      enhanced: "5.5.4"
+      text: "Unsupported option: {param}"
+    RET:
+      code: 501
+      enhanced: "5.5.4"
+      text: "Bad RET parameter syntax"
+    NOTIFY:
+      code: 501
+      enhanced: "5.5.4"
+      text: "Error: Bad NOTIFY parameter syntax"
+    ENVID:
+      code: 501
+      enhanced: "5.5.4"
+      text: "Bad ENVID parameter syntax"
+    ORCPT:
+      code: 501
+      enhanced: "5.5.4"
+      text: "Error: Bad ORCPT parameter syntax"
+  size_overflow:
+    code: 552
+    enhanced: "5.3.4"
+    text: "Message size exceeds file system imposed limit"
+  size_exceeded:
+    code: 552
+    enhanced: "5.3.4"
+    text: "Message size exceeds fixed limit"
+  params_without_extension: [AUTH]
+  allow_duplicate_params: true
+  dsn_checks: [RET, ENVID, NOTIFY, ORCPT]
+  dsn_syntax: relaxed
+
+rcpt:
+  ok:
+    code: 250
+    enhanced: "2.1.5"
+    text: "Ok"
+  syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Syntax: RCPT TO:<address>"
+  address_syntax:
+    code: 501
+    enhanced: "5.1.3"
+    text: "Bad recipient address syntax"
+  need_mail:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Error: need MAIL command"
+  after_bdat:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Error: RCPT after BDAT"
+  unknown_user:
+    code: 550
+    enhanced: "5.1.1"
+    text: "<{recipient}>: Recipient address rejected: User unknown in local recipient table"
+  relay_denied:
+    code: 454
+    enhanced: "4.7.1"
+    text: "<{recipient}>: Relay access denied"
+  too_many:
+    code: 452
+    enhanced: "4.5.3"
+    text: "Error: too many recipients"
+  # smtpd_reject_unlisted_recipient=no (`sub-relay-auth`).
+  reject_unknown: false
+  # smtpd_relay_restrictions=permit_sasl_authenticated,reject (`sub-relay-noauth`).
+  unauthenticated:
+    code: 554
+    enhanced: "5.7.1"
+    text: "<{recipient}>: Recipient address rejected: Access denied"
+
+data:
+  start:
+    code: 354
+    text: "End data with <CR><LF>.<CR><LF>"
+  syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Syntax: DATA"
+  need_mail:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Error: need RCPT command"
+  need_rcpt:
+    code: 554
+    enhanced: "5.5.1"
+    text: "Error: no valid recipients"
+  accepted:
+    code: 250
+    enhanced: "2.0.0"
+    text: "Ok: queued as {queue_id}"
+  # Unreached (only when the sink fails): RFC 5321 §4.2.2 wording.
+  failed:
+    code: 451
+    enhanced: "4.3.0"
+    text: "Requested action aborted: local error in processing"
+  too_large:
+    code: 552
+    enhanced: "5.3.4"
+    text: "Error: message file too big"
+  # A Postfix short queue id: the microseconds of the current second, then the queue file's
+  # inode in hex. Ten messages of the reference used inodes 0x482519 to 0x4829CC: the high
+  # digits of a queue's inodes stay the same. Give each deployment its own three digits.
+  queue_id: "{usec_HEX:5}482{rand_HEX:3}"
+  end_of_data: crlf_only
+  bare_lf:
+    action: accept
+  oversize: read_and_reject
+  bdat_ok:
+    code: 250
+    enhanced: "2.0.0"
+    text: "Ok: {chunk_size} bytes"
+  bdat_accepted:
+    code: 250
+    enhanced: "2.0.0"
+    text: "Ok: {size} bytes queued as {queue_id}"
+  bdat_syntax:
+    code: 521
+    enhanced: "5.5.4"
+    text: "Syntax: BDAT count [LAST]"
+    close: true
+  bdat_too_large:
+    code: 552
+    enhanced: "5.3.4"
+    text: "Chunk exceeds message size limit"
+    close: true
+  # A chunk of 15360000 bytes (1.5 x message_size_limit) is read, one of 15360001 is refused
+  # at once (`bdat-limit-15360000`, `-15360001`).
+  bdat_chunk_limit: 15360000
+  # The limit covers the message so far plus the chunk, counted with normalised line ends:
+  # 6000000 + 9360000 is read, 6000000 + 9360001 is refused, and so is 6000000 bytes of
+  # bare-LF lines (6006000 normalised) + 9360000 (`bdat-limit-cumulative*`).
+  bdat_limit_includes_message: true
+  # `BDAT 0` without LAST (`bdat-null*`).
+  bdat_null:
+    code: 551
+    enhanced: "5.7.1"
+    text: "Null BDAT request"
+  bdat_discarded:
+    code: 551
+    enhanced: "5.0.0"
+    text: "Discarded {chunk_size} bytes after earlier error"
+  size_count: normalised_lines
+
+recipients:
+  # `jsmith@[10.231.8.10]` and `jsmith@[127.0.0.1]` are local (`addr-literals`).
+  own_address_literals: true
+  # `addr-more`: `""@localhost` is delivered locally.
+  empty_local_part_exists: true
+  domains:
+    - mail.northwind-trading.example
+    - northwind-trading.example
+    - localhost.northwind-trading.example
+    - localhost
+  users:
+    - jsmith
+    - mlopez
+    - postmaster
+    - root
+    - abuse
+    - info
+    - sales
+    - daemon
+    - nobody
+    - www-data
+    - postfix
+    - mail
+    - _apt
+    - mailer-daemon
+  relay_for_authenticated: true
+  delimiter: "+"
+  bare_local_is_local: true
+  routing_is_relay: true
+  unquote_local_part: true
+
+vrfy:
+  mode: lookup
+  known:
+    code: 252
+    enhanced: "2.0.0"
+    text: "{recipient}"
+  unknown:
+    code: 550
+    enhanced: "5.1.1"
+    text: "<{address}>: Recipient address rejected: User unknown in local recipient table"
+  not_local:
+    code: 454
+    enhanced: "4.7.1"
+    text: "<{address}>: Relay access denied"
+  syntax:
+    code: 501
+    enhanced: "5.1.3"
+    text: "Bad recipient address syntax"
+  missing:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Syntax: VRFY address [SMTPUTF8]"
+
+# EXPN is disabled below; this is the observed reply it gets.
+expn:
+  mode: static
+  reply:
+    code: 500
+    enhanced: "5.5.2"
+    text: "Error: command not recognized"
+
+replies:
+  unknown_command:
+    code: 500
+    enhanced: "5.5.2"
+    text: "Error: command not recognized"
+  empty_command:
+    code: 500
+    enhanced: "5.5.2"
+    text: "Error: bad syntax"
+  invalid_utf8:
+    code: 500
+    enhanced: "5.5.2"
+    text: "Error: bad UTF-8 syntax"
+  syntax_error:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Syntax: RSET"
+  bad_sequence:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Error: DATA after BDAT"
+  # Unreached (require_helo is false): RFC 5321 §4.2.4 wording.
+  need_helo:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Bad sequence of commands"
+  noop:
+    code: 250
+    enhanced: "2.0.0"
+    text: "Ok"
+  rset:
+    code: 250
+    enhanced: "2.0.0"
+    text: "Ok"
+  help:
+    code: 214
+    enhanced: "2.0.0"
+    text: "Commands: AUTH BDAT DATA EHLO ETRN HELO HELP MAIL NOOP QUIT RCPT RSET STARTTLS VRFY XCLIENT XFORWARD"
+  quit:
+    code: 221
+    enhanced: "2.0.0"
+    text: "Bye"
+  timeout:
+    code: 421
+    enhanced: "4.4.2"
+    text: "{hostname} Error: timeout exceeded"
+  # Unreached in the capture (operator shutdown): RFC 5321 §3.8 wording.
+  shutdown:
+    code: 421
+    enhanced: "4.3.2"
+    text: "{hostname} Service not available, closing transmission channel"
+  forbidden:
+    verbs: [GET, POST, CONNECT]
+    header_lines: true
+    non_letter_start: true
+    reply:
+      code: 221
+      enhanced: "2.7.0"
+      text: "Error: I can break rules, too. Goodbye."
+      close: true
+
+disabled_commands: [EXPN]
+
+check_order:
+  data: [bad_sequence, need_helo, need_mail, need_rcpt, syntax]
+  auth: [not_advertised, syntax, need_helo, already_authenticated, in_transaction, mechanism]
+
+etrn:
+  # Captured with `relay_domains = partner.example` (submission fixtures, `var25-etrn`).
+  ok:
+    code: 250
+    text: "Queuing started"
+  refused:
+    code: 459
+    text: "<{domain}>: service unavailable"
+  syntax:
+    code: 500
+    text: "Syntax: ETRN domain"
+  invalid:
+    code: 501
+    text: "Error: invalid parameter syntax"
+  in_transaction:
+    code: 503
+    text: "Error: MAIL transaction in progress"
+  domains: []
+
+# XCLIENT and XFORWARD: the reference authorises nobody, so only `unauthorized`, `syntax` and
+# `in_transaction` are reachable as configured. Everything else was observed after setting
+# smtpd_authorized_xclient_hosts and smtpd_authorized_xforward_hosts to the client's network in
+# the running container. To model such a deployment: set `allowed`, add the two EHLO lines
+# after STARTTLS, and list the authorised networks in `xclient.effects.authorized_networks`.
+xclient:
+  allowed: false
+  ok:
+    code: 220
+    text: "{hostname} ESMTP Postfix (Debian)"
+  unauthorized:
+    code: 550
+    enhanced: "5.7.0"
+    text: "Error: insufficient authorization"
+  syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Syntax: XCLIENT attribute=value..."
+  in_transaction:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Error: MAIL transaction in progress"
+  attributes: [NAME, ADDR, PROTO, HELO, REVERSE_NAME, PORT, LOGIN, DESTADDR, DESTPORT]
+  bad_attribute:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Bad XCLIENT attribute name: {param}"
+  not_a_pair:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Error: attribute=value expected"
+  require_value: true
+  max_value_length: 255
+  value_too_long:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Error: attribute value too long"
+  # Values are C strings; a refused one is shown with `?` for unprintable bytes, and ADDR and
+  # DESTADDR mask more characters ("Authorised proxy" in PROVENANCE.md).
+  values_end_at_nul: true
+  value_mask: "?"
+  values:
+    NAME: {form: hostname, words: ["[UNAVAILABLE]", "[TEMPUNAVAIL]"]}
+    REVERSE_NAME: {form: hostname, words: ["[UNAVAILABLE]", "[TEMPUNAVAIL]"]}
+    # inet_protocols = ipv4 in the reference: an IPV6: address is refused.
+    ADDR: {form: ipv4, words: ["[UNAVAILABLE]"], echo_masked: " \"();<>@\\"}
+    DESTADDR: {form: ipv4, words: ["[UNAVAILABLE]"], echo_masked: " \"();<>@\\"}
+    PORT: {form: number, max_length: 5, words: ["[UNAVAILABLE]"]}
+    DESTPORT: {form: number, max_length: 5, words: ["[UNAVAILABLE]"]}
+    PROTO: {words: [SMTP, ESMTP]}
+  bad_value:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Bad {param} syntax: {value}"
+  effects:
+    login_authenticates: true
+
+xforward:
+  allowed: false
+  ok:
+    code: 250
+    enhanced: "2.0.0"
+    text: "Ok"
+  unauthorized:
+    code: 550
+    enhanced: "5.7.0"
+    text: "Error: insufficient authorization"
+  syntax:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Syntax: XFORWARD attribute=value..."
+  in_transaction:
+    code: 503
+    enhanced: "5.5.1"
+    text: "Error: MAIL transaction in progress"
+  attributes: [NAME, ADDR, PROTO, HELO, SOURCE, PORT, IDENT]
+  bad_attribute:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Bad XFORWARD attribute name: {param}"
+  not_a_pair:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Error: attribute=value expected"
+  require_value: true
+  max_value_length: 255
+  value_too_long:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Error: attribute value too long"
+  values_end_at_nul: true
+  value_mask: "?"
+  values:
+    NAME: {form: hostname, words: ["[UNAVAILABLE]"], echo_masked: " \"();<>@\\"}
+    ADDR: {form: ipv4, words: ["[UNAVAILABLE]"], echo_masked: " \"();<>@\\"}
+    PORT: {form: number, max_length: 5, words: ["[UNAVAILABLE]"]}
+    SOURCE: {words: [LOCAL, REMOTE, "[UNAVAILABLE]"]}
+  bad_value:
+    code: 501
+    enhanced: "5.5.4"
+    text: "Bad {param} syntax: {value}"
+

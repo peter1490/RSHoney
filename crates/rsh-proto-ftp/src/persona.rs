@@ -39,7 +39,8 @@ pub const KNOWN_VERBS: &[&str] = &[
     "USER", "PASS", "ACCT", "CWD", "CDUP", "SMNT", "REIN", "QUIT", "PORT", "PASV", "TYPE", "STRU",
     "MODE", "RETR", "STOR", "STOU", "APPE", "ALLO", "REST", "RNFR", "RNTO", "ABOR", "DELE", "RMD",
     "MKD", "PWD", "LIST", "NLST", "SITE", "SYST", "STAT", "HELP", "NOOP", "FEAT", "OPTS", "SIZE",
-    "MDTM", "MLST", "MLSD", "EPRT", "EPSV", "AUTH", "PBSZ", "PROT", "CCC", "HOST", "LANG",
+    "MDTM", "MFMT", "MFF", "MLST", "MLSD", "EPRT", "EPSV", "AUTH", "PBSZ", "PROT", "CCC", "HOST",
+    "LANG",
 ];
 
 /// Complete description of one FTP product build as served by one decoy.
@@ -117,10 +118,64 @@ pub struct FtpPersona {
     /// products that are slow on some commands. Absent verbs answer at once.
     #[serde(default)]
     pub command_delays: BTreeMap<String, DelayRange>,
+    /// Words for `{reason}` in failure replies. Absent: `{reason}` renders empty.
+    #[serde(default)]
+    pub error_texts: Option<ErrorTexts>,
+    /// Lines that end the session with no reply (a server that knows the protocol of another).
+    #[serde(default)]
+    pub silent_close: Option<SilentClose>,
+    /// Arguments refused before the command is looked at.
+    #[serde(default)]
+    pub argument_filter: Option<ArgumentFilter>,
 }
 
 fn yes() -> bool {
     true
+}
+
+/// What `{reason}` says for each way a filesystem operation can fail (`strerror` texts).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorTexts {
+    /// The path, or a directory on the way, does not exist.
+    pub not_found: String,
+    /// Permissions refuse it.
+    pub permission_denied: String,
+    /// A component is not a directory.
+    pub not_a_directory: String,
+    /// A directory where a file is needed.
+    pub is_directory: String,
+    /// The target exists.
+    pub exists: String,
+    /// The directory is not empty.
+    pub not_empty: String,
+    /// Anything else.
+    pub other: String,
+}
+
+/// Lines that close the connection without a reply.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SilentClose {
+    /// First words, matched byte for byte (case included).
+    #[serde(default)]
+    pub verbs: Vec<String>,
+    /// Beginnings of the line, matched byte for byte.
+    #[serde(default)]
+    pub prefixes: Vec<String>,
+}
+
+/// An argument filter such as ProFTPD's `DenyFilter \*.*/`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArgumentFilter {
+    /// An argument that holds all of these, in this order, is refused.
+    pub contains_in_order: Vec<String>,
+    /// The refusal (`{arg}`).
+    pub reply: Reply,
+    /// A refused command also drops a passive listener or active target set up before it.
+    #[serde(default)]
+    pub drops_data: bool,
 }
 
 /// Host identity.
@@ -257,6 +312,23 @@ pub struct WireRules {
     /// the CR LF terminator.
     #[serde(default)]
     pub strip_trailing_crs: bool,
+    /// The product reads its control connection a line at a time, so a close by the server
+    /// while input is still unprocessed resets the connection (vsftpd after `GET` and its
+    /// blank line). The engine reads in chunks and cannot reset a transport it does not own:
+    /// it reports this in [`crate::FtpSummary::reset_connection`].
+    #[serde(default)]
+    pub unread_input_resets: bool,
+    /// `{arg}` and `{user}` in replies end at the first CR or LF of the echoed bytes.
+    /// Default: those bytes are dropped and the rest follows.
+    #[serde(default)]
+    pub echo_stops_at_newline: bool,
+    /// Longest value of attacker input substituted into a reply, in bytes (at most
+    /// [`crate::MAX_ECHO_LIMIT`]). Absent: [`crate::MAX_ECHO_BYTES`].
+    #[serde(default)]
+    pub echo_max_bytes: Option<usize>,
+    /// A line that begins with a space is answered like an empty one (`replies.empty_line`).
+    #[serde(default)]
+    pub leading_space_is_empty_line: bool,
 }
 
 /// The connection banner.
@@ -281,6 +353,12 @@ pub enum OverLongLine {
     },
     /// Keep the first `line_max` bytes, discard the rest, and process what was kept.
     Truncate,
+    /// Read the line and drop it without a reply.
+    Discard {
+        /// A line longer than this closes the connection, also without a reply.
+        #[serde(default)]
+        close_above: Option<usize>,
+    },
     /// Send `reply` if any, then close.
     Disconnect {
         /// The reply sent before closing.
@@ -355,6 +433,10 @@ pub struct Timeouts {
     pub login_secs: Option<u64>,
     /// Waiting for the data connection to be established.
     pub data_connect_secs: u64,
+    /// A logged-in session with no data transfer for this long ends
+    /// (`replies.no_transfer_timeout`), whatever it sends meanwhile. Absent: no such limit.
+    #[serde(default)]
+    pub no_transfer_secs: Option<u64>,
     /// A transfer with no progress for this long is aborted.
     pub data_stall_secs: u64,
     /// The stall check runs every `data_stall_secs` from the start of the transfer and fires
@@ -407,6 +489,9 @@ pub struct GeneralReplies {
     /// Session time limit. Absent: silent close.
     #[serde(default)]
     pub session_limit: Option<Reply>,
+    /// `timeouts.no_transfer_secs` passed. Absent: the connection closes without a reply.
+    #[serde(default)]
+    pub no_transfer_timeout: Option<Reply>,
     /// The caller asked the engine to stop. Absent: silent close.
     #[serde(default)]
     pub shutdown: Option<Reply>,
@@ -500,6 +585,10 @@ pub struct LoginRules {
     pub pass_without_user: Reply,
     /// PASS once logged in.
     pub already_logged_in: Reply,
+    /// The umask of the session's process, applied to what it creates (`unix_writes`), for
+    /// a server without `SITE UMASK` (which has `umask.initial`).
+    #[serde(default)]
+    pub umask: Option<u32>,
     /// USER once logged in. Absent: USER starts a new login.
     #[serde(default)]
     pub user_after_login: Option<Reply>,
@@ -529,6 +618,23 @@ pub struct LoginRules {
     /// logged in. Absent: `user_after_login` applies.
     #[serde(default)]
     pub same_user_after_login: Option<Reply>,
+    /// Absent: every refusal waits `failed_delay`.
+    #[serde(default)]
+    pub account_check: Option<AccountCheck>,
+}
+
+/// What a server that authenticates against system accounts does with names it has no
+/// account for. Both files are read from the virtual filesystem.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountCheck {
+    /// `passwd(5)` file: a failed login for a name it does not list is answered without
+    /// `failed_delay` (there is no password to check).
+    pub accounts_file: String,
+    /// One name per line (`#` comments): these are refused whatever the policy says, and
+    /// without `failed_delay`.
+    #[serde(default)]
+    pub denied_file: Option<String>,
 }
 
 /// Password rule for anonymous login.
@@ -656,6 +762,12 @@ pub struct TlsRules {
     /// ([`crate::FtpHandler::data_tls_upgrader`]); `None` accepts any handshake.
     #[serde(default)]
     pub data_not_resumed: Option<Reply>,
+    /// `CCC` on a plain control connection. Absent: `ccc`.
+    #[serde(default)]
+    pub ccc_without_tls: Option<Reply>,
+    /// `PBSZ` with a size other than 0. Absent: `pbsz_ok`.
+    #[serde(default)]
+    pub pbsz_nonzero: Option<Reply>,
 }
 
 /// User names refused under TLS.
@@ -807,6 +919,20 @@ pub struct ListingRules {
     /// an ordinary path, wildcards included.
     #[serde(default)]
     pub glob: Option<GlobRules>,
+    /// With `argument: path`, `LIST` of a path that cannot be listed opens the data
+    /// connection, sends nothing and completes with this reply. Absent: `missing`.
+    #[serde(default)]
+    pub missing_after_data: Option<Reply>,
+    /// `-R` lists subdirectories too (`argument: path`).
+    #[serde(default)]
+    pub recursive: bool,
+    /// A directory without read permission lists as empty rather than as missing.
+    #[serde(default)]
+    pub unreadable_is_empty: bool,
+    /// `NLST` follows the filesystem's own order (`readdir`), `.` and `..` included with
+    /// `-a`. Default: `sort`.
+    #[serde(default)]
+    pub nlst_directory_order: bool,
 }
 
 /// Wildcard operands of `LIST` and `NLST` (`argument: path`).
@@ -819,9 +945,19 @@ pub struct GlobRules {
     /// A matching directory lists its entries (as `ls *` does) instead of itself.
     #[serde(default)]
     pub expand_directories: bool,
-    /// Reply when nothing matches. Absent: `missing`, or an empty listing.
+    /// Reply when nothing matches. Absent: `missing`, or an empty listing (always an empty
+    /// listing for `LIST` when `missing_after_data` is set).
     #[serde(default)]
     pub no_match: Option<Reply>,
+    /// `[a-z]` and `[!a]` classes are recognised. Default: `[` is an ordinary byte.
+    #[serde(default)]
+    pub brackets: bool,
+    /// Directory components may hold wildcards (`rep*/x`).
+    #[serde(default)]
+    pub directories: bool,
+    /// Reply of `NLST` when nothing matches. Absent: `no_match`.
+    #[serde(default)]
+    pub nlst_no_match: Option<Reply>,
 }
 
 /// How a listing argument is understood.
@@ -932,6 +1068,12 @@ pub struct PermValues {
     pub dir: String,
     /// Directory, writable session.
     pub dir_writable: String,
+    /// File the session may not read (nor write). Absent: `file`.
+    #[serde(default)]
+    pub file_unreadable: Option<String>,
+    /// Directory the session may not read (nor write). Absent: `dir`.
+    #[serde(default)]
+    pub dir_unreadable: Option<String>,
 }
 
 /// Path shown by MLST.
@@ -976,6 +1118,32 @@ pub struct MlstRules {
     pub mlsd: TransferReplies,
     /// `OPTS MLST` accepted (`{facts}`).
     pub opts_ok: Reply,
+    /// `OPTS MLST` that leaves no fact enabled. Absent: `opts_ok`.
+    #[serde(default)]
+    pub opts_ok_none: Option<Reply>,
+    /// `MLSD` of a path that cannot be listed. Absent: `not_found`.
+    #[serde(default)]
+    pub mlsd_not_found: Option<Reply>,
+    /// `MLSD` follows the filesystem's own order, `.` and `..` where `readdir` puts them.
+    #[serde(default)]
+    pub directory_order: bool,
+    /// `unique` is written `<device>U<inode>` in upper-case hexadecimal with this device
+    /// number (the inode is derived from the path). Absent: 16 hexadecimal digits.
+    #[serde(default)]
+    pub unique_device: Option<u32>,
+    /// `UNIX.ownername` and `UNIX.groupname` are the session user's name for every node.
+    #[serde(default)]
+    pub session_user_names: bool,
+    /// `UNIX.mode` is `0` and the octal mode (C `0%o`). Default: four digits.
+    #[serde(default)]
+    pub mode_leading_zero: bool,
+    /// `OPTS MLST` answers the facts in the client's order: each `;`-terminated name the
+    /// server has, repeated as often as given. Default: the server's order.
+    #[serde(default)]
+    pub opts_in_client_order: bool,
+    /// `OPTS MLST` with more than one word after it. Absent: the extra words are ignored.
+    #[serde(default)]
+    pub opts_extra_words: Option<Reply>,
 }
 
 /// Address announced in passive replies.
@@ -1094,6 +1262,9 @@ pub struct ActiveRules {
     /// `EPRT` refused by `refuse_foreign` or `refuse_privileged`. Absent: those replies.
     #[serde(default)]
     pub eprt_refused: Option<Reply>,
+    /// `PORT` or `EPRT` after `EPSV ALL`. Absent: `passive.after_epsv_all`.
+    #[serde(default)]
+    pub after_epsv_all: Option<Reply>,
 }
 
 /// `EPRT` argument parsing.
@@ -1198,6 +1369,15 @@ pub struct TransferRules {
     pub upload_aborted: Option<Reply>,
     /// `RETR` of a missing file.
     pub not_found: Reply,
+    /// `RETR` of a file the session may not read. Absent: `not_found`.
+    #[serde(default)]
+    pub denied: Option<Reply>,
+    /// `APPE`, or `STOR` after `REST`, over an existing file is refused with this.
+    #[serde(default)]
+    pub append_restart_denied: Option<Reply>,
+    /// A data connection that never comes ends the session without a reply.
+    #[serde(default)]
+    pub connect_timeout_closes: bool,
     /// `RETR` of a directory. Absent: `not_found`.
     #[serde(default)]
     pub is_directory: Option<Reply>,
@@ -1221,6 +1401,58 @@ pub struct TransferRules {
     /// `aborted`.
     #[serde(default)]
     pub stall_reply: Option<Reply>,
+    /// After the last byte of a download or listing, wait up to this long for the client to
+    /// close the data connection before the completion reply (0: reply at once). At most
+    /// [`MAX_LINGER_SECS`].
+    #[serde(default)]
+    pub linger_secs: u64,
+    /// The server runs the commands that arrive while it moves data. Absent: they wait until
+    /// the transfer ends (`ABOR` and `STAT` as `watch_abor` and
+    /// `commands.stat.during_transfer` say).
+    #[serde(default)]
+    pub during: Option<DuringTransfer>,
+}
+
+/// The longest `transfer.linger_secs`.
+pub const MAX_LINGER_SECS: u64 = 600;
+
+/// Commands that arrive during a transfer, for a server that serves them then and there.
+///
+/// Such a server looks at the control connection as data moves: between writes of a download,
+/// and after each chunk of an upload. It applies to downloads and uploads; commands sent while a listing goes out wait for its
+/// end. Every command not named here is run as usual, `ABOR` aborts (with
+/// `transfer.watch_abor`) and `STAT` without argument uses `commands.stat.during_transfer` or
+/// `during_upload`. A command that would start a second transfer, `AUTH` and `CCC` are never
+/// run: they get their entry of `replies`, or `refused`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DuringTransfer {
+    /// A plain `TYPE I` download is not watched: the server hands it to the kernel, and reads
+    /// the next command when it is done.
+    #[serde(default)]
+    pub not_plain_binary_downloads: bool,
+    /// Verbs refused with `refused`.
+    #[serde(default)]
+    pub refuse: Vec<String>,
+    /// The refusal (`{command}`: the verb).
+    pub refused: Reply,
+    /// Verbs that are answered with a reply of their own instead of being run.
+    #[serde(default)]
+    pub replies: BTreeMap<String, Reply>,
+    /// The two replies to an `ABOR` that interrupts a download over a protected data
+    /// connection, in this order. Absent: those of `commands.abor`.
+    #[serde(default)]
+    pub abort_protected: Option<AbortPair>,
+}
+
+/// Two replies to one `ABOR`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbortPair {
+    /// Sent first.
+    pub first: Reply,
+    /// Sent second.
+    pub then: Reply,
 }
 
 /// `STOU` naming.
@@ -1261,6 +1493,9 @@ pub struct HelpReplies {
     /// `HELP <verb>` (`{command}`). Absent: `general`.
     #[serde(default)]
     pub command: Option<Reply>,
+    /// `HELP <verb>` for particular verbs (upper case), before `command`.
+    #[serde(default)]
+    pub topics: BTreeMap<String, Reply>,
 }
 
 /// `STAT`.
@@ -1271,6 +1506,13 @@ pub struct StatReplies {
     pub general: Reply,
     /// Code of `STAT <path>` (211 or 213).
     pub path_code: u16,
+    /// Code when the path is a file. Absent: `path_code`.
+    #[serde(default)]
+    pub file_code: Option<u16>,
+    /// `{arg}` in the lines around a listing is the path without options, `.` when there is
+    /// none (`argument: path`).
+    #[serde(default)]
+    pub operand_arg: bool,
     /// First line text of `STAT <path>`.
     pub path_first: Template,
     /// Last line text.
@@ -1292,6 +1534,13 @@ pub struct StatReplies {
     /// the transfer. Absent: `STAT` waits until the transfer ends.
     #[serde(default)]
     pub during_transfer: Option<Reply>,
+    /// The same during an upload. Absent: `during_transfer`.
+    #[serde(default)]
+    pub during_upload: Option<Reply>,
+    /// `STAT` without argument between transfers, once the session has moved data
+    /// (`{session_bytes}`). Absent: `general`.
+    #[serde(default)]
+    pub general_after_transfer: Option<Reply>,
 }
 
 /// Session-state words of the `STAT` reply.
@@ -1313,6 +1562,12 @@ pub struct StatWords {
     pub data_clear: String,
     /// `{data_word}` with `PROT P`.
     pub data_private: String,
+    /// `{transfer_word}` of a passive data connection.
+    #[serde(default)]
+    pub passive_transfer: String,
+    /// `{transfer_word}` of an active data connection.
+    #[serde(default)]
+    pub active_transfer: String,
 }
 
 /// `SITE`.
@@ -1336,6 +1591,52 @@ pub struct SiteReplies {
     /// Absent: ordinary entries of `commands` (or unknown).
     #[serde(default)]
     pub copy: Option<SiteCopy>,
+    /// Replies to sub-commands before login, when `SITE` is allowed then. `CPFR` and `CPTO`
+    /// without a path are answered as after login.
+    #[serde(default)]
+    pub before_login: BTreeMap<String, Reply>,
+    /// `HELP <anything>` (`{site_arg}`). Absent: the `HELP` entry of `commands`.
+    #[serde(default)]
+    pub help_with_argument: Option<Reply>,
+    /// `HELP <topic>` for particular sub-commands (upper case), before
+    /// `help_with_argument`; words after the topic are ignored.
+    #[serde(default)]
+    pub help_topics: BTreeMap<String, Reply>,
+    /// `SITE CHGRP <group> <path>`: accepted for the session's own files and the group of
+    /// its home directory.
+    #[serde(default)]
+    pub chgrp: Option<SiteOp>,
+    /// `SITE UTIME <YYYYMMDDhhmm[ss]> <path>`: sets the modification time.
+    #[serde(default)]
+    pub utime: Option<SiteOp>,
+    /// `SITE MKDIR <path>`: creates the directory and its parents.
+    #[serde(default)]
+    pub mkdir: Option<SiteOp>,
+    /// `SITE RMDIR <path>`: removes the directory and what is in it.
+    #[serde(default)]
+    pub rmdir: Option<SiteOp>,
+    /// `SITE SYMLINK <source> <destination>`: a symbolic link in the virtual filesystem.
+    #[serde(default)]
+    pub symlink: Option<SiteOp>,
+}
+
+/// A `SITE` sub-command that changes the filesystem. `{site_arg}` is everything after `SITE`,
+/// `{operand}` the path as given.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteOp {
+    /// Done.
+    pub ok: Reply,
+    /// Refused or failed (`{reason}`).
+    pub fail: Reply,
+    /// Parameters missing.
+    pub bad_argument: Reply,
+    /// A value that cannot be used (the time of `UTIME`). Absent: `bad_argument`.
+    #[serde(default)]
+    pub bad_value: Option<Reply>,
+    /// Refused for lack of permission, where the words differ from `fail`'s. Absent: `fail`.
+    #[serde(default)]
+    pub denied: Option<Reply>,
 }
 
 /// `SITE CHMOD`.
@@ -1355,6 +1656,12 @@ pub struct SiteChmod {
     /// The mode bits that can be set (511 is `0o777`). Default: `0o7777`.
     #[serde(default)]
     pub mode_mask: Option<u32>,
+    /// A mode but no path. Absent: `bad_argument`.
+    #[serde(default)]
+    pub missing_path: Option<Reply>,
+    /// Another user's file. Absent: `fail`.
+    #[serde(default)]
+    pub denied: Option<Reply>,
 }
 
 /// `SITE CPFR` / `SITE CPTO`.
@@ -1373,6 +1680,22 @@ pub struct SiteCopy {
     pub cpto_without_cpfr: Reply,
     /// Largest file copied, in bytes; larger sources get `cpto_fail`.
     pub max_bytes: u64,
+    /// `CPFR` needs read permission on the source. Default true; otherwise the copy fails at
+    /// `CPTO`.
+    #[serde(default = "yes")]
+    pub cpfr_checks_read: bool,
+    /// A `CPFR` given while a source is already held is accepted and ignored.
+    #[serde(default)]
+    pub first_cpfr_wins: bool,
+    /// Directories can be copied, with what is in them.
+    #[serde(default)]
+    pub directories: bool,
+    /// `CPFR` without a path. Absent: `cpfr_fail`.
+    #[serde(default)]
+    pub bare_cpfr: Option<Reply>,
+    /// `CPTO` without a path. Absent: `cpto_fail`.
+    #[serde(default)]
+    pub bare_cpto: Option<Reply>,
 }
 
 /// `SITE UMASK [octal]`.
@@ -1421,6 +1744,9 @@ pub struct SizeReplies {
     /// Refusal in TYPE A. Absent: allowed.
     #[serde(default)]
     pub ascii_refused: Option<Reply>,
+    /// A directory. Absent: `fail`.
+    #[serde(default)]
+    pub is_directory: Option<Reply>,
 }
 
 /// `MDTM`.
@@ -1435,6 +1761,67 @@ pub struct MdtmReplies {
     pub format: String,
     /// Offset applied to `{mtime}`, in minutes (0 = UTC as RFC 3659 asks).
     pub utc_offset_minutes: i16,
+    /// `MDTM <YYYYMMDDHHMMSS> <file>` sets the file's time (vsftpd with writes enabled).
+    /// Absent: the whole argument names a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set: Option<MdtmSet>,
+    /// A directory. Absent: `fail`.
+    #[serde(default)]
+    pub is_directory: Option<Reply>,
+}
+
+/// `MFMT <time> <path>` (draft-somers-ftp-mfxx).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MfmtReplies {
+    /// Set (`{mtime}`, `{arg}`: the path as given).
+    pub ok: Reply,
+    /// Time or path missing.
+    pub bad_argument: Reply,
+    /// The time is not 14 digits (`{arg}`: the time).
+    pub bad_time: Reply,
+    /// The time has 14 digits and is no date (`{arg}`: the path).
+    pub bad_date: Reply,
+    /// No such path (`{arg}`: the path, `{reason}`).
+    pub fail: Reply,
+    /// Another user's (`{arg}`: the path).
+    pub denied: Reply,
+    /// `time` format description of `{mtime}`.
+    pub format: String,
+}
+
+/// `MFF <fact>=<value>;... <path>` (the `modify`, `UNIX.mode` and `UNIX.group` facts).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MffReplies {
+    /// Set (`{arg}`: the whole argument).
+    pub ok: Reply,
+    /// Facts or path missing.
+    pub bad_argument: Reply,
+    /// A value that cannot be read (`{arg}`: the value).
+    pub bad_value: Reply,
+    /// A fact that cannot be changed (`{arg}`: the fact as given).
+    pub unknown_fact: Reply,
+    /// No such path (`{arg}`: the path, `{reason}`).
+    pub fail: Reply,
+    /// Another user's (`{arg}`: the path).
+    pub denied: Reply,
+}
+
+/// Setting a file's time with `MDTM`. The first word is taken for a time when it is 14
+/// characters long, or longer with a `.` as the fifteenth. Each field is read like `atoi`,
+/// and out-of-range values carry over (month 13 is January of the next year).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MdtmSet {
+    /// The time was set.
+    pub ok: Reply,
+    /// No such file, not a regular file, or not the user's own.
+    pub fail: Reply,
+    /// Earliest time the filesystem keeps (Unix seconds); earlier ones become it.
+    pub time_min: i64,
+    /// Latest time the filesystem keeps.
+    pub time_max: i64,
 }
 
 /// `REST`.
@@ -1549,6 +1936,9 @@ pub struct OptsReplies {
     /// spellings are `unknown`.
     #[serde(default)]
     pub utf8_exact: bool,
+    /// `OPTS UTF8` with no value. Absent: as `utf8_on`.
+    #[serde(default)]
+    pub utf8_missing: Option<Reply>,
 }
 
 /// Per-command replies. An absent block means "not implemented".
@@ -1659,6 +2049,28 @@ pub struct CommandReplies {
     /// `HOST` (RFC 7151, fixed reply).
     #[serde(default)]
     pub host: Option<Reply>,
+    /// `MFMT`. Absent: not implemented.
+    #[serde(default)]
+    pub mfmt: Option<MfmtReplies>,
+    /// `MFF`. Absent: the verb is treated like any other the persona does not serve.
+    #[serde(default)]
+    pub mff: Option<MffReplies>,
+    /// Replies to a verb given without argument, after the login gate and before anything
+    /// else looks at it.
+    #[serde(default)]
+    pub without_argument: BTreeMap<String, Reply>,
+    /// Replies to a verb that takes none and is given one.
+    #[serde(default)]
+    pub with_argument: BTreeMap<String, Reply>,
+    /// Replies a verb gets once logged in, whatever its argument.
+    #[serde(default)]
+    pub after_login: BTreeMap<String, Reply>,
+    /// As `after_login`, for the verb without an argument only; looked at first.
+    #[serde(default)]
+    pub after_login_without_argument: BTreeMap<String, Reply>,
+    /// `ALLO` with an argument that is not a number. Absent: `allo`.
+    #[serde(default)]
+    pub allo_bad: Option<Reply>,
 }
 
 impl FtpPersona {
@@ -1700,6 +2112,8 @@ impl FtpPersona {
             "OPTS" => c.opts.is_some(),
             "SIZE" => c.size.is_some(),
             "MDTM" => c.mdtm.is_some(),
+            "MFMT" => c.mfmt.is_some(),
+            "MFF" => c.mff.is_some(),
             "MLST" | "MLSD" => self.mlst.is_some(),
             "AUTH" | "PBSZ" | "PROT" => self.tls.is_some(),
             "CCC" => self.tls.as_ref().is_some_and(|t| t.ccc.is_some()),
@@ -1717,6 +2131,13 @@ impl FtpPersona {
                 "identity.hostname",
                 "empty or contains control characters",
             ));
+        }
+        if self
+            .wire
+            .echo_max_bytes
+            .is_some_and(|n| n > crate::MAX_ECHO_LIMIT)
+        {
+            return Err(perr("wire.echo_max_bytes", "above the engine's limit"));
         }
         if let Some(df) = &self.date_format {
             df.check().map_err(|e| perr("date_format", e))?;
@@ -1899,6 +2320,17 @@ impl FtpPersona {
                 }
             }
         }
+        check_range(
+            "transfer.linger_secs",
+            self.transfer.linger_secs,
+            0,
+            MAX_LINGER_SECS,
+        )?;
+        if let Some(d) = &self.transfer.during {
+            for verb in d.refuse.iter().chain(d.replies.keys()) {
+                check_verb(&format!("transfer.during.{verb}"), verb)?;
+            }
+        }
         if let Some(s) = &self.transfer.stou_naming {
             check_range(
                 "transfer.stou_naming.max_tries",
@@ -1966,11 +2398,11 @@ impl FtpPersona {
             return Err(perr("listing", "texts must not contain CR or LF"));
         }
         if let Some(f) = &li.honoured_flags
-            && let Some(c) = f.chars().find(|c| !"aAdrtFl".contains(*c))
+            && let Some(c) = f.chars().find(|c| !"aAdrtFlR".contains(*c))
         {
             return Err(perr(
                 "listing.honoured_flags",
-                format!("unknown flag {c:?} (a, A, d, r, t, F, l)"),
+                format!("unknown flag {c:?} (a, A, d, r, t, F, l, R)"),
             ));
         }
         if let Some(c) = &li.classify
@@ -2029,6 +2461,69 @@ impl FtpPersona {
             check_time_format(&m.format).map_err(|e| perr("commands.mdtm.format", e))?;
             offset(m.utc_offset_minutes)
                 .ok_or_else(|| perr("commands.mdtm.utc_offset_minutes", "out of range"))?;
+            if m.set.as_ref().is_some_and(|s| s.time_min > s.time_max) {
+                return Err(perr("commands.mdtm.set.time_min", "after time_max"));
+            }
+        }
+        if let Some(m) = &self.commands.mfmt {
+            check_time_format(&m.format).map_err(|e| perr("commands.mfmt.format", e))?;
+        }
+        if let Some(a) = &self.argument_filter
+            && (a.contains_in_order.is_empty() || a.contains_in_order.iter().any(String::is_empty))
+        {
+            return Err(perr(
+                "argument_filter.contains_in_order",
+                "at least one non-empty string",
+            ));
+        }
+        if let Some(c) = &self.silent_close
+            && c.verbs.iter().chain(&c.prefixes).any(String::is_empty)
+        {
+            return Err(perr("silent_close", "empty string"));
+        }
+        if let Some(t) = &self.error_texts
+            && [
+                &t.not_found,
+                &t.permission_denied,
+                &t.not_a_directory,
+                &t.is_directory,
+                &t.exists,
+                &t.not_empty,
+                &t.other,
+            ]
+            .iter()
+            .any(|m| m.contains(['\r', '\n']))
+        {
+            return Err(perr("error_texts", "texts must not contain CR or LF"));
+        }
+        for (group, map) in [
+            ("without_argument", &self.commands.without_argument),
+            ("with_argument", &self.commands.with_argument),
+            ("after_login", &self.commands.after_login),
+            (
+                "after_login_without_argument",
+                &self.commands.after_login_without_argument,
+            ),
+        ] {
+            for verb in map.keys() {
+                check_verb(&format!("commands.{group}.{verb}"), verb)?;
+            }
+        }
+        if let Some(s) = &self.commands.site {
+            for verb in s.before_login.keys() {
+                check_verb(&format!("commands.site.before_login.{verb}"), verb)?;
+            }
+        }
+        if let Some(h) = &self.commands.help {
+            for verb in h.topics.keys() {
+                check_verb(&format!("commands.help.topics.{verb}"), verb)?;
+            }
+        }
+        if let Some(mask) = self.login.umask {
+            check_range("login.umask", u64::from(mask), 0, 0o777)?;
+        }
+        if let Some(n) = self.timeouts.no_transfer_secs {
+            check_range("timeouts.no_transfer_secs", n, 1, 1 << 24)?;
         }
         if let Some(m) = &self.mlst {
             check_time_format(&m.modify_format).map_err(|e| perr("mlst.modify_format", e))?;
@@ -2107,7 +2602,7 @@ impl FtpPersona {
             OverLongLine::Disconnect { reply } => {
                 opt(f, "limits.over_long_line.reply", reply);
             }
-            OverLongLine::Truncate => {}
+            OverLongLine::Truncate | OverLongLine::Discard { .. } => {}
         }
         let r = &self.replies;
         f("replies.unknown_command", &r.unknown_command);
@@ -2120,6 +2615,10 @@ impl FtpPersona {
         opt(f, "replies.login_timeout", &r.login_timeout);
         opt(f, "replies.session_limit", &r.session_limit);
         opt(f, "replies.shutdown", &r.shutdown);
+        opt(f, "replies.no_transfer_timeout", &r.no_transfer_timeout);
+        if let Some(a) = &self.argument_filter {
+            f("argument_filter.reply", &a.reply);
+        }
         f("pre_login.reply", &self.pre_login.reply);
         opt(f, "pre_login.unknown", &self.pre_login.unknown);
         opt(f, "pre_login.too_many", &self.pre_login.too_many);
@@ -2161,19 +2660,30 @@ impl FtpPersona {
             opt(f, "tls.ccc", &t.ccc);
             opt(f, "tls.auth_after_login", &t.auth_after_login);
             opt(f, "tls.data_not_resumed", &t.data_not_resumed);
+            opt(f, "tls.pbsz_nonzero", &t.pbsz_nonzero);
+            opt(f, "tls.ccc_without_tls", &t.ccc_without_tls);
             if let Some(r) = &t.refused_users {
                 f("tls.refused_users.reply", &r.reply);
             }
         }
         opt(f, "listing.missing", &self.listing.missing);
         opt(f, "listing.unreadable", &self.listing.unreadable);
+        opt(
+            f,
+            "listing.missing_after_data",
+            &self.listing.missing_after_data,
+        );
         if let Some(g) = &self.listing.glob {
             opt(f, "listing.glob.no_match", &g.no_match);
+            opt(f, "listing.glob.nlst_no_match", &g.nlst_no_match);
         }
         if let Some(m) = &self.mlst {
             f("mlst.not_found", &m.not_found);
             f("mlst.mlsd_not_dir", &m.mlsd_not_dir);
             f("mlst.opts_ok", &m.opts_ok);
+            opt(f, "mlst.opts_ok_none", &m.opts_ok_none);
+            opt(f, "mlst.opts_extra_words", &m.opts_extra_words);
+            opt(f, "mlst.mlsd_not_found", &m.mlsd_not_found);
             tr(f, "mlst.mlsd", &m.mlsd);
         }
         let p = &self.passive;
@@ -2216,8 +2726,24 @@ impl FtpPersona {
         }
         f("transfer.not_found", &t.not_found);
         opt(f, "transfer.is_directory", &t.is_directory);
+        opt(f, "transfer.denied", &t.denied);
+        opt(
+            f,
+            "transfer.append_restart_denied",
+            &t.append_restart_denied,
+        );
         f("transfer.upload_denied", &t.upload_denied);
         opt(f, "transfer.stall_reply", &t.stall_reply);
+        if let Some(d) = &t.during {
+            f("transfer.during.refused", &d.refused);
+            for r in d.replies.values() {
+                f("transfer.during.replies", r);
+            }
+            if let Some(a) = &d.abort_protected {
+                f("transfer.during.abort_protected.first", &a.first);
+                f("transfer.during.abort_protected.then", &a.then);
+            }
+        }
         if let OverCap::Abort { reply } = &t.over_cap {
             f("transfer.over_cap.reply", reply);
         }
@@ -2230,13 +2756,60 @@ impl FtpPersona {
         if let Some(x) = &c.help {
             f("commands.help.general", &x.general);
             opt(f, "commands.help.command", &x.command);
+            for (k, r) in &x.topics {
+                f(&format!("commands.help.topics.{k}"), r);
+            }
         }
         opt(f, "commands.noop", &c.noop);
+        for (group, map) in [
+            ("without_argument", &c.without_argument),
+            ("with_argument", &c.with_argument),
+            ("after_login", &c.after_login),
+            (
+                "after_login_without_argument",
+                &c.after_login_without_argument,
+            ),
+        ] {
+            for (k, r) in map {
+                f(&format!("commands.{group}.{k}"), r);
+            }
+        }
+        opt(f, "commands.allo_bad", &c.allo_bad);
+        if let Some(m) = &c.mff {
+            for (p, r) in [
+                ("ok", &m.ok),
+                ("bad_argument", &m.bad_argument),
+                ("bad_value", &m.bad_value),
+                ("unknown_fact", &m.unknown_fact),
+                ("fail", &m.fail),
+                ("denied", &m.denied),
+            ] {
+                f(&format!("commands.mff.{p}"), r);
+            }
+        }
+        if let Some(m) = &c.mfmt {
+            for (p, r) in [
+                ("ok", &m.ok),
+                ("bad_argument", &m.bad_argument),
+                ("bad_time", &m.bad_time),
+                ("bad_date", &m.bad_date),
+                ("fail", &m.fail),
+                ("denied", &m.denied),
+            ] {
+                f(&format!("commands.mfmt.{p}"), r);
+            }
+        }
         f("commands.quit", &c.quit);
         if let Some(x) = &c.stat {
             f("commands.stat.general", &x.general);
             opt(f, "commands.stat.not_found", &x.not_found);
             opt(f, "commands.stat.during_transfer", &x.during_transfer);
+            opt(f, "commands.stat.during_upload", &x.during_upload);
+            opt(
+                f,
+                "commands.stat.general_after_transfer",
+                &x.general_after_transfer,
+            );
         }
         if let Some(x) = &c.site {
             for (k, r) in &x.commands {
@@ -2244,6 +2817,39 @@ impl FtpPersona {
             }
             f("commands.site.unknown", &x.unknown);
             f("commands.site.missing_arg", &x.missing_arg);
+            for (k, r) in &x.before_login {
+                f(&format!("commands.site.before_login.{k}"), r);
+            }
+            opt(f, "commands.site.help_with_argument", &x.help_with_argument);
+            for (k, r) in &x.help_topics {
+                f(&format!("commands.site.help_topics.{k}"), r);
+            }
+            for (name, op) in [
+                ("chgrp", &x.chgrp),
+                ("utime", &x.utime),
+                ("mkdir", &x.mkdir),
+                ("rmdir", &x.rmdir),
+                ("symlink", &x.symlink),
+            ] {
+                if let Some(o) = op {
+                    f(&format!("commands.site.{name}.ok"), &o.ok);
+                    f(&format!("commands.site.{name}.fail"), &o.fail);
+                    f(
+                        &format!("commands.site.{name}.bad_argument"),
+                        &o.bad_argument,
+                    );
+                    opt(f, &format!("commands.site.{name}.bad_value"), &o.bad_value);
+                    opt(f, &format!("commands.site.{name}.denied"), &o.denied);
+                }
+            }
+            if let Some(c) = &x.chmod {
+                opt(f, "commands.site.chmod.missing_path", &c.missing_path);
+                opt(f, "commands.site.chmod.denied", &c.denied);
+            }
+            if let Some(c) = &x.copy {
+                opt(f, "commands.site.copy.bare_cpfr", &c.bare_cpfr);
+                opt(f, "commands.site.copy.bare_cpto", &c.bare_cpto);
+            }
             if let Some(u) = &x.umask {
                 f("commands.site.umask.show", &u.show);
                 f("commands.site.umask.set", &u.set);
@@ -2276,11 +2882,17 @@ impl FtpPersona {
         if let Some(x) = &c.size {
             f("commands.size.ok", &x.ok);
             f("commands.size.fail", &x.fail);
+            opt(f, "commands.size.is_directory", &x.is_directory);
             opt(f, "commands.size.ascii_refused", &x.ascii_refused);
         }
         if let Some(x) = &c.mdtm {
             f("commands.mdtm.ok", &x.ok);
             f("commands.mdtm.fail", &x.fail);
+            opt(f, "commands.mdtm.is_directory", &x.is_directory);
+            if let Some(s) = &x.set {
+                f("commands.mdtm.set.ok", &s.ok);
+                f("commands.mdtm.set.fail", &s.fail);
+            }
         }
         if let Some(x) = &c.rest {
             f("commands.rest.ok", &x.ok);
@@ -2324,6 +2936,7 @@ impl FtpPersona {
         if let Some(x) = &c.opts {
             f("commands.opts.utf8_on", &x.utf8_on);
             opt(f, "commands.opts.utf8_off", &x.utf8_off);
+            opt(f, "commands.opts.utf8_missing", &x.utf8_missing);
             f("commands.opts.unknown", &x.unknown);
         }
         opt(f, "commands.host", &c.host);

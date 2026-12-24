@@ -1,0 +1,929 @@
+{
+ "schema": "rsh-proto-smtp/transcripts@1",
+ "source": "live capture of Postfix 3.10.13 with Dovecot SASL, variant container: relay_domains = partner.example, .sub.example; smtpd_authorized_xclient_hosts = client network",
+ "transcripts": [
+  {
+   "id": "var25-etrn",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-XCLIENT NAME ADDR PROTO HELO REVERSE_NAME PORT LOGIN DESTADDR DESTPORT\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "250 Queuing started\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [
+      {
+       "text": "250 Queuing started\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 8,
+     "lines": [
+      {
+       "text": "459 <a.sub.example>: service unavailable\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 10,
+     "lines": [
+      {
+       "text": "459 <sub.example>: service unavailable\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 12,
+     "lines": [
+      {
+       "text": "459 <other.example>: service unavailable\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 14,
+     "lines": [
+      {
+       "text": "459 <northwind-trading.example>: service unavailable\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 16,
+     "lines": [
+      {
+       "text": "501 Error: invalid parameter syntax\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 18,
+     "lines": [
+      {
+       "text": "250 Queuing started\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 20,
+     "lines": [
+      {
+       "text": "250 Queuing started\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 22,
+     "lines": [
+      {
+       "text": "459 <[127.0.0.1]>: service unavailable\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 24,
+     "lines": [
+      {
+       "text": "500 Syntax: ETRN domain\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 26,
+     "lines": [
+      {
+       "text": "500 Syntax: ETRN domain\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 28,
+     "lines": [
+      {
+       "text": "501 Error: invalid parameter syntax\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 30,
+     "lines": [
+      {
+       "text": "250 2.1.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 32,
+     "lines": [
+      {
+       "text": "503 Error: MAIL transaction in progress\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 34,
+     "lines": [
+      {
+       "text": "250 2.0.0 Ok\r\n",
+       "at_ms": 1000
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 36,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n",
+       "at_ms": 1000
+      }
+     ],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "var25-xclient-login",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-XCLIENT NAME ADDR PROTO HELO REVERSE_NAME PORT LOGIN DESTADDR DESTPORT\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-XCLIENT NAME ADDR PROTO HELO REVERSE_NAME PORT LOGIN DESTADDR DESTPORT\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 8,
+     "lines": [
+      {
+       "text": "250 2.1.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 10,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 12,
+     "lines": [
+      {
+       "text": "250 2.0.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 14,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 16,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-XCLIENT NAME ADDR PROTO HELO REVERSE_NAME PORT LOGIN DESTADDR DESTPORT\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 18,
+     "lines": [
+      {
+       "text": "250 2.1.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 20,
+     "lines": [
+      {
+       "text": "454 4.7.1 <x@example.org>: Relay access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 22,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "sub-var-xclient-login",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-XCLIENT NAME ADDR PROTO HELO REVERSE_NAME PORT LOGIN DESTADDR DESTPORT\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 7,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-AUTH PLAIN LOGIN CRAM-MD5\r\n"
+      },
+      {
+       "text": "250-XCLIENT NAME ADDR PROTO HELO REVERSE_NAME PORT LOGIN DESTADDR DESTPORT\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 9,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 11,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-AUTH PLAIN LOGIN CRAM-MD5\r\n"
+      },
+      {
+       "text": "250-XCLIENT NAME ADDR PROTO HELO REVERSE_NAME PORT LOGIN DESTADDR DESTPORT\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 13,
+     "lines": [
+      {
+       "text": "250 2.1.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 15,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 17,
+     "lines": [
+      {
+       "text": "250 2.0.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 19,
+     "lines": [
+      {
+       "text": "503 5.5.1 Error: already authenticated\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 21,
+     "lines": [
+      {
+       "text": "554 5.5.1 Error: TLS already active\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 23,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ],
+   "tls": [
+    {
+     "step": 5,
+     "version": "TLSv1_3",
+     "cipher": "TLS13_AES_256_GCM_SHA384",
+     "certs": 1
+    }
+   ]
+  },
+  {
+   "id": "sub-var-xclient-after-auth",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-XCLIENT NAME ADDR PROTO HELO REVERSE_NAME PORT LOGIN DESTADDR DESTPORT\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 7,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-AUTH PLAIN LOGIN CRAM-MD5\r\n"
+      },
+      {
+       "text": "250-XCLIENT NAME ADDR PROTO HELO REVERSE_NAME PORT LOGIN DESTADDR DESTPORT\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 9,
+     "lines": [
+      {
+       "text": "235 2.7.0 Authentication successful\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 11,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 13,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-AUTH PLAIN LOGIN CRAM-MD5\r\n"
+      },
+      {
+       "text": "250-XCLIENT NAME ADDR PROTO HELO REVERSE_NAME PORT LOGIN DESTADDR DESTPORT\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 15,
+     "lines": [
+      {
+       "text": "250 2.1.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 17,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 19,
+     "lines": [
+      {
+       "text": "250 2.0.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 21,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 23,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-AUTH PLAIN LOGIN CRAM-MD5\r\n"
+      },
+      {
+       "text": "250-XCLIENT NAME ADDR PROTO HELO REVERSE_NAME PORT LOGIN DESTADDR DESTPORT\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 25,
+     "lines": [
+      {
+       "text": "250 2.1.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 27,
+     "lines": [
+      {
+       "text": "554 5.7.1 <x@example.org>: Recipient address rejected: Access denied\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 29,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ],
+   "tls": [
+    {
+     "step": 5,
+     "version": "TLSv1_3",
+     "cipher": "TLS13_AES_256_GCM_SHA384",
+     "certs": 1
+    }
+   ]
+  }
+ ]
+}

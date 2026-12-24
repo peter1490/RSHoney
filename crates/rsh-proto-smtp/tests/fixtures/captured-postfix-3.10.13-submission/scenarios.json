@@ -1,0 +1,3078 @@
+{
+ "schema": "rsh-proto-smtp/scenarios@1",
+ "description": "AUTH and submission-service behaviour of Postfix 3.10.13 with Dovecot SASL.",
+ "scenarios": [
+  {
+   "id": "sub-greeting",
+   "description": "Banner and QUIT on 587",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-ehlo-plain",
+   "description": "EHLO before TLS",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-helo-plain",
+   "description": "HELO before TLS",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "HELO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-before-tls",
+   "description": "Commands before STARTTLS on the submission service",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH LOGIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH CRAM-MD5\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL FROM:<a@example.com>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<jsmith@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "VRFY jsmith\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "ETRN x\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "NOOP\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "HELP\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "XCLIENT NAME=a\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EXPN root\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "DATA\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-ehlo-tls",
+   "description": "EHLO after STARTTLS",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-plain-ok",
+   "description": "AUTH PLAIN with initial response, then EHLO, AUTH again",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 20000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH LOGIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-plain-challenge",
+   "description": "AUTH PLAIN without initial response",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 20000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-plain-authzid",
+   "description": "AUTH PLAIN with an authorisation identity equal to the user",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN anNtaXRoAGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 20000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-plain-authzid-other",
+   "description": "AUTH PLAIN asking to act as another user",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN bWxvcGV6AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 20000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-login-ok",
+   "description": "AUTH LOGIN",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH LOGIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "anNtaXRo\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "Tm9ydGh3aW5kMjAyNiE=\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 20000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-login-initial",
+   "description": "AUTH LOGIN with the user as initial response",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH LOGIN anNtaXRo\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "Tm9ydGh3aW5kMjAyNiE=\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 20000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-cram-ok",
+   "description": "AUTH CRAM-MD5",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH CRAM-MD5\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "cram": {
+      "user": "jsmith",
+      "password": "Northwind2026!"
+     }
+    },
+    {
+     "read": 1,
+     "timeout_ms": 20000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-cram-initial",
+   "description": "AUTH CRAM-MD5 with an initial response",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH CRAM-MD5 eCB5\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 20000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-case",
+   "description": "Mechanism and verb in lower case",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "auth plain AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 20000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-user-case",
+   "description": "User name in upper case",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AEpTTUlUSABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 20000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-fail-plain",
+   "description": "Wrong password, PLAIN",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZy1wYXNzd29yZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "NOOP\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-fail-plain-challenge",
+   "description": "Wrong password, PLAIN with a challenge",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AGpzbWl0aAB3cm9uZy1wYXNzd29yZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-fail-login",
+   "description": "Wrong password, LOGIN",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH LOGIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "anNtaXRo\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "d3JvbmctcGFzc3dvcmQ=\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-fail-cram",
+   "description": "Wrong password, CRAM-MD5",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH CRAM-MD5\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "cram": {
+      "user": "jsmith",
+      "password": "nope"
+     }
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-fail-user",
+   "description": "Unknown user",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGFkbWluAGFkbWluMTIz\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "AUTH LOGIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "YWRtaW5Abm9ydGh3aW5kLXRyYWRpbmcuZXhhbXBsZQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "YWRtaW4xMjM=\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-fail-empty",
+   "description": "Empty user and password",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AAA=\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "AUTH PLAIN =\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "AUTH LOGIN =\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-fail-twice",
+   "description": "Two failures in one connection",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZy1wYXNzd29yZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZy1wYXNzd29yZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-login-empty",
+   "description": "LOGIN with empty user name and password",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH LOGIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-cram-bad-answer",
+   "description": "Malformed CRAM-MD5 answers",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH CRAM-MD5\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "!!!!\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH CRAM-MD5\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "bm9zcGFjZQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH CRAM-MD5\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-cram-unknown",
+   "description": "CRAM-MD5 for an unknown user",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH CRAM-MD5\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "cram": {
+      "user": "admin",
+      "password": "admin"
+     }
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-fail-plain-empty-eq",
+   "description": "PLAIN with the explicit empty response, then more",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN =\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "NOOP\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-syntax",
+   "description": "Malformed AUTH commands",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN a b\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO bar\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH DIGEST-MD5\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH XOAUTH2 dXNlcj1hAWF1dGg9QmVhcmVyIHQBAQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN !!!!\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN =\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN anNtaXRo\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN YQBi\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN YQBiAGMAZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-cancel",
+   "description": "Cancelling with *",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "*\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH LOGIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "*\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH LOGIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "anNtaXRo\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "*\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH CRAM-MD5\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "*\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "NOOP\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-bad-base64",
+   "description": "Bad base64 in the answers",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "!!!!\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH LOGIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "zz z\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH LOGIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "anNtaXRo\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "%%%\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH LOGIN !!\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "NOOP\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-before-ehlo",
+   "description": "AUTH right after STARTTLS without EHLO",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-transaction",
+   "description": "AUTH inside a mail transaction",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL FROM:<x@example.com>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-relay-noauth",
+   "description": "Mail without AUTH",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL FROM:<x@example.com>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<victim@example.org>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<jsmith@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<nobody-here@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "DATA\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-relay-auth",
+   "description": "Mail after AUTH is relayed",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "MAIL FROM:<jsmith@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<victim@example.org>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<nobody-here@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "DATA\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "Subject: t\r\n\r\nbody\r\n.\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-mail-auth-param",
+   "description": "MAIL with AUTH= after AUTH",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "MAIL FROM:<a@example.com> AUTH=<>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL FROM:<a@example.com> AUTH=a@example.com\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL FROM:<a@example.com> AUTH=bad value\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-rset-helo-keep-auth",
+   "description": "RSET, HELO and EHLO keep the authentication",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "HELO x\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO y\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-long-initial",
+   "description": "Initial response of 12288 and 12289 characters",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "NOOP\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-long-response",
+   "description": "Long answer to a challenge",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 30000
+    },
+    {
+     "send": "NOOP\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-fail-many",
+   "description": "Twelve wrong passwords on one connection",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZy1wYXNzd29yZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZy1wYXNzd29yZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZy1wYXNzd29yZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZy1wYXNzd29yZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZy1wYXNzd29yZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZy1wYXNzd29yZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZy1wYXNzd29yZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZy1wYXNzd29yZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZy1wYXNzd29yZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZy1wYXNzd29yZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZy1wYXNzd29yZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZy1wYXNzd29yZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-errors-unknown-mechanism",
+   "description": "Unknown mechanisms until the error limit",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-fail-then-errors",
+   "description": "Failures counted with other errors",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZy1wYXNzd29yZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZy1wYXNzd29yZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aAB3cm9uZy1wYXNzd29yZA==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-before-tls-more",
+   "description": "More commands before STARTTLS",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "BDAT 0 LAST\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "XFORWARD NAME=a\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "FOO\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS x\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-auth-unknown-case",
+   "description": "Unknown mechanism in lower case",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "auth foo\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH Plain x\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-timeout-auth",
+   "description": "No answer to the AUTH challenge",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "read": 1,
+     "timeout_ms": 400000
+    }
+   ],
+   "slow": true,
+   "vary_auth_delays": true
+  }
+ ]
+}

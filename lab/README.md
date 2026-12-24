@@ -68,6 +68,8 @@ All versions below were read from the running software, not from the image tags 
 | `krb5-kdc-1.21.3` | Debian MIT Kerberos `krb5-kdc=1.21.3-5+deb13u2`, five KDC configurations | kdc01 18220 (TCP); UDP and the other four only on the lab network |
 | `net-snmp-5.9.4` | Debian `snmpd=5.9.4+dfsg-2+deb13u1` | nwt-mon01.northwind-trading.example 18230 (TCP); UDP only on the lab network |
 | `strongswan-6.0.1` | Debian strongSwan `6.0.1-6+deb13u7`, IKEv1 and IKEv2 | network 10.231.24.0/24 only; charon needs `NET_ADMIN` in its own namespace, so it has a `run.sh` instead of a compose file and `lab/up.sh` does not start it |
+| `samba-ad-4.22.11` | Debian `samba-ad-dc=2:4.22.11+dfsg-0+deb13u1`, Active Directory domain controller | 18280 (LDAP), 18281 (LDAPS); CLDAP only on the lab network |
+| `proftpd-1.3.8c` | Debian `proftpd-core=1.3.8.c+dfsg-4+deb13u5`, FTPS (AUTH TLS), mod_copy | ftp.northwind-trading.example 18290, passive 18291–18294 |
 
 Full digests are in each `compose.yaml`. The Debian-built images use
 `debian:trixie-20261123-slim@sha256:8aa5a7bf…b44a0`, with exact package versions from the Debian snapshot

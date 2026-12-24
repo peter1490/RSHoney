@@ -97,6 +97,9 @@ impl PersonaRecipientPolicy {
         if dir.routing_is_relay && local.contains(['%', '!', '@']) {
             return relay();
         }
+        if local.is_empty() && dir.empty_local_part_exists && domain.is_some_and(is_local) {
+            return RecipientDecision::Accept;
+        }
         if local.eq_ignore_ascii_case("postmaster") && domain.is_none_or(is_local) {
             return RecipientDecision::Accept;
         }
@@ -140,9 +143,10 @@ fn is_own_literal(domain: &str, own: IpAddr) -> bool {
         .split_at_checked(5)
         .filter(|(tag, _)| tag.eq_ignore_ascii_case("IPv6:"))
         .map_or(literal, |(_, rest)| rest);
-    literal
-        .parse::<IpAddr>()
-        .is_ok_and(|ip| ip == own || ip == IpAddr::V4(Ipv4Addr::LOCALHOST))
+    crate::address::ipv4(literal)
+        .map(IpAddr::V4)
+        .or_else(|| literal.parse::<IpAddr>().ok())
+        .is_some_and(|ip| ip == own || ip == IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
 
 impl RecipientPolicy for PersonaRecipientPolicy {

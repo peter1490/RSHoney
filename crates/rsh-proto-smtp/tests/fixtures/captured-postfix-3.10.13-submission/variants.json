@@ -1,0 +1,402 @@
+{
+ "schema": "rsh-proto-smtp/scenarios@1",
+ "scenarios": [
+  {
+   "id": "var25-etrn",
+   "description": "ETRN with relay_domains = partner.example, .sub.example (port 25)",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "ETRN partner.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "ETRN PARTNER.EXAMPLE\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "ETRN a.sub.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "ETRN sub.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "ETRN other.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "ETRN northwind-trading.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "ETRN partner.example.\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "ETRN @partner.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "ETRN #partner.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "ETRN [127.0.0.1]\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "ETRN\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "ETRN a b\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "ETRN -partner.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@example.com>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "ETRN partner.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "var25-xclient-login",
+   "description": "XCLIENT LOGIN from an authorised client (port 25)",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "XCLIENT LOGIN=alice\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@example.com>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<x@example.org>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "XCLIENT LOGIN=[UNAVAILABLE]\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@example.com>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<x@example.org>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-var-xclient-login",
+   "description": "XCLIENT LOGIN on the submission service",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "XCLIENT LOGIN=alice\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL FROM:<a@example.com>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<x@example.org>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  },
+  {
+   "id": "sub-var-xclient-after-auth",
+   "description": "XCLIENT replaces a SASL login",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "XCLIENT LOGIN=alice\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL FROM:<a@example.com>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<x@example.org>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "XCLIENT LOGIN=[UNAVAILABLE]\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL FROM:<a@example.com>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<x@example.org>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ],
+   "vary_auth_delays": true
+  }
+ ]
+}

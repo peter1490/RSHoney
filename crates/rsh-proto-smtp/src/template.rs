@@ -301,6 +301,8 @@ pub(crate) struct RenderContext<'a> {
     pub orcpt: Option<&'a str>,
     /// Longest echoed value, in characters.
     pub echo_max: usize,
+    /// `{param}` keeps control characters (all but CR, LF and NUL).
+    pub keep_controls: bool,
 }
 
 impl<'a> RenderContext<'a> {
@@ -335,6 +337,7 @@ impl<'a> RenderContext<'a> {
             notify: None,
             orcpt: None,
             echo_max: MAX_ECHO_CHARS,
+            keep_controls: false,
         }
     }
 
@@ -360,6 +363,15 @@ impl<'a> RenderContext<'a> {
             Var::Command => push_sanitised(self.command, self.echo_max, out),
             Var::QueueId => out.push_str(self.queue_id.unwrap_or("")),
             Var::Mechanism => push_sanitised(self.mechanism, self.echo_max, out),
+            Var::Param if self.keep_controls => {
+                if let Some(v) = self.param {
+                    out.extend(
+                        v.chars()
+                            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                            .take(self.echo_max),
+                    );
+                }
+            }
             Var::Param => push_sanitised(self.param, self.echo_max, out),
             // ASCII controls only: a refused XCLIENT value keeps other characters as the
             // reference prints them.

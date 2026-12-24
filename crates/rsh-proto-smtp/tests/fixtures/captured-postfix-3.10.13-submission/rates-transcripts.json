@@ -1,0 +1,1284 @@
+{
+ "schema": "rsh-proto-smtp/transcripts@1",
+ "source": "live capture from the rate-limited variant of the reference (PROVENANCE.md, \"Rate limits\")",
+ "transcripts": [
+  {
+   "id": "rate25-rcpt",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "503 5.5.1 Error: need MAIL command\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [
+      {
+       "text": "503 5.5.1 Error: need MAIL command\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 8,
+     "lines": [
+      {
+       "text": "503 5.5.1 Error: need MAIL command\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 10,
+     "lines": [
+      {
+       "text": "250 2.1.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 12,
+     "lines": [
+      {
+       "text": "501 5.5.4 Syntax: RCPT TO:<address>\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 14,
+     "lines": [
+      {
+       "text": "501 5.5.4 Syntax: RCPT TO:<address>\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 16,
+     "lines": [
+      {
+       "text": "555 5.5.4 Unsupported option: FOO=1\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 18,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 20,
+     "lines": [
+      {
+       "text": "250 2.1.5 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 22,
+     "lines": [
+      {
+       "text": "450 4.7.1 Error: too many recipients from 172.17.0.1\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 24,
+     "lines": [
+      {
+       "text": "450 4.7.1 Error: too many recipients from 172.17.0.1\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 26,
+     "lines": [
+      {
+       "text": "250 2.0.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 28,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "rate25-mail",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "250 2.1.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [
+      {
+       "text": "250 2.0.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 8,
+     "lines": [
+      {
+       "text": "501 5.5.4 Syntax: MAIL FROM:<address>\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 10,
+     "lines": [
+      {
+       "text": "501 5.5.4 Syntax: MAIL FROM:<address>\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 12,
+     "lines": [
+      {
+       "text": "555 5.5.4 Unsupported option: FOO=1\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 14,
+     "lines": [
+      {
+       "text": "450 4.7.1 Error: too much mail from 172.17.0.1\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 16,
+     "lines": [
+      {
+       "text": "503 5.5.1 Error: need MAIL command\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 18,
+     "lines": [
+      {
+       "text": "450 4.7.1 Error: too much mail from 172.17.0.1\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 20,
+     "lines": [
+      {
+       "text": "450 4.7.1 Error: too much mail from 172.17.0.1\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 22,
+     "lines": [
+      {
+       "text": "450 4.7.1 Error: too much mail from 172.17.0.1\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 24,
+     "lines": [
+      {
+       "text": "501 5.5.4 Syntax: MAIL FROM:<address>\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 26,
+     "lines": [
+      {
+       "text": "250 2.0.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 28,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "rate25-auth",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "503 5.5.1 Error: authentication not enabled\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [
+      {
+       "text": "503 5.5.1 Error: authentication not enabled\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 8,
+     "lines": [
+      {
+       "text": "503 5.5.1 Error: authentication not enabled\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 10,
+     "lines": [
+      {
+       "text": "450 4.7.1 Error: too many AUTH commands from 172.17.0.1\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 12,
+     "lines": [
+      {
+       "text": "450 4.7.1 Error: too many AUTH commands from 172.17.0.1\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 14,
+     "lines": [
+      {
+       "text": "250 2.0.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 16,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "rate25-conn-4",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "rate25-conn-5",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "rate25-conn-6",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "rate25-conn-7",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "421 4.7.0 mail.northwind-trading.example Error: too many connections from 172.17.0.1\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ]
+  },
+  {
+   "id": "sub-rate-auth",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "530 5.7.0 Must issue a STARTTLS command first\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [
+      {
+       "text": "530 5.7.0 Must issue a STARTTLS command first\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 8,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 11,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-AUTH PLAIN LOGIN CRAM-MD5\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 13,
+     "lines": [
+      {
+       "text": "501 5.5.4 Syntax: AUTH mechanism\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 15,
+     "lines": [
+      {
+       "text": "535 5.7.8 Error: authentication failed: Invalid authentication mechanism: 'FOOBAR'\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 17,
+     "lines": [
+      {
+       "text": "535 5.7.8 Error: authentication failed: Invalid base64 data in initial response\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 19,
+     "lines": [
+      {
+       "text": "450 4.7.1 Error: too many AUTH commands from 172.17.0.1\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 21,
+     "lines": [
+      {
+       "text": "450 4.7.1 Error: too many AUTH commands from 172.17.0.1\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 23,
+     "lines": [
+      {
+       "text": "450 4.7.1 Error: too many AUTH commands from 172.17.0.1\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 25,
+     "lines": [
+      {
+       "text": "250 2.1.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 27,
+     "lines": [
+      {
+       "text": "250 2.0.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 29,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ],
+   "tls": [
+    {
+     "step": 9,
+     "version": "TLSv1_3",
+     "cipher": "TLS13_AES_256_GCM_SHA384",
+     "certs": 1
+    }
+   ]
+  },
+  {
+   "id": "sub-rate-tls-2",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 7,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-AUTH PLAIN LOGIN CRAM-MD5\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 9,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ],
+   "tls": [
+    {
+     "step": 5,
+     "version": "TLSv1_3",
+     "cipher": "TLS13_AES_256_GCM_SHA384",
+     "certs": 1
+    }
+   ]
+  },
+  {
+   "id": "sub-rate-tls-3",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 7,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-AUTH PLAIN LOGIN CRAM-MD5\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 9,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ],
+   "tls": [
+    {
+     "step": 5,
+     "version": "TLSv1_3",
+     "cipher": "TLS13_AES_256_GCM_SHA384",
+     "certs": 1
+    }
+   ]
+  },
+  {
+   "id": "sub-rate-tls-4",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 7,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-AUTH PLAIN LOGIN CRAM-MD5\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 9,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ],
+   "tls": [
+    {
+     "step": 5,
+     "version": "TLSv1_3",
+     "cipher": "TLS13_AES_256_GCM_SHA384",
+     "certs": 1
+    }
+   ]
+  },
+  {
+   "id": "sub-rate-tls-5",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "220 2.0.0 Ready to start TLS\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [
+      {
+       "text": "421 4.7.0 mail.northwind-trading.example Error: too many new TLS sessions from unknown[172.17.0.1]\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ],
+   "tls": [
+    {
+     "step": 5,
+     "version": "TLSv1_3",
+     "cipher": "TLS13_AES_256_GCM_SHA384",
+     "certs": 1
+    }
+   ]
+  },
+  {
+   "id": "sub-rate-tls-6",
+   "reads": [
+    {
+     "step": 0,
+     "lines": [
+      {
+       "text": "220 mail.northwind-trading.example ESMTP Postfix (Debian)\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 2,
+     "lines": [
+      {
+       "text": "250-mail.northwind-trading.example\r\n"
+      },
+      {
+       "text": "250-PIPELINING\r\n"
+      },
+      {
+       "text": "250-SIZE 10240000\r\n"
+      },
+      {
+       "text": "250-VRFY\r\n"
+      },
+      {
+       "text": "250-ETRN\r\n"
+      },
+      {
+       "text": "250-STARTTLS\r\n"
+      },
+      {
+       "text": "250-ENHANCEDSTATUSCODES\r\n"
+      },
+      {
+       "text": "250-8BITMIME\r\n"
+      },
+      {
+       "text": "250-DSN\r\n"
+      },
+      {
+       "text": "250-SMTPUTF8\r\n"
+      },
+      {
+       "text": "250 CHUNKING\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 4,
+     "lines": [
+      {
+       "text": "454 4.7.0 Error: too many new TLS sessions from unknown[172.17.0.1]\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 6,
+     "lines": [
+      {
+       "text": "250 2.0.0 Ok\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 8,
+     "lines": [
+      {
+       "text": "454 4.7.0 Error: too many new TLS sessions from unknown[172.17.0.1]\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 10,
+     "lines": [
+      {
+       "text": "530 5.7.0 Must issue a STARTTLS command first\r\n"
+      }
+     ],
+     "end": "open"
+    },
+    {
+     "step": 12,
+     "lines": [
+      {
+       "text": "221 2.0.0 Bye\r\n"
+      }
+     ],
+     "end": "eof"
+    }
+   ]
+  }
+ ]
+}

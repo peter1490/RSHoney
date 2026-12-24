@@ -141,6 +141,9 @@ fn glob(braces: bool, expand_directories: bool, no_match: Option<Reply>) -> Arc<
             braces,
             expand_directories,
             no_match,
+            brackets: false,
+            directories: false,
+            nlst_no_match: None,
         });
     })
 }
@@ -456,6 +459,8 @@ fn chmod_persona(unix: bool) -> Arc<FtpPersona> {
             bad_argument: reply(501, "want: mode path"),
             lenient_mode: false,
             mode_mask: None,
+            missing_path: None,
+            denied: None,
         });
     })
 }
@@ -541,6 +546,11 @@ fn copy_persona(unix: bool, max_bytes: u64) -> Arc<FtpPersona> {
             cpto_fail: reply(550, "copy failed"),
             cpto_without_cpfr: reply(503, "CPFR first"),
             max_bytes,
+            cpfr_checks_read: true,
+            first_cpfr_wins: false,
+            directories: false,
+            bare_cpfr: None,
+            bare_cpto: None,
         });
     })
 }

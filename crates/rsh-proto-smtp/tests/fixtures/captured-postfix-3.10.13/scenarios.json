@@ -21271,6 +21271,804 @@
     }
    ],
    "slow": true
+  },
+  {
+   "id": "lit-own-and-loopback",
+   "description": "Address literals: own address, loopback net, other hosts",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@example.com>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[127.0.0.2]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[127.0.0.3]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[10.231.8.11]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[192.0.2.1]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[127.000.000.001]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[10.231.8.10]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[0.0.0.0]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<user@[255.255.255.255]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[127.0.0.02]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[127.0.0.001]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "lit-ipv6",
+   "description": "IPv6 literals",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@example.com>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[IPv6:::1]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[ipv6:::1]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[IPV6:::1]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[IPv6:0:0:0:0:0:0:0:1]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[::1]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[IPv6:fe80::1%eth0]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "lit-bad",
+   "description": "Literals and dotted forms that are not addresses",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@example.com>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[x:1]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[1.2.3]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[127.0.0.1.]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[ 127.0.0.1 ]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[256.1.1.1]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[1.2.3.4.5]>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@127.0.0.1>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@10.231.8.10>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@127.1>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@123>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[127.0.0.1]:25>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "lit-hosts",
+   "description": "Host name forms",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@example.com>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@mail.northwind-trading.example.>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@.northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@northwind-trading..example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@localhost>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@LOCALHOST>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@example-.org>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@-a.org>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@a_b.org>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "addr-more",
+   "description": "More address forms",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@example.com>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith.@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<.jsmith@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<j..smith@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:jsmith@northwind-trading.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<\"j smith\"@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<\"jsmith\\\"\"@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith(c)@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@northwind-trading.example> junk\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<postmaster>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<\"\"@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "addr-routes-literal",
+   "description": "Source routes and literals in routes",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@example.com>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<@a.example,@b.example:jsmith@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<@[127.0.0.1]:jsmith@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@[127.0.0.1] >\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "echo-control-bytes",
+   "description": "Control bytes in parameters that replies echo",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@example.com> FOO\u0001BAR\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@example.com> AB=1\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@example.com> X\u001b[31mY\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@example.com> P\bQ\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@example.com> V\u000bW\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "MAIL FROM:<a@example.com>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<x\u0001y@example.org>\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "RCPT TO:<jsmith@northwind-trading.example> Z\u0002\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "VRFY a\u0001b\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1
+    }
+   ]
+  },
+  {
+   "id": "tlsg-plaintext",
+   "description": "A command instead of a ClientHello",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send_b64": "RUhMTyBjbGllbnQuZXhhbXBsZQ0K"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 5000,
+     "grace_ms": 1000
+    }
+   ]
+  },
+  {
+   "id": "tlsg-junk",
+   "description": "Random bytes instead of a ClientHello",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send_b64": "AAECanVua2p1bmtqdW5rDQo="
+    },
+    {
+     "read": 1,
+     "timeout_ms": 5000,
+     "grace_ms": 1000
+    }
+   ]
+  },
+  {
+   "id": "tlsg-http",
+   "description": "An HTTP request instead of a ClientHello",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send_b64": "R0VUIC8gSFRUUC8xLjANCg0K"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 5000,
+     "grace_ms": 1000
+    }
+   ]
+  },
+  {
+   "id": "tlsg-bad-record",
+   "description": "A handshake record with a bad body",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send_b64": "FgMBAAVoZWxsbw=="
+    },
+    {
+     "read": 1,
+     "timeout_ms": 5000,
+     "grace_ms": 1000
+    }
+   ]
+  },
+  {
+   "id": "tlsg-long-record",
+   "description": "A record announcing more than the maximum length",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send_b64": "FgMB//9BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ=="
+    },
+    {
+     "read": 1,
+     "timeout_ms": 5000,
+     "grace_ms": 1000
+    }
+   ]
+  },
+  {
+   "id": "tlsg-alert",
+   "description": "An alert record instead of a ClientHello",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send_b64": "FQMBAAICKA=="
+    },
+    {
+     "read": 1,
+     "timeout_ms": 5000,
+     "grace_ms": 1000
+    }
+   ]
+  },
+  {
+   "id": "tlsg-ssl3",
+   "description": "Version 3.0 and a junk hello",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send_b64": "FgMAAC8BAAArAwAREREREREREREREREREREREREREREREREREREREREREQAABAAKAC8BAA=="
+    },
+    {
+     "read": 1,
+     "timeout_ms": 5000,
+     "grace_ms": 1000
+    }
+   ]
+  },
+  {
+   "id": "tlsg-nosuites",
+   "description": "A TLS 1.2 ClientHello with no usable suite",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send_b64": "FgMDAC0BAAApAwMiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIgAAAgABAQA="
+    },
+    {
+     "read": 1,
+     "timeout_ms": 5000,
+     "grace_ms": 1000
+    }
+   ]
+  },
+  {
+   "id": "tlsg-ssl2",
+   "description": "An SSLv2 hello",
+   "steps": [
+    {
+     "read": 1
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1
+    },
+    {
+     "send_b64": "gC4BAAIAFQAAABABAIACAIADAIAEAIAFAIBBQUFBQUFBQUFBQUFBQUFB"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 5000,
+     "grace_ms": 1000
+    }
+   ]
   }
  ]
 }

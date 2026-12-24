@@ -183,6 +183,15 @@ pub trait FtpFileSystem: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Box<dyn FileWriter>, FsError>> {
         Box::pin(ready(Err(FsError::ReadOnly)))
     }
+    /// Creates a symbolic link at `path` to `target`.
+    fn symlink<'a>(
+        &'a self,
+        _path: &'a FtpPath,
+        _target: &'a [u8],
+        _now: i64,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(ready(Err(FsError::Unsupported)))
+    }
     /// Gives a node the session has just created to an owner and group (`unix_writes`).
     /// Default: not kept.
     fn set_owner<'a>(
@@ -981,8 +990,11 @@ impl OverlayFs {
 
     /// Whether children of `dir` come only from the overlay (a directory created or
     /// re-created there).
+    /// Whether nothing of the base tree shows through at `dir`: an overlay directory made
+    /// where something was removed or renamed away. (An overlay directory that only records
+    /// new metadata of a base directory is not one.)
     fn overlay_only(&self, dir: &FtpPath) -> bool {
-        matches!(self.view(dir), View::Node(OvNode::Dir { .. }))
+        matches!(self.view(dir), View::Node(OvNode::Dir { opaque: true, .. }))
     }
 
     fn check_room(&self, s: &OverlayState, path: &FtpPath) -> Result<(), FsError> {
@@ -1051,7 +1063,16 @@ impl FtpFileSystem for OverlayFs {
             let mut entries: BTreeMap<Vec<u8>, DirEntry> = BTreeMap::new();
             let mut order: Vec<Vec<u8>> = Vec::new();
             if !self.overlay_only(dir) {
-                for e in self.base.list(dir, max).await? {
+                let base = match self.base.list(dir, max).await {
+                    // A directory made in the overlay has nothing under it in the base.
+                    Err(FsError::NotFound | FsError::NotADirectory)
+                        if matches!(self.view(dir), View::Node(OvNode::Dir { .. })) =>
+                    {
+                        Vec::new()
+                    }
+                    other => other?,
+                };
+                for e in base {
                     order.push(e.name.clone());
                     entries.insert(e.name.clone(), e);
                 }
@@ -1143,6 +1164,37 @@ impl FtpFileSystem for OverlayFs {
         })
     }
 
+    fn symlink<'a>(
+        &'a self,
+        path: &'a FtpPath,
+        target: &'a [u8],
+        now: i64,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async move {
+            self.parent_is_dir(path).await?;
+            if self.stat_inner(path).await.is_ok() {
+                return Err(FsError::AlreadyExists);
+            }
+            let parent = self.stat_inner(&path.parent()).await?;
+            self.put(
+                path.clone(),
+                OvNode::File {
+                    meta: FileMeta {
+                        kind: FileKind::Symlink {
+                            target: target.to_vec(),
+                        },
+                        size: target.len() as u64,
+                        mtime: now,
+                        mode: 0o777,
+                        nlink: 1,
+                        ..parent
+                    },
+                    content: Bytes::new(),
+                },
+            )
+        })
+    }
+
     fn remove_file<'a>(&'a self, path: &'a FtpPath) -> BoxFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             let meta = self.stat_inner(path).await?;
@@ -1178,6 +1230,10 @@ impl FtpFileSystem for OverlayFs {
         Box::pin(async move {
             let meta = self.stat_inner(from).await?;
             self.parent_is_dir(to).await?;
+            // rename(2) of a file onto itself does nothing and succeeds.
+            if to == from {
+                return Ok(());
+            }
             if to.starts_with(from) {
                 return Err(FsError::PermissionDenied);
             }
@@ -1589,6 +1645,27 @@ entries:
             o.open_write(&b, WriteMode::Unique, 0, 8).await,
             Err(FsError::AlreadyExists)
         ));
+    }
+
+    #[tokio::test]
+    async fn overlay_keeps_base_entries_of_a_directory_whose_metadata_changed() {
+        let o = OverlayFs::new(base(), OverlayLimits::default());
+        let dir = FtpPath::parse("/pub");
+        o.mkdir(&FtpPath::parse("/pub/new"), 7).await.unwrap();
+        o.set_mtime(&dir, 7).await.unwrap();
+        assert_eq!(names(&o.list(&dir, 10).await.unwrap()), ["a.txt", "new"]);
+        assert_eq!(o.remove_dir(&dir).await, Err(FsError::NotEmpty));
+        // A directory that exists only in the overlay lists what was made in it.
+        let new = FtpPath::parse("/pub/new");
+        assert!(o.list(&new, 10).await.unwrap().is_empty());
+        o.mkdir(&FtpPath::parse("/pub/new/deeper"), 8)
+            .await
+            .unwrap();
+        assert_eq!(names(&o.list(&new, 10).await.unwrap()), ["deeper"]);
+        // Renaming a file onto itself changes nothing.
+        let a = FtpPath::parse("/pub/a.txt");
+        o.rename(&a, &a, 9).await.unwrap();
+        assert_eq!(&o.read(&a, 0, 99).await.unwrap()[..], b"hello world");
     }
 
     #[tokio::test]

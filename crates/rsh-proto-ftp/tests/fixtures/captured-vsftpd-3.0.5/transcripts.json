@@ -8837,5 +8837,573 @@
         "ms": 300041
       }
     ]
+  },
+  {
+    "id": "type-carriage-and-page",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 58
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "500 Unrecognised TYPE command.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "500 Unrecognised TYPE command.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "500 Unrecognised TYPE command.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 12,
+        "ch": "c",
+        "data": "500 Unrecognised TYPE command.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "504 Bad STRU command.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "504 Bad MODE command.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "350 Restart position accepted (0).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "350 Restart position accepted (0).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 22,
+        "ch": "c",
+        "data": "350 Restart position accepted (0).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 24,
+        "ch": "c",
+        "data": "350 Restart position accepted (0).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 27,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      }
+    ]
+  },
+  {
+    "id": "site-unknown",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 50
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "500 Unknown SITE command.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "500 Unknown SITE command.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "500 Unknown SITE command.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 12,
+        "ch": "c",
+        "data": "500 Unknown SITE command.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "500 Unknown SITE command.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "500 Unknown SITE command.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "500 Unknown SITE command.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "500 Unknown SITE command.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 22,
+        "ch": "c",
+        "data": "500 Unknown SITE command.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 24,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 25,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      }
+    ]
+  },
+  {
+    "id": "list-brackets",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 53
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 7,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 9,
+        "ch": "c",
+        "data": "150 Here comes the directory listing.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 10,
+        "ch": "d",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      },
+      {
+        "step": 11,
+        "ch": "c",
+        "data": "226 Directory send OK.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 13,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 14,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "150 Here comes the directory listing.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 17,
+        "ch": "d",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "226 Directory send OK.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 21,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 23,
+        "ch": "c",
+        "data": "150 Here comes the directory listing.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 24,
+        "ch": "d",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      },
+      {
+        "step": 25,
+        "ch": "c",
+        "data": "226 Directory send OK.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 27,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 28,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 30,
+        "ch": "c",
+        "data": "150 Here comes the directory listing.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 31,
+        "ch": "d",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      },
+      {
+        "step": 32,
+        "ch": "c",
+        "data": "226 Directory send OK.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 34,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 35,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 37,
+        "ch": "c",
+        "data": "150 Here comes the directory listing.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 38,
+        "ch": "d",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      },
+      {
+        "step": 39,
+        "ch": "c",
+        "data": "226 Transfer done (but failed to open directory).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 41,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 42,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 44,
+        "ch": "c",
+        "data": "150 Here comes the directory listing.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 45,
+        "ch": "d",
+        "data": "drwxr-xr-x    2 1000     1000         4096 Feb 27  2026 reports\\r\\n",
+        "end": "eof",
+        "ms": 0
+      },
+      {
+        "step": 46,
+        "ch": "c",
+        "data": "226 Directory send OK.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 48,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 49,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 51,
+        "ch": "c",
+        "data": "150 Here comes the directory listing.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 52,
+        "ch": "d",
+        "data": "",
+        "end": "eof",
+        "ms": 1
+      },
+      {
+        "step": 53,
+        "ch": "c",
+        "data": "226 Directory send OK.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 55,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 56,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 58,
+        "ch": "c",
+        "data": "150 Here comes the directory listing.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 59,
+        "ch": "d",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      },
+      {
+        "step": 60,
+        "ch": "c",
+        "data": "226 Directory send OK.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 62,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 63,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 65,
+        "ch": "c",
+        "data": "150 Here comes the directory listing.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 66,
+        "ch": "d",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      },
+      {
+        "step": 67,
+        "ch": "c",
+        "data": "226 Transfer done (but failed to open directory).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 69,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 70,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      }
+    ]
   }
 ]

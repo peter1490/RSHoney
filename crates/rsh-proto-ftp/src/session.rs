@@ -1,6 +1,8 @@
 //! The FTP control-connection state machine.
 
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +13,7 @@ use crate::command::{self, EprtError, EpsvArg};
 use crate::control::{Control, EXCERPT, Line, LineLimit, StreamError};
 use crate::data::{AddressFamily, PassiveListener, PassiveRequest, pasv_tuple};
 use crate::events::{
-    AnomalyKind, EndReason, FsOp, FtpEvent, FtpEventKind, LineEndingSeen, TlsOutcome,
+    AnomalyKind, DataDirection, EndReason, FsOp, FtpEvent, FtpEventKind, LineEndingSeen, TlsOutcome,
 };
 use crate::framing::{Form, Mode};
 use crate::fs::{FileKind, FsError, FtpFileSystem};
@@ -19,14 +21,37 @@ use crate::handler::{FtpHandler, UnixIdentity};
 use crate::listing::{self, MlsKind};
 use crate::path::{self, FtpPath, PathShape};
 use crate::persona::{
-    AfterAuthInput, Announce, AnonymousPassword, EbcdicNewline, EmptyArgument, EprtParse,
-    ExtraInput, FlushPolicy, FtpPersona, KNOWN_VERBS, ListArgument, MlstPath, OkFail, OverLongLine,
-    SiteChmod, SiteCopy, format_unix,
+    AccountCheck, AfterAuthInput, Announce, AnonymousPassword, EbcdicNewline, EmptyArgument,
+    EprtParse, ExtraInput, FlushPolicy, FtpPersona, KNOWN_VERBS, ListArgument, MlstPath, MlstRules,
+    OkFail, OverLongLine, SiteChmod, SiteCopy, format_unix,
 };
 use crate::reply::Reply;
-use crate::template::RenderContext;
+use crate::site::SiteVerb;
+use crate::template::{RenderContext, TransferView};
 use crate::{FtpSummary, SERVICE};
 
+/// Whether `user` is listed in the accounts file of `c`, and whether in its denied file.
+async fn account(fs: Arc<dyn FtpFileSystem>, c: &AccountCheck, user: &[u8]) -> (bool, bool) {
+    let read = async |path: &str| {
+        let path = FtpPath::parse(path);
+        fs.read(&path, 0, 65_536).await.unwrap_or_default()
+    };
+    let known = read(&c.accounts_file)
+        .await
+        .split(|&b| b == b'\n')
+        .any(|l| l.split(|&b| b == b':').next() == Some(user));
+    let denied = match &c.denied_file {
+        Some(path) => read(path)
+            .await
+            .split(|&b| b == b'\n')
+            .any(|l| !l.starts_with(b"#") && l.trim_ascii() == user),
+        None => false,
+    };
+    (known, denied)
+}
+
+/// Most events held back until the command of a running transfer is recorded.
+const MAX_DEFERRED: usize = 64;
 /// Most reply codes recorded per command event.
 const MAX_REPLY_CODES: usize = 16;
 /// Most active targets kept in the summary.
@@ -57,12 +82,17 @@ pub(crate) struct Extra<'a> {
     pub offset: Option<u64>,
     pub mtime: Option<&'a str>,
     pub command: Option<&'a str>,
+    pub operand: Option<&'a [u8]>,
+    pub site_arg: Option<&'a [u8]>,
+    pub reason: Option<&'a str>,
     pub pasv: Option<&'a str>,
     pub port: Option<u16>,
     pub address: Option<&'a str>,
     pub bytes: Option<u64>,
     pub facts: Option<&'a str>,
     pub target: Option<&'a str>,
+    pub session_bytes: Option<u64>,
+    pub transfer: Option<TransferView<'a>>,
 }
 
 pub(crate) enum LoginState {
@@ -81,6 +111,16 @@ pub(crate) enum DataSetup {
 pub(crate) enum XferType {
     Ascii,
     Image,
+}
+
+/// Why `SIZE` or `MDTM` has no answer.
+enum StatFail {
+    /// The argument.
+    Path(PathFail),
+    /// A directory.
+    Directory,
+    /// The filesystem.
+    Fs(FsError),
 }
 
 /// Why a path argument cannot be used.
@@ -121,6 +161,12 @@ pub(crate) struct Session {
     pub rnfr: Option<FtpPath>,
     /// Source named by `SITE CPFR`.
     pub cpfr: Option<FtpPath>,
+    /// The verb of the current command as the client wrote it (upper-cased, before aliases).
+    given_verb: String,
+    /// When the session last logged in or finished a data transfer.
+    pub last_transfer: Instant,
+    /// The data connection never came and the persona closes the session for that.
+    pub data_timed_out: bool,
     pub tls: Option<TlsSummary>,
     pub pbsz: bool,
     pub prot_private: bool,
@@ -129,6 +175,8 @@ pub(crate) struct Session {
     pub mlst_enabled: Vec<bool>,
     pub replies_this_cmd: Vec<u16>,
     pub path_anomaly_sent: bool,
+    /// Input was still unprocessed when the session ended.
+    pub unread_at_close: bool,
     /// Events emitted after the current command's event (an `ABOR` read during a transfer).
     pub deferred: Vec<FtpEventKind>,
     // Summary counters.
@@ -139,6 +187,12 @@ pub(crate) struct Session {
     pub uploads: u32,
     pub bytes_downloaded: u64,
     pub bytes_uploaded: u64,
+    /// Bytes moved on data connections, listings included (`{session_bytes}`).
+    pub data_bytes: u64,
+    /// The peer of the data connection in use.
+    pub data_peer: Option<(Option<SocketAddr>, DataDirection)>,
+    /// Running a command that arrived during a transfer.
+    nested: bool,
     pub active_targets: Vec<SocketAddr>,
     pub anonymous: bool,
     /// Refusals sent by the pre-login gate.
@@ -189,7 +243,9 @@ impl Session {
             .site
             .as_ref()
             .and_then(|s| s.umask.as_ref())
-            .map_or(0, |u| u.initial);
+            .map(|u| u.initial)
+            .or(persona.login.umask)
+            .unwrap_or(0);
         let client_count = handler.client_count(&conn);
         Self {
             conn,
@@ -217,6 +273,9 @@ impl Session {
             rest: 0,
             rnfr: None,
             cpfr: None,
+            given_verb: String::new(),
+            last_transfer: Instant::now(),
+            data_timed_out: false,
             pbsz: tls.is_some(),
             tls,
             prot_private,
@@ -225,6 +284,7 @@ impl Session {
             mlst_enabled,
             replies_this_cmd: Vec::new(),
             path_anomaly_sent: false,
+            unread_at_close: false,
             deferred: Vec::new(),
             commands: 0,
             credentials: 0,
@@ -233,6 +293,9 @@ impl Session {
             uploads: 0,
             bytes_downloaded: 0,
             bytes_uploaded: 0,
+            data_bytes: 0,
+            data_peer: None,
+            nested: false,
             active_targets: Vec::new(),
             anonymous: false,
             pre_rejections: 0,
@@ -339,6 +402,17 @@ impl Session {
             offset: x.offset,
             mtime: x.mtime,
             command: x.command,
+            operand: x.operand,
+            site_arg: x.site_arg,
+            reason: x.reason,
+            session_bytes: x.session_bytes.or(Some(self.data_bytes)),
+            transfer: x.transfer,
+            stop_at_newline: self.persona.wire.echo_stops_at_newline,
+            echo_max: self
+                .persona
+                .wire
+                .echo_max_bytes
+                .unwrap_or(crate::MAX_ECHO_BYTES),
             pasv: x.pasv,
             port: x.port,
             address: x.address,
@@ -400,6 +474,12 @@ impl Session {
         self.emit(FtpEventKind::SessionStart { tls });
         let reason = self.serve().await;
         self.emit(FtpEventKind::SessionEnd(reason.clone()));
+        let reset_connection = self.persona.wire.unread_input_resets
+            && self.unread_at_close
+            && !matches!(
+                reason,
+                EndReason::ClientClosed | EndReason::WriteTimeout | EndReason::Io { .. }
+            );
         let close_notify = self.persona.tls.as_ref().is_none_or(|t| t.close_notify);
         if self.tls.is_some() && !close_notify {
             self.ctl.close_without_shutdown().await;
@@ -410,6 +490,7 @@ impl Session {
         let elapsed = self.env.monotonic().saturating_sub(self.start);
         FtpSummary {
             end_reason: reason,
+            reset_connection,
             user: self
                 .user_raw
                 .as_ref()
@@ -436,6 +517,8 @@ impl Session {
 
     async fn serve(&mut self) -> EndReason {
         let reason = self.converse().await;
+        // Looked at before the leftover is taken for the record.
+        self.unread_at_close = self.ctl.buffered() > 0;
         self.unserved_input(&reason).await;
         reason
     }
@@ -457,10 +540,18 @@ impl Session {
 
     /// The session limit, or the login limit when that comes first and nobody is logged in.
     fn read_deadline(&self) -> Instant {
-        match self.login_deadline {
+        let session = match self.login_deadline {
             Some(d) if !self.logged_in() => d.min(self.deadline),
             _ => self.deadline,
-        }
+        };
+        self.no_transfer_deadline()
+            .map_or(session, |d| d.min(session))
+    }
+
+    fn no_transfer_deadline(&self) -> Option<Instant> {
+        let secs = self.persona.timeouts.no_transfer_secs?;
+        self.logged_in()
+            .then(|| self.last_transfer + Duration::from_secs(secs))
     }
 
     async fn next_command(&mut self) -> Flow {
@@ -475,6 +566,12 @@ impl Session {
                 if now >= self.deadline {
                     self.reply_then_close(p.replies.session_limit.as_ref(), EndReason::SessionLimit)
                         .await
+                } else if self.no_transfer_deadline().is_some_and(|d| now >= d) {
+                    self.reply_then_close(
+                        p.replies.no_transfer_timeout.as_ref(),
+                        EndReason::IdleTimeout,
+                    )
+                    .await
                 } else if !self.logged_in() && self.login_deadline.is_some_and(|d| now >= d) {
                     self.reply_then_close(p.replies.login_timeout.as_ref(), EndReason::LoginTimeout)
                         .await
@@ -523,6 +620,12 @@ impl Session {
                             .await;
                     }
                     OverLongLine::Truncate => {}
+                    OverLongLine::Discard { close_above } => {
+                        break 'cmd match close_above {
+                            Some(max) if line.length > *max => Flow::Close(EndReason::PolicyClose),
+                            _ => Flow::Continue,
+                        };
+                    }
                 }
             }
             let telnet = command::strip_telnet(&line.content, p.wire.telnet);
@@ -531,7 +634,18 @@ impl Session {
                 self.ctl.queue(&telnet.reply);
             }
             let parsed = command::split(&telnet.cleaned, &p.wire);
-            if parsed.verb_raw.is_empty() && parsed.arg.is_none() {
+            if let Some(c) = &p.silent_close
+                && (c.verbs.iter().any(|v| v.as_bytes() == parsed.verb_raw)
+                    || c.prefixes
+                        .iter()
+                        .any(|v| telnet.cleaned.starts_with(v.as_bytes())))
+            {
+                verb_for_event = parsed.verb.clone().unwrap_or_default();
+                break 'cmd Flow::Close(EndReason::PolicyClose);
+            }
+            let spaced =
+                p.wire.leading_space_is_empty_line && telnet.cleaned.first() == Some(&b' ');
+            if spaced || (parsed.verb_raw.is_empty() && parsed.arg.is_none()) {
                 break 'cmd match &p.replies.empty_line {
                     Some(r) => self.reply(r, &Extra::default()).await,
                     None => Flow::Continue,
@@ -539,18 +653,22 @@ impl Session {
             }
             let Some(verb) = parsed.verb.clone() else {
                 self.binary_verb_anomaly(&parsed.verb_raw);
+                let shown = String::from_utf8_lossy(&parsed.verb_raw).into_owned();
+                let x = Extra {
+                    command: Some(&shown),
+                    ..Extra::default()
+                };
                 if self.logged_in() {
-                    break 'cmd self
-                        .reply(&p.replies.unknown_command, &Extra::default())
-                        .await;
+                    break 'cmd self.reply(&p.replies.unknown_command, &x).await;
                 }
                 let r = p
                     .pre_login
                     .unknown
                     .clone()
                     .unwrap_or_else(|| p.replies.unknown_command.clone());
-                break 'cmd self.pre_login_refusal(&r, &Extra::default()).await;
+                break 'cmd self.pre_login_refusal(&r, &x).await;
             };
+            self.given_verb.clone_from(&verb);
             let verb = p.aliases.get(&verb).cloned().unwrap_or(verb);
             verb_for_event.clone_from(&verb);
             self.argument_anomaly(&verb, parsed.arg.as_deref());
@@ -568,6 +686,22 @@ impl Session {
                     }
                     tokio::time::sleep(delay).await;
                 }
+            }
+            // A password is never refused for what it holds.
+            if verb != "PASS"
+                && let Some(f) = &p.argument_filter
+                && let Some(a) = parsed.arg.as_deref()
+                && contains_in_order(a, &f.contains_in_order)
+            {
+                let x = Extra {
+                    arg: Some(a),
+                    command: Some(&verb),
+                    ..Extra::default()
+                };
+                if f.drops_data {
+                    self.data = DataSetup::None;
+                }
+                break 'cmd self.reply(&f.reply, &x).await;
             }
             if let Some(r) = p.custom_commands.get(&verb) {
                 let x = Extra {
@@ -597,14 +731,20 @@ impl Session {
             line.content.clone()
         };
         let replies = std::mem::take(&mut self.replies_this_cmd);
-        self.emit(FtpEventKind::Command {
+        let event = FtpEventKind::Command {
             verb: verb_for_event,
             raw,
             redacted,
             line_ending: line.ending,
             replies,
             served: true,
-        });
+        };
+        if self.nested {
+            // Recorded after the command of the transfer it interrupted.
+            self.defer(event);
+            return flow;
+        }
+        self.emit(event);
         for ev in std::mem::take(&mut self.deferred) {
             self.emit(ev);
         }
@@ -615,6 +755,37 @@ impl Session {
             self.record_discarded();
         }
         flow
+    }
+
+    /// Holds a record back until the command of the running transfer is made. A flood of
+    /// commands during one transfer is not held in memory: its records are made then.
+    pub(crate) fn defer(&mut self, event: FtpEventKind) {
+        self.deferred.push(event);
+        if self.deferred.len() >= MAX_DEFERRED {
+            for ev in std::mem::take(&mut self.deferred) {
+                self.emit(ev);
+            }
+        }
+    }
+
+    /// Runs a command that arrived during a transfer. The future is boxed: a command runs a
+    /// transfer, and a transfer runs commands (never one that starts another transfer).
+    pub(crate) fn serve_nested<'a>(
+        &'a mut self,
+        line: Line,
+    ) -> Pin<Box<dyn Future<Output = Flow> + Send + 'a>> {
+        Box::pin(async move {
+            let replies = std::mem::take(&mut self.replies_this_cmd);
+            let given = self.given_verb.clone();
+            let path_sent = self.path_anomaly_sent;
+            self.nested = true;
+            let flow = self.handle_line(line).await;
+            self.nested = false;
+            self.replies_this_cmd = replies;
+            self.given_verb = given;
+            self.path_anomaly_sent = path_sent;
+            flow
+        })
     }
 
     fn line_limit(&self) -> LineLimit {
@@ -837,7 +1008,8 @@ impl Session {
     async fn dispatch(&mut self, verb: &str, arg: Option<&[u8]>) -> Flow {
         let p = Arc::clone(&self.persona);
         // `LANG` is a command of this engine only where the persona has it.
-        let known = KNOWN_VERBS.contains(&verb) && (verb != "LANG" || p.commands.lang.is_some());
+        let known = (KNOWN_VERBS.contains(&verb) || p.gated_commands.contains_key(verb))
+            && (verb != "LANG" || p.commands.lang.is_some());
         let allowed = p.pre_login.allowed.iter().any(|v| v == verb)
             && !(self.tls.is_some() && p.pre_login.plain_only.iter().any(|v| v == verb));
         if !self.logged_in() && verb != "USER" && verb != "PASS" && !allowed {
@@ -885,6 +1057,22 @@ impl Session {
             command: Some(verb),
             ..Extra::default()
         };
+        let bare_after_login = c
+            .after_login_without_argument
+            .get(verb)
+            .filter(|_| arg.is_none() && self.logged_in());
+        let fixed_form = if bare_after_login.is_some() {
+            bare_after_login
+        } else if self.logged_in() && c.after_login.contains_key(verb) {
+            c.after_login.get(verb)
+        } else if arg.is_none() {
+            c.without_argument.get(verb)
+        } else {
+            c.with_argument.get(verb)
+        };
+        if let Some(r) = fixed_form {
+            return self.reply(r, &x).await;
+        }
         match verb {
             "USER" => self.cmd_user(arg).await,
             "PASS" => self.cmd_pass(arg).await,
@@ -898,7 +1086,24 @@ impl Session {
             "ACCT" => self.fixed(c.acct.as_ref(), &x).await,
             "NOOP" => self.fixed(c.noop.as_ref(), &x).await,
             "SYST" => self.fixed(c.syst.as_ref(), &x).await,
-            "ALLO" => self.fixed(c.allo.as_ref(), &x).await,
+            "ALLO" => {
+                let number = arg.is_none_or(|a| {
+                    let word = a.split(|&b| b == b' ').next().unwrap_or_default();
+                    !word.is_empty() && word.iter().all(u8::is_ascii_digit)
+                });
+                match &c.allo_bad {
+                    Some(r) if !number => self.reply(r, &x).await,
+                    _ => self.fixed(c.allo.as_ref(), &x).await,
+                }
+            }
+            "MFF" => match &c.mff {
+                Some(m) => self.cmd_mff(arg, m).await,
+                None => Flow::Continue,
+            },
+            "MFMT" => match &c.mfmt {
+                Some(m) => self.cmd_mfmt(arg, m).await,
+                None => Flow::Continue,
+            },
             "SMNT" => self.fixed(c.smnt.as_ref(), &x).await,
             "HOST" => self.fixed(c.host.as_ref(), &x).await,
             "LANG" => {
@@ -927,6 +1132,13 @@ impl Session {
                 let Some(h) = &c.help else {
                     return Flow::Continue;
                 };
+                let topic = arg.and_then(|a| {
+                    h.topics
+                        .get(&String::from_utf8_lossy(a).to_ascii_uppercase())
+                });
+                if let Some(r) = topic {
+                    return self.reply(r, &x).await;
+                }
                 match (arg, &h.command) {
                     (Some(a), Some(r)) => {
                         let cmd = String::from_utf8_lossy(a).to_ascii_uppercase();
@@ -953,8 +1165,36 @@ impl Session {
                 let x = Extra {
                     arg: rest,
                     command: Some(&sub),
+                    site_arg: Some(a),
                     ..Extra::default()
                 };
+                let copy_without_path = rest.is_none() && (sub == "CPFR" || sub == "CPTO");
+                if !self.logged_in()
+                    && !copy_without_path
+                    && let Some(r) = s.before_login.get(&sub)
+                {
+                    return self.reply(r, &x).await;
+                }
+                if sub == "HELP"
+                    && let Some(rest) = rest
+                {
+                    let topic = rest.split(|&b| b == b' ').next().unwrap_or_default();
+                    let topic = String::from_utf8_lossy(topic).to_ascii_uppercase();
+                    if let Some(r) = s.help_topics.get(&topic).or(s.help_with_argument.as_ref()) {
+                        return self.reply(r, &x).await;
+                    }
+                }
+                let op = match sub.as_str() {
+                    "CHGRP" => s.chgrp.as_ref().map(|r| (SiteVerb::Chgrp, r)),
+                    "UTIME" => s.utime.as_ref().map(|r| (SiteVerb::Utime, r)),
+                    "MKDIR" => s.mkdir.as_ref().map(|r| (SiteVerb::Mkdir, r)),
+                    "RMDIR" => s.rmdir.as_ref().map(|r| (SiteVerb::Rmdir, r)),
+                    "SYMLINK" => s.symlink.as_ref().map(|r| (SiteVerb::Symlink, r)),
+                    _ => None,
+                };
+                if let Some((op, r)) = op {
+                    return self.site_op(op, a, rest, r).await;
+                }
                 if sub == "UMASK"
                     && let Some(u) = &s.umask
                 {
@@ -969,12 +1209,12 @@ impl Session {
                 if sub == "CHMOD"
                     && let Some(c) = &s.chmod
                 {
-                    return self.site_chmod(rest, c).await;
+                    return self.site_chmod(a, rest, c).await;
                 }
                 if (sub == "CPFR" || sub == "CPTO")
                     && let Some(c) = &s.copy
                 {
-                    return self.site_copy(sub == "CPTO", rest, c).await;
+                    return self.site_copy(sub == "CPTO", a, rest, c).await;
                 }
                 let r = s.commands.get(&sub).unwrap_or(&s.unknown);
                 self.reply(r, &x).await
@@ -1099,7 +1339,11 @@ impl Session {
                     return self.reply(&t.pbsz_before_auth, &x).await;
                 }
                 self.pbsz = true;
-                self.reply(&t.pbsz_ok, &x).await
+                let r = match &t.pbsz_nonzero {
+                    Some(r) if arg.is_some_and(|a| a != b"0") => r,
+                    _ => &t.pbsz_ok,
+                };
+                self.reply(r, &x).await
             }
             "PROT" => {
                 let Some(t) = &p.tls else {
@@ -1123,8 +1367,18 @@ impl Session {
                 }
             }
             "CCC" => {
-                let r = p.tls.as_ref().and_then(|t| t.ccc.as_ref());
-                self.fixed(r, &x).await
+                let r = p.tls.as_ref().and_then(|t| {
+                    let plain = t.ccc_without_tls.as_ref().filter(|_| self.tls.is_none());
+                    plain.or(t.ccc.as_ref())
+                });
+                let flow = self.fixed(r, &x).await;
+                // Taking TLS off again is not possible: the server's side of the connection
+                // ends here (`close_notify`), and what the client goes on to send is dropped.
+                if self.tls.is_some() && matches!(flow, Flow::Close(_)) {
+                    let idle = Duration::from_secs(p.timeouts.idle_secs);
+                    self.ctl.shut_write_and_drain(idle).await;
+                }
+                flow
             }
             _ => self.reply(&p.replies.unknown_command, &x).await,
         }
@@ -1298,6 +1552,21 @@ impl Session {
                     .await
             }
         };
+        // A name the system has no usable account for is refused at once; a name on the
+        // denied list is refused whatever the policy said.
+        let (decision, checkable) = match &p.login.account_check {
+            Some(c) if !anonymous => {
+                let fs = self.handler.filesystem(&self.conn, "");
+                let (known, denied) = account(fs, c, &user).await;
+                let decision = if denied {
+                    AuthDecision::Reject
+                } else {
+                    decision
+                };
+                (decision, known && !denied)
+            }
+            _ => (decision, true),
+        };
         self.credentials = self.credentials.saturating_add(1);
         self.emit(FtpEventKind::Credential {
             credential,
@@ -1313,7 +1582,9 @@ impl Session {
                     (Some(a), true) => &a.bad_password,
                     _ => &p.login.failed,
                 };
-                if let Some(d) = &p.login.failed_delay {
+                if let Some(d) = &p.login.failed_delay
+                    && checkable
+                {
                     let delay = d.pick(self.env.as_ref());
                     if !delay.is_zero() {
                         if let Err(e) = self.ctl.flush().await {
@@ -1391,6 +1662,7 @@ impl Session {
             None
         };
         self.home = cwd.clone();
+        self.last_transfer = Instant::now();
         self.fs = Some(fs);
         self.root = root;
         self.cwd = cwd;
@@ -1599,28 +1871,38 @@ impl Session {
             Err(f) => return self.path_fail(f, &r.fail, &x).await,
         };
         let ok = match self.fs() {
-            Some(fs) => {
-                let meta = fs.stat(&target).await;
-                match meta {
-                    Ok(m) if m.is_dir() => {
-                        self.may(&m, 1) && self.may_reach(fs.as_ref(), &target).await
-                    }
-                    _ => false,
-                }
-            }
-            None => false,
+            Some(fs) => match self.examine(fs.as_ref(), &target).await {
+                Ok(m) if !m.is_dir() => Err(FsError::NotADirectory),
+                Ok(m) if !self.may(&m, 1) => Err(FsError::PermissionDenied),
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            },
+            None => Err(FsError::NotFound),
         };
         let shown = self.display(&target);
+        let verb = self.given_verb.clone();
         let x = Extra {
             path: Some(&shown),
+            command: Some(&verb),
             ..x
         };
-        if ok {
-            self.cwd = target;
-            self.reply(&r.ok, &x).await
-        } else {
-            self.reply(&r.fail, &x).await
+        match ok {
+            Ok(()) => {
+                self.cwd = target;
+                self.reply(&r.ok, &x).await
+            }
+            Err(e) => self.refused(&r.fail, &x, &e).await,
         }
+    }
+
+    /// Replies with a failure, `{reason}` saying why.
+    pub(crate) async fn refused(&mut self, r: &Reply, x: &Extra<'_>, e: &FsError) -> Flow {
+        let why = self.reason(e);
+        let x = Extra {
+            reason: Some(&why),
+            ..*x
+        };
+        self.reply(r, &x).await
     }
 
     pub(crate) fn can_write(&self, path: &FtpPath, upload: bool) -> bool {
@@ -1669,13 +1951,27 @@ impl Session {
         };
         let now = self.now_unix();
         let res = if !self.unix_allows(fs.as_ref(), &target, Change::Entry).await {
-            Err(FsError::PermissionDenied)
+            // A missing directory on the way is reported as such, and so is a missing name
+            // to be removed (unlink(2) looks before it checks).
+            let looked = match op {
+                FsOp::Mkdir => target.parent(),
+                _ => target.clone(),
+            };
+            match self.examine(fs.as_ref(), &looked).await {
+                Err(e) => Err(e),
+                Ok(_) => Err(FsError::PermissionDenied),
+            }
         } else {
             match op {
                 FsOp::Mkdir => fs.mkdir(&target, now).await,
                 FsOp::Rmdir => fs.remove_dir(&target).await,
                 FsOp::Delete => fs.remove_file(&target).await,
-                FsOp::Rename | FsOp::Chmod | FsOp::Copy => Err(FsError::Unsupported),
+                FsOp::Rename
+                | FsOp::Chmod
+                | FsOp::Copy
+                | FsOp::SetTime
+                | FsOp::ChangeGroup
+                | FsOp::Symlink => Err(FsError::Unsupported),
             }
         };
         if res.is_ok() {
@@ -1692,12 +1988,12 @@ impl Session {
         });
         match res {
             Ok(()) => self.reply(&r.ok, &x).await,
-            Err(_) => self.reply(&r.fail, &x).await,
+            Err(e) => self.refused(&r.fail, &x, &e).await,
         }
     }
 
     /// Resolves a path argument of a SITE sub-command.
-    fn site_path(&mut self, raw: &[u8]) -> Option<FtpPath> {
+    pub(crate) fn site_path(&mut self, raw: &[u8]) -> Option<FtpPath> {
         let p = Arc::clone(&self.persona);
         let r = path::resolve(
             &self.cwd,
@@ -1713,7 +2009,7 @@ impl Session {
     }
 
     /// `SITE CHMOD <octal> <path>`.
-    async fn site_chmod(&mut self, rest: Option<&[u8]>, c: &SiteChmod) -> Flow {
+    async fn site_chmod(&mut self, site_arg: &[u8], rest: Option<&[u8]>, c: &SiteChmod) -> Flow {
         let a = rest.unwrap_or_default();
         let (mode_raw, path_raw) = match a.iter().position(|&b| b == b' ') {
             Some(i) => (
@@ -1724,6 +2020,8 @@ impl Session {
         };
         let x = Extra {
             arg: Some(mode_raw),
+            site_arg: Some(site_arg),
+            operand: Some(path_raw),
             ..Extra::default()
         };
         let mode = if c.lenient_mode {
@@ -1737,6 +2035,12 @@ impl Session {
                 .and_then(|m| u32::from_str_radix(m, 8).ok())
         };
         let mode = mode.map(|m| m & c.mode_mask.unwrap_or(0o7777));
+        if (mode.is_some() || mode_raw.is_empty())
+            && path_raw.is_empty()
+            && let Some(r) = &c.missing_path
+        {
+            return self.reply(r, &x).await;
+        }
         let Some(mode) = mode.filter(|_| !path_raw.is_empty()) else {
             return self.reply(&c.bad_argument, &x).await;
         };
@@ -1756,7 +2060,10 @@ impl Session {
         let res = if allowed {
             fs.set_mode(&target, mode).await
         } else {
-            Err(FsError::PermissionDenied)
+            match self.examine(fs.as_ref(), &target).await {
+                Err(e) => Err(e),
+                Ok(_) => Err(FsError::PermissionDenied),
+            }
         };
         self.emit(FtpEventKind::FsChange {
             op: FsOp::Chmod,
@@ -1766,54 +2073,86 @@ impl Session {
         });
         match res {
             Ok(()) => self.reply(&c.ok, &x).await,
-            Err(_) => self.reply(&c.fail, &x).await,
+            Err(e) => {
+                let r = match (&e, &c.denied) {
+                    (FsError::PermissionDenied, Some(d)) => d,
+                    _ => &c.fail,
+                };
+                self.refused(r, &x, &e).await
+            }
         }
     }
 
     /// `SITE CPFR <path>` and `SITE CPTO <path>`: a copy inside the virtual filesystem.
-    async fn site_copy(&mut self, to: bool, rest: Option<&[u8]>, c: &SiteCopy) -> Flow {
+    async fn site_copy(
+        &mut self,
+        to: bool,
+        site_arg: &[u8],
+        rest: Option<&[u8]>,
+        c: &SiteCopy,
+    ) -> Flow {
+        let x = Extra {
+            site_arg: Some(site_arg),
+            arg: rest,
+            ..Extra::default()
+        };
         let Some(raw) = rest else {
-            let r = if to { &c.cpto_fail } else { &c.cpfr_fail };
-            return self.reply(r, &Extra::default()).await;
+            if to {
+                // Whatever source was held is given up.
+                self.cpfr = None;
+                let r = c.bare_cpto.as_ref().unwrap_or(&c.cpto_fail);
+                return self.reply(r, &x).await;
+            }
+            let r = c.bare_cpfr.as_ref().unwrap_or(&c.cpfr_fail);
+            return self.reply(r, &x).await;
         };
         let target = self.site_path(raw);
         let fs = self.fs();
         let (Some(target), Some(fs)) = (target, fs) else {
             let r = if to { &c.cpto_fail } else { &c.cpfr_fail };
-            return self.reply(r, &Extra::default()).await;
+            return self.refused(r, &x, &FsError::NotFound).await;
         };
         let shown = self.display(&target);
+        let x = Extra {
+            path: Some(&shown),
+            operand: Some(raw),
+            ..x
+        };
         if !to {
-            let x = Extra {
-                path: Some(&shown),
-                ..Extra::default()
+            let found = match self.examine(fs.as_ref(), &target).await {
+                Ok(m) if m.is_dir() && !c.directories => Err(FsError::IsADirectory),
+                Ok(m) if c.cpfr_checks_read && !self.may(&m, 4) => Err(FsError::PermissionDenied),
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
             };
-            let ok = self.may_reach(fs.as_ref(), &target).await
-                && fs
-                    .stat(&target)
-                    .await
-                    .is_ok_and(|m| !m.is_dir() && self.may(&m, 4));
-            self.cpfr = ok.then(|| target.clone());
-            return self
-                .reply(if ok { &c.cpfr_ok } else { &c.cpfr_fail }, &x)
-                .await;
+            return match found {
+                Ok(()) => {
+                    if !(c.first_cpfr_wins && self.cpfr.is_some()) {
+                        self.cpfr = Some(target);
+                    }
+                    self.reply(&c.cpfr_ok, &x).await
+                }
+                Err(e) => {
+                    if !c.first_cpfr_wins {
+                        self.cpfr = None;
+                    }
+                    self.refused(&c.cpfr_fail, &x, &e).await
+                }
+            };
         }
         let Some(from) = self.cpfr.take() else {
-            return self.reply(&c.cpto_without_cpfr, &Extra::default()).await;
+            return self.reply(&c.cpto_without_cpfr, &x).await;
         };
         let size = fs.stat(&from).await.map(|m| m.size).unwrap_or(0);
         let x = Extra {
-            path: Some(&shown),
             size: Some(size),
-            ..Extra::default()
+            ..x
         };
-        let res = if !self.can_write(&target, true) {
-            Err(FsError::PermissionDenied)
-        } else if size > c.max_bytes {
-            Err(FsError::NoSpace)
+        let res = if self.can_write(&target, true) {
+            self.copy_node(fs.as_ref(), &from, &target, c.directories, c.max_bytes)
+                .await
         } else {
-            let now = self.now_unix();
-            copy_file(fs.as_ref(), &from, &target, size, now).await
+            Err(FsError::PermissionDenied)
         };
         self.emit(FtpEventKind::FsChange {
             op: FsOp::Copy,
@@ -1823,7 +2162,7 @@ impl Session {
         });
         match res {
             Ok(()) => self.reply(&c.cpto_ok, &x).await,
-            Err(_) => self.reply(&c.cpto_fail, &x).await,
+            Err(e) => self.refused(&c.cpto_fail, &x, &e).await,
         }
     }
 
@@ -1849,14 +2188,15 @@ impl Session {
             return self.reply(&deny, &x).await;
         }
         let exists = match self.fs() {
-            Some(fs) => fs.stat(&target).await.is_ok(),
-            None => false,
+            Some(fs) => fs.stat(&target).await.map(|_| ()),
+            None => Err(FsError::NotFound),
         };
-        if exists {
-            self.rnfr = Some(target);
-            self.reply(&r.ok, &x).await
-        } else {
-            self.reply(&r.fail, &x).await
+        match exists {
+            Ok(()) => {
+                self.rnfr = Some(target);
+                self.reply(&r.ok, &x).await
+            }
+            Err(e) => self.refused(&r.fail, &x, &e).await,
         }
     }
 
@@ -1910,19 +2250,38 @@ impl Session {
         });
         match res {
             Ok(()) => self.reply(&r.ok, &x).await,
-            Err(_) => self.reply(&r.fail, &x).await,
+            Err(e) => self.refused(&r.fail, &x, &e).await,
         }
     }
 
     async fn stat_file(
         &mut self,
         arg: Option<&[u8]>,
-    ) -> Result<(FtpPath, crate::fs::FileMeta), Option<PathFail>> {
-        let target = self.resolve_arg(arg).map_err(Some)?;
-        let fs = self.fs().ok_or(None)?;
-        match fs.stat(&target).await {
-            Ok(m) if !m.is_dir() && self.may_reach(fs.as_ref(), &target).await => Ok((target, m)),
-            _ => Err(None),
+    ) -> Result<(FtpPath, crate::fs::FileMeta), StatFail> {
+        let target = self.resolve_arg(arg).map_err(StatFail::Path)?;
+        let fs = self.fs().ok_or(StatFail::Fs(FsError::NotFound))?;
+        match self.examine(fs.as_ref(), &target).await {
+            Ok(m) if !m.is_dir() => Ok((target, m)),
+            Ok(_) => Err(StatFail::Directory),
+            Err(e) => Err(StatFail::Fs(e)),
+        }
+    }
+
+    /// The reply for a file that cannot be asked about.
+    async fn stat_refused(
+        &mut self,
+        f: StatFail,
+        fail: &Reply,
+        directory: Option<&Reply>,
+        x: &Extra<'_>,
+    ) -> Flow {
+        match f {
+            StatFail::Path(f) => self.path_fail(f, fail, x).await,
+            StatFail::Directory => {
+                let r = directory.unwrap_or(fail);
+                self.refused(r, x, &FsError::IsADirectory).await
+            }
+            StatFail::Fs(e) => self.refused(fail, x, &e).await,
         }
     }
 
@@ -1949,8 +2308,10 @@ impl Session {
                 };
                 self.reply(&r.ok, &x).await
             }
-            Err(Some(f)) => self.path_fail(f, &r.fail, &x).await,
-            Err(None) => self.reply(&r.fail, &x).await,
+            Err(f) => {
+                self.stat_refused(f, &r.fail, r.is_directory.as_ref(), &x)
+                    .await
+            }
         }
     }
 
@@ -1962,6 +2323,22 @@ impl Session {
             arg,
             ..Extra::default()
         };
+        if let Some(set) = &r.set
+            && let Some((time, file)) = arg.and_then(time_and_file)
+        {
+            let time = time.clamp(set.time_min, set.time_max);
+            return match self.set_time(file, time).await {
+                Some(path) => {
+                    let shown = self.display(&path);
+                    let x = Extra {
+                        path: Some(&shown),
+                        ..x
+                    };
+                    self.reply(&set.ok, &x).await
+                }
+                None => self.reply(&set.fail, &x).await,
+            };
+        }
         match self.stat_file(arg).await {
             Ok((path, meta)) => {
                 let shown = self.display(&path);
@@ -1975,9 +2352,34 @@ impl Session {
                 };
                 self.reply(&r.ok, &x).await
             }
-            Err(Some(f)) => self.path_fail(f, &r.fail, &x).await,
-            Err(None) => self.reply(&r.fail, &x).await,
+            Err(f) => {
+                self.stat_refused(f, &r.fail, r.is_directory.as_ref(), &x)
+                    .await
+            }
         }
+    }
+
+    /// Sets the time of the regular file `name` names, if it is the user's own. `None`:
+    /// nothing was set.
+    async fn set_time(&mut self, name: &[u8], time: i64) -> Option<FtpPath> {
+        let target = self.site_path(name)?;
+        let fs = self.fs()?;
+        let own = self.may_reach(fs.as_ref(), &target).await
+            && fs
+                .stat(&target)
+                .await
+                .is_ok_and(|m| m.kind == FileKind::File && self.owns(&m));
+        if !own {
+            return None;
+        }
+        let res = fs.set_mtime(&target, time).await;
+        self.emit(FtpEventKind::FsChange {
+            op: FsOp::SetTime,
+            path: target.display_lossy(),
+            to: Some(time.to_string()),
+            error: res.clone().err(),
+        });
+        res.is_ok().then_some(target)
     }
 
     async fn cmd_type(&mut self, arg: Option<&[u8]>) -> Flow {
@@ -2051,6 +2453,11 @@ impl Session {
             .split(|&b| b == b' ')
             .filter(|w| !w.is_empty())
             .collect();
+        if let Some(r) = &o.utf8_missing
+            && matches!(words.as_slice(), [b"UTF8" | b"UTF-8"])
+        {
+            return self.reply(r, &x).await;
+        }
         match words.as_slice() {
             [b"UTF8" | b"UTF-8", b"ON"] | [b"UTF8" | b"UTF-8"] => self.reply(&o.utf8_on, &x).await,
             [b"UTF8" | b"UTF-8", b"OFF"] => {
@@ -2070,6 +2477,11 @@ impl Session {
                             .collect()
                     })
                     .unwrap_or_default();
+                if let Some(r) = &m.opts_extra_words
+                    && rest.len() > 1
+                {
+                    return self.reply(r, &x).await;
+                }
                 self.mlst_enabled = m
                     .facts
                     .iter()
@@ -2079,12 +2491,20 @@ impl Session {
                             .any(|w| w.eq_ignore_ascii_case(f.name.as_bytes()))
                     })
                     .collect();
-                let facts = listing::enabled_names(m, &self.mlst_enabled);
+                let facts = if m.opts_in_client_order {
+                    listing::requested_names(m, rest.first().copied().unwrap_or_default())
+                } else {
+                    listing::enabled_names(m, &self.mlst_enabled)
+                };
                 let x = Extra {
                     facts: Some(&facts),
                     ..x
                 };
-                self.reply(&m.opts_ok, &x).await
+                let r = match &m.opts_ok_none {
+                    Some(r) if rest.is_empty() => r,
+                    _ => &m.opts_ok,
+                };
+                self.reply(r, &x).await
             }
             _ => self.reply(&o.unknown, &x).await,
         }
@@ -2104,7 +2524,11 @@ impl Session {
             ..Extra::default()
         };
         if arg.is_none() || !self.logged_in() {
-            return self.reply(&s.general, &x).await;
+            let r = match &s.general_after_transfer {
+                Some(r) if self.logged_in() && self.data_bytes > 0 => r,
+                _ => &s.general,
+            };
+            return self.reply(r, &x).await;
         }
         if p.listing.argument == ListArgument::DirectoryOrFilter {
             return self.stat_filtered(arg).await;
@@ -2124,25 +2548,34 @@ impl Session {
             }
             None => Some(self.cwd.clone()),
         };
-        let lines = match target.as_ref() {
+        let found = match target.as_ref() {
             Some(t) => {
-                self.long_lines(t, args.path.as_deref(), args.all, args.directory)
+                let all = args.all || s.path_all;
+                self.long_lines(t, args.path.as_deref(), all, args.directory)
                     .await
             }
-            None => None,
+            None => Err(FsError::NotFound),
         };
         let shown = target.as_ref().map(|t| self.display(t)).unwrap_or_default();
+        let operand = args.path.clone().unwrap_or_else(|| b".".to_vec());
         let x = Extra {
             path: Some(&shown),
-            ..x
+            operand: Some(&operand),
+            arg: if s.operand_arg { Some(&operand) } else { arg },
+            ..Extra::default()
         };
-        if lines.is_none()
-            && let Some(nf) = &s.not_found
-        {
-            return self.reply(nf, &x).await;
-        }
-        let (lines, entries) = lines.unwrap_or_default();
-        self.send_stat_listing(&lines, entries, target, &x);
+        let (lines, entries, is_file) = match found {
+            Ok(l) => l,
+            Err(e) => match &s.not_found {
+                Some(nf) => return self.refused(nf, &x, &e).await,
+                None => Default::default(),
+            },
+        };
+        let code = match s.file_code {
+            Some(c) if is_file => c,
+            _ => s.path_code,
+        };
+        self.send_stat_listing(&lines, entries, target, code, &x);
         Flow::Continue
     }
 
@@ -2162,7 +2595,13 @@ impl Session {
             ..Extra::default()
         };
         let entries = l.lines.len();
-        self.send_stat_listing(&l.lines, entries, l.dir, &x);
+        let code = self
+            .persona
+            .commands
+            .stat
+            .as_ref()
+            .map_or(211, |s| s.path_code);
+        self.send_stat_listing(&l.lines, entries, l.dir, code, &x);
         Flow::Continue
     }
 
@@ -2172,6 +2611,7 @@ impl Session {
         lines: &[Vec<u8>],
         entries: usize,
         target: Option<FtpPath>,
+        code: u16,
         x: &Extra<'_>,
     ) {
         let p = Arc::clone(&self.persona);
@@ -2179,7 +2619,7 @@ impl Session {
             return;
         };
         let eol = p.wire.reply_line_ending.bytes();
-        let mut out = format!("{:03}-", s.path_code).into_bytes();
+        let mut out = format!("{code:03}-").into_bytes();
         out.extend(self.render_template(&s.path_first, x));
         out.extend_from_slice(eol);
         let mut bytes = 0u64;
@@ -2189,10 +2629,10 @@ impl Session {
             out.extend_from_slice(eol);
             bytes = bytes.saturating_add(l.len() as u64);
         }
-        out.extend(format!("{:03} ", s.path_code).into_bytes());
+        out.extend(format!("{code:03} ").into_bytes());
         out.extend(self.render_template(&s.path_last, x));
         out.extend_from_slice(eol);
-        self.queue_raw(&out, s.path_code);
+        self.queue_raw(&out, code);
         self.listings = self.listings.saturating_add(1);
         self.emit(FtpEventKind::Listing {
             verb: "STAT".into(),
@@ -2215,29 +2655,32 @@ impl Session {
     }
 
     /// Long-listing lines for a path: a directory's entries, or one line for a file (or for
-    /// the directory itself with `-d`), and the number of entries among them (the `total`
-    /// line excluded). `None` when the path does not exist.
+    /// the directory itself with `-d`), the number of entries among them (the `total` line
+    /// excluded), and whether the path is a file.
     pub(crate) async fn long_lines(
         &mut self,
         target: &FtpPath,
         given: Option<&[u8]>,
         all: bool,
         directory: bool,
-    ) -> Option<(Vec<Vec<u8>>, usize)> {
+    ) -> Result<(Vec<Vec<u8>>, usize, bool), FsError> {
         let p = Arc::clone(&self.persona);
-        let fs = self.fs()?;
-        let meta = fs.stat(target).await.ok()?;
-        if !self.may_reach(fs.as_ref(), target).await
-            || (meta.is_dir() && !directory && !self.may(&meta, 4))
-        {
-            return None;
+        let fs = self.fs().ok_or(FsError::NotFound)?;
+        let meta = self.examine(fs.as_ref(), target).await?;
+        let unreadable = meta.is_dir() && !directory && !self.may(&meta, 4);
+        if unreadable && !p.listing.unreadable_is_empty {
+            return Err(FsError::PermissionDenied);
         }
+        if unreadable {
+            return Ok((Vec::new(), 0, false));
+        }
+        let is_file = !meta.is_dir();
         let now = self.now_unix();
         let rules = &p.listing;
         let mut out = Vec::new();
         let mut header = 0usize;
         if meta.is_dir() && !directory {
-            let entries = fs.list(target, p.limits.max_listing_entries).await.ok()?;
+            let entries = fs.list(target, p.limits.max_listing_entries).await?;
             let entries = listing::prepare(rules, entries, all);
             if let Some(t) = &rules.total_line {
                 let mut blocks = listing::total_blocks(&entries);
@@ -2282,7 +2725,7 @@ impl Session {
             out.push(listing::long_line(rules, &name, &m, now));
         }
         let entries = out.len().saturating_sub(header);
-        Some((out, entries))
+        Ok((out, entries, is_file))
     }
 
     async fn cmd_mlst(&mut self, arg: Option<&[u8]>) -> Flow {
@@ -2299,28 +2742,35 @@ impl Session {
             Err(f) => return self.path_fail(f, &m.not_found, &x).await,
         };
         let meta = match self.fs() {
-            Some(fs) if self.may_reach(fs.as_ref(), &target).await => fs.stat(&target).await.ok(),
-            _ => None,
+            Some(fs) => self.examine(fs.as_ref(), &target).await,
+            None => Err(FsError::NotFound),
         };
         let shown = self.display(&target);
         let x = Extra {
             path: Some(&shown),
             ..x
         };
-        let Some(meta) = meta else {
-            return self.reply(&m.not_found, &x).await;
+        let meta = match meta {
+            Ok(m) => m,
+            Err(e) => return self.refused(&m.not_found, &x, &e).await,
         };
         let name = match (m.mlst_path, arg) {
             (MlstPath::AsGiven, Some(a)) => a.to_vec(),
             _ => shown.clone(),
         };
+        let operand = arg.map_or_else(|| shown.clone(), <[u8]>::to_vec);
+        let x = Extra {
+            operand: Some(&operand),
+            ..x
+        };
+        let who = self.fact_who(m, &target, &meta);
         let facts = listing::facts(
             m,
             &self.mlst_enabled,
             &meta,
             MlsKind::Entry,
             &target.to_bytes(),
-            self.can_write(&target, false),
+            &who,
         );
         let eol = p.wire.reply_line_ending.bytes();
         let mut out = format!("{:03}-", m.mlst_code).into_bytes();
@@ -2343,6 +2793,21 @@ impl Session {
             bytes: facts.len() as u64,
         });
         Flow::Continue
+    }
+
+    /// What the facts of a node say about this session.
+    pub(crate) fn fact_who(
+        &self,
+        rules: &MlstRules,
+        path: &FtpPath,
+        meta: &crate::fs::FileMeta,
+    ) -> listing::FactWho {
+        let by_mode = self.unix.is_some() && self.persona.unix_writes;
+        listing::FactWho {
+            writable: self.can_write(path, false) && (!by_mode || self.may(meta, 2)),
+            readable: self.may(meta, 4),
+            name: rules.session_user_names.then(|| self.principal_name()),
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2557,7 +3022,8 @@ impl Session {
         let Some(ok) = ok else { return Flow::Continue };
         let eprt = verb == "EPRT";
         if self.epsv_all && !(eprt && p.passive.epsv_all_allows_eprt) {
-            return self.reply(&p.passive.after_epsv_all, &x).await;
+            let r = a.after_epsv_all.as_ref();
+            return self.reply(r.unwrap_or(&p.passive.after_epsv_all), &x).await;
         }
         if a.clear_setup_first {
             self.data = DataSetup::None;
@@ -2658,27 +3124,17 @@ fn canonical(ip: IpAddr) -> IpAddr {
 }
 
 /// Copies `size` bytes of `from` to `to` in 64 KiB chunks.
-async fn copy_file(
-    fs: &dyn FtpFileSystem,
-    from: &FtpPath,
-    to: &FtpPath,
-    size: u64,
-    now: i64,
-) -> Result<(), FsError> {
-    let mut w = fs
-        .open_write(to, crate::fs::WriteMode::Store, 0, now)
-        .await?;
-    let mut off = 0u64;
-    while off < size {
-        let want = usize::try_from((size - off).min(64 * 1024)).unwrap_or(64 * 1024);
-        let chunk = fs.read(from, off, want).await?;
-        if chunk.is_empty() {
-            break;
-        }
-        off = off.saturating_add(chunk.len() as u64);
-        w.write(&chunk).await?;
+/// Whether `haystack` holds every needle, one after the other.
+fn contains_in_order(haystack: &[u8], needles: &[String]) -> bool {
+    let mut rest = haystack;
+    for n in needles {
+        let n = n.as_bytes();
+        let Some(at) = rest.windows(n.len().max(1)).position(|w| w == n) else {
+            return false;
+        };
+        rest = rest.get(at.saturating_add(n.len())..).unwrap_or_default();
     }
-    w.finish().await
+    true
 }
 
 pub(crate) fn peer_matches(a: IpAddr, b: IpAddr) -> bool {
@@ -2705,6 +3161,41 @@ fn misread_pass(line: &[u8]) -> Option<usize> {
         && matches!(line.get(after), Some(b' ' | b'\t'))
         && line.len() > after + 1)
         .then_some(after + 1)
+}
+
+/// `YYYYMMDDHHMMSS[.sss] <file>` as vsftpd reads it: the first word is a time when it is 14
+/// bytes long, or longer with a `.` after them. Every field is read like C `atoi`, and a value
+/// out of range carries into the next one.
+fn time_and_file(arg: &[u8]) -> Option<(i64, &[u8])> {
+    let at = arg.iter().position(|&b| b == b' ')?;
+    let (word, rest) = arg.split_at(at);
+    if word.len() < 14 || (word.len() > 14 && word.get(14) != Some(&b'.')) {
+        return None;
+    }
+    let field = |from: usize, to: usize| -> i64 {
+        word.get(from..to)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .fold(0i64, |n, &b| n * 10 + i64::from(b - b'0'))
+    };
+    let month0 = field(4, 6) - 1;
+    let year = field(0, 4) + month0.div_euclid(12);
+    let month = month0.rem_euclid(12) + 1;
+    let days = days_from_civil(year, month) + field(6, 8) - 1;
+    let time = days * 86_400 + field(8, 10) * 3_600 + field(10, 12) * 60 + field(12, 14);
+    Some((time, rest.get(1..).unwrap_or_default()))
+}
+
+/// Days from 1970-01-01 to the first of `month` (1 to 12) of `year`.
+pub(crate) fn days_from_civil(year: i64, month: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 #[cfg(test)]

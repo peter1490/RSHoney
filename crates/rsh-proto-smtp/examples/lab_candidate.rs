@@ -5,7 +5,7 @@
 //! cargo run --example lab_candidate -- --listen 127.0.0.1:18130 \
 //!     --cert lab/out/certs/northwind/mail/cert.pem --key lab/out/certs/northwind/mail/key.pem \
 //!     [--persona tests/fixtures/captured-postfix-3.10.13/persona.yaml] [--peer-ip 10.231.8.2]
-//!     [--local-ip 10.231.8.10]
+//!     [--local-ip 10.231.8.10] [--local-port 25] [--account NAME:PASSWORD]...
 //! cargo run --example lab_candidate -- --check [--persona FILE]
 //! ```
 //!
@@ -13,7 +13,8 @@
 //! engine as the lab gateway, as the reference sees it, and the server as having the
 //! reference's own address (it decides which address literals are local). Without `--cert`/`--key` STARTTLS
 //! presents a throw-away self-signed certificate for the persona's host name. Accepted
-//! messages are kept in memory and dropped. `--check` loads and validates the persona, prints
+//! messages are kept in memory and dropped. Every password is refused unless `--account` names
+//! it (the submission persona is served with `--local-port 587`). `--check` loads and validates the persona, prints
 //! a one-line summary and exits (status 1 if it does not load).
 
 #[path = "../tests/parity/scenario.rs"]
@@ -24,7 +25,9 @@ mod tls;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use rsh_base::{ConnInfo, SystemEnv};
+use rsh_base::{
+    AuthDecision, AuthPolicy, BoxFuture, CapturedCredential, CapturedSecret, ConnInfo, SystemEnv,
+};
 use rsh_proto_smtp::{MemorySink, SmtpPersona, SmtpServices, serve_connection};
 use tokio::net::TcpListener;
 
@@ -34,6 +37,50 @@ const DEFAULT_PERSONA: &str = "tests/fixtures/captured-postfix-3.10.13/persona.y
 const GATEWAY_IP: &str = "10.231.8.2";
 /// The reference's own address in the lab network.
 const SERVER_IP: &str = "10.231.8.10";
+/// The accounts given with `--account`; anything else is refused. User names are compared
+/// without regard to case, as the captured service does.
+struct Accounts(Vec<(String, String)>);
+
+impl Accounts {
+    fn password(&self, user: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(u, _)| u.eq_ignore_ascii_case(user))
+            .map(|(_, p)| p.as_str())
+    }
+}
+
+impl AuthPolicy for Accounts {
+    fn check<'a>(
+        &'a self,
+        _conn: &'a ConnInfo,
+        _service: &'a str,
+        credential: &'a CapturedCredential,
+    ) -> BoxFuture<'a, AuthDecision> {
+        let user = credential.username.clone().unwrap_or_default();
+        let good = self
+            .password(&user)
+            .is_some_and(|wanted| match &credential.secret {
+                CapturedSecret::Plaintext { password } => password == wanted,
+                // The engine has already checked the digest against `known_password`.
+                CapturedSecret::ChallengeResponse { .. } => true,
+                _ => false,
+            });
+        let decision = if good {
+            AuthDecision::Accept {
+                principal: user.to_ascii_lowercase(),
+            }
+        } else {
+            AuthDecision::Reject
+        };
+        Box::pin(async move { decision })
+    }
+
+    fn known_password(&self, _service: &str, user: &str, _domain: Option<&str>) -> Option<String> {
+        self.password(user).map(str::to_owned)
+    }
+}
+
 /// Bytes of accepted mail kept in memory before the oldest messages are dropped.
 const SINK_BUDGET: usize = 64 << 20;
 
@@ -102,8 +149,20 @@ async fn main() -> std::process::ExitCode {
         },
         _ => tls::ServerTls::self_signed(&persona.identity.hostname),
     };
-    let services =
-        Arc::new(SmtpServices::new(Arc::new(MemorySink::new(SINK_BUDGET))).with_tls(Arc::new(tls)));
+    let accounts: Vec<(String, String)> = args
+        .windows(2)
+        .filter(|w| w.first().is_some_and(|a| a == "--account"))
+        .filter_map(|w| w.get(1)?.split_once(':'))
+        .map(|(u, p)| (u.to_owned(), p.to_owned()))
+        .collect();
+    let local_port = arg(&args, "--local-port")
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(25);
+    let services = Arc::new(
+        SmtpServices::new(Arc::new(MemorySink::new(SINK_BUDGET)))
+            .with_tls(Arc::new(tls))
+            .with_auth_policy(Arc::new(Accounts(accounts))),
+    );
     let persona = Arc::new(persona);
     let env = Arc::new(SystemEnv::new());
     let listener = match TcpListener::bind(listen).await {
@@ -121,7 +180,7 @@ async fn main() -> std::process::ExitCode {
         let _ = sock.set_nodelay(true);
         let conn = ConnInfo {
             peer: SocketAddr::new(peer_ip, peer.port()),
-            local: SocketAddr::new(local_ip, 25),
+            local: SocketAddr::new(local_ip, local_port),
             ..ConnInfo::for_test()
         };
         let persona = Arc::clone(&persona);

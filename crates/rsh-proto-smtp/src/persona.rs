@@ -738,6 +738,14 @@ pub enum LineEnding {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyntaxRules {
+    /// A recipient (`RCPT`, `VRFY`) whose local part ends in `@` (`a@@domain`, `"a@"@domain`)
+    /// is a bad address. Senders are not affected.
+    #[serde(default)]
+    pub reject_at_before_domain: bool,
+    /// A reply that echoes a parameter (`{param}`) repeats its control bytes as sent (CR, LF
+    /// and NUL are never repeated). Default: control characters are removed.
+    #[serde(default)]
+    pub echo_control_bytes: bool,
     /// Verbs are matched case-insensitively (`ehlo` = `EHLO`). If false, only upper case.
     pub verbs_case_insensitive: bool,
     /// Leading spaces and tabs before the verb are ignored. If false, the line is unknown.
@@ -891,6 +899,16 @@ pub struct Limits {
     /// Bytes read at most from such a client.
     #[serde(default = "default_close_grace_bytes")]
     pub close_grace_bytes: u64,
+    /// Connections one client address may have open at once, and what the next one is told
+    /// before it is closed. Needs `SmtpHandler::connection_counter`. A client that may send
+    /// XCLIENT is not counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_connections: Option<ClientConnections>,
+    /// How often one client address may do some things within a time window, and what it is
+    /// told beyond that. Needs `SmtpHandler::connection_counter`. A client that may send
+    /// XCLIENT is not counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_rates: Option<ClientRates>,
     /// How long, in milliseconds, the password policy is waited for. An attempt it has not
     /// answered by then is refused, and recorded as refused.
     #[serde(default = "default_auth_wait_ms")]
@@ -1075,6 +1093,115 @@ pub struct StartTlsConfig {
     pub syntax: Reply,
     /// Bytes pipelined after STARTTLS.
     pub pipelined_input: StartTlsPipelined,
+    /// What the client sends instead of a TLS hello is looked at first: input that does not
+    /// start a TLS record closes the connection without a byte (OpenSSL does so for a
+    /// plaintext command, garbage or an HTTP request), and an SSLv2-style first byte is
+    /// waited on until the handshake timeout. Default: everything goes to the upgrader.
+    #[serde(default)]
+    pub silent_on_non_tls: bool,
+    /// Alerts the product's TLS library sends for a first record it rejects before reading a
+    /// hello, with the bytes as hexadecimal digits. Used only with `silent_on_non_tls`; a
+    /// record not listed here goes to the upgrader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hello_alerts: Option<HelloAlerts>,
+    /// The service refuses commands until the client has upgraded to TLS (a submission
+    /// service with mandatory TLS). Absent: TLS is optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required: Option<TlsRequired>,
+}
+
+/// Fixed alerts for a first TLS record that is no ClientHello. Each value is hexadecimal and
+/// at most 64 bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelloAlerts {
+    /// The record is an alert (content type 21).
+    #[serde(default)]
+    pub alert_record: Option<String>,
+    /// The record announces more than the protocol allows.
+    #[serde(default)]
+    pub oversized_record: Option<String>,
+    /// A handshake record whose message is not a ClientHello.
+    #[serde(default)]
+    pub not_client_hello: Option<String>,
+    /// A handshake record of version 3.0 (SSL 3.0).
+    #[serde(default)]
+    pub ssl3_record: Option<String>,
+}
+
+/// A limit on the connections of one client address (Postfix:
+/// `smtpd_client_connection_count_limit`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientConnections {
+    /// The most connections open at once.
+    pub max: u32,
+    /// Sent instead of the greeting to the connection over the limit, which is then closed.
+    pub reply: Reply,
+}
+
+/// Longest window of [`ClientRates`].
+pub const MAX_RATE_WINDOW_SECS: u64 = 86_400;
+
+/// Rates of one client address over a time window (Postfix: `smtpd_client_*_rate_limit` and
+/// `anvil_rate_time_unit`). A window starts with the first event counted in it; the first
+/// event more than `window_secs` later starts the next. A rate that is absent is not
+/// limited. Refused events are counted too.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientRates {
+    /// Length of the window in seconds, 1 to [`MAX_RATE_WINDOW_SECS`].
+    pub window_secs: u64,
+    /// Connections. The reply is sent instead of the greeting and the connection is closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connections: Option<RateLimit>,
+    /// `AUTH` commands, counted before anything else is looked at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<RateLimit>,
+    /// `MAIL` commands that have their `FROM:`, counted before the address is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<RateLimit>,
+    /// `RCPT` commands inside a transaction that have their `TO:`, counted before the
+    /// address is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipients: Option<RateLimit>,
+    /// TLS sessions made with `STARTTLS`, counted after each handshake. Resumed sessions
+    /// are counted too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_tls_sessions: Option<TlsSessionRate>,
+}
+
+/// The limit of [`ClientRates`] on TLS sessions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsSessionRate {
+    /// The most sessions in one window.
+    pub max: u32,
+    /// Reply to `STARTTLS` once more than `max` have been made; the connection stays.
+    pub refused: Reply,
+    /// Sent over TLS to the session that is one too many, which is then closed.
+    pub closed: Reply,
+}
+
+/// One limit of [`ClientRates`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimit {
+    /// The most events in one window.
+    pub max: u32,
+    /// The reply beyond that.
+    pub reply: Reply,
+}
+
+/// Commands refused in clear text when TLS is mandatory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsRequired {
+    /// Reply to a known, enabled command that is not exempt (usually `530`).
+    pub reply: Reply,
+    /// Upper-case verbs that work in clear text (`EHLO`, `STARTTLS`, ...). Unknown and
+    /// disabled verbs get their usual reply.
+    pub exempt: Vec<String>,
 }
 
 /// How an advertised SASL mechanism is served.
@@ -1154,6 +1281,40 @@ pub struct AuthConfig {
     pub cancelled: Reply,
     /// A response that is not valid base64.
     pub bad_base64: Reply,
+    /// An initial response (`AUTH PLAIN <b64>`) that is not valid base64. Absent:
+    /// `bad_base64`.
+    #[serde(default)]
+    pub bad_base64_initial: Option<Reply>,
+    /// Reply when the `AUTH` command has more words than a mechanism and one initial
+    /// response. Absent: the rest of the line is the initial response.
+    #[serde(default)]
+    pub extra_words: Option<Reply>,
+    /// PLAIN with an authorisation identity that differs from the user name fails (the
+    /// product allows no acting for another user), whatever the password.
+    #[serde(default)]
+    pub foreign_authzid_fails: bool,
+    /// LOGIN fails at once on an empty user name, without asking for a password.
+    #[serde(default)]
+    pub login_empty_username_fails: bool,
+    /// Reply to a PLAIN response with more than three fields (Dovecot drops the
+    /// authentication connection). Absent: the response fails like a wrong password.
+    #[serde(default)]
+    pub plain_extra_fields: Option<Reply>,
+    /// `{mechanism}` is the mechanism word as the client typed it. Default: upper case.
+    #[serde(default)]
+    pub echo_mechanism_as_sent: bool,
+    /// `AUTH CRAM-MD5 <response>` is not refused: the initial response is dropped and the
+    /// challenge sent.
+    #[serde(default)]
+    pub cram_md5_ignores_initial_response: bool,
+    /// Reply to an answer to a challenge longer than `limits.auth_line_max`. Absent:
+    /// `bad_base64`.
+    #[serde(default)]
+    pub response_too_long: Option<Reply>,
+    /// `AUTH LOGIN =` (the explicit empty initial response) is prompted for the user name,
+    /// as if there were none.
+    #[serde(default)]
+    pub login_empty_initial_prompts: bool,
     /// Mechanism only offered under TLS, used in clear text. Absent: `unsupported`.
     #[serde(default)]
     pub encryption_required: Option<Reply>,
@@ -1245,6 +1406,12 @@ pub struct RcptConfig {
     /// The command is well formed but the address is not. Absent: `syntax`.
     #[serde(default)]
     pub address_syntax: Option<Reply>,
+    /// Every recipient of a client that has not authenticated (and is not in
+    /// `recipients.relay_networks`) is refused with this reply, local ones included
+    /// (`permit_sasl_authenticated,reject` on a submission service). Absent: recipients are
+    /// judged by the recipient policy.
+    #[serde(default)]
+    pub unauthenticated: Option<Reply>,
     /// RCPT while a BDAT transfer is in progress. Absent: RCPT is handled as usual.
     #[serde(default)]
     pub after_bdat: Option<Reply>,
@@ -1378,6 +1545,9 @@ pub struct RecipientDirectory {
     /// connection's local address, or `[127.0.0.1]`.
     #[serde(default)]
     pub own_address_literals: bool,
+    /// An empty local part (`""@domain`) in a local domain exists.
+    #[serde(default)]
+    pub empty_local_part_exists: bool,
 }
 
 /// VRFY or EXPN behaviour.
@@ -1502,6 +1672,14 @@ impl SmtpPersona {
         check_range("limits.close_grace_ms", l.close_grace_ms, 0, 60_000)?;
         check_range("limits.close_grace_bytes", l.close_grace_bytes, 0, 1 << 24)?;
         check_range("limits.auth_wait_ms", l.auth_wait_ms, 1, 600_000)?;
+        if let Some(r) = &l.client_rates {
+            check_range(
+                "limits.client_rates.window_secs",
+                r.window_secs,
+                1,
+                MAX_RATE_WINDOW_SECS,
+            )?;
+        }
         check_range(
             "limits.max_secret_bytes",
             l.max_secret_bytes as u64,
@@ -1518,6 +1696,26 @@ impl SmtpPersona {
             check_range(p, v, 1, 86_400)?;
         }
         check_range("greeting.delay_ms", self.greeting.delay_ms, 0, 600_000)?;
+        if let Some(a) = &self.starttls.hello_alerts {
+            for (path, v) in [
+                ("starttls.hello_alerts.alert_record", &a.alert_record),
+                (
+                    "starttls.hello_alerts.oversized_record",
+                    &a.oversized_record,
+                ),
+                (
+                    "starttls.hello_alerts.not_client_hello",
+                    &a.not_client_hello,
+                ),
+                ("starttls.hello_alerts.ssl3_record", &a.ssl3_record),
+            ] {
+                if let Some(v) = v
+                    && (v.len() > 128 || hex::decode(v).is_err())
+                {
+                    return Err(perr(path, "not hexadecimal, or longer than 64 bytes"));
+                }
+            }
+        }
         check_range(
             "limits.max_path_length",
             l.max_path_length as u64,
@@ -1741,6 +1939,44 @@ impl SmtpPersona {
         }
         if let Some(r) = &a.not_advertised {
             f("auth.not_advertised", r);
+        }
+        if let Some(r) = &a.bad_base64_initial {
+            f("auth.bad_base64_initial", r);
+        }
+        if let Some(r) = &a.extra_words {
+            f("auth.extra_words", r);
+        }
+        if let Some(r) = &self.limits.client_rates {
+            let all = [
+                ("limits.client_rates.connections.reply", &r.connections),
+                ("limits.client_rates.auth.reply", &r.auth),
+                ("limits.client_rates.mail.reply", &r.mail),
+                ("limits.client_rates.recipients.reply", &r.recipients),
+            ];
+            if let Some(t) = &r.new_tls_sessions {
+                f("limits.client_rates.new_tls_sessions.refused", &t.refused);
+                f("limits.client_rates.new_tls_sessions.closed", &t.closed);
+            }
+            for (name, limit) in all {
+                if let Some(l) = limit {
+                    f(name, &l.reply);
+                }
+            }
+        }
+        if let Some(c) = &self.limits.client_connections {
+            f("limits.client_connections.reply", &c.reply);
+        }
+        if let Some(r) = &a.plain_extra_fields {
+            f("auth.plain_extra_fields", r);
+        }
+        if let Some(r) = &a.response_too_long {
+            f("auth.response_too_long", r);
+        }
+        if let Some(r) = &self.starttls.required {
+            f("starttls.required.reply", &r.reply);
+        }
+        if let Some(r) = &self.rcpt.unauthenticated {
+            f("rcpt.unauthenticated", r);
         }
         let m = &self.mail;
         for (p, r) in [

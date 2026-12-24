@@ -334,6 +334,10 @@ mod tests {
                 extra_input: ExtraInput::Process,
                 flush: FlushPolicy::EachReply,
             },
+            unread_input_resets: false,
+            echo_stops_at_newline: false,
+            echo_max_bytes: None,
+            leading_space_is_empty_line: false,
         }
     }
 

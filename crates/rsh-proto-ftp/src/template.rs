@@ -22,9 +22,18 @@
 //! | `{offset}` | restart offset |
 //! | `{mtime}` | modification time in the MDTM format |
 //! | `{command}` | the verb of the current command (echoed) |
+//! | `{word}` | the first word of `{arg}` |
+//! | `{operand}` | the path operand of the current command, as given (echoed) |
+//! | `{site_arg}` | everything after `SITE` (echoed) |
+//! | `{remaining}` | `{size}` less `{offset}` |
+//! | `{reason}` | why a filesystem operation failed (`error_texts`) |
 //! | `{pasv}` | `h1,h2,h3,h4,p1,p2` of a passive listener |
 //! | `{port}`, `{address}` | announced passive port and address |
 //! | `{bytes}` | bytes moved by the last transfer |
+//! | `{session_bytes}` | bytes moved on data connections in this session |
+//! | `{transfer_command}` | during a transfer, its verb |
+//! | `{transfer_word}` | during a transfer, `commands.stat.words` for a passive or active one |
+//! | `{data_ip}`, `{data_port}` | during a transfer, the peer of the data connection |
 //! | `{facts}` | enabled MLST facts, `type;size;` style |
 //! | `{target}` | the active-mode target `ip:port` |
 //! | `{type_word}`, `{control_word}`, `{data_word}` | session-state words of `STAT` (`commands.stat.words`) |
@@ -45,8 +54,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::persona::DateFormat;
 
-/// Longest value substituted for a placeholder fed by attacker input.
+/// Longest value substituted for a placeholder fed by attacker input, unless the persona says
+/// otherwise (`wire.echo_max_bytes`).
 pub const MAX_ECHO_BYTES: usize = 1024;
+/// The most a persona may set `wire.echo_max_bytes` to.
+pub const MAX_ECHO_LIMIT: usize = 16_384;
 /// Longest random run a placeholder may ask for.
 const MAX_RANDOM_LEN: u8 = 64;
 
@@ -84,10 +96,20 @@ enum Var {
     Offset,
     Mtime,
     Command,
+    Word,
+    Operand,
+    SiteArg,
+    Reason,
+    Remaining,
     Pasv,
     Port,
     Address,
     Bytes,
+    SessionBytes,
+    TransferCommand,
+    TransferWord,
+    DataIp,
+    DataPort,
     Facts,
     Target,
     TypeWord,
@@ -101,6 +123,17 @@ enum Var {
     RandDigits(u8),
     Uuid,
     UuidUpper,
+}
+
+/// A running transfer, for `STAT` sent during it.
+#[derive(Clone, Copy, Debug)]
+pub struct TransferView<'a> {
+    /// Its verb.
+    pub command: &'a str,
+    /// The persona's words for a passive or active data connection.
+    pub word: &'a str,
+    /// The peer of the data connection.
+    pub peer: Option<std::net::SocketAddr>,
 }
 
 /// Error raised by an invalid template.
@@ -231,10 +264,20 @@ fn parse_var(name: &str) -> Result<Var, String> {
         "offset" => no_arg(Var::Offset),
         "mtime" => no_arg(Var::Mtime),
         "command" => no_arg(Var::Command),
+        "word" => no_arg(Var::Word),
+        "operand" => no_arg(Var::Operand),
+        "site_arg" => no_arg(Var::SiteArg),
+        "reason" => no_arg(Var::Reason),
+        "remaining" => no_arg(Var::Remaining),
         "pasv" => no_arg(Var::Pasv),
         "port" => no_arg(Var::Port),
         "address" => no_arg(Var::Address),
         "bytes" => no_arg(Var::Bytes),
+        "session_bytes" => no_arg(Var::SessionBytes),
+        "transfer_command" => no_arg(Var::TransferCommand),
+        "transfer_word" => no_arg(Var::TransferWord),
+        "data_ip" => no_arg(Var::DataIp),
+        "data_port" => no_arg(Var::DataPort),
         "facts" => no_arg(Var::Facts),
         "target" => no_arg(Var::Target),
         "type_word" => no_arg(Var::TypeWord),
@@ -300,10 +343,20 @@ pub(crate) struct RenderContext<'a> {
     pub offset: Option<u64>,
     pub mtime: Option<&'a str>,
     pub command: Option<&'a str>,
+    pub operand: Option<&'a [u8]>,
+    pub site_arg: Option<&'a [u8]>,
+    pub reason: Option<&'a str>,
+    /// Echoed values end at their first CR or LF (`wire.echo_stops_at_newline`).
+    pub stop_at_newline: bool,
+    /// Cap of each echoed value, in bytes.
+    pub echo_max: usize,
     pub pasv: Option<&'a str>,
     pub port: Option<u16>,
     pub address: Option<&'a str>,
     pub bytes: Option<u64>,
+    pub session_bytes: Option<u64>,
+    /// The transfer that is running.
+    pub transfer: Option<TransferView<'a>>,
     pub facts: Option<&'a str>,
     pub target: Option<&'a str>,
     pub type_word: Option<&'a str>,
@@ -335,10 +388,17 @@ impl<'a> RenderContext<'a> {
             offset: None,
             mtime: None,
             command: None,
+            operand: None,
+            site_arg: None,
+            reason: None,
+            stop_at_newline: false,
+            echo_max: MAX_ECHO_BYTES,
             pasv: None,
             port: None,
             address: None,
             bytes: None,
+            session_bytes: None,
+            transfer: None,
             facts: None,
             target: None,
             type_word: None,
@@ -347,6 +407,20 @@ impl<'a> RenderContext<'a> {
             client_count: None,
             umask: None,
         }
+    }
+
+    /// An echoed value, cut at its first CR or LF when the product does so.
+    fn echo<'v>(&self, v: Option<&'v [u8]>) -> Option<&'v [u8]> {
+        if !self.stop_at_newline {
+            return v;
+        }
+        v.map(|v| {
+            let end = v
+                .iter()
+                .position(|&b| b == b'\r' || b == b'\n')
+                .unwrap_or(v.len());
+            v.get(..end).unwrap_or(v)
+        })
     }
 
     fn push_var(&self, v: Var, out: &mut Vec<u8>) {
@@ -379,18 +453,36 @@ impl<'a> RenderContext<'a> {
                     .unwrap_or(0);
                 let _ = write!(out, "{secs}");
             }
-            Var::User => push_echo(self.user, false, out),
-            Var::Principal => push_echo(self.principal.map(str::as_bytes), false, out),
-            Var::Cwd => push_echo(self.cwd, false, out),
-            Var::CwdQuoted => push_echo(self.cwd, true, out),
-            Var::Path => push_echo(self.path, false, out),
-            Var::PathQuoted => push_echo(self.path, true, out),
-            Var::Arg => push_echo(self.arg, false, out),
+            Var::User => push_echo(self.echo(self.user), false, self.echo_max, out),
+            Var::Principal => {
+                push_echo(self.principal.map(str::as_bytes), false, self.echo_max, out)
+            }
+            Var::Cwd => push_echo(self.cwd, false, self.echo_max, out),
+            Var::CwdQuoted => push_echo(self.cwd, true, self.echo_max, out),
+            Var::Path => push_echo(self.path, false, self.echo_max, out),
+            Var::PathQuoted => push_echo(self.path, true, self.echo_max, out),
+            Var::Arg => push_echo(self.echo(self.arg), false, self.echo_max, out),
+            Var::Word => {
+                let word = self
+                    .echo(self.arg)
+                    .and_then(|a| a.split(|&b| b == b' ').find(|w| !w.is_empty()));
+                push_echo(word, false, self.echo_max, out);
+            }
+            Var::Operand => push_echo(self.echo(self.operand), false, self.echo_max, out),
+            Var::SiteArg => push_echo(self.echo(self.site_arg), false, self.echo_max, out),
+            Var::Reason => out.extend_from_slice(self.reason.unwrap_or("").as_bytes()),
+            Var::Remaining => {
+                let left = self
+                    .size
+                    .unwrap_or(0)
+                    .saturating_sub(self.offset.unwrap_or(0));
+                let _ = write!(out, "{left}");
+            }
             Var::Name => {
                 let name = self
                     .path
                     .map(|p| p.rsplit(|&b| b == b'/').next().unwrap_or(p));
-                push_echo(name, false, out);
+                push_echo(name, false, self.echo_max, out);
             }
             Var::Size => {
                 let _ = write!(out, "{}", self.size.unwrap_or(0));
@@ -399,7 +491,7 @@ impl<'a> RenderContext<'a> {
                 let _ = write!(out, "{}", self.offset.unwrap_or(0));
             }
             Var::Mtime => out.extend_from_slice(self.mtime.unwrap_or("").as_bytes()),
-            Var::Command => push_echo(self.command.map(str::as_bytes), false, out),
+            Var::Command => push_echo(self.command.map(str::as_bytes), false, self.echo_max, out),
             Var::Pasv => out.extend_from_slice(self.pasv.unwrap_or("").as_bytes()),
             Var::Port => {
                 if let Some(p) = self.port {
@@ -410,8 +502,27 @@ impl<'a> RenderContext<'a> {
             Var::Bytes => {
                 let _ = write!(out, "{}", self.bytes.unwrap_or(0));
             }
+            Var::SessionBytes => {
+                let _ = write!(out, "{}", self.session_bytes.unwrap_or(0));
+            }
+            Var::TransferCommand => {
+                out.extend_from_slice(self.transfer.map_or("", |t| t.command).as_bytes())
+            }
+            Var::TransferWord => {
+                out.extend_from_slice(self.transfer.map_or("", |t| t.word).as_bytes())
+            }
+            Var::DataIp => {
+                if let Some(peer) = self.transfer.and_then(|t| t.peer) {
+                    let _ = write!(out, "{}", peer.ip().to_canonical());
+                }
+            }
+            Var::DataPort => {
+                if let Some(peer) = self.transfer.and_then(|t| t.peer) {
+                    let _ = write!(out, "{}", peer.port());
+                }
+            }
             Var::Facts => out.extend_from_slice(self.facts.unwrap_or("").as_bytes()),
-            Var::Target => push_echo(self.target.map(str::as_bytes), false, out),
+            Var::Target => push_echo(self.target.map(str::as_bytes), false, self.echo_max, out),
             Var::TypeWord => out.extend_from_slice(self.type_word.unwrap_or("").as_bytes()),
             Var::ControlWord => out.extend_from_slice(self.control_word.unwrap_or("").as_bytes()),
             Var::DataWord => out.extend_from_slice(self.data_word.unwrap_or("").as_bytes()),
@@ -444,14 +555,14 @@ impl<'a> RenderContext<'a> {
 
 /// Appends a value that may come from the network: CR, LF and NUL are dropped and the length
 /// is capped. With `quote`, every `"` is doubled (RFC 959 §7, 257 replies).
-fn push_echo(v: Option<&[u8]>, quote: bool, out: &mut Vec<u8>) {
+fn push_echo(v: Option<&[u8]>, quote: bool, max: usize, out: &mut Vec<u8>) {
     let Some(v) = v else { return };
     let mut n = 0usize;
     for &b in v {
         if matches!(b, b'\r' | b'\n' | 0) {
             continue;
         }
-        if n >= MAX_ECHO_BYTES {
+        if n >= max {
             break;
         }
         out.push(b);
