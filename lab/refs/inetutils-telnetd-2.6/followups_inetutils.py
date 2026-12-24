@@ -239,3 +239,113 @@ add("tmo-naws-late", [negotiate(NONAWS, quiet_ms=600, max_ms=3000), pause(8000),
                       send(iac((251, 31)) + sb(31, b"\x00\x50\x00\x18")),
                       until(b"login: ", 8000), eof(75000)])
 add("tmo-naws-never", [negotiate(NONAWS, quiet_ms=600, max_ms=3000), eof(75000)])
+
+
+# --- a signal key behind complete lines in one segment: the terminal flushes what the login
+# program has not read yet ---
+def flushed(name, *steps):
+    add(name, go(*steps, Q(900, 2500), send(b"x\r\x00"), Q(900, 3000)))
+
+
+flushed("sig-name-susp", send(b"root\r\n\x1a"))
+flushed("sig-name-intr", send(b"root\r\n\x03"))
+flushed("sig-name-ip", send(b"root\r\n" + iac(244)))
+flushed("sig-name-susp-text", send(b"root\r\n\x1aadmin\r\n"))
+flushed("sig-two-lines", send(b"root\r\nNorthwind2026!\r\n\x03"))
+# A literal-next before the key: it is data, and nothing is flushed.
+flushed("sig-literal", send(b"root\r\n\x16\x03"))
+add("sig-pw-intr", at_password(send(b"Northwind2026!\r\n\x03"), Q(900, 2500),
+                               send(b"Northwind2026!\r\x00"), Q(3500, 6000), close()))
+add("sig-pw-ip", at_password(send(b"wrong\r\n" + iac(244, 242)), Q(3400, 6000),
+                             send(b"y\r\x00"), Q(3500, 6000)))
+add("sig-pw-text-susp", at_password(send(b"Northwind2026!\r\nls\x1a"), Q(900, 2500),
+                                    send(b"z\r\x00"), Q(3500, 6000)))
+
+
+# --- the 8th bit with BINARY, before and after a failed attempt ---
+def binary(name, *steps):
+    # The pause lets login save its terminal modes before BINARY turns the stripping off.
+    add(name, go(pause(300), send(iac((251, 0))), Q(500, 1500), *steps))
+
+
+def attempt(data):
+    return [send(data), Q(500, 1500), send(b"p\r"), until(b"login: ", 9000), Q(300, 900)]
+
+
+binary("bin-high-fail", *attempt(b"\xe9a\r"), send(b"\xe9b\r"), Q(500, 1500), send(b"q\r"),
+       until(b"login: ", 9000), send(b"\xe9c\r"), Q(500, 1500))
+binary("bin-high-empty", send(b"\r"), Q(500, 1500), send(b"\r"), until(b"login: ", 9000),
+       Q(300, 900), send(b"\xe9b\r"), Q(500, 1500))
+binary("bin-dash", send(b"-x\r"), Q(1500, 5000), send(b"\xe9b\r"), Q(500, 1500))
+binary("bin-high-again", *attempt(b"\xe9a\r"), send(iac((252, 0))), Q(500, 1500),
+       send(iac((251, 0))), Q(500, 1500), send(b"\xe9b\r"), Q(500, 1500))
+binary("bin-werase", send(b"ab \xe9t\xe9\x17"), Q(900, 2500), send(b"cd\r"), Q(900, 2500))
+binary("bin-werase-times", send(b"ab \xe9\xd7\xe9\x17"), Q(900, 2500), send(b"cd\r"),
+       Q(900, 2500))
+
+# BINARY turned on during the failure delay, and offered with the first answers.
+add("bin-delay", go(pause(300), *ask_pw(b"root"), send(b"p\r\x00"), pause(500),
+                    send(iac((251, 0))), until(b"login: ", 9000), Q(300, 900),
+                    send(b"\xe9b\r"), Q(500, 1500)))
+add("bin-early", [until(b"\xff\xfd\x24", 3000), send(iac((251, 0)) + REFUSE1),
+                  until(b"\xff\xfd\x21", 3000),
+                  send(iac((253, 3), (252, 34), (252, 31), (253, 5), (252, 33))),
+                  until(b"login: ", 6000), Q(500, 1500), send(b"\xe9a\r"), Q(500, 1500),
+                  send(b"p\r"), until(b"login: ", 9000), Q(300, 900), send(b"\xe9b\r"),
+                  Q(500, 1500)])
+
+# --- text behind a wrong password in the same segment ---
+add("typed-silent", at_password(send(b"wrong\r\nabc"), pause(300), send(b"def"), pause(200),
+                                send(b"\x7f" * 5), pause(200), send(b"\x12"), Q(3300, 6000)))
+add("typed-silent2", at_password(send(b"wrong\r\nab"), pause(300), send(b"\x7f\x7f\x7f"),
+                                 pause(200), send(b"\x12"), Q(3300, 6000)))
+add("typed-silent-lines", at_password(send(b"wrong\r\nabc\r\nxyz"), Q(3300, 6000),
+                                      send(b"\r\x00"), Q(900, 3000)))
+add("typed-silent-stop", at_password(send(b"wrong\r\n\x13ab"), Q(3000, 5000), send(b"\x11"),
+                                     Q(900, 3000), send(b"y\r\x00"), Q(900, 3000)))
+
+
+# --- DONT ECHO against LINEMODE ---
+def echo(name, *steps):
+    add(name, [*steps, idle(700, 3000), send(b"j"), Q(600, 2000), send(b"\r\x00"),
+               until(b"Password: ", 4000), send(b"x\r\x00"), until(b"login: ", 9000),
+               send(b"k"), Q(600, 2000)])
+
+
+OFFER = [until(b"\xff\xfd\x24", 3000), send(REFUSE1 + iac((251, 34))),
+         until(b"\xff\xfd\x21", 3000), send(iac((254, 3), (252, 1), (252, 31), (254, 5),
+                                                (252, 33))),
+         until(b"login: ", 4000), Q(300, 1500)]
+PLAIN = [until(b"\xff\xfd\x24", 3000), send(REFUSE1), until(b"\xff\xfd\x21", 3000),
+         send(iac((254, 3), (252, 1), (252, 31), (254, 5), (252, 33), (252, 34))),
+         until(b"\xff\xfd\x00", 3000), send(iac((252, 6), (252, 0))), until(b"login: ", 4000),
+         Q(300, 1500)]
+# The login prompt may be out before BINARY is refused: it is not waited for by name.
+AGREE = [until(b"\xff\xfd\x24", 3000), send(REFUSE1), until(b"\xff\xfd\x21", 3000),
+         send(iac((254, 3), (252, 1), (252, 31), (254, 5), (252, 33), (251, 34))),
+         until(b"\xff\xfd\x00", 3000), send(iac((252, 0))), Q(700, 3000)]
+echo("echo-offer", *OFFER, send(iac((254, 1))))
+echo("echo-offer-wont", *OFFER, send(iac((252, 34))), Q(300, 1500), send(iac((254, 1))))
+echo("echo-plain", *PLAIN, send(iac((254, 1))))
+echo("echo-agree", *AGREE, send(iac((254, 1))))
+echo("echo-late-lm", *PLAIN, send(iac((251, 34))), Q(400, 1500), send(iac((254, 1))))
+echo("echo-before-lm", *PLAIN, send(iac((254, 1))), Q(400, 1500), send(iac((251, 34))))
+echo("echo-toggle", *OFFER, send(iac((254, 1))), Q(400, 1500), send(iac((253, 1))),
+     Q(400, 1500), send(iac((254, 1))))
+
+# --- every DO, then every WILL, each in one segment ---
+add("do-again", go(send(b"".join(iac((253, o)) for o in (0, 1, 3, 5, 6, 37, 38))), Q(700, 2500),
+                   send(b"".join(iac((251, o)) for o in
+                                 (0, 1, 3, 5, 6, 24, 31, 32, 33, 34, 35, 36, 37, 38, 39))),
+                   Q(700, 2500)))
+
+# --- LINEMODE offered late, after other options ---
+def offered(name, *chunks):
+    steps = []
+    for codes in chunks:
+        steps += [send(b"".join(iac(c) for c in codes)), Q(500, 1500)]
+    add(name, go(*steps))
+
+
+offered("linemode-after-tm", [(251, 6), (251, 34)])
+offered("linemode-after-do", [(253, o) for o in (0, 1, 3, 5, 6, 37, 38)], [(251, 34)])

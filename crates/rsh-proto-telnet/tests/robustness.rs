@@ -239,17 +239,6 @@ fn noise() -> impl Strategy<Value = Vec<u8>> {
     prop::collection::vec(piece, 0..30).prop_map(|v| v.concat())
 }
 
-/// The personas compiled from the lab captures: the terminal keys, the simple framing and the
-/// negotiation rules they turn on.
-fn captured(dir: &str) -> TelnetPersona {
-    let path = format!(
-        "{}/tests/fixtures/{dir}/persona.yaml",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let yaml = std::fs::read_to_string(path).expect("captured persona");
-    serde_yaml_ng::from_str(&yaml).expect("captured persona parses")
-}
-
 /// What a terminal driver reacts to, among Telnet commands and subnegotiations.
 fn terminal_noise() -> impl Strategy<Value = Vec<u8>> {
     let key = prop_oneof![
@@ -302,19 +291,92 @@ fn terminal_noise() -> impl Strategy<Value = Vec<u8>> {
     prop::collection::vec(piece, 0..24).prop_map(|v| v.concat())
 }
 
+/// Where the noise meets the dialogue.
+#[derive(Clone, Copy, Debug)]
+enum State {
+    /// At the first prompt.
+    FirstPrompt,
+    /// Logged in.
+    Session,
+    /// In the wait after a wrong password.
+    FailureDelay,
+}
+
+/// Brings a captured persona to `state`, answering its opening and waiting for each prompt,
+/// then sends `chunks` and closes.
+fn run_from(
+    persona: TelnetPersona,
+    state: State,
+    chunks: Vec<Vec<u8>>,
+) -> (TelnetSummary, Vec<TelnetEvent>) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("runtime");
+    rt.block_on(async move {
+        let mut h = start(persona);
+        refuse_until(&mut h.client, b"login: ").await;
+        match state {
+            State::FirstPrompt => {}
+            State::Session | State::FailureDelay => {
+                h.client.send(b"admin\r").await;
+                h.client.read_until(b"Password: ").await;
+                if matches!(state, State::Session) {
+                    h.client.send(b"hunter2\r").await;
+                    h.client.read_until(b"$ ").await;
+                } else {
+                    h.client.send(b"wrong\r").await;
+                    let said = h.client.read_for(100).await;
+                    assert!(
+                        !said.windows(9).any(|w| w == b"incorrect"),
+                        "the wait is over"
+                    );
+                    assert_eq!(h.auth.seen.lock().expect("lock").len(), 1);
+                }
+            }
+        }
+        let (mut rd, mut wr) = tokio::io::split(h.client.io);
+        let reader = tokio::spawn(async move {
+            let mut sink = Vec::new();
+            let _ = rd.read_to_end(&mut sink).await;
+        });
+        for c in chunks {
+            if wr.write_all(&c).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+        }
+        let _ = wr.shutdown().await;
+        drop(wr);
+        let summary = tokio::time::timeout(std::time::Duration::from_secs(7200), h.task)
+            .await
+            .expect("engine ends")
+            .expect("joins")
+            .expect("ok");
+        let _ = reader.await;
+        (summary, h.log.events())
+    })
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 96, ..ProptestConfig::default() })]
 
     #[test]
-    fn captured_personas_survive_terminal_noise(chunks in prop::collection::vec(terminal_noise(), 0..6), busybox in any::<bool>(), start in 0u8..3) {
+    fn captured_personas_survive_terminal_noise(
+        chunks in prop::collection::vec(terminal_noise(), 0..6),
+        busybox in any::<bool>(),
+        state in prop_oneof![
+            Just(State::FirstPrompt),
+            Just(State::Session),
+            Just(State::FailureDelay),
+        ],
+    ) {
         let p = captured(if busybox { "captured-busybox-telnetd-1.37.0" } else { "captured-inetutils-telnetd-2.6" });
-        // At the first prompt, in the session, or in the wait after a wrong password.
-        let prefix: &[u8] = match start {
-            0 => b"",
-            1 => b"jsmith\rNorthwind2026!\r",
-            _ => b"jsmith\rwrong\r",
-        };
-        let (s, events) = run_case(p.clone(), prefix, chunks);
+        let (s, events) = run_from(p.clone(), state, chunks);
+        if matches!(state, State::Session) {
+            prop_assert_eq!(s.principal.as_deref(), Some("admin"));
+        }
         check_bounds(&p, &s, &events);
     }
 }

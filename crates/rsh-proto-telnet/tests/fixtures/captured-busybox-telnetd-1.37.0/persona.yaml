@@ -9,6 +9,9 @@ negotiation:
         - do: naws
         - will: echo
         - will: sga
+    # `telnetd` writes this and `login`, once it runs, the prompt: they leave apart, as
+    # THC-Hydra needs to see the prompt at once.
+    - pause_ms: 1
   options:
     echo: { local: accept, remote: accept }
     sga: { local: accept, remote: accept }
@@ -86,6 +89,7 @@ session:
   typeahead_after_output_ms: 1000
 commands:
   ayt_raw: "ff ff f1"
+  ayt_skips_adjacent: true
   interrupt_at_login: ignore
   erase_commands: false
 limits:

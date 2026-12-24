@@ -19,6 +19,8 @@ pub(crate) struct EditorConfig<'a> {
     pub newline_without_echo: bool,
     /// The client performs `BINARY`.
     pub binary: bool,
+    /// The program has put the stripping of the eighth bit back, whatever `binary` says.
+    pub strip_restored: bool,
     /// Bytes of reprinted text produced per connection; past it only the key and the newline.
     pub reprint_max: u64,
 }
@@ -34,6 +36,37 @@ impl EditorConfig<'_> {
 
     fn echo_control(&self) -> bool {
         self.tty().is_some_and(|t| t.echo_control)
+    }
+
+    /// The byte as the terminal takes it.
+    fn seen(&self, raw: u8) -> u8 {
+        if self.input.strip_high_bit_unless_binary && (!self.binary || self.strip_restored) {
+            raw & 0x7f
+        } else {
+            raw
+        }
+    }
+
+    /// Whether `data` holds a signal key that makes the terminal flush its input. `literal`
+    /// carries a pending literal-next from one piece to the next.
+    pub fn flushes(&self, data: &[u8], literal: &mut bool) -> bool {
+        let Some(tty) = self.tty().filter(|t| !t.no_flush) else {
+            return false;
+        };
+        for &raw in data {
+            if std::mem::take(literal) {
+                continue;
+            }
+            let b = self.seen(raw);
+            if tty.start.contains(&b) || tty.stop.contains(&b) {
+                continue;
+            }
+            if tty.signals.iter().any(|s| s.byte == b) {
+                return true;
+            }
+            *literal = tty.literal_next.contains(&b);
+        }
+        false
     }
 }
 
@@ -754,11 +787,7 @@ impl LineEditor {
     ) -> (usize, Option<Stop>) {
         for (i, &raw) in data.iter().enumerate() {
             let used = i.saturating_add(1);
-            let b = if cfg.input.strip_high_bit_unless_binary && !cfg.binary {
-                raw & 0x7f
-            } else {
-                raw
-            };
+            let b = cfg.seen(raw);
             if self.swallow {
                 self.swallow = false;
                 let together = !cfg.input.cr_swallow_same_read_only || read == self.swallow_read;
@@ -901,6 +930,7 @@ mod tests {
             max_gaps: 4,
             newline_without_echo: rules.echo_newline_without_echo,
             binary: false,
+            strip_restored: false,
             reprint_max: 1 << 20,
         };
         let mut e = LineEditor::default();
@@ -1055,6 +1085,7 @@ mod tests {
             max_gaps: 4,
             newline_without_echo: false,
             binary: false,
+            strip_restored: false,
             reprint_max: 1 << 20,
         };
         if let Some(column) = column {

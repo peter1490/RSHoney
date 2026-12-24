@@ -347,3 +347,38 @@ pub fn quick_heron() -> TelnetPersona {
     });
     p
 }
+
+/// The persona compiled from a lab capture.
+pub fn captured(dir: &str) -> TelnetPersona {
+    let path = format!(
+        "{}/tests/fixtures/{dir}/persona.yaml",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let yaml = std::fs::read_to_string(path).expect("captured persona");
+    serde_yaml_ng::from_str(&yaml).expect("captured persona parses")
+}
+
+/// Refuses whatever the server asks or offers, until it has written `prompt`.
+pub async fn refuse_until(client: &mut Client, prompt: &[u8]) {
+    let mut seen = Vec::new();
+    for _ in 0..10_000 {
+        let new = client.read_for(1).await;
+        let mut reply = Vec::new();
+        for w in new.windows(3) {
+            match w {
+                // `WILL` is answered `DONT`, `DO` is answered `WONT`.
+                [255, 251, option] => reply.extend_from_slice(&[255, 254, *option]),
+                [255, 253, option] => reply.extend_from_slice(&[255, 252, *option]),
+                _ => {}
+            }
+        }
+        seen.extend_from_slice(&new);
+        if !reply.is_empty() {
+            client.send(&reply).await;
+        }
+        if find(&seen, prompt).is_some() {
+            return;
+        }
+    }
+    panic!("never written: {}; got {}", show(prompt), show(&seen));
+}

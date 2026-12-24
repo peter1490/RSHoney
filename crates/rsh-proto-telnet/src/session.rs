@@ -113,8 +113,9 @@ impl tokio::io::AsyncWrite for Prefixed {
 
 /// Input waiting for the consumer of the current stage.
 enum Held {
-    /// Data with its read number and arrival time (ms).
-    Data(Vec<u8>, u64, u64),
+    /// Data with its read number and arrival time (ms). What is left of a piece is given
+    /// back without a copy: a read can hold as many stops as bytes.
+    Data(Bytes, u64, u64),
     /// `IP`, `BRK`, `EC`, `EL` or `EOF`.
     Command(u8),
     /// An `IAC` sequence that arrived behind a `CR` (`input.command_ends_cr_swallow`).
@@ -385,6 +386,19 @@ pub(crate) struct Engine<'a> {
     echo_restored: bool,
     /// A name ended by end-of-file is waiting for the newline the program writes.
     eof_newline_due: bool,
+    /// Options the client has said `WILL` for.
+    will_received: [bool; 256],
+    /// The last thing decoded from this read was an `AYT` that was answered
+    /// (`commands.ayt_skips_adjacent`).
+    after_ayt: bool,
+    /// What a look ahead for a signal key found in a read: whether one is still to come.
+    flush_ahead: Option<(u64, bool)>,
+    /// Where the login script stood when the first line a signal flushes was recorded.
+    before_flush: Option<(usize, Option<Vec<u8>>, u32)>,
+    /// The client performed `BINARY` when the login program started, and whether the
+    /// program has since put the stripping of the eighth bit back (`login.restores_strip`).
+    binary_at_start: bool,
+    strip_restored: bool,
 }
 
 enum LoginNext {
@@ -540,6 +554,12 @@ impl<'a> Engine<'a> {
             echo_refused_at_start: false,
             echo_restored: false,
             eof_newline_due: false,
+            will_received: [false; 256],
+            after_ayt: false,
+            flush_ahead: None,
+            before_flush: None,
+            binary_at_start: false,
+            strip_restored: false,
         }
     }
 
@@ -764,6 +784,9 @@ impl<'a> Engine<'a> {
             && on(Side::Remote, &w.not_remote, false)
             && self.unasked(&w.remote_unasked, true)
             && self.unasked(&w.not_remote_unasked, false)
+            && w.not_will_received
+                .iter()
+                .all(|x| self.will_received.get(usize::from(x.0)) == Some(&false))
     }
 
     /// Whether each option is (`want`) performed by a client that offered it unasked.
@@ -899,6 +922,7 @@ impl<'a> Engine<'a> {
             Err(e) => return Err(io_end(&e)),
         };
         self.read_seq = self.read_seq.saturating_add(1);
+        self.after_ayt = false;
         self.last_input = Instant::now();
         self.c.bytes_in = self.c.bytes_in.saturating_add(n as u64);
         let trailing_nul = self.p.input.drop_trailing_nul_per_read
@@ -1016,15 +1040,17 @@ impl<'a> Engine<'a> {
         if !matches!(t, Token::Data(_)) {
             self.note_boundary();
         }
+        let after_ayt = std::mem::take(&mut self.after_ayt);
         match t {
+            Token::Command(c @ o::AYT) => self.on_command(c, after_ayt),
             Token::Data(d) => {
                 if !self.negotiated_any && self.c.bytes_in > 0 && !d.is_empty() {
                     self.fp.data_before_negotiation = true;
                 }
                 let ms = self.elapsed_ms();
-                self.hold(Held::Data(d, self.read_seq, ms));
+                self.hold(Held::Data(d.into(), self.read_seq, ms));
             }
-            Token::Command(c) => self.on_command(c),
+            Token::Command(c) => self.on_command(c, false),
             Token::Negotiate(v, opt) => self.on_negotiate(v, opt),
             Token::Subneg {
                 option,
@@ -1035,7 +1061,7 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn on_command(&mut self, c: u8) {
+    fn on_command(&mut self, c: u8, after_ayt: bool) {
         if !self.control_budget() {
             return;
         }
@@ -1051,19 +1077,24 @@ impl<'a> Engine<'a> {
             }
             if !t.input.0.is_empty() {
                 let ms = self.elapsed_ms();
-                self.hold(Held::Data(t.input.0.clone(), self.read_seq, ms));
+                let input = Bytes::copy_from_slice(&t.input.0);
+                self.hold(Held::Data(input, self.read_seq, ms));
             }
             return;
         }
         match c {
-            o::AYT => match &p.commands.ayt_raw {
-                Some(raw) => {
-                    if self.gone.is_none() {
-                        self.out.extend_from_slice(&raw.0);
+            o::AYT if after_ayt => {}
+            o::AYT => {
+                self.after_ayt = p.commands.ayt_skips_adjacent;
+                match &p.commands.ayt_raw {
+                    Some(raw) => {
+                        if self.gone.is_none() {
+                            self.out.extend_from_slice(&raw.0);
+                        }
                     }
+                    None => self.send_opt_text(p.commands.ayt.as_ref()),
                 }
-                None => self.send_opt_text(p.commands.ayt.as_ref()),
-            },
+            }
             o::IP | o::BRK | o::EC | o::EL | o::XEOF => self.hold(Held::Command(c)),
             _ => {}
         }
@@ -1120,8 +1151,22 @@ impl<'a> Engine<'a> {
             option: TelnetOption(opt),
             stage: self.stage,
         });
+        let p = self.p;
+        if verb == Verb::Will
+            && let Some(w) = self.will_received.get_mut(idx)
+        {
+            *w = true;
+        }
         if opt == TelnetOption::ECHO.0 {
+            let linemode = self
+                .will_received
+                .get(usize::from(TelnetOption::LINEMODE.0))
+                == Some(&true);
             match verb {
+                // The terminal keeps echoing for a client that has offered `LINEMODE`.
+                Verb::Dont if p.login.linemode_keeps_echo && linemode && self.echo_on() => {
+                    self.echo_restored = true;
+                }
                 Verb::Dont => {
                     self.echo_refused = true;
                     self.echo_restored = false;
@@ -1130,7 +1175,6 @@ impl<'a> Engine<'a> {
                 Verb::Will | Verb::Wont => {}
             }
         }
-        let p = self.p;
         let pol = p.policy(opt);
         let answer = match verb {
             Verb::Will | Verb::Wont => pol.remote,
@@ -1175,6 +1219,10 @@ impl<'a> Engine<'a> {
             self.send_verb(r, opt);
         }
         self.sync_binary();
+        // Turned on anew, `BINARY` lets the eighth bit through again.
+        if verb == Verb::Will && opt == TelnetOption::BINARY.0 && outcome.changed == Some(true) {
+            self.strip_restored = false;
+        }
         if verb == Verb::Wont {
             self.send_items(&pol.on_remote_refused);
         }
@@ -1982,6 +2030,7 @@ impl<'a> Engine<'a> {
                     self.login_deadline =
                         p.timeouts.login_secs.map(|s| now + Duration::from_secs(s));
                     self.echo_refused_at_start = self.echo_refused;
+                    self.binary_at_start = self.table.enabled(Side::Remote, 0);
                     self.login_start = Some(LoginStart {
                         flush_at: now + Duration::from_millis(*flush_ms),
                         prompt_wait: Duration::from_millis(*prompt_ms),
@@ -2025,6 +2074,7 @@ impl<'a> Engine<'a> {
             // program, in `login_line`.
             newline_without_echo: self.stage != Stage::Login && p.input.echo_newline_without_echo,
             binary: self.table.enabled(Side::Remote, 0),
+            strip_restored: self.strip_restored,
             reprint_max: p.limits.reprint_max_bytes,
         }
     }
@@ -2179,11 +2229,17 @@ impl<'a> Engine<'a> {
         self.restore_modes();
         // With echo off the newline of a line is written all the same, by the program.
         let silent_newline = echo == Echo::None && self.newline_without_echo(step);
+        let flushes = password && p.login.discard_typeahead.password;
+        // A discarded password was never offered to the policy, so it stays readable.
+        self.line_event(Some(step), &c, password && c.fate != LineFate::Discarded);
+        // Lines thrown away behind the password; recorded once it has been.
+        let mut behind = Vec::new();
+        if flushes {
+            self.take_behind_password(&mut behind);
+        }
         if silent_newline {
             self.program(&p.input.echo_newline.0);
         }
-        // A discarded password was never offered to the policy, so it stays readable.
-        self.line_event(Some(step), &c, password && c.fate != LineFate::Discarded);
         if newline_due {
             // What was typed behind the end-of-file had been echoed before the program woke.
             if !password && p.login.discard_typeahead.username {
@@ -2199,9 +2255,18 @@ impl<'a> Engine<'a> {
         }
         // On a stopped terminal the program is now blocked writing that newline.
         if silent_newline {
-            self.wait_started(p.login.restart_from).await?;
+            let started = self.wait_started(p.login.restart_from).await;
+            if flushes {
+                // The flush follows the newline, so it takes what was typed meanwhile too.
+                self.take_behind_password(&mut behind);
+            }
+            if let Err(e) = started {
+                self.record_behind_password(behind, false);
+                return Err(e);
+            }
         }
         if c.fate == LineFate::Discarded {
+            self.record_behind_password(behind, false);
             if p.login.reprompt_after_discard {
                 self.reprompt();
             }
@@ -2298,6 +2363,8 @@ impl<'a> Engine<'a> {
             decision: decision.clone(),
             attempt: self.attempts,
         });
+        let accepted = matches!(decision, AuthDecision::Accept { .. });
+        self.record_behind_password(behind, accepted);
         match decision {
             AuthDecision::Accept { principal } => {
                 self.principal = Some(principal);
@@ -2316,10 +2383,89 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Once it has a password the program puts the terminal's modes back with a flush: what
+    /// had arrived behind the line is taken by the terminal without echo and thrown away.
+    /// A read holds as many lines as line ends, so only those that can still be reported are
+    /// kept; the others are counted.
+    fn take_behind_password(&mut self, lines: &mut Vec<Completed>) {
+        let limits = &self.p.limits;
+        let cap =
+            self.p.login.steps.len().saturating_mul(
+                usize::try_from(limits.unserved_credentials_max).unwrap_or(usize::MAX),
+            );
+        let cap = cap.saturating_add(usize::try_from(limits.max_line_events).unwrap_or(usize::MAX));
+        let mut more = 0u32;
+        let mut keep = |c| {
+            if lines.len() < cap {
+                lines.push(c);
+            } else {
+                more = more.saturating_add(1);
+            }
+        };
+        self.typed.drain(..).for_each(&mut keep);
+        let mut cfg = self.editor_config(false);
+        cfg.newline_without_echo = false;
+        let mut unused = Vec::new();
+        let mut notices = Vec::new();
+        while let Some(item) = self.pop_held() {
+            match item {
+                Held::Data(d, read, ms) => {
+                    let mut rest: &[u8] = &d;
+                    while !rest.is_empty() {
+                        let (used, stop) =
+                            self.editor
+                                .feed(rest, read, ms, Echo::None, &cfg, &mut unused);
+                        rest = rest.get(used..).unwrap_or_default();
+                        unused.clear();
+                        if let Some(Stop::Line(c)) = stop {
+                            keep(c);
+                        }
+                        if used == 0 {
+                            break;
+                        }
+                    }
+                }
+                Held::Boundary => self.editor.cancel_swallow(),
+                Held::Command(_) => {}
+                Held::Notify(n) => notices.push(Held::Notify(n)),
+            }
+        }
+        if let Some(c) = self.editor.flush_input(&self.p.limits.over_long) {
+            keep(c);
+        }
+        self.c.lines = self.c.lines.saturating_add(more);
+        for item in notices {
+            self.hold(item);
+        }
+    }
+
+    /// Records what [`Self::take_behind_password`] took. Behind a password that was not
+    /// accepted it is followed through the script; behind an accepted one it is what the
+    /// client meant for the session, not another login.
+    fn record_behind_password(&mut self, lines: Vec<Completed>, accepted: bool) {
+        if accepted {
+            for c in &lines {
+                self.discarded_line(None, c, false);
+            }
+            return;
+        }
+        if lines.is_empty() {
+            return;
+        }
+        let stood = (self.step, self.username.clone(), self.attempts);
+        self.step = self.p.login.restart_from;
+        self.attempts = self.attempts.saturating_add(1);
+        for c in lines {
+            self.record_discarded(c);
+        }
+        (self.step, self.username, self.attempts) = stood;
+    }
+
     /// A failed attempt: the delay, the text, and the next attempt or the end.
     async fn reject(&mut self, delayed: bool) -> Result<LoginNext, EndReason> {
         let p = self.p;
         self.c.failed = self.c.failed.saturating_add(1);
+        self.strip_restored |= p.login.restores_strip && !self.binary_at_start;
         if delayed && p.login.failure_delay_ms > 0 {
             let until = Instant::now() + self.failure_delay();
             self.wait_failure(until, self.attempts.saturating_add(1))
@@ -2570,7 +2716,17 @@ impl<'a> Engine<'a> {
                             }
                             Typing::Discard { .. } => self.record_discarded(c),
                         },
-                        Some(Stop::Signal(b)) => self.typed_signal(step, b, read).await?,
+                        Some(Stop::Signal(b)) => {
+                            // The terminal takes the rest of the read before the program
+                            // is gone.
+                            if self.step_action(step, b) == SignalAction::Disconnect
+                                && !rest.is_empty()
+                            {
+                                self.unpop_held(Held::Data(d.slice_ref(rest), read, ms));
+                                rest = &[];
+                            }
+                            self.typed_signal(step, b, read).await?;
+                        }
                         Some(Stop::Overflow) => return Err(self.over_long_disconnect().await),
                         Some(Stop::Eof { .. }) | None => {}
                     }
@@ -2871,7 +3027,44 @@ impl<'a> Engine<'a> {
         self.step_echo(self.step)
     }
 
+    /// Whether a signal key is still to come in read `read`, of which `rest` is what is
+    /// left of the piece being taken. Each byte of a read is looked at once: what was found
+    /// is kept until the key has been taken, or for the rest of the read.
+    fn signal_follows(&mut self, rest: &[u8], read: u64, cfg: &EditorConfig<'_>) -> bool {
+        if let Some((r, found)) = self.flush_ahead
+            && r == read
+        {
+            return found;
+        }
+        let mut literal = false;
+        let found = cfg.flushes(rest, &mut literal)
+            || self
+                .held
+                .iter()
+                .filter_map(|h| match h {
+                    Held::Data(d, r, _) => Some((d, *r)),
+                    _ => None,
+                })
+                .take_while(|(_, r)| *r == read)
+                .any(|(d, _)| cfg.flushes(d, &mut literal));
+        self.flush_ahead = Some((read, found));
+        found
+    }
+
+    /// A line the terminal still held when a signal key flushed it: recorded, following the
+    /// script, which `login_signal` then puts back where it stood.
+    fn flushed_line(&mut self, c: Completed) {
+        if self.before_flush.is_none() {
+            self.before_flush = Some((self.step, self.username.clone(), self.attempts));
+        }
+        self.record_discarded(c);
+    }
+
     async fn login_signal(&mut self, byte: u8, read: u64) -> Result<LoginNext, EndReason> {
+        self.flush_ahead = None;
+        if let Some(stood) = self.before_flush.take() {
+            (self.step, self.username, self.attempts) = stood;
+        }
         let echo = self.current_echo();
         self.flush_echo(read);
         self.flush_mark(read);
@@ -3058,6 +3251,9 @@ impl<'a> Engine<'a> {
             return Ok(p.login.open_principal.clone());
         }
         self.before_login().await?;
+        if self.login_start.is_none() {
+            self.binary_at_start = self.table.enabled(Side::Remote, 0);
+        }
         self.send_items(&p.login.before_first_prompt);
         if let Some(pr) = self.enter_step() {
             return Ok(pr);
@@ -3112,17 +3308,31 @@ impl<'a> Engine<'a> {
                     Held::Data(d, read, ms) => {
                         let echo = self.current_echo();
                         let cfg = self.editor_config(false);
-                        let mut echo_buf = Vec::new();
-                        let (used, stop) =
-                            self.editor.feed(&d, read, ms, echo, &cfg, &mut echo_buf);
-                        self.push_echo(read, &echo_buf);
+                        let mut rest: &[u8] = &d;
+                        let stop = loop {
+                            let mut echo_buf = Vec::new();
+                            let (used, stop) =
+                                self.editor.feed(rest, read, ms, echo, &cfg, &mut echo_buf);
+                            self.push_echo(read, &echo_buf);
+                            rest = rest.get(used..).unwrap_or_default();
+                            match stop {
+                                // A signal key further on in the same read: the program
+                                // never reads what stood before it.
+                                Some(Stop::Line(c)) if self.signal_follows(rest, read, &cfg) => {
+                                    self.flushed_line(c);
+                                }
+                                Some(Stop::Eof { .. }) if self.before_flush.is_some() => {}
+                                stop => break stop,
+                            }
+                            if used == 0 || rest.is_empty() {
+                                break None;
+                            }
+                        };
                         if matches!(stop, Some(Stop::Line(_))) {
                             self.echo_mark = None;
                         }
-                        if let Some(rest) = d.get(used..)
-                            && !rest.is_empty()
-                        {
-                            self.unpop_held(Held::Data(rest.to_vec(), read, ms));
+                        if !rest.is_empty() {
+                            self.unpop_held(Held::Data(d.slice_ref(rest), read, ms));
                         }
                         let next = match stop {
                             None => LoginNext::Continue,
@@ -3234,10 +3444,8 @@ impl<'a> Engine<'a> {
                     if matches!(stop, Some(Stop::Line(_))) {
                         self.echo_mark = None;
                     }
-                    if let Some(rest) = d.get(used..)
-                        && !rest.is_empty()
-                    {
-                        self.unpop_held(Held::Data(rest.to_vec(), read, ms));
+                    if used < d.len() {
+                        self.unpop_held(Held::Data(d.slice(used..), read, ms));
                     }
                     if matches!(stop, Some(Stop::Line(_))) {
                         self.restore_modes();

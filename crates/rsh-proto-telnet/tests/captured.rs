@@ -6,7 +6,9 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -17,7 +19,7 @@ use rsh_proto_telnet::{
     TelnetPersona, TelnetServices, serve_connection,
 };
 use serde::Deserialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
 /// One recorded event: `d` is `c` (client), `s` (server) or `x` (a note of the recorder).
 #[derive(Deserialize)]
@@ -79,8 +81,14 @@ struct LabShell {
 }
 
 impl SessionBackend for LabShell {
-    fn run(&self, _ctx: BackendContext, mut io: BackendIo) -> BoxFuture<'static, BackendExit> {
-        let shell = self.clone();
+    fn run(&self, ctx: BackendContext, mut io: BackendIo) -> BoxFuture<'static, BackendExit> {
+        let mut shell = self.clone();
+        // Without a terminal type the reference's shell set no window title before its prompt.
+        if ctx.terminal_type.is_none()
+            && let Some(at) = shell.prompt.iter().position(|b| *b == 0x07)
+        {
+            shell.prompt = shell.prompt.slice(at + 1..);
+        }
         Box::pin(async move {
             let _ = io.output.send(shell.prompt.clone()).await;
             while let Some(input) = io.input.recv().await {
@@ -130,7 +138,8 @@ fn inetutils() -> Reference {
         lengths_only: &["reprint-ring-four"],
         // The real server's banner waited in the kernel for the client's ACK (Nagle), which
         // came with the client's next bytes.
-        early: &["rtt20", "n-iac-nul"],
+        // Ncrack closed on `Login incorrect`, before `login` wrote its next prompt.
+        early: &["rtt20", "n-iac-nul", "ncrack-wrong"],
         jitter: Some((900.0, 3100.0)),
         shell: LabShell {
             prompt: Bytes::from_static(
@@ -147,9 +156,13 @@ fn busybox() -> Reference {
         // Input sent before the server's opening reaches the terminal either before or after
         // BusyBox login flushes it. `data-only` recorded the input being used, `early-data`
         // recorded it being thrown away; the engine uses it.
-        races: &["early-data"],
+        // A signal key behind a name line: `telnetd` wrote the echo of the line, or the
+        // flush took it first. These two recorded the echo, `sig-name-*-2` the flush; the
+        // engine always flushes.
+        races: &["early-data", "sig-name-susp", "sig-name-intr"],
         lengths_only: &["reprint-ring-four"],
-        early: &[],
+        // BusyBox login took 26 ms to write its first prompt on that connection.
+        early: &["delay-intr-text"],
         jitter: None,
         shell: LabShell {
             prompt: Bytes::from_static(b"~ $ "),
@@ -208,9 +221,64 @@ fn check_wait(
 /// Below this pause since the previous event, a client byte and server bytes may cross.
 const CROSSING_MS: f64 = 5.0;
 
+/// Every write of the engine, with its (virtual) time.
+type Writes = Arc<Mutex<Vec<(tokio::time::Instant, Vec<u8>)>>>;
+
+/// The engine's end of the connection, noting what each write carried.
+struct Logged {
+    inner: DuplexStream,
+    writes: Writes,
+}
+
+impl AsyncRead for Logged {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Logged {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let r = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = r {
+            let sent = buf[..n].to_vec();
+            let now = tokio::time::Instant::now();
+            self.writes.lock().expect("lock").push((now, sent));
+        }
+        r
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 /// Sends a transcript to the engine and compares. `Err` describes the first difference.
 async fn replay(r: &Reference, t: &Transcript) -> Result<Vec<TelnetEvent>, String> {
+    replay_logged(r, t, &Writes::default()).await
+}
+
+async fn replay_logged(
+    r: &Reference,
+    t: &Transcript,
+    writes: &Writes,
+) -> Result<Vec<TelnetEvent>, String> {
     let (client, server) = tokio::io::duplex(1 << 16);
+    let server = Logged {
+        inner: server,
+        writes: writes.clone(),
+    };
     let (mut rd, mut wr) = tokio::io::split(client);
     let log = EventLog::new(100_000);
     let services = TelnetServices::new()
@@ -255,6 +323,8 @@ async fn replay(r: &Reference, t: &Transcript) -> Result<Vec<TelnetEvent>, Strin
                     let mut tmp = [0u8; 4096];
                     match tokio::time::timeout(Duration::from_secs(600), rd.read(&mut tmp)).await {
                         Ok(Ok(0)) => {}
+                        // The client had left before the server wrote this.
+                        Ok(Ok(_)) if r.early.contains(&t.id.as_str()) => {}
                         Ok(Ok(k)) => {
                             got.extend_from_slice(&tmp[..k]);
                             return Err(fail("output before the close", n, &want, &got));
@@ -416,12 +486,12 @@ async fn busybox_uses_input_sent_before_its_opening() {
 /// (`lab/refs/inetutils-telnetd-2.6/followups_*.py`).
 #[tokio::test(start_paused = true)]
 async fn inetutils_follow_up_conversations_replay() {
-    assert_eq!(replay_file(&inetutils(), "followups.json").await, 93);
+    assert_eq!(replay_file(&inetutils(), "followups.json").await, 123);
 }
 
 #[tokio::test(start_paused = true)]
 async fn busybox_follow_up_conversations_replay() {
-    assert_eq!(replay_file(&busybox(), "followups.json").await, 25);
+    assert_eq!(replay_file(&busybox(), "followups.json").await, 57);
 }
 
 /// What `nmap -sV -sC` sent to each reference, as a relay in front of it recorded it.
@@ -434,15 +504,98 @@ async fn nmap_service_scans_replay() {
 #[tokio::test(start_paused = true)]
 async fn real_telnet_client_sessions_replay() {
     // One session with a client that waits for the server (not on port 23), and two with a
-    // client that speaks first (port 23, without and with `-8`).
+    // client that speaks first (port 23, without and with `-8`); then one session of
+    // THC-Hydra and two of Ncrack.
     let n = replay_file(&inetutils(), "real-client.json").await;
-    assert_eq!(n, 3);
+    assert_eq!(n, 6);
     let n = replay_file(&busybox(), "real-client.json").await;
     assert_eq!(n, 3);
 }
 
+/// THC-Hydra reads a segment only as far as its first subnegotiation, so the answer to its
+/// unasked `LINEMODE` and what `telnetd` asks once `login` runs must leave apart, as they do
+/// on the reference, also when the client's answers arrived together. The banner leaves in a
+/// write of its own.
+#[tokio::test(start_paused = true)]
+async fn what_login_asks_leaves_apart_from_the_linemode_answer() {
+    let r = inetutils();
+    let mut t = transcripts(&r, "real-client.json")
+        .into_iter()
+        .find(|t| t.id == "hydra-good")
+        .expect("the Hydra session");
+    // Everything Hydra had said before the second question arrives in one read.
+    let offers = t
+        .events
+        .iter()
+        .position(|e| e.hex.as_deref().is_some_and(|h| h.starts_with("fffb03")))
+        .expect("WILL SGA");
+    let later = t.events.split_off(offers);
+    let (answers, mut events): (Vec<Event>, Vec<Event>) =
+        t.events.into_iter().partition(|e| e.d == "c");
+    let at_once = Event {
+        t: answers[0].t,
+        d: "c".into(),
+        hex: Some(answers.iter().filter_map(|e| e.hex.clone()).collect()),
+        ctl: None,
+    };
+    // Behind the server's opening.
+    events.insert(1, at_once);
+    events.extend(later);
+    t.events = events;
+    let writes = Writes::default();
+    replay_logged(&r, &t, &writes)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let writes = writes.lock().expect("lock");
+    let at = |needle: &[u8]| {
+        writes
+            .iter()
+            .position(|(_, w)| w.windows(needle.len()).any(|x| x == needle))
+            .unwrap_or_else(|| panic!("never written: {}", show(needle)))
+    };
+    let (linemode, offers) = (at(b"\xff\xfa\x22\x01\x10"), at(b"\xff\xfb\x03"));
+    assert!(linemode < offers, "one write");
+    let apart = writes[offers].0 - writes[linemode].0;
+    assert!(apart >= Duration::from_millis(1), "{apart:?} apart");
+    let banner = &writes[at(b"Linux ")].1;
+    assert!(
+        banner.starts_with(b"\r\nLinux ") && banner.ends_with(b"\r\n\r\n"),
+        "{}",
+        show(banner)
+    );
+}
+
+/// BusyBox `telnetd` negotiates and `login` writes the prompt: two segments about 1 ms apart
+/// on the reference. THC-Hydra, given both in one read, misses the prompt and waits 6 s.
+#[tokio::test(start_paused = true)]
+async fn the_busybox_prompt_leaves_apart_from_the_negotiation() {
+    let r = busybox();
+    let t = transcripts(&r, "transcripts.json")
+        .into_iter()
+        .find(|t| t.id == "good")
+        .expect("good");
+    let writes = Writes::default();
+    replay_logged(&r, &t, &writes)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let writes = writes.lock().expect("lock");
+    let (opening, prompt) = (&writes[0], &writes[1]);
+    assert!(
+        opening.1.starts_with(b"\xff\xfd\x01") && !opening.1.ends_with(b"login: "),
+        "{}",
+        show(&opening.1)
+    );
+    assert!(prompt.1.ends_with(b"login: "), "{}", show(&prompt.1));
+    let apart = prompt.0 - opening.0;
+    assert!(apart >= Duration::from_millis(1), "{apart:?} apart");
+}
+
 async fn events_of(r: &Reference, id: &str) -> Vec<TelnetEvent> {
-    let all = transcripts(r, "transcripts.json");
+    events_in(r, "transcripts.json", id).await
+}
+
+async fn events_in(r: &Reference, file: &str, id: &str) -> Vec<TelnetEvent> {
+    let all = transcripts(r, file);
     let t = all
         .iter()
         .find(|t| t.id == id)
@@ -494,6 +647,42 @@ async fn attempts_are_captured_with_their_names() {
     assert_eq!(
         attempts(&events),
         vec![(Some("jsmith".into()), "Northwind2026!".into(), true)]
+    );
+}
+
+/// What a signal key or the terminal's flush throws away never logs anyone in, and is still
+/// recorded.
+#[tokio::test(start_paused = true)]
+async fn flushed_input_is_recorded_and_not_accepted() {
+    let jsmith = |accepted| {
+        (
+            Some("jsmith".to_string()),
+            "Northwind2026!".to_string(),
+            accepted,
+        )
+    };
+    // The password ahead of `^C`, then the same one alone.
+    let events = events_in(&inetutils(), "followups.json", "sig-pw-intr").await;
+    assert_eq!(attempts(&events), vec![jsmith(false), jsmith(true)]);
+    let events = events_in(&busybox(), "followups.json", "sig-pw-intr").await;
+    assert_eq!(attempts(&events), vec![jsmith(false)]);
+    // Name and password ahead of `^C`: both are recorded as what they were.
+    let events = events_in(&inetutils(), "followups.json", "sig-two-lines").await;
+    assert_eq!(
+        attempts(&events),
+        vec![(Some("root".into()), "Northwind2026!".into(), false)]
+    );
+    // A command behind a right password is not another login.
+    let events = events_in(&inetutils(), "followups.json", "pwcmd-same-0").await;
+    assert_eq!(attempts(&events), vec![jsmith(true)]);
+    // What stood behind a wrong password is kept, followed through the script.
+    let events = events_in(&inetutils(), "followups.json", "typed-silent-lines").await;
+    assert_eq!(
+        attempts(&events),
+        vec![
+            (Some("jsmith".into()), "wrong".into(), false),
+            (Some("abc".into()), "xyz".into(), false),
+        ]
     );
 }
 

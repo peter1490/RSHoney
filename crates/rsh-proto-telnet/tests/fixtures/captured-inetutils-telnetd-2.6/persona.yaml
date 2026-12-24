@@ -30,6 +30,9 @@ negotiation:
     # hands it what the client typed only after the opening: a client that answers without
     # delay loses what it sent early, one that takes a round trip of its own does not.
     - start_login: { flush_ms: 5, prompt_ms: 40 }
+    # Starting login takes telnetd a moment: what it answered before and what it asks after
+    # leave as separate segments, which THC-Hydra needs.
+    - pause_ms: 1
     - send:
         - will: sga
         - do: echo
@@ -54,6 +57,8 @@ negotiation:
         - when: { local: [binary], send: [ { wont: binary } ] }
         - when: { remote_unasked: [lflow], send: [ { raw: { hex: "fffa2103fff000" } } ] }
         - when: { remote: [linemode], send: [ { dont: linemode }, { deferred_slc: true } ] }
+    # The banner leaves as a segment of its own.
+    - send:
         - text: "\r\nLinux 6.18.44-fc-v5705 (nwt-term01.northwind-trading.example) (pts/0)\r\n\r\n"
     - assume_remote: [echo]
   options:
@@ -79,8 +84,12 @@ negotiation:
       local: refuse
       remote: accept
       on_remote_enabled:
-        - sb: { option: linemode, hex: "0103" }
-        - raw: { hex: "00" }
+        # A client that has said WILL TIMING-MARK (kludge line mode) is sent no MODE.
+        - when:
+            not_will_received: [timing_mark]
+            send:
+              - sb: { option: linemode, hex: "0103" }
+              - raw: { hex: "00" }
       on_remote_enabled_unasked:
         - sb: { option: linemode, hex: "0110" }
         - raw: { hex: "00" }
@@ -186,7 +195,10 @@ login:
   echo_requires_will_echo: true
   restores_echo: true
   echo_while_unanswered: true
-  discard_typeahead: { first_prompt: true, username: true, failure: true, success: true }
+  linemode_keeps_echo: true
+  restores_strip: true
+  discard_typeahead:
+    { first_prompt: true, username: true, failure: true, success: true, password: true }
 session:
   input_mode: line
   echo: chars

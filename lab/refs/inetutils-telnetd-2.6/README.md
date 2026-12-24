@@ -44,8 +44,10 @@ python3 -I capture.py --show out.json ID...       # readable form
 ```
 
 `followups_inetutils.py` and `followups_busybox.py` are a second set (login start against the
-client's speed, typeahead, echo, long lines, `^S`, `LINEMODE`, the time limit), recorded the same
-way into `followups.json`.
+client's speed, typeahead, echo, long lines, `^S`, `LINEMODE`, the time limit, signal keys
+behind typed lines, `AYT` runs, the eighth bit with `BINARY`), recorded the same way into
+`followups.json`. A scenario whose outcome varied from run to run is in the script and not in the
+fixtures (`bin-high-empty`).
 
 `--only id,id` runs a subset. The committed transcripts are in
 `crates/rsh-proto-telnet/tests/fixtures/captured-*`, which also has their provenance and the
@@ -58,6 +60,11 @@ of its container (so that the client speaks first):
 ```sh
 python3 -I realclient.py --target 10.231.20.10:23 --out out.json --id gnu-port-23 -- telnet 127.0.0.1
 ```
+
+`pcap2transcript.py` turns a packet capture of one connection, taken on the client, into the same
+format: for THC-Hydra and Ncrack, whose behaviour depends on where the server's segments are cut,
+which a relay would change. Run them from a container on the lab network against the server's
+own address.
 
 ## Probe set
 

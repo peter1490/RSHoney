@@ -89,6 +89,14 @@ Attack tools write everything at once and close, or reset. What they sent is sti
 - An end of stream also shuts the server's write half, as a real server does when it closes.
   Not after `START_TLS` was agreed.
 
+## Cost of hostile input
+
+One read can hold as many line ends, signal keys or end-of-file keys as bytes. What is left of a
+read behind such a stop is given back without a copy, a signal key ahead is looked for once per
+read, and of the lines flushed behind a password only those that can still be reported are
+kept (the others are counted), so work and memory grow with the input, not with its square.
+`tests/work.rs` counts the bytes allocated for a megabyte of each.
+
 ## Persona reference
 
 Two personas are compiled from captures of real servers (`tests/fixtures/captured-*`, see
@@ -130,7 +138,7 @@ Every field below has a default that keeps the behaviour without it.
 | `negotiation.opening` `assume_remote: [options]` | Take the client's `WILL` as received where it has not answered; a `WILL` that comes later is refused. |
 | `negotiation.opening` `start_login: {flush_ms, prompt_ms}` | The login program starts here: its time limit runs, what it had not been given `flush_ms` later is flushed (if negotiation was still running, nothing is lost), and the first prompt comes `prompt_ms` after. |
 | option `on_remote_refused` | Sent for each `WONT` of the option (inetutils offers `SGA` and `ECHO` again after a refused `TIMING-MARK`). |
-| items `when: {local, not_local, remote, not_remote, remote_unasked, not_remote_unasked, send}` | Send only in this option state (nesting at most 3). `remote_unasked`: the client offered the option before the server asked for it. |
+| items `when: {local, not_local, remote, not_remote, remote_unasked, not_remote_unasked, not_will_received, send}` | Send only in this option state (nesting at most 3). `remote_unasked`: the client offered the option before the server asked for it. `not_will_received`: the client has not said `WILL` for it, agreed to or not. |
 | option `on_remote_enabled_unasked` | Sent instead of `on_remote_enabled` to a client that offered the option unasked (GNU `telnet` on port 23 speaks first). |
 | `negotiation.answer_prefix`, `ttype_cycle.other_answer_ends` | Which payloads answer what `await_negotiation` waits for. |
 | `negotiation.status.pending` | `STATUS IS` also lists what was asked and not answered. |
@@ -147,9 +155,13 @@ Every field below has a default that keeps the behaviour without it.
 | `login.c_strings` | A `NUL` ends a name or password for the policy; the events keep every byte of the line. |
 | `login.before_first_prompt`, `failure_delay_spread_pct`, `final_failure`, `at_limit_delay_ms`, `max_empty_usernames`, `username_max`, `username_first_word`, `reject_username_prefix`, `discard_typeahead: {first_prompt, username, failure}` | The dialogue of `login`. Typeahead that is flushed is still recorded, passwords as refused credentials, and never used to log in. |
 | `commands.ayt_raw`, `commands.as_input: [{command, input, send}]` | `IAC AYT` answered with raw bytes; in-band commands that become terminal input. |
+| `commands.ayt_skips_adjacent` | An `AYT` directly behind one that was answered, in the same read, gets nothing (BusyBox). |
 | `timeouts.login_from_prompt` | The login limit runs from the first prompt, without `start_login`. |
 | `login.discard_typeahead.success` | Input behind the accepted password, in the same read, is recorded and neither echoed nor run. |
 | `login.restores_echo`, `echo_while_unanswered` | The login program turns echo back on after a password (undoing a `DONT ECHO` that came after it started); echo does not wait for `DO ECHO`. |
+| `login.linemode_keeps_echo` | After `WILL LINEMODE` a `DONT ECHO` no longer turns echo off. |
+| `login.discard_typeahead.password` | What had arrived behind a password line is recorded and thrown away, without echo. |
+| `login.restores_strip` | After a failed attempt the eighth bit is stripped again, although `BINARY` was turned on since the login program started, until it is turned on anew. |
 | `session.typeahead_after_output_ms` | What was typed ahead is taken up, and echoed, only after the backend's first output (a shell that edits its own line), or after this long. |
 
 `LINEMODE` `FORWARDMASK` (RFC 1184 §2.3) is persona data too: an `on_remote_enabled` item of
@@ -180,6 +192,8 @@ On a terminal persona (`input.tty`) the line discipline works whether or not a p
 - With `discard_typeahead.failure`, what is typed during the failure delay is echoed at once,
   with the line editing and signals of the step the script restarts at, then thrown away (and
   recorded, passwords as refused credentials).
+- A signal key that flushes also takes the lines before it, in the same read, that the login
+  program has not read: they are recorded, never used to log in, and only the signal is echoed.
 - `^S` holds the echo and everything the login program and the shell write until `^Q` or a
   signal key. Server answers (negotiation, `AYT`) are not held. A login program that is blocked
   writing reads nothing: typed lines wait for it, and the failure delay starts only then.
@@ -236,20 +250,28 @@ server's too. Each fixture directory has a `PROVENANCE.md`.
 
 | Persona (`tests/fixtures/`) | Server | Replayed |
 |---|---|---|
-| `captured-inetutils-telnetd-2.6` | GNU inetutils `telnetd` 2.6 and util-linux `login`, Debian 13 | 159 scripted conversations and 92 of 93 follow-ups, three sessions of the GNU `telnet` client (two on port 23), 9 `nmap -sV -sC` connections |
-| `captured-busybox-telnetd-1.37.0` | BusyBox 1.37.0 `telnetd` and `login` | 92 of 93 scripted conversations and 25 follow-ups, three client sessions, 3 nmap connections |
+| `captured-inetutils-telnetd-2.6` | GNU inetutils `telnetd` 2.6 and util-linux `login`, Debian 13 | 159 scripted conversations and 122 of 123 follow-ups; six client sessions (three of GNU `telnet`, two of them on port 23, one of THC-Hydra, two of Ncrack); 9 `nmap -sV -sC` connections |
+| `captured-busybox-telnetd-1.37.0` | BusyBox 1.37.0 `telnetd` and `login` | 92 of 93 scripted conversations and 55 of 57 follow-ups; three client sessions; 3 nmap connections |
 
-The two left out (`early-data`, `blind0`) are races of the real server. In one conversation per
-server (`reprint-ring-four`) only the number of bytes is compared. The replay also fails if the
-engine has sent something the server had not yet sent when a client that waited spoke (two
-conversations allow it, where the server's kernel held a segment). See the `PROVENANCE.md` files.
+The four left out (`early-data`, `blind0`, `sig-name-susp`, `sig-name-intr`) are races of the
+real server. In one conversation per server (`reprint-ring-four`) only the number of bytes is
+compared. The replay also fails if the engine has sent something the server had not yet sent
+when a client that waited spoke (four conversations allow it, where the real server was
+late). See the `PROVENANCE.md` files.
 
 Behaviour of these servers that is in the personas: negotiation order and what each step waits
-for, terminal-type cycling, `STATUS`, `LINEMODE` `MODE`/`SLC` with the GNU client, `BINARY`,
-in-band commands, options offered before they are asked for, wrong subnegotiation answers,
-commands split between reads, the terminal driver's editing keys, signals, echo, flow control,
-tab expansion and reprint buffer, typing during the failure delay, flushed typeahead, login
-texts, delays, attempt and time limits, and how each takes a `NAWS` that was refused.
+for, which writes leave apart, terminal-type cycling, `STATUS`, `LINEMODE` `MODE`/`SLC` with
+the GNU client, `BINARY`, in-band commands, options offered before they are asked for, wrong
+subnegotiation answers, commands split between reads, the terminal driver's editing keys,
+signals, echo, flow control, tab expansion and reprint buffer, typing during the failure delay,
+flushed typeahead, login texts, delays, attempt and time limits, and how each takes a `NAWS`
+that was refused.
+
+**Attack tools**, run by hand on 2026-12-24 against the reference and against the engine with the
+same persona (not part of `cargo test`): THC-Hydra 9.5 (`-t 1`, one right password) finds it on
+both personas; Ncrack 0.7 finds the right password and reports nothing for a wrong one on both;
+`nmap --script telnet-brute` finds the same account on both. Medusa 2.2 was tried against the
+inetutils pair and recognised neither server.
 
 Also checked:
 
@@ -292,15 +314,27 @@ What the earlier list of assumptions became:
 - **Races of the real servers** are not emulated: whether BusyBox flushes input sent before its
   opening (the engine uses it), its echo of a password typed within a millisecond of the prompt,
   whether typeahead sent with inetutils's first answers is echoed before or after its prompt,
-  which of a signal's echo and the data around it survives when both are in one segment, and
-  input sent a few ms after an accepted password, which the terminal echoes and the shell then
-  echoes again.
+  whether the echo of a line that a signal key in the same segment flushes is written (BusyBox
+  writes it in about half the runs; the engine never does), and input sent a few ms after an
+  accepted password, which the terminal echoes and the shell then echoes again.
+- **The eighth bit after a failed attempt** with `BINARY` turned on late: inetutils strips it
+  again in about seven attempts of eight and keeps it in one; the engine always strips it.
+- **A signal before the login program starts** (inetutils). For `abc`, `IAC IP`, `def` sent
+  while the options are still being negotiated, the server echoes `abc` at once and writes no
+  `^C` later; the engine holds both for the prompt and writes `IAC DM ^C` there. For `IAC IP`,
+  `IAC AYT` and `^C` sent that early, the server writes `IAC DM` before the prompt and `^C`
+  behind it; the engine writes both behind it.
+- **Several empty names in one segment** (BusyBox): the server usually echoes them all before
+  it prompts again; the engine alternates echo and prompt.
+- **Where writes are cut.** The banner, the questions asked once `login` runs and BusyBox's first
+  prompt leave apart, as they do on the references. Elsewhere the engine may put a line's echo,
+  or `Login incorrect`, in one write with the next prompt where a server sometimes writes two.
 - **Login start** (`flush_ms` 5, `prompt_ms` 40) is one number for each. On the reference a name
   sent 2 to 6 ms after the last answer was sometimes lost and sometimes used, and the values
   move with the host's load. The server's Nagle delays are not imitated.
 - **Typed-ahead lines.** A shell echoes several lines sent with the password one at a time, each
   before running it; the engine echoes them together.
-- **A client that closes its write side** with a name or password pending: inetutils closes
+- **A client that closes its write side** with a name or password pending: both servers close
   without writing more; the engine writes the next prompt first.
 - **An early `WILL ECHO`** (before the server asked) makes inetutils wait for the client's
   `WONT ECHO` before its banner; the engine does not wait.

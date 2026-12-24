@@ -175,6 +175,9 @@ pub struct When {
     /// or not performed at all).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_remote_unasked: Vec<TelnetOption>,
+    /// Options the client has not said `WILL` for, whether or not the server agreed to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_will_received: Vec<TelnetOption>,
     /// What is sent.
     pub send: Vec<OutItem>,
 }
@@ -1198,6 +1201,16 @@ pub struct LoginRules {
     /// whether or not it has said `DO ECHO` (the pty of inetutils has echo on until then).
     #[serde(default)]
     pub echo_while_unanswered: bool,
+    /// Once the client has said `WILL LINEMODE` (offered or agreed, and also if it has said
+    /// `WONT` since), a `DONT ECHO` no longer turns the terminal's echo off. Matters with
+    /// `echo_requires_will_echo`.
+    #[serde(default)]
+    pub linemode_keeps_echo: bool,
+    /// After a failed attempt the program puts back the terminal's modes as it found them
+    /// when it started: the eighth bit is stripped again (`strip_high_bit_unless_binary`) if
+    /// the client turned `BINARY` on later, until it does so anew.
+    #[serde(default)]
+    pub restores_strip: bool,
 }
 
 /// When pending input is thrown away.
@@ -1217,6 +1230,10 @@ pub struct DiscardTypeahead {
     /// without echo, and the session never sees it. Off: the session reads it.
     #[serde(default)]
     pub success: bool,
+    /// Once a password has been read: what was typed behind it and had arrived is recorded
+    /// and thrown away, without echo (the program restores its terminal with a flush).
+    #[serde(default)]
+    pub password: bool,
 }
 
 /// Input handling in the session.
@@ -1282,6 +1299,9 @@ pub struct InbandRules {
     /// The `AYT` answer as raw bytes (`ayt` is text). Used when present.
     #[serde(default)]
     pub ayt_raw: Option<HexBytes>,
+    /// An `AYT` directly behind one that was answered, in the same read, is not answered.
+    #[serde(default)]
+    pub ayt_skips_adjacent: bool,
     /// Commands the server turns into terminal input, or answers with fixed bytes.
     #[serde(default)]
     pub as_input: Vec<CommandInput>,

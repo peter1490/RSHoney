@@ -12,7 +12,7 @@ Everything in this directory was read from the Golden Lab reference `inetutils-t
 | Base image | `debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0`, packages from snapshot.debian.org `20261123T000000Z`, Debian 13.8 |
 | Image | `rshlab/inetutils-telnetd:2.6-3-deb13u3`, local build, x86_64: id `sha256:66c89093720e…` for the captures of 2026-12-23; `sha256:8b77bc0f1bba…`, rebuilt from the same pinned sources, for those of 2026-12-24 |
 | Configuration | The package's inetd line enabled with `update-inetd --enable telnet`; no `/etc/pam.d/remote`, so PAM uses the `other` stack |
-| Captured | 2026-12-23, and 2026-12-24 UTC (the conversations added for typing during a delay, `^S`, the server's `BINARY`, `LOGOUT`, options offered unasked, wrong answers, commands next to `CR`, the reprint buffer, the two client sessions on port 23, and `followups.json`), from a client container inside the lab network (no gateway): the server saw `10.231.20.50` |
+| Captured | 2026-12-23, and 2026-12-24 UTC (the conversations added for typing during a delay, `^S`, the server's `BINARY`, `LOGOUT`, options offered unasked, wrong answers, commands next to `CR`, the reprint buffer, the two client sessions on port 23, and `followups.json`; later that day the THC-Hydra and Ncrack sessions and the last 30 conversations of `followups.json`), from a client container inside the lab network (no gateway): the server saw `10.231.20.50` |
 
 ## Files
 
@@ -20,15 +20,15 @@ Everything in this directory was read from the Golden Lab reference `inetutils-t
 |---|---|---|
 | `persona.yaml` | The engine persona | Compiled from the observations below |
 | `transcripts.json` | 159 conversations: every event with its time, direction and bytes | `lab/refs/inetutils-telnetd-2.6/capture.py` with `scenarios_inetutils.py` |
-| `followups.json` | 93 conversations on the login program's start, refused options, typeahead, echo, long lines, `^D` and `^S`, `LINEMODE` and the time limit | the same recorder with `followups_inetutils.py` |
-| `real-client.json` | A wrong password, a login and `exit` typed into the GNU `telnet` client on a pseudo-terminal, three sessions (below) | A recording relay between client and server |
+| `followups.json` | 123 conversations on the login program's start, refused options, typeahead, echo, long lines, `^D` and `^S`, `LINEMODE`, the time limit, signal keys behind typed lines, input behind a wrong password and the eighth bit with `BINARY` turned on late | the same recorder with `followups_inetutils.py` |
+| `real-client.json` | Three sessions of the GNU `telnet` client (a wrong password, a login and `exit` on a pseudo-terminal), one of THC-Hydra and two of Ncrack (below) | A recording relay between client and server; the tools: a packet capture on the client, `pcap2transcript.py` |
 | `nmap.json` | The 9 connections of `nmap -sT -sV -sC --version-intensity 7` | The same relay |
 
 `tests/captured.rs` replays them byte for byte, with the captured client pauses, and fails too
 if the engine has sent something the server had not yet sent when the client spoke (checked when
 the client waited 5 ms or more). The exceptions: of `reprint-ring-four` only the number of bytes
-is compared, `blind0` is left out, and in `rtt20` and `n-iac-nul` the engine may send early
-(both below).
+is compared, `blind0` is left out, and in `rtt20`, `n-iac-nul` (below) and `ncrack-wrong`
+(Ncrack closed before `login` wrote its next prompt) the engine may send early.
 
 ## The client sessions
 
@@ -38,13 +38,24 @@ is compared, `blind0` is left out, and in `rtt20` and `n-iac-nul` the engine may
 | `gnu-port-23` | GNU inetutils `telnet` in a container on the lab network, `telnet 127.0.0.1` | 23 of the relay: the client speaks first |
 | `gnu-port-23-binary` | The same with `-8` | 23 of the relay |
 
-The last two were recorded on 2026-12-24 with `lab/refs/inetutils-telnetd-2.6/realclient.py`.
+| `hydra-good` | THC-Hydra 9.5 (`hydra -t 1`), a right password | 23 of the server |
+| `ncrack-good`, `ncrack-wrong` | Ncrack 0.7, one connection and one attempt | 23 of the server |
+
+`gnu-port-23` and `gnu-port-23-binary` were recorded on 2026-12-24 with
+`lab/refs/inetutils-telnetd-2.6/realclient.py`, the tool sessions on 2026-12-24 with `tcpdump`
+in the client's container and `pcap2transcript.py`.
 
 ## Where the persona values come from
 
 | Persona value | Observation |
 |---|---|
 | `negotiation.opening` | Four writes, each waiting for the answers to the one before. A silent client is left alone (seen for over 200 s) |
+| `pause_ms: 1` behind `start_login`; the banner in a step of its own | `telnetd` starts `login` between its answer to `WILL LINEMODE` and the next questions (`hydra-good`, under 1 ms or, held by Nagle, about 40 ms apart), and writes the banner on its own: a segment of its own in 246 of 267 recorded conversations that got it. THC-Hydra reads a segment only as far as its first subnegotiation (see "Attack tools") |
+| `linemode.on_remote_enabled` `when: {not_will_received: [timing_mark]}` | `do-again` and `linemode-after-tm`: no `MODE` for `WILL LINEMODE` behind `WILL TIMING-MARK`; `linemode-after-do`, without it: `MODE` |
+| `login.linemode_keeps_echo` | After `DONT ECHO` the name is echoed in `echo-offer`, `echo-offer-wont`, `echo-late-lm`, `echo-agree`, `echo-toggle`, and not in `echo-plain` and `echo-before-lm` |
+| `login.restores_strip` | `bin-high-fail`, `bin-dash`, `bin-high-again`; `bin-delay` and `bin-early` for `BINARY` turned on during the delay and before `login` started. A race, see below |
+| `login.discard_typeahead.password` | `typed-silent`, `typed-silent2`, `typed-silent-lines`, `typed-silent-stop` |
+| A signal key takes the complete lines before it in its read (engine rule) | `sig-name-*`, `sig-two-lines`, `sig-pw-*`; `sig-literal`: behind `^V` it is not one |
 | Which answers each step waits for | `only-new-environ-old`, `both-environ`, `mute-status-answer`, `refuse-all` |
 | `ttype_cycle` | The `ttype-*` conversations. The known names are the entries of the reference's `/usr/share/terminfo`, without `Eterm` and `Eterm-color`: a name is compared in lower case (`XTERM-256COLOR` and `xterm-xfree86` were accepted at the first answer, `Eterm` and `xterm-kitty` were asked again) |
 | `options`, `unlisted` | `sweep-do`, `sweep-will`, `sweep-dont`, `sweep-wont`, `early-unknown`, `logout`, `timing-mark-*` |
@@ -83,10 +94,21 @@ The last two were recorded on 2026-12-24 with `lab/refs/inetutils-telnetd-2.6/re
 | `linemode.slc_table` | `lm-slc0-var` (before and after the first request for the defaults), `lm-slc0-default`, `lm-two-defaults`, `lm-variable-after-*`; a setting already held gets nothing (`lm-same-*`), a request for a default gets the server's own (`lm-level-default`); `max_triplets` 33 from `lm-many` and `lm-two-defaults`; `max_function` 18 from `lm-func-high` |
 | `SB LINEMODE` is read although the server said `DONT` and no `WONT` came | `lm-early` and the other `lm-*` |
 | `tty` kill and word erase through the echo buffer (`echo_replay` 3807) | `kill-*`, `werase-long`, `werase-2000`: past 1365 columns only the rest modulo the buffer is written, and the newest 3807 operations again before the next output |
-| `tty.latin1_words` | `werase-high`, `werase-high2`, `werase-punct` |
+| `tty.latin1_words` | `bin-werase`, `bin-werase-times`: with `BINARY` on, so that bytes above 0x7f reach the editor, `^W` behind `ab \xe9t\xe9` erases three columns and behind `ab \xe9\xd7\xe9` one (`×` ends a word) |
 | Text handed over by `^D` cannot be erased or reprinted; its newline | `eof-hold-*`, `eof-text-ahead*` |
 | Signals and rejected names with text behind them | `intr-and-text2`, `susp-and-text`, `flood-dash*` |
 | `^S` across the failure delay: what was typed meanwhile is flushed | `d-stop-*`, `s-stop-dash5` |
+
+## Attack tools (2026-12-24, load average about 20 on 4 cores)
+
+- **THC-Hydra 9.5**, `-t 1`, one right password. Against the reference it was found in 13 of 16
+  runs. Hydra never answered the questions behind the `LINEMODE` subnegotiation in 6 of the 20
+  connections of those runs; in all 6 the two segments had left within 0.35 ms of each other.
+  Against the engine without `pause_ms: 1` it was found in none of 7 runs, with it in 20 of 20.
+- **Ncrack 0.7**, one connection and one attempt: finds the right password and reports nothing
+  for a wrong one, on the reference and the engine.
+- **`nmap --script telnet-brute`** finds the same account on both.
+- **Medusa 2.2** recognises neither ("Failed to identify logon prompt").
 
 ## What varies on the real server and is not emulated
 
@@ -99,6 +121,12 @@ The last two were recorded on 2026-12-24 with `lab/refs/inetutils-telnetd-2.6/re
 - **Nagle.** The server's banner or prompt can wait in the kernel for the client to
   acknowledge the bytes before it (`rtt20`, `n-iac-nul`: it left with the client's next
   bytes). The engine writes at once.
+- **Where writes are cut** otherwise: the engine may put a line's echo, or `Login incorrect`,
+  in one write with the next prompt where the server sometimes writes two.
+- **The eighth bit after a failed attempt**, `BINARY` turned on after `login` started: stripped
+  again in 14 of 16 repeats of the exchange (8 with a name, 8 with an empty one) and kept in 2.
+  The engine strips it. The scenario with an empty name (`bin-high-empty`) recorded the rarer
+  outcome both times it ran; it is in the script and not in the fixtures.
 - **Kernel release and pty number** in the banner are those of the lab host: the persona holds
   the captured text (`pts/0`). Every captured session got `pts/0` because they ran one at a
   time.

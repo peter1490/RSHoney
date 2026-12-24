@@ -72,3 +72,51 @@ add("tmo-stopped-pw", go(*ask_pw(), send(b"\x13"), eof(80000)))
 add("tmo-stopped-fail", go(*ask_pw(), send(b"wrong\r\x00"), pause(200), send(b"\x13"),
                            eof(80000)))
 add("tmo-name-held", go(send(b"\x13"), send(b"jsmith\r\x00"), eof(80000)))
+
+
+# --- a signal key behind complete lines in one segment ---
+def flushed(name, *steps):
+    add(name, go(*steps, Q(900, 2500), send(b"x\r\x00"), Q(900, 3000)))
+
+
+flushed("sig-name-susp", send(b"root\r\n\x1a"))
+flushed("sig-name-intr", send(b"root\r\n\x03"))
+flushed("sig-name-quit", send(b"root\r\n\x1c"))
+# The same two once more: whether the echo of the flushed line is written varies.
+flushed("sig-name-susp-2", send(b"root\r\n\x1a"))
+flushed("sig-name-intr-2", send(b"root\r\n\x03"))
+add("sig-pw-intr", at_password(send(b"Northwind2026!\r\n\x03"), Q(3500, 6000),
+                               send(b"x\r\x00"), Q(900, 3000)))
+add("sig-pw-susp", at_password(send(b"Northwind2026!\r\n\x1a"), Q(900, 2500),
+                               send(b"x\r\x00"), Q(3500, 6000)))
+add("sig-pw-text-susp", at_password(send(b"Northwind2026!\r\nls\x1a"), Q(900, 2500),
+                                    send(b"x\r\x00"), Q(3500, 6000)))
+
+# --- text behind a signal key during the failure delay ---
+for name, data in (("delay-intr-text", b"ab\x03cd"), ("delay-quit-text", b"ab\x1ccd"),
+                   ("delay-intr-lines", b"ab\x03cd\rsecret\rmore")):
+    add(name, at_password(send(b"wrong\r\x00"), pause(500), send(data), eof(9000)))
+
+# --- text behind a wrong password in the same segment ---
+add("typed-silent", at_password(send(b"wrong\r\nabc"), pause(300), send(b"def"), pause(200),
+                                send(b"\x7f" * 5), pause(200), send(b"\x12"), Q(3300, 6000)))
+add("typed-silent2", at_password(send(b"wrong\r\nab"), pause(300), send(b"\x7f\x7f\x7f"),
+                                 pause(200), send(b"\x12"), Q(3300, 6000)))
+
+# --- several AYT in one segment ---
+AYT = b"\xff\xf6"
+NOP = b"\xff\xf1"
+for n in (1, 2, 3, 4, 5, 6, 8, 12):
+    add("ayt-%d" % n, go(send(AYT * n), Q(700, 2000)))
+for name, data in (("ayt-nop-ayt", AYT + NOP + AYT), ("nop-ayt-ayt", NOP + AYT + AYT),
+                   ("ayt-ayt-nop-ayt", AYT + AYT + NOP + AYT), ("ayt-x-ayt", AYT + b"x" + AYT),
+                   ("ayt-ff-ayt", AYT + b"\xff\xff" + AYT),
+                   ("ayt-will-ayt", AYT + b"\xff\xfb\x22" + AYT),
+                   ("ayt-naws-ayt", AYT + b"\xff\xfa\x1f\x00\x50\x00\x18" + AYT + AYT)):
+    add(name, go(send(data), Q(700, 2000), send(b"\r\x00"), Q(700, 2000)))
+add("ayt-split", go(send(AYT), pause(200), send(AYT), Q(700, 2000)))
+add("ayt-run-twice", go(send(AYT * 3), pause(200), send(AYT * 3), Q(700, 2000)))
+
+# --- a signal key at the name prompt with text behind it in the same segment ---
+for name, data in (("name-intr-text", b"ab\x03cd"), ("name-quit-lines", b"ab\x1ccd\rmore")):
+    add(name, go(send(data), eof(6000)))
