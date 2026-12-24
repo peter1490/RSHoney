@@ -10,16 +10,20 @@
 //! different headers. The echo is adopted for a path when at least [`MIN_HOSTS`] different
 //! `Host` values are named back by its captured directory redirects (a `Location` of exactly
 //! `scheme://<Host><path>/`, with the query) and none of them names anything else. The place in
-//! the `Location`, and the same text in the body, are then compiled from the request
-//! (`req.host`), written as it was sent. A request without a `Host` is not covered: the routes
-//! keep the forms their members had.
+//! the `Location`, and the same text in the body, are then compiled from the request.
+//!
+//! The echo holds only for the shapes of `Host` the captures show written back ([`Shape`]): a
+//! name in upper case or with a port is read from the request only when such a `Host` was
+//! captured, and then as the reference wrote it (in lower case, without the port, or as sent).
+//! Every other value, and a request without a `Host`, gets the server's own name from the
+//! persona facts, as if the answer did not name the request's host at all.
 //!
 //! An error page may also write the host, without the port, in its text (`Server at <host> Port
 //! 80`). A place of a body is known by the bytes on each side of it. It is adopted when at
 //! least [`MIN_HOSTS`] different hosts are written there in answer to their own requests and no
 //! answer to a well-formed `Host` writes anything else there; it is then compiled from the
-//! request (`req.host_name`). Only a `Host` that is a name or an address counts, as
-//! [`rsh_profile::HostForm`] tells them apart.
+//! request (`req.host_name`), in the shapes captured. Only a `Host` that is a name or an address
+//! counts, as [`rsh_profile::HostForm`] tells them apart.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -51,8 +55,84 @@ pub(crate) struct Place {
     pub at: Range<usize>,
     /// In the body, where the value is escaped.
     pub in_body: bool,
+    pub shape: Shape,
+}
+
+/// How the reference writes a `Host` back, and the values it was seen to do it for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Shape {
     /// The `Host` without its port.
     pub name_only: bool,
+    /// In lower case.
+    pub lower: bool,
+    /// Regular expression that all of the value must match: the captured shapes.
+    pub only: String,
+}
+
+/// What captured answers show about the writing of a `Host`.
+#[derive(Clone, Copy, Debug, Default)]
+struct Seen {
+    upper_kept: bool,
+    upper_lowered: bool,
+    port_kept: bool,
+    port_dropped: bool,
+    brackets: bool,
+}
+
+impl Seen {
+    /// Notes how `written` writes `host` back. `false` when it is no way to write it.
+    fn note(&mut self, host: &[u8], written: &[u8]) -> bool {
+        let name = host_name(host);
+        let upper = name.iter().any(u8::is_ascii_uppercase);
+        let port = name.len() < host.len();
+        let (lowered, dropped) = if written == host {
+            (false, false)
+        } else if upper && written == host.to_ascii_lowercase() {
+            (true, false)
+        } else if port && written == name {
+            (false, true)
+        } else if port && upper && written == name.to_ascii_lowercase() {
+            (true, true)
+        } else {
+            return false;
+        };
+        self.upper_kept |= upper && !lowered;
+        self.upper_lowered |= lowered;
+        self.port_kept |= port && !dropped;
+        self.port_dropped |= dropped;
+        self.brackets |= name.first() == Some(&b'[');
+        true
+    }
+
+    /// The writing all the noted answers share, or why they share none.
+    fn shape(&self) -> Result<Shape, &'static str> {
+        if self.upper_kept && self.upper_lowered {
+            return Err("some answers keep the case of the Host and some write it in lower case");
+        }
+        if self.port_kept && self.port_dropped {
+            return Err("some answers keep the port of the Host and some drop it");
+        }
+        let letters = if self.upper_kept || self.upper_lowered {
+            "A-Za-z"
+        } else {
+            "a-z"
+        };
+        let label = format!("[{letters}0-9-]+");
+        let mut name = format!("{label}(?:\\.{label})*");
+        if self.brackets {
+            name = format!("(?:{name}|\\[[0-9A-Fa-f:.]+\\])");
+        }
+        let only = if self.port_kept {
+            format!("{name}(?::[0-9]{{1,5}})?")
+        } else {
+            name
+        };
+        Ok(Shape {
+            name_only: self.port_dropped,
+            lower: self.upper_lowered,
+            only,
+        })
+    }
 }
 
 /// What [`find`] found.
@@ -235,6 +315,7 @@ fn named_in_bodies(answers: &[Answer<'_>], out: &mut Hosts) {
             escape_bytes(after, 32)
         );
         let mut found = Vec::new();
+        let mut writing = Seen::default();
         let contradiction = answers.iter().find_map(|a| {
             for occurrence in places_of(a.body, before) {
                 let start = occurrence.saturating_add(before.len());
@@ -244,15 +325,9 @@ fn named_in_bodies(answers: &[Answer<'_>], out: &mut Hosts) {
                     continue;
                 };
                 let written = rest.get(..len).unwrap_or_default();
-                if written == a.name {
+                if writing.note(a.name, written) {
                     let at = a.body_at.saturating_add(start);
-                    found.push(Place {
-                        probe: a.probe,
-                        exchange: a.exchange,
-                        at: at..at.saturating_add(len),
-                        in_body: true,
-                        name_only: true,
-                    });
+                    found.push((a.probe, a.exchange, at..at.saturating_add(len)));
                 } else if written.iter().all(|&b| of_a_host(b)) {
                     return Some((a.name, written));
                 }
@@ -265,13 +340,28 @@ fn named_in_bodies(answers: &[Answer<'_>], out: &mut Hosts) {
                 escape_bytes(name, 64),
                 escape_bytes(written, 64)
             )),
-            None => {
-                out.notes.push(format!(
-                    "host echo: the place between {shown} writes the host asked for ({} values captured)",
-                    names.len()
-                ));
-                places.extend(found);
-            }
+            None => match writing.shape() {
+                Err(why) => out.notes.push(format!(
+                    "host echo: refused for the place between {shown}: {why}"
+                )),
+                Ok(shape) => {
+                    out.notes.push(format!(
+                        "host echo: the place between {shown} writes the host asked for ({} values captured)",
+                        names.len()
+                    ));
+                    places.extend(found.into_iter().map(|(probe, exchange, at)| Place {
+                        probe,
+                        exchange,
+                        at,
+                        in_body: true,
+                        // A body names the host without its port.
+                        shape: Shape {
+                            name_only: true,
+                            ..shape.clone()
+                        },
+                    }));
+                }
+            },
         }
     }
     places.retain(|p| !taken.contains(&(p.probe, p.exchange, p.at.start)));
@@ -374,12 +464,12 @@ fn decide(redirects: &[Redirect<'_>]) -> Hosts {
 /// Adds the places of one code path when its captures show the echo.
 fn adopt(members: &[&Redirect<'_>], out: &mut Hosts) {
     let mut named: BTreeSet<&[u8]> = BTreeSet::new();
-    let mut places = Vec::new();
+    let mut writing = Seen::default();
     for r in members {
         let Some(authority) = authority(r.target, r.location) else {
             continue;
         };
-        if authority != r.host {
+        if !writing.note(r.host, authority) {
             out.notes.push(format!(
                 "host echo: refused: the redirect of {} asked with Host {} names {}",
                 escape_bytes(r.target, 80),
@@ -388,7 +478,32 @@ fn adopt(members: &[&Redirect<'_>], out: &mut Hosts) {
             ));
             return;
         }
-        named.insert(r.host);
+        named.insert(authority);
+    }
+    let target = members
+        .first()
+        .map_or_else(String::new, |r| escape_bytes(r.target, 80));
+    if named.len() < MIN_HOSTS {
+        out.notes.push(format!(
+            "host echo: not adopted for redirects like that of {target}: {} Host value(s) captured, {MIN_HOSTS} needed",
+            named.len()
+        ));
+        return;
+    }
+    let shape = match writing.shape() {
+        Ok(shape) => shape,
+        Err(why) => {
+            out.notes.push(format!(
+                "host echo: refused for redirects like that of {target}: {why}"
+            ));
+            return;
+        }
+    };
+    let mut places = Vec::new();
+    for r in members {
+        let Some(authority) = authority(r.target, r.location) else {
+            continue;
+        };
         // The authority in the `Location` follows the scheme.
         let Some(start) = find_bytes(r.location, b"://").map(|i| i.saturating_add(3)) else {
             continue;
@@ -397,9 +512,9 @@ fn adopt(members: &[&Redirect<'_>], out: &mut Hosts) {
         places.push(Place {
             probe: r.probe,
             exchange: r.exchange,
-            at: at..at.saturating_add(r.host.len()),
+            at: at..at.saturating_add(authority.len()),
             in_body: false,
-            name_only: false,
+            shape: shape.clone(),
         });
         // The same redirect written in the body.
         let Some(written) = r.location.get(start.saturating_sub(3)..) else {
@@ -416,9 +531,9 @@ fn adopt(members: &[&Redirect<'_>], out: &mut Hosts) {
             places.push(Place {
                 probe: r.probe,
                 exchange: r.exchange,
-                at: at..at.saturating_add(r.host.len()),
+                at: at..at.saturating_add(authority.len()),
                 in_body: true,
-                name_only: false,
+                shape: shape.clone(),
             });
             from = from.saturating_add(found).saturating_add(written.len());
             count = count.saturating_add(1);
@@ -427,18 +542,14 @@ fn adopt(members: &[&Redirect<'_>], out: &mut Hosts) {
             }
         }
     }
-    let target = members
-        .first()
-        .map_or_else(String::new, |r| escape_bytes(r.target, 80));
-    if named.len() < MIN_HOSTS {
-        out.notes.push(format!(
-            "host echo: not adopted for redirects like that of {target}: {} Host value(s) captured, {MIN_HOSTS} needed",
-            named.len()
-        ));
-        return;
-    }
     out.notes.push(format!(
-        "host echo: redirects like that of {target} name the Host as sent ({} values captured)",
+        "host echo: redirects like that of {target} name the Host{}{} ({} values captured)",
+        if shape.name_only {
+            " without its port"
+        } else {
+            ""
+        },
+        if shape.lower { " in lower case" } else { "" },
         named.len()
     ));
     out.places.extend(places);
@@ -533,7 +644,7 @@ mod tests {
         let places: Vec<(usize, Range<usize>, bool)> = out
             .places
             .iter()
-            .map(|p| (p.probe, p.at.clone(), p.name_only))
+            .map(|p| (p.probe, p.at.clone(), p.shape.name_only))
             .collect();
         assert_eq!(
             places,
@@ -562,6 +673,69 @@ mod tests {
             out.notes.iter().any(|n| n.contains("refused")),
             "{:?}",
             out.notes
+        );
+    }
+
+    /// The echo holds for the shapes of `Host` that captured answers write back, and no more.
+    fn shape_of(redirects: &[(&str, &str)]) -> Option<Shape> {
+        let owned: Vec<(String, String)> = redirects
+            .iter()
+            .map(|(host, written)| ((*host).to_owned(), format!("http://{written}/docs/")))
+            .collect();
+        let found = decide(
+            &owned
+                .iter()
+                .map(|(host, location)| redirect(host, "/docs", location))
+                .collect::<Vec<_>>(),
+        );
+        found.places.first().map(|p| p.shape.clone())
+    }
+
+    fn accepts(shape: &Shape, host: &str) -> bool {
+        regex::bytes::Regex::new(&format!(r"\A(?:{})\z", shape.only))
+            .expect("a pattern")
+            .is_match(host.as_bytes())
+    }
+
+    #[test]
+    fn only_captured_shapes_of_a_host_are_echoed() {
+        let plain =
+            shape_of(&[("a.example", "a.example"), ("192.0.2.1", "192.0.2.1")]).expect("adopted");
+        assert!(!plain.lower && !plain.name_only);
+        assert!(accepts(&plain, "other.example") && accepts(&plain, "198.51.100.7"));
+        for host in [
+            "a.example:8080",
+            "A.Example",
+            "[::1]",
+            "a_b",
+            "a.example.",
+            "",
+        ] {
+            assert!(!accepts(&plain, host), "{host}");
+        }
+        // Captures that show a port dropped and a name lowered teach both.
+        let learned = shape_of(&[("a.example:8080", "a.example"), ("B.Example", "b.example")])
+            .expect("adopted");
+        assert!(learned.lower && learned.name_only);
+        assert!(accepts(&learned, "Other.Example"));
+        // Kept ports are accepted with any number.
+        let kept = shape_of(&[
+            ("a.example:8080", "a.example:8080"),
+            ("b.example", "b.example"),
+        ])
+        .expect("adopted");
+        assert!(!kept.name_only && accepts(&kept, "c.example:81") && !accepts(&kept, "c:x"));
+        // Answers that disagree about case or port refuse the echo.
+        assert_eq!(
+            shape_of(&[("A.example", "a.example"), ("B.example", "B.example")]),
+            None
+        );
+        assert_eq!(
+            shape_of(&[
+                ("a.example:81", "a.example"),
+                ("b.example:81", "b.example:81")
+            ]),
+            None
         );
     }
 

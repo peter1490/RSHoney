@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use regex::bytes::{Regex, RegexBuilder};
 use rsh_base::ConnInfo;
 
+use crate::range::byte_range;
 use crate::request::{RequestParts, normalise};
 use crate::spec::{
     AuthFailureSpec, AuthStateSpec, BytesMatchSpec, ConditionSpec, CountScopeSpec, FieldFromSpec,
-    NormaliseSpec, OccurrenceSpec, OrderModeSpec, RangeSpec, ValuePieceSpec,
+    NormaliseSpec, OccurrenceSpec, OrderModeSpec, RangeAsk, RangeSpec, ValuePieceSpec,
 };
 use crate::state::{FlowInstance, FlowValue};
 use crate::template::{FactPath, FlowNames, scalar_bytes};
@@ -408,6 +409,13 @@ pub(crate) enum Cond {
         case_sensitive: bool,
     },
     HeaderCount(Range),
+    ByteRange {
+        /// Lower case.
+        name: Vec<u8>,
+        unit: String,
+        length: u64,
+        asks: Vec<RangeAsk>,
+    },
     Body {
         length: Option<Range>,
         content: Option<BytesMatcher>,
@@ -542,6 +550,20 @@ pub(crate) fn compile_cond(
             case_sensitive: o.case_sensitive,
         },
         ConditionSpec::HeaderCount(r) => Cond::HeaderCount(Range::from(r)),
+        ConditionSpec::ByteRange(r) => {
+            if r.header.0.is_empty() || r.unit.is_empty() || r.asks.is_empty() {
+                return Err((
+                    ".byte_range".into(),
+                    "needs a header, a unit and at least one kind".into(),
+                ));
+            }
+            Cond::ByteRange {
+                name: r.header.0.to_ascii_lowercase(),
+                unit: r.unit.clone(),
+                length: r.length,
+                asks: r.asks.clone(),
+            }
+        }
         ConditionSpec::Body(b) => Cond::Body {
             length: b.length.as_ref().map(Range::from),
             content: b
@@ -832,6 +854,19 @@ impl Cond {
                 order_matches(&actual, names, *mode)
             }
             Cond::HeaderCount(r) => r.contains_len(i.req.view.headers.len()),
+            Cond::ByteRange {
+                name,
+                unit,
+                length,
+                asks,
+            } => i
+                .req
+                .view
+                .headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .and_then(|(_, v)| byte_range(v.trim_ascii(), unit, *length))
+                .is_some_and(|(ask, _)| asks.contains(&ask)),
             Cond::Body { length, content } => {
                 length.is_none_or(|r| r.contains_u64(i.req.view.body_length))
                     && content.as_ref().is_none_or(|m| m.matches(i.req.body))

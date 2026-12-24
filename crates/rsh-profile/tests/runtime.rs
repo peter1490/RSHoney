@@ -307,6 +307,129 @@ async fn reflection_is_encoded_and_bounded() {
     assert_eq!(header(&p, "X-Query-Url"), "%3Cb%3E%22%2F%C3%A9");
 }
 
+#[tokio::test]
+async fn a_reflection_limited_to_known_shapes_writes_the_fallback_for_others() {
+    let route = r#"routes:
+  - id: echo-host
+    layer: webserver
+    match: { exact: { method: GET, target: /echo-host } }
+    vars:
+      h1:
+        reflect:
+          part: req.host
+          encode: [lower]
+          only: '[A-Za-z0-9.-]+'
+          otherwise: "srv-${fact.product.ssh_version}.example"
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Location, "http://${h1}/x/"]
+        - [Content-Length, "0"]
+
+"#;
+    let edited = replace_in("routes/webserver.yaml", "routes:\n", route);
+    let h = Harness::build(
+        load_edited(&[("routes/webserver.yaml", Some(&edited))]),
+        &[],
+        7,
+    );
+    let location = |host: Option<&str>| {
+        let mut req = HttpRequestView::new("GET", Bytes::from_static(b"/echo-host"));
+        if let Some(host) = host {
+            req = req.with_header("Host", Bytes::copy_from_slice(host.as_bytes()));
+        }
+        req
+    };
+    // A captured shape is written back, through the encoders.
+    let p = h.answer(&location(Some("Other.Example"))).await;
+    assert_eq!(header(&p, "Location"), "http://other.example/x/");
+    // A shape the pattern does not allow, and no `Host` at all, get the fallback.
+    for host in [Some("other.example:8080"), Some("a b"), None] {
+        let p = h.answer(&location(host)).await;
+        assert_eq!(
+            header(&p, "Location"),
+            "http://srv-4.2.example/x/",
+            "{host:?}"
+        );
+    }
+    // The pattern is anchored and a bad one is refused at load.
+    let bad = edited.replace("'[A-Za-z0-9.-]+'", "'(unclosed'");
+    let e = load_error(&[("routes/webserver.yaml", Some(&bad))]);
+    assert!(e.mentions("reflect.only"), "{e}");
+}
+
+#[tokio::test]
+async fn one_range_of_a_body_is_served_where_the_route_says_so() {
+    let route = r#"routes:
+  - id: part
+    layer: webserver
+    match: { exact: { method: GET, target: /part } }
+    priority: 5
+    when:
+      byte_range:
+        header: Range
+        unit: bytes
+        length: 10
+        asks: [closed, closed_past_end, open, suffix]
+    response:
+      status: HTTP/1.1 206 Partial Content
+      headers:
+        - [Content-Range, "bytes ${range.first}-${range.last}/${range.total}"]
+        - [Content-Length, "${body.length}"]
+      body:
+        literal: "0123456789"
+        range: { header: Range, unit: bytes }
+  - id: whole
+    layer: webserver
+    match: { exact: { method: GET, target: /part } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Length, "${body.length}"]
+      body: { literal: "0123456789" }
+
+"#;
+    let edited = replace_in("routes/webserver.yaml", "routes:\n", route);
+    let h = Harness::build(
+        load_edited(&[("routes/webserver.yaml", Some(&edited))]),
+        &[],
+        7,
+    );
+    let ask = |range: &str| {
+        HttpRequestView::new("GET", Bytes::from_static(b"/part"))
+            .with_header("Range", Bytes::copy_from_slice(range.as_bytes()))
+    };
+    for (value, first, part) in [
+        ("bytes=0-3", 0, "0123"),
+        ("bytes=4-99", 4, "456789"),
+        ("bytes=7-", 7, "789"),
+        ("bytes=-2", 8, "89"),
+    ] {
+        let p = h.answer(&ask(value)).await;
+        assert_eq!(body(&p), part, "{value}");
+        assert_eq!(header(&p, "Content-Length"), part.len().to_string());
+        assert_eq!(
+            header(&p, "Content-Range"),
+            format!("bytes {first}-{}/10", first + part.len() - 1)
+        );
+    }
+    // Kinds the route does not list, and values that name no single range, get the whole.
+    for value in [
+        "bytes=-40",
+        "bytes=10-",
+        "bytes=9-0",
+        "bytes=0-0,2-3",
+        "items=0-1",
+        "",
+    ] {
+        let p = h.answer(&ask(value)).await;
+        assert_eq!(body(&p), "0123456789", "{value}");
+    }
+    let bad = edited.replace("unit: bytes\n        length", "unit: ''\n        length");
+    let e = load_error(&[("routes/webserver.yaml", Some(&bad))]);
+    assert!(e.mentions("byte_range"), "{e}");
+}
+
 // --- Variables and state -----------------------------------------------------------------------
 
 #[tokio::test]

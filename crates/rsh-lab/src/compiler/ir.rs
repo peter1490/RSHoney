@@ -100,7 +100,6 @@ pub(crate) fn widen(
     Ok(out)
 }
 
-/// Makes a field of each place in `at` (ranges of `rx`, each inside one literal).
 /// Replaces what covers `range` of `rx` by one field `id`: constant pieces are cut at its
 /// edges, and a field wholly inside it gives way to the new one. A field that starts before the
 /// range is cut only when what it loses is a URL scheme (`http://`), which is constant text.
@@ -155,6 +154,7 @@ pub(crate) fn cover(msg: &MsgIr, rx: &[u8], range: &Range<usize>, id: &str) -> O
     None
 }
 
+/// Makes a field of each place in `at` (ranges of `rx`, each inside one literal).
 pub(crate) fn split_fields(msg: &MsgIr, at: &[(Range<usize>, String)]) -> Result<MsgIr, String> {
     let mut out = msg.clone();
     for (range, id) in at {

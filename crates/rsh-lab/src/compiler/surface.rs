@@ -1,7 +1,9 @@
 //! Answers that belong to the surface they were captured on: one that names its own scheme or
 //! port (a redirect to `http://…` sent in clear, say), or that sends the client to the same
 //! resource on the other surface, is not what the server says on the other surface. Nor is the
-//! answer of a generalised rule when the server gave one of its requests another status there.
+//! answer of a generalised rule when the server gave one of its requests another status there,
+//! or when a rule of the other surface answers the same requests with another page of the same
+//! status.
 
 use std::collections::HashMap;
 
@@ -34,6 +36,62 @@ fn exchange<'a>(p: &'a ProbeIr<'_>, k: usize) -> Option<(Request<'a>, &'a [u8])>
     ))
 }
 
+/// The conditions of a rule, the surface apart.
+fn asked(route: &RouteSpec) -> Vec<&ConditionSpec> {
+    match &route.when {
+        Some(ConditionSpec::All(all)) => all.iter().collect::<Vec<_>>(),
+        other => other.iter().collect(),
+    }
+    .into_iter()
+    .filter(|c| !matches!(c, ConditionSpec::Tls(_)))
+    .collect()
+}
+
+/// Whether two class rules take the same requests and give them different pages of one status.
+fn other_page(a: &RouteSpec, b: &RouteSpec) -> bool {
+    matches!(a.matcher, MatchSpec::Class(_))
+        && matches!(b.matcher, MatchSpec::Class(_))
+        && a.response.status == b.response.status
+        && a.response.body != b.response.body
+        && asked(a) == asked(b)
+}
+
+/// Holds to their surface the class rules that the rules of the other surface show to be
+/// surface-specific.
+fn keep_pages_apart(
+    routes: &mut [RouteSpec],
+    route_members: &[RouteMembers],
+    probes: &[ProbeIr<'_>],
+) {
+    let surface_of = |id: &str| -> Option<bool> {
+        let (_, members, _) = route_members.iter().find(|m| m.0 == id)?;
+        let mut tls = members
+            .iter()
+            .filter_map(|&(pi, _)| Some(!probes.get(pi)?.runs.first()?.run.tls.is_empty()));
+        let first = tls.next()?;
+        tls.all(|t| t == first).then_some(first)
+    };
+    let surfaces: Vec<Option<bool>> = routes.iter().map(|r| surface_of(&r.id)).collect();
+    let apart: Vec<(usize, bool)> = routes
+        .iter()
+        .zip(&surfaces)
+        .enumerate()
+        .filter_map(|(i, (route, surface))| {
+            let ours = (*surface)?;
+            routes
+                .iter()
+                .zip(&surfaces)
+                .any(|(other, theirs)| *theirs == Some(!ours) && other_page(route, other))
+                .then_some((i, ours))
+        })
+        .collect();
+    for (i, tls) in apart {
+        if let Some(route) = routes.get_mut(i) {
+            require(route, ConditionSpec::Tls(tls));
+        }
+    }
+}
+
 /// Restricts to its surface every route that was captured on one surface only and whose
 /// captured answer names the scheme or the port of that surface, or moves the client to the
 /// same resource on the other one. A class or parametric rule is restricted too when the very
@@ -44,6 +102,7 @@ pub(crate) fn keep_to_surface(
     route_members: &[RouteMembers],
     probes: &[ProbeIr<'_>],
 ) {
+    keep_pages_apart(routes, route_members, probes);
     // What each request was answered with, per surface.
     let mut answered: HashMap<Request<'_>, Vec<(bool, &[u8])>> = HashMap::new();
     for p in probes {

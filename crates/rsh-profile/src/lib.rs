@@ -43,6 +43,7 @@ mod hooks;
 mod lit;
 mod model;
 mod plan;
+mod range;
 mod render;
 mod request;
 mod runtime;
@@ -75,6 +76,7 @@ pub use plan::{
     Miss, MissReason, Outcome, PlannedHeader, PlannedMessage, ResponsePlan, ResponseSource,
     StateChange, TimingPlan, VulnAnnotation,
 };
+pub use range::byte_range;
 pub use render::StateTtls;
 pub use request::{HttpRequestView, canonical_target, host_name};
 pub use runtime::{

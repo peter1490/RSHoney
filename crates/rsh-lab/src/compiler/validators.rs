@@ -6,6 +6,8 @@
 //! route asks for that value, written as the answer writes it (literals and persona facts);
 //! a request with another one is not answered `304`.
 
+use std::collections::BTreeSet;
+
 use indexmap::IndexMap;
 use rsh_profile::spec::{
     BytesMatchSpec, ConditionSpec, HeaderCondSpec, HeaderFactsSpec, HeaderSpec, OccurrenceSpec,
@@ -67,6 +69,54 @@ pub(crate) fn narrow(routes: &mut [RouteOut], probes: &[ProbeIr<'_>]) -> usize {
     narrowed
 }
 
+/// Holds every `206` and `416` route to the `Range` values its members sent. What such a route
+/// answers is what those values name: another value asks for other bytes, which only a change
+/// learned over several resources can tell (`derive`).
+pub(crate) fn hold_partial(routes: &mut [RouteOut], probes: &[ProbeIr<'_>]) {
+    for r in routes {
+        if !matches!(status_of(&r.spec), Some("206" | "416")) {
+            continue;
+        }
+        let sent: BTreeSet<Vec<u8>> = r
+            .members
+            .iter()
+            .filter_map(|&(pi, k)| {
+                let exchange = probes.get(pi)?.exchanges.first()?.get(k)?;
+                let (_, value) = exchange
+                    .view
+                    .headers
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(b"range"))?;
+                Some(value.trim_ascii().to_vec())
+            })
+            .collect();
+        if sent.is_empty() {
+            continue;
+        }
+        let value = BytesMatchSpec {
+            one_of: Some(sent.into_iter().map(ByteLit).collect()),
+            ..BytesMatchSpec::default()
+        };
+        let held = ConditionSpec::Header(HeaderCondSpec {
+            name: ByteLit(b"Range".to_vec()),
+            name_case_sensitive: false,
+            present: None,
+            value: Some(value),
+            occurrence: OccurrenceSpec::First,
+            count: None,
+        });
+        let rest = r.spec.when.take().and_then(|w| without(w, &["range"]));
+        r.spec.when = Some(match rest {
+            None => ConditionSpec::All(vec![held]),
+            Some(ConditionSpec::All(mut v)) => {
+                v.push(held);
+                ConditionSpec::All(v)
+            }
+            Some(other) => ConditionSpec::All(vec![other, held]),
+        });
+    }
+}
+
 /// How the members of a route sent one validator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Quoted {
@@ -80,11 +130,15 @@ enum Quoted {
     Otherwise,
 }
 
+fn status_of(spec: &RouteSpec) -> Option<&str> {
+    match &spec.response.status {
+        Some(TemplateSource::Text(t)) => t.split(' ').nth(1),
+        _ => None,
+    }
+}
+
 fn is_not_modified(spec: &RouteSpec) -> bool {
-    matches!(
-        &spec.response.status,
-        Some(TemplateSource::Text(t)) if t.split(' ').nth(1) == Some("304")
-    )
+    status_of(spec) == Some("304")
 }
 
 /// How the requests of a route's members sent header `request`, compared with header

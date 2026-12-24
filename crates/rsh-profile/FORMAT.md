@@ -221,6 +221,7 @@ A condition is one single-key map (or a string for none). All byte comparisons a
 | `header_facts` | `{ name: ByteLit, equals: [ {literal: ByteLit} \| {fact: path} ], list?: bool }` | the first header of that name (without case) is exactly these pieces, one after the other; with `list`, it is a comma-separated list and one item (ASCII whitespace trimmed) is. Between 1 and 16 pieces. A fact the decoy does not have, or that is not a scalar, makes it false. Used to compare a validator the client sends back with what the decoy sends (`If-None-Match` with the `ETag`) |
 | `header_order` | `{ names: [ByteLit], mode?: exact\|prefix\|subsequence, case_sensitive?: bool }` | header names in arrival order are exactly / start with / contain in order the listed names |
 | `header_count` | Range | number of header lines |
+| `byte_range` | `{ header: ByteLit, unit: string, length: u64, asks: [kind] }` | the first header of that name (without case) is `<unit>=` and one range, of one of the listed kinds against a body of `length` bytes: `closed` (`first-last`, both inside), `closed_past_end` (`last` past the end), `open` (`first-`), `suffix` (`-count`, no more than the body), `suffix_past_start` (`-count`, more), `unsatisfiable` (`first` past the end, or `-0`). A value that is not one range (several, `last` before `first`, other unit, longer than 256 bytes) is none of them. Which answer each kind gets is up to the routes |
 | `body` | `{ length?: Range, content?: BytesMatch }` | `length` uses the length the engine declared or observed; `content` the inspected prefix (≤ `max_inspect_body`) |
 | `field` | `{ from: query\|form\|cookie\|param, name: ByteLit, present?: bool, value?: BytesMatch, fact?: [path] }` | first value of a query parameter, `application/x-www-form-urlencoded` field (percent-decoded, `+` as space), cookie, or path parameter; `fact`: the value is, byte for byte, one of these persona facts (each a scalar or a list of scalars), which tells an account the decoy has from one it has not. A decoy without such a fact is refused at instantiation |
 | `tls` | `bool` | the connection is TLS |
@@ -285,6 +286,13 @@ response:
 | `literal: ByteLit` | inline bytes |
 | `seeded: <id>` | a pack's seeded content (pack routes only) |
 
+`range: { header: ByteLit, unit: string }` (optional, beside the source; not with `encode`)
+serves the one part of the body that header asks for: when its first value names bytes of the
+rendered body (the kinds of `byte_range` other than `unsatisfiable`), the body is those bytes and
+`${range.first}`, `${range.last}`, `${range.total}` and `${body.length}` describe them; otherwise
+the body is whole and the `range.*` sources are empty. The template writes the status line and
+`Content-Range`; a `byte_range` condition keeps the route to the requests it is right for.
+
 `encode` (optional, beside the source) compresses the rendered body: `{ gzip: { level, mtime,
 xfl, os, name? } }` writes one RFC 1952 member whose header fields are exactly those given
 (`name` sets FLG.FNAME; no NUL), or `{ deflate: { level, zlib } }` a zlib stream (`zlib: true`)
@@ -339,7 +347,7 @@ instance: a decoy draws its own, the lab sees the captured one).
 | `uptime` | `{ boot: TimeSource, unit?: TimeUnit, number?: NumberFormat }` | now − boot |
 | `random` | `{ chars: { length, alphabet } }`, `{ guid: { upper?, braces?, compact?, version4?: true } }`, `{ hex: { bytes, upper? } }`, `{ base64: { bytes, url_safe?, pad?: true } }`, `{ integer: { min, max, number? } }`, `{ one_of: { values: [ByteLit], weights?: [u32] } }`, `{ chars_range: { min_length, max_length, alphabet } }`, `{ bytes: { min_length, max_length, encoding?: raw } }` | randomness from `Env`; lengths 1…4096 (see below for the last three) |
 | `counter` | `{ start?: 0, step?: 1, scope: session\|actor\|decoy, number? }` | `start + (n−1)·step` for the n-th response that uses it within the scope |
-| `reflect` | `{ part: <request source>, encode?: [encoder], max_len?, default?: ByteLit }` | a request part (same names as `${req.…}`), truncated to `max_len`, encoded in order |
+| `reflect` | `{ part: <request source>, only?: regex, otherwise?: Template, encode?: [encoder], max_len?, default?: ByteLit }` | a request part (same names as `${req.…}`), truncated to `max_len`, encoded in order. With `only` (over bytes, anchored to the whole part) a part that does not match is treated as absent; `otherwise` is rendered, through the same encoders, when the part is absent or does not match (`default` is then unused) |
 | `digest` | `{ algorithm: md5\|sha1\|sha256, of: Template, encoding?: hex\|hex_upper\|base64\|base64_url, truncate? }` | digest of a rendered template |
 | `ext` | `{ kind, params }` | generator registered in `GeneratorRegistry` by the embedding application |
 
@@ -398,6 +406,7 @@ query) render as empty; a missing persona fact or an unresolvable honeytoken is 
 | `auth.challenge` | the token a token exchange answers with (raw bytes: write `${auth.challenge \| base64}`), or the fresh Digest nonce (already encoded) |
 | `honeytoken.<id>` | honeytoken value (§8.3) |
 | `body.length` | rendered body length (status, headers, trailers only) |
+| `range.first`, `range.last`, `range.total` | the part being served by a body with `range` (§4.3): first and last byte and the length of the whole, in decimal (status, headers, trailers only) |
 | `in.<name>` | caller input (text templates only) |
 | `request_count(scope=session, offset=1, step=1, floor=…)` | `max(floor, offset + step × (n − 1))` in decimal, where n is the number of requests of the scope this one included (§4.2 `request_count`; the first request is n = 1). Arguments are optional `name=value` pairs separated by commas, in any order: `scope` (`session` default, `actor`, `decoy`), `offset` (i64, default 1), `step` (i64, default 1, may be negative), `floor` (i64, default none). No request in texts |
 

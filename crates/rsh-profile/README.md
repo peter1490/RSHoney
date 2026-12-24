@@ -105,6 +105,12 @@ trailers) }`, `Annotations { route_id, source exact|class|degraded, tier, layer,
 - **Request values in templates** (FORMAT.md §6.2): `req.host` is the `Host` as sent,
   `req.host_name` the same without its port; `req.xml.<name>` is the text of the first element
   of that name in the body.
+- **Parts of a body** (FORMAT.md §4.2, §4.3): the `byte_range` condition tells which kind of
+  single range a request asks for, and a body with `range` serves that part, with
+  `${range.first}`, `${range.last}` and `${range.total}` for the headers. `byte_range` is
+  exposed as a function so that a compiler reads a value as the runtime does.
+- **Reflections** (FORMAT.md §5) may be limited to the shapes a capture showed (`only`), with
+  another template written for the rest (`otherwise`).
 - **Persona facts** (`DecoyConfig::facts`): a free JSON tree. The profile names the facts it
   reads (`fact: host.name`, `${fact.product.version_label}`, time sources `{ fact: … }`, a
   `field` condition's `fact: [users.logins]`, matched against the value or list of values);
@@ -124,9 +130,9 @@ trailers) }`, `Annotations { route_id, source exact|class|degraded, tier, layer,
 - Formats checked against references: IMF-fixdate against the RFC 9110 example; RFC 850,
   asctime, RFC 3339, Unix/hex, FILETIME epoch, SHA-1/SHA-256/base64 values against
   independent Python computations (`tests/runtime.rs::remaining_formats_and_filters`).
-- Spellings, the fact-composed header condition, the XML element source, `req.host_name` and
-  reference values are tested on hand-written fixtures; spellings and the XML element also by
-  property tests for hostile input. Which steps and
+- Spellings, the fact-composed header condition, the XML element source, `req.host_name`,
+  byte ranges, limited reflections and reference values are tested on hand-written fixtures;
+  spellings, the XML element and byte ranges also by property tests for hostile input. Which steps and
   values a product needs is learned by the compiler from captures (`crates/rsh-lab/FORMATS.md`).
 - The gate (`tests/gate.rs`, unit tests in `src/gate.rs`) is tested on the fixture: it checks
   what a bundle says about itself. Whether the recorded numbers are true is the word of the

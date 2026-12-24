@@ -1142,7 +1142,7 @@ fn shared<T: PartialEq + Clone>(v: &[T]) -> Option<T> {
 /// A `%` that two hexadecimal digits do not follow.
 const BAD_ESCAPE: &str = r"(?-u)%(?:$|[^0-9A-Fa-f]|[0-9A-Fa-f](?:$|[^0-9A-Fa-f]))";
 
-fn has_bad_escape(path: &[u8]) -> bool {
+pub(crate) fn has_bad_escape(path: &[u8]) -> bool {
     path.iter().enumerate().any(|(i, &b)| {
         b == b'%'
             && !path

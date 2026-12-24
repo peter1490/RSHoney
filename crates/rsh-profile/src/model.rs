@@ -198,6 +198,13 @@ pub(crate) enum CompiledBody {
         pack: usize,
         index: usize,
     },
+    /// A body of which the request names the part to serve.
+    Sliced {
+        inner: Box<CompiledBody>,
+        /// Lower case.
+        header: Vec<u8>,
+        unit: String,
+    },
     /// A body rendered, then content-coded.
     Encoded {
         inner: Box<CompiledBody>,
@@ -534,7 +541,9 @@ pub(crate) fn walk_body(body: &CompiledBody, packs: &[CompiledPack], f: &mut dyn
                 walk_body(&s.body, packs, f);
             }
         }
-        CompiledBody::Encoded { inner, .. } => walk_body(inner, packs, f),
+        CompiledBody::Sliced { inner, .. } | CompiledBody::Encoded { inner, .. } => {
+            walk_body(inner, packs, f);
+        }
         CompiledBody::Empty | CompiledBody::Static(_) => {}
     }
 }

@@ -114,7 +114,7 @@ pub struct ProfileSpec {
     pub canonical: CanonicalSpec,
 }
 
-/// How the reference spells one request target in several ways (FORMAT.md §7.6).
+/// How the reference spells one request target in several ways (FORMAT.md §7.2.1).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CanonicalSpec {
@@ -1182,6 +1182,14 @@ pub struct ReflectSpec {
     /// Value when the part is absent.
     #[serde(default)]
     pub default: ByteLit,
+    /// Reflect the part only when all of it matches this regular expression (over bytes): the
+    /// shapes of a value the reference was seen to write back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only: Option<String>,
+    /// Rendered when the part is absent or `only` rejects it, in place of `default`, and put
+    /// through the same encoders as the part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otherwise: Option<TemplateSource>,
 }
 
 /// Digest algorithm.
@@ -1475,6 +1483,9 @@ pub enum ConditionSpec {
     HeaderOrder(HeaderOrderSpec),
     /// Number of header lines.
     HeaderCount(RangeSpec),
+    /// The first header of a name asks for one part of a body of a given length, in one of the
+    /// kinds listed.
+    ByteRange(ByteRangeSpec),
     Body(BodyCondSpec),
     Field(FieldCondSpec),
     /// Connection is TLS.
@@ -1488,6 +1499,48 @@ pub enum ConditionSpec {
     Auth(AuthCondSpec),
     /// Number of requests so far in a scope, this one included (1 for the first).
     RequestCount(RequestCountSpec),
+}
+
+/// What a `Range`-like value asks of a body ([`crate::byte_range`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RangeAsk {
+    /// `first-last`, both inside the body.
+    Closed,
+    /// `first-last` with `last` past the end.
+    ClosedPastEnd,
+    /// `first-`.
+    Open,
+    /// `-count`, no more than the body.
+    Suffix,
+    /// `-count`, more than the body.
+    SuffixPastStart,
+    /// Nothing of the body is named (`first` past the end, or `-0`).
+    Unsatisfiable,
+}
+
+/// A condition on the part of a body a request asks for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ByteRangeSpec {
+    /// Header name, compared without case.
+    pub header: ByteLit,
+    /// The range unit, written before `=`.
+    pub unit: String,
+    /// Length of the body asked of.
+    pub length: u64,
+    /// The kinds of value that hold.
+    pub asks: Vec<RangeAsk>,
+}
+
+/// The part of a body served in place of the whole.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SliceSpec {
+    /// Header that names the part.
+    pub header: ByteLit,
+    /// The range unit, written before `=`.
+    pub unit: String,
 }
 
 /// A header compared with a value of the decoy.
@@ -1919,6 +1972,11 @@ pub struct BodySpec {
     /// encoder comes from here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encode: Option<ContentCodingSpec>,
+    /// Serve the one part of the body the request asks for; `${range.first}`,
+    /// `${range.last}` and `${range.total}` name it in the status and headers. The whole body
+    /// when the request names no part of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<SliceSpec>,
 }
 
 /// A content coding.

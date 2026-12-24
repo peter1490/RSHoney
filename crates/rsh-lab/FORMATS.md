@@ -513,13 +513,56 @@ resource count once), every captured pair of the class obeys it, and it gives ba
 them. When two captured forms of a resource predict different answers, none is used. It then
 answers the resources captured in one form only, and the class rules of missing paths.
 
-Two more rules of the same kind: a directory asked without its final slash is redirected as
-the captured directories are (at least `min_pairs` of them, contradicted by none; where the
-body writes the path too, that place is filled with the path asked for), and a
-conditional request that quotes the validator a file was sent with (`ETag`, `Last-Modified`)
-gets the answer the captured conditional requests got. Separately, every captured `304` route
-whose members sent exactly what their answer states asks for that value, not for the header's
-mere presence (`header_facts`, rsh-profile FORMAT.md §4.2).
+A request whose `Host` announces a port and gives none (`name:`) is never a resource's plain
+one: its form reads as a name's, and a server may refuse it for itself.
+
+A directory asked without its final slash is redirected as the captured directories are (at
+least `min_pairs` of them, contradicted by none; where the body writes the path too, that place
+is filled with the path asked for). A path is a directory of the site when it was captured as
+one or a file was captured below it, and no captured `GET` or `HEAD` denies it: a 404 or 410
+for the spelling with the slash, or a 403, 404 or 410 without it while the spelling with it
+was never answered with success (an alias or a script mapping serves files below a path that
+does not exist).
+
+**Conditional requests.** A captured request with one of `If-Match`, `If-None-Match`,
+`If-Modified-Since`, `If-Unmodified-Since` beside the plain answer of its resource shows a
+change, by what the header holds: the validator that answer writes (`ETag`, `Last-Modified`),
+`*`, or another value (entity tags only). It is learned over at least `min_pairs` different
+resources sent with 200 and the validator, and given to every such resource, in the captured
+form and the forms of the same method, version, expectation and body that no capture
+contradicts and whose plain answer has no header that the captured plain answers lacked (a
+change learned with `Connection: close` is not guessed onto an answer with `Keep-Alive`).
+A request that closes the connection says nothing about what the change does to one that would
+persist: where the same conditional was also captured on a persistent connection, those changes
+are carried first, and no change is carried there that leaves the connection otherwise (nginx
+closes after its `412` although the header says `keep-alive`). Where it was never captured on
+one, the connection of the plain answer is kept, which is an assumption. Parts are not checked
+this way. Separately, every captured `304` route whose members sent exactly what their
+answer states asks for that value, not for the header's mere presence (`header_facts`,
+rsh-profile FORMAT.md §4.2).
+
+**Parts.** A captured `206` or `416` route answers only the `Range` values its members sent. A
+captured single range of a resource sent whole (200, a `Content-Length`) is read, from the
+captured bytes, as the plain answer with the named bytes served and `Content-Range` and
+`Content-Length` written by the engine, or, past the end, as another page (whose
+`Content-Range`, if it has one, names the resource's length). The change is learned per kind of
+value (`byte_range`, rsh-profile FORMAT.md §4.2) and per class of resource, over at least
+`min_pairs` different resources, and given to every resource of the class whose body holds
+nothing generated: the length of a generated body is the persona's (`GET` only; a request that
+is also conditional is left to the other routes).
+
+**A method that ignores the path.** When every captured path answers a method other than `GET`
+and `HEAD` alike, and one form was asked of a path the site has and of one it does not, that
+answer is given to any path (a validated class rule behind every other route). A surface that
+was not asked enough to show it takes the other surface's rule when every answer it did give is
+that rule's answer.
+
+**Surfaces.** A class rule captured on one surface only, whose counterpart on the other
+surface answers the same requests with another page of the same status (a footer naming the
+port), is held to its surface, and missing paths of the other surface are derived from that
+surface's own rules. When one surface was never asked for a missing path with a query and a
+rule of the other takes any query with exactly the page its rule without one gives, the query
+changes nothing: the first surface's rules without a query also answer with one.
 
 A derived route has `tier: derived` in the compile report and `derived: {rule, pairs}` in its
 provenance, naming the captured pairs that show the change. Its spans may come from several
@@ -530,15 +573,17 @@ derive:
   enabled: true        # needs forms.enabled
   min_pairs: 2         # different resources that must show a change
   directories: true    # redirect a directory asked without its slash
-  conditional: true    # answer a request that quotes the validator
+  conditional: true    # conditional requests and parts (Range)
   canonical: true      # learn the spellings the reference treats as one
 ```
 
 `compile.json` carries `derivation`: `routes`, `derived` (by axis), `refused` (by reason),
 `notes`, and `held_out`: leave-one-out over the compiled sets, holding out each captured
 (resource, form) answer in turn and deriving it from the rest, counted as `correct`, `wrong`
-or `refused` per axis. It measures the rules against the corpus they were learned from, not
-against requests of another shape.
+or `refused` per axis (changes of form, and each captured directory redirect from the other
+directories). Holding out a path leaves out all its queries. It measures the rules against the
+corpus they were learned from, not against requests of another shape, and does not hold out
+conditional requests, parts, class rules of missing paths, methods on any path or spellings.
 
 ### Spellings (`canonical` of the profile)
 
@@ -553,13 +598,15 @@ rsh-profile FORMAT.md §7.2.1.
 ### Answers that name the `Host`
 
 A `Location` of exactly `scheme://<Host><path>/` (with the query) may name the `Host` sent.
+Only the shapes of host a capture showed written back are echoed (lower-casing, a port,
+brackets); a value of another shape gets the persona's server name (`reflect.only` and
+`otherwise`, rsh-profile FORMAT.md §5), and hosts written back in different ways refuse the
+echo.
 Redirects with the same status and header names are one code path (a server's own directory
 redirect and an application's redirect to its configured address answer with different
 headers). The place, and the same text in the body, are compiled as `req.host` when at least
 two different `Host` values are named back in one code path and none of its redirects names
-anything else. A `Host` with a port is written as sent; no captured redirect had one. In a
-manual comparison with the references (not part of any test), Apache 2.4.72 kept the port in
-the `Location` and nginx 1.30.9 dropped it.
+anything else.
 
 A body may also write the host without its port (an error page's footer). A place is the up to
 10 bytes before and 6 after it on the same line. It is compiled as `req.host_name` when at

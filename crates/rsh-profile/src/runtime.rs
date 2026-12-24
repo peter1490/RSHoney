@@ -34,6 +34,7 @@ use crate::plan::{
     MissReason, Outcome, PlannedHeader, PlannedMessage, ResponsePlan, ResponseSource, StateChange,
     VulnAnnotation, parse_status_code,
 };
+use crate::range::byte_range;
 use crate::render::{
     AuthSummary, RenderCarry, RenderCtx, RenderEnv, ScopeIds, StateTtls, fact_is_scalar,
 };
@@ -2984,6 +2985,35 @@ impl Runtime {
                     });
                 }
                 self.render_body(&s.body, rctx)
+            }
+            CompiledBody::Sliced {
+                inner,
+                header,
+                unit,
+            } => {
+                let whole = self.render_body(inner, rctx)?;
+                let total = u64::try_from(whole.len()).unwrap_or(u64::MAX);
+                let part = rctx
+                    .req
+                    .and_then(|r| {
+                        r.view
+                            .headers
+                            .iter()
+                            .find(|(n, _)| n.eq_ignore_ascii_case(header))
+                    })
+                    .and_then(|(_, v)| byte_range(v.trim_ascii(), unit, total))
+                    .and_then(|(_, part)| part);
+                let Some((first, last)) = part else {
+                    return Ok(whole);
+                };
+                let (Ok(from), Ok(to)) = (usize::try_from(first), usize::try_from(last)) else {
+                    return Ok(whole);
+                };
+                if from > to || to >= whole.len() {
+                    return Ok(whole);
+                }
+                rctx.range = Some((first, last, total));
+                Ok(whole.slice(from..=to))
             }
             CompiledBody::Encoded { inner, coding } => {
                 let raw = self.render_body(inner, rctx)?;

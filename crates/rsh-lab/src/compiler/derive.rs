@@ -15,14 +15,16 @@
 //! What is measured: [`DerivationReport::held_out`] holds out every captured (resource, form)
 //! answer in turn, derives it from the others and compares.
 
+mod ranges;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use indexmap::IndexMap;
 use rsh_profile::spec::{
     BeforeBodySpec, BodyFate, BodySpec, BytesMatchSpec, ClassMatchSpec, ConditionSpec,
-    ConnectionSpec, FramingSpec, HeaderSpec, LineEndingSpec, MatchSpec, ResponseSpec, RouteSpec,
-    SpliceSpec, VariableSpec,
+    ConnectionSpec, FramingSpec, HeaderCondSpec, HeaderSpec, LineEndingSpec, MatchSpec,
+    OccurrenceSpec, ResponseSpec, RouteSpec, SpliceSpec, ValuePieceSpec, VariableSpec,
 };
 use rsh_profile::{ByteLit, FormSpec, HostForm, TemplateSource};
 use serde::{Deserialize, Serialize};
@@ -31,6 +33,8 @@ use crate::compiler::canonical::{self, Spelled};
 use crate::compiler::config::{CompilerConfig, DeriveConfig};
 use crate::compiler::emit::{BlobOut, Emitted, Span};
 use crate::compiler::forms;
+use crate::compiler::general;
+use crate::compiler::generate::split_target;
 use crate::compiler::plan::{Cand, KeyPlan, ProbeIr};
 use crate::compiler::provenance::{self, Derivation, RouteProvenance, RunRef, SpanKind, WireSpan};
 use crate::compiler::validators;
@@ -336,7 +340,6 @@ impl Variant {
         self.headers.iter().filter(|h| h.name == name).nth(nth)
     }
 
-    /// Value of the first header `name`, when nothing in it is generated.
     /// The condition that request header `request` holds what this answer writes in header
     /// `validator`, when that is literals and persona facts.
     fn quoted(&self, request: &[u8], validator: &[u8]) -> Option<ConditionSpec> {
@@ -347,6 +350,18 @@ impl Variant {
         let (_, value) = text.split_once(':')?;
         let pieces = validators::pieces(value.trim(), &self.vars)?;
         validators::value_condition(std::str::from_utf8(request).ok()?, &pieces, false)
+    }
+
+    /// The condition that header `request` is a list one item of which is what this answer
+    /// writes in header `validator`.
+    fn quoted_in_list(&self, request: &[u8], validator: &[u8]) -> Option<ConditionSpec> {
+        let line = self.header(validator, 0)?;
+        let TemplateSource::Text(text) = &line.spec else {
+            return None;
+        };
+        let (_, value) = text.split_once(':')?;
+        let pieces = validators::pieces(value.trim(), &self.vars)?;
+        validators::value_condition(std::str::from_utf8(request).ok()?, &pieces, true)
     }
 
     fn body_canon(&self) -> &str {
@@ -676,12 +691,39 @@ struct Point {
     latency: Option<String>,
 }
 
-/// A conditional request: `header` quotes the value the plain answer sent in `validator`.
+/// How the header of a conditional request relates to the validator of the plain answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Asked {
+    /// It quotes what the answer writes in the validator.
+    Quotes,
+    /// It is `*`.
+    Any,
+    /// It holds something else (entity tags only: dates are compared by order, not equality).
+    Other,
+}
+
+/// The conditional headers that are derived, the validator each is compared with, and whether
+/// that comparison is one of equality.
+const COMPARED: [(&[u8], &[u8], bool); 4] = [
+    (b"if-match", b"etag", true),
+    (b"if-none-match", b"etag", true),
+    (b"if-modified-since", b"last-modified", false),
+    (b"if-unmodified-since", b"last-modified", false),
+];
+
+/// The validator a conditional header is compared with.
+fn compared(header: &[u8]) -> Option<(&'static [u8], bool)> {
+    COMPARED
+        .iter()
+        .find(|(h, _, _)| *h == header)
+        .map(|(_, validator, equality)| (*validator, *equality))
+}
+
+/// A captured conditional request and its answer.
 #[derive(Clone, Debug)]
 struct Conditional {
     header: Vec<u8>,
-    /// Response header the value comes from.
-    validator: Vec<u8>,
+    asked: Asked,
     point: Point,
 }
 
@@ -692,6 +734,8 @@ struct Cell {
     ambiguous: bool,
     /// Headers of conditional requests captured in this form.
     conditional: Vec<Conditional>,
+    /// Requests for a part, captured in this form.
+    ranged: Vec<ranges::Ranged>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -706,7 +750,7 @@ type Surfaces = BTreeMap<bool, BTreeMap<Vec<u8>, Resource>>;
 
 /// The class of resource an answer to `target` shows.
 fn class_of(v: &Variant, target: &[u8]) -> Option<String> {
-    let code: u16 = v.status.canon.split(' ').nth(1)?.parse().ok()?;
+    let code = status_code(v)?;
     let class = match code {
         304 => return None,
         300..=399 => "redirect",
@@ -815,8 +859,9 @@ fn learn_rule(
     cfg: &DeriveConfig,
 ) -> Result<Rule, String> {
     let mut pairs: Vec<(&Point, &Point)> = Vec::new();
+    let path = |t: &[u8]| t.split(|&c| c == b'?').next().unwrap_or_default().to_vec();
     for (target, r) in resources {
-        if excluded == Some(target.as_slice())
+        if excluded.is_some_and(|e| path(e) == path(target))
             || classes.get(target).map(String::as_str) != Some(class)
         {
             continue;
@@ -967,7 +1012,7 @@ type Sent = (bool, Vec<u8>, Form, Vec<(Vec<u8>, Vec<u8>)>, Point);
 
 /// The resources of the live candidates, by surface, and every plain captured answer by the
 /// target it was asked with.
-fn collect(input: &Input<'_>) -> (Surfaces, Vec<Spelled>) {
+fn collect(input: &Input<'_>) -> (Surfaces, Vec<Spelled>, Vec<Unknown>) {
     // Which headers clients commonly send, and which requests are plain.
     let mut targets_of: HashMap<Vec<u8>, HashSet<Vec<u8>>> = HashMap::new();
     for &ci in input.live {
@@ -987,6 +1032,7 @@ fn collect(input: &Input<'_>) -> (Surfaces, Vec<Spelled>) {
     let common = |n: &[u8]| targets_of.get(n).is_some_and(|t| t.len() >= COMMON_TARGETS);
 
     let mut spellings: Vec<Spelled> = Vec::new();
+    let mut unknown: Vec<Unknown> = Vec::new();
     let mut surfaces: Surfaces = BTreeMap::new();
     // Every captured request occupies its form, compiled or not: a form that was captured is
     // never answered by derivation.
@@ -1059,7 +1105,14 @@ fn collect(input: &Input<'_>) -> (Surfaces, Vec<Spelled>) {
             })
             .map(|(n, v)| (n.to_ascii_lowercase(), v.to_vec()))
             .collect();
-        let plain = special.is_empty() && e.view.anomalies.iter().all(|a| a == "missing-host");
+        // A request whose `Host` may be refused for itself is not evidence about its target.
+        let plain = special.is_empty()
+            && e.view.anomalies.iter().all(|a| a == "missing-host")
+            && e.view
+                .headers
+                .iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case(b"host"))
+                .all(|(_, v)| plain_host(v));
         if plain
             && c.exchange == 0
             && let Some(v) = &variant
@@ -1084,6 +1137,31 @@ fn collect(input: &Input<'_>) -> (Surfaces, Vec<Spelled>) {
             });
         }
         let Some((method, target)) = keyed else {
+            // A path the probe draws anew in every run names nothing the site has.
+            if plain
+                && c.exchange == 0
+                && let Some(variant) = variant
+                && let KeyPlan::Param {
+                    method,
+                    path,
+                    query: None,
+                    blind_query: false,
+                    ..
+                } = &c.key
+                && drawn_segment(path)
+            {
+                unknown.push(Unknown {
+                    surface,
+                    form: (method.clone(), form),
+                    point: Point {
+                        variant,
+                        probe: c.probe,
+                        exchange: c.exchange,
+                        matcher: c.key.matcher().0,
+                        latency: input.latency.get(&(c.probe, c.exchange)).cloned().flatten(),
+                    },
+                });
+            }
             continue;
         };
         let key: Form = (method, form);
@@ -1125,9 +1203,25 @@ fn collect(input: &Input<'_>) -> (Surfaces, Vec<Spelled>) {
             conditional.push((surface, target, key, special, point));
         }
     }
-    // Conditional requests that quote a validator of the plain answer.
+    // Conditional requests, by what they hold of the plain answer's validator.
     for (surface, target, form, special, point) in conditional {
         let [(header, value)] = special.as_slice() else {
+            continue;
+        };
+        if header == b"range" {
+            if let Some(cell) = surfaces
+                .get_mut(&surface)
+                .and_then(|s| s.get_mut(&target))
+                .and_then(|r| r.cells.get_mut(&form))
+            {
+                cell.ranged.push(ranges::Ranged {
+                    value: value.clone(),
+                    point,
+                });
+            }
+            continue;
+        }
+        let Some((validator, equality)) = compared(header) else {
             continue;
         };
         let Some(cell) = surfaces
@@ -1137,23 +1231,55 @@ fn collect(input: &Input<'_>) -> (Surfaces, Vec<Spelled>) {
         else {
             continue;
         };
-        let Some(plain) = &cell.plain else {
+        let Some(sent) = cell.plain.as_ref().and_then(|plain| {
+            input
+                .probes
+                .get(plain.probe)
+                .and_then(|p| validators::captured_header(p, plain.exchange, validator))
+                .filter(|v| !v.is_empty())
+        }) else {
             continue;
         };
-        let validator = [&b"etag"[..], b"last-modified"].into_iter().find(|v| {
-            input.probes.get(plain.probe).is_some_and(|p| {
-                validators::captured_header(p, plain.exchange, v) == Some(value.as_slice())
-            })
+        let asked = if value.as_slice() == sent {
+            Asked::Quotes
+        } else if !equality {
+            continue;
+        } else if value.as_slice() == b"*" {
+            Asked::Any
+        } else if crate::util::find(value, sent).is_some() {
+            // A list or a weak tag that holds the validator: neither it nor another value.
+            continue;
+        } else {
+            Asked::Other
+        };
+        cell.conditional.push(Conditional {
+            header: header.clone(),
+            asked,
+            point,
         });
-        if let Some(v) = validator {
-            cell.conditional.push(Conditional {
-                header: header.clone(),
-                validator: v.to_vec(),
-                point,
-            });
-        }
     }
-    (surfaces, spellings)
+    (surfaces, spellings, unknown)
+}
+
+/// Whether a `Host` value leaves no port announced and not given (`name:`). Its form reads as a
+/// name's (rsh-profile's host forms allow an empty port), yet a server may refuse it, which says
+/// nothing about the target.
+fn plain_host(value: &[u8]) -> bool {
+    !value.trim_ascii().ends_with(b":")
+}
+
+/// A captured answer to a path the site cannot have.
+struct Unknown {
+    surface: bool,
+    form: Form,
+    point: Point,
+}
+
+/// Whether `path` is one segment, all of it drawn.
+fn drawn_segment(path: &str) -> bool {
+    path.strip_prefix("/{")
+        .and_then(|p| p.strip_suffix('}'))
+        .is_some_and(|name| !name.is_empty() && !name.contains(['/', '{']))
 }
 
 fn exchange<'a>(
@@ -1389,10 +1515,11 @@ fn bump(map: &mut BTreeMap<String, usize>, key: &str) {
 }
 
 /// The directories captured resources show: asked with their slash and answered, or holding a
-/// file.
+/// file, and contradicted by no captured answer on either surface.
 fn directories(
     resources: &BTreeMap<Vec<u8>, Resource>,
     classes: &HashMap<Vec<u8>, String>,
+    surfaces: &Surfaces,
 ) -> BTreeSet<Vec<u8>> {
     let mut out = BTreeSet::new();
     for target in resources.keys() {
@@ -1414,7 +1541,39 @@ fn directories(
             }
         }
     }
+    out.retain(|d| !denied(surfaces, d));
     out
+}
+
+/// Whether a captured `GET` or `HEAD` shows that there is no directory at `d` (which ends with
+/// `/`): the reference says it has nothing there, or nothing at the spelling without the slash
+/// while the spelling with it was never answered with success. A file below a path does not
+/// make the path a directory of the site: an alias or a script mapping serves it all the same.
+fn denied(surfaces: &Surfaces, d: &[u8]) -> bool {
+    let codes = |target: &[u8]| -> BTreeSet<u16> {
+        surfaces
+            .values()
+            .filter_map(|r| r.get(target))
+            .flat_map(|r| &r.cells)
+            .filter(|((method, _), _)| method == b"GET" || method == b"HEAD")
+            .filter_map(|(_, c)| c.plain.as_ref())
+            .filter_map(|p| status_code(&p.variant))
+            .collect()
+    };
+    let with = codes(d);
+    if with.contains(&404) || with.contains(&410) {
+        return true;
+    }
+    let Some(without) = d.strip_suffix(b"/") else {
+        return false;
+    };
+    !with.iter().any(|c| (200..300).contains(c))
+        && codes(without).iter().any(|c| matches!(c, 403 | 404 | 410))
+}
+
+/// The status code an answer shows.
+fn status_code(v: &Variant) -> Option<u16> {
+    v.status.canon.split(' ').nth(1)?.parse().ok()
 }
 
 /// A path a directory rule may write into a header as it stands.
@@ -1686,6 +1845,34 @@ fn redirect_to(rule: &DirRule, rx: &[u8], path: &[u8], var: &str) -> Option<Vari
     Some(v)
 }
 
+/// A redirect of directory `q` with its own path taken out: what `header`, the `Location`,
+/// writes around it, and everything else.
+fn redirect_shape(
+    v: &Variant,
+    q: &[u8],
+    header: usize,
+) -> Option<(String, String, String, Vec<u8>)> {
+    let needle = format!("{}/", std::str::from_utf8(q).ok()?);
+    let line = v.headers.get(header)?;
+    let at = line.canon.rfind(&needle)?;
+    let before = line.canon.get(..at)?.to_owned();
+    let after = line.canon.get(at.checked_add(q.len())?..)?.to_owned();
+    let mut rest = v.clone();
+    rest.headers.remove(header);
+    let body = if rest.send_body {
+        body_written(&rest)?
+    } else {
+        Vec::new()
+    };
+    rest.body = None;
+    Some((
+        before,
+        after,
+        rest.meaning(),
+        replace_bytes(&body, needle.as_bytes(), b"\x01/"),
+    ))
+}
+
 /// The directory redirect in form `form`, shown by at least the minimum of captured
 /// directories and contradicted by none.
 fn dir_rule(
@@ -1725,45 +1912,19 @@ fn dir_rule(
         return Err("fewer than two captured directories were redirected in this form".into());
     }
     let (q0, p0) = shown.first().ok_or("no redirect")?;
-    let written = |v: &Variant, q: &[u8], k: usize| -> Option<(String, String)> {
-        let line = v.headers.get(k)?;
-        let needle = format!("{}/", std::str::from_utf8(q).ok()?);
-        let at = line.canon.rfind(&needle)?;
-        Some((
-            line.canon.get(..at)?.to_owned(),
-            line.canon.get(at.checked_add(q.len())?..)?.to_owned(),
-        ))
-    };
     let header = p0
         .variant
         .headers
         .iter()
         .position(|h| h.name == b"location")
         .ok_or("the redirect names no Location")?;
-    let around = written(&p0.variant, q0, header).ok_or("the Location does not name the path")?;
-    // Everything but the `Location`, the directory's own path read as one place.
-    let rest = |v: &Variant, q: &[u8]| -> Option<(String, Vec<u8>)> {
-        let mut w = v.clone();
-        if header < w.headers.len() {
-            w.headers.remove(header);
-        }
-        let body = if w.send_body {
-            body_written(&w)?
-        } else {
-            Vec::new()
-        };
-        w.body = None;
-        let needle = format!("{}/", std::str::from_utf8(q).ok()?);
-        Some((
-            w.meaning(),
-            replace_bytes(&body, needle.as_bytes(), b"\x01/"),
-        ))
-    };
-    let base = rest(&p0.variant, q0);
+    let base = redirect_shape(&p0.variant, q0, header);
+    if base.is_none() {
+        return Err("the Location does not name the path".into());
+    }
     for (q, p) in &shown {
         if p.variant.headers.iter().position(|h| h.name == b"location") != Some(header)
-            || written(&p.variant, q, header).as_ref() != Some(&around)
-            || rest(&p.variant, q) != base
+            || redirect_shape(&p.variant, q, header) != base
         {
             return Err("the captured directory redirects differ in more than the path".into());
         }
@@ -1786,7 +1947,7 @@ pub(crate) fn derive(input: &Input<'_>) -> Derived {
     if !cfg.enabled || !input.cfg.forms.enabled {
         return out;
     }
-    let (surfaces, spellings) = collect(input);
+    let (surfaces, spellings, unknown) = collect(input);
     if cfg.canonical {
         let learned = canonical::learn(&spellings);
         out.canonical = learned.spec;
@@ -1795,6 +1956,18 @@ pub(crate) fn derive(input: &Input<'_>) -> Derived {
     let two_surfaces = surfaces.len() > 1;
     let answered = Answered::of(input.routes);
     let mut pending: Vec<Pending> = Vec::new();
+    let mut methods: Vec<MethodSeen> = Vec::new();
+    if cfg.conditional {
+        derive_conditional(&surfaces, &answered, cfg, &mut pending, &mut out.report);
+        ranges::derive(
+            input,
+            &surfaces,
+            &answered,
+            cfg,
+            &mut pending,
+            &mut out.report,
+        );
+    }
     for (&surface, captured) in &surfaces {
         let mut resources = captured.clone();
         for (t, r) in &mut resources {
@@ -1817,7 +1990,7 @@ pub(crate) fn derive(input: &Input<'_>) -> Derived {
         // Directories asked without their slash.
         let mut synthetic: BTreeMap<Vec<u8>, Resource> = BTreeMap::new();
         if cfg.directories {
-            let dirs = directories(&resources, &classes);
+            let dirs = directories(&resources, &classes, &surfaces);
             let mut n = 0usize;
             let mut shown: BTreeSet<String> = BTreeSet::new();
             for form in &forms {
@@ -1981,19 +2154,6 @@ pub(crate) fn derive(input: &Input<'_>) -> Derived {
             }
         }
 
-        // Conditional requests.
-        if cfg.conditional {
-            derive_conditional(
-                &resources,
-                &classes,
-                &answered,
-                surface,
-                cfg,
-                &mut pending,
-                &mut out.report,
-            );
-        }
-
         // Class rules of missing paths and of other families.
         let existing: BTreeSet<Vec<u8>> = surfaces
             .values()
@@ -2012,8 +2172,25 @@ pub(crate) fn derive(input: &Input<'_>) -> Derived {
             &mut pending,
             &mut out.report,
         );
+        if two_surfaces {
+            derive_queries(input, surface, &existing, &mut pending, &mut out.report);
+        }
+
+        methods.extend(methods_seen(input, surface, &resources, &classes, &unknown));
 
         held_out(&resources, cfg, &mut out.report);
+        if cfg.directories {
+            held_out_directories(&resources, &classes, &surfaces, cfg, &mut out.report);
+        }
+    }
+    derive_methods(&methods, &mut pending, &mut out.report);
+    if !surfaces.is_empty() {
+        out.report.notes.push(
+            "held out measures changes of form and directory redirects only: conditional \
+             requests, parts, class rules of missing paths, methods on any path and spellings \
+             are not held out"
+                .into(),
+        );
     }
     out.routes = assemble(input, pending, two_surfaces);
     out.report.routes = out.routes.len();
@@ -2023,40 +2200,123 @@ pub(crate) fn derive(input: &Input<'_>) -> Derived {
 /// A target, its answer and its answer to the conditional request.
 type Shown<'a> = (&'a [u8], &'a Point, &'a Point);
 
+/// Whether the plain answer is of a resource that a conditional request can be about: it sent
+/// the whole of it (200) with the validator.
+fn has_validator(plain: &Point, validator: &[u8]) -> bool {
+    status_code(&plain.variant) == Some(200) && plain.variant.header(validator, 0).is_some()
+}
+
+/// The condition of a derived conditional route: what a request of `asked` sends in `header`.
+fn conditional_when(plain: &Point, header: &[u8], asked: Asked) -> Option<ConditionSpec> {
+    let (validator, _) = compared(header)?;
+    let name = std::str::from_utf8(header).ok()?;
+    let any = || {
+        validators::value_condition(
+            name,
+            &[ValuePieceSpec::Literal(ByteLit(b"*".to_vec()))],
+            false,
+        )
+    };
+    match asked {
+        Asked::Quotes => plain.variant.quoted(header, validator),
+        Asked::Any => any(),
+        Asked::Other => Some(ConditionSpec::All(vec![
+            ConditionSpec::Header(HeaderCondSpec {
+                name: ByteLit(header.to_vec()),
+                name_case_sensitive: false,
+                present: Some(true),
+                value: None,
+                occurrence: OccurrenceSpec::First,
+                count: None,
+            }),
+            ConditionSpec::Not(Box::new(any()?)),
+            // Nor the tag itself, alone or in a list.
+            ConditionSpec::Not(Box::new(plain.variant.quoted_in_list(header, validator)?)),
+            ConditionSpec::Not(Box::new(plain.variant.quoted(header, validator)?)),
+        ])),
+    }
+}
+
+/// The words of a conditional request.
+fn asked_words(header: &[u8], asked: Asked) -> String {
+    let what = match asked {
+        Asked::Quotes => "quoting the validator",
+        Asked::Any => "holding `*`",
+        Asked::Other => "holding another tag",
+    };
+    format!("{} {what}", String::from_utf8_lossy(header))
+}
+
+/// The answers of conditional requests, for every resource that sends the validator.
+///
+/// What a conditional request changes is learned from resources asked both ways, in one form and
+/// on either surface; it is applied to the plain answers of the same method and version in every
+/// `Connection` and `Host` form, unless a captured conditional request of that form answers
+/// otherwise.
 fn derive_conditional(
-    resources: &BTreeMap<Vec<u8>, Resource>,
-    classes: &HashMap<Vec<u8>, String>,
+    surfaces: &Surfaces,
     answered: &Answered,
-    surface: bool,
     cfg: &DeriveConfig,
     pending: &mut Vec<Pending>,
     report: &mut DerivationReport,
 ) {
-    // (header, validator, form) -> pairs (plain, conditional) with their resource.
-    type Key = (Vec<u8>, Vec<u8>, Form);
+    // (header, what it holds, form) -> pairs (plain, conditional) with their resource.
+    type Key = (Vec<u8>, Asked, Form);
     let mut shown: BTreeMap<Key, Vec<Shown<'_>>> = BTreeMap::new();
-    for (target, r) in resources {
-        if !classes.get(target).is_some_and(|c| c.starts_with("file")) {
-            continue;
-        }
-        for (form, cell) in &r.cells {
-            let Some(plain) = &cell.plain else {
-                continue;
-            };
-            for c in &cell.conditional {
-                shown
-                    .entry((c.header.clone(), c.validator.clone(), form.clone()))
-                    .or_default()
-                    .push((target.as_slice(), plain, &c.point));
+    for resources in surfaces.values() {
+        for (target, r) in resources {
+            for (form, cell) in &r.cells {
+                if form.0 != b"GET" && form.0 != b"HEAD" {
+                    continue;
+                }
+                let Some(plain) = &cell.plain else {
+                    continue;
+                };
+                for c in &cell.conditional {
+                    let Some((validator, _)) = compared(&c.header) else {
+                        continue;
+                    };
+                    if !has_validator(plain, validator) {
+                        continue;
+                    }
+                    shown
+                        .entry((c.header.clone(), c.asked, form.clone()))
+                        .or_default()
+                        .push((target.as_slice(), plain, &c.point));
+                }
             }
         }
     }
-    for ((header, validator, form), pairs) in shown {
+    // (surface, target, form, header, asked) already derived.
+    type Done = (bool, Vec<u8>, Form, Vec<u8>, Asked);
+    let mut done: BTreeSet<Done> = BTreeSet::new();
+    // What a change does to a connection that would persist is only seen where it was asked
+    // on one; a request that closes the connection says nothing about it.
+    let persists = |v: &Variant| v.connection == ConnectionSpec::KeepAlive;
+    let persisted = |header: &[u8], asked: Asked, form: &Form| -> Vec<&ConnectionSpec> {
+        shown
+            .iter()
+            .filter(|((h, a, f), _)| {
+                h == header && *a == asked && f.0 == form.0 && f.1.version == form.1.version
+            })
+            .flat_map(|(_, pairs)| pairs)
+            .filter(|(_, a, _)| persists(&a.variant))
+            .map(|(_, _, b)| &b.variant.connection)
+            .collect()
+    };
+    // The changes that were seen on such a connection first: their answers are the ones to
+    // carry to the other forms in which the connection persists.
+    let mut ordered_keys: Vec<(&Key, &Vec<Shown<'_>>)> = shown.iter().collect();
+    ordered_keys.sort_by_key(|(_, pairs)| !pairs.iter().any(|(_, a, _)| persists(&a.variant)));
+    for ((header, asked, form), pairs) in ordered_keys {
+        let (header, asked) = (header.as_slice(), *asked);
+        let Some((validator, _)) = compared(header) else {
+            continue;
+        };
         let name = format!(
-            "conditional {} quoting {} ({})",
-            String::from_utf8_lossy(&header),
-            String::from_utf8_lossy(&validator),
-            form_words(&form)
+            "conditional {} ({})",
+            asked_words(header, asked),
+            form_words(form)
         );
         let distinct: BTreeSet<&[u8]> = pairs
             .iter()
@@ -2068,7 +2328,7 @@ fn derive_conditional(
             .map(|(_, a, b)| (&a.variant, &b.variant))
             .collect();
         let delta = if distinct.len() < cfg.min_pairs.max(1) {
-            Err("fewer than two different files were asked conditionally".to_owned())
+            Err("fewer than two different resources were asked conditionally".to_owned())
         } else {
             Delta::learn(&variants)
         };
@@ -2092,55 +2352,117 @@ fn derive_conditional(
                 .push(format!("{name}: refused: the change does not give back its pairs"));
             continue;
         }
-        // The same answer for a request that quotes the validator is no change.
+        // The same answer for such a request is no change.
         if variants.iter().all(|(a, b)| a.meaning() == b.meaning()) {
             continue;
         }
+        // The other forms of the method and version the change is carried to, unless a
+        // captured request of such a form was answered otherwise.
+        let carried: BTreeSet<&Form> = surfaces
+            .values()
+            .flat_map(|s| s.values())
+            .flat_map(|r| r.cells.keys())
+            .filter(|f| {
+                f.0 == form.0
+                    && f.1.version == form.1.version
+                    && f.1.expect == form.1.expect
+                    && f.1.body == form.1.body
+                    && matches!(f.1.host, HostForm::Name | HostForm::Address)
+            })
+            .filter(|f| {
+                *f == form
+                    || shown
+                        .get(&(header.to_vec(), asked, (*f).clone()))
+                        .is_none_or(|other| {
+                            other.iter().all(|(_, a, b)| {
+                                matches!(delta.apply(&a.variant, &provider.variant),
+                                Ok(v) if v.meaning() == b.variant.meaning())
+                            })
+                        })
+            })
+            .collect();
+        // The captured form first: it needs no carrying.
+        let mut ordered: Vec<&Form> = carried.into_iter().collect();
+        ordered.sort_by_key(|f| (*f != form, (*f).clone()));
         let mut count = 0usize;
-        for (target, r) in resources {
-            if !r.routed || !classes.get(target).is_some_and(|c| c.starts_with("file")) {
-                continue;
+        let mut contradicted = 0usize;
+        for (&surface, resources) in surfaces {
+            for (target, r) in resources {
+                if !answered.targets.contains(target) {
+                    continue;
+                }
+                for &to in &ordered {
+                    let Some(cell) = r.cells.get(to) else {
+                        continue;
+                    };
+                    let Some(plain) = &cell.plain else {
+                        continue;
+                    };
+                    // A captured request covers what it was asked with: the validator or `*`
+                    // as such, but of the other tags only the one sent.
+                    if !has_validator(plain, validator)
+                        || (asked != Asked::Other
+                            && cell
+                                .conditional
+                                .iter()
+                                .any(|c| c.header == header && c.asked == asked))
+                        || done.contains(&(
+                            surface,
+                            target.clone(),
+                            to.clone(),
+                            header.to_vec(),
+                            asked,
+                        ))
+                    {
+                        continue;
+                    }
+                    let Some(cond) = conditional_when(plain, header, asked) else {
+                        continue;
+                    };
+                    let Ok(variant) = delta.apply(&plain.variant, &provider.variant) else {
+                        continue;
+                    };
+                    if persists(&plain.variant)
+                        && persisted(header, asked, to)
+                            .iter()
+                            .any(|&seen| *seen != variant.connection)
+                    {
+                        contradicted = contradicted.saturating_add(1);
+                        continue;
+                    }
+                    done.insert((surface, target.clone(), to.clone(), header.to_vec(), asked));
+                    let priority = answered.top_priority(&to.0, target).saturating_add(1);
+                    count = count.saturating_add(1);
+                    bump(&mut report.derived, "conditional");
+                    pending.push(Pending {
+                        matcher: plain.matcher.clone(),
+                        when: vec![cond],
+                        priority,
+                        form: to.1.clone(),
+                        surface,
+                        variant,
+                        latency: plain.latency.clone(),
+                        source: (plain.probe, plain.exchange),
+                        rule: name.clone(),
+                        pairs: pairs
+                            .iter()
+                            .map(|(_, a, b)| ((a.probe, a.exchange), (b.probe, b.exchange)))
+                            .collect(),
+                        interim_from: Vec::new(),
+                        class_rule: false,
+                    });
+                }
             }
-            let Some(cell) = r.cells.get(&form) else {
-                continue;
-            };
-            let Some(plain) = &cell.plain else {
-                continue;
-            };
-            if cell.conditional.iter().any(|c| c.header == header) {
-                continue;
-            }
-            // The request quotes what the plain answer writes in the validator.
-            let Some(cond) = plain.variant.quoted(&header, &validator) else {
-                continue;
-            };
-            let Ok(variant) = delta.apply(&plain.variant, &provider.variant) else {
-                continue;
-            };
-            let priority = answered.top_priority(&form.0, target).saturating_add(1);
-            count = count.saturating_add(1);
-            bump(&mut report.derived, "conditional");
-            pending.push(Pending {
-                matcher: plain.matcher.clone(),
-                when: vec![cond],
-                priority,
-                form: form.1.clone(),
-                surface,
-                variant,
-                latency: plain.latency.clone(),
-                source: (plain.probe, plain.exchange),
-                rule: name.clone(),
-                pairs: pairs
-                    .iter()
-                    .map(|(_, a, b)| ((a.probe, a.exchange), (b.probe, b.exchange)))
-                    .collect(),
-                interim_from: Vec::new(),
-                class_rule: false,
-            });
         }
         report
             .notes
-            .push(format!("{name}: {count} more file(s) answer it"));
+            .push(format!("{name}: {count} more answer(s) derived"));
+        if contradicted > 0 {
+            report.notes.push(format!(
+                "{name}: {contradicted} answer(s) refused: asked on a persistent connection, \
+                 the change left it otherwise"
+            ));
+        }
     }
 }
 
@@ -2178,7 +2500,10 @@ fn derive_classes(
     // its forms.
     let mut claimed: Vec<(Option<Vec<u8>>, String, Vec<FormSpec>)> = Vec::new();
     for r in input.routes {
-        if matches!(r.matcher, MatchSpec::Class(_)) {
+        // A rule of the other surface claims nothing here.
+        if matches!(r.matcher, MatchSpec::Class(_))
+            && surface_condition(r.when.as_ref()) != Some(!surface)
+        {
             claimed.push((
                 named(r.when.as_ref()).0,
                 asks(r.when.as_ref()),
@@ -2293,6 +2618,377 @@ fn derive_classes(
                 rule: format!("{rid}: {} as {}", form_words(to), form_words(&p.from)),
                 pairs: p.rule.pairs.clone(),
                 interim_from: vec![p.rule.provider_member],
+                class_rule: true,
+            });
+        }
+    }
+}
+
+/// A captured class rule for missing paths.
+struct Missing {
+    surface: bool,
+    route: RouteSpec,
+    method: Vec<u8>,
+    /// Whether it asks that there be no query (`Some(true)`), says nothing of the query
+    /// (`Some(false)`) or asks for one (`None`).
+    without_query: Option<bool>,
+    variant: Variant,
+    member: (usize, usize),
+}
+
+fn conditions(when: Option<&ConditionSpec>) -> &[ConditionSpec] {
+    match when {
+        Some(ConditionSpec::All(v)) => v,
+        _ => &[],
+    }
+}
+
+/// How a rule with these conditions takes a query, as [`Missing::without_query`].
+fn takes_query(when: &[ConditionSpec]) -> Option<bool> {
+    if when.contains(&ConditionSpec::QueryPresent(false)) {
+        return Some(true);
+    }
+    let asks = when
+        .iter()
+        .any(|c| matches!(c, ConditionSpec::QueryPresent(_) | ConditionSpec::Query(_)));
+    (!asks).then_some(false)
+}
+
+fn missing_rules(input: &Input<'_>) -> Vec<Missing> {
+    input
+        .classes
+        .iter()
+        .filter_map(|(rid, ci, emitted)| {
+            let route = input
+                .routes
+                .iter()
+                .find(|r| &r.id == rid && matches!(r.matcher, MatchSpec::Class(_)))?;
+            let c = input.cands.get(*ci)?;
+            let p = input.probes.get(c.probe)?;
+            let run = p.runs.first()?;
+            let run_ref = RunRef {
+                source: p.src,
+                capture: p.meta.id.clone(),
+                run: run.run.run.clone(),
+            };
+            let variant = Variant::of(emitted, &c.vars, c.before_body, *ci, &run_ref)?;
+            if status_code(&variant) != Some(404) {
+                return None;
+            }
+            Some(Missing {
+                surface: surface_condition(route.when.as_ref()).unwrap_or(!run.run.tls.is_empty()),
+                method: named(route.when.as_ref()).0?,
+                without_query: takes_query(conditions(route.when.as_ref())),
+                variant,
+                member: (c.probe, c.exchange),
+                route: route.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Missing paths asked with a query, on a surface where no capture asked that. When a captured
+/// rule of the other surface takes any query and sends exactly what its rule without one sends,
+/// the query changes nothing there: this surface's own rules without a query are then given the
+/// requests with one.
+fn derive_queries(
+    input: &Input<'_>,
+    surface: bool,
+    existing: &BTreeSet<Vec<u8>>,
+    pending: &mut Vec<Pending>,
+    report: &mut DerivationReport,
+) {
+    let rules = missing_rules(input);
+    // Methods whose queries this surface was asked itself, and those the other one shows to
+    // change nothing.
+    let own: BTreeSet<&[u8]> = rules
+        .iter()
+        .filter(|r| r.surface == surface && r.without_query != Some(true))
+        .map(|r| r.method.as_slice())
+        .collect();
+    type Pair = ((usize, usize), (usize, usize));
+    let mut ignored: BTreeMap<&[u8], Pair> = BTreeMap::new();
+    for any in rules
+        .iter()
+        .filter(|r| r.surface != surface && r.without_query == Some(false))
+    {
+        let same = rules.iter().find(|r| {
+            r.surface != surface
+                && r.without_query == Some(true)
+                && r.method == any.method
+                && r.route.forms.iter().any(|f| any.route.forms.contains(f))
+                && r.variant.meaning() == any.variant.meaning()
+        });
+        if let Some(same) = same {
+            ignored
+                .entry(any.method.as_slice())
+                .or_insert((same.member, any.member));
+        }
+    }
+    ignored.retain(|method, _| !own.contains(method));
+    if ignored.is_empty() {
+        return;
+    }
+    let with_query = |when: &[ConditionSpec]| -> Vec<ConditionSpec> {
+        let mut out: Vec<ConditionSpec> = when
+            .iter()
+            .filter(|c| !matches!(c, ConditionSpec::Tls(_)))
+            .map(|c| match c {
+                ConditionSpec::QueryPresent(false) => ConditionSpec::QueryPresent(true),
+                other => other.clone(),
+            })
+            .collect();
+        let elsewhere = ConditionSpec::Not(Box::new(ConditionSpec::Path(BytesMatchSpec {
+            one_of: Some(existing.iter().map(|p| ByteLit(p.clone())).collect()),
+            ..BytesMatchSpec::default()
+        })));
+        if !existing.is_empty() && !out.contains(&elsewhere) {
+            out.push(elsewhere);
+        }
+        out
+    };
+    // The rules this surface has without a query: captured, and derived for other forms.
+    let mut added = Vec::new();
+    for p in pending
+        .iter()
+        .filter(|p| p.class_rule && p.surface == surface && status_code(&p.variant) == Some(404))
+    {
+        let method = p.when.iter().find_map(|c| match c {
+            ConditionSpec::Method(m) => m.equals.as_ref().map(|b| b.0.as_slice()),
+            _ => None,
+        });
+        let Some(pair) = method.and_then(|m| ignored.get(m)) else {
+            continue;
+        };
+        if takes_query(&p.when) != Some(true) {
+            continue;
+        }
+        added.push(Pending {
+            matcher: p.matcher.clone(),
+            when: with_query(&p.when),
+            priority: p.priority.saturating_add(1),
+            form: p.form.clone(),
+            surface,
+            variant: p.variant.clone(),
+            latency: p.latency.clone(),
+            source: p.source,
+            rule: format!("{}, with a query", p.rule),
+            pairs: p.pairs.iter().copied().chain([*pair]).collect(),
+            interim_from: p.interim_from.clone(),
+            class_rule: true,
+        });
+    }
+    for r in rules
+        .iter()
+        .filter(|r| r.surface == surface && r.without_query == Some(true))
+    {
+        let Some(pair) = ignored.get(r.method.as_slice()) else {
+            continue;
+        };
+        for form in &r.route.forms {
+            added.push(Pending {
+                matcher: r.route.matcher.clone(),
+                when: with_query(conditions(r.route.when.as_ref())),
+                priority: r.route.priority.saturating_add(1),
+                form: form.clone(),
+                surface,
+                variant: r.variant.clone(),
+                latency: r.route.latency.clone(),
+                source: r.member,
+                rule: format!("{}: with a query", r.route.id),
+                pairs: vec![*pair],
+                interim_from: vec![r.member],
+                class_rule: true,
+            });
+        }
+    }
+    for p in &added {
+        bump(
+            &mut report.derived,
+            &format!(
+                "missing path: query ({})",
+                escape_bytes(&p.form.version, 16)
+            ),
+        );
+    }
+    pending.append(&mut added);
+}
+
+/// One captured answer of a method: the path it was asked of (`None`: a drawn one), whether
+/// the site has that path, and the answer.
+type MethodAnswer<'a> = (Option<&'a [u8]>, Option<bool>, &'a Point);
+
+/// What one surface shows of the answers to a method other than `GET` and `HEAD`.
+struct MethodSeen {
+    surface: bool,
+    method: Vec<u8>,
+    /// Why this surface alone does not show that the path is ignored.
+    alone: Option<String>,
+    /// Whether every path captured in a form was answered alike.
+    consistent: bool,
+    /// Per form: what a rule asks of a request, and the captured answer it gives.
+    forms: BTreeMap<FormSpec, (Vec<ConditionSpec>, Point)>,
+}
+
+/// What a surface shows of each method: whether every captured path, one the site has and one
+/// it does not in at least one form, was answered alike.
+fn methods_seen(
+    input: &Input<'_>,
+    surface: bool,
+    resources: &BTreeMap<Vec<u8>, Resource>,
+    classes: &HashMap<Vec<u8>, String>,
+    unknown: &[Unknown],
+) -> Vec<MethodSeen> {
+    let mut answers: BTreeMap<&[u8], BTreeMap<&Form, Vec<MethodAnswer<'_>>>> = BTreeMap::new();
+    for (target, r) in resources {
+        // A query may be part of what decides.
+        if target.contains(&b'?') {
+            continue;
+        }
+        let has = classes.get(target).map(|c| !c.starts_with("error 404"));
+        for (form, cell) in &r.cells {
+            if let Some(plain) = &cell.plain {
+                answers
+                    .entry(form.0.as_slice())
+                    .or_default()
+                    .entry(form)
+                    .or_default()
+                    .push((Some(target.as_slice()), has, plain));
+            }
+        }
+    }
+    for u in unknown.iter().filter(|u| u.surface == surface) {
+        answers
+            .entry(u.form.0.as_slice())
+            .or_default()
+            .entry(&u.form)
+            .or_default()
+            .push((None, Some(false), &u.point));
+    }
+    let observed: BTreeSet<String> = input
+        .probes
+        .iter()
+        .flat_map(|p| p.exchanges.iter().flatten())
+        .flat_map(|e| e.view.anomalies.iter().cloned())
+        .collect();
+    let bad_escape = input
+        .probes
+        .iter()
+        .flat_map(|p| p.exchanges.iter().flatten())
+        .any(|e| general::has_bad_escape(split_target(&e.view.target).0));
+    let mut out = Vec::new();
+    for (method, forms) in answers {
+        // What a `GET` or `HEAD` answers is what the path holds.
+        if method == b"GET" || method == b"HEAD" {
+            continue;
+        }
+        // The missing and the existing side by side in one form.
+        let independent = forms.values().any(|all| {
+            all.iter().any(|a| a.1 == Some(false)) && all.iter().any(|a| a.1 == Some(true))
+        });
+        let differs = forms.values().find(|all| {
+            all.iter()
+                .map(|a| a.2.variant.meaning())
+                .collect::<BTreeSet<_>>()
+                .len()
+                > 1
+        });
+        let alone = match differs {
+            _ if !independent => {
+                Some("not asked of a missing and an existing path in one form".to_owned())
+            }
+            Some(all) => {
+                let paths: Vec<String> = all
+                    .iter()
+                    .take(2)
+                    .map(|a| escape_bytes(a.0.unwrap_or(b"(drawn)"), 40))
+                    .collect();
+                Some(format!(
+                    "the answer depends on the path ({})",
+                    paths.join(", ")
+                ))
+            }
+            None => None,
+        };
+        let consistent = differs.is_none();
+        let mut shown = BTreeMap::new();
+        for (form, all) in forms {
+            let Some(provider) = all
+                .iter()
+                .find(|a| a.1 == Some(false))
+                .or_else(|| all.first())
+                .map(|a| a.2)
+            else {
+                continue;
+            };
+            let views: Vec<_> = all
+                .iter()
+                .filter_map(|a| {
+                    let p = input.probes.get(a.2.probe)?;
+                    Some(p.exchanges.first()?.get(a.2.exchange)?.view.clone())
+                })
+                .collect();
+            let mut when = general::class_conditions(&views, &observed, bad_escape);
+            // One path asked so far says nothing about the others.
+            when.retain(|c| !matches!(c, ConditionSpec::Path(_)));
+            shown.insert(form.1.clone(), (when, provider.clone()));
+        }
+        out.push(MethodSeen {
+            surface,
+            method: method.to_vec(),
+            alone,
+            consistent,
+            forms: shown,
+        });
+    }
+    out
+}
+
+/// A method whose answer does not depend on the path asked: the answer is then given to any
+/// path, in the forms captured, behind every other route. A surface that was not asked enough
+/// to show it on its own takes the rule of the other one when every answer it did give is that
+/// rule's answer.
+fn derive_methods(seen: &[MethodSeen], pending: &mut Vec<Pending>, report: &mut DerivationReport) {
+    for s in seen {
+        let rule = if s.alone.is_none() {
+            Some(s)
+        } else {
+            seen.iter().find(|o| {
+                o.surface != s.surface
+                    && o.method == s.method
+                    && o.alone.is_none()
+                    && s.consistent
+                    && s.forms.iter().all(|(form, (_, point))| {
+                        o.forms
+                            .get(form)
+                            .is_some_and(|(_, p)| p.variant.meaning() == point.variant.meaning())
+                    })
+            })
+        };
+        let name = format!("method {} on any path", escape_bytes(&s.method, 16));
+        let Some(rule) = rule else {
+            if let Some(why) = &s.alone {
+                bump(&mut report.refused, &format!("{name}: {why}"));
+            }
+            continue;
+        };
+        for (form, (when, provider)) in &rule.forms {
+            bump(&mut report.derived, "method on any path");
+            pending.push(Pending {
+                matcher: MatchSpec::Class(ClassMatchSpec {
+                    validated: true,
+                    validation: Some("every captured path was answered alike".into()),
+                }),
+                when: when.clone(),
+                priority: -1,
+                form: form.clone(),
+                surface: s.surface,
+                variant: provider.variant.clone(),
+                latency: provider.latency.clone(),
+                source: (provider.probe, provider.exchange),
+                rule: name.clone(),
+                pairs: Vec::new(),
+                interim_from: vec![(provider.probe, provider.exchange)],
                 class_rule: true,
             });
         }
@@ -2418,6 +3114,48 @@ fn held_out(
                         e.refused = e.refused.saturating_add(1);
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Holds out each captured directory redirect in turn and predicts it from the others.
+fn held_out_directories(
+    resources: &BTreeMap<Vec<u8>, Resource>,
+    classes: &HashMap<Vec<u8>, String>,
+    surfaces: &Surfaces,
+    cfg: &DeriveConfig,
+    report: &mut DerivationReport,
+) {
+    let dirs = directories(resources, classes, surfaces);
+    for d in &dirs {
+        let Some(q) = d.strip_suffix(b"/") else {
+            continue;
+        };
+        let Some(r) = resources.get(q) else {
+            continue;
+        };
+        for (form, cell) in &r.cells {
+            let Some(truth) = cell
+                .plain
+                .as_ref()
+                .filter(|p| class_of(&p.variant, q).is_some_and(|c| c.starts_with("redirect")))
+            else {
+                continue;
+            };
+            let e = report
+                .held_out
+                .entry("directory redirect".into())
+                .or_default();
+            match dir_rule(resources, &dirs, form, Some(q), cfg) {
+                Err(_) => e.refused = e.refused.saturating_add(1),
+                Ok(rule)
+                    if redirect_shape(&truth.variant, q, rule.header)
+                        == redirect_shape(&rule.provider, &rule.path, rule.header) =>
+                {
+                    e.correct = e.correct.saturating_add(1);
+                }
+                Ok(_) => e.wrong = e.wrong.saturating_add(1),
             }
         }
     }

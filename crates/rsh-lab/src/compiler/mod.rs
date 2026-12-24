@@ -1112,6 +1112,7 @@ pub async fn compile(
             &mut fr,
         );
         validators::narrow(&mut routes, &probes);
+        validators::hold_partial(&mut routes, &probes);
         // Routes that differ only by latency and that no request feature separates are one
         // route after all: compile again with those two latency classes merged.
         let mut merged = false;
@@ -2008,5 +2009,7 @@ pub fn route_key(r: &RouteSpec) -> String {
     }
 }
 
+#[cfg(test)]
+mod derive_tests;
 #[cfg(test)]
 mod tests;

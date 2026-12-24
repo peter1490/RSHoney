@@ -420,11 +420,27 @@ impl<'a> Ctx<'a> {
             for e in &r.encode {
                 expr.filters.push(resolve_filter(e, names)?);
             }
+            let only = match &r.only {
+                Some(p) => Some(
+                    regex::bytes::RegexBuilder::new(&format!("\\A(?:{p})\\z"))
+                        .size_limit(self.regex_limit)
+                        .dfa_size_limit(self.regex_limit)
+                        .build()
+                        .map_err(|e| format!("invalid `reflect.only`: {e}"))?,
+                ),
+                None => None,
+            };
+            let otherwise = match &r.otherwise {
+                Some(t) => Some(compile_template(t, names)?),
+                None => None,
+            };
             return Ok((
                 Gen::Reflect {
                     expr,
                     max_len: r.max_len,
                     default: r.default.0.clone(),
+                    only,
+                    otherwise,
                 },
                 scope,
             ));
@@ -513,7 +529,21 @@ impl<'a> Ctx<'a> {
         seeded: Option<(usize, &HashMap<String, usize>)>,
         loc: &Location,
     ) -> Option<CompiledBody> {
-        let body = self.compile_body_source(spec, names, seeded, loc)?;
+        let mut body = self.compile_body_source(spec, names, seeded, loc)?;
+        if let Some(slice) = &spec.range {
+            if slice.header.0.is_empty() || slice.unit.is_empty() || spec.encode.is_some() {
+                self.diags.err(
+                    loc.child("range"),
+                    "`range` needs a header and a unit, and a body that is not content-coded",
+                );
+                return None;
+            }
+            body = CompiledBody::Sliced {
+                inner: Box::new(body),
+                header: slice.header.0.to_ascii_lowercase(),
+                unit: slice.unit.clone(),
+            };
+        }
         let Some(enc) = &spec.encode else {
             return Some(body);
         };

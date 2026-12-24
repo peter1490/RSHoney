@@ -456,6 +456,8 @@ pub(crate) enum Gen {
         expr: Expr,
         max_len: Option<usize>,
         default: Vec<u8>,
+        only: Option<regex::bytes::Regex>,
+        otherwise: Option<Template>,
     },
     Digest {
         algorithm: DigestAlgorithmSpec,
@@ -475,7 +477,14 @@ impl Gen {
         match self {
             Gen::Template(t) => t.walk(f),
             Gen::Digest { of, .. } => of.walk(f),
-            Gen::Reflect { expr, .. } => f(&expr.source),
+            Gen::Reflect {
+                expr, otherwise, ..
+            } => {
+                f(&expr.source);
+                if let Some(t) = otherwise {
+                    t.walk(f);
+                }
+            }
             Gen::Fact(p) => f(&crate::template::Source::Fact(p.clone())),
             Gen::FileTime {
                 from: TimeSource::Fact(p),

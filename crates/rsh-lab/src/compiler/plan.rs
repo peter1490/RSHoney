@@ -10,7 +10,7 @@ use rsh_profile::TemplateSource;
 use rsh_profile::spec::{
     BodyFate, BytesMatchSpec, ClassMatchSpec, ConditionSpec, ConnectionSpec, ExactMatchSpec,
     ExactRenderedMatchSpec, FieldCondSpec, FieldFromSpec, MatchSpec, ParametricMatchSpec,
-    VariableSpec,
+    ReflectSpec, VariableSpec,
 };
 
 use crate::analysis::model::{Analysis, FieldClass, IssueKind, ProbeModel, StateSource};
@@ -2080,6 +2080,7 @@ pub(crate) async fn cands_of(
         };
         let mut msg = echoed_msg.as_ref().or(msg).cloned();
         // An answer may name the host it was asked for.
+        let mut echoes = 0usize;
         for (i, place) in hosts.of(pi, k).enumerate() {
             let id = format!("host:named#{i}.{k}");
             let Some(covered) = msg
@@ -2094,15 +2095,22 @@ pub(crate) async fn cands_of(
             };
             msg = Some(covered);
             let escaped = if place.in_body { " | html" } else { "" };
-            let source = if place.name_only {
-                "req.host_name"
-            } else {
-                "req.host"
+            let fallback = server_name_fact(&p.meta.target.facts);
+            let spec = echo_var(&place.shape, fallback.as_ref().map(|f| f.0.as_str()));
+            facts.extend(fallback.map(|f| f.1));
+            let var = match vars.iter().find(|(_, v)| **v == spec) {
+                Some((name, _)) => name.clone(),
+                None => {
+                    echoes = echoes.saturating_add(1);
+                    let name = format!("h{echoes}");
+                    vars.insert(name.clone(), spec);
+                    name
+                }
             };
             exprs.insert(
                 id,
                 FieldExpr {
-                    expr: Some(format!("{source}{escaped}")),
+                    expr: Some(format!("{var}{escaped}")),
                     class: "the Host the client sent, named back by the answer".into(),
                 },
             );
@@ -2134,7 +2142,103 @@ pub(crate) async fn cands_of(
             )),
         }
     }
+    for c in &mut out {
+        prune_vars(c);
+    }
     if errs.is_empty() { Ok(out) } else { Err(errs) }
+}
+
+/// The persona fact that holds the server's own name, as the read path and the fact needed.
+fn server_name_fact(
+    facts: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Option<(String, FactNeed)> {
+    let note = "the server's own name, written where the Host of a request is not echoed";
+    for key in ["server_names", "server_name"] {
+        let Some(values) = facts.get(key) else {
+            continue;
+        };
+        let (read, value) = match values.as_slice() {
+            [] => continue,
+            [one] => (key.to_owned(), serde_json::Value::from(one.clone())),
+            many => (format!("{key}.0"), serde_json::Value::from(many.to_vec())),
+        };
+        return Some((
+            read,
+            FactNeed {
+                path: key.to_owned(),
+                value,
+                note: note.into(),
+            },
+        ));
+    }
+    None
+}
+
+/// The variable that writes a request's `Host` back as `shape` says. Without a fact for the
+/// server's name there is nothing else to write, and every `Host` is echoed.
+fn echo_var(shape: &crate::compiler::hosts::Shape, fallback: Option<&str>) -> VariableSpec {
+    VariableSpec {
+        reflect: Some(ReflectSpec {
+            part: if shape.name_only {
+                "req.host_name"
+            } else {
+                "req.host"
+            }
+            .into(),
+            encode: if shape.lower {
+                vec!["lower".into()]
+            } else {
+                Vec::new()
+            },
+            max_len: None,
+            default: ByteLit::default(),
+            only: fallback.map(|_| shape.only.clone()),
+            otherwise: fallback.map(|f| TemplateSource::Text(format!("${{fact.{f}}}"))),
+        }),
+        ..VariableSpec::default()
+    }
+}
+
+/// Whether `text` reads the variable `name` as `${name}` or `${name | filter}`.
+fn reads_var(text: &str, name: &str) -> bool {
+    [
+        format!("${{{name}}}"),
+        format!("${{{name} |"),
+        format!("${{{name}|"),
+    ]
+    .iter()
+    .any(|r| text.contains(r.as_str()))
+}
+
+/// Drops the route variables that neither the response, a `set` action nor another kept
+/// variable reads. A value generated for a field that a later place replaced (a named `Host`,
+/// a value written back) would otherwise stay, and make two answers that render the same look
+/// different to the class rules.
+fn prune_vars(c: &mut Cand) {
+    let Ok(mut text) = serde_yaml_ng::to_string(&c.emitted.response) else {
+        return;
+    };
+    for (_, _, value) in &c.sets {
+        text.push_str(value);
+        text.push('\n');
+    }
+    let mut keep: HashSet<String> = HashSet::new();
+    loop {
+        let found: Vec<(String, String)> = c
+            .vars
+            .iter()
+            .filter(|(n, _)| !keep.contains(*n) && reads_var(&text, n))
+            .map(|(n, v)| (n.clone(), serde_yaml_ng::to_string(v).unwrap_or_default()))
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        for (n, spec) in found {
+            keep.insert(n);
+            text.push_str(&spec);
+        }
+    }
+    c.vars.retain(|n, _| keep.contains(n));
 }
 
 /// A condition that holds for one request view.
