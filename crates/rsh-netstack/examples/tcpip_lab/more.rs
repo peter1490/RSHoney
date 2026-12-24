@@ -1,11 +1,13 @@
 //! Conversations added after the persona was first checked: IPv6 flow labels per message
 //! type, the segment sizes assumed over IPv6 and held in SYN cookies, the ECN bits of resets
 //! and echoes, errors about later fragments, fragments that carry nothing or differ in their
-//! ECN bits, IPv4 options, the restart after an idle period and rules of established
-//! connections.
+//! ECN bits, IPv4 options, the restart after an idle period, rules of established
+//! connections, the end of an answer (where the FIN travels and what is sent again when the
+//! prober stays silent), segments received twice, and resets of half-open connections.
 
 use std::time::Duration;
 
+use super::edge::{ecn_data, open_ecn};
 use super::peer::{Client, Ip, Peer, SEC, ms, options};
 use super::scenarios::{CLOSED, CLOSED_UDP, ECHO, Group, LINUX, List, OPEN, SINK};
 
@@ -20,6 +22,16 @@ pub fn scenarios(l: &mut List) {
     connection_rules(l);
     path_mtu_floor(l);
     minisocket_tos(l);
+    fin_with_fin_ack(l);
+    answer_and_close(l);
+    silent_prober(l);
+    received_twice(l);
+    cwr_twice(l);
+    half_open_echoes(l);
+    held_fins(l);
+    after_close(l);
+    zero_mss(l);
+    duplicate_fragments(l);
 }
 
 /// The ICMPv6 messages and datagrams to one address: which of them share a label.
@@ -477,6 +489,430 @@ fn minisocket_tos(l: &mut List) {
         c.segment(p, "FA", c.nxt.wrapping_sub(1), c.rcv, &o, &[]);
         p.listen(ms(300));
     });
+}
+
+/// An answer followed by a close: whether the FIN travels on the last data segment.
+fn answer_and_close(l: &mut List) {
+    for v6 in [false, true] {
+        let f = if v6 { 6 } else { 4 };
+        for (name, command, spec, window) in [
+            // More than the first flight of ten segments holds.
+            ("answer-16000", &b"C 16000\n"[..], LINUX, 65535u16),
+            ("two-small", b"W 10\nC 10\n", LINUX, 65535),
+            ("web", b"M 180 2 0\nQ\n", LINUX, 65535),
+        ] {
+            l.add(format!("close{f}/{name}"), v6, Group::Alone, move |p| {
+                answer_then_close(p, command, spec, window);
+            });
+        }
+    }
+    for (name, command, spec, window) in [
+        ("answer-60000", &b"C 60000\n"[..], LINUX, 65535u16),
+        ("head-body", b"W 200\nC 20000\n", LINUX, 65535),
+        ("shut", b"W 30000\nS\n", LINUX, 65535),
+        ("small-window", b"C 9000\n", "mss1460", 5840),
+        // A window that takes the data and not the FIN behind it.
+        ("window-exact", b"C 1000\n", "mss1460", 1000),
+    ] {
+        l.add(format!("close4/{name}"), false, Group::Alone, move |p| {
+            answer_then_close(p, command, spec, window);
+        });
+    }
+}
+
+/// The peer's FIN acknowledges the listener's in one segment.
+fn fin_with_fin_ack(l: &mut List) {
+    l.add("close4/finack", false, Group::Alone, |p| {
+        let Some(mut c) = Client::open(p, 38021, OPEN, LINUX, 65535) else {
+            return;
+        };
+        c.data(p, b"C 5\n");
+        p.listen(ms(300));
+        // The five bytes and the FIN.
+        c.rcv = c.rcv.wrapping_add(6);
+        c.fin(p);
+        p.listen(ms(300));
+    });
+}
+
+fn answer_then_close(p: &mut Peer, command: &[u8], spec: &str, window: u16) {
+    let Some(mut c) = Client::open(p, 38020, OPEN, spec, window) else {
+        return;
+    };
+    c.data(p, command);
+    c.drain(p, ms(150), 4 * SEC, 2);
+    c.fin(p);
+    p.listen(ms(100));
+}
+
+/// A prober that sends its request and then nothing: what is sent again, and how it is cut.
+fn silent_prober(l: &mut List) {
+    for v6 in [false, true] {
+        let f = if v6 { 6 } else { 4 };
+        for (name, spec, command) in [
+            ("c1000", LINUX, &b"C 1000\n"[..]),
+            ("c100", LINUX, b"C 100\n"),
+        ] {
+            l.add(format!("quiet{f}/{name}"), v6, Group::Alone, move |p| {
+                quiet(p, spec, command);
+            });
+        }
+    }
+    for (name, spec, command) in [
+        ("c1000-nosack", "mss1460", &b"C 1000\n"[..]),
+        // Exactly one full segment, then the close.
+        ("cfull", "mss1460,nop,nop,ts", b"C 1448\n"),
+        ("c2000", LINUX, b"C 2000\n"),
+        ("c5000", LINUX, b"C 5000\n"),
+        ("m1000x4", LINUX, b"M 1000 4 5\n"),
+        ("m300x4", LINUX, b"M 300 4 5\n"),
+        ("m300x4-nosack", "mss1460", b"M 300 4 5\n"),
+        ("m100x2-q", LINUX, b"M 100 2 0\nQ\n"),
+        ("w100-q", LINUX, b"W 100\nQ\n"),
+        ("w3000", LINUX, b"W 3000\n"),
+    ] {
+        l.add(format!("quiet4/{name}"), false, Group::Alone, move |p| {
+            quiet(p, spec, command);
+        });
+    }
+    // The peer's FIN arrives, its acknowledgment of the answer does not.
+    l.add("quiet4/client-fin", false, Group::Alone, |p| {
+        let Some(mut c) = Client::open(p, 38008, OPEN, LINUX, 65535) else {
+            return;
+        };
+        c.data(p, b"C 500\n");
+        // After the loss probe, well before the retransmission timer.
+        p.listen(ms(180));
+        c.fin(p);
+        p.listen(ms(2500));
+        c.reset(p);
+    });
+    // All the data is acknowledged, the FIN is not.
+    l.add("quiet4/fin-lost", false, Group::Alone, |p| {
+        let Some(mut c) = Client::open(p, 38002, OPEN, LINUX, 65535) else {
+            return;
+        };
+        c.data(p, b"C 1000\n");
+        p.listen(ms(30));
+        c.rcv = c.rcv.wrapping_add(1000);
+        c.ack(p);
+        p.listen(ms(2500));
+        c.reset(p);
+    });
+    // The first two segments are acknowledged, the rest of the answer is not.
+    l.add("quiet4/tail-lost", false, Group::Alone, |p| {
+        let Some(mut c) = Client::open(p, 38007, OPEN, LINUX, 65535) else {
+            return;
+        };
+        c.data(p, b"C 4000\n");
+        p.listen(ms(30));
+        c.rcv = c.rcv.wrapping_add(2896);
+        c.ack(p);
+        p.listen(ms(2500));
+        c.reset(p);
+    });
+}
+
+fn quiet(p: &mut Peer, spec: &str, command: &[u8]) {
+    let Some(mut c) = Client::open(p, 38000, OPEN, spec, 65535) else {
+        return;
+    };
+    c.data(p, command);
+    p.listen(ms(3000));
+    c.reset(p);
+    p.listen(ms(100));
+}
+
+/// What arrives a second time, or below the window: which timestamp its acknowledgment
+/// echoes.
+fn received_twice(l: &mut List) {
+    for v6 in [false, true] {
+        let f = if v6 { 6 } else { 4 };
+        // (offset from the next byte expected, bytes, flags)
+        for (name, at, data, flags) in [
+            ("data", -4i32, 4usize, "PA"),
+            ("fin", -1, 0, "FA"),
+            ("old-bytes", -3, 2, "A"),
+            ("bare-old", -1, 0, "A"),
+            ("partly-old", -2, 6, "PA"),
+        ] {
+            if v6 && !matches!(name, "data" | "fin" | "bare-old") {
+                continue;
+            }
+            l.add(format!("dup{f}/{name}"), v6, Group::Alone, move |p| {
+                let Some(mut c) = Client::open(p, 38100, SINK, LINUX, 65535) else {
+                    return;
+                };
+                c.data(p, b"first bytes");
+                p.listen(ms(80));
+                if flags == "FA" {
+                    c.fin(p);
+                    p.listen(ms(80));
+                }
+                for _ in 0..2 {
+                    let o = c.opts();
+                    let seq = c.nxt.wrapping_add_signed(at);
+                    c.segment(p, flags, seq, c.rcv, &o, &vec![b'd'; data]);
+                    p.listen(ms(300));
+                    // What it echoes now, asked from below the window.
+                    let o = c.opts();
+                    c.segment(p, "A", c.nxt.wrapping_sub(100), c.rcv, &o, &[]);
+                    p.listen(ms(700));
+                }
+                c.reset(p);
+            });
+        }
+    }
+    // A FIN again and again while the listener has not closed (CLOSE-WAIT) and after both
+    // have (TIME-WAIT).
+    for v6 in [false, true] {
+        let f = if v6 { 6 } else { 4 };
+        for (name, port, command) in [
+            ("close-wait", SINK, &b"unread"[..]),
+            ("time-wait", OPEN, b"C 5\n"),
+        ] {
+            l.add(format!("dup{f}/fin-{name}"), v6, Group::Alone, move |p| {
+                let Some(mut c) = Client::open(p, 38101, port, LINUX, 65535) else {
+                    return;
+                };
+                c.data(p, command);
+                c.drain(p, ms(150), SEC, 1);
+                let fin = c.nxt;
+                let o = c.opts();
+                c.segment(p, "FA", fin, c.rcv, &o, &[]);
+                c.nxt = fin.wrapping_add(1);
+                c.drain(p, ms(150), SEC, 1);
+                for _ in 0..3 {
+                    let o = c.opts();
+                    c.segment(p, "FA", fin, c.rcv, &o, &[]);
+                    p.listen(ms(120));
+                }
+                c.reset(p);
+            });
+        }
+    }
+}
+
+/// Whether a CWR ends the echo of a CE mark when its data arrives a second time.
+fn cwr_twice(l: &mut List) {
+    l.add("dup4/cwr", false, Group::Alone, |p| {
+        let Some(mut c) = open_ecn(p, 38102) else {
+            return;
+        };
+        ecn_data(p, &mut c, "PA", 3, b"x\n");
+        ecn_data(p, &mut c, "PA", 2, b"x\n");
+        // Below what was last acknowledged, then what was last acknowledged; new data after
+        // each shows whether the echo goes on.
+        for back in [4u32, 2] {
+            let o = c.opts();
+            let seq = c.nxt.wrapping_sub(back);
+            c.segment(p, "PAC", seq, c.rcv, &o, b"x\n");
+            c.drain(p, ms(300), SEC, 1);
+            ecn_data(p, &mut c, "PA", 2, b"x\n");
+        }
+        c.reset(p);
+    });
+}
+
+/// What a half-open connection does with a timestamp echo nobody sent, on segments of every
+/// kind, and with a wrong acknowledgment number on resets and SYNs.
+fn half_open_echoes(l: &mut List) {
+    // (flags, sequence offset, acknowledgment offset, bytes, echo offset)
+    const FOREIGN: i32 = 9_000_000;
+    for v6 in [false, true] {
+        let f = if v6 { 6 } else { 4 };
+        for (name, flags, seq, ack, data, echo) in [
+            ("rst-badts", "R", 0i32, 0i32, 0usize, FOREIGN),
+            ("rstack-badts", "RA", 0, 0, 0, -400_000),
+            ("synack-badts", "SA", 0, 0, 0, FOREIGN),
+            ("syn-badts", "S", 5, 0, 0, FOREIGN),
+            ("noack-badts", "P", 0, 0, 0, FOREIGN),
+            ("badack-badts", "A", 0, 5, 0, FOREIGN),
+            ("data-badts", "PA", 0, 0, 3, FOREIGN),
+            ("fin-badts", "FA", 0, 0, 0, FOREIGN),
+            ("rstack-badack", "RA", 0, 5, 0, 0),
+            // A reset whose TSval is older than the SYN's (PAWS).
+            ("rst-oldts", "R", 0, 0, 0, 0),
+            ("synack-badack", "SA", 0, 5, 0, 0),
+            ("syn-badack", "SA", 100, 5, 0, 0),
+        ] {
+            if v6 && !matches!(name, "rst-badts" | "badack-badts" | "noack-badts") {
+                continue;
+            }
+            l.add(format!("synrcv{f}/{name}"), v6, Group::Short, move |p| {
+                let mut c = Client::new(46300, OPEN);
+                if c.syn(p, LINUX).is_none() {
+                    return;
+                }
+                let echoed = c.their_ts.wrapping_add_signed(echo);
+                let tsval = if name == "rst-oldts" {
+                    c.tsval().wrapping_sub(600_000)
+                } else {
+                    c.tsval()
+                };
+                let o = options("nop,nop,ts", tsval, echoed);
+                let seq = c.nxt.wrapping_add_signed(seq);
+                let ack = c.rcv.wrapping_add_signed(ack);
+                c.segment(p, flags, seq, ack, &o, &vec![b'h'; data]);
+                p.listen(ms(300));
+                // Is it still there? Complete the handshake properly and send a command.
+                c.ack(p);
+                c.data(p, b"W 5\n");
+                c.drain(p, ms(600), 2 * SEC, 1);
+                c.reset(p);
+            });
+        }
+    }
+}
+
+/// FINs that arrive ahead of a hole, and duplicates of what waits behind one.
+fn held_fins(l: &mut List) {
+    l.add("hole4/fin-bare", false, Group::Short, |p| {
+        let Some(mut c) = Client::open(p, 38200, SINK, LINUX, 65535) else {
+            return;
+        };
+        let o = c.opts();
+        for _ in 0..2 {
+            c.segment(p, "FA", c.nxt.wrapping_add(5), c.rcv, &o, &[]);
+            p.listen(ms(100));
+        }
+        c.segment(p, "PA", c.nxt, c.rcv, &o, b"first");
+        p.listen(ms(200));
+        c.nxt = c.nxt.wrapping_add(6);
+        c.reset(p);
+    });
+    l.add("hole4/fin-more", false, Group::Short, |p| {
+        let Some(mut c) = Client::open(p, 38201, SINK, LINUX, 65535) else {
+            return;
+        };
+        let o = c.opts();
+        for (at, flags, data) in [
+            (20u32, "FPA", &b"later"[..]),
+            (5, "PA", b"middl"),
+            (20, "FPA", b"later"),
+            (10, "PA", b"joinsalot!"),
+            (0, "PA", b"first"),
+        ] {
+            c.segment(p, flags, c.nxt.wrapping_add(at), c.rcv, &o, data);
+            p.listen(ms(60));
+        }
+        p.listen(ms(200));
+        c.nxt = c.nxt.wrapping_add(26);
+        c.reset(p);
+    });
+    l.add("hole4/overlap", false, Group::Short, |p| {
+        let Some(mut c) = Client::open(p, 38202, SINK, LINUX, 65535) else {
+            return;
+        };
+        let o = c.opts();
+        let base = c.nxt;
+        // The last one fills the hole and repeats the first bytes held behind it.
+        for (at, n) in [
+            (300u32, 100usize),
+            (350, 100),
+            (300, 100),
+            (380, 20),
+            (900, 50),
+            (890, 80),
+            (0, 320),
+        ] {
+            c.segment(p, "PA", base.wrapping_add(at), c.rcv, &o, &vec![b'v'; n]);
+            p.listen(ms(80));
+        }
+        c.nxt = base.wrapping_add(450);
+        c.reset(p);
+    });
+}
+
+/// Data for a connection the listener has closed: the label of the reset.
+fn after_close(l: &mut List) {
+    for v6 in [false, true] {
+        let f = if v6 { 6 } else { 4 };
+        l.add(format!("closed{f}/data"), v6, Group::Short, |p| {
+            let Some(mut c) = Client::open(p, 38300, OPEN, LINUX, 65535) else {
+                return;
+            };
+            c.data(p, b"C 3\n");
+            c.drain(p, ms(150), SEC, 1);
+            c.data(p, b"data");
+            p.listen(ms(300));
+        });
+    }
+}
+
+/// An MSS option of value 0.
+fn zero_mss(l: &mut List) {
+    for v6 in [false, true] {
+        let f = if v6 { 6 } else { 4 };
+        l.add(format!("data{f}/mss0"), v6, Group::Alone, |p| {
+            let Some(mut c) = Client::open(p, 42400, OPEN, "mss0", 65535) else {
+                return;
+            };
+            c.data(p, b"W 2000\n");
+            c.drain(p, ms(150), 2 * SEC, 2);
+            c.reset(p);
+        });
+    }
+}
+
+/// A fragment that arrives twice, the second time with other ECN bits; and two source routes.
+fn duplicate_fragments(l: &mut List) {
+    let plans: [(&str, Pieces); 2] = [
+        (
+            "ecn-dup-not",
+            &[
+                (0, 40, true, 0x02),
+                (0, 40, true, 0x00),
+                (40, 112, false, 0x02),
+            ],
+        ),
+        (
+            "ecn-dup-ce",
+            &[
+                (0, 40, true, 0x02),
+                (0, 40, true, 0x03),
+                (40, 112, false, 0x02),
+            ],
+        ),
+    ];
+    for v6 in [false, true] {
+        let f = if v6 { 6 } else { 4 };
+        for (name, plan) in plans {
+            l.add(format!("frag{f}/{name}"), v6, Group::Short, move |p| {
+                let data: Vec<u8> = (0..104).map(|i| i as u8).collect();
+                let kind = if p.v6() { 128 } else { 8 };
+                let m = p.icmp_message(kind, 0, [0x12, 0x34, 0, 1], &data);
+                for &(from, to, more, tos) in plan {
+                    let data = &m[from..to];
+                    if p.v6() {
+                        p.fragment6_tos(tos, 87, 58, data, from, more);
+                    } else {
+                        p.fragment4_tos(tos, 87, 1, data, from, more);
+                    }
+                    p.listen(ms(5));
+                }
+                p.listen(ms(500));
+            });
+        }
+    }
+    for (name, o) in [
+        ("ssrr-both", "830708 0a000001 890708 0a000001 0000"),
+        ("ssrr-bad-ts", "890708 0a000001 44080400 00000000"),
+        ("ssrr-low-pointer", "890703 0a000001 00"),
+    ] {
+        let o = hex(o);
+        l.add(
+            format!("ipopt4/more-{name}"),
+            false,
+            Group::Short,
+            move |p| {
+                let echo = p.icmp_message(8, 0, [0x12, 0x34, 0, 1], b"with options");
+                let packet = p.packet(Ip::default(), 1, &echo);
+                p.raw(&with_options(&packet, &o));
+                p.listen(ms(300));
+            },
+        );
+    }
 }
 
 /// The conversations of the run with SYN cookies forced: connections whose data shows the

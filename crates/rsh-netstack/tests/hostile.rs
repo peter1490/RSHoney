@@ -416,8 +416,14 @@ fn everything_on(cookies_always: bool) -> Stack {
         reset_on_rst: false,
         check_tsecr: true,
         ack_echoes_dscp: true,
+        ack_number_first: true,
     };
     p.tcp.connection.ignore_data_after_fin = true;
+    p.tcp.connection.fin_on_last_data = true;
+    p.tcp.connection.retransmit_as_sent = true;
+    p.tcp.connection.retransmit_collapse = true;
+    p.tcp.connection.ts_recent_from_duplicates = true;
+    p.tcp.syn_validation.zero_mss_is_absent = true;
     p.tcp.connection.silent_rst_in_time_wait = true;
     p.tcp.connection.half_window_segments_above = Some(536);
     p.tcp.connection.urgent.out_of_band = true;

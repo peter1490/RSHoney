@@ -875,6 +875,7 @@ impl Build<'_> {
             mark_data_ect: false,
             refuse_ect_syn: refuse,
             echo_congestion: false,
+            cwr_on_repeated_data: false,
             window_on_echo_percent: None,
             retransmissions_not_ect: false,
         })?;
@@ -1096,6 +1097,39 @@ impl Build<'_> {
         }
     }
 
+    /// Whether a half-open connection judges a segment as a listener does: a wrong
+    /// acknowledgment number first, then the timestamps for any flags, and only then resets
+    /// and SYNs. It shows as resets and SYN+ACKs that leave the connection usable.
+    fn listener_order(&self) -> Result<bool> {
+        let ids = [
+            "synrcv4/rstack-badack",
+            "synrcv4/synack-badack",
+            "synrcv4/rst-badts",
+            "synrcv4/rst-oldts",
+            "synrcv4/syn-badts",
+        ];
+        let mut served = Vec::new();
+        for id in ids {
+            served.push(analyze::rx_tcp(&self.seen(id)?).any(|(_, t)| t.payload > 0));
+        }
+        if served.iter().all(|s| !s) {
+            return Ok(false);
+        }
+        if !served.iter().all(|s| *s) {
+            return Err(format!("{ids:?}: still usable afterwards: {served:?}"));
+        }
+        // The same order for what is answered.
+        let v = self.seen("synrcv4/badack-badts")?;
+        if !analyze::rx_tcp(&v).any(|(_, t)| t.rst()) {
+            return Err("synrcv4/badack-badts: no reset".into());
+        }
+        let no_ack = |t: &Tcp| !t.syn() && t.flags & TcpFlags::ACK == 0;
+        if !self.acked_after("synrcv4/noack-badts", no_ack)? {
+            return Err("synrcv4/noack-badts: not acknowledged".into());
+        }
+        Ok(true)
+    }
+
     /// Whether the acknowledgment of a half-open connection copies the DSCP of what it
     /// answers.
     fn half_open_ack_dscp(&self) -> Result<bool> {
@@ -1136,6 +1170,106 @@ impl Build<'_> {
             "reset/after-fin, reset/after-fin-2",
         );
         Ok(one)
+    }
+
+    /// Whether the FIN travels on the last data segment when data is still unsent as the
+    /// application closes.
+    fn fin_on_last_data(&mut self) -> Result<bool> {
+        let mut with_data = Vec::new();
+        for id in ["close4/two-small", "close4/answer-16000"] {
+            let v = self.seen(id)?;
+            if !analyze::rx_tcp(&v).any(|(_, t)| t.fin()) {
+                return Err(format!("{id}: no FIN"));
+            }
+            with_data.push(analyze::rx_tcp(&v).any(|(_, t)| t.fin() && t.payload > 0));
+        }
+        self.note(
+            "tcp.connection.fin_on_last_data",
+            "close4/two-small, close4/answer-16000",
+        );
+        match with_data.as_slice() {
+            [a, b] if a == b => Ok(*a),
+            _ => Err("close4/*: the FIN travels with data in one conversation only".into()),
+        }
+    }
+
+    /// Whether a retransmission repeats segments as they were first sent: the prober stays
+    /// silent after data of which only the first part has left.
+    fn retransmit_as_sent(&mut self) -> Result<bool> {
+        let id = "quiet4/m300x4-nosack";
+        let v = self.seen(id)?;
+        let data: Vec<u32> = analyze::rx_tcp(&v)
+            .filter(|(_, t)| t.payload > 0 && !t.syn())
+            .map(|(_, t)| t.payload)
+            .collect();
+        let (Some(first), true) = (data.first(), data.len() > 1) else {
+            return Err(format!("{id}: nothing was sent twice"));
+        };
+        self.note("tcp.connection.retransmit_as_sent", id);
+        Ok(data.iter().all(|n| n == first))
+    }
+
+    /// Whether a retransmission takes the FIN, which left alone, along with the data.
+    fn retransmit_collapse(&mut self) -> Result<bool> {
+        let id = "quiet4/c1000-nosack";
+        let v = self.seen(id)?;
+        if !analyze::rx_tcp(&v).any(|(_, t)| t.fin() && t.payload == 0) {
+            return Err(format!("{id}: the FIN did not leave alone"));
+        }
+        self.note("tcp.connection.retransmit_collapse", id);
+        Ok(analyze::rx_tcp(&v).any(|(_, t)| t.fin() && t.payload > 0))
+    }
+
+    /// Whether the acknowledgment of the first segment of `id` that arrives a second time
+    /// echoes its timestamp.
+    fn echoes_repeat(&self, id: &str) -> Result<bool> {
+        let v = self.seen(id)?;
+        let mut end: Option<u32> = None;
+        for (at, t) in v
+            .iter()
+            .enumerate()
+            .filter_map(|(at, s)| Some((at, s.tcp().filter(|_| s.tx())?)))
+        {
+            let len = t.payload + u32::from(t.fin()) + u32::from(t.syn());
+            let past = t.seq.wrapping_add(len);
+            let again = len > 0 && end.is_some_and(|e| (past.wrapping_sub(e) as i32) <= 0);
+            if !again {
+                if len > 0 {
+                    end = Some(past);
+                }
+                continue;
+            }
+            let sent = t
+                .parsed
+                .timestamp
+                .ok_or_else(|| format!("{id}: no timestamp"))?
+                .0;
+            let echo = analyze::rx_tcp(v.get(at..).unwrap_or(&[]))
+                .find(|(_, a)| a.payload == 0 && !a.syn())
+                .and_then(|(_, a)| a.parsed.timestamp)
+                .ok_or_else(|| format!("{id}: the repetition was not acknowledged"))?
+                .1;
+            return Ok(echo == sent);
+        }
+        Err(format!("{id}: nothing was sent twice"))
+    }
+
+    /// Whether what arrives a second time moves the timestamp to echo.
+    fn ts_recent_from_duplicates(&mut self) -> Result<bool> {
+        let data = self.echoes_repeat("dup4/data")?;
+        if self.echoes_repeat("dup4/fin")? != data
+            || self.echoes_repeat("dup4/fin-close-wait")? != data
+        {
+            return Err("dup4/*: data, a FIN and a FIN in CLOSE-WAIT disagree".into());
+        }
+        if self.echoes_repeat("dup4/old-bytes")? {
+            return Err("dup4/old-bytes: bytes older than the last ones moved the echo".into());
+        }
+        self.note(
+            "tcp.connection.ts_recent_from_duplicates",
+            "dup4/data, dup4/fin, dup4/fin-close-wait; not dup4/old-bytes",
+        );
+        Ok(data)
     }
 
     /// Whether a FIN counts in SACK blocks, and one received again is reported.
@@ -1342,11 +1476,12 @@ impl Build<'_> {
             },
             check_tsecr: self.checks_tsecr()?,
             ack_echoes_dscp: self.half_open_ack_dscp()?,
+            ack_number_first: self.listener_order()?,
         };
         self.note(
             "tcp.connection.half_open",
             "synrcv/old-seq, synrcv/new-syn, synrcv/rst-inwindow, synrcv/tsecr-*, \
-             tos4/half-open",
+             tos4/half-open; synrcv4/*-badts, synrcv4/*-badack, synrcv4/rst-oldts",
         );
 
         self.assumed(
@@ -1418,6 +1553,10 @@ impl Build<'_> {
             },
             reset_after_peer_fin: self.reset_after_fin()?,
             sack_covers_fin: self.sack_covers_fin()?,
+            fin_on_last_data: self.fin_on_last_data()?,
+            retransmit_as_sent: self.retransmit_as_sent()?,
+            retransmit_collapse: self.retransmit_collapse()?,
+            ts_recent_from_duplicates: self.ts_recent_from_duplicates()?,
             hold_window_limited: self.holds_window_limited()?,
             accept_straddling_window: self.accept_straddling_window()?,
             time_wait_ms: time_wait,
@@ -2278,6 +2417,11 @@ impl Build<'_> {
         );
         self.assumed("tcp.syn_validation.max_window_scale", "RFC 7323");
         let default_peer_mss = self.default_peer_mss()?;
+        let zero_mss_is_absent = self.largest_segment("data4/mss0")? == default_peer_mss;
+        self.note(
+            "tcp.syn_validation.zero_mss_is_absent",
+            "data4/mss0: the segments to a peer whose MSS option is 0",
+        );
         let min_peer_mss = self.setting(
             "tcp.syn_validation.min_peer_mss",
             "net/ipv4/tcp_min_snd_mss",
@@ -2294,6 +2438,7 @@ impl Build<'_> {
                 max_window_scale: 14,
                 min_peer_mss: u16::try_from(min_peer_mss).map_err(|e| e.to_string())?,
                 default_peer_mss,
+                zero_mss_is_absent,
             },
             option_filter,
             open_port: self.open_port()?,

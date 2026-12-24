@@ -693,6 +693,11 @@ impl Stack {
         self.take_actions()
     }
 
+    /// Tells the stack the time ahead of an application call that acts at once.
+    pub(crate) fn set_clock(&mut self, now: Duration) {
+        self.advance(now);
+    }
+
     fn advance(&mut self, now: Duration) {
         if now > self.last_now {
             self.last_now = now;
@@ -1064,13 +1069,16 @@ impl Stack {
             h.persona.ip.drop_source_routed,
             h.persona.ip.report_bad_options,
         );
-        let err = match ipv4::check_options(p.options) {
+        let err = match ipv4::check_options_routed(p.options) {
             Ok(source_route) if !(source_route && drop) => return true,
             Ok(_) => None,
             Err(_) if !report => return true,
+            // An error about what follows a source route would be sent back along it: Linux
+            // says nothing on the link the datagram came from.
+            Err((_, true)) if drop => None,
             // The pointer counts from the start of the header; a later fragment is never
             // the cause of an ICMP message.
-            Err(at) => (p.header.frag_offset == 0).then(|| IcmpErr::Header {
+            Err((at, _)) => (p.header.frag_offset == 0).then(|| IcmpErr::Header {
                 pointer: u32::try_from(ipv4::MIN_HEADER_LEN + at).unwrap_or(u32::MAX),
             }),
         };
@@ -1630,6 +1638,21 @@ impl Stack {
         seg: &TcpSegment<'_>,
         opts: &ParsedOptions,
     ) {
+        self.reply_on(now, class, r, ipm, seg, opts, reply::Flow::Stateless);
+    }
+
+    /// [`Stack::stateless`] on the flow label of `flow`.
+    #[allow(clippy::too_many_arguments)]
+    fn reply_on(
+        &mut self,
+        now: Duration,
+        class: ReplyClass,
+        r: &TcpReply,
+        ipm: &IpMeta<'_>,
+        seg: &TcpSegment<'_>,
+        opts: &ParsedOptions,
+        flow: reply::Flow,
+    ) {
         let Some(h) = self.hosts.get_mut(&ipm.dst) else {
             return;
         };
@@ -1646,6 +1669,7 @@ impl Stack {
             opts,
             seg.payload.len(),
             ipm.req(),
+            flow,
         );
     }
 
@@ -1669,7 +1693,12 @@ impl Stack {
             tos: ipm.tos,
         };
         let outcome = self.with_conn(id, now, |c, ctx| c.on_segment(ctx, &segin));
-        if let Some(Outcome::StatelessReply(class)) = outcome {
+        let answer = match outcome {
+            Some(Outcome::StatelessReply(class)) => Some((class, reply::Flow::Stateless)),
+            Some(Outcome::ClosingReply(class, flow)) => Some((class, flow)),
+            _ => None,
+        };
+        if let Some((class, flow)) = answer {
             let reply = self.hosts.get(&ipm.dst).and_then(|h| {
                 let tcp = &h.persona.tcp;
                 // A SYN that ends a half-open connection is answered as on a closed port.
@@ -1677,7 +1706,7 @@ impl Stack {
                 rules.or_else(|| tcp.closed_port.get(class)).cloned()
             });
             if let Some(ProbeReply::Reply(r)) = reply {
-                self.stateless(now, ReplyClass::OpenPortReset, &r, ipm, seg, opts);
+                self.reply_on(now, ReplyClass::OpenPortReset, &r, ipm, seg, opts, flow);
             }
         }
     }
@@ -1710,7 +1739,7 @@ impl Stack {
             self.anomaly(Some(ipm.src), Some(ipm.dst), AnomalyKind::SynData);
         }
         let view = SynView {
-            mss: opts.mss,
+            mss: validation.offered_mss(opts.mss),
             window_scale: opts.window_scale,
             sack_permitted: opts.sack_permitted,
             timestamp: opts.timestamp.is_some(),
@@ -2926,9 +2955,11 @@ impl Stack {
     }
 
     /// Closes and releases the connection. It lingers internally until the protocol is done.
+    /// Like written data, the FIN leaves at the next [`Stack::poll`] or packet.
     pub fn close(&mut self, id: ConnId) {
         let now = self.last_now;
         self.with_conn(id, now, |c, ctx| c.app_close(ctx));
+        self.mark_pending(id);
     }
 
     /// Resets and releases the connection.

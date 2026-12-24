@@ -207,6 +207,12 @@ fn build_raw(out: &Ipv4Out, flags_fragment: u16, payload: &[u8]) -> Vec<u8> {
 /// asks for a source route, `Err` gives the offset inside the area of the byte that makes it
 /// unusable.
 pub fn check_options(options: &[u8]) -> Result<bool, usize> {
+    check_options_routed(options).map_err(|(at, _)| at)
+}
+
+/// [`check_options`], with a refusal also saying whether a source route was accepted before
+/// the refused option: the error about it would have to travel back along that route.
+pub(crate) fn check_options_routed(options: &[u8]) -> Result<bool, (usize, bool)> {
     let (mut at, mut source_route) = (0usize, false);
     let (mut record_route, mut timestamp) = (false, false);
     while let Some(&kind) = options.get(at) {
@@ -221,64 +227,64 @@ pub fn check_options(options: &[u8]) -> Result<bool, usize> {
         let left = options.len() - at;
         let length = usize::from(options.get(at + 1).copied().unwrap_or(0));
         if left < 2 || length < 2 || length > left {
-            return Err(at);
+            return Err((at, source_route));
         }
         let byte = |n: usize| options.get(at + n).map_or(0, |&b| usize::from(b));
         match kind {
             // Loose and strict source route.
             131 | 137 => {
                 if length < 3 {
-                    return Err(at + 1);
+                    return Err((at + 1, source_route));
                 }
                 if byte(2) < 4 {
-                    return Err(at + 2);
+                    return Err((at + 2, source_route));
                 }
                 if source_route {
-                    return Err(at);
+                    return Err((at, source_route));
                 }
                 source_route = true;
             }
             // Record route: the pointer must leave room for a whole entry, or none.
             7 => {
                 if std::mem::replace(&mut record_route, true) {
-                    return Err(at);
+                    return Err((at, source_route));
                 }
                 if length < 3 {
-                    return Err(at + 1);
+                    return Err((at + 1, source_route));
                 }
                 let pointer = byte(2);
                 if pointer < 4 || (pointer <= length && pointer + 3 > length) {
-                    return Err(at + 2);
+                    return Err((at + 2, source_route));
                 }
             }
             // Time stamp.
             68 => {
                 if std::mem::replace(&mut timestamp, true) {
-                    return Err(at);
+                    return Err((at, source_route));
                 }
                 if length < 4 {
-                    return Err(at + 1);
+                    return Err((at + 1, source_route));
                 }
                 let pointer = byte(2);
                 if pointer < 5 {
-                    return Err(at + 2);
+                    return Err((at + 2, source_route));
                 }
                 // With addresses (flags 1 and 3) an entry is 8 bytes.
                 let flags = byte(3) & 0x0f;
                 if pointer <= length {
                     let entry = if flags == 1 || flags == 3 { 8 } else { 4 };
                     if pointer + entry - 1 > length {
-                        return Err(at + 2);
+                        return Err((at + 2, source_route));
                     }
                 } else if flags != 3 && byte(3) >> 4 == 15 {
                     // Full, and the count of those left out cannot grow.
-                    return Err(at + 3);
+                    return Err((at + 3, source_route));
                 }
             }
             // CIPSO: no domain of interpretation is configured, so every label is refused.
-            134 => return Err(at + if length < 8 { 1 } else { 2 }),
+            134 => return Err((at + if length < 8 { 1 } else { 2 }, source_route)),
             // Router alert.
-            148 if length < 4 => return Err(at + 1),
+            148 if length < 4 => return Err((at + 1, source_route)),
             _ => {}
         }
         at += length;

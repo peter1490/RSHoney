@@ -169,7 +169,7 @@ fn udp_length_scenarios(l: &mut List) {
 }
 
 /// A connection that asks for ECN; its data is marked ECT(0).
-fn open_ecn(p: &mut Peer, sport: u16) -> Option<Client> {
+pub(super) fn open_ecn(p: &mut Peer, sport: u16) -> Option<Client> {
     let mut c = Client::new(sport, OPEN);
     let o = options(LINUX, c.tsval(), 0);
     p.tcp(c.ip, c.sport, OPEN, "SEC", c.iss, 0, 64240, &o, &[]);
@@ -188,7 +188,7 @@ fn open_ecn(p: &mut Peer, sport: u16) -> Option<Client> {
 }
 
 /// Sends one segment of data with these flags and IP codepoint, and reads what follows.
-fn ecn_data(p: &mut Peer, c: &mut Client, flags: &str, tos: u8, data: &[u8]) {
+pub(super) fn ecn_data(p: &mut Peer, c: &mut Client, flags: &str, tos: u8, data: &[u8]) {
     let o = c.opts();
     c.ip.tos = tos;
     c.segment(p, flags, c.nxt, c.rcv, &o, data);

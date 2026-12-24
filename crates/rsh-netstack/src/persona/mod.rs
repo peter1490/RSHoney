@@ -172,7 +172,8 @@ pub struct IpBehaviour {
     #[serde(default)]
     pub fragment_ip_id: Option<String>,
     /// Drop a datagram whose options ask for a source route (Linux with
-    /// `accept_source_route` off).
+    /// `accept_source_route` off). An option refused after the source route is then not
+    /// reported either: the error would be sent back along the route.
     #[serde(default)]
     pub drop_source_routed: bool,
     /// Answer a datagram with a malformed option by a parameter problem that points at it.
@@ -508,6 +509,10 @@ pub struct EcnSpec {
     /// (RFC 3168 §6.1.3). Off: congestion marks are ignored.
     #[serde(default)]
     pub echo_congestion: bool,
+    /// A CWR on data that arrives a second time, ending where the last acknowledgment did or
+    /// later, ends that echo as one on new data does (Linux). Off: it says nothing.
+    #[serde(default)]
+    pub cwr_on_repeated_data: bool,
     /// An ECE from the peer cuts the congestion window to this percentage, once per window,
     /// and the next new data carries CWR (RFC 3168 §6.1.2). Absent: ECE is ignored.
     #[serde(default)]
@@ -580,6 +585,17 @@ pub struct SynValidation {
     pub min_peer_mss: u16,
     /// MSS assumed when the SYN carries none.
     pub default_peer_mss: u16,
+    /// An MSS option of value 0 counts as none (Linux); off, it is raised to
+    /// `min_peer_mss` like any small value.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zero_mss_is_absent: bool,
+}
+
+impl SynValidation {
+    /// The MSS a peer's option of value `offered` stands for.
+    pub(crate) fn offered_mss(&self, offered: Option<u16>) -> Option<u16> {
+        offered.filter(|&mss| mss != 0 || !self.zero_mss_is_absent)
+    }
 }
 
 /// A pass over the options of every segment before it reaches a port or a connection: what it
@@ -980,7 +996,7 @@ pub struct ConnectionSpec {
     #[serde(default)]
     pub interactive_ack: bool,
     /// At most one acknowledgment per this many milliseconds answers segments that are out of
-    /// the window and carry no data, an RST or SYN inside the window, or an impossible
+    /// the window and carry neither data nor a FIN, an RST or SYN inside the window, or an impossible
     /// acknowledgment number; a SYN-ACK is resent to a repeated SYN no more often either.
     /// 0 (the default): no limit.
     #[serde(default)]
@@ -1066,6 +1082,26 @@ pub struct ConnectionSpec {
     /// what fits (Linux).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hold_window_limited: bool,
+    /// The FIN travels on the last data segment when data is still unsent as the application
+    /// closes and the peer's window takes both; off, it always leaves alone. An application
+    /// closing right after it wrote behaves as one that wrote earlier: what could be sent at
+    /// once went without the FIN (Linux).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fin_on_last_data: bool,
+    /// A retransmission sends segments as they were first sent, never with data not sent
+    /// before, one for each timeout, and the loss probe repeats the last segment sent; off,
+    /// what is unacknowledged is cut again into full segments (Linux).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retransmit_as_sent: bool,
+    /// With `retransmit_as_sent`: a retransmitted segment shorter than the MSS takes the
+    /// following ones, and the FIN, with it while all of them fit (Linux
+    /// `tcp_retrans_collapse`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retransmit_collapse: bool,
+    /// A segment received before whose data or FIN ends where the last acknowledgment did
+    /// moves the timestamp to echo, unless the connection is in TIME-WAIT (Linux).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ts_recent_from_duplicates: bool,
 }
 
 /// Retransmission timeout bounds (RFC 6298).

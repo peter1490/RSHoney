@@ -2,9 +2,12 @@
 //!
 //! Each conversation's answers are reduced to what a prober can tell apart: header values,
 //! flags, sequence numbers relative to the two initial ones, windows, option layouts, the
-//! class (zero or not) of identifiers and flow labels, and the times between packets. A
-//! conversation that differs is put in the first class whose allowance makes the two equal,
-//! so that a difference in PSH placement is not mistaken for a different reply.
+//! class (zero or not) of identifiers and flow labels, which of the prober's timestamps is
+//! echoed, and the times between packets. A conversation that differs is put in the first
+//! class whose allowance makes the two equal, so that a difference in PSH placement is not
+//! mistaken for a different reply. Echoed timestamps are compared where the two sides answer
+//! packet for packet (identical, timing and push); see `same_echoes` for where they say
+//! anything.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -18,6 +21,8 @@ use crate::wire::tcp::TcpFlags;
 
 /// Lines of each side kept for one differing conversation.
 const SHOWN: usize = 6;
+/// How long the prober must have been silent for the echo of a data segment to be compared.
+const SETTLED_MS: f64 = 20.0;
 /// Offsets from an initial sequence number beyond which a number is shown as it is.
 const RELATIVE_SPAN: u32 = 1 << 24;
 
@@ -151,6 +156,34 @@ struct Segment {
     window: u16,
     options: String,
     payload: u32,
+    echo: Echo,
+    /// The prober's packets that had left when this one came.
+    after: usize,
+    /// Whether the prober had been silent for a while.
+    settled: bool,
+}
+
+/// Which timestamp of the prober a segment echoes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Echo {
+    /// It carries no timestamp.
+    Absent,
+    Zero,
+    /// The segments of the prober, counted per pair of ports, that carried the value: more
+    /// than one when they left within a tick of its clock.
+    Of(Vec<usize>),
+    /// A value the prober never sent.
+    Unsent,
+}
+
+impl Echo {
+    /// Whether both can name the same segment.
+    fn agrees(&self, other: &Echo) -> bool {
+        match (self, other) {
+            (Echo::Of(a), Echo::Of(b)) => a.iter().any(|i| b.contains(i)),
+            (a, b) => a == b,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -242,6 +275,10 @@ fn answers(c: &Conversation) -> Vec<Line> {
     let mut syns: HashMap<(u16, u16), u32> = HashMap::new();
     let mut ours: HashMap<(u16, u16), u32> = HashMap::new();
     let mut theirs: HashMap<(u16, u16), u32> = HashMap::new();
+    // The prober's timestamp values, in the order sent.
+    let mut stamps: HashMap<(u16, u16), Vec<u32>> = HashMap::new();
+    let mut sent_at = f64::NEG_INFINITY;
+    let mut sent = 0;
     // The port an outgoing connection leaves from is the system's choice each time.
     let outgoing = c.id.starts_with("active");
     let mut lines = Vec::new();
@@ -250,12 +287,17 @@ fn answers(c: &Conversation) -> Vec<Line> {
     let mut labels: Vec<u32> = Vec::new();
     for s in &seen {
         if s.tx() {
+            sent_at = s.ms();
+            sent += 1;
             if let Some(t) = s.tcp() {
                 let key = (t.sport, if outgoing { 0 } else { t.dport });
                 if t.syn() && !t.has_ack() {
                     syns.insert(key, t.seq);
                 } else {
                     ours.entry(key).or_insert(t.seq);
+                }
+                if let Some((value, _)) = t.parsed.timestamp {
+                    stamps.entry(key).or_default().push(value);
                 }
             }
             continue;
@@ -312,6 +354,21 @@ fn answers(c: &Conversation) -> Vec<Line> {
                 } else {
                     t.ack.to_string()
                 };
+                let echo = match t.parsed.timestamp {
+                    None => Echo::Absent,
+                    Some((_, 0)) => Echo::Zero,
+                    Some((_, value)) => {
+                        let sent = stamps.get(&key).map_or(&[][..], Vec::as_slice);
+                        let of: Vec<usize> = (0..sent.len())
+                            .filter(|i| sent.get(*i) == Some(&value))
+                            .collect();
+                        if of.is_empty() {
+                            Echo::Unsent
+                        } else {
+                            Echo::Of(of)
+                        }
+                    }
+                };
                 Answer::Tcp(Segment {
                     ports: (sport, t.dport),
                     flags: t.flags,
@@ -321,6 +378,9 @@ fn answers(c: &Conversation) -> Vec<Line> {
                     window: t.window,
                     options: options_of(t, origin),
                     payload: t.payload,
+                    echo,
+                    after: sent,
+                    settled: s.ms() - sent_at >= SETTLED_MS,
                 })
             }
             Body::Udp {
@@ -462,6 +522,26 @@ fn allow(lines: &[Line], class: Class) -> Vec<String> {
     lines.iter().map(Line::text).chain(remains).collect()
 }
 
+/// Whether two lists of answers that are equal line by line echo the same timestamps.
+///
+/// An echo says what had arrived when the segment left, so it is compared where the same
+/// packets of the prober preceded it on both sides, and on data and FINs, which leave when
+/// the application or a timer says, after a silence.
+fn same_echoes(reference: &[Line], observed: &[Line]) -> bool {
+    reference
+        .iter()
+        .zip(observed)
+        .all(|(r, o)| match (&r.answer, &o.answer) {
+            (Answer::Tcp(r), Answer::Tcp(o)) => {
+                let own = |t: &Segment| t.payload > 0 || t.flags & TcpFlags::FIN != 0;
+                r.after != o.after
+                    || (own(r) && !(r.settled && o.settled))
+                    || r.echo.agrees(&o.echo)
+            }
+            _ => true,
+        })
+}
+
 /// Whether two lists of equal answers came at the same times: each time after the first
 /// answer within a fifth of the reference's, with 200 ms of room.
 fn in_time(reference: &[Line], observed: &[Line]) -> bool {
@@ -484,11 +564,15 @@ fn classify(reference: &Conversation, observed: &Conversation) -> (Class, Vec<Li
             _ => Class::Different,
         }
     } else if allow(&r, Class::Identical) == allow(&o, Class::Identical) {
-        if in_time(&r, &o) {
+        if !same_echoes(&r, &o) {
+            Class::Different
+        } else if in_time(&r, &o) {
             Class::Identical
         } else {
             Class::Timing
         }
+    } else if allow(&r, Class::Push) == allow(&o, Class::Push) && !same_echoes(&r, &o) {
+        Class::Different
     } else {
         [
             Class::Push,
@@ -507,13 +591,25 @@ fn shown(mine: &[Line], theirs: &[Line]) -> Vec<String> {
     let first = mine
         .iter()
         .zip(theirs)
-        .position(|(a, b)| a.text() != b.text())
+        .position(|(a, b)| {
+            a.text() != b.text() || !same_echoes(std::slice::from_ref(a), std::slice::from_ref(b))
+        })
         .unwrap_or_else(|| mine.len().min(theirs.len()));
     let first = if first >= mine.len() { 0 } else { first };
     mine.iter()
         .skip(first)
         .take(SHOWN)
-        .map(|l| format!("{:>8.0} ms {}", l.at_ms, l.text()))
+        .map(|l| {
+            let echo = match &l.answer {
+                Answer::Tcp(t) => match &t.echo {
+                    Echo::Of(of) => format!(" echoes #{of:?}"),
+                    Echo::Unsent => " echoes a value never sent".into(),
+                    Echo::Zero | Echo::Absent => String::new(),
+                },
+                Answer::Other(_) => String::new(),
+            };
+            format!("{:>8.0} ms {}{echo}", l.at_ms, l.text())
+        })
         .collect()
 }
 

@@ -237,6 +237,14 @@ pub struct HalfOpenSpec {
     /// accepted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub check_tsecr: bool,
+    /// Segments are judged in the order of a listener (Linux). First the acknowledgment
+    /// number: one that does not complete the handshake gets `open_port.ack`'s reset,
+    /// nothing if the segment is a reset itself, and the connection stays. Then the
+    /// timestamps and the window, for any flags: a segment that fails one is answered as
+    /// unacceptable (with `check_tsecr`, a foreign echo fails too) and a reset is dropped.
+    /// Only then do the reset and SYN rules apply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ack_number_first: bool,
     /// Acknowledgments of a half-open connection carry the DSCP of the segment they answer,
     /// without its ECN bits (Linux).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

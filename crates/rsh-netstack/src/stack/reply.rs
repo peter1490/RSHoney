@@ -362,6 +362,7 @@ pub(crate) fn tcp_stateless(
     probe_opts: &ParsedOptions,
     probe_payload_len: usize,
     req: ReqMeta,
+    flow: Flow,
 ) {
     let seq = match reply.seq {
         SeqRule::Zero => 0,
@@ -419,7 +420,7 @@ pub(crate) fn tcp_stateless(
         &seg,
         Some(&reply.ip),
         Some(req),
-        Flow::Stateless,
+        flow,
     );
 }
 

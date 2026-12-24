@@ -377,6 +377,130 @@ fn a_fin_counts_in_selective_acknowledgments_when_the_persona_says_so() {
     }
 }
 
+/// A segment's name, flags, sequence offset, acknowledgment offset, echo offset and the flag
+/// it is answered with, if it is.
+type HalfOpenCase = (&'static str, u8, u32, u32, u32, Option<u8>);
+
+/// What a listener does with a segment whose timestamp echo nobody sent, or that
+/// acknowledges the wrong number, while the handshake is not done (`synrcv4/*`).
+#[test]
+fn a_half_open_connection_judges_a_segment_as_a_listener_does() {
+    const FOREIGN: u32 = 9_000_000;
+    let cases: [HalfOpenCase; 7] = [
+        ("RST", RST, 0, 0, FOREIGN, None),
+        ("RST+ACK", RST | ACK, 0, 0, FOREIGN, None),
+        ("SYN", SYN, 5, 0, FOREIGN, Some(ACK)),
+        ("SYN+ACK", SYN | ACK, 0, 0, FOREIGN, Some(ACK)),
+        ("no ACK", PSH, 0, 0, FOREIGN, Some(ACK)),
+        ("wrong ACK number", ACK, 0, 5, FOREIGN, Some(RST)),
+        ("RST, wrong ACK number", RST | ACK, 0, 5, 0, None),
+    ];
+    for on in [false, true] {
+        let mut p = base();
+        p.tcp.connection.half_open.check_tsecr = true;
+        p.tcp.connection.half_open.ack_unacceptable = true;
+        p.tcp.connection.half_open.ack_number_first = on;
+        let mut as_a_listener = 0;
+        for (i, &(name, flags, seq, ack, echo, answer)) in cases.iter().enumerate() {
+            let mut s = stack_of(p.clone());
+            let port = 41_100 + u16::try_from(i).unwrap();
+            let syn = segment(
+                0,
+                (port, OPEN_TCP),
+                1_000,
+                0,
+                SYN,
+                65_000,
+                &options(Some((5, 0))),
+                &[],
+            );
+            let sa = sent(&s.handle_packet(at(0), &syn)).remove(0);
+            let (tsval, _) = sa.options.timestamp.expect("timestamps");
+            let next = sa.seq.wrapping_add(1);
+            let probe = segment(
+                0,
+                (port, OPEN_TCP),
+                1_001 + seq,
+                next.wrapping_add(ack),
+                flags,
+                65_000,
+                &timestamp_only(6, tsval.wrapping_add(echo)),
+                &[],
+            );
+            let out = sent(&s.handle_packet(at(1), &probe));
+            let answered = out.first().map(|seg| seg.flags & (RST | ACK));
+            let answered = answered.map(|f| if f & RST != 0 { RST } else { f });
+            // The handshake is completed afterwards.
+            let done = segment(
+                0,
+                (port, OPEN_TCP),
+                1_001,
+                next,
+                ACK,
+                65_000,
+                &timestamp_only(7, tsval),
+                &[],
+            );
+            s.handle_packet(at(2), &done);
+            let lives = s.accept(OPEN_TCP).is_some();
+            if on {
+                assert_eq!((answered, lives), (answer, true), "{name}");
+            }
+            as_a_listener += usize::from((answered, lives) == (answer, true));
+        }
+        assert_eq!(as_a_listener == cases.len(), on, "{as_a_listener}");
+    }
+}
+
+/// The FIN of a close made while nothing was happening is stamped with the time it leaves.
+#[test]
+fn a_close_after_an_idle_time_sends_the_fin_at_the_time_it_leaves() {
+    let mut p = base();
+    p.tcp.connection.segment_options = yaml(
+        "padding: eol\nitems:\n  - when: { offered: timestamp }\n    emit: [nop, nop, timestamp]\n",
+    );
+    let hz = p.tcp.timestamps.hz;
+    let mut s = stack_of(p);
+    let syn = segment(
+        0,
+        (41_120, OPEN_TCP),
+        1_000,
+        0,
+        SYN,
+        65_000,
+        &options(Some((5, 0))),
+        &[],
+    );
+    let sa = sent(&s.handle_packet(at(0), &syn)).remove(0);
+    let (first, _) = sa.options.timestamp.expect("timestamps");
+    let done = segment(
+        0,
+        (41_120, OPEN_TCP),
+        1_001,
+        sa.seq.wrapping_add(1),
+        ACK,
+        65_000,
+        &timestamp_only(6, first),
+        &[],
+    );
+    s.handle_packet(at(1), &done);
+    let id = s.accept(OPEN_TCP).expect("established").conn;
+    s.take();
+    s.send(id, b"goodbye").expect("room");
+    s.close(id);
+    let out = sent(&s.poll(at(60_000)));
+    // One segment or two, and nothing sent again.
+    assert!(out.iter().any(|seg| seg.flags & FIN != 0));
+    assert_eq!(out.iter().map(|seg| seg.data.len()).sum::<usize>(), 7);
+    let fins = out.iter().filter(|seg| seg.flags & FIN != 0).count();
+    assert_eq!(fins, 1);
+    for seg in &out {
+        let (value, _) = seg.options.timestamp.expect("timestamps");
+        // The minute, less a second, in ticks of the persona's timestamp clock.
+        assert!(value.wrapping_sub(first) >= 59 * hz, "{value} {first}");
+    }
+}
+
 #[test]
 fn a_half_open_connection_checks_the_timestamp_echo_and_copies_the_dscp() {
     for on in [false, true] {

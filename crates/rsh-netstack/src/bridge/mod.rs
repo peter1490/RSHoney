@@ -697,6 +697,8 @@ impl<D: PacketIo> Driver<D> {
             })
             .await;
             let now = self.env.monotonic();
+            // What a command does at once (a reset, a timer) is done at this time.
+            self.stack.set_clock(now);
             let step = match wake {
                 Wake::Packet(Ok(p)) => {
                     let a = self.stack.handle_packet(now, &p);

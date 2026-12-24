@@ -144,6 +144,7 @@ tcp:
       mark_data_ect: true
       refuse_ect_syn: true
       echo_congestion: true
+      cwr_on_repeated_data: true
       window_on_echo_percent: 70
       retransmissions_not_ect: true
     quirks:
@@ -164,6 +165,7 @@ tcp:
     max_window_scale: 14
     min_peer_mss: 48
     default_peer_mss: 536
+    zero_mss_is_absent: true
   option_filter:
     min_remaining: 5
     drop_kinds:
@@ -410,6 +412,7 @@ tcp:
       challenge_rst: false
       reset_on_rst: true
       check_tsecr: true
+      ack_number_first: true
       ack_echoes_dscp: true
     ignore_data_after_fin: true
     silent_rst_in_time_wait: true
@@ -454,6 +457,10 @@ tcp:
     reset_after_peer_fin: true
     sack_covers_fin: true
     hold_window_limited: true
+    fin_on_last_data: true
+    retransmit_as_sent: true
+    retransmit_collapse: true
+    ts_recent_from_duplicates: true
   active_open:
     window: 64240
     window_rule:

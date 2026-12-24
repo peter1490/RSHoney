@@ -186,13 +186,76 @@ impl Build<'_> {
             "ecn4/retransmit: the codepoint of the repeated data",
         );
         let window_on_echo_percent = self.echo_cut()?;
+        let cwr_on_repeated_data = self.cwr_from_repeats()?;
         Ok(EcnSpec {
             echo_congestion,
+            cwr_on_repeated_data,
             mark_data_ect,
             retransmissions_not_ect,
             window_on_echo_percent,
             ..setup
         })
+    }
+
+    /// Whether a CWR on data that arrives again ends the echo. The conversation sends such a
+    /// segment twice: ending below what was last acknowledged, which the echo must survive,
+    /// and ending there.
+    fn cwr_from_repeats(&mut self) -> Result<bool> {
+        let id = "dup4/cwr";
+        let v = self.seen(id)?;
+        let mut end: Option<u32> = None;
+        let mut echoed = Vec::new();
+        for (at, t) in v
+            .iter()
+            .enumerate()
+            .filter_map(|(at, s)| Some((at, s.tcp().filter(|_| s.tx())?)))
+        {
+            if t.payload == 0 {
+                continue;
+            }
+            let past = t.seq.wrapping_add(t.payload);
+            if end.is_none_or(|e| (past.wrapping_sub(e) as i32) > 0) {
+                end = Some(past);
+                continue;
+            }
+            if t.flags & TcpFlags::CWR == 0 {
+                return Err(format!("{id}: a repetition without CWR"));
+            }
+            // What the answer to the data after it says.
+            let after = v
+                .get(at..)
+                .unwrap_or(&[])
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.tx())
+                .find(|(_, s)| {
+                    s.tcp()
+                        .is_some_and(|n| n.payload > 0 && n.flags & TcpFlags::CWR == 0)
+                })
+                .ok_or_else(|| format!("{id}: nothing followed the repetition"))?
+                .0;
+            let answer = analyze::rx_tcp(v.get(at + after..).unwrap_or(&[]))
+                .next()
+                .ok_or_else(|| format!("{id}: the data was not acknowledged"))?
+                .1;
+            echoed.push(answer.flags & TcpFlags::ECE != 0);
+        }
+        let [below, at_edge] = echoed[..] else {
+            return Err(format!(
+                "{id}: expected two repetitions, saw {}",
+                echoed.len()
+            ));
+        };
+        if !below {
+            return Err(format!(
+                "{id}: the echo did not survive the older repetition"
+            ));
+        }
+        self.note(
+            "tcp.syn_ack.ecn.cwr_on_repeated_data",
+            "dup4/cwr: ECE after CWR on data sent again ending at, not below, the last ACK",
+        );
+        Ok(!at_edge)
     }
 
     /// The share of the window an ECE leaves: new segments of the flight that follows it

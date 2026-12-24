@@ -197,7 +197,22 @@ pub(crate) enum Outcome {
     Done,
     /// Answer the segment statelessly as a probe of this class on an open port.
     StatelessReply(ProbeClass),
+    /// The same answer sent by the connection this segment ends: it takes the connection's
+    /// flow label.
+    ClosingReply(ProbeClass, Flow),
 }
+
+/// A segment in flight as first sent: the sequence number past it, and whether it carries
+/// the FIN.
+#[derive(Clone, Copy)]
+struct Sent {
+    end: u32,
+    fin: bool,
+}
+
+/// Segments remembered for their retransmission; beyond this the last one grows, and is cut
+/// into full segments again when it is retransmitted.
+const MAX_SENT_SEGS: usize = 4096;
 
 /// One connection.
 pub(crate) struct Conn {
@@ -257,6 +272,14 @@ pub(crate) struct Conn {
     send_buf: VecDeque<u8>,
     send_cap: usize,
     fin_queued: bool,
+    /// The application closed its side; the FIN is queued by the next output, which knows
+    /// the time.
+    close_pending: bool,
+    /// The acknowledgment about to leave comes from the full socket, although the state is
+    /// already TIME-WAIT.
+    last_full_ack: bool,
+    /// FIN-WAIT-2 was entered by a segment that carried the peer's FIN as well.
+    fin_with_fin_ack: bool,
     fin_acked: bool,
 
     // Receive side.
@@ -338,13 +361,18 @@ pub(crate) struct Conn {
     invalid_ack_at: Option<Duration>,
     /// The retransmission timer is a tail loss probe, and whether this flight had one.
     probe_armed: bool,
-    probed: bool,
+    /// The end of what the loss probe covered, until that is acknowledged.
+    probe_end: Option<u32>,
     /// Sequence one past the last segment sent with PSH.
     pushed_seq: u32,
     /// End sequence numbers of the unacknowledged segments sent with PSH, kept under
     /// `push_every_segments` so that a retransmission carries the flag only where the first
     /// transmission did (bounded).
     push_ends: VecDeque<u32>,
+    /// The unacknowledged segments, kept under `retransmit_as_sent` (bounded).
+    sent: VecDeque<Sent>,
+    /// The acknowledgment number sent last (RFC 7323 `Last.ACK.sent`).
+    ack_sent: u32,
     /// Duplicate data to report in the next acknowledgment (RFC 2883).
     dsack: Option<(u32, u32)>,
 
@@ -423,6 +451,9 @@ impl Conn {
             send_buf: VecDeque::new(),
             send_cap: usize::try_from(c.snd_buffer).unwrap_or(usize::MAX),
             fin_queued: false,
+            close_pending: false,
+            last_full_ack: false,
+            fin_with_fin_ack: false,
             fin_acked: false,
             irs: 0,
             rcv_nxt: 0,
@@ -478,9 +509,11 @@ impl Conn {
             ack_when_read: false,
             invalid_ack_at: None,
             probe_armed: false,
-            probed: false,
+            probe_end: None,
             pushed_seq: iss.wrapping_add(1),
             push_ends: VecDeque::new(),
+            sent: VecDeque::new(),
+            ack_sent: 0,
             dsack: None,
             cwnd: 0,
             ssthresh: u32::MAX / 2,
@@ -507,8 +540,8 @@ impl Conn {
         let p = ctx.persona;
         let v = &p.tcp.syn_validation;
         let sa = &p.tcp.syn_ack;
-        let peer_mss = view
-            .mss
+        let peer_mss = v
+            .offered_mss(view.mss)
             .unwrap_or_else(|| p.default_peer_mss(self.remote.ip()))
             .max(v.min_peer_mss);
         self.syn_view = view;
@@ -625,6 +658,7 @@ impl Conn {
         if c.ts_ok {
             c.ts_recent = seg.opts.timestamp.map(|t| t.0).unwrap_or(0);
         }
+        c.ack_sent = c.rcv_nxt;
         c.snd_una = c.iss.wrapping_add(1);
         c.snd_nxt = c.snd_una;
         c.snd_max = c.snd_una;
@@ -710,30 +744,18 @@ impl Conn {
         if let Some(block) = self.dsack {
             let _ = out.push(block);
         }
-        if self.reasm.is_empty() {
+        let ranges = self.held_ranges();
+        if ranges.is_empty() {
             return out;
         }
-        let ranges = self.reasm.ranges();
-        let seq_of = |off: u64| {
-            let d = off.saturating_sub(self.rcv_off);
-            self.rcv_nxt
-                .wrapping_add(u32::try_from(d).unwrap_or(u32::MAX))
-        };
-        // A FIN held at the end of a block counts in it.
-        let fin = self
-            .rcv_fin_seq
-            .filter(|_| self.persona.tcp.connection.sack_covers_fin);
-        let end_of = |off: u64| {
-            let end = seq_of(off);
-            end.wrapping_add(u32::from(fin == Some(end)))
-        };
-        let mut used = [false; 64];
+        // The pieces of the reassembler, and a FIN.
+        let mut used = [false; 65];
         let mut emit = |i: usize, out: &mut SackBlocks| {
             if let (Some(u), Some(r)) = (used.get_mut(i), ranges.get(i))
                 && !*u
             {
                 *u = true;
-                let _ = out.push((seq_of(r.0), end_of(r.1)));
+                let _ = out.push((self.seq_of(r.0), self.seq_of(r.1)));
             }
         };
         for off in &self.sack_recent {
@@ -741,7 +763,7 @@ impl Conn {
                 emit(i, &mut out);
             }
         }
-        for i in 0..ranges.len().min(64) {
+        for i in 0..ranges.len().min(65) {
             if out.as_slice().len() >= 4 {
                 break;
             }
@@ -1068,6 +1090,7 @@ impl Conn {
             flags |= TcpFlags::URG;
             urgent = u16::try_from(ptr).unwrap_or(u16::MAX);
         }
+        self.ack_sent = self.rcv_nxt;
         ctx.out.push(SegOut {
             seq,
             ack: self.rcv_nxt,
@@ -1077,7 +1100,11 @@ impl Conn {
             urgent,
             options,
             payload,
-            class: self.class(),
+            class: if std::mem::take(&mut self.last_full_ack) {
+                ReplyClass::Established
+            } else {
+                self.class()
+            },
             ect,
             tos: 0,
         });
@@ -1110,14 +1137,19 @@ impl Conn {
         let c = &ctx.persona.tcp.connection;
         if !c.tail_loss_probe
             || !self.sack_ok
-            || self.probed
+            || self.probe_end.is_some()
             || self.in_recovery
             || self.retx_count != 0
             || !self.can_send_state()
         {
             return None;
         }
-        let one = self.snd_max.wrapping_sub(self.snd_una) <= u32::from(self.snd_mss);
+        // One segment in flight, counted where the segments sent are recorded.
+        let one = if c.retransmit_as_sent && !self.sent.is_empty() {
+            self.sent.len() == 1
+        } else {
+            self.snd_max.wrapping_sub(self.snd_una) <= u32::from(self.snd_mss)
+        };
         let extra = if one {
             Ctx::ms(c.rto.min_ms)
         } else {
@@ -1132,6 +1164,10 @@ impl Conn {
     /// Neither backs the timer off.
     fn send_probe(&mut self, ctx: &mut Ctx<'_>) {
         if self.probe_with_new_data(ctx) {
+            return;
+        }
+        if ctx.persona.tcp.connection.retransmit_as_sent {
+            self.repeat_last(ctx);
             return;
         }
         let flight = usize::try_from(self.snd_max.wrapping_sub(self.snd_una)).unwrap_or(0);
@@ -1163,6 +1199,191 @@ impl Conn {
         self.rtt_probe = None;
     }
 
+    /// The loss probe under `retransmit_as_sent`: the segment sent last again (the FIN
+    /// alone when it left alone), or the last full-segment part of it.
+    fn repeat_last(&mut self, ctx: &mut Ctx<'_>) {
+        let Some(last) = self.sent.back().copied() else {
+            return;
+        };
+        let una = self.snd_una;
+        let before = self.sent.len().checked_sub(2);
+        let start = before.and_then(|i| self.sent.get(i)).map_or(una, |x| x.end);
+        let data = last
+            .end
+            .wrapping_sub(u32::from(last.fin))
+            .wrapping_sub(start);
+        // Nothing of it may be left: the peer acknowledged into it.
+        let data = if (data as i32) < 0 { 0 } else { data };
+        let eff_mss = self.segment_room(ctx.persona, self.seg_opt_len).max(1);
+        let full = u32::try_from(eff_mss).unwrap_or(u32::MAX);
+        let skip = if data > full {
+            data - match data % full {
+                0 => full,
+                rest => rest,
+            }
+        } else {
+            0
+        };
+        self.resend_from(ctx, start.wrapping_add(skip), eff_mss, true);
+    }
+
+    /// What a retransmission from `seq` carries under `retransmit_as_sent`: the rest of the
+    /// segment first sent there, cut to `limit` bytes of data, and with `retransmit_collapse`
+    /// the following ones while all of them fit. Returns the bytes of data and whether the
+    /// FIN goes with them; `None` for what was never sent.
+    fn sent_span(&self, ctx: &Ctx<'_>, seq: u32, limit: usize) -> Option<(usize, bool)> {
+        let una = self.snd_una;
+        let rel = |s: u32| s.wrapping_sub(una);
+        let at = rel(seq);
+        let index = self.sent.partition_point(|x| rel(x.end) <= at);
+        let first = self.sent.get(index)?;
+        let data_end = |x: &Sent| rel(x.end).saturating_sub(u32::from(x.fin));
+        let size = |from: u32, to: u32| usize::try_from(to.saturating_sub(from)).unwrap_or(0);
+        let mut len = size(at, data_end(first));
+        if len > limit {
+            return Some((limit, false));
+        }
+        let mut fin = first.fin;
+        if ctx.persona.tcp.connection.retransmit_collapse && len < limit {
+            let mut from = rel(first.end);
+            // Each step adds data or the FIN, which ends the walk.
+            for next in self.sent.range(index + 1..) {
+                let more = size(from, data_end(next));
+                if fin || more > limit - len {
+                    break;
+                }
+                len += more;
+                fin = next.fin;
+                from = rel(next.end);
+            }
+        }
+        Some((len, fin))
+    }
+
+    /// Sends again what was first sent from `seq`, at most `limit` bytes of data, within the
+    /// peer's window (all of it goes from `snd_una`, as a probe of a closed window).
+    /// Returns the sequence number past what left.
+    fn resend_from(
+        &mut self,
+        ctx: &mut Ctx<'_>,
+        seq: u32,
+        limit: usize,
+        always_push: bool,
+    ) -> Option<u32> {
+        let off = usize::try_from(seq.wrapping_sub(self.snd_una)).unwrap_or(usize::MAX);
+        let window = self.snd_wnd.saturating_sub(seq.wrapping_sub(self.snd_una));
+        let limit = match usize::try_from(window).unwrap_or(usize::MAX) {
+            0 if seq != self.snd_una => return None,
+            0 => limit,
+            window => limit.min(window),
+        };
+        let (n, fin) = self.sent_span(ctx, seq, limit)?;
+        let n = n.min(self.send_buf.len().saturating_sub(off));
+        if n == 0 && !fin {
+            return None;
+        }
+        let payload: Vec<u8> = if n == 0 {
+            Vec::new()
+        } else {
+            self.send_buf.range(off..off + n).copied().collect()
+        };
+        let end = seq.wrapping_add(u32::try_from(n).unwrap_or(0));
+        let mut flags = if n == 0 {
+            TcpFlags::ACK
+        } else {
+            self.resend_flags(ctx, seq, end, off + n == self.send_buf.len(), always_push)
+        };
+        if fin {
+            flags |= TcpFlags::FIN;
+        }
+        self.push_seg(ctx, seq, flags, payload);
+        self.rtt_probe = None;
+        Some(end.wrapping_add(u32::from(fin)))
+    }
+
+    /// After a timeout, or a smaller path: what was sent before `snd_max` goes again as it
+    /// was first sent, as many segments at a time as the congestion window counts.
+    fn retransmit_pending(&mut self, ctx: &mut Ctx<'_>) -> bool {
+        let mut sent_any = false;
+        let mss = u32::from(self.snd_mss).max(1);
+        let window = usize::try_from(self.cwnd / mss)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let eff_mss = self.segment_room(ctx.persona, self.seg_opt_len);
+        while seq_lt(self.snd_nxt, self.snd_max) {
+            if self.snd_wnd == 0 {
+                if self.snd_nxt == self.snd_una && self.persist_deadline.is_none() {
+                    self.persist_deadline = Some(ctx.now.saturating_add(self.rto));
+                }
+                break;
+            }
+            // Segments sent again and not yet acknowledged.
+            let una = self.snd_una;
+            let done = self.snd_nxt.wrapping_sub(una);
+            let out = self
+                .sent
+                .partition_point(|x| x.end.wrapping_sub(una) <= done)
+                .max(usize::from(done > 0));
+            if out >= window {
+                break;
+            }
+            let Some(end) = self.resend_from(ctx, self.snd_nxt, eff_mss, false) else {
+                break;
+            };
+            self.snd_nxt = end;
+            self.arm_retx(ctx);
+            sent_any = true;
+        }
+        sent_any
+    }
+
+    /// Whether the FIN goes out on the segment of `n` data bytes about to leave from
+    /// `snd_nxt`, which is the last of the queued data when `last`.
+    fn fin_rides(&self, ctx: &Ctx<'_>, n: usize, last: bool) -> bool {
+        last && self.fin_queued
+            && ctx.persona.tcp.connection.fin_on_last_data
+            // The window takes the FIN behind the data.
+            && u32::try_from(n).is_ok_and(|n| {
+                self.snd_nxt
+                    .wrapping_sub(self.snd_una)
+                    .saturating_add(n)
+                    < self.snd_wnd
+            })
+    }
+
+    /// Counts a segment of `n` data bytes, with the FIN when `fin`, that left from
+    /// `snd_nxt`.
+    fn advance_snd(&mut self, ctx: &Ctx<'_>, n: usize, fin: bool) {
+        let n = u32::try_from(n).unwrap_or(0);
+        self.snd_nxt = self.snd_nxt.wrapping_add(n).wrapping_add(u32::from(fin));
+        if seq_gt(self.snd_nxt, self.snd_max) {
+            let fresh = self
+                .snd_nxt
+                .wrapping_sub(self.snd_max)
+                .saturating_sub(u32::from(fin));
+            self.bytes_out = self.bytes_out.saturating_add(u64::from(fresh));
+            self.snd_max = self.snd_nxt;
+            if ctx.persona.tcp.connection.retransmit_as_sent {
+                let segment = Sent {
+                    end: self.snd_nxt,
+                    fin,
+                };
+                if self.sent.len() < MAX_SENT_SEGS {
+                    self.sent.push_back(segment);
+                } else if let Some(last) = self.sent.back_mut() {
+                    *last = segment;
+                }
+            }
+        }
+        if fin {
+            match self.state {
+                TcpState::Established => self.state = TcpState::FinWait1,
+                TcpState::CloseWait => self.state = TcpState::LastAck,
+                _ => {}
+            }
+        }
+    }
+
     /// Sends the next unsent segment as a probe. False when there is none that may go.
     fn probe_with_new_data(&mut self, ctx: &mut Ctx<'_>) -> bool {
         if self.snd_nxt != self.snd_max || self.fin_sent() {
@@ -1178,16 +1399,18 @@ impl Conn {
         }
         let payload: Vec<u8> = self.send_buf.range(off..off + n).copied().collect();
         let seq = self.snd_nxt;
-        let n32 = u32::try_from(n).unwrap_or(0);
-        let end = seq.wrapping_add(n32);
+        let end = seq.wrapping_add(u32::try_from(n).unwrap_or(0));
         let mut flags = TcpFlags::ACK;
-        if self.push_flag(ctx, seq, end, n, eff_mss, off + n == self.send_buf.len()) {
+        let last = off + n == self.send_buf.len();
+        if self.push_flag(ctx, seq, end, n, eff_mss, last) {
             flags |= TcpFlags::PSH;
         }
+        let fin = self.fin_rides(ctx, n, last);
+        if fin {
+            flags |= TcpFlags::FIN;
+        }
         self.push_seg(ctx, seq, flags, payload);
-        self.snd_nxt = end;
-        self.snd_max = end;
-        self.bytes_out = self.bytes_out.saturating_add(u64::from(n32));
+        self.advance_snd(ctx, n, fin);
         // New data leaves the segment being timed unambiguous (Karn), so its sample stays.
         true
     }
@@ -1254,8 +1477,8 @@ impl Conn {
         if self.ts_ok {
             self.ts_recent = o.timestamp.map(|t| t.0).unwrap_or(0);
         }
-        self.snd_mss = o
-            .mss
+        self.snd_mss = v
+            .offered_mss(o.mss)
             .unwrap_or_else(|| p.default_peer_mss(self.remote.ip()))
             .max(v.min_peer_mss)
             .min(self.own_mss)
@@ -1285,7 +1508,7 @@ impl Conn {
             // Simultaneous open.
             self.state = TcpState::SynReceived;
             self.syn_view = SynView {
-                mss: o.mss,
+                mss: v.offered_mss(o.mss),
                 window_scale: o.window_scale,
                 sack_permitted: o.sack_permitted,
                 timestamp: o.timestamp.is_some(),
@@ -1390,18 +1613,46 @@ impl Conn {
             })
     }
 
-    /// The right edge of the data held ahead of `rcv_nxt`, when SACK is in use.
+    /// The right edge of what is held ahead of `rcv_nxt`, when SACK is in use.
     fn sack_edge(&self) -> Option<u32> {
         if !self.sack_ok {
             return None;
         }
-        let end = self.reasm.ranges().iter().map(|r| r.1).max()?;
-        let ahead = u32::try_from(end.saturating_sub(self.rcv_off)).unwrap_or(u32::MAX);
-        let edge = self.rcv_nxt.wrapping_add(ahead);
-        // A FIN queued at the end of it extends it.
-        Some(edge.wrapping_add(u32::from(
-            self.persona.tcp.connection.sack_covers_fin && self.rcv_fin_seq == Some(edge),
-        )))
+        let end = self.held_ranges().iter().map(|r| r.1).max()?;
+        Some(self.seq_of(end))
+    }
+
+    /// The sequence number of the stream offset `off` at or beyond `rcv_nxt`.
+    fn seq_of(&self, off: u64) -> u32 {
+        let d = off.saturating_sub(self.rcv_off);
+        self.rcv_nxt
+            .wrapping_add(u32::try_from(d).unwrap_or(u32::MAX))
+    }
+
+    /// The stream offset of a FIN waiting beyond a hole, when SACK blocks cover it.
+    fn held_fin(&self) -> Option<u64> {
+        let fin = self.rcv_fin_seq.filter(|fin| {
+            seq_gt(*fin, self.rcv_nxt) && self.persona.tcp.connection.sack_covers_fin
+        })?;
+        Some(
+            self.rcv_off
+                .saturating_add(u64::from(fin.wrapping_sub(self.rcv_nxt))),
+        )
+    }
+
+    /// The ranges of stream offsets held ahead of a hole, ascending: data, and a FIN, which
+    /// takes one offset.
+    fn held_ranges(&self) -> Vec<(u64, u64)> {
+        let mut ranges = self.reasm.ranges();
+        if let Some(fin) = self.held_fin() {
+            let at = ranges.partition_point(|r| r.1 < fin);
+            match ranges.get_mut(at) {
+                Some(r) if r.1 == fin => r.1 = fin.saturating_add(1),
+                Some(r) if r.0 <= fin => {}
+                _ => ranges.insert(at, (fin, fin.saturating_add(1))),
+            }
+        }
+        ranges
     }
 
     /// A segment outside the window or failing PAWS, not an RST.
@@ -1412,8 +1663,9 @@ impl Conn {
         half_open: Option<HalfOpenSpec>,
         good_ack: bool,
     ) -> Outcome {
-        // Data is always answered; a bare segment only so often.
-        let limited = (seg.payload.is_empty() || seg.has(TcpFlags::SYN))
+        // Data and a FIN are always answered; a segment that takes no sequence number, and a
+        // SYN, only so often.
+        let limited = (seg.seg_len() == 0 || seg.has(TcpFlags::SYN))
             && !(half_open.is_some_and(|h| h.ack_unacceptable)
                 && seg.has(TcpFlags::ACK)
                 && !good_ack);
@@ -1430,6 +1682,19 @@ impl Conn {
             self.echo_dscp(ctx, seg, half_open);
         }
         Outcome::Done
+    }
+
+    /// Takes the timestamp of a segment to echo when it starts no later than what was last
+    /// acknowledged (RFC 7323 §4.3): a delayed acknowledgment echoes the first segment it
+    /// covers.
+    fn note_timestamp(&mut self, seg: &SegIn<'_>) {
+        if self.ts_ok
+            && let Some((tsval, _)) = seg.opts.timestamp
+            && seq_le(seg.seq, self.ack_sent)
+            && seq_ge(tsval, self.ts_recent)
+        {
+            self.ts_recent = tsval;
+        }
     }
 
     /// Whether `seg` acknowledges something no segment of this connection could.
@@ -1469,12 +1734,32 @@ impl Conn {
             }
             return Outcome::Done;
         }
+        let old_timestamp = self.ts_ok
+            && seg
+                .opts
+                .timestamp
+                .is_some_and(|(tsval, _)| seq_lt(tsval, self.ts_recent));
+        // A half-open connection that judges as a listener does: the acknowledgment number
+        // first, then the timestamps, whatever the flags, and only then resets and SYNs.
+        if let Some(h) = half_open.filter(|h| h.ack_number_first) {
+            if seg.has(TcpFlags::ACK) && !good_ack {
+                // The connection stays; a reset is never answered.
+                return if seg.has(TcpFlags::RST) {
+                    Outcome::Done
+                } else {
+                    Outcome::StatelessReply(ProbeClass::Ack)
+                };
+            }
+            if old_timestamp || (h.check_tsecr && self.foreign_tsecr(seg)) {
+                return if seg.has(TcpFlags::RST) {
+                    Outcome::Done
+                } else {
+                    self.unacceptable(ctx, seg, half_open, good_ack)
+                };
+            }
+        }
         // PAWS (RFC 7323 §5).
-        if self.ts_ok
-            && !seg.has(TcpFlags::RST)
-            && let Some((tsval, _)) = seg.opts.timestamp
-            && seq_lt(tsval, self.ts_recent)
-        {
+        if old_timestamp && !seg.has(TcpFlags::RST) {
             return self.unacceptable(ctx, seg, half_open, good_ack);
         }
         if !self.acceptable(seg) {
@@ -1501,6 +1786,29 @@ impl Conn {
                 && self.fin_rcvd
                 && self.state != TcpState::TimeWait;
             self.note_duplicate(ctx, seg.seq, seg.payload.len() + usize::from(fin));
+            // A CWR on data that was last acknowledged and arrives again still counts.
+            if ctx.persona.tcp.syn_ack.ecn.cwr_on_repeated_data
+                && half_open.is_none()
+                && self.state != TcpState::TimeWait
+                && seg.has(TcpFlags::ACK)
+                && seg.has(TcpFlags::CWR)
+                && !seg.has(TcpFlags::SYN)
+                && !seg.payload.is_empty()
+                && seq_ge(seg.seq.wrapping_add(seg.seg_len()), self.ack_sent)
+            {
+                self.congestion_seen = false;
+            }
+            // What was last acknowledged and arrives again is echoed from now on.
+            if c.ts_recent_from_duplicates
+                && half_open.is_none()
+                && self.state != TcpState::TimeWait
+                && seg.has(TcpFlags::ACK)
+                && !seg.has(TcpFlags::SYN)
+                && seg.seg_len() > 0
+                && seq_ge(seg.seq.wrapping_add(seg.seg_len()), self.ack_sent)
+            {
+                self.note_timestamp(seg);
+            }
             return self.unacceptable(ctx, seg, half_open, good_ack);
         }
         if seg.has(TcpFlags::RST) {
@@ -1573,6 +1881,8 @@ impl Conn {
                 self.set_send_window(seg.window);
                 self.snd_wl1 = seg.seq;
                 self.snd_wl2 = seg.ack;
+                // What the SYN-ACK acknowledged.
+                self.ack_sent = self.rcv_nxt;
                 self.restart_keepalive(ctx);
                 self.mark();
                 if !self.syn_data.is_empty() {
@@ -1585,14 +1895,7 @@ impl Conn {
                 return Outcome::StatelessReply(ProbeClass::Ack);
             }
         }
-        // Timestamp bookkeeping (RFC 7323 §4.3).
-        if self.ts_ok
-            && let Some((tsval, _)) = seg.opts.timestamp
-            && seq_le(seg.seq, self.rcv_nxt)
-            && seq_ge(tsval, self.ts_recent)
-        {
-            self.ts_recent = tsval;
-        }
+        self.note_timestamp(seg);
         let unsent = seq_gt(seg.ack, self.snd_max);
         if unsent && c.ignore_unsent_ack {
             return Outcome::Done;
@@ -1677,7 +1980,9 @@ impl Conn {
         }
         self.answer_echo(ctx, seg);
         if seq_gt(seg.ack, self.snd_una) {
-            self.probed = false;
+            if self.probe_end.is_some_and(|end| seq_le(end, seg.ack)) {
+                self.probe_end = None;
+            }
             let acked = seg.ack.wrapping_sub(self.snd_una);
             let acked_usize = usize::try_from(acked).unwrap_or(usize::MAX);
             let data_acked = acked_usize.min(self.send_buf.len());
@@ -1688,6 +1993,9 @@ impl Conn {
             self.snd_una = seg.ack;
             while self.push_ends.front().is_some_and(|e| seq_le(*e, seg.ack)) {
                 self.push_ends.pop_front();
+            }
+            while self.sent.front().is_some_and(|x| seq_le(x.end, seg.ack)) {
+                self.sent.pop_front();
             }
             self.bytes_acked = self.bytes_acked.saturating_add(u64::from(acked));
             if seq_lt(self.snd_nxt, self.snd_una) {
@@ -1791,6 +2099,7 @@ impl Conn {
             match self.state {
                 TcpState::FinWait1 => {
                     self.state = TcpState::FinWait2;
+                    self.fin_with_fin_ack = seg.has(TcpFlags::FIN);
                     self.retx_deadline = None;
                     if self.app_closed {
                         self.state_deadline =
@@ -1987,8 +2296,9 @@ impl Conn {
             && len > 0
             && seq_gt(seg.seq.wrapping_add(len), self.rcv_nxt)
         {
+            let flow = self.flow();
             self.close(CloseReason::Aborted);
-            return Outcome::StatelessReply(ProbeClass::Ack);
+            return Outcome::ClosingReply(ProbeClass::Ack, flow);
         }
         // Nothing may follow the peer's FIN.
         if matches!(
@@ -2005,8 +2315,9 @@ impl Conn {
                 && seq_lt(seg.seq, self.rcv_nxt)
                 && seq_gt(seg.seq.wrapping_add(len), self.rcv_nxt)
             {
+                let flow = self.flow();
                 self.close(CloseReason::Aborted);
-                return Outcome::StatelessReply(ProbeClass::Ack);
+                return Outcome::ClosingReply(ProbeClass::Ack, flow);
             }
         }
         if receiving {
@@ -2038,8 +2349,28 @@ impl Conn {
                     self.enter_time_wait(ctx);
                 }
             } else if seq_ge(fin_seq, self.rcv_nxt) {
+                let again = self.rcv_fin_seq == Some(fin_seq);
                 self.rcv_fin_seq = Some(fin_seq);
                 self.ack_now = true;
+                let c = &ctx.persona.tcp.connection;
+                if let Some(off) = self.held_fin() {
+                    // Held already: the FIN is a duplicate, after the data sent with it.
+                    if again && c.dsack {
+                        match self.dsack {
+                            Some((from, to)) if to == fin_seq => {
+                                self.dsack = Some((from, fin_seq.wrapping_add(1)));
+                            }
+                            None => self.dsack = Some((fin_seq, fin_seq.wrapping_add(1))),
+                            Some(_) => {}
+                        }
+                    }
+                    // A bare FIN is the most recent arrival itself.
+                    if seg.payload.is_empty() {
+                        self.sack_recent.retain(|x| *x != off);
+                        self.sack_recent.push_front(off);
+                        self.sack_recent.truncate(4);
+                    }
+                }
             }
         }
         self.check_fin(ctx);
@@ -2141,6 +2472,15 @@ impl Conn {
             }
             _ => data,
         };
+        // What the segment repeats of the bytes held ahead of a hole: the first run of them
+        // it overlaps (RFC 2883 §4.2).
+        if c.dsack && self.sack_ok && self.dsack.is_none() && first_held.is_some() {
+            let end = off.saturating_add(u64::try_from(data.len()).unwrap_or(0));
+            let ranges = self.reasm.ranges();
+            if let Some(r) = ranges.iter().find(|r| r.0 < end && r.1 > off) {
+                self.dsack = Some((self.seq_of(r.0.max(off)), self.seq_of(r.1.min(end))));
+            }
+        }
         let take = data.len();
         let reaches_held =
             first_held.is_some_and(|f| off.saturating_add(u64::try_from(take).unwrap_or(0)) > f);
@@ -2170,12 +2510,6 @@ impl Conn {
                 return;
             }
             if start != 0 {
-                // Nothing new: the segment repeats bytes held out of order (RFC 2883).
-                if c.dsack && o.overlapped && grown == 0 {
-                    let from = self.rcv_nxt.wrapping_add(start);
-                    let len = u32::try_from(take).unwrap_or(0);
-                    self.dsack = Some((from, from.wrapping_add(len)));
-                }
                 if o.stored {
                     self.sack_recent.retain(|x| *x != off);
                     self.sack_recent.push_front(off);
@@ -2283,7 +2617,12 @@ impl Conn {
                     self.state = TcpState::Closing;
                 }
             }
-            TcpState::FinWait2 => self.enter_time_wait(ctx),
+            TcpState::FinWait2 => {
+                // Linux acknowledges this FIN and then leaves a time-wait socket behind,
+                // unless the application had closed and the socket was one already.
+                self.last_full_ack = !self.app_closed || self.fin_with_fin_ack;
+                self.enter_time_wait(ctx);
+            }
             _ => {}
         }
     }
@@ -2394,6 +2733,10 @@ impl Conn {
 
     /// Sends what windows allow: data, then FIN, then a pending ACK.
     pub(crate) fn output(&mut self, ctx: &mut Ctx<'_>) {
+        if std::mem::take(&mut self.close_pending) {
+            self.send_written(ctx);
+            self.fin_queued = true;
+        }
         let can_send = self.can_send_state();
         let mut sent_any = false;
         if can_send {
@@ -2401,7 +2744,12 @@ impl Conn {
             let eff_mss = self.segment_room(ctx.persona, self.seg_opt_len.max(opt_now));
             let nagle = ctx.persona.tcp.connection.nagle && !self.nodelay;
             self.restart_window_after_idle(ctx);
-            loop {
+            let as_sent = ctx.persona.tcp.connection.retransmit_as_sent;
+            if as_sent && seq_lt(self.snd_nxt, self.snd_max) {
+                sent_any = self.retransmit_pending(ctx);
+            }
+            // New data; without `retransmit_as_sent` also what is cut again after a timeout.
+            while !(as_sent && seq_lt(self.snd_nxt, self.snd_max)) {
                 let off = self.unsent_offset();
                 let avail = self.send_buf.len().saturating_sub(off);
                 if avail == 0 {
@@ -2449,18 +2797,15 @@ impl Conn {
                 if self.push_flag(ctx, seq, end, n, eff_mss, last) {
                     flags |= TcpFlags::PSH;
                 }
+                let fin = self.fin_rides(ctx, n, last);
+                if fin {
+                    flags |= TcpFlags::FIN;
+                }
                 self.push_seg(ctx, seq, flags, payload);
                 if n < eff_mss {
                     self.snd_sml = Some(end);
                 }
-                let n32 = u32::try_from(n).unwrap_or(0);
-                self.snd_nxt = self.snd_nxt.wrapping_add(n32);
-                if seq_gt(self.snd_nxt, self.snd_max) {
-                    self.bytes_out = self
-                        .bytes_out
-                        .saturating_add(u64::from(self.snd_nxt.wrapping_sub(self.snd_max)));
-                    self.snd_max = self.snd_nxt;
-                }
+                self.advance_snd(ctx, n, fin);
                 if self.rtt_probe.is_none() && self.retx_count == 0 {
                     self.rtt_probe = Some((seq, ctx.now));
                     self.flight_sent = Some(ctx.now);
@@ -2478,18 +2823,14 @@ impl Conn {
             {
                 self.interactive = true;
             }
-            if self.fin_queued && !self.fin_sent() && self.unsent_offset() == self.send_buf.len() {
+            if self.fin_queued
+                && !self.fin_sent()
+                && self.unsent_offset() == self.send_buf.len()
+                && !(as_sent && seq_lt(self.snd_nxt, self.snd_max))
+            {
                 let seq = self.snd_nxt;
                 self.push_seg(ctx, seq, TcpFlags::FIN | TcpFlags::ACK, Vec::new());
-                self.snd_nxt = self.snd_nxt.wrapping_add(1);
-                if seq_gt(self.snd_nxt, self.snd_max) {
-                    self.snd_max = self.snd_nxt;
-                }
-                match self.state {
-                    TcpState::Established => self.state = TcpState::FinWait1,
-                    TcpState::CloseWait => self.state = TcpState::LastAck,
-                    _ => {}
-                }
+                self.advance_snd(ctx, 0, true);
                 self.arm_retx(ctx);
                 sent_any = true;
             }
@@ -2541,18 +2882,16 @@ impl Conn {
         }
         let payload: Vec<u8> = self.send_buf.range(off..off + n).copied().collect();
         let seq = self.snd_nxt;
-        let n32 = u32::try_from(n).unwrap_or(0);
-        self.push_seg(ctx, seq, TcpFlags::PSH | TcpFlags::ACK, payload);
-        self.snd_nxt = seq.wrapping_add(n32);
-        if seq_gt(self.snd_nxt, self.snd_max) {
-            self.bytes_out = self
-                .bytes_out
-                .saturating_add(u64::from(self.snd_nxt.wrapping_sub(self.snd_max)));
-            self.snd_max = self.snd_nxt;
+        let fin = self.fin_rides(ctx, n, off + n == self.send_buf.len());
+        let mut flags = TcpFlags::PSH | TcpFlags::ACK;
+        if fin {
+            flags |= TcpFlags::FIN;
         }
+        self.push_seg(ctx, seq, flags, payload);
+        self.advance_snd(ctx, n, fin);
         self.persist_shift = 0;
         let keeps = ctx.persona.tcp.connection.push_every_segments > 0;
-        self.mark_pushed(keeps, self.snd_nxt);
+        self.mark_pushed(keeps, seq.wrapping_add(u32::try_from(n).unwrap_or(0)));
         // This segment is on the retransmission timer, with no loss probe before it.
         self.probe_armed = false;
         self.retx_deadline = Some(ctx.now.saturating_add(self.rto));
@@ -2665,6 +3004,12 @@ impl Conn {
         let eff_mss = self.segment_room(ctx.persona, self.seg_opt_len);
         let off = usize::try_from(h.wrapping_sub(una)).unwrap_or(usize::MAX);
         let room = usize::try_from(next_sacked.wrapping_sub(h)).unwrap_or(0);
+        if ctx.persona.tcp.connection.retransmit_as_sent {
+            if let Some(end) = self.resend_from(ctx, h, eff_mss.min(room), false) {
+                self.high_rxt = end;
+            }
+            return;
+        }
         let n = eff_mss
             .min(room)
             .min(self.send_buf.len().saturating_sub(off));
@@ -2680,6 +3025,13 @@ impl Conn {
     }
 
     fn retransmit_first(&mut self, ctx: &mut Ctx<'_>) {
+        if ctx.persona.tcp.connection.retransmit_as_sent {
+            let eff_mss = self.segment_room(ctx.persona, self.seg_opt_len);
+            if let Some(end) = self.resend_from(ctx, self.snd_una, eff_mss, true) {
+                self.high_rxt = end;
+            }
+            return;
+        }
         // Only what was sent before: the peer's acknowledgment of more would be refused as
         // one of data never sent.
         let sent = self.snd_max.wrapping_sub(self.snd_una);
@@ -2723,7 +3075,7 @@ impl Conn {
         if expired(self.retx_deadline) {
             self.retx_deadline = None;
             if std::mem::take(&mut self.probe_armed) && self.snd_una != self.snd_max {
-                self.probed = true;
+                self.probe_end = Some(self.snd_max);
                 self.send_probe(ctx);
                 self.retx_deadline = Some(now.saturating_add(self.rto));
             } else {
@@ -2844,6 +3196,7 @@ impl Conn {
                 // RFC 2018 §8: after a timeout, SACK information is not relied upon.
                 self.sacked.clear();
                 self.undo = None;
+                self.probe_end = None;
                 self.in_recovery = false;
                 self.dupacks = 0;
                 self.recover = self.snd_max;
@@ -2862,7 +3215,17 @@ impl Conn {
                     return;
                 }
                 self.snd_nxt = self.snd_una;
-                self.output(ctx);
+                // One segment as first sent, and the following ones as acknowledgments come.
+                let again = if p.tcp.connection.retransmit_as_sent && self.snd_wnd != 0 {
+                    let eff_mss = self.segment_room(p, self.seg_opt_len);
+                    self.resend_from(ctx, self.snd_una, eff_mss, false)
+                } else {
+                    None
+                };
+                match again {
+                    Some(end) => self.snd_nxt = end,
+                    None => self.output(ctx),
+                }
                 if self.snd_nxt != self.snd_una {
                     self.arm_retx(ctx);
                 }
@@ -2890,7 +3253,7 @@ impl Conn {
         if let Some(e) = self.app_error() {
             return Err(e);
         }
-        if self.fin_queued || self.app_closed {
+        if self.fin_queued || self.close_pending || self.app_closed {
             return Err(ConnError::Closed);
         }
         match self.state {
@@ -2971,7 +3334,7 @@ impl Conn {
     /// and congestion windows allow, or a FIN that may go. Unsent data behind a closed window
     /// does not count: the persist or retransmission timer covers it.
     pub(crate) fn wants_output(&self) -> bool {
-        if self.ack_now {
+        if self.ack_now || self.close_pending {
             return true;
         }
         if !self.can_send_state() {
@@ -3058,13 +3421,28 @@ impl Conn {
         usize::try_from(wnd.saturating_sub(flight)).unwrap_or(0)
     }
 
+    /// Sends what may leave of the data written so far, ahead of a FIN: under
+    /// `fin_on_last_data` what a write would have sent at once goes without it.
+    fn send_written(&mut self, ctx: &mut Ctx<'_>) {
+        if !ctx.persona.tcp.connection.fin_on_last_data || self.fin_queued {
+            return;
+        }
+        // A pending acknowledgment waits for the FIN when no data takes it.
+        let ack = std::mem::take(&mut self.ack_now);
+        let before = ctx.out.len();
+        self.output(ctx);
+        if ctx.out.len() == before {
+            self.ack_now = ack;
+        }
+    }
+
     /// Half-close: send FIN after pending data.
     pub(crate) fn app_shutdown(&mut self) {
         if matches!(
             self.state,
             TcpState::Established | TcpState::CloseWait | TcpState::SynReceived | TcpState::SynSent
         ) {
-            self.fin_queued = true;
+            self.close_pending = true;
         }
     }
 
@@ -3083,10 +3461,7 @@ impl Conn {
             TcpState::FinWait2 => {
                 self.state_deadline = Some(ctx.now.saturating_add(Ctx::ms(c.fin_wait2_timeout_ms)));
             }
-            _ => {
-                self.fin_queued = true;
-                self.output(ctx);
-            }
+            _ => self.close_pending = true,
         }
     }
 

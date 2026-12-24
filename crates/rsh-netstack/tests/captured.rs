@@ -938,6 +938,15 @@ const EXPECTED: &[(&str, Class, &str)] = &[
     ("rto4/data-nots", Class::Push, "the same"),
     ("window/zero", Class::Push, "the same"),
     ("data4/*", Class::Push, "the same"),
+    // Answers that end with a close, and two of the silent prober's long writes.
+    ("close4/answer-*", Class::Push, "the same"),
+    ("close6/answer-*", Class::Push, "the same"),
+    ("close4/head-body", Class::Push, "the same"),
+    ("close4/shut", Class::Push, "the same"),
+    ("close4/window-exact", Class::Push, "the same"),
+    ("quiet4/w3000", Class::Push, "the same"),
+    ("quiet4/c5000", Class::Push, "the same"),
+    ("quiet4/tail-lost", Class::Push, "the same"),
     ("data6/*", Class::Push, "the same"),
     ("zerowin4/closed", Class::Push, "the same"),
     ("zerowin6/closed", Class::Push, "the same"),
@@ -1105,6 +1114,60 @@ fn the_captured_persona_answers_as_the_kernel_did() {
     );
 }
 
+/// Each rule of how an answer ends, what is sent again and what a repeated or foreign
+/// segment does is what makes its conversation the kernel's: with the rule off the replay
+/// differs.
+#[test]
+fn the_rules_of_the_end_of_a_connection_are_each_needed() {
+    type Off = fn(&mut NetPersona);
+    let rules: [(&str, &str, Off); 7] = [
+        ("fin_on_last_data", "close4/two-small", |p| {
+            p.tcp.connection.fin_on_last_data = false;
+        }),
+        ("retransmit_as_sent", "quiet4/m300x4-nosack", |p| {
+            p.tcp.connection.retransmit_as_sent = false;
+        }),
+        ("retransmit_collapse", "quiet4/c1000-nosack", |p| {
+            p.tcp.connection.retransmit_collapse = false;
+        }),
+        ("ts_recent_from_duplicates", "dup4/data", |p| {
+            p.tcp.connection.ts_recent_from_duplicates = false;
+        }),
+        ("half_open.ack_number_first", "synrcv4/rst-badts", |p| {
+            p.tcp.connection.half_open.ack_number_first = false;
+        }),
+        ("zero_mss_is_absent", "data4/mss0", |p| {
+            p.tcp.syn_validation.zero_mss_is_absent = false;
+        }),
+        ("syn_ack.ecn.cwr_on_repeated_data", "dup4/cwr", |p| {
+            p.tcp.syn_ack.ecn.cwr_on_repeated_data = false;
+        }),
+    ];
+    let reference = observation();
+    for (rule, id, off) in rules {
+        let c = reference.conversation(id).expect(id);
+        let class = |persona: &NetPersona| {
+            let one = |conversations: Vec<Conversation>| Observation {
+                schema: reference.schema.clone(),
+                reference: reference.reference.clone(),
+                sysctls: BTreeMap::new(),
+                conversations,
+                tools: BTreeMap::new(),
+            };
+            let ours = one(vec![replay(&reference, c, persona)]);
+            let report = compare(&one(vec![c.clone()]), &ours);
+            report
+                .differences
+                .first()
+                .map_or(Class::Identical, |d| d.class)
+        };
+        let mut without = persona();
+        off(&mut without);
+        assert!(class(&persona()) <= expected(id), "{id} with {rule}");
+        assert!(class(&without) > expected(id), "{id} without {rule}");
+    }
+}
+
 /// Whether IP options are refused, and at which byte, is the kernel's even where the answers
 /// differ by the options it repeats in them.
 #[test]
@@ -1134,7 +1197,7 @@ fn the_captured_persona_judges_ip_options_as_the_kernel() {
         assert_eq!(verdicts(&ours), verdicts(c), "{}", c.id);
         judged += 1;
     }
-    assert_eq!(judged, 12);
+    assert_eq!(judged, 15);
 }
 
 /// The shipped persona is what the compiler makes of the shipped observation.

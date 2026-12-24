@@ -234,7 +234,11 @@ impl Fragments {
             r.limited = true;
             return r;
         }
-        q.ecn_seen |= 1 << (frag.ecn & 3);
+        // A fragment that adds no byte (a repeat of one held) is ignored by Linux before its
+        // ECN field is read.
+        if q.bytes() > before {
+            q.ecn_seen |= 1 << (frag.ecn & 3);
+        }
         if !frag.more {
             q.total = Some(end);
         }
