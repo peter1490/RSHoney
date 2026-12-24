@@ -590,6 +590,8 @@ limits:
   max_path_bytes: null
   max_header_field_bytes_hard: null
   max_header_fields_hard: null
+  max_held_header_list_size: 4194304
+  max_held_body_bytes: 8388608
 timeouts:
   preface_ms: 60000
   idle_ms: 60000

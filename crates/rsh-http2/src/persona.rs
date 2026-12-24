@@ -979,6 +979,20 @@ pub struct Limits {
     /// The same for the number of regular fields ([`Violation::HeaderFieldsExcessive`]).
     #[serde(default)]
     pub max_header_fields_hard: Option<u32>,
+    /// Header list size (name + value + 32 per field, RFC 9113 §6.5.2) of the requests and
+    /// trailers held over all streams of a connection: those waiting for their body and
+    /// those whose handler has not returned. A block that would take it above this raises
+    /// [`Violation::HeldHeadersExceeded`]; while the connection holds nothing, a block is
+    /// taken whatever its size. Without it one client makes the server keep
+    /// `max_concurrent_streams` times `max_header_list_size`, and a table reference of one
+    /// byte is a field. Absent: 4 MiB.
+    #[serde(default = "default_held_headers")]
+    pub max_held_header_list_size: u32,
+    /// Request body bytes kept over all streams of a connection until their handlers
+    /// return (requests not streamed). Bytes past it are dropped and
+    /// `meta.body_truncated` is set; nothing is seen on the wire. Absent: 8 MiB.
+    #[serde(default = "default_held_body")]
+    pub max_held_body_bytes: u32,
 }
 
 fn default_anomaly_events() -> u32 {
@@ -987,6 +1001,14 @@ fn default_anomaly_events() -> u32 {
 
 fn default_queued_response() -> u32 {
     65_536
+}
+
+fn default_held_headers() -> u32 {
+    4 << 20
+}
+
+fn default_held_body() -> u32 {
+    8 << 20
 }
 
 /// Timeouts. Each raises the matching [`Violation`].
@@ -1217,6 +1239,8 @@ pub enum Violation {
     /// A second field of a name in `single_value_fields`, judged where the persona lists
     /// it.
     DuplicateSingleField,
+    /// `limits.max_held_header_list_size` exceeded.
+    HeldHeadersExceeded,
 }
 
 /// What RFC 9113 prescribes for a violation.
@@ -1289,7 +1313,7 @@ impl Violation {
             HeadersAfterEndStream => Stream(ErrorCode::STREAM_CLOSED),
             SettingsAckFirst => Connection(ErrorCode::PROTOCOL_ERROR),
             EmptyPseudoHeader => Stream(ErrorCode::PROTOCOL_ERROR),
-            NewStreamsExceeded => Stream(ErrorCode::REFUSED_STREAM),
+            NewStreamsExceeded | HeldHeadersExceeded => Stream(ErrorCode::REFUSED_STREAM),
             DataAfterEndStream => Stream(ErrorCode::STREAM_CLOSED),
             ZeroIncrementOnClosedStream => Either(ErrorCode::PROTOCOL_ERROR),
             ZeroWindowIncrement => Either(ErrorCode::PROTOCOL_ERROR),
@@ -1416,6 +1440,14 @@ impl H2Persona {
             (
                 "limits.max_queued_response_bytes",
                 u64::from(l.max_queued_response_bytes),
+            ),
+            (
+                "limits.max_held_header_list_size",
+                u64::from(l.max_held_header_list_size),
+            ),
+            (
+                "limits.max_held_body_bytes",
+                u64::from(l.max_held_body_bytes),
             ),
         ];
         for (name, v) in positive {

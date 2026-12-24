@@ -134,6 +134,10 @@ struct Stream {
     promised: u32,
     /// The receive window has been opened fully (`flow_control.stream: maximum_on_read`).
     window_opened: bool,
+    /// Header list size of its blocks, counted against `limits.max_held_header_list_size`.
+    held_headers: u64,
+    /// Body bytes kept for its request, counted against `limits.max_held_body_bytes`.
+    held_body: u64,
 }
 
 /// The parts of a request that its promised requests reuse.
@@ -196,6 +200,9 @@ struct Job {
     pass: u64,
     /// Body bytes held in read buffers (`data.read_buffers`).
     chain: Option<Chain>,
+    /// Its next step is DATA that found no window: nothing to do until a window or the
+    /// client's frame size changes ([`Engine::unblock`]).
+    blocked: bool,
 }
 
 /// Position of a response in its read buffers.
@@ -365,6 +372,9 @@ struct Engine {
 
     rates: Rates,
     buffered_body: u64,
+    /// Sums of `Stream::held_headers` and `Stream::held_body`.
+    held_headers: u64,
+    held_body: u64,
 
     fp: FpBuilder,
     settings_count: u32,
@@ -511,6 +521,8 @@ impl Engine {
             write_failed: false,
             rates: Rates::default(),
             buffered_body: 0,
+            held_headers: 0,
+            held_body: 0,
             batch_streams: 0,
             batch_done: true,
             split_response: false,
@@ -1129,6 +1141,8 @@ impl Engine {
                 }
             }
             self.buffered_body = self.buffered_body.saturating_sub(s.body.len() as u64);
+            self.held_headers = self.held_headers.saturating_sub(s.held_headers);
+            self.held_body = self.held_body.saturating_sub(s.held_body);
             if let Some(a) = s.abort {
                 a.abort();
             }
@@ -1323,6 +1337,8 @@ impl Engine {
             push_source: None,
             promised: 0,
             window_opened: false,
+            held_headers: 0,
+            held_body: 0,
         }
     }
 
@@ -1758,6 +1774,7 @@ impl Engine {
         if let Some(code) = r.goaway
             && let Some(job) = self.jobs.get_mut(&sid)
         {
+            job.blocked = false;
             job.steps.push_back(Step::GoawayFor(code, v));
         }
     }
@@ -2107,6 +2124,8 @@ impl Engine {
 
     /// Applies peer settings in order. False when the connection is closing.
     fn apply_settings(&mut self, params: &[SettingEntry]) -> bool {
+        // A stream window or the frame size changed.
+        let mut resized = false;
         for e in params {
             let v = e.value;
             // For `errors.overrides`.
@@ -2149,6 +2168,7 @@ impl Engine {
                     }
                     let delta = i64::from(v) - i64::from(self.peer_initial_window);
                     self.peer_initial_window = v;
+                    resized |= delta != 0;
                     let mut overflow = false;
                     for s in self.streams.values_mut() {
                         s.send_window += delta;
@@ -2184,11 +2204,16 @@ impl Engine {
                             return false;
                         }
                     } else {
+                        resized |= self.peer_max_frame != v;
                         self.peer_max_frame = v;
                     }
                 }
                 _ => {}
             }
+        }
+        // Once, however many entries the frame holds.
+        if resized {
+            self.unblock();
         }
         true
     }
@@ -2296,6 +2321,7 @@ impl Engine {
                 return;
             }
             self.send_conn_window += i64::from(inc);
+            self.unblock();
             if self.send_conn_window > i64::from(MAX_WINDOW) {
                 self.send_conn_window = i64::from(MAX_WINDOW);
                 self.violation(
@@ -2319,6 +2345,9 @@ impl Engine {
         }
         if let Some(s) = self.streams.get_mut(&sid) {
             s.send_window += i64::from(inc);
+            if let Some(j) = self.jobs.get_mut(&sid) {
+                j.blocked = false;
+            }
             if s.send_window > i64::from(MAX_WINDOW) {
                 s.send_window = i64::from(MAX_WINDOW);
                 self.violation(
@@ -2814,6 +2843,9 @@ impl Engine {
                     _ => return,
                 }
             }
+            if !self.hold_headers(sid, decoded.list_size, false) {
+                return;
+            }
             if let Some(s) = self.streams.get_mut(&sid) {
                 match &s.body_tx {
                     Some(tx) => {
@@ -3048,6 +3080,10 @@ impl Engine {
                 Outcome::StreamReset | Outcome::Closed => return,
             }
         }
+        // Before the handler is told of the request.
+        if !self.hold_headers(sid, decoded.list_size, true) {
+            return;
+        }
         if p.end_stream {
             if let Some(s) = self.streams.get_mut(&sid) {
                 s.remote_open = false;
@@ -3082,6 +3118,39 @@ impl Engine {
             return false;
         }
         self.refused = self.refused.saturating_add(1);
+        true
+    }
+
+    /// Counts a header block of list size `size` that `sid` is about to keep against
+    /// `limits.max_held_header_list_size`; `new` when it is the block that opens the stream.
+    /// False when the connection may not hold it, and it has had its reaction.
+    fn hold_headers(&mut self, sid: u32, size: u64, new: bool) -> bool {
+        // What is beyond the list size was not kept.
+        let size = size.min(u64::from(self.persona.limits.max_header_list_size));
+        let after = self.held_headers.saturating_add(size);
+        // Alone, a block is bounded by the list size: one request at a time is never refused.
+        if self.held_headers > 0 && after > u64::from(self.persona.limits.max_held_header_list_size)
+        {
+            let v = Violation::HeldHeadersExceeded;
+            if new && !self.lets_through(v) {
+                // The handler will not see the request.
+                if let Some(s) = self.streams.get(&sid) {
+                    self.extract_credentials(sid, &s.fields);
+                }
+                if !self.count_refused() {
+                    self.drop_stream(sid);
+                    return false;
+                }
+            }
+            let detail = format!("{after} bytes of header lists held");
+            if !self.violation(v, Some(sid), detail, false).proceed() {
+                return false;
+            }
+        }
+        if let Some(s) = self.streams.get_mut(&sid) {
+            s.held_headers = s.held_headers.saturating_add(size);
+            self.held_headers = self.held_headers.saturating_add(size);
+        }
         true
     }
 
@@ -3266,6 +3335,10 @@ impl Engine {
             return;
         }
         let max_body = self.persona.limits.max_request_body_bytes as usize;
+        // What the bodies of all streams may still take together.
+        let spare =
+            u64::from(self.persona.limits.max_held_body_bytes).saturating_sub(self.held_body);
+        let spare = usize::try_from(spare).unwrap_or(usize::MAX);
         let mut exceeded_cl = false;
         let mut hit_limit = false;
         // Streamed body bytes are credited when the handler takes them, not now.
@@ -3279,20 +3352,29 @@ impl Engine {
                 .content_length
                 .is_some_and(|cl| s.meta.body_bytes_received > cl);
             if let Some(tx) = &s.body_tx {
-                if !data.is_empty() && tx.send(BodyChunk::Data(data.clone())).is_ok() {
+                // A copy of its own: a slice would keep the whole read buffer while the
+                // chunk waits for the handler.
+                if !data.is_empty()
+                    && tx
+                        .send(BodyChunk::Data(Bytes::copy_from_slice(&data)))
+                        .is_ok()
+                {
                     deferred = data.len() as u64;
                     s.outstanding = s.outstanding.saturating_add(deferred);
                     self.buffered_body += deferred;
                 }
             } else if !s.dispatched {
                 let room = max_body.saturating_sub(s.body.len());
-                let keep = room.min(data.len());
+                let keep = room.min(data.len()).min(spare);
                 s.body
                     .extend_from_slice(data.get(..keep).unwrap_or_default());
                 self.buffered_body += keep as u64;
+                s.held_body += keep as u64;
+                self.held_body += keep as u64;
                 if keep < data.len() {
                     s.meta.body_truncated = true;
-                    if !s.body_limit_hit {
+                    // The stream's own limit, not the connection's share.
+                    if s.meta.body_bytes_received > max_body as u64 && !s.body_limit_hit {
                         s.body_limit_hit = true;
                         hit_limit = true;
                     }
@@ -3623,13 +3705,25 @@ impl Engine {
         }
     }
 
+    /// Reports the Basic credentials of one request: each field once however often it is
+    /// repeated (a table reference of one byte repeats it), and no more than
+    /// `limits.max_telemetry_items` of them.
     fn extract_credentials(&self, sid: u32, fields: &[DecodedField]) {
+        let mut last: Option<&DecodedField> = None;
+        let mut reported = 0;
         for f in fields {
             if !(f.name.eq_ignore_ascii_case(b"authorization")
                 || f.name.eq_ignore_ascii_case(b"proxy-authorization"))
             {
                 continue;
             }
+            if reported >= self.tel() {
+                break;
+            }
+            if last.is_some_and(|l| l.name == f.name && l.value == f.value) {
+                continue;
+            }
+            last = Some(f);
             let v = f.value.trim_ascii();
             let Some(scheme) = v.get(..6) else {
                 continue;
@@ -3659,6 +3753,7 @@ impl Engine {
                     password: pass.to_vec(),
                 },
             };
+            reported += 1;
             self.emit(H2Event::Credential {
                 stream_id: sid,
                 credential: CapturedCredential {
@@ -3685,6 +3780,13 @@ impl Engine {
             return;
         };
         s.abort = None;
+        // The handler has returned: the request is no longer held for it.
+        self.held_headers = self
+            .held_headers
+            .saturating_sub(std::mem::take(&mut s.held_headers));
+        self.held_body = self
+            .held_body
+            .saturating_sub(std::mem::take(&mut s.held_body));
         let ordered = !s.refused;
         let mut job = Job::default();
         let sleep = |job: &mut Job, d: u64| {
@@ -3865,8 +3967,25 @@ impl Engine {
         }
     }
 
+    /// The connection window, a stream window or the frame size changed: the responses
+    /// that found no window try again, those whose windows are both open. A DATA frame
+    /// needs both, so the others still have nothing to do.
+    fn unblock(&mut self) {
+        if self.send_conn_window <= 0 {
+            return;
+        }
+        for (sid, j) in &mut self.jobs {
+            if j.blocked && self.streams.get(sid).is_some_and(|s| s.send_window > 0) {
+                j.blocked = false;
+            }
+        }
+    }
+
     fn pump(&mut self, now: Instant) {
-        if !self.preface_sent || self.jobs.is_empty() {
+        // Responses that all wait, for a window or for their time, cost one look and not a
+        // turn each: this runs after every frame where `data.respond_inline` is set.
+        let waits = |j: &Job| j.blocked || j.wake_at.is_some_and(|w| now < w);
+        if !self.preface_sent || self.jobs.values().all(waits) {
             return;
         }
         if self.persona.data.priority_share == PriorityShare::Proportional
@@ -4265,6 +4384,9 @@ impl Engine {
             let Some(job) = self.jobs.get_mut(&sid) else {
                 return StepResult::Finished;
             };
+            if job.blocked {
+                return StepResult::Blocked;
+            }
             if let Some(w) = job.wake_at {
                 if now < w {
                     return StepResult::Blocked;
@@ -4337,6 +4459,7 @@ impl Engine {
                         DataOutcome::Blocked(chunk) => {
                             let mut goaway = None;
                             if let Some(j) = self.jobs.get_mut(&sid) {
+                                j.blocked = true;
                                 j.stall_since.get_or_insert(now);
                                 j.steps.push_front(Step::Data {
                                     chunk,

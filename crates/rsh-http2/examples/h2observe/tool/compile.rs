@@ -2230,6 +2230,11 @@ fn limits(
             "the engine's own bound",
         ),
         ("limits.max_queued_response_bytes", "the engine's own bound"),
+        (
+            "limits.max_held_header_list_size",
+            "the engine's own bound over all streams",
+        ),
+        ("limits.max_held_body_bytes", "the engine's own bound"),
     ] {
         c.assume(field, why);
     }
@@ -2290,6 +2295,8 @@ fn limits(
         max_path_bytes,
         max_header_field_bytes_hard,
         max_header_fields_hard,
+        max_held_header_list_size: 4 << 20,
+        max_held_body_bytes: 8 << 20,
     }
 }
 

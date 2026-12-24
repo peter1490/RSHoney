@@ -104,8 +104,8 @@ and off by default, so a persona written before it loads unchanged.
 | `flow_control` | `connection`, `stream`: `{mode: never}`, `{mode: every_frame}`, `{mode: threshold, bytes}` | WINDOW_UPDATEs for received DATA |
 | `ping` | `respond`, `delay_ms` | PING ACKs |
 | `goaway` | `last_stream` (`highest_processed`, `highest_seen`, `zero`), `linger_ms`, `on_client_goaway` (`close`, `finish_streams`, `reply{code,debug}`) | GOAWAY contents and closing |
-| `errors` | `fallback` reaction, `reactions: {violation: reaction}` | the visible reaction to each of the 86 `Violation`s |
-| `limits` | concurrent streams, streams per connection, header list size, header block bytes, CONTINUATION frames, request body bytes, HTTP/1 head bytes, rate limits `{max, window_ms}` for rapid reset, SETTINGS, PING, PRIORITY, WINDOW_UPDATE, empty frames, provoked resets; pending control frames; telemetry items; `max_anomaly_events_per_kind` (default 32); `max_queued_response_bytes` (default 65536) | abuse bounds (CVE-2023-44487, CVE-2019-9512/9513/9514/9515/9518, CONTINUATION floods) |
+| `errors` | `fallback` reaction, `reactions: {violation: reaction}` | the visible reaction to each of the 87 `Violation`s |
+| `limits` | concurrent streams, streams per connection, header list size, header block bytes, CONTINUATION frames, request body bytes, HTTP/1 head bytes, rate limits `{max, window_ms}` for rapid reset, SETTINGS, PING, PRIORITY, WINDOW_UPDATE, empty frames, provoked resets; pending control frames; telemetry items; `max_anomaly_events_per_kind` (default 32); `max_queued_response_bytes` (default 65536); over all streams of a connection, `max_held_header_list_size` (default 4 MiB) and `max_held_body_bytes` (default 8 MiB) | abuse bounds (CVE-2023-44487, CVE-2019-9512/9513/9514/9515/9518, CONTINUATION floods) |
 | `timeouts` | `preface_ms`, `idle_ms`, `send_stall_ms`, `write_ms`, `lifetime_ms`, `settings_ack_ms` (optional; `settings_timeout` violation) | bounded time |
 | `cleartext` | `prior_knowledge`, `h2c_upgrade: {response: raw 101 bytes}` or absent | h2c behaviour |
 | `http1_on_h2_endpoint` | `close`, `respond{raw}`, `goaway{code,debug}` | answer to an HTTP/1 request that is not upgraded |
@@ -164,7 +164,22 @@ Violations that a persona only raises when it lists a reaction for them:
 `connect_authority_form` (host and port only), `connect_with_target` (`:scheme` and
 `:path`) and `connect_with_partial_target` (one of the two); a form not listed is
 `connect_request`. `empty_pseudo_header` and `new_streams_exceeded` default to RST_STREAM
-(PROTOCOL_ERROR and REFUSED_STREAM).
+(PROTOCOL_ERROR and REFUSED_STREAM), `held_headers_exceeded` to RST_STREAM
+(REFUSED_STREAM).
+
+**What one connection holds.** The header lists of requests whose body has not ended or
+whose handler has not returned stay within `limits.max_held_header_list_size` over all
+streams (name + value + 32 a field, trailers included; in memory at most about 80 bytes a
+field besides names and values, twice that for spare room, so about 20 MiB at the default).
+A block above it is `held_headers_exceeded` and counts toward `max_refused_streams`; a
+connection that holds nothing takes a block of any size `max_header_list_size` allows. Body
+bytes kept for requests that are not streamed stay within `max_held_body_bytes`; past it a
+body is cut short (`meta.body_truncated`), with nothing on the wire. Besides these: a header
+block of up to `max_header_block_bytes` while it arrives, a frame of up to the advertised
+`SETTINGS_MAX_FRAME_SIZE` (16 MiB with the nginx personas), `max_queued_response_bytes` of
+a streamed response on each stream, and whatever the handler keeps of what it was given.
+A credential repeated in one request by table references is reported once, and a request
+reports at most `max_telemetry_items` of them.
 
 `priority_share: proportional` (with `priority` other than `ignore`; `scheduling` is then not
 used) serves one frame at a time to the eligible stream with the smallest virtual time, which
@@ -208,7 +223,8 @@ with the anomaly listed), `respond` and `refuse_streams` (above). Fatal conditio
 the connection after a non-terminal reaction. After a GOAWAY that ends the connection (the
 reply to the client's while no stream is open, or that of
 `respond.goaway_on_later_literal_names`) no PING or SETTINGS still being read is
-acknowledged, as with the references.
+acknowledged. Apache 2.4.72 does the same for a PING sent behind its client's GOAWAY once
+the settings are exchanged; where it does otherwise is under "Known gaps".
 
 Captured personas are in `profiles/h2/` (next section). Example personas for tests:
 `tests/fixtures/illustrative-alpha.yaml`, `illustrative-beta.yaml`; **both are UNVERIFIED —
@@ -329,7 +345,9 @@ the engine writes it.
 * Limits under abuse: rapid reset, CONTINUATION, SETTINGS, PING, PRIORITY, WINDOW_UPDATE,
   empty-frame and provoked-reset floods, resets of an already closed stream (rate-limited by
   `limits.reset_flood`) and repeated GOAWAYs (events capped at
-  `limits.max_telemetry_items`; `H2Summary::client_goaways` counts them all), 160 000
+  `limits.max_telemetry_items`; `H2Summary::client_goaways` counts them all), header lists
+  and bodies held over all streams, a credential repeated 10 000 times, 300 000 ignored
+  frames beside 127 responses that wait, 160 000
   repeated fields (the checks cost in proportion to the number of fields), frames and
   lingering input that are always ready against
   `lifetime_ms`, a header block of 16 000 table references, a window
@@ -394,7 +412,10 @@ the engine writes it.
   from the token rule `authority_token` applies; only userinfo and an empty host are
   modelled. Apache answers a CONNECT whose port is not a number with a page naming port 0,
   and refuses some punctuation in a CONNECT host with 400; the engine answers the first
-  like any other CONNECT without a port and takes the second as a host.
+  like any other CONNECT without a port and takes the second as a host. A CONNECT with
+  `:scheme` and `:path` whose `:authority` nginx refuses gets 400 from nginx and 405 from
+  the engine: `a:99999`, `a?b`, `a/b` and `a..b` on 1.30.9, `a/b` and `a..b` on 1.28.3
+  (seen 2026-12-24).
 * Apache drops what is queued when the faulty frame comes in the same read of 8 KiB as what
   queued it; the engine reads 16 KiB at once, so a write between the two sizes gets a PING
   answer from Apache and none from the engine.
@@ -421,6 +442,30 @@ the engine writes it.
     (`DATA: insufficient padding space`), the engine FRAME_SIZE_ERROR;
   * 81 920 body bytes in one write: GOAWAY(FLOW_CONTROL_ERROR) in nine runs of ten, where
     the engine answers and resets the stream with NO_ERROR, as the tenth did.
+* **Apache, frames in the same write as the client's GOAWAY** (seen 2026-12-24, three runs
+  each, the settings exchanged before; both nginx versions did as the engine in each):
+  * a request Apache refuses (method `G T`), the GOAWAY, a PING and a SETTINGS: Apache
+    acknowledges both before its RST_STREAM and GOAWAY, the engine neither;
+  * the GOAWAY, then a GET: Apache closes without a GOAWAY, the engine sends
+    GOAWAY(NO_ERROR);
+  * the GOAWAY, then a request Apache refuses: Apache also sends RST_STREAM;
+  * the GOAWAY, then RST_STREAM on an idle stream: GOAWAY(PROTOCOL_ERROR,
+    `RST_STREAM: stream in idle`), the engine NO_ERROR;
+  * the GOAWAY, then a PING of 3 bytes: GOAWAY(FRAME_SIZE_ERROR), the engine NO_ERROR; with
+    a GET before the GOAWAY, Apache names stream 1 and the engine closes without one.
+
+  In the first write of a connection Apache differs again: it also acknowledges a PING
+  behind the GOAWAY.
+* Apache applies its 8190-byte field limit to the fields of one name joined together (431
+  when the joined value, the name and 4 come to more than 8190); the engine measures each
+  field alone and serves them. Seen 2026-12-24 with three `x-e1` fields of 2727 bytes and
+  with five `cookie` fields of 3000.
+* Apache's GOAWAY for a **stream** window that WINDOW_UPDATE pushes past 2^31-1 carries the
+  debug text `WINDOW_UPDATE: window size overflow`; the engine's carries none (the persona
+  has one text for both windows, and Apache's for the connection window is empty).
+* `max_held_header_list_size` and `max_held_body_bytes` are the engine's own bounds, not
+  observed on the references: a client that keeps more than 4 MiB of header lists open
+  across its streams gets RST_STREAM(REFUSED_STREAM) on the next request.
 * **nginx, two things the engine writes differently** (seen 2026-12-24 on both versions).
   The `vary` that `gzip_vary on` adds has the static table name (index 59) and is added to
   the dynamic table; the persona writes the name out and does not add it, as nginx does for

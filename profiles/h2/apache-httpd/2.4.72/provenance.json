@@ -138,6 +138,8 @@
     "limits.max_header_fields_hard": "headers-count-200 against headers-count-201: they differ",
     "limits.max_header_line_bytes": "header-line-8190 against header-line-8191: they differ",
     "limits.max_header_list_size": "assumed: a bound of the engine; the server's own limits are the fields above",
+    "limits.max_held_body_bytes": "assumed: the engine's own bound",
+    "limits.max_held_header_list_size": "assumed: the engine's own bound over all streams",
     "limits.max_http1_head_bytes": "assumed: h2c is not used over TLS",
     "limits.max_path_bytes": "path-8190 against path-8191: they differ",
     "limits.max_pending_control_frames": "assumed: no PING delay",

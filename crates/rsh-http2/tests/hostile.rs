@@ -1,15 +1,18 @@
-//! Abuse the limits exist for: HPACK bombs, a window that never opens, frame floods; and
-//! h2c by Upgrade where the persona does not offer it.
+//! Abuse the limits exist for: HPACK bombs, a window that never opens, frame floods, what
+//! one client makes the engine hold or do over many streams; and h2c by Upgrade where the
+//! persona does not offer it.
 
 mod common;
 
+use std::time::Duration;
+
 use bytes::{BufMut, Bytes, BytesMut};
 use common::*;
-use rsh_base::{ConnInfo, TlsSummary};
+use rsh_base::{BoxFuture, ConnInfo, TlsSummary};
 use rsh_http2::frame::{self, Frame, FrameHeader, SettingEntry, SettingId, flags, kind};
 use rsh_http2::{
-    ClientGoawayReaction, CloseReason, EntryMode, ErrorCode, H2Event, H2Persona, PriorityMode,
-    Reaction, Response, ResponsePlan, Violation,
+    ClientGoawayReaction, CloseReason, EntryMode, ErrorCode, H2Event, H2Handler, H2Persona,
+    H2Request, PriorityMode, Reaction, Response, ResponsePlan, Violation,
 };
 
 fn raw(kind: u8, flags: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
@@ -419,4 +422,447 @@ async fn hold_stream(c: &mut RawClient) {
     frame::encode_settings(&mut b, false, &[closed]);
     c.send(&b).await;
     c.get(1, "/").await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// What one connection holds, and what it costs, over all its streams
+// ---------------------------------------------------------------------------------------------
+
+/// The captured nginx 1.28.3 persona, which puts no bound on the number of request fields.
+fn nginx_1283() -> H2Persona {
+    persona(include_str!(
+        "../../../profiles/h2/nginx/1.28.3/persona.yaml"
+    ))
+}
+
+fn over_tls() -> ConnInfo {
+    let mut conn = ConnInfo::for_test();
+    conn.tls = Some(TlsSummary::default());
+    conn
+}
+
+const PING: [u8; 17] = [0, 0, 8, kind::PING, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+
+/// Sends a PING and reads up to its acknowledgement: all sent before has been processed.
+async fn ping(c: &mut RawClient) -> Vec<RawFrame> {
+    c.send(&PING).await;
+    let frames = c
+        .frames_until(|f| f.header.kind == kind::PING && f.header.flags & flags::ACK != 0)
+        .await;
+    assert_eq!(
+        frames.last().map(|f| f.header.kind),
+        Some(kind::PING),
+        "no PING ACK"
+    );
+    frames
+}
+
+fn reset_streams(frames: &[RawFrame]) -> Vec<(u32, ErrorCode)> {
+    frames
+        .iter()
+        .filter_map(|f| match f.decode() {
+            Frame::RstStream { stream_id, code } => Some((stream_id, code)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A POST (no END_STREAM) of `references` fields named `a`, one byte each on the wire: the
+/// first is written and enters the dynamic table, the others name it there.
+fn post_of_references(sid: u32, references: usize) -> Vec<u8> {
+    // :method POST, :scheme http, :path /, then :authority and `a:` with indexing.
+    let mut block = vec![0x83, 0x86, 0x84, 0x41, 10];
+    block.extend_from_slice(b"decoy.test");
+    block.extend_from_slice(&[0x40, 1, b'a', 0]);
+    block.extend(std::iter::repeat_n(0xbe, references));
+    let mut b = BytesMut::new();
+    frame::encode_header_block(&mut b, sid, &block, false, 16_384);
+    b.to_vec()
+}
+
+/// Two round trips: what the first PING's batch released is written by the second.
+async fn settle(c: &mut RawClient) -> Vec<RawFrame> {
+    let mut frames = ping(c).await;
+    frames.extend(ping(c).await);
+    frames
+}
+
+fn end_stream(sid: u32) -> Vec<u8> {
+    raw(kind::DATA, flags::END_STREAM, sid, b"")
+}
+
+#[tokio::test]
+async fn request_fields_held_over_all_streams_are_bounded() {
+    let p = nginx_1283();
+    // 31 000 fields are one request's to send; 4 MiB of header list is what they may all
+    // hold.
+    assert_eq!(p.limits.max_header_fields, None);
+    assert_eq!(p.limits.max_held_header_list_size, 4 << 20);
+    let h = TestHandler::hello();
+    let (mut c, task) = start_with_conn(p, h.clone(), over_tls());
+    c.handshake().await;
+    let streams: Vec<u32> = (0..127).map(|i| 1 + 2 * i).collect();
+    for &sid in &streams {
+        c.send(&post_of_references(sid, 31_000)).await;
+    }
+    let frames = ping(&mut c).await;
+    assert_eq!(goaway(&frames), None);
+    let refused: Vec<u32> = streams[4..].to_vec();
+    assert_eq!(
+        reset_streams(&frames),
+        refused
+            .iter()
+            .map(|&sid| (sid, ErrorCode::REFUSED_STREAM))
+            .collect::<Vec<_>>()
+    );
+    // The four accepted complete, and the handler gets every field of each.
+    for &sid in &streams[..4] {
+        c.send(&end_stream(sid)).await;
+    }
+    ping(&mut c).await;
+    let got = h.requests();
+    assert_eq!(got.len(), 4);
+    assert!(got.iter().all(|r| r.fields.len() == 31_005));
+    // Their handlers have returned: the next request is taken again.
+    c.send(&post_of_references(255, 31_000)).await;
+    c.send(&end_stream(255)).await;
+    let frames = ping(&mut c).await;
+    assert_eq!(reset_streams(&frames), []);
+    assert_eq!(h.requests().len(), 5);
+    drop(c);
+    let s = task.await.expect("join");
+    assert_eq!(s.violations, vec![Violation::HeldHeadersExceeded; 123]);
+}
+
+/// Takes every request before its body and collects it: until the body ends, the request is
+/// with the handler.
+struct Streams(std::sync::Arc<TestHandler>);
+
+impl H2Handler for Streams {
+    fn handle<'a>(&'a self, conn: &'a ConnInfo, request: H2Request) -> BoxFuture<'a, ResponsePlan> {
+        self.0.handle(conn, request)
+    }
+
+    fn stream_request(&self, _conn: &ConnInfo, _request: &H2Request) -> bool {
+        true
+    }
+
+    fn on_event(&self, conn: &ConnInfo, event: &H2Event) {
+        self.0.on_event(conn, event);
+    }
+}
+
+#[tokio::test]
+async fn requests_and_trailers_with_a_handler_are_held_until_it_returns_or_the_stream_ends() {
+    let mut p = alpha();
+    // A POST of `block` below is 180 bytes of list; its trailers are 140.
+    p.limits.max_held_header_list_size = 400;
+    let h = TestHandler::hello();
+    let (client, server) = tokio::io::duplex(1 << 20);
+    let handler = std::sync::Arc::new(Streams(h.clone()));
+    let task = tokio::spawn(async move {
+        rsh_http2::serve_connection(
+            server,
+            ConnInfo::for_test(),
+            std::sync::Arc::new(p),
+            handler,
+            test_env(),
+        )
+        .await
+        .expect("valid persona")
+    });
+    let mut c = RawClient::new(client);
+    c.handshake().await;
+    let fields = [
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":path", "/"),
+        (":authority", "decoy.test"),
+    ];
+    let post = |c: &mut RawClient, sid: u32| {
+        let block = c.block(&fields);
+        let mut b = BytesMut::new();
+        frame::encode_header_block(&mut b, sid, &block, false, 16_384);
+        b.to_vec()
+    };
+    // Two fit, the third does not.
+    for sid in [1, 3, 5] {
+        let bytes = post(&mut c, sid);
+        c.send(&bytes).await;
+    }
+    let frames = ping(&mut c).await;
+    assert_eq!(reset_streams(&frames), [(5, ErrorCode::REFUSED_STREAM)]);
+    // The client cancels one: its place is free.
+    c.send(&raw(kind::RST_STREAM, 0, 1, &[0, 0, 0, 8])).await;
+    let bytes = post(&mut c, 7);
+    c.send(&bytes).await;
+    let frames = ping(&mut c).await;
+    assert_eq!(reset_streams(&frames), []);
+    // Trailers count too: with 3 and 7 held there is no room for them.
+    let trailers = c.block(&[("x-checksum", &"c".repeat(98))]);
+    let mut b = BytesMut::new();
+    frame::encode_header_block(&mut b, 3, &trailers, true, 16_384);
+    c.send(&b).await;
+    let frames = ping(&mut c).await;
+    assert_eq!(reset_streams(&frames), [(3, ErrorCode::REFUSED_STREAM)]);
+    assert!(h.requests().is_empty(), "no body has ended");
+    c.send(&end_stream(7)).await;
+    ping(&mut c).await;
+    assert_eq!(h.requests().len(), 1);
+    drop(c);
+    let s = task.await.expect("join");
+    assert_eq!(s.violations, vec![Violation::HeldHeadersExceeded; 2]);
+}
+
+#[tokio::test]
+async fn one_request_is_taken_whatever_is_left_to_hold() {
+    let mut p = alpha();
+    p.limits.max_held_header_list_size = 1;
+    let h = TestHandler::hello();
+    let (mut c, task) = start(p, h.clone());
+    c.handshake().await;
+    for sid in [1, 3, 5] {
+        c.get(sid, "/").await;
+        c.frames_until(|f| f.header.stream_id == sid && f.header.flags & flags::END_STREAM != 0)
+            .await;
+    }
+    drop(c);
+    let s = task.await.expect("join");
+    assert_eq!(s.violations, []);
+    assert_eq!(h.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn request_bodies_held_over_all_streams_are_cut_short() {
+    let mut p = alpha();
+    p.limits.ping_flood.max = 1_000;
+    p.limits.max_held_body_bytes = 10_000;
+    let h = TestHandler::hello();
+    let (mut c, task) = start(p, h.clone());
+    c.handshake().await;
+    let post = |c: &mut RawClient, sid: u32| {
+        let block = c.block(&[(":method", "POST"), (":scheme", "http"), (":path", "/")]);
+        let mut b = BytesMut::new();
+        frame::encode_header_block(&mut b, sid, &block, false, 16_384);
+        b.extend_from_slice(&raw(kind::DATA, 0, sid, &[b'x'; 8_000]));
+        b.to_vec()
+    };
+    for sid in [1, 3, 5] {
+        let bytes = post(&mut c, sid);
+        c.send(&bytes).await;
+    }
+    for sid in [1, 3, 5] {
+        c.send(&end_stream(sid)).await;
+    }
+    let frames = ping(&mut c).await;
+    assert_eq!(reset_streams(&frames), [], "nothing is seen on the wire");
+    // Answered: what they held is free for the next one.
+    let bytes = post(&mut c, 7);
+    c.send(&bytes).await;
+    c.send(&end_stream(7)).await;
+    ping(&mut c).await;
+    let kept: Vec<(u32, usize, bool)> = h
+        .requests()
+        .iter()
+        .map(|r| (r.stream_id, r.body.len(), r.meta.body_truncated))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (1, 8_000, false),
+            (3, 2_000, true),
+            (5, 0, true),
+            (7, 8_000, false)
+        ]
+    );
+    drop(c);
+    let s = task.await.expect("join");
+    assert_eq!(s.violations, []);
+
+    // A stream above its own limit is reported as before, whatever the others hold.
+    let mut p = alpha();
+    p.limits.max_held_body_bytes = 1_000;
+    p.limits.max_request_body_bytes = 7_000;
+    let (mut c, task) = start(p, TestHandler::hello());
+    c.handshake().await;
+    let bytes = post(&mut c, 1);
+    c.send(&bytes).await;
+    let code = goaway(&c.frames_until_close().await);
+    assert_eq!(code, Some(ErrorCode::ENHANCE_YOUR_CALM));
+    let s = task.await.expect("join");
+    assert_eq!(s.violations, [Violation::RequestBodyTooLarge]);
+}
+
+/// A GET whose `authorization` field enters the dynamic table and is then repeated by the
+/// references of `repeats` (one byte each).
+fn get_with_credentials(values: &[&str], repeats: &[u8]) -> Vec<u8> {
+    let mut block = vec![0x82, 0x86, 0x84];
+    for value in values {
+        // `authorization` is static name 23.
+        block.extend_from_slice(&[0x57, value.len() as u8]);
+        block.extend_from_slice(value.as_bytes());
+    }
+    block.extend_from_slice(repeats);
+    raw(
+        kind::HEADERS,
+        flags::END_HEADERS | flags::END_STREAM,
+        1,
+        &block,
+    )
+}
+
+#[tokio::test]
+async fn a_repeated_credential_is_not_reported_by_the_thousand() {
+    // "user:pass" and "root:toor".
+    let (a, b) = ("Basic dXNlcjpwYXNz", "Basic cm9vdDp0b29y");
+    let count = async |block: Vec<u8>| {
+        let mut p = alpha();
+        p.limits.max_header_list_size = 1 << 20;
+        let h = TestHandler::hello();
+        let (mut c, task) = start(p, h.clone());
+        c.handshake().await;
+        c.send(&block).await;
+        ping(&mut c).await;
+        drop(c);
+        task.await.expect("join");
+        assert_eq!(h.requests().len(), 1);
+        h.events()
+            .iter()
+            .filter(|e| matches!(e, H2Event::Credential { .. }))
+            .count()
+    };
+    assert_eq!(count(get_with_credentials(&[a], &[0xbe; 10_000])).await, 1);
+    // Two in turn are each a change: the events stop at `max_telemetry_items`.
+    let turns = [0xbf, 0xbe].repeat(5_000);
+    assert_eq!(count(get_with_credentials(&[a, b], &turns)).await, 64);
+}
+
+/// The time 300 000 frames of an unknown type, which are ignored, take after `requests`
+/// requests.
+async fn ignored_frames(h: std::sync::Arc<TestHandler>, window: u32, requests: u32) -> Duration {
+    let (mut c, task) = start_with_conn(nginx_1283(), h.clone(), over_tls());
+    c.send(&preface(window)).await;
+    for i in 0..requests {
+        c.get(1 + 2 * i, "/").await;
+    }
+    ping(&mut c).await;
+    assert_eq!(h.requests().len(), requests as usize);
+    let mut flood = raw(0xfa, 0, 0, b"").repeat(300_000);
+    flood.extend_from_slice(&PING);
+    let began = std::time::Instant::now();
+    c.send(&flood).await;
+    let frames = c.frames_until(|f| f.header.kind == kind::PING).await;
+    let took = began.elapsed();
+    assert_eq!(
+        frames.last().map(|f| f.header.kind),
+        Some(kind::PING),
+        "no PING ACK within {took:?}"
+    );
+    drop(c);
+    task.abort();
+    took
+}
+
+/// 127 responses that wait may cost a look at each after a frame, not a turn for each. The
+/// measure is the same flood on a connection without them, so a loaded machine shifts both:
+/// a debug build takes about 10 times as long beside them, and took over 40 times as long
+/// with a turn each.
+async fn waiting_responses_cost_little(h: std::sync::Arc<TestHandler>, window: u32) {
+    let alone = ignored_frames(TestHandler::hello(), window, 0).await;
+    let beside = ignored_frames(h, window, 127).await;
+    assert!(
+        beside < alone * 25 + Duration::from_millis(500),
+        "{beside:?} beside 127 waiting responses, {alone:?} without"
+    );
+}
+
+/// Where responses are written between frames, those that wait must not get a turn each.
+#[tokio::test]
+async fn responses_that_wait_for_a_window_do_not_make_every_frame_costly() {
+    waiting_responses_cost_little(TestHandler::hello(), 0).await;
+}
+
+#[tokio::test]
+async fn delayed_responses_do_not_make_every_frame_costly() {
+    let h = TestHandler::new(|_| {
+        let mut response = Response::new(200).body("late");
+        response.delay_ms = 60_000;
+        ResponsePlan::Respond(response)
+    });
+    waiting_responses_cost_little(h, 65_535).await;
+}
+
+/// A response that found no window goes on when the connection window, its stream's window,
+/// the initial window or the frame size allows it.
+#[tokio::test]
+async fn a_waiting_response_goes_on_when_it_can() {
+    let data = |frames: &[RawFrame]| -> usize {
+        frames
+            .iter()
+            .filter(|f| f.header.kind == kind::DATA)
+            .map(|f| f.payload.len())
+            .sum()
+    };
+    let setting = |id: SettingId, value: u32| {
+        let mut b = BytesMut::new();
+        frame::encode_settings(&mut b, false, &[SettingEntry { id, value }]);
+        b.to_vec()
+    };
+    let update = |sid: u32, n: u32| raw(kind::WINDOW_UPDATE, 0, sid, &n.to_be_bytes());
+    for inline in [false, true] {
+        let mut p = alpha();
+        p.limits.ping_flood.max = 1_000;
+        p.data.respond_inline = inline;
+        p.data.max_frame_size = 32_768;
+        p.data.split_to_window = false;
+        let h = TestHandler::new(|r| {
+            let n = if r.field(":path").is_some_and(|p| &p[..] == b"/big") {
+                100_000
+            } else {
+                30_000
+            };
+            ResponsePlan::Respond(Response::new(200).body(vec![b'x'; n]))
+        });
+        let (mut c, task) = start(p, h);
+        let mut start_of = preface(0);
+        start_of.extend_from_slice(&setting(SettingId::MAX_FRAME_SIZE, 65_536));
+        c.send(&start_of).await;
+        // Its stream window.
+        c.get(1, "/").await;
+        assert_eq!(data(&settle(&mut c).await), 0, "inline {inline}");
+        c.send(&update(1, 30_000)).await;
+        assert_eq!(data(&settle(&mut c).await), 30_000, "inline {inline}");
+        // The initial window.
+        c.get(3, "/").await;
+        assert_eq!(data(&settle(&mut c).await), 0, "inline {inline}");
+        c.send(&setting(SettingId::INITIAL_WINDOW_SIZE, 20_000))
+            .await;
+        assert_eq!(
+            data(&settle(&mut c).await),
+            0,
+            "a frame of 30 000 bytes does not fit, inline {inline}"
+        );
+        // The frame size: cut to 16 384, a frame fits the window; the rest does after it.
+        c.send(&setting(SettingId::MAX_FRAME_SIZE, 16_384)).await;
+        assert_eq!(data(&settle(&mut c).await), 16_384, "inline {inline}");
+        c.send(&update(3, 30_000)).await;
+        assert_eq!(
+            data(&settle(&mut c).await),
+            30_000 - 16_384,
+            "inline {inline}"
+        );
+        // The connection window: 65 535 by default, 60 000 of them used.
+        c.send(&setting(SettingId::INITIAL_WINDOW_SIZE, 200_000))
+            .await;
+        settle(&mut c).await;
+        let block = c.block(&[(":method", "GET"), (":scheme", "http"), (":path", "/big")]);
+        let mut b = BytesMut::new();
+        frame::encode_header_block(&mut b, 5, &block, true, 16_384);
+        c.send(&b).await;
+        assert_eq!(data(&settle(&mut c).await), 0, "inline {inline}");
+        c.send(&update(0, 200_000)).await;
+        assert_eq!(data(&settle(&mut c).await), 100_000, "inline {inline}");
+        drop(c);
+        task.await.expect("join");
+    }
 }
